@@ -177,6 +177,42 @@ describe('D5 phase two: ticket cards', () => {
     await m.h.stop()
   })
 
+  it('a decision recorded but not yet written is not written onto a ticket that has since moved on: a new question keeps its place', async () => {
+    const m = await team()
+    const ticket = await m.openTicket()
+    const card = await m.ask(ticket)
+    m.enable()
+    m.clock.t = T0 + 40 * MIN
+    // As after a failed delivery or a restart: the record and the decision exist, the ticket was not written.
+    const decisions = (m.h as unknown as { decisions: { autoApproveRecord(id: string, at: string, m: number, d: string): boolean; autoApproveDecide(id: string): boolean } }).decisions
+    expect(decisions.autoApproveRecord(card, new Date(m.clock.t).toISOString(), 30, 'auto-recorded-1')).toBe(true)
+    decisions.autoApproveDecide(card)
+    const t = m.ticketOf(ticket)
+    t.attention = { ...t.attention!, id: 'moved-on', question: '换成了新的问题？' }
+    m.h.store.tickets.save(t)
+    m.h.pass()
+    expect(m.autoNotes(ticket)).toHaveLength(0)
+    expect(m.ticketOf(ticket).attention).toMatchObject({ question: '换成了新的问题？' })
+    await m.h.stop()
+  })
+
+  it('a decision recorded but not yet written is not written onto a ticket that has ended', async () => {
+    const m = await team()
+    const ticket = await m.openTicket()
+    const card = await m.ask(ticket)
+    m.enable()
+    m.clock.t = T0 + 40 * MIN
+    const decisions = (m.h as unknown as { decisions: { autoApproveRecord(id: string, at: string, m: number, d: string): boolean; autoApproveDecide(id: string): boolean } }).decisions
+    expect(decisions.autoApproveRecord(card, new Date(m.clock.t).toISOString(), 30, 'auto-recorded-2')).toBe(true)
+    decisions.autoApproveDecide(card)
+    const t = m.ticketOf(ticket)
+    t.ended = { by: 'human', at: new Date(m.clock.t).toISOString() } as never
+    m.h.store.tickets.save(t)
+    m.h.pass()
+    expect(m.autoNotes(ticket)).toHaveLength(0)
+    await m.h.stop()
+  })
+
   it('a backlog does not go at once: the wait starts when the rule was switched on', async () => {
     const m = await team()
     const ticket = await m.openTicket()
