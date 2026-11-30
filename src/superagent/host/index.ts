@@ -995,19 +995,29 @@ export class SuperagentHost {
   }
   /** The stable seat id a member's team MCP calls are made as (#690 F1): the member's own, from the roster. */
   mcpSeatOf(member: string): string | undefined { return this.named.seatIdOf(member) }
+  private localSeatHandle(member: string): string | undefined {
+    if (isChildTeam(member) || this.settings.remoteMembers.some(row => row.ref === member)) return undefined
+    const handle = this.d.handleOf?.(member), parts = handle?.split('/')
+    return parts?.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!) ? handle : undefined
+  }
+
   memberListLine(): string {
-    // Names that read the same once cleaned also show their id, so the router can still name the one it means.
-    const pool = this.pool(), shown = pool.map(id => this.displayName(id))
-    const twice = new Set(shown.filter((name, i) => shown.indexOf(name) !== i))
-    return `The team's members: ${pool.map((id, i) => twice.has(shown[i]!) ? `${shown[i]} (${id})` : shown[i]).join('; ') || '(none)'}.`
+    const rows = this.pool().map(id => {
+      const name = this.displayName(id), handle = this.localSeatHandle(id)
+      return `${name === id ? id : `${name} (${id})`}${handle === undefined ? '' : ` [${handle}]`}`
+    })
+    return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
   /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
   resolveMember(value: string): string | undefined { return this.resolveSeat(value, this.pool()) }
 
   private resolveSeat(value: string, members: readonly string[]): string | undefined {
-    const wanted = value.trim().toLowerCase()
+    const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
+    const qualified = parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)
     const matches = members.filter(id => {
+      // A qualified local handle is not a display name or a remote alias; only this supplied pool may match it.
+      if (qualified) return this.localSeatHandle(id)?.toLowerCase() === wanted
       const short = id.replace(/^session-/, '')
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
