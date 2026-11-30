@@ -16,17 +16,18 @@ const router = 'session-router', sender = 'session-sender', receiver = 'session-
 const origin = 'http://127.0.0.1:3999'
 const remoteRef = 'remote/01234567@abcdef12'
 type Def = { name: string; execute(args: unknown, exec: unknown): Promise<Record<string, any>> }
-async function team(remote = false) {
+async function team(remote = false, initialWorkspaceKnown = true) {
   const home = mkdtempSync(join(tmpdir(), 'ticket-file-host-')), project = join(home, 'project')
   mkdirSync(project); writeFileSync(join(project, 'package.json'), '{}')
   let members = [router,sender,receiver,stranger]
+  let cwd = project, workspaceVisible = initialWorkspaceKnown
   const sent: Array<[string,string]> = []
   const clock = { now: Date.parse('2026-11-26T10:00:00Z') }
   const store = new BlobStore(join(home, 'file-channel'), () => clock.now)
   const wire = vi.fn(async (_url: string, _path: string, body: Record<string,unknown>) => body.op === 'peer-channel-binding' ? {ok:true,binding:'fixture-binding'} : {ok:true})
   const deps = { home, logger: { info() {}, warn() {} }, deliverToSession: (id: string,text: string) => { sent.push([id,text]); return true }, interval: () => () => {},
     canvasTeam: () => ({ local: members, remote: remote ? [{ref:remoteRef,url:'https://fixture.invalid',key:'fixture-host-key'}] : [] }), peerHostMatches: async () => true, signedPost: wire, peerTeamAddress: () => 'fixture/canvas/team@abcdef12',
-    now: () => new Date(clock.now).toISOString(), workspaceOf: () => project,
+    now: () => new Date(clock.now).toISOString(), workspaceOf: () => workspaceVisible ? cwd : undefined,
     presetOf: (id: string) => id === router ? 'superagent-router' : 'superagent-member',
     ticketFileChannel: { store, origin: () => origin },
   } as SuperagentHostDeps
@@ -49,7 +50,7 @@ async function team(remote = false) {
   const dir = join(project,'tmp',ticket); mkdirSync(dir, { recursive: true })
   const path = join(dir,'artifact.bin'), bytes = Buffer.from([0,255,1,2,9,13]); writeFileSync(path,bytes)
   const approve = async (to = receiver) => { clock.now++; const proposed = await h.proposePeerChannel(sender,ticket,to,'Receive the isolated current ticket artifact'); expect(proposed).toMatchObject({ ok: true }); expect(h.decide(proposed.id as string,'choose','o1',undefined,undefined,true)).toMatchObject({ ok: true, granted: true }) }
-  return { h, open, store, project, path, bytes, sent, call, ticket, approve, network, clock, wire, removeSender: () => { members = members.filter(id => id !== sender); h.poolChanged() }, removeReceiver: () => { members = members.filter(id => id !== receiver); h.poolChanged() } }
+  return { h, open, store, project, path, bytes, sent, call, ticket, approve, network, clock, wire, setWorkspace: (next: string) => { cwd = next; workspaceVisible = true }, removeSender: () => { members = members.filter(id => id !== sender); h.poolChanged() }, removeReceiver: () => { members = members.filter(id => id !== receiver); h.poolChanged() } }
 }
 
 describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
@@ -224,6 +225,31 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(f.h.store.tickets.get(f.ticket)?.attention?.question).toBe('Choose A or B?')
       expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Resolved with evidence',question:'null',files:[f.path],file_to:receiver})).toMatchObject({ok:true,delivery:{state:'granted'}})
       expect(f.h.store.tickets.get(f.ticket)?.attention).toBeUndefined()
+    } finally {await f.h.stop()}
+  })
+  it('freezes the original dispatch root across cwd changes/restart while relative paths inside it still work',async()=>{
+    const f=await team();let reopened:SuperagentHost|undefined
+    try {
+      await f.approve()
+      expect(f.h.executor.workspaceFor(sender,f.ticket)).toBe(f.project)
+      const foreign=join(f.project,'..','other-project'), dir=join(foreign,'tmp',f.ticket)
+      mkdirSync(dir,{recursive:true});writeFileSync(join(foreign,'package.json'),'{}');writeFileSync(join(dir,'outside.bin'),'SYNTHETIC_OUTSIDE_DISPATCH_ROOT')
+      f.setWorkspace(foreign)
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Changed cwd is not new authority',files:[join('tmp',f.ticket,'outside.bin')],file_to:receiver})).toMatchObject({ok:false,code:'source-path-denied'})
+      expect(f.store.grantsBy(sender)).toHaveLength(0)
+      reopened=f.open();expect(reopened.executor.workspaceFor(sender,f.ticket)).toBe(f.project)
+      const worktree=join(f.project,'.worktrees',f.ticket), owned=join(worktree,'tmp',f.ticket)
+      mkdirSync(owned,{recursive:true});writeFileSync(join(owned,'owned.bin'),f.bytes);f.setWorkspace(worktree)
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Relative owned artifact',files:[join('tmp',f.ticket,'owned.bin')],file_to:receiver})).toMatchObject({ok:true,delivery:{state:'granted'}})
+    } finally {await reopened?.stop();await f.h.stop()}
+  })
+  it('never backfills an unknown original assignment scope from a later cwd',async()=>{
+    const f=await team(false,false)
+    try {
+      await f.approve();f.setWorkspace(f.project)
+      expect(f.h.executor.workspaceFor(sender,f.ticket)).toBeUndefined()
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Unknown original scope',files:[f.path],file_to:receiver})).toMatchObject({ok:false,code:'file-delivery-not-granted'})
+      expect(f.store.grantsBy(sender)).toHaveLength(0)
     } finally {await f.h.stop()}
   })
 })

@@ -15,7 +15,7 @@ export function readTicketFileSources(workspace: string, ticketId: string, paths
   if (!/^[A-Za-z0-9._-]{1,80}$/.test(ticketId) || !isAbsolute(workspace)) throw new TicketFileSourceError('project-root-unknown')
   if (paths.length < 1 || paths.length > 16 || paths.some(p => typeof p !== 'string' || p.length > 2048 || /[\u0000-\u001f]/.test(p))) throw new TicketFileSourceError('files')
   let cwd: string
-  try { cwd = realpathSync(workspace) } catch { throw new TicketFileSourceError('project-root-unknown') }
+  try { cwd = realpathSync(workspace); if (cwd !== resolve(workspace)) throw new TicketFileSourceError('source-path-denied') } catch { throw new TicketFileSourceError('project-root-unknown') }
   const seen = new Set<string>()
   return paths.map(p => {
     const abs = resolve(cwd, p)

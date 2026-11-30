@@ -29,7 +29,7 @@ export interface TicketFileLifecycle {
 }
 export interface TicketFileChannel { readonly store: BlobStore; readonly origin: () => string }
 interface Link { readonly ticketId: string; readonly deliveryId: string; readonly recipient: string }
-interface Snapshot { readonly version: 1; readonly deliveries: readonly TicketDelivery[]; readonly links: readonly Link[] }
+interface Snapshot { readonly version: 2; readonly deliveries: readonly TicketDelivery[]; readonly links: readonly Link[] }
 export interface TicketFileReservation { readonly ok: true; readonly delivery: TicketDelivery; readonly rollbackFresh: () => void }
 export const NO_TICKET_FILE_REFERENCE = Object.freeze({ state: 'not-authorized' as const, referenceGenerated: false as const })
 export interface TicketFileRefusal { readonly ok: false; readonly code: string; readonly error: string; readonly delivery: TicketDeliveryView | typeof NO_TICKET_FILE_REFERENCE }
@@ -49,13 +49,13 @@ const validDelivery = (value: unknown): value is TicketDelivery => {
 
 /** No scan or automatic resend on restore. A corrupt journal grants nothing and stays in place. */
 export class TicketFiles {
-  private value: Snapshot = { version: 1, deliveries: [], links: [] }
+  private value: Snapshot = { version: 2, deliveries: [], links: [] }
   ready = true
   constructor(private readonly path: string, private readonly channel: TicketFileChannel | undefined, private readonly life: TicketFileLifecycle) {
     try {
       if (!existsSync(path)) return
       const r = object(JSON.parse(readFileSync(path, 'utf8')))
-      if (!r || r.version !== 1 || !Array.isArray(r.deliveries) || r.deliveries.length > 512 || !r.deliveries.every(validDelivery) || new Set(r.deliveries.map((d: TicketDelivery) => d.id)).size !== r.deliveries.length || !Array.isArray(r.links) || r.links.length > 512 || !r.links.every((v: unknown) => { const l = object(v); return !!l && key(l.ticketId) && key(l.recipient) && sha(l.deliveryId) })) throw Error('invalid ticket file journal')
+      if (!r || r.version !== 2 || !Array.isArray(r.deliveries) || r.deliveries.length > 512 || !r.deliveries.every(validDelivery) || new Set(r.deliveries.map((d: TicketDelivery) => d.id)).size !== r.deliveries.length || !Array.isArray(r.links) || r.links.length > 512 || !r.links.every((v: unknown) => { const l = object(v); return !!l && key(l.ticketId) && key(l.recipient) && sha(l.deliveryId) })) throw Error('invalid ticket file journal')
       this.value = r as unknown as Snapshot
     } catch { this.ready = false }
   }

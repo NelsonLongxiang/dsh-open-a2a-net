@@ -254,7 +254,7 @@ export class SuperagentHost {
       local: id => this.settings.members.includes(id) && this.roleOf(id) !== undefined && this.roleOf(id) !== 'router' && this.settings.serves?.members.includes(id) !== true && this.peerRemote(id) === undefined,
       reporter: id => this.roleOf(id) === 'member',
       resolve: value => this.resolvePeer(value), assignment: (member, ticket) => this.peerAssignment(member, ticket),
-      workspace: id => d.workspaceOf?.(id), repo: ticket => this.executor.repoOfTicket(ticket),
+      workspace: (id, ticket) => this.executor.workspaceFor(id, ticket), cwd: id => d.workspaceOf?.(id), repo: ticket => this.executor.repoOfTicket(ticket),
       receipt: (ticket, assignment) => this.store.tickets.get(ticket)?.assignments.find(a => a.id === assignment)?.report,
       report: (member, report, ticket, pull) => this.report(member, report, ticket, pull), assign: (ticket, member) => this.assignTicket(ticket, member),
       notify: (member, text) => d.deliverToSession(member, text),

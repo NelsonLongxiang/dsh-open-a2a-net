@@ -17,10 +17,10 @@
  * ran what and where each ticket belongs.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/executor
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 import { waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 
 export interface MemberExecutorDeps {
@@ -143,6 +143,8 @@ export class MemberExecutor implements Executor {
   private readonly resuming = new Set<string>()
   /** The repository each open ticket was accepted for (`owner/name`); a ticket not here runs on any member. */
   private ticketRepos: Record<string, string>
+  /** #983: immutable Host workspace at dispatch, not the member's later cwd; absent old snapshots grant nothing. */
+  private assignmentWorkspaces: Record<string, string>
   /** The member a ticket stays with. `named`: the router chose it, so the ticket waits for it (design D5); otherwise it is where the ticket last ran (D7). */
   private ticketMembers: Record<string, { member: string; named: boolean }>
   /**
@@ -195,6 +197,7 @@ export class MemberExecutor implements Executor {
     this.bindings = stored.bindings
     this.parked = stored.parked
     this.ticketRepos = stored.repos
+    this.assignmentWorkspaces = stored.workspaces ?? {}
     this.ticketMembers = stored.ticketMembers ?? {}
     this.lastMembers = stored.lastMembers ?? {}
     this.prepared = stored.prepared ?? {}
@@ -233,16 +236,19 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-      return { bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos, ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}), lastMembers, ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}), ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}) }
+      return { workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos, ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}), lastMembers, ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}), ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}) }
     } catch { return { bindings: [], parked: [], repos: {} } }
   }
   private save(): void {
+    const scopes = new Set([...this.bindings, ...this.parked].map(b => b.assignmentId + ':' + b.member))
+    this.assignmentWorkspaces = Object.fromEntries(Object.entries(this.assignmentWorkspaces).filter(([key]) => scopes.has(key)))
     // An ended ticket's repository is no longer needed.
     this.ticketRepos = Object.fromEntries(Object.entries(this.ticketRepos).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     this.ticketMembers = Object.fromEntries(Object.entries(this.ticketMembers).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
@@ -251,7 +257,7 @@ export class MemberExecutor implements Executor {
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -260,6 +266,9 @@ export class MemberExecutor implements Executor {
   bindingOf(member: string): Binding | undefined { return this.bindings.find(b => b.member === member) }
   /** A member's hold on one ticket, running or parked: a report names its ticket, so a late turn cannot report on the next one. */
   bindingFor(member: string, ticketId: string): Binding | undefined { return [...this.bindings, ...this.parked].find(b => b.member === member && b.ticketId === ticketId) }
+  /** The original dispatched workspace; old bindings never acquire a scope from a later cwd. */
+  workspaceFor(member: string, ticketId: string): string | undefined { const b = this.bindingFor(member, ticketId); return b ? this.assignmentWorkspaces[b.assignmentId + ':' + b.member] : undefined }
+  private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }
   /** Every binding (for the workbench). */
   list(): readonly Binding[] { return [...this.bindings, ...this.parked] }
   /**
@@ -521,6 +530,7 @@ export class MemberExecutor implements Executor {
           // Reserve the member before any external effect, but do not claim that the card arrived or the assignment started.
           const binding: Binding = { member: candidate, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run, card: 'sending' }
           const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
+          this.captureWorkspace(assignment.id, candidate)
           this.bindings.push(binding)
           this.assigning.set(assignment.id, send)
           try { this.save() } catch (error) { this.assigning.delete(assignment.id); this.bindings = this.bindings.filter(b => b !== binding); throw error }
@@ -558,7 +568,7 @@ export class MemberExecutor implements Executor {
         }
         this.waiting = this.waiting.filter(w => w !== next)
         this.refused.delete(assignment.id)
-        if (bound === undefined) { bound = { member, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run }; this.bindings.push(bound) }
+        if (bound === undefined) { this.captureWorkspace(assignment.id, member); bound = { member, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run }; this.bindings.push(bound) }
         if (this.ticketMembers[ticket.id] === undefined) this.ticketMembers[ticket.id] = { member, named: false }
         delete this.lastMembers[ticket.id]
         this.lastMembers[ticket.id] = member
