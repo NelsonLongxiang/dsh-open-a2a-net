@@ -58,6 +58,12 @@ describe('T8: the envelope', () => {
     const out = decisionCardText('decided', 2, 't', card({ decided: { at: '2026-11-20T01:00:00Z', text: '决定：乙' } }))
     expect(bodyOf((out as { text: string }).text).card).toMatchObject({ decided_at: '2026-11-20T01:00:00Z', decided_option: '乙' })
   })
+  it('mirrors the observer decision as the original router option text', () => {
+    const out = decisionCardText('decided', 2, 't', card({ source: 'router', decided: { at: '2026-11-20T01:00:00Z', text: '决定：乙', option: 1, by: 'observer' }, observerDecision: { reason: 'private fixture' } }))
+    const projected = bodyOf((out as { text: string }).text).card
+    expect(projected).toMatchObject({ proposer_kind: 'router', decided_at: '2026-11-20T01:00:00Z', decided_option: '乙' })
+    expect(JSON.stringify(projected)).not.toContain('private fixture')
+  })
   it('#766 review 1: a decision in words only goes as decided_option null, never an empty string', () => {
     const out = decisionCardText('decided', 2, 't', card({ decided: { at: '2026-11-20T01:00:00Z', text: '说明：只写了话' } }))
     expect(out.ok).toBe(true)
@@ -71,7 +77,8 @@ describe('T8: the envelope', () => {
     expect(c.reason.endsWith('…')).toBe(true)
     expect(c.files[0].name).toHaveLength(200)
     const no = (over: Record<string, unknown>, event: 'created' | 'decided' = 'created') => decisionCardText(event, 1, 't', card(over)).ok
-    expect(no({ options: ['甲', '乙'.repeat(301)], recommended: '甲' })).toBe(false)
+    // #923: an option over the market's limit is cut and sent like a reason, no longer refused (superagent-decision-option-ids.spec.ts).
+    expect(no({ options: ['甲', '乙'.repeat(301)], recommended: '甲' })).toBe(true)
     expect(no({ options: ['甲', ' '], recommended: '甲' })).toBe(false)
     expect(no({ recommended: '丙' })).toBe(false)
     expect(no({ recommended: undefined })).toBe(false)

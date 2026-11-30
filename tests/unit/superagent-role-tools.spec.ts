@@ -11,7 +11,7 @@ const REFLECT = ['lesson_write', 'lesson_none', 'lesson_keep', 'lesson_timeline'
 
 describe('role tool lists', () => {
   it('the team\'s own tools are the router\'s, the member\'s ticket tools and the builder\'s inventory', () => {
-    expect(TEAM_TOOLS).toEqual([...ROUTER_TOOLS.filter(name => !name.startsWith('schedule_') && name !== 'a2a_whoami' && !REFLECT.includes(name) && !name.startsWith('mcp__ygl__') && !['read', 'glob', 'grep', 'skill'].includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', 'superagent_issue_propose', 'superagent_issue_file'])
+    expect(TEAM_TOOLS).toEqual([...ROUTER_TOOLS.filter(name => !name.startsWith('schedule_') && name !== 'a2a_whoami' && !REFLECT.includes(name) && !name.startsWith('mcp__ygl__') && !['read', 'glob', 'grep', 'skill'].includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_team_message', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', 'superagent_issue_propose', 'superagent_issue_file'])
     for (const name of ['a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback']) expect(MEMBER_TOOLS).toContain(name)
   })
 
@@ -250,6 +250,8 @@ describe('the team\'s agent presets: shipped in the bundle layer, required of a 
     const { presetRefusal } = await import('../../src/superagent/host/index.ts')
     const presets: Record<string, string> = { 'session-r': 'superagent-router', 'session-m': 'superagent-member', 'session-s': 'standard' }
     const of = (id: string) => presets[id]
+    expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
+    presets['session-m'] = 'superagent-member-work'
     expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
     expect(presetRefusal('session-s', ['session-m'], of)).toContain('superagent-router')
     expect(presetRefusal('session-r', ['session-s'], of)).toContain('superagent-member')

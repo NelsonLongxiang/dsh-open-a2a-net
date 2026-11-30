@@ -16,7 +16,7 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import { failedReplyRetry, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -24,13 +24,13 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { credentialAccess, redactedPreview, type CredentialKind } from './credential-audit.ts'
+import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
-import { approverCheck, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
+import { approverCheck, fileCardLines, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, withFileRefs, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
 import {legacyOutboundApproval} from './legacy-outbound-approval.ts'
 import { OutboundResults, RESULT_UNAVAILABLE } from './outbound-results.ts'
 import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from './outbound-disclosure.ts'
@@ -40,13 +40,16 @@ import { SettingsHistory } from './settings-history.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { hostAutoDecisionNote } from './auto-decision.ts'
+import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
+import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
 import { searchTeam } from './search.ts'
 import { A2aReceipts, END_RECEIPT_GRACE_MS } from './receipts.ts'
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
@@ -59,6 +62,13 @@ import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
 import { splitTeamRef } from '../../canvas-member.ts'
 
 /** superagent-root-team R7: the rule a child team on this instance gets for its root's requests. */
+function workbenchRequestError(body: string, thread?: string): string | undefined {
+  if (body === '') return 'text is required'
+  if (body.length > 20_000) return 'text is longer than 20000 characters'
+  if (thread !== undefined && !/^wb-[0-9a-f-]{36}$/.test(thread)) return 'thread must be a workbench thread id'
+  return undefined
+}
+
 const ROOT_RULE = 'root-dispatch'
 
 /** A session's name for the market (roster, receipt `by`): without the ` (<id8>)` the host adds for the router's cards; the seat carries the handle. */
@@ -226,13 +236,14 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; recordOnly?: true }> = []
   private readonly credentialCardAt = new Map<string, number>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
   constructor(private readonly d: SuperagentHostDeps) {
     const dir = this.stateDir = d.stateDir ?? join(d.home, 'superagent')
+    this.peerChannels = new PeerChannelBook(join(dir, 'peer-channels.json'))
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
@@ -282,7 +293,12 @@ export class SuperagentHost {
       logger: d.logger, ...(d.runCli !== undefined ? { run: d.runCli } : {}), ...(d.teamSend !== undefined ? { teamSend: d.teamSend } : {}), ...(d.a2aPollSeconds !== undefined ? { pollSeconds: d.a2aPollSeconds } : {}),
     })
     this.roster = new RosterReports({
-      team: () => { const s = this.settings; return s.canvas === undefined ? undefined : { canvas: s.canvas, ...(s.router !== undefined ? { router: s.router } : {}), members: s.members.filter(id => !s.observers.includes(id)), observers: s.observers } },
+      team: () => {
+        const s = this.settings
+        if (s.canvas === undefined) return undefined
+        const teamLabel = d.canvasLabel?.(s.canvas)
+        return { canvas: s.canvas, teamLabel, router: s.router, members: s.members.filter(id => !s.observers.includes(id)), observers: s.observers }
+      },
       remotes: canvas => (d.canvasTeam?.(canvas)?.remote ?? []).map(r => r.ref),
       declares: (ref, capability) => d.memberDeclares?.(ref, capability) === true,
       send: async (ref, text, taskId) => { if (d.rosterSend === undefined) throw new Error('no roster send on this host'); await d.rosterSend(ref, text, taskId) },
@@ -328,7 +344,7 @@ export class SuperagentHost {
     this.settingsHistory = new SettingsHistory(join(dir, 'settings-history.json'))
     // The book prunes decided cards by age: on the host's clock, the one the cards are stamped with (a real clock here would
     // drop a card the host decided "just now" whenever the two disagree, e.g. a host or test with an injected clock).
-    this.decisions = new DecisionBook(join(dir, 'decisions.json'), ticketId => { const ticket = this.store.tickets.get(ticketId); return ticket !== undefined && ticket.ended === undefined }, () => Date.parse(this.now()))
+    this.decisions = new DecisionBook(join(dir, 'decisions.json'), ticketId => { const ticket = this.store.tickets.get(ticketId); return ticket !== undefined && ticket.ended === undefined }, () => Date.parse(this.now()), this.settingsValue.observerDecides?.armedAt !== undefined)
     // T8: the book tells the push when a card is raised, decided or dropped (router and observer cards go to the market).
     this.decisions.onChange = (event, card) => { this.decisionPush?.noted(event, card) }
     this.healthReminders = new HealthReminders(
@@ -355,6 +371,8 @@ export class SuperagentHost {
     this.outboundResults = new OutboundResults({ indexPath: join(dir, 'outbound-results.json'), bodyPath: join(dir, 'outbound-bodies.json'), now: () => Date.parse(this.now()), logger: d.logger })
     this.outbound = new OutboundRequests({ path: join(dir, 'outbound.json'), result: credential => { this.outboundResults.register(credential) }, ask: (address, text, task, sender) => this.a2a.askApproved(address, text, task!, sender!),
       sender: create => create ? this.a2a.ensureIdentity() : Promise.resolve(this.a2a.address ?? ''), approval: record => this.outboundApproval(record),
+      grantFiles: record => this.d.grantFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')) ?? { ok: false, error: 'this host cannot grant files' },
+      revokeFiles: record => this.d.revokeFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')),
       narrowReceipt:(binding,caller,message)=>this.d.narrowRecovery?.receipt(binding,caller,message)===true,
       narrowNote:(ticketId,text)=>{try{const ticket=this.store.tickets.get(ticketId);if(!ticket||ticket.ended)return false;if(!ticket.inputs.some(input=>input.kind==='note'&&input.text===text))this.engine.note(ticketId,text);return true}catch{return false}},
       query: async (record, attempt) => d.outboundOutcome?.({ sender: attempt.sender, task: attempt.task, address: record.address, message: record.approval!.message }) ?? { delivery: 'unknown' }, logger: d.logger, now: () => this.now(),
@@ -542,6 +560,8 @@ export class SuperagentHost {
 
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
   memberIdle(sessionId: string): void { this.memberEvent(sessionId, 'idle') }
+  /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
+  haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
   memberFailed(sessionId: string, error: unknown): void {
     if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error); return }
@@ -982,9 +1002,11 @@ export class SuperagentHost {
   }
 
   /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
-  resolveMember(value: string): string | undefined {
+  resolveMember(value: string): string | undefined { return this.resolveSeat(value, this.pool()) }
+
+  private resolveSeat(value: string, members: readonly string[]): string | undefined {
     const wanted = value.trim().toLowerCase()
-    const matches = this.pool().filter(id => {
+    const matches = members.filter(id => {
       const short = id.replace(/^session-/, '')
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
@@ -1203,7 +1225,7 @@ export class SuperagentHost {
 
   /** Raise a card of the router's or an observer's own (decision cards C2, C8). */
   proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[]): Record<string, unknown> {
-    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
+    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(source === 'router' && by === this.settingsValue.router ? { observerTarget: { kind: 'router-receipt' as const, session: by } } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
     if (out.ok && source === 'observer') { const at = Date.parse(this.now()); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, at); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, at) }
     return out
@@ -1836,14 +1858,25 @@ export class SuperagentHost {
    * @returns what the refusal should add, for the session to read.
    */
   /** Design outbound-requests O1, O2: a team session asks for a message to another team on a ticket; a P0 card decides it. */
-  requestOutbound(session: string, ask: OutboundAsk): Record<string, unknown> {
-    const ticket = typeof ask.ticket_id === 'string' ? this.store.tickets.get(ask.ticket_id.trim()) : undefined
-    const checked = this.outbound.check(session, ask, { role: this.toolRoleOf(session), a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers]),
-      ticket: ticket === undefined ? undefined : { open: !ticket.ended, title: ticket.title, holder: this.executor.list().find(b => b.ticketId === ticket.id)?.member } })
+  async requestOutbound(session: string, ask: OutboundAsk): Promise<Record<string, unknown>> {
+    const check = () => {
+      const ticket = typeof ask.ticket_id === 'string' ? this.store.tickets.get(ask.ticket_id.trim()) : undefined
+      return this.outbound.check(session, ask, { role: this.toolRoleOf(session), a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers]),
+        ticket: ticket === undefined ? undefined : { open: !ticket.ended, title: ticket.title, holder: this.executor.list().find(b => b.ticketId === ticket.id)?.member } })
+    }
+    let checked = check()
     if (!checked.ok) return checked
-    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: ticket!.title } })
-    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session)
-    return out.ok ? { ok: true, card_id: out.id } : out
+    const staged = this.stageCardFiles(session, ask.files)
+    if (!staged.ok) return staged
+    if (CLI_HANDLE_RE.test(checked.address)) {
+      if (!await this.a2a.admitsOutboundCli(checked.address)) return { ok: false, code: 'address', error: 'the CLI handle must have a local canvas link and pass admission' }
+      // Ownership or capacity may have changed while admission was checked.
+      checked = check()
+      if (!checked.ok) return checked
+    }
+    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}${fileCardLines(staged.files)}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), ...(staged.files.length > 0 ? { files: staged.files } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: checked.title, ...(staged.files.length > 0 ? { files: staged.files } : {}) } })
+    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session, staged.files)
+    return out.ok ? { ok: true, card_id: out.id, ...(staged.files.length > 0 ? { files: staged.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 })) } : {}) } : out
   }
 
   /** Validate retained server-owned approval, not recovery-call text or a member's assertion. */
@@ -1858,10 +1891,11 @@ export class SuperagentHost {
       || !Number.isFinite(Date.parse(card.decided.at)) || Date.parse(this.now()) < Date.parse(card.decided.at)
       || Date.parse(this.now()) - Date.parse(card.decided.at) > 30 * 86_400_000
       || payload.ticketId !== record.ticketId || payload.address !== record.address || payload.text !== record.text
+      || JSON.stringify(payload.files?.map(f => f.sha256) ?? []) !== JSON.stringify(record.files?.map(f => f.sha256) ?? [])
       || payload.team === '' || payload.team !== this.settingsValue.canvas) return deny('outbound-approval', '缺少相符且有效的原批准载荷，未恢复发送；旧记录需维护核账。')
     const title = payload.title.length > 80 ? payload.title.slice(0, 80) + '…' : payload.title
     return { ok: true, at: card.decided.at, team: payload.team,
-      message: '[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text }
+      message: withFileRefs('[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text, payload.files) }
   }
 
   async prepareNarrowOutbound(card:string,task:string,receiver:{home:string;key:string;session:string},reconciliation:string):Promise<Record<string,unknown>> {try{return {ok:true,proposal:await this.narrowOutbound.prepare(card,task,receiver,reconciliation)}}catch{return {ok:false,code:'narrow-recovery-refused',error:'原批准、尝试链或精确接收身份无法可靠核验，未发送。'}}}
@@ -1880,6 +1914,486 @@ export class SuperagentHost {
     if (card !== undefined && typeof option === 'string' && inputFor(card, option) !== undefined) return { ok: false, code: 'needs-input', error: 'that option needs the owner to fill something in; only the owner can choose it on the decision page' }
     const checked = approverCheck({ approvers: this.settingsValue.approvers ?? [], role: this.toolRoleOf(session), card, session, reason })
     return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`) : checked
+  }
+
+  private readonly peerChannels: PeerChannelBook
+  private readonly servedPeerGrants = new Map<string, { binding: string; grants: PeerGrantView[] }>()
+
+  private peerTeam(): string | undefined {
+    const canvas = this.settingsValue.canvas
+    return canvas === undefined ? undefined : this.d.peerTeamAddress?.(canvas)
+  }
+
+  private resolvePeer(value: string): string | undefined {
+    return this.resolveSeat(value, [...this.settings.members, ...this.settings.remoteMembers.map(row => row.ref)]
+      .filter(id => this.peerChannels.binding(id) !== undefined))
+  }
+
+  private peerRemote(member: string) {
+    return this.settings.remoteMembers.find(row => row.ref === member && row.platform !== PI_PLATFORM && row.url !== '')
+  }
+
+  private syncPeerBindings(): void {
+    const team = this.peerTeam(), served = this.settingsValue.serves
+    const members = new Map<string, string>()
+    const eligible = (id: string, remote: boolean) => presetRefusal(undefined, [id], this.d.presetOf ?? (() => undefined), remote) === undefined
+    if (team !== undefined) {
+      for (const id of this.settings.members) if (id !== this.settingsValue.router && eligible(id, false)) members.set(id, team)
+      for (const remote of this.settings.remoteMembers) {
+        if (remote.platform !== PI_PLATFORM && remote.url !== '') members.set(remote.ref, JSON.stringify([team, remote.key, remote.url]))
+      }
+    }
+    if (served?.team !== undefined) {
+      for (const id of served.members) if (eligible(id, true)) members.set('served:' + id, JSON.stringify([served.team, served.key, served.url]))
+    }
+    this.peerChannels.syncMembers(members)
+  }
+
+  private peerAssignment(sender: string, ticketId: string): string | undefined {
+    const ticket = this.store.tickets.get(ticketId)
+    if (!ticket || ticket.ended || this.store.loadError !== undefined) return undefined
+    const binding = this.executor.bindingFor(sender, ticketId)
+    return ticket.assignments.find(row => row.id === binding?.assignmentId && row.state === 'running')?.id
+  }
+
+  private peerTargetCurrent(target: PeerChannelTarget): boolean {
+    return !this.settingsValue.paused && this.peerChannels.ready && this.peerTeam() === target.team && this.peerAssignment(target.sender, target.ticketId) === target.assignment &&
+      this.peerChannels.binding(target.sender) === target.senderBinding && this.peerChannels.binding(target.recipient) === target.recipientBinding
+  }
+
+  async proposePeerChannel(sender: string, ticketId: string, to: string, reason: string): Promise<Record<string, unknown>> {
+    if (!reason.trim() || reason.length > 500) return { ok: false, code: 'reason' }
+    if (this.settingsValue.paused) return { ok: false, code: 'paused' }
+    const served = this.settingsValue.serves
+    if (served?.members.includes(sender)) return this.forwardPeerChannel(sender, 'peer-channel-propose', { ticket_id: ticketId, to, reason })
+    this.syncPeerBindings()
+    const recipient = this.resolvePeer(to), team = this.peerTeam(), assignment = this.peerAssignment(sender, ticketId)
+    const senderBinding = this.peerChannels.binding(sender)
+    const recipientBinding = recipient === undefined ? undefined : this.peerChannels.binding(recipient)
+    if (!recipient || recipient === sender || !team || !assignment || !senderBinding || !recipientBinding) return { ok: false, code: 'not-granted' }
+    const remote = this.peerRemote(recipient), remoteSender = this.peerRemote(sender)
+    let senderReceivingBinding: string | undefined
+    if (remoteSender !== undefined) {
+      if (await this.d.peerHostMatches?.(remoteSender.url, remoteSender.key) !== true) return { ok: false, code: 'unavailable' }
+      const answer = await this.postPeerMember(remoteSender, 'peer-channel-binding', team)
+      if (answer.ok !== true || typeof answer.binding !== 'string') return { ok: false, code: 'unavailable' }
+      senderReceivingBinding = answer.binding
+    }
+    let receivingBinding: string | undefined
+    if (remote !== undefined) {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
+      const answer = await this.postPeerMember(remote, 'peer-channel-binding', team)
+      if (answer.ok !== true || typeof answer.binding !== 'string') return { ok: false, code: 'unavailable' }
+      receivingBinding = answer.binding
+    }
+    const target: PeerChannelTarget = { kind: 'peer-channel', team, ticketId, assignment, sender, senderBinding, recipient, recipientBinding,
+      ...(receivingBinding !== undefined ? { receivingBinding } : {}), ...(senderReceivingBinding !== undefined ? { senderReceivingBinding } : {}) }
+    this.syncPeerBindings()
+    if (!this.decisions.observerStorageReady || !this.peerTargetCurrent(target)) return { ok: false, code: 'not-granted' }
+    try {
+      return this.decisions.propose({ source: 'peer-channel', by: sender, at: this.now(), question: this.displayName(sender) + ' 申请与 ' +
+        this.displayName(recipient) + ' 就工单 ' + ticketId + ' 交流七天。', reason: reason.trim(),
+        spec: { level: 'P1', options: [PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE], recommended: PEER_CHANNEL_APPROVE }, observerTarget: target })
+    } catch { return { ok: false, code: 'storage' } }
+  }
+
+  private async postPeerMember(remote: RemoteMember, op: string, team: string, message?: PeerMessage | PeerStatusQuery): Promise<Record<string, unknown>> {
+    try { return await this.d.signedPost?.(remote.url, '/a2a/superagent-member', { op, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), team, ...(message !== undefined ? { message } : {}) }) ?? { ok: false, code: 'unavailable' } }
+    catch { return { ok: false, code: 'unknown' } }
+  }
+
+  private async forwardPeerChannel(sender: string, op: string, report?: unknown): Promise<Record<string, unknown>> {
+    const served = this.settingsValue.serves
+    this.syncPeerBindings()
+    const memberBinding = this.peerChannels.binding('served:' + sender)
+    if (!memberBinding || !served?.members.includes(sender) || !this.d.signedPost || !this.d.handleOf) return { ok: false, code: 'not-granted' }
+    if (await this.d.peerHostMatches?.(served.url, served.key) !== true || this.settingsValue.serves !== served || this.peerChannels.binding('served:' + sender) !== memberBinding) return { ok: false, code: 'unavailable' }
+    try { return await this.d.signedPost(served.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sender), report: { ...peerObject(report), memberBinding } }) }
+    catch { return { ok: false, code: 'unknown' } }
+  }
+
+  private refreshPeerTool(sender: string): void {
+    const remote = this.peerRemote(sender), team = this.peerTeam()
+    if (remote && team) void this.postPeerMember(remote, 'peer-channel-refresh', team)
+    try { this.d.onRolesChanged?.() } catch { /* The next tool sync will read the committed grant. */ }
+  }
+
+  async checkPeerDecision(id: string, option: unknown): Promise<boolean> {
+    const card = this.decisions.get(id)
+    if (card !== undefined && resolveOption(card.options, option) === PEER_CHANNEL_DECLINE) return true
+    const target = this.decisions.get(id)?.observerBinding?.target
+    if (target?.kind !== 'peer-channel') return false
+    this.syncPeerBindings()
+    if (!this.peerTargetCurrent(target)) return false
+    const remoteSender = this.peerRemote(target.sender)
+    if (remoteSender !== undefined) {
+      if (await this.d.peerHostMatches?.(remoteSender.url, remoteSender.key) !== true) return false
+      const sender = await this.postPeerMember(remoteSender, 'peer-channel-binding', target.team)
+      if (sender.ok !== true || typeof sender.binding !== 'string' || sender.binding !== target.senderReceivingBinding) return false
+    }
+    const remote = this.peerRemote(target.recipient)
+    if (remote === undefined) return target.receivingBinding === undefined
+    if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return false
+    const answer = await this.postPeerMember(remote, 'peer-channel-binding', target.team)
+    return answer.ok === true && typeof answer.binding === 'string' && answer.binding === target.receivingBinding
+  }
+
+  private issuePeerGrant(target: PeerChannelTarget, card: StoredCard, by: string, at: string): boolean {
+    this.syncPeerBindings()
+    if (!card.observerBinding || !this.peerTargetCurrent(target)) return false
+    this.peerChannels.approve(target, card.observerBinding.generation, card.id, by, Date.parse(at))
+    this.refreshPeerTool(target.sender)
+    return this.eligiblePeerGrants(target.sender, Date.parse(this.now()), target.senderReceivingBinding).some(row => row.id === card.observerBinding?.generation)
+  }
+
+  private eligiblePeerGrants(sender: string, now: number, memberBinding?: string): PeerGrant[] {
+    this.syncPeerBindings()
+    if (!Number.isFinite(now) || this.settingsValue.paused) return []
+    return this.peerChannels.grants().filter(row => row.sender === sender && row.senderReceivingBinding === memberBinding && !row.revoked && now >= row.approvedAt &&
+      now < row.approvedAt + PEER_CHANNEL_LIFETIME && this.peerTargetCurrent(row))
+  }
+
+  peerGrantViews(sender: string): readonly PeerGrantView[] {
+    const now = Date.parse(this.now())
+    if (!this.settingsValue.serves?.members.includes(sender)) return this.eligiblePeerGrants(sender, now).map(peerGrantView)
+    this.syncPeerBindings()
+    const cached = this.servedPeerGrants.get(sender)
+    return cached !== undefined && cached.binding === this.peerChannels.binding('served:' + sender) ? cached.grants.filter(grant => grant.expiresAt > now) : []
+  }
+
+  async refreshPeerGrants(sender: string): Promise<readonly PeerGrantView[]> {
+    if (!this.settingsValue.serves?.members.includes(sender)) return this.peerGrantViews(sender)
+    this.syncPeerBindings()
+    const binding = this.peerChannels.binding('served:' + sender)
+    if (!binding) return []
+    const answer = await this.forwardPeerChannel(sender, 'peer-channel-list')
+    this.syncPeerBindings()
+    if (binding !== this.peerChannels.binding('served:' + sender)) return []
+    this.servedPeerGrants.set(sender, { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] })
+    this.d.onRolesChanged?.()
+    return this.peerGrantViews(sender)
+  }
+
+  peerChannelAdmin(by: string | undefined, op: unknown, id: unknown, reason?: unknown): Record<string, unknown> {
+    if (by !== undefined && !this.isObserver(by) && (by !== this.settingsValue.router || op !== 'audit')) return { ok: false, code: 'not-authorized' }
+    if (!this.peerChannels.ready) return { ok: false, code: 'storage' }
+    if (op === 'revoke' && typeof id === 'string') {
+      const grant = this.peerChannels.grants().find(row => row.id === id)
+      const explanation = typeof reason === 'string' ? reason.trim() : ''
+      if (explanation.length > 500) return { ok: false, code: 'reason' }
+      try {
+        if (!grant || !this.peerChannels.revoke(id, by ?? 'owner', Date.parse(this.now()), explanation)) return { ok: false, code: 'not-granted' }
+        this.refreshPeerTool(grant.sender)
+        return { ok: true }
+      } catch { return { ok: false, code: 'storage' } }
+    }
+    if (op === 'audit' && typeof id === 'string') {
+      if (!this.store.tickets.get(id)) return { ok: false, code: 'not-yours' }
+      return { ok: true, messages: this.peerChannels.audit(id).map(({ payload, status }) => ({ ...payload, status })) }
+    }
+    return op === 'list' ? { ok: true, grants: this.peerChannels.grants().map(row => ({ ...peerGrantView(row), sender: row.sender, revoked: row.revoked ?? null })) } : { ok: false, code: 'op' }
+  }
+
+  async teamMessage(sender: string, raw: unknown, reconcile = false, memberBinding?: string): Promise<Record<string, unknown>> {
+    if (this.settingsValue.serves?.members.includes(sender)) return this.forwardPeerChannel(sender, reconcile ? 'peer-channel-status' : 'peer-channel-message', raw)
+    const args = peerObject(raw)
+    if (typeof args?.to !== 'string' || !peerMessageId(args.message_id) || (args.ticket_id !== undefined && typeof args.ticket_id !== 'string')) return { ok: false, code: 'arguments' }
+    let now = Date.parse(this.now())
+    this.syncPeerBindings()
+    const owner = 'out:' + sender, id = args.message_id, to = this.resolvePeer(args.to)
+    const prior = this.peerChannels.find(owner, id)
+    if (prior !== undefined && (!this.peerAssignment(sender, prior.payload.ticketId) || prior.payload.recipient !== (to ?? args.to) ||
+      (args.ticket_id !== undefined && prior.payload.ticketId !== args.ticket_id))) return { ok: false, code: 'not-granted' }
+    const active = this.eligiblePeerGrants(sender, now, memberBinding)
+    if (reconcile) {
+      if (!prior) return { ok: false, code: 'not-granted' }
+      const grant = active.find(row => row.id === prior.payload.grantId)
+      if (prior.status === 'unknown' && grant !== undefined) {
+        const remote = this.peerRemote(grant.recipient)
+        if (remote !== undefined) await this.reconcileRemotePeer(grant, remote, owner, id, memberBinding)
+        else {
+          const status = this.d.peerDeliveryStatus?.(grant.recipient, prior.payload, grant.recipientBinding)
+          if (status === 'queued' || status === 'refused') try { this.peerChannels.finish(owner, id, status) } catch { /* unknown */ }
+        }
+      }
+      return { ok: true, status: this.peerChannels.find(owner, id)?.status ?? 'unknown', messageId: id }
+    }
+    const payload = peerPayload(args)
+    if (!payload) return { ok: false, code: 'payload' }
+    if (prior !== undefined) {
+      if (!active.some(row => row.id === prior.payload.grantId)) return { ok: false, code: 'not-granted' }
+      return JSON.stringify(peerPayload(prior.payload)) === JSON.stringify(payload)
+        ? { ok: true, status: prior.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
+    }
+    const matching = active.filter(row => row.recipient === to && (args.ticket_id === undefined || row.ticketId === args.ticket_id))
+    if (new Set(matching.map(row => row.ticketId)).size > 1) return { ok: false, code: 'ticket-required' }
+    const grant = matching.sort((a, b) => b.approvedAt - a.approvedAt)[0]
+    if (!grant) return { ok: false, code: 'not-granted' }
+    const remote = this.peerRemote(grant.recipient)
+    if (remote !== undefined) {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
+      now = Date.parse(this.now())
+      if (!this.eligiblePeerGrants(sender, now, memberBinding).some(row => row.id === grant.id)) return { ok: false, code: 'not-granted' }
+      // Another call may have reserved this id while the remote card was being checked.
+      const concurrent = this.peerChannels.find(owner, id)
+      if (concurrent !== undefined) return concurrent.payload.grantId === grant.id && JSON.stringify(peerPayload(concurrent.payload)) === JSON.stringify(payload)
+        ? { ok: true, status: concurrent.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
+    }
+    if (payload.file !== undefined && (remote !== undefined || this.d.peerSharedFiles?.(sender, grant.recipient) !== true)) return { ok: false, code: 'shared-files-unverified' }
+    const message: PeerMessage = { id, grantId: grant.id, team: grant.team, ticketId: grant.ticketId, sender, recipient: grant.recipient,
+      ...(grant.receivingBinding !== undefined ? { receivingBinding: grant.receivingBinding } : {}), at: now, ...payload }
+    // Authorization and audit commit precede the first queue operation, without an async gap.
+    try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
+    try {
+      let status: PeerMessageStatus
+      if (remote === undefined) status = this.d.deliverPeerMessage?.(grant.recipient, message, grant.recipientBinding) ?? 'refused'
+      else {
+        const answer = await this.postPeerMember(remote, 'peer-channel-message', grant.team, message)
+        status = answer.ok === true && answer.status === 'queued' ? 'queued'
+          : answer.ok === true && answer.status === 'refused' || answer.ok === false &&
+            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage'].includes(String(answer.code)) ? 'refused' : 'unknown'
+      }
+      if (status !== 'unknown') this.peerChannels.finish(owner, id, status)
+    } catch { /* The persisted unknown is reconciled by message id, never resent. */ }
+    return { ok: true, status: this.peerChannels.find(owner, id)?.status ?? 'unknown', messageId: id }
+  }
+
+  private async reconcileRemotePeer(grant: PeerGrant, remote: RemoteMember, owner: string, id: string, memberBinding?: string): Promise<void> {
+    if (grant.receivingBinding === undefined) return
+    const current = (): boolean => this.eligiblePeerGrants(grant.sender, Date.parse(this.now()), memberBinding).some(row => row.id === grant.id) &&
+      this.peerChannels.find(owner, id)?.status === 'unknown'
+    try {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true || !current()) return
+      const query = { id, grantId: grant.id, receivingBinding: grant.receivingBinding, nonce: randomUUID() }
+      const answer = await this.postPeerMember(remote, 'peer-channel-status', grant.team, query)
+      const status = verifyPeerStatus(grant.team, remote.ref.replace(/@[0-9a-f]{8}$/, ''), query, answer, remote.key)
+      if (status !== undefined && current()) this.peerChannels.finish(owner, id, status)
+    } catch { /* An unavailable target or journal leaves the prior outcome unknown. */ }
+  }
+
+  async peerRemoteOperation(op: string, handle: string, key: string, raw: unknown): Promise<Record<string, unknown>> {
+    const member = this.settings.remoteMembers.find(row => row.platform !== PI_PLATFORM && row.key === key && row.ref.replace(/@[0-9a-f]{8}$/, '') === handle)
+    if (!member) return { ok: false, code: 'not-member' }
+    const binding = peerObject(raw)?.memberBinding
+    if (typeof binding !== 'string') return { ok: false, code: 'not-granted' }
+    if (op === 'peer-channel-list') return { ok: true, grants: this.eligiblePeerGrants(member.ref, Date.parse(this.now()), binding).map(peerGrantView) }
+    if (op === 'peer-channel-message' || op === 'peer-channel-status') return this.teamMessage(member.ref, raw, op === 'peer-channel-status', binding)
+    if (op === 'peer-channel-propose') {
+      const args = peerObject(raw)
+      if (typeof args?.ticket_id !== 'string' || typeof args.to !== 'string' || typeof args.reason !== 'string') return { ok: false, code: 'arguments' }
+      return this.proposePeerChannel(member.ref, args.ticket_id, args.to, args.reason)
+    }
+    return { ok: false, code: 'op' }
+  }
+
+  peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown): Record<string, unknown> {
+    const served = this.settingsValue.serves
+    if (!served || served.key !== signerKey || served.team === undefined || served.team !== team) return { ok: false, code: 'not-team' }
+    const local = typeof member === 'string' ? this.d.localSessionOf?.(member) : undefined
+    this.syncPeerBindings()
+    const binding = local === undefined ? undefined : this.peerChannels.binding('served:' + local)
+    if (!local || !binding || !served.members.includes(local)) return { ok: false, code: 'not-member' }
+    if (op === 'peer-channel-binding') return { ok: true, binding }
+    if (op === 'peer-channel-refresh') { void this.refreshPeerGrants(local); return { ok: true } }
+    if (op === 'peer-channel-status') {
+      const query = readPeerStatusQuery(raw)
+      if (query === undefined || query.receivingBinding !== binding) return { ok: false, code: 'not-granted' }
+      const owner = 'in:' + signerKey + ':' + local + ':' + query.grantId
+      const prior = this.peerChannels.find(owner, query.id)
+      if (prior !== undefined && (prior.payload.receivingBinding !== binding || prior.payload.team !== team)) return { ok: false, code: 'not-granted' }
+      if (prior?.status === 'unknown' && this.d.peerDeliveryStatus?.(local, prior.payload, binding) === 'queued') {
+        try { this.peerChannels.finish(owner, query.id, 'queued') } catch { /* unknown */ }
+      }
+      return { ok: true, status: this.peerChannels.find(owner, query.id)?.status ?? 'unknown' }
+    }
+    const message = readPeerMessage(raw)
+    if (!message || message.file !== undefined || message.team !== team || message.receivingBinding !== binding ||
+      message.recipient.replace(/@[0-9a-f]{8}$/, '') !== member) return { ok: false, code: 'not-granted' }
+    const owner = 'in:' + signerKey + ':' + local + ':' + message.grantId
+    const prior = this.peerChannels.find(owner, message.id)
+    if (prior && JSON.stringify(prior.payload) !== JSON.stringify(message)) return { ok: false, code: 'conflict' }
+    if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
+    if (prior) return { ok: true, status: prior.status, replayed: true }
+    try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
+    try {
+      const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'
+      if (status !== 'unknown') this.peerChannels.finish(owner, message.id, status)
+    } catch { /* accepted but unconfirmed remains unknown */ }
+    return { ok: true, status: this.peerChannels.find(owner, message.id)?.status ?? 'unknown' }
+  }
+
+  private observerTargetAvailable(card: StoredCard): boolean {
+    const target = card.observerBinding?.target
+    if (target?.kind === 'peer-channel') { this.syncPeerBindings(); return this.peerTargetCurrent(target) }
+    if (target?.kind === 'router-receipt') return card.source === 'router' && this.settingsValue.router === target.session
+    if (target?.kind === 'credential-ack') return card.source === 'health' && card.by === 'credential:' + target.supervised && card.options[target.optionIndex] === '知道了'
+    if (target?.kind !== 'ticket-answer' || card.source !== 'ticket' || card.ticketId !== target.ticketId) return false
+    const ticket = this.store.tickets.get(target.ticketId)
+    return ticket !== undefined && ticket.ended === undefined && ticket.attention?.id === target.questionVersion
+      && !this.questionGate.held(target.ticketId) && this.executor.memberOfTicket(target.ticketId)?.member === target.member
+      && this.settings.members.includes(target.member)
+  }
+
+  private observerCheck(card: StoredCard, session: string, now: number, recovering = false): string | undefined {
+    if (!this.decisions.observerStorageReady || this.store.loadError !== undefined) return 'storage'
+    const stamps = this.decisions.observerHistory().map(row => Date.parse(row.observerDecision!.at))
+    if (stamps.some(at => !Number.isFinite(at) || at > now)) return 'clock'
+    return observerRefusal(card, { observer: this.isObserver(session), session, paused: this.settingsValue.paused,
+      rule: this.settingsValue.observerDecides, now, used: stamps.filter(at => at > now - OBSERVER_QUOTA_WINDOW_MS).length,
+      pending: true, targetAvailable: this.observerTargetAvailable(card),
+    }, recovering)
+  }
+
+  observerDecisionCards(session: string): Record<string, unknown> {
+    if (!this.isObserver(session)) return { ok: false, code: 'not-observer' }
+    const now = Date.parse(this.now())
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
+    return { ok: true, cards: this.decisions.open().map(card => observerCardView(card, this.observerCheck(card, session, now))) }
+  }
+
+  observerOrApproverDecide(session: string, id: string, generation: unknown, option: unknown, reason: unknown): Record<string, unknown> {
+    const card = this.decisions.get(id)
+    if (!this.isObserver(session) || card?.source === 'outbound') return this.approverDecide(session, id, option, reason)
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
+    if (typeof generation !== 'string' || card?.observerBinding?.generation !== generation) return { ok: false, code: 'stale' }
+    const choice = resolveOption(card.options, option)
+    const index = choice === undefined ? -1 : card.options.indexOf(choice)
+    const recorded = card.observerDecision
+    if (recorded !== undefined) return recorded.session === session && recorded.option === index
+      ? { ok: true, decisionId: recorded.id, state: recorded.state, replayed: true } : { ok: false, code: 'stale' }
+    const words = typeof reason === 'string' ? reason.trim() : ''
+    if (words === '' || [...words].length > 500) return { ok: false, code: 'reason' }
+    if (!observerOptions(card).some(item => item.index === index)) return { ok: false, code: 'choice' }
+    const at = this.now()
+    const why = this.observerCheck(card, session, Date.parse(at))
+    if (why !== undefined) return { ok: false, code: why }
+    const decision: ObserverDecision = { id: 'observer-' + generation, teamId: this.d.decisionTeamId ?? '', cardId: card.id, generation, human: false, session, name: this.displayName(session),
+      at, option: index, reason: words, level: card.level, target: card.observerBinding.target, state: 'pending' }
+    try {
+      if (!this.decisions.commitObserverDecision(card, decision)) return { ok: false, code: 'stale' }
+    } catch { return { ok: false, code: 'storage' } }
+    this.advanceObserverDecision(this.decisions.get(id)!)
+    return { ok: true, decisionId: decision.id, state: this.decisions.get(id)?.observerDecision?.state ?? 'unknown' }
+  }
+
+  private ticketObserverReceipt(decision: ObserverDecision): boolean {
+    const target = decision.target
+    return target.kind === 'ticket-answer' && this.store.tickets.get(target.ticketId)?.inputs.some(input => isObserverAnswerReceipt(input, decision, target.questionVersion)) === true
+  }
+
+  private advanceObserverDecision(card: StoredCard): void {
+    const decision = card.observerDecision
+    if (decision === undefined || (decision.state !== 'pending' && decision.state !== 'attempting')) return
+    try {
+      if (decision.state === 'attempting') {
+        const peerApplied = decision.target.kind === 'peer-channel' && this.peerChannels.grants().some(row => row.id === decision.generation && row.cardId === card.id && row.by === decision.session)
+        this.decisions.updateObserverDecision(card, { ...decision, state: this.ticketObserverReceipt(decision) || peerApplied ? 'applied' : 'unknown' })
+        return
+      }
+      if (decision.teamId !== (this.d.decisionTeamId ?? '') || decision.correction !== undefined || this.observerCheck(card, decision.session, Date.parse(this.now()), true) !== undefined) {
+        this.decisions.updateObserverDecision(card, { ...decision, state: 'failed' })
+        return
+      }
+      if (!this.decisions.updateObserverDecision(card, { ...decision, state: 'attempting' })) return
+      const active = this.decisions.get(card.id)
+      if (active?.observerDecision?.id !== decision.id) return
+      const applied = this.applyObserverDecision(active, decision)
+      if (this.decisions.updateObserverDecision(active, { ...decision, state: applied ? 'applied' : 'failed' }) && applied) this.tellObserverRecipient(decision)
+    } catch { this.d.logger.warn('superagent: observer decision %s requires reconciliation', decision.id) }
+  }
+
+  private applyObserverDecision(card: StoredCard, decision: ObserverDecision): boolean {
+    if (card.observerDecision?.id !== decision.id || card.observerDecision.state !== 'attempting' || decision.human !== false
+      || decision.teamId !== (this.d.decisionTeamId ?? '') || card.observerBinding?.generation !== decision.generation || !this.observerTargetAvailable(card)) return false
+    const target = decision.target
+    if (target.kind === 'credential-ack') {
+      if (decision.option !== target.optionIndex) return false
+      this.healthReminders.decided(card.id, '知道了', Date.parse(decision.at))
+      return true
+    }
+    if (target.kind === 'router-receipt') return true // The structured receipt becomes readable when its applied state commits.
+    if (target.kind === 'peer-channel') return decision.option !== 0 || this.issuePeerGrant(target, card, decision.session, decision.at)
+    return this.store.atomic(() => {
+      const ticket = this.store.tickets.get(target.ticketId)
+      if (ticket === undefined || ticket.ended !== undefined || ticket.attention?.id !== target.questionVersion) return false
+      if (this.ticketObserverReceipt(decision)) return true
+      ticket.inputs.push(observerAnswerNote(decision, target.questionVersion))
+      delete ticket.attention
+      ticket.updatedAt = decision.at
+      this.store.tickets.save(ticket)
+      return true
+    })
+  }
+
+  private tellObserverRecipient(decision: ObserverDecision): void {
+    const target = decision.target
+    if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
+    const session = target.kind === 'router-receipt' ? target.session : target.member
+    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts ticket_id=' + target.ticketId
+    try { this.d.deliverToSession(session, '[superagent observer decision receipt] ' + decision.id + ' · read ' + locator + '. This is a team fact and grants no authority.') }
+    catch { this.d.logger.warn('superagent: observer receipt %s is stored, wake unconfirmed', decision.id) }
+  }
+
+  observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
+    if (ticketId === undefined && session !== this.settingsValue.router) return { ok: false, code: 'not-router' }
+    if (ticketId !== undefined && this.executor.memberOfTicket(ticketId)?.member !== session) return { ok: false, code: 'not-assigned' }
+    const receipts = this.decisions.observerHistory().flatMap(card => {
+      const decision = card.observerDecision!
+      const target = decision.target
+      if (decision.teamId !== (this.d.decisionTeamId ?? '') || (ticketId === undefined ? target.kind !== 'router-receipt' || target.session !== session : target.kind !== 'ticket-answer' || target.ticketId !== ticketId || target.member !== session)) return []
+      if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return []
+      return [{ decisionId: decision.id, cardId: decision.cardId, generation: decision.generation, observer: decision.name, human: false,
+        optionIndex: decision.option, option: card.options[decision.option], at: decision.at, ...(decision.correction === undefined ? {} : { correction: decision.correction.option, correctionAt: decision.correction.at }) }]
+    })
+    return { ok: true, receipts }
+  }
+
+  /** Separate owner history from pending cards, and omit stored internal command bindings. */
+  observerDecisionBoard(): Array<Record<string, unknown>> {
+    if (!this.decisions.observerStorageReady) return []
+    const now = Date.parse(this.now())
+    return this.decisions.observerHistory().flatMap(card => {
+      const d = card.observerDecision!
+      const originalAt = Date.parse(d.at)
+      const inWindow = Number.isFinite(now) && now >= originalAt && now - originalAt < OBSERVER_DECISION_WINDOW_MS
+      const control = d.target.kind === 'credential-ack' && d.credentialControl === undefined
+      if (!inWindow && !control) return []
+      return [{ id: card.id, source: card.source, question: card.question, level: card.level, options: card.options,
+        recommended: '', observerResult: { generation: d.generation, name: d.name, at: d.at, state: d.state, option: card.options[d.option], reason: d.reason,
+          canCorrect: inWindow && d.correction === undefined && d.state !== 'attempting',
+          ...(d.correction === undefined ? {} : { correction: card.options[d.correction.option] }),
+          ...(control ? { controlOptions: card.options.filter(option => option === CREDENTIAL_STOP || option === CREDENTIAL_BLOCK) } : {}),
+        },
+      }]
+    })
+  }
+
+  /** Browser owner only. Recording a correction never invokes the selected action. */
+  ownerObserverDecision(id: string, how: 'observer-correct' | 'credential-control', generation: unknown, option: unknown, reason: unknown): Record<string, unknown> {
+    const card = this.decisions.get(id)
+    const decision = card?.observerDecision
+    if (card === undefined || decision === undefined || typeof generation !== 'string' || decision.generation !== generation) return { ok: false, code: 'stale' }
+    const choice = resolveOption(card.options, option)
+    if (choice === undefined) return { ok: false, code: 'choice' }
+    const index = card.options.indexOf(choice)
+    const at = this.now()
+    try {
+      if (how === 'credential-control') {
+        if (decision.target.kind !== 'credential-ack' || decision.credentialControl !== undefined || !this.observerTargetAvailable(card)
+          || (choice !== CREDENTIAL_STOP && choice !== CREDENTIAL_BLOCK)) return { ok: false, code: 'choice' }
+        if (!this.decisions.updateObserverDecision(card, { ...decision, state: decision.state === 'pending' ? 'failed' : decision.state, credentialControl: { at, option: index } })) return { ok: false, code: 'stale' }
+        return { ok: true, ...this.credentialAction(card.id, decision.target.supervised, card.question, choice) }
+      }
+      const elapsed = Date.parse(at) - Date.parse(decision.at)
+      if (decision.correction !== undefined || decision.state === 'attempting' || !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= OBSERVER_DECISION_WINDOW_MS) return { ok: false, code: 'stale' }
+      if (index === decision.option) return { ok: false, code: 'choice' }
+      const words = typeof reason === 'string' ? reason.trim().slice(0, 500) : ''
+      const corrected = { ...decision, state: decision.state === 'pending' ? 'failed' as const : decision.state, correction: { at, option: index, reason: words } }
+      if (!this.decisions.updateObserverDecision(card, corrected)) return { ok: false, code: 'stale' }
+      // A matching recorded answer can display its correction. No new instruction or ticket is created.
+      return { ok: true, corrected: true }
+    } catch { return { ok: false, code: 'storage', error: '处理结果未确认，请核对原记录。' } }
   }
 
   requestTool(session: string, role: Role, name: string, why?: string): string {
@@ -1906,6 +2420,8 @@ export class SuperagentHost {
   }
 
   /** A file on one of the cards, for the owner to download (C8). */
+  isPeerChannelCard(id: string): boolean { return this.decisions.get(id)?.source === 'peer-channel' }
+
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
   /** The cards waiting for the owner: those raised on their own, and every open question on a ticket. */
@@ -1916,7 +2432,7 @@ export class SuperagentHost {
       if (this.questionGate.held(ticket.id)) return []
       const id = ticketCardId(ticket.id, ticket.attention.question)
       const card = this.decisions.get(id)
-      if (card?.decided !== undefined) return []
+      if (card?.decided !== undefined || card?.ownerDecisionAttempt !== undefined) return []
       // The person's clock (workbench-market 15) starts when the question reached them, not when the member asked.
       const reached = this.questionGate.reachedAt(ticket.id)
       const since = reached !== undefined ? { at: new Date(reached).toISOString() } : {}
@@ -1938,10 +2454,20 @@ export class SuperagentHost {
    * @param note - the owner's words, added to the decision or standing as it.
    * @returns what was filed, or why not.
    */
-  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown): Record<string, unknown> {
+  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
     const card = this.decisionCards().find(row => row.id === id)
+    if (card === undefined && peerOwner && how === 'choose') {
+      const known = this.decisions.get(id), target = known?.observerBinding?.target
+      if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
+        resolveOption(known.options, option) === PEER_CHANNEL_APPROVE) {
+        // Reconcile an interrupted grant write using its original decision and clock.
+        try { return { ok: true, granted: this.issuePeerGrant(target, known, 'owner', known.decided.at), replayed: true } }
+        catch { return { ok: false, code: 'storage' } }
+      }
+    }
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
     if (card === undefined) return this.staleDecision(id)
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
     // The owner's files, staged by the right bar like a request's (C8): reference lines, added below the decision.
     const parsedFiles = decisionFiles(files)
     if (!parsedFiles.ok) return parsedFiles
@@ -1955,9 +2481,11 @@ export class SuperagentHost {
       if (recommendedNeedsInput(card)) return { ok: false, code: 'needs-input', error: 'the recommended option needs you to fill something in: choose it and fill it in' }
       chosen = card.recommended
     } else if (how === 'choose') {
-      if (typeof option === 'string' && card.options.includes(option)) chosen = option
+      // #923: the option by its exact text, its id (o2) or its number (2).
+      const named = resolveOption(card.options, option)
+      if (named !== undefined) chosen = named
       else if (option === undefined || option === null || option === '') { if (words === '') return { ok: false, code: 'choice', error: 'choose an option, or write your decision' }; chosen = '' }
-      else return { ok: false, code: 'choice', error: 'that is not one of the options' }
+      else return { ok: false, code: 'choice', error: `that is not one of the options: give its text, its id (o1..o${String(card.options.length)}) or its number (1..${String(card.options.length)})` }
     } else return { ok: false, code: 'how', error: 'how must be approve or choose' }
     // #888 D3: an option that needs input is chosen only with it (the owner's own free-text decision, no option, stays open).
     const required = chosen === '' ? undefined : inputFor(card, chosen)
@@ -1969,11 +2497,25 @@ export class SuperagentHost {
     // The first line stays exactly 决定：<option>; readers of decided.text depend on it.
     const answer = [...(chosen !== '' ? [`决定：${chosen}`] : []), ...(words !== '' ? [`说明：${words}`] : []), ...attached.map(file => file.ref)].join('\n')
     const withFiles = attached.length > 0 ? { files: attached } : {}
+    // #935 review B1/B2: the option is recorded by its position, so readers never guess it back from the text, where a
+    // note or a words-only decision can look like another option.
+    const optionAt = chosen === '' ? -1 : card.options.indexOf(chosen)
+    const choice = optionAt >= 0 ? { option: optionAt } : {}
     const at = this.now()
     const { title: _title, ...stored } = card
+    if (card.source === 'peer-channel') {
+      if (!peerOwner) return { ok: false, code: 'not-owner' }
+      const target = card.observerBinding?.target
+      if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return { ok: false, code: 'not-granted' }
+      if (optionAt < 0 || attached.length > 0) return { ok: false, code: 'choice' }
+      try {
+        this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
+        return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
+      } catch { return { ok: false, code: 'storage' } }
+    }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
-      this.decisions.decide(card.id, { at, text: answer, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       this.healthReminders.decided(card.id, chosen, Date.parse(at))
       // Owner ruling 2026-11-23 (ticket 4351d67f): on a credential-access card the owner's own choice acts. Only this
       // owner route reaches here; the timeout writes 「知道了」 without it, and an approver may decide outbound cards only.
@@ -1982,14 +2524,14 @@ export class SuperagentHost {
     }
     // Staffing changes (S1a): the team's confirmation of a change; the host's executor carries it out once all agree.
     if (card.source === 'staffing') {
-      this.decisions.decide(card.id, { at, text: answer, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       this.d.staffingDecided?.(card.by, this, chosen === STAFFING_CONFIRM)
       return { ok: true, confirmed: chosen === STAFFING_CONFIRM }
     }
     // Design M12: the owner takes, or not, one request from a sender the bot list does not hold.
     if (card.source === 'sender') {
       if (chosen === '') return { ok: false, code: 'choice', error: 'choose whether to take this request' }
-      this.decisions.decide(card.id, { at, text: answer, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       if (chosen === SENDER_DECLINE) { this.pass(); return { ok: true, taken: false } }
       const trigger = this.store.triggers.get(card.by)
       if (chosen === SENDER_TAKE_LIST && trigger !== undefined && !this.settingsValue.bots.a2a.includes(trigger.actor.id)) {
@@ -2001,7 +2543,7 @@ export class SuperagentHost {
     }
     // Design tool-requests T4: a tool request is applied to the team's grants, not ticketed.
     if (card.source === 'tool') {
-      this.decisions.decide(card.id, { at, text: answer, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       if (chosen.startsWith('批准')) this.grantTool(card.by)
       return { ok: true, granted: chosen.startsWith('批准') }
     }
@@ -2009,19 +2551,30 @@ export class SuperagentHost {
     if (card.source === 'outbound') {
       // Refuse before consuming the decision: re-enabling the Source can then approve this same card.
       if (chosen === OUTBOUND_APPROVE && (!this.settingsValue.sources.a2a || this.settingsValue.paused)) return { ok: false, code: 'a2a-off', error: '团队来源已停用或暂停；原卡仍待批准，没有发出。' }
-      this.decisions.decide(card.id, { at, text: answer, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
       return { ok: true, approved: chosen === OUTBOUND_APPROVE }
     }
+    const requestText = `[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`
+    if (card.ticketId === undefined) {
+      const error = workbenchRequestError(requestText.trim())
+      if (error !== undefined) return { ok: false, code: 'refused', error }
+    }
+    // Owner and Observer both claim the same generation before doing anything outside the book.
+    if (card.observerBinding !== undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
+      try {
+        if (!this.decisions.reserveOwnerDecision(card, at, choice.option)) return this.staleDecision(card.id)
+      } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
+    }
     if (card.ticketId !== undefined) {
-      const out = this.answer(card.ticketId, answer)
+      const out = this.attachAnswer(card.ticketId, answer)
       if (!out.ok) return out
-      this.decisions.decide(card.id, { at, text: answer, triggerId: out.triggerId, ...withFiles }, stored)
+      this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
     }
-    const filed = this.request(`[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`)
+    const filed = this.request(requestText)
     if (!filed.ok) return { ok: false, code: 'refused', error: filed.error }
-    this.decisions.decide(card.id, { at, text: answer, triggerId: filed.triggerId, ...withFiles }, stored)
+    this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
     return { ok: true, trigger_id: filed.triggerId, thread: filed.thread }
   }
 
@@ -2043,6 +2596,8 @@ export class SuperagentHost {
       const first = known.decided.text.split('\n')[0] ?? ''
       now = { decided: { at: known.decided.at, by, text: first } }
       where = `it was decided at ${known.decided.at}${by === 'owner' ? '' : ` by the ${by}`}: ${first}`
+    } else if (known?.ownerDecisionAttempt !== undefined) {
+      where = 'the Owner decision is in progress or needs reconciliation'
     } else if (ticketId !== undefined) {
       const ticket = this.store.tickets.get(ticketId)
       const stage = ticket === undefined ? { stage: 'gone' } : ticket.ended !== undefined ? { stage: 'ended', outcome: ticket.ended.outcome } : { stage: this.ticket(ticketId)?.stage ?? null }
@@ -2149,6 +2704,7 @@ export class SuperagentHost {
    * ticket gets a new one on another member (owner ruling Q2: stop and requeue), and the member is told to stop.
    */
   poolChanged(): void {
+    this.syncPeerBindings()
     // v5 acceptance F3: with no canvas bound (or the bound one gone) the pool reads empty; that is not the owner taking
     // members away — running work stays where it is until a canvas is bound again.
     if (!this.teamBound()) {
@@ -2200,6 +2756,7 @@ export class SuperagentHost {
     const stored: TeamSettings = { ...next, members: [], remoteMembers: [] }
     try { writeFileSync(temporary, JSON.stringify(stored), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.settingsPath) } finally { rmSync(temporary, { force: true }) }
     this.settingsValue = stored
+    this.syncPeerBindings()
     try { this.d.onRolesChanged?.() } catch (error) { this.d.logger.warn('superagent: role change not applied: %s', String(error)) }
   }
 
@@ -2221,7 +2778,7 @@ export class SuperagentHost {
     let ticket: Ticket
     try { ticket = this.engine.report(binding.ticketId, report) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
     const stage = ticket.ended ? { stage: 'ended', outcome: ticket.ended.outcome } : ticketStage(ticket)
-    if (decision !== undefined && typeof report.question === 'string') this.decisions.forTicket({ ticketId: ticket.id, by: member, question: report.question, spec: { level: decision.level, options: decision.options, recommended: decision.recommended, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) }, at: this.now(), ...(decision.files !== undefined ? { files: decision.files } : {}) })
+    if (decision !== undefined && typeof report.question === 'string') this.decisions.forTicket({ ticketId: ticket.id, by: member, question: report.question, questionVersion: ticket.attention?.id, newQuestion: current?.attention?.id !== ticket.attention?.id, spec: { level: decision.level, options: decision.options, recommended: decision.recommended, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) }, at: this.now(), ...(decision.files !== undefined ? { files: decision.files } : {}) })
     // R7b: a new question for a person goes to the observer first; the person path waits while it holds it.
     const asks = typeof report.question === 'string' && report.question.trim() !== '' && ticket.attention !== undefined && ticket.ended === undefined
     const route = asks ? this.questionGate.ask(ticket.id, member, ticket.title, ticket.attention!.question, Date.parse(this.now())) : 'person'
@@ -2398,6 +2955,7 @@ export class SuperagentHost {
 
   pass(): void {
     if (this.store.loadError !== undefined) return
+    for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
     try{this.outbound.flushNarrowNotes()}catch{this.d.logger.warn('superagent: original recovery result note remains pending')}
     try { this.outbound.flushOutboundNotes() } catch (error) { this.d.logger.warn('superagent: outbound answer notes remain owed: %s', String(error)) }
     try { this.readMcpTools() } catch (error) { this.d.logger.warn('superagent: team MCP check failed: %s', String(error)) }
@@ -2473,28 +3031,34 @@ export class SuperagentHost {
   /**
    * The credential-access audit (local market trial, 2026-11-11): a team session's tool call that touches credential
    * files, an Authorization header or another session's files is recorded — the kinds, the tool, a redacted preview,
-   * never what was read — and the owner gets a P1 card, at most one per session and kind every 10 minutes. It does not
-   * block: a team session's sandbox limits writes, not reads, and the boundary is the owner's to set.
+   * never what was read. #895 (owner ruling 2026-11-26): only a call that really reads, sends or copies a protected file,
+   * makes a request with an Authorization or x-api-key header, or reads another session's credential files also gives the
+   * owner a P1 card, at most one per session and kind every 10 minutes; a name that only appears in a search term, a
+   * description or a body is recorded and nothing more. It does not block: a team session's sandbox limits writes, not
+   * reads, and the boundary is the owner's to set.
+   * @returns the kinds recorded, whether or not a card was raised.
    */
   auditCall(session: string, role: string, tool: string, args: unknown): CredentialKind[] {
-    const kinds = credentialAccess(args)
+    const { kinds, card: cardKinds } = credentialVerdict(tool, args)
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
     const preview = redactedPreview(args)
-    const key = `${session}|${kinds.join(',')}`
+    const key = `${session}|${cardKinds.join(',')}`
     const last = this.credentialCardAt.get(key)
     let card: string | undefined
-    if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) {
+    if (cardKinds.length > 0 && (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS)) {
       this.credentialCardAt.set(key, nowMs)
       const who = this.displayName(session)
-      const what = kinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
+      const what = cardKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
       const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用触及${what}（${at}）`, reason: `宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+        observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
       if (out.ok) card = out.id
     }
-    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}) })
+    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
-    this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, kinds.join(','))
+    if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
+    else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
     return kinds
   }
 
@@ -2606,7 +3170,15 @@ export class SuperagentHost {
       // Levels are only ever P2 or P3 (parseSettings), so P0 and P1 never pass; a card already recorded is refused by the record.
       if (!(rule.sources as readonly string[]).includes(card.source) || !(rule.levels as readonly string[]).includes(card.level)) continue
       if (card.recommended === '' || !card.options.includes(card.recommended) || needsInput(card)) continue
-      if (nowMs - Math.max(Date.parse(card.at), armedMs) < rule.afterMinutes * 60_000) continue
+      // A ticket card waits from the moment its question reached the person (the gate's clock) or when it was raised, whichever
+      // is later, and only while the ticket still waits on exactly this question and not on a person (blocked or failed).
+      let since = Date.parse(card.at)
+      if (card.source === 'ticket') {
+        const live = this.autoTicketTarget(card)
+        if (live === undefined) continue
+        since = Math.max(since, live.reachedMs)
+      }
+      if (nowMs - Math.max(since, armedMs) < rule.afterMinutes * 60_000) continue
       if (!this.decisions.autoApproveRecord(card.id, at, rule.afterMinutes, `auto-${randomUUID()}`)) continue
       this.decisions.autoApproveDecide(card.id)
       const done = this.decisions.get(card.id)
@@ -2618,8 +3190,42 @@ export class SuperagentHost {
     return taken
   }
 
+  /** #888 D5 phase two: the open ticket a ticket card still belongs to, when its question is the one the card asks and no person is waited on. */
+  private autoTicketTarget(card: StoredCard): { ticket: Ticket; reachedMs: number } | undefined {
+    if (card.source !== 'ticket' || card.ticketId === undefined) return undefined
+    const ticket = this.store.tickets.get(card.ticketId)
+    if (ticket === undefined || ticket.ended !== undefined || ticket.attention === undefined || waitsForPerson(ticket)) return undefined
+    if (ticketCardId(ticket.id, ticket.attention.question) !== card.id || this.questionGate.held(ticket.id)) return undefined
+    return { ticket, reachedMs: this.questionGate.reachedAt(ticket.id) ?? 0 }
+  }
+
+  /**
+   * #888 D5 phase two: the decision reaches the ticket as a host note, written together with clearing its question, and only
+   * then is the delivery marked done. The note carries the delivery id, so a restart in between finds it and does not write a
+   * second one; a ticket that no longer waits on this question gets nothing.
+   */
+  private applyAutoTicket(card: StoredCard): void {
+    const auto = card.autoApproved
+    if (auto === undefined || auto.deliveredAt !== undefined || card.ticketId === undefined) return
+    try {
+      this.store.atomic(() => {
+        const ticket = this.store.tickets.get(card.ticketId!)
+        if (ticket === undefined || ticket.inputs.some(input => input.id === auto.deliveryId)) return
+        if (ticket.ended !== undefined || ticket.attention === undefined || ticketCardId(ticket.id, ticket.attention.question) !== card.id) return
+        const at = this.now()
+        ticket.inputs.push(hostAutoDecisionNote(auto.deliveryId, card.id, card.recommended, auto.minutes, at))
+        delete ticket.attention
+        ticket.updatedAt = at
+        this.store.tickets.save(ticket)
+      })
+    } catch (error) { this.d.logger.warn('superagent: automatic decision %s not written to its ticket yet: %s', card.id, String(error)); return }
+    this.decisions.autoApproveDelivered(card.id, this.now())
+    this.pass()
+  }
+
   /** #888 D5: the host note to the proposer; marked delivered only once it reached the session. */
   private tellAutoApproved(card: StoredCard): void {
+    if (card.source === 'ticket') { this.applyAutoTicket(card); return }
     const auto = card.autoApproved
     if (auto === undefined || auto.deliveredAt !== undefined) return
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
@@ -2720,8 +3326,12 @@ export class SuperagentHost {
     const routerChanged = parsed.settings.router !== this.settingsValue.router
     // #888 D5 B-D5-2: the host stamps when automatic approval took effect; turning it on or widening it restamps.
     const armed = armAutoApprove(this.settingsValue.autoApprove, parsed.settings.autoApprove, this.now())
-    const { autoApprove: _requested, ...withoutAuto } = parsed.settings
-    parsed.settings = { ...withoutAuto, ...(armed !== undefined ? { autoApprove: armed } : {}) } as typeof parsed.settings
+    const observerDecides = armObserverDecisionRule(this.settingsValue.observerDecides, parsed.settings.observerDecides, this.now())
+    if (observerDecides !== undefined && this.settingsValue.observerDecides?.armedAt === undefined) {
+      try { this.decisions.initializeObserverHistory() } catch { return { ok: false, error: 'observer decision history is unavailable' } }
+    }
+    const { autoApprove: _requested, observerDecides: _observer, ...withoutRules } = parsed.settings
+    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}) }
     this.writeSettings(parsed.settings)
     // #671: the staffing executor writes its own history line for each rule set it changes, so a write it makes is not also
     // recorded as the owner's edit (that moved the revision twice and left a line for an edit nobody made).
@@ -2751,18 +3361,42 @@ export class SuperagentHost {
    * The owner answers a question on a ticket that did not start in the workbench: its requester is an agent, so nobody else
    * can (definition 找人: a question reaches a person). The answer is the owner's message on a new workbench Thread, routed
    * straight to the ticket as the router's attach does.
+   *
+   * #929 gap 1: a question that is a card with options names its card (`card`, `options`) when it needs input, and `option`
+   * answers it by the option's text, id (o2) or number (2) with the text as its words, exactly as deciding the card does; a
+   * ticket with no open question takes the owner's note for its holder instead of a refusal.
+   * @param option - an option of the ticket's question card, when the answer picks one.
    */
-  answer(ticketId: string, text: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
+  answer(ticketId: string, text: string, option?: string): Record<string, unknown> {
     const body = text.trim()
-    if (body === '' || body.length > 20_000) return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
+    if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
+    if (body === '' && (option === undefined || option === '')) return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'no open ticket has that id' }
-    if (ticket.attention === undefined) return { ok: false, code: 'no-question', error: 'that ticket has no open question' }
-    // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
+    if (ticket.attention === undefined) {
+      if (option !== undefined && option !== '') return { ok: false, code: 'no-question', error: 'that ticket has no open question, so there is no option to answer; send the text alone to leave the holder a note' }
+      // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
+      try { this.engine.note(ticketId, `[属主留言] ${body}`) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      this.pass()
+      return { ok: true, noted: true, ticketId }
+    }
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
-    if (card !== undefined && card.decided === undefined && needsInput(card)) return { ok: false, code: 'needs-input', error: '这个问题有需要填写的选项，请到决策页作答' }
+    const open = card !== undefined && card.decided === undefined ? card : undefined
+    if (option !== undefined && option !== '') {
+      if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
+      return { ...this.decide(open.id, 'choose', option, body === '' ? undefined : body), card: open.id }
+    }
+    // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
+    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
+    return this.attachAnswer(ticketId, body)
+  }
+
+  /**
+   * The owner's words as a message on a new workbench Thread, attached to the ticket in one step so the router never gets it
+   * as a candidate. #929: deciding the ticket's question card calls this, not `answer`, which refuses an unfilled card.
+   */
+  private attachAnswer(ticketId: string, body: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
     const trigger = this.workbenchTrigger(body)
-    // Received and attached in one step, so the router never gets it as a candidate.
     try { this.engine.receive(trigger); this.engine.attach(ticketId, trigger.id) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
     this.pass()
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id }
@@ -2771,15 +3405,38 @@ export class SuperagentHost {
   /** The workbench Source: the owner's message, as one Trigger on a new Thread or on the Thread it continues. */
   request(text: string, thread?: string, via?: WorkbenchVia): { ok: true; result: ReceiveResult; triggerId: string; thread: string } | { ok: false; error: string } {
     const body = text.trim()
-    if (body === '') return { ok: false, error: 'text is required' }
-    if (body.length > 20_000) return { ok: false, error: 'text is longer than 20000 characters' }
-    if (thread !== undefined && !/^wb-[0-9a-f-]{36}$/.test(thread)) return { ok: false, error: 'thread must be a workbench thread id' }
+    const error = workbenchRequestError(body, thread)
+    if (error !== undefined) return { ok: false, error }
     const trigger = this.workbenchTrigger(body, thread, via)
     try {
       const result = this.engine.receive(trigger)
       this.pass()
       return { ok: true, result, triggerId: trigger.id, thread: trigger.threads[0]!.id }
     } catch (error) { return { ok: false, error: String(error) } }
+  }
+
+  /**
+   * #929 gap 2: where a request went. `request` hands back a trigger id and a thread and nothing about what became of it; this
+   * answers from the store: the tickets that message started or reached, each with its stage and what it last reported, or that
+   * the router has not judged it yet, that the Source's scope filter turned it away, or that it was judged and no ticket came of it. Read only: it changes nothing and says
+   * nothing a team state read would not (a report summary is cut to 500 characters).
+   * @param triggerId - the id `request` returned (wb-…).
+   * @returns the request's standing, or a refusal when the id is not a workbench trigger or no request has it.
+   */
+  requestStatus(triggerId: string): Record<string, unknown> {
+    if (!/^wb-[0-9a-f-]{36}$/.test(triggerId)) return { ok: false, code: 'trigger', error: 'trigger must be the id a request returned (wb-…)' }
+    if (this.store.triggers.get(triggerId) === undefined) return { ok: false, code: 'unknown', error: 'no request on this team has that trigger id' }
+    const disposition = this.store.triggers.disposition(triggerId)
+    const tickets = this.store.tickets.list()
+      .filter(ticket => ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
+      .map(ticket => {
+        const report = ticket.assignments.findLast(assignment => assignment.report)?.report
+        const stage = ticket.ended ? { stage: 'ended', outcome: ticket.ended.outcome } : ticketStage(ticket)
+        return { id: ticket.id, title: ticket.title, stage, ...(report !== undefined ? { report: { state: report.state, summary: clip(report.summary, 500), at: report.at } } : {}), ...(ticket.attention !== undefined && ticket.ended === undefined ? { asking: true } : {}) }
+      })
+    // ticketed: it started or reached a ticket; filtered: the Source's scope filter turned it away; no-ticket: the router decided and no ticket came of it; pending: nobody has decided yet
+    const status = tickets.length > 0 ? 'ticketed' : disposition?.filtered !== undefined ? 'filtered' : disposition?.decisionId !== undefined ? 'no-ticket' : 'pending'
+    return { ok: true, triggerId, status, tickets }
   }
 
   private workbenchTrigger(body: string, thread?: string, via?: WorkbenchVia): Trigger {
