@@ -59,6 +59,15 @@ describe('the health banner', () => {
     expect(screen.getByText(/ops：Router session a0000000/)).toBeTruthy()
     expect(screen.getByText(/docs：Ticket “写文档” has had no activity for 75 minutes/)).toBeTruthy()
   })
+  it('shows unresolved extraTools missing MCP server and missing tool health rows (#920)', async () => {
+    serve([
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'workbench-market', reason: 'mcp-server-missing', detail: 'mcp__workbench-market__dataset_list' },
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'ghost_tool', reason: 'tool-not-registered', detail: '宿主未注册该工具' },
+    ])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：extraTools references unconfigured MCP server workbench-market/)).toBeTruthy()
+    expect(screen.getByText(/ops：extraTools entry ghost_tool is not registered/)).toBeTruthy()
+  })
   it('says a router\'s turn failed, and why', async () => {
     serve([{ code: 'router-turn-failed', team: 'ops', session: 'session-a0000000aaaa', detail: 'GoUsageLimitError: usage limit reached' }])
     render(<TeamHealthBanner t={t} />)

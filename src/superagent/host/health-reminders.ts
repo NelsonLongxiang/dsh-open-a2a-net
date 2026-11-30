@@ -95,6 +95,11 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'router-turn-failed' ? `总工会话 ${whoOf(problem)} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`
+  : problem.code === 'extra-tool-unresolved' ? (
+    problem.reason === 'mcp-server-missing' ? `extraTools 引用了未配置的 MCP 服务器 ${problem.title ?? ''}（${problem.detail ?? ''}）；请在本机 DSH MCP 配置（cordis.yml / MCP 连接器）添加该服务器，或改用已注册的公开工具名`
+    : problem.reason === 'team-mcp-server-missing' ? `extraTools 引用了未配置的团队 MCP 服务器 ${(problem.title ?? '').replace(/^team:/, '')}（${problem.detail ?? ''}）；请在团队设置的 mcp 列表添加该服务器，或改用已注册的公开工具名`
+    : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
+  )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
   : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`

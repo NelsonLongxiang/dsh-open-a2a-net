@@ -54,6 +54,9 @@ export type A2aNetKey =
   | 'team.healthRouterFailed'
   | 'team.healthMcpNoSeat'
   | 'team.healthMcpUnavailable'
+  | 'team.healthExtraToolMissingServer'
+  | 'team.healthExtraToolMissingTeamServer'
+  | 'team.healthExtraToolNotRegistered'
   | 'team.healthMember'
   | 'team.healthQuiet'
   | 'team.healthQueued'
@@ -136,6 +139,9 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthMcpNoSeat': '团队 MCP 服务器 {server} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌',
   'team.healthMcpUnavailable': '团队 MCP 服务器 {server} 换不到席位令牌，成员对它的调用会失败（详情见团队页健康）',
+  'team.healthExtraToolMissingServer': 'extraTools 引用了未配置的 MCP 服务器 {server}（{detail}）；请在本机 DSH MCP 配置添加该服务器或改用已注册的工具名',
+  'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
+  'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
   'team.healthMember': '成员会话 {session} 没有加载，工单派不给它，打开这个会话即可',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
@@ -231,6 +237,9 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthMcpNoSeat': 'Team MCP server {server} is not usable yet: no team member has a seat id, and the market issues tokens only to seats in the roster',
   'team.healthMcpUnavailable': 'Team MCP server {server}: no seat token can be had, so members\' calls to it fail (details in the team health)',
+  'team.healthExtraToolMissingServer': 'extraTools references unconfigured MCP server {server} ({detail}); configure it in the host DSH MCP settings or use a registered public tool name',
+  'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
+  'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',
   'team.healthMember': 'Member session {session} is not loaded, so tickets cannot reach it. Open that session',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',

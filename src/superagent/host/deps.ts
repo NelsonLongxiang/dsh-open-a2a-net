@@ -55,6 +55,10 @@ export interface SuperagentHostDeps {
   readonly seatTokenFetch?: import('./seat-token.ts').SeatTokenFetch
   /** superagent-team-mcp: a team's MCP tools changed; the plugin registers the tools members may call again. */
   readonly mcpToolsChanged?: () => void
+  /** #920: all public tool names currently registered on this host, or undefined when no tool registry is present. */
+  readonly registeredTools?: () => readonly string[] | undefined
+  /** #920: the tool names visible in one loaded session's scope, or undefined when unloaded or unavailable. */
+  readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
