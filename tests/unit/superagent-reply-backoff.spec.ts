@@ -142,4 +142,105 @@ describe('#918 pending reply retries', () => {
     f.setClock(T0-3600000);await f.flush();expect(f.sends()).toHaveLength(1)
     f.setClock(T0+30000);await f.flush();expect(f.sends()).toHaveLength(2)
   })
+  it('review P2: an in-flight backward wall-clock jump keeps retry valid and delivers once clock and transport recover', async () => {
+    const f = await fixture(); f.queue('in-flight-rollback')
+    let fail!: () => void
+    const pending = new Promise<never>((_, reject) => { fail = () => reject(new Error('synthetic transient failure')) })
+    const savedSend = (f.host as any).a2a.send.bind((f.host as any).a2a)
+    ;(f.host as any).a2a.send = async () => pending
+    f.host.pass()
+    // Clock steps backward by 1s while the send is still in flight.
+    f.setClock(T0 - 1000)
+    fail()
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+    const rowAfter = f.host.store.messages.get('in-flight-rollback')
+    expect(rowAfter?.status).toBe('pending')
+    expect(validReplyRetry(rowAfter?.retry)).toBe(true)
+    expect(rowAfter?.retry?.firstFailedAt).toBe(new Date(T0).toISOString())
+    expect(rowAfter?.retry?.lastFailedAt).toBe(new Date(T0).toISOString())
+    expect(rowAfter?.retry?.nextAt).toBe(new Date(T0 + 30000).toISOString())
+    expect(f.host.state().replyRetries).toEqual([expect.objectContaining({ id: 'in-flight-rollback', valid: true })])
+    // Restore transport: still held during cooldown, then delivers once clock advances past cooldown.
+    ;(f.host as any).a2a.send = savedSend
+    f.recover()
+    f.setClock(T0 + 10000); await f.flush()
+    expect(f.sends()).toHaveLength(0)
+    expect(f.host.store.messages.get('in-flight-rollback')?.status).toBe('pending')
+    f.setClock(T0 + 60000); await f.flush()
+    expect(f.sends()).toHaveLength(1)
+    expect(f.host.store.messages.get('in-flight-rollback')?.status).toBe('sent')
+    expect(f.host.store.messages.get('in-flight-rollback')?.retry).toBeUndefined()
+  })
+  it('review P2: an in-flight backward wall-clock jump survives host restart, enforces cooldown, and recovers', async () => {
+    const f = await fixture(); f.queue('in-flight-restart')
+    let fail!: () => void
+    const pending = new Promise<never>((_, reject) => { fail = () => reject(new Error('synthetic transient failure')) })
+    ;(f.host as any).a2a.send = async () => pending
+    f.host.pass()
+    f.setClock(T0 - 5000)
+    fail()
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+    expect(validReplyRetry(f.host.store.messages.get('in-flight-restart')?.retry)).toBe(true)
+    await f.host.stop()
+
+    // Restart still inside the 30s cooldown: must not send early.
+    const g = await fixture(f.home, T0 + 10000)
+    g.recover()
+    await g.flush()
+    expect(g.sends()).toHaveLength(0)
+    expect(g.host.store.messages.get('in-flight-restart')?.status).toBe('pending')
+
+    // Advance past cooldown: delivers the original message cleanly.
+    g.setClock(T0 + 30000)
+    await g.flush()
+    expect(g.sends()).toHaveLength(1)
+    expect(g.host.store.messages.get('in-flight-restart')?.status).toBe('sent')
+  })
+  it('review P2: preserves 24h termination after in-flight rollback and keeps refusing persisted corrupted time ordering', async () => {
+    const f = await fixture(); f.queue('in-flight-24h')
+    let fail!: () => void
+    const pending = new Promise<never>((_, reject) => { fail = () => reject(new Error('synthetic transient failure')) })
+    const savedSend = (f.host as any).a2a.send.bind((f.host as any).a2a)
+    ;(f.host as any).a2a.send = async () => pending
+    f.host.pass()
+    f.setClock(T0 - 2000)
+    fail()
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+    expect(validReplyRetry(f.host.store.messages.get('in-flight-24h')?.retry)).toBe(true)
+
+    // Still drops after 24h on another failed attempt.
+    ;(f.host as any).a2a.send = savedSend
+    f.setClock(T0 + 24 * 3600000)
+    await f.flush()
+    expect(f.host.store.messages.get('in-flight-24h')?.status).toBe('dropped')
+    expect(f.host.store.messages.get('in-flight-24h')?.reason).toBe('reply-unsent-24h')
+
+    // Pre-existing corrupted record (lastFailedAt < firstFailedAt) is STILL conservatively refused.
+    f.queue('corrupt-order')
+    f.host.store.atomic(() => {
+      const row = f.host.store.messages.get('corrupt-order')!
+      f.host.store.messages.save({
+        ...row,
+        retry: {
+          failures: 1,
+          firstFailedAt: new Date(T0).toISOString(),
+          lastFailedAt: new Date(T0 - 1000).toISOString(),
+          nextAt: new Date(T0 + 29000).toISOString(),
+        },
+      })
+    })
+    f.recover()
+    f.setClock(T0 + 60000)
+    await f.flush()
+    expect(f.host.store.messages.get('corrupt-order')?.status).toBe('pending')
+    expect(f.host.state().replyRetries).toEqual([expect.objectContaining({ id: 'corrupt-order', valid: false })])
+  })
+  it('review P2: failedReplyRetry clamps backward timestamps to keep persisted retry valid', () => {
+    const first = failedReplyRetry(undefined, T0)
+    const backward = failedReplyRetry(first, T0 - 5000)
+    expect(validReplyRetry(backward)).toBe(true)
+    expect(backward.firstFailedAt).toBe(new Date(T0).toISOString())
+    expect(backward.lastFailedAt).toBe(new Date(T0).toISOString())
+    expect(backward.nextAt).toBe(new Date(T0 + 60000).toISOString())
+  })
 })
