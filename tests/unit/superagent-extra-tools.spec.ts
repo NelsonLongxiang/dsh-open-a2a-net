@@ -1,5 +1,6 @@
 import { rmSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
+import { cliEnv } from '../mesh/harness.ts'
 import { createServer } from 'node:http'
 import { execFile } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -291,7 +292,7 @@ describe('#920 CLI a2a-net user state --team output', () => {
     const homeDir = dir()
     const base = `http://127.0.0.1:${addr.port}`
     writeFileSync(join(homeDir, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_testtoken1234567890' } } }))
-    const env = { ...process.env, A2A_CLI_HOME: homeDir }
+    const env = cliEnv(homeDir)
     try {
       const plain = await execFileAsync(process.execPath, [CLI, 'user', 'state', '--team', 'ops', '--home', `http://127.0.0.1:${addr.port}`], { env })
       expect(plain.stdout).toContain('t1  working  供数任务')
