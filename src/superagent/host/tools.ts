@@ -36,7 +36,7 @@ const refusal = (host: SuperagentHost, error: unknown, ids: { trigger?: string; 
 
 interface RouteItem {
   trigger_id?: unknown; kind?: unknown; title?: unknown; scope?: unknown; reason?: unknown; acknowledgement?: unknown
-  ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown
+  ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown; delivery_from?: unknown
 }
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
 
@@ -45,6 +45,8 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
   const triggerId = str(item.trigger_id)
   const kind = str(item.kind)
   if (triggerId === undefined) return { ok: false, code: 'missing', error: 'trigger_id is required' }
+  const deliveryFrom = str(item.delivery_from)
+  if (item.delivery_from !== undefined && (kind !== 'accept' || deliveryFrom === undefined)) return { ok: false, code: 'file-delivery-arguments' }
   host.routerDecided()
   try {
     if (kind === 'attach') {
@@ -63,6 +65,8 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const named = kind === 'accept' ? host.named.namedIn(candidate?.triggers.map(t => t.id) ?? [triggerId]) : undefined
     const memberName = named === undefined ? str(item.member) : undefined
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
+    const deliveryReceiver = member ?? named
+    if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-recipient' }
     let outcome: Outcome
     if (kind === 'accept' && candidate?.strength === 'inferred' && host.settings.acceptMode !== 'auto') {
       // Upstream accept mode `observe`: a positive assessment of an inferred candidate is recorded as an ignore that says
@@ -101,6 +105,7 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const memberExcluded = decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && host.excludedFrom(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && !memberExcluded) host.executor.setMember(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && named !== undefined) host.named.accepted(decision.ticketId, named)
+    if (decision.kind === 'accept' && decision.ticketId !== undefined && deliveryFrom !== undefined && (memberExcluded || deliveryReceiver === undefined || !host.ticketFileHost.linkAccepted(decision.ticketId, deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-link-write', ticket_id: decision.ticketId, assignmentCommitted: true, error: 'the request was accepted; its artifact link failed, so do not retry acceptance or imply a new file grant' }
     return { ok: true, trigger_id: triggerId, kind, decision_id: decision.id, decision: decision.kind, ...(decision.ticketId !== undefined ? { ticket_id: decision.ticketId } : {}), ...(repoSet ? { repo: repo! } : {}), ...(memberExcluded ? { member_refused: { code: 'excluded', error: `${memberName!} is excluded from this ticket: the owner took this work off it on a credential-access card; it goes to another member` } } : {}), reason: json(decision.reason) }
   } catch (error) { return { trigger_id: triggerId, ...refusal(host, error, { trigger: triggerId, ...(str(item.ticket_id) !== undefined ? { ticket: str(item.ticket_id)! } : {}) }) } }
 }
@@ -200,7 +205,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     name: 'superagent_route',
     description: 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop), complete (confirm receipt or completion without opening a ticket, with reason in the request language), or ignore (decline with reason). Items are processed independently.',
     parameters: {
-      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo? }. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
+      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo?, delivery_from? }. delivery_from links an already granted #983 delivery only to its exact named local receiver, without a new grant. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent route', value) },
     presentCall: args => ({ card: 'generic', title: `superagent route (${String(Array.isArray(args.items) ? args.items.length : 0)})`, kind: 'other', rawInput: args }),
@@ -325,12 +330,14 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       inputs: { type: 'object', additionalProperties: true, description: 'With a question (#888): Per option, what the owner must fill in to choose it: { "<option, copied exactly>": { kind: text | file | text+file, prompt: what to write or attach } }. Use it whenever an answer needs the owner\'s words or files, instead of an unmarked 「其他（请说明）」 option.' },
       pull_request: { type: 'string', description: 'The URL of the pull request this ticket opened. The ticket then ends when that pull request merges or closes.' },
       answers: { type: 'string', description: 'The trigger id of the person\'s question this report answers.' },
-      files: { type: 'array', items: { type: 'string' }, description: 'With a question: up to 16 files from your workspace for the owner to look at (paths relative to it). They show on the card for the owner to download, and the team can pull them.' },
+      files: { type: 'array', items: { type: 'string' }, description: 'With a question: existing card attachments. Ordinary local progress/ready: up to 16 artifacts in this ticket project tmp namespace, with file_to selecting an already owner-approved local receiving peer; no general sending permission.' },
+      file_to: { type: 'string', description: 'Ordinary files only: select this held ticket’s already owner-approved local receiving peer. The host verifies the exact current grant and assignment; another teammate or canvas is refused.' },
+      delivery_key: { type: 'string', description: 'Optional explicit identity for an ordinary file delivery. Repeats do not renew or resend; a fresh key is checked anew. Reusing a key with changed bytes is refused.' },
       ygl: { type: 'array', items: { type: 'string' }, description: 'The ygl-trees ids you wrote for this ticket (evidence, claims, kb notes). Expected with ready when you have the ygl tools.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('ticket report', value) },
     presentCall: args => ({ card: 'generic', title: `ticket report: ${String(args.state)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; state: string; summary: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; state: string; summary: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
@@ -341,7 +348,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
       if (args.peer_channel !== undefined) {
         if (typeof args.peer_channel?.to !== 'string' || args.question !== undefined || args.options !== undefined || args.level !== undefined ||
-          args.inputs !== undefined || args.files !== undefined || args.recommended !== undefined || args.pull_request !== undefined) return { ok: false, code: 'peer-channel-arguments' }
+          args.inputs !== undefined || args.files !== undefined || args.file_to !== undefined || args.delivery_key !== undefined || args.recommended !== undefined || args.pull_request !== undefined) return { ok: false, code: 'peer-channel-arguments' }
         return json(await h.proposePeerChannel(me, ticketId, args.peer_channel.to, said)) as Record<string, JsonValue>
       }
       const ygl = Array.isArray(args.ygl) ? args.ygl.map(id => String(id).trim()).filter(id => id !== '') : []
@@ -358,7 +365,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.inputs !== undefined && args.inputs !== null && decision === undefined) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner' }
       const serving = h.settings.serves?.members.includes(me) === true
       const wantFiles = Array.isArray(args.files) && args.files.length > 0
-      if (wantFiles && (decision === undefined || serving)) return { ok: false, code: 'files', error: serving ? 'files on a question go only to a team on this host' : 'files go with a question for the owner' }
+      if (decision !== undefined && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
+      if (wantFiles && decision === undefined) {
+        if (serving || typeof args.file_to !== 'string') return { ok: false, code: 'files', error: 'ordinary files require this host and an already approved local file_to receiver' }
+        return json(await h.ticketFileHost.report(me, ticketId, args.state, summary, args.files, args.file_to, args.delivery_key, str(args.pull_request), str(args.answers))) as Record<string, JsonValue>
+      }
+      if (!wantFiles && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
+      if (wantFiles && serving) return { ok: false, code: 'files', error: 'files on a question go only to a team on this host' }
       const staged = wantFiles ? h.stageCardFiles(me, args.files) : { ok: true as const, files: [] }
       if (!staged.ok) return json(staged) as Record<string, JsonValue>
       const report = { state: args.state as 'progress', summary, ...(question !== undefined ? { question } : {}), ...(str(args.answers) !== undefined ? { answers: str(args.answers)! } : {}) }
@@ -390,13 +403,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   ctx.tools.register(defineTool({
     name: 'superagent_assign',
     description: 'Team router only: give a ticket to another member. A ticket that has not started yet (stage working / queued) can be given to any member at any time, e.g. when it waits for a busy member (superagent_read shows what it waits for under queue). A running ticket moves only when its member left or reported it cannot go on.',
-    parameters: { ticket_id: { type: 'string', required: true }, member: { type: 'string', required: true, description: 'The member\'s name or id.' } },
+    parameters: { ticket_id: { type: 'string', required: true }, member: { type: 'string', required: true, description: 'The member\'s name or id.' }, delivery_from: { type: 'string', description: 'Optional existing #983 delivery id. Dispatch carries the same references only when this local member is the already approved receiver; no new file grant or audience.' } },
     output: { ...anyProps, render: (_args, value) => said('superagent assign', value) },
     presentCall: args => ({ card: 'generic', title: `superagent assign ${String(args.ticket_id)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; member: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; member: string; delivery_from?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
-      return json(h.assignTicket(String(args.ticket_id ?? ''), String(args.member ?? ''))) as Record<string, JsonValue>
+      return json(args.delivery_from === undefined ? h.assignTicket(String(args.ticket_id ?? ''), String(args.member ?? '')) : h.ticketFileHost.assign(String(args.ticket_id ?? ''), String(args.member ?? ''), args.delivery_from)) as Record<string, JsonValue>
     },
   }))
 

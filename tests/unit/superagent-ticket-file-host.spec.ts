@@ -1,0 +1,219 @@
+// @vitest-environment node
+import { mkdtempSync } from '../temp-dirs.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { BlobStore, LOCAL_TICKET_BLOB_PREFIX } from '../../src/blob-store.ts'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
+import { routeItem, registerSuperagentTools } from '../../src/superagent/host/tools.ts'
+import { createFileTools, type FileToolsDeps } from '../../src/tools/files.ts'
+import { grantAdmits } from '../../src/faces/files.ts'
+import type { SuperagentHostDeps } from '../../src/superagent/host/deps.ts'
+
+const router = 'session-router', sender = 'session-sender', receiver = 'session-receiver', stranger = 'session-stranger'
+const origin = 'http://127.0.0.1:3999'
+const remoteRef = 'remote/01234567@abcdef12'
+type Def = { name: string; execute(args: unknown, exec: unknown): Promise<Record<string, any>> }
+async function team(remote = false) {
+  const home = mkdtempSync(join(tmpdir(), 'ticket-file-host-')), project = join(home, 'project')
+  mkdirSync(project); writeFileSync(join(project, 'package.json'), '{}')
+  let members = [router,sender,receiver,stranger]
+  const sent: Array<[string,string]> = []
+  const clock = { now: Date.parse('2026-11-26T10:00:00Z') }
+  const store = new BlobStore(join(home, 'file-channel'), () => clock.now)
+  const wire = vi.fn(async (_url: string, _path: string, body: Record<string,unknown>) => body.op === 'peer-channel-binding' ? {ok:true,binding:'fixture-binding'} : {ok:true})
+  const deps = { home, logger: { info() {}, warn() {} }, deliverToSession: (id: string,text: string) => { sent.push([id,text]); return true }, interval: () => () => {},
+    canvasTeam: () => ({ local: members, remote: remote ? [{ref:remoteRef,url:'https://fixture.invalid',key:'fixture-host-key'}] : [] }), peerHostMatches: async () => true, signedPost: wire, peerTeamAddress: () => 'fixture/canvas/team@abcdef12',
+    now: () => new Date(clock.now).toISOString(), workspaceOf: () => project,
+    presetOf: (id: string) => id === router ? 'superagent-router' : 'superagent-member',
+    ticketFileChannel: { store, origin: () => origin },
+  } as SuperagentHostDeps
+  const open = () => new SuperagentHost(deps), h = open()
+  expect(h.saveSettings({ canvas: 'team', router }, () => true)).toMatchObject({ ok: true }); h.start()
+  const registered = new Map<string, Def>()
+  const ctx = { tools: { register: (tool: Def) => { registered.set(tool.name,tool); return () => {} } } } as never
+  registerSuperagentTools(ctx, id => h.roleOf(id) ? h : undefined)
+  const network = vi.fn(async () => { throw Error('no network in isolated local ticket fixture') })
+  const fileTools = createFileTools({ ctx, config: { team: 'fixture', apiKey: '' }, blobStore: store, canvasMembersOf: () => members.map(id => 'fixture/' + id), ownCardUrl: () => origin,
+    sessionTeamOf: agent => 'fixture/' + String(agent.id), a2aJoinGateRefusal: () => {}, routeTrunk: async () => { throw Error('no generic routing') }, peerFetch: network,
+    originClaimHeaders: () => ({}), localTicketGrantAdmits: (grant,agent) => h.ticketFileHost.admits(String(agent.id), grant),
+  } as FileToolsDeps)
+  fileTools.registerFileFetch()
+  const call = (name: string, who: string, args: Record<string,unknown>) => registered.get(name)!.execute(args, { agent: { id: who, session: { header: { cwd: project } } }, signal: new AbortController().signal })
+  const request = h.request('Isolated artifact producer') as { triggerId: string }; h.pass()
+  const accepted = routeItem(h, { trigger_id: request.triggerId, kind: 'accept', title: 'Artifact producer', scope: 'Synthetic artifacts only', reason: 'fixture', member: sender })
+  const ticket = accepted.ticket_id as string
+  await vi.waitFor(() => expect(h.executor.bindingFor(sender,ticket)).toBeDefined())
+  const dir = join(project,'tmp',ticket); mkdirSync(dir, { recursive: true })
+  const path = join(dir,'artifact.bin'), bytes = Buffer.from([0,255,1,2,9,13]); writeFileSync(path,bytes)
+  const approve = async (to = receiver) => { clock.now++; const proposed = await h.proposePeerChannel(sender,ticket,to,'Receive the isolated current ticket artifact'); expect(proposed).toMatchObject({ ok: true }); expect(h.decide(proposed.id as string,'choose','o1',undefined,undefined,true)).toMatchObject({ ok: true, granted: true }) }
+  return { h, open, store, project, path, bytes, sent, call, ticket, approve, network, clock, wire, removeSender: () => { members = members.filter(id => id !== sender); h.poolChanged() }, removeReceiver: () => { members = members.filter(id => id !== receiver); h.poolChanged() } }
+}
+
+describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
+  it('ordinary progress/ready needs no owner question; approved receiver fetches exact bytes and the identical reference reaches later dispatch', async () => {
+    const f = await team()
+    try {
+      await f.approve()
+      const beforeCards = f.h.decisionCards().length
+      const out = await f.call('a2a_ticket_report',sender,{ ticket_id:f.ticket,state:'progress',summary:'Synthetic artifact',files:[f.path],file_to:receiver })
+      expect(out).toMatchObject({ ok:true,delivery:{ state:'granted',complete:true,reportAccepted:true },notificationQueued:true })
+      expect(f.h.decisionCards()).toHaveLength(beforeCards) // no invented owner question
+      const d = out.delivery
+      expect(d.files[0]).toMatchObject({ size:f.bytes.byteLength,sha256:createHash('sha256').update(f.bytes).digest('hex') })
+      expect(f.store.grantsBy(sender)[0]!.to).toBe(LOCAL_TICKET_BLOB_PREFIX+d.id)
+      expect(await f.call('a2a_file_fetch',stranger,{ ref:d.files[0].ref })).toMatchObject({ ok:false,code:'not-granted' })
+      const fetched = await f.call('a2a_file_fetch',receiver,{ ref:d.files[0].ref }); expect(fetched).toMatchObject({ ok:true,size:f.bytes.byteLength })
+      expect(readFileSync(fetched.path as string)).toEqual(f.bytes)
+      const repeated = await f.call('a2a_ticket_report',sender,{ ticket_id:f.ticket,state:'progress',summary:'Synthetic artifact',files:[f.path],file_to:receiver })
+      expect(repeated).toMatchObject({ ok:true,delivery:{ id:d.id,state:'fetched' },notificationAttempted:false })
+      expect(f.sent.filter(([,text]) => text.startsWith('[superagent ticket file references;'))).toHaveLength(1)
+      const request = f.h.request('Consume the approved delivery') as { triggerId:string }; f.h.pass()
+      const next = routeItem(f.h,{ trigger_id:request.triggerId,kind:'accept',title:'Artifact consumer',scope:'Read the isolated fixture',reason:'fixture',member:sender }).ticket_id as string
+      expect(await f.call('superagent_assign',router,{ ticket_id:next,member:stranger,delivery_from:d.id })).toMatchObject({ ok:false,code:'file-delivery-recipient' })
+      expect(await f.call('superagent_assign',router,{ ticket_id:next,member:receiver,delivery_from:d.id })).toMatchObject({ ok:true,delivery:{ id:d.id } })
+      await vi.waitFor(() => expect(f.h.executor.bindingFor(receiver,next)).toBeDefined())
+      expect(f.sent.some(([who,text]) => who===receiver && text.startsWith('[superagent assignment]') && text.includes(d.files[0].ref))).toBe(true)
+      expect(f.network).not.toHaveBeenCalled()
+      expect(f.store.grantsBy(sender)).toHaveLength(1) // dispatch does not create a second authorization
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'ready',summary:'Synthetic artifact',files:[f.path],file_to:receiver})).toMatchObject({ok:true,delivery:{id:d.id,state:'fetched'},notificationAttempted:false})
+    } finally { await f.h.stop() }
+  })
+  it('rejects unapproved same-team, foreign target, other held identity, missing scope and non-delivery states before grants', async () => {
+    const f = await team()
+    try {
+      for (const to of [receiver,stranger,'other-zone/12345678','fixture/canvas/team']) expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Denied',files:[f.path],file_to:to})).toMatchObject({ok:false,code:'file-delivery-not-granted'})
+      await f.approve()
+      expect(await f.call('a2a_ticket_report',stranger,{ticket_id:f.ticket,state:'progress',summary:'Wrong holder',files:[f.path],file_to:receiver})).toMatchObject({ok:false,code:'file-delivery-not-granted'})
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'waiting',summary:'Not a delivery state',files:[f.path],file_to:receiver})).toMatchObject({ok:false,code:'file-delivery-arguments'})
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Missing target',files:[f.path]})).toMatchObject({ok:false,code:'files'})
+      const elsewhere = join(f.project,'not-this-ticket.bin'); writeFileSync(elsewhere,'SYNTHETIC_UNOWNED')
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Wrong source',files:[elsewhere],file_to:receiver})).toMatchObject({ok:false,code:'source-path-denied'})
+      expect(f.store.grantsBy(sender)).toEqual([])
+    } finally { await f.h.stop() }
+  })
+  it('rolls back fresh grants when the report is refused, preserving previous accepted grants', async () => {
+    const f = await team()
+    try {
+      await f.approve()
+      const prior = await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Prior',files:[f.path],file_to:receiver})
+      const spy = vi.spyOn(f.h,'report').mockReturnValue({ok:false,code:'synthetic-refusal',error:'isolated refusal'})
+      writeFileSync(f.path,'second synthetic bytes')
+      const refused = await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Refused',files:[f.path],file_to:receiver})
+      expect(refused).toMatchObject({ok:false,code:'synthetic-refusal',reportCommitted:false,delivery:{state:'not-authorized'}})
+      spy.mockRestore()
+      expect(f.store.grantsBy(sender)).toHaveLength(1)
+      expect(await f.call('a2a_file_fetch',receiver,{ref:prior.delivery.files[0].ref})).toMatchObject({ok:true})
+    } finally { await f.h.stop() }
+  })
+  it('owner revocation/removal and file revoke/expiry remain separate from report acceptance', async () => {
+    const f = await team()
+    try {
+      await f.approve()
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Result',files:[f.path],file_to:receiver})
+      expect(out).toMatchObject({ok:true,delivery:{state:'granted'}})
+      const grant=f.store.grantsBy(sender)[0]!
+      expect(grantAdmits(grant.to,'fixture/session-receiver','fixture','fixture',()=>[receiver],false)).toBe(false) // no HTTP/CLI proof admits internal audiences
+      expect(f.store.revoke(grant.sha256,grant.to,'another-sender')).toMatchObject({ok:false})
+      expect(f.store.revoke(grant.sha256,grant.to,sender)).toMatchObject({ok:true})
+      expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:false,code:'not-granted'})
+      const next=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Fresh explicit identity',files:[f.path],file_to:receiver,delivery_key:'second'})
+      expect(next).toMatchObject({ok:true})
+      f.removeReceiver()
+      expect(await f.call('a2a_file_fetch',receiver,{ref:next.delivery.files[0].ref})).toMatchObject({ok:false,code:'not-granted'})
+    } finally { await f.h.stop() }
+  })
+
+  it('accept dispatch reuses the recorded grant directly and a ready source cannot create another fresh delivery', async () => {
+    const f = await team()
+    try {
+      await f.approve()
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'ready',summary:'Ready artifact',files:[f.path],file_to:receiver})
+      expect(out).toMatchObject({ok:true,delivery:{state:'granted',reportAccepted:true}})
+      expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:true})
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Stale source assignment',files:[f.path],file_to:receiver,delivery_key:'new-after-ready'})).toMatchObject({ok:false,code:'file-delivery-not-granted'})
+      const asked=f.h.request('Accept the approved artifact consumer') as {triggerId:string}; f.h.pass()
+      expect(routeItem(f.h,{trigger_id:asked.triggerId,kind:'accept',title:'Wrong receiver',scope:'fixture',reason:'fixture',member:stranger,delivery_from:out.delivery.id})).toMatchObject({ok:false,code:'file-delivery-recipient'})
+      const accepted=routeItem(f.h,{trigger_id:asked.triggerId,kind:'accept',title:'Approved consumer',scope:'fixture',reason:'fixture',member:receiver,delivery_from:out.delivery.id})
+      expect(accepted).toMatchObject({ok:true})
+      await vi.waitFor(()=>expect(f.h.executor.bindingFor(receiver,accepted.ticket_id as string)).toBeDefined())
+      expect(f.sent.some(([who,text])=>who===receiver && text.startsWith('[superagent assignment]') && text.includes(out.delivery.files[0].ref))).toBe(true)
+      expect(f.store.grantsBy(sender)).toHaveLength(1)
+    } finally {await f.h.stop()}
+  })
+  it('refuses even an approved remote peer without publishing bytes or sending a file over the wire', async () => {
+    const f=await team(true)
+    try {
+      await f.approve(remoteRef)
+      expect(f.h.peerGrantViews(sender)).toEqual(expect.arrayContaining([expect.objectContaining({recipient:remoteRef})]))
+      const before=f.wire.mock.calls.length
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Local-only slice',files:[f.path],file_to:remoteRef})).toMatchObject({ok:false,code:'file-delivery-not-granted',delivery:{state:'not-authorized',referenceGenerated:false}})
+      expect(f.store.grantsBy(sender)).toHaveLength(0); expect(f.wire).toHaveBeenCalledTimes(before); expect(f.network).not.toHaveBeenCalled()
+    } finally {await f.h.stop()}
+  })
+  it('losing the assignment after a stage rechecks binding and removes only its fresh grant', async () => {
+    const f=await team()
+    try {
+      await f.approve()
+      const real=f.store.lease.bind(f.store)
+      vi.spyOn(f.store,'lease').mockImplementation((bytes,meta)=>{const staged=real(bytes,meta);f.removeSender();return staged})
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Binding changes in stage',files:[f.path],file_to:receiver})).toMatchObject({ok:false,code:'file-delivery-binding-changed',delivery:{state:'not-authorized'}})
+      expect(f.store.grantsBy(sender)).toHaveLength(0)
+    } finally {await f.h.stop()}
+  })
+  it('a real concurrent local fetch is not removed when the report refuses after staging', async () => {
+    const f=await team(); let fetch:Promise<Record<string,any>>|undefined
+    try {
+      await f.approve()
+      vi.spyOn(f.h,'report').mockImplementation(()=>{
+        const delivery=f.h.ticketFileHost.files.forTicket(f.ticket).at(-1)!
+        fetch=f.call('a2a_file_fetch',receiver,{ref:delivery.files[0]!.ref})
+        return {ok:false,code:'synthetic-report-refusal',error:'report refused after independently authorized fetch'}
+      })
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Concurrent fetch',files:[f.path],file_to:receiver})
+      expect(await fetch).toMatchObject({ok:true})
+      expect(out).toMatchObject({ok:false,reportCommitted:false,delivery:{state:'fetched',complete:true,reportAccepted:false}})
+      expect(f.store.grantsBy(sender)).toHaveLength(1)
+    } finally {await f.h.stop()}
+  })
+  it('restores a successful ready receipt when the final accepted journal write failed', async () => {
+    const f=await team(); let reopened:SuperagentHost|undefined
+    try {
+      await f.approve()
+      vi.spyOn(f.h.ticketFileHost.files,'acceptedReport').mockReturnValue(false)
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'ready',summary:'Durable host receipt',files:[f.path],file_to:receiver})
+      expect(out).toMatchObject({ok:true,journalConfirmed:false,delivery:{state:'granted',reportAccepted:true}})
+      reopened=f.open()
+      const grant=f.store.grantsBy(sender)[0]!
+      expect(reopened.ticketFileHost.admits(receiver,grant)).toBe(true)
+      expect(reopened.ticketFileHost.files.get(out.delivery.id)?.accepted).toBe(false)
+      expect(reopened.ticketFileHost.files.forTicket(f.ticket)[0]).toMatchObject({reportAccepted:true,state:'granted'})
+    } finally {await reopened?.stop();await f.h.stop()}
+  })
+  it('a post-commit exception preserves the proven accepted grant rather than revoking a legitimate ready receipt', async()=>{
+    const f=await team()
+    try {
+      await f.approve()
+      const report=f.h.report.bind(f.h)
+      vi.spyOn(f.h,'report').mockImplementation((...args)=>{const result=report(...args);if(result.ok)throw Error('synthetic post-commit transport failure');return result})
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'ready',summary:'Accepted before exception',files:[f.path],file_to:receiver})
+      expect(out).toMatchObject({ok:false,code:'file-report-failed',reportCommitted:true,delivery:{state:'granted',reportAccepted:true}})
+      expect(f.store.grantsBy(sender)).toHaveLength(1)
+      expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:true})
+    } finally {await f.h.stop()}
+  })
+  it('revoking the approved peer stops fetching even while the blob grant remains live', async()=>{
+    const f=await team()
+    try {
+      await f.approve()
+      const out=await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Explicit receiving grant',files:[f.path],file_to:receiver})
+      expect(out).toMatchObject({ok:true})
+      const grant=f.h.peerGrantViews(sender)[0]!
+      expect(f.h.peerChannelAdmin(undefined,'revoke',grant.id,'owner fixture revoke')).toMatchObject({ok:true})
+      expect(f.store.grantsBy(sender)).toHaveLength(1)
+      expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:false,code:'not-granted'})
+    } finally {await f.h.stop()}
+  })
+})

@@ -34,7 +34,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from '../index.ts'
-import { BLOB_FILE_MAX, BLOB_TASK_RE, formatFileRef, parseFileRef, sanitizeBlobName, type BlobStore } from '../blob-store.ts'
+import { BLOB_FILE_MAX, BLOB_TASK_RE, formatFileRef, parseFileRef, sanitizeBlobName, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import { grantAdmits, grantView } from '../faces/files.ts'
 import { LOCAL_ROUTE } from '../node-self.ts'
 import { originOf, type OriginClaimTarget } from '../origin-claim.ts'
@@ -51,6 +51,8 @@ export interface FileToolsDeps {
   readonly ctx: Context
   readonly config: Pick<Config, 'apiKey' | 'team' | 'linkKeys'>
   readonly blobStore: BlobStore
+  /** #983: only the owning Host may admit an internal ticket grant for this local session. */
+  readonly localTicketGrantAdmits?: (grant: BlobGrant, agent: Agent) => boolean
   readonly canvasMembersOf: (name: string) => readonly string[]
   /** This host's own card URL (live: it is known only once the web server settled). */
   readonly ownCardUrl: () => string
@@ -221,7 +223,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         if (ref.from === originOf(d.ownCardUrl())) {
           // This host's own store: the grant must name THIS session (or a canvas team of this host it is a
           // member of) — the session is its own signer here, never the whole host zone.
-          const grant = blobStore.list().find(g => g.sha256 === ref.sha256 && grantAdmits(g.to, caller, caller, config.team, d.canvasMembersOf))
+          const grant = blobStore.list().find(g => g.sha256 === ref.sha256 && (grantAdmits(g.to, caller, caller, config.team, d.canvasMembersOf) || agent !== undefined && d.localTicketGrantAdmits?.(g, agent) === true))
           const local = grant === undefined ? undefined : blobStore.read(grant)
           if (local === undefined || grant === undefined) return { ok: false, code: 'not-granted', error: 'no live grant lets this session pull that file' }
           blobStore.noteFetch(grant)

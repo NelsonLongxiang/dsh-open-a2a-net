@@ -54,6 +54,14 @@
 
 观察者用 a2a_ticket_read kind=peer-channels 读授权清单，用 kind=peer-channel-audit 和 ticket_id 读原单通信记录，并可用 a2a_decision_decide 的 revoke_grant=true、card_id=授权号、option=revoke 和 reason 撤销。总工可用 superagent_read kind=peer-channel-audit 读原单审计。真属主使用 /__dsh_a2a/superagent/peer-channels 的 list、audit 和 revoke 操作。跨队联系继续走获批出站。
 
+## 本机普通回报的指定席制品
+
+已批准的 #983 Host 入口支持当前持单成员在 progress/ready 的 a2a_ticket_report 附 files 和 file_to；file_to 只能选择本票已有正式批准 peer 绑定的本机接收席。Host 逐次核原票、assignment、项目本票 tmp 路径和接收身份，不凭同队默认共享，也不替你新批交流卡。旧消息的 file 路径字段本身仍不授读取权。
+
+回报返回 delivery.id 和正式 [A2A file] 引用；Root 的 accept/assign 可用 delivery_from 给同一指定席的后继派工携相同引用，不另发件或扩大受众。接收席仍用 a2a_file_fetch 核字节/SHA。not-authorized、granted（有授权尚未取件）、fetched 分列；referenceGenerated=false 不同于引用已存在，通知排入不等取件。重复报告不自动续期/重发，撤销/到期后的新 key 必须重新核权。
+
+首片只本机，不包括 serving、跨队或跨节点。实际角色/Host 拒绝就停受影响操作并报具体缺口，不改用 CLI、HTTP、私目录或通用 send。问题卡和出站卡原附件流程不变。完整契约见 [#983 设计](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/next/0.8/docs/design/superagent-ticket-files.md)。
+
 ## 3. 向别队或普通节点求助：受控出站
 
 已有开放工单才提出 a2a_outbound_request；传 ticket_id、address、text、why。地址可以是受支持的会话句柄或画布地址，不要求目标本身必须是 SuperAgent 团队。
