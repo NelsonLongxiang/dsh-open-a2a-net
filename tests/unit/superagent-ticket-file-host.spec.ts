@@ -216,4 +216,14 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:false,code:'not-granted'})
     } finally {await f.h.stop()}
   })
+  it('keeps the existing question=null clearing semantics on an ordinary file report',async()=>{
+    const f=await team()
+    try {
+      await f.approve()
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'blocked',summary:'Question to resolve',question:'Choose A or B?',options:['A','B'],recommended:'A'})).toMatchObject({ok:true})
+      expect(f.h.store.tickets.get(f.ticket)?.attention?.question).toBe('Choose A or B?')
+      expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Resolved with evidence',question:'null',files:[f.path],file_to:receiver})).toMatchObject({ok:true,delivery:{state:'granted'}})
+      expect(f.h.store.tickets.get(f.ticket)?.attention).toBeUndefined()
+    } finally {await f.h.stop()}
+  })
 })

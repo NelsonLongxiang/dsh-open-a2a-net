@@ -368,7 +368,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (decision !== undefined && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
       if (wantFiles && decision === undefined) {
         if (serving || typeof args.file_to !== 'string') return { ok: false, code: 'files', error: 'ordinary files require this host and an already approved local file_to receiver' }
-        return json(await h.ticketFileHost.report(me, ticketId, args.state, summary, args.files, args.file_to, args.delivery_key, str(args.pull_request), str(args.answers))) as Record<string, JsonValue>
+        return json(await h.ticketFileHost.report(me, ticketId, args.state, summary, args.files, args.file_to, args.delivery_key, str(args.pull_request), str(args.answers), question === null ? null : undefined)) as Record<string, JsonValue>
       }
       if (!wantFiles && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
       if (wantFiles && serving) return { ok: false, code: 'files', error: 'files on a question go only to a team on this host' }

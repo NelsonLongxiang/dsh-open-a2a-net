@@ -10,7 +10,7 @@ export interface TicketFileHostPorts {
   readonly assignment: (member: string, ticket: string) => string | undefined
   readonly workspace: (member: string) => string | undefined; readonly repo: (ticket: string) => string | undefined
   readonly receipt: (ticket: string, assignment: string) => { state: string; summary: string } | undefined
-  readonly report: (member: string, report: { state: 'progress' | 'ready'; summary: string; answers?: string }, ticket: string, pullRequest?: string) => Record<string, unknown>
+  readonly report: (member: string, report: { state: 'progress' | 'ready'; summary: string; answers?: string; question?: null }, ticket: string, pullRequest?: string) => Record<string, unknown>
   readonly assign: (ticket: string, member: string) => Record<string, unknown>
   readonly notify: (member: string, text: string) => boolean | Promise<boolean>
 }
@@ -38,7 +38,7 @@ export class TicketFileHost {
     const repo = this.p.repo(ticketId)
     return { ticketId, assignmentId, team, sender, senderBinding, recipient, recipientBinding, peerGrantId: grant.id, workspace, ...(repo ? { repo } : {}) }
   }
-  async report(sender: string, ticketId: string, state: string, summary: string, paths: unknown, to: unknown, deliveryKey?: unknown, pullRequest?: string, answers?: string): Promise<Record<string, unknown>> {
+  async report(sender: string, ticketId: string, state: string, summary: string, paths: unknown, to: unknown, deliveryKey?: unknown, pullRequest?: string, answers?: string, question?: null): Promise<Record<string, unknown>> {
     if (!['progress','ready'].includes(state) || !Array.isArray(paths) || paths.length === 0 || paths.length > 16 || paths.some(p => typeof p !== 'string') || typeof to !== 'string' || !to || deliveryKey !== undefined && typeof deliveryKey !== 'string') return { ok: false, code: 'file-delivery-arguments', delivery: NO_TICKET_FILE_REFERENCE }
     const context = this.context(sender, ticketId, to)
     if (!context) return { ok: false, code: 'file-delivery-not-granted', delivery: NO_TICKET_FILE_REFERENCE, error: 'ordinary files require this local held assignment and its existing owner-approved local receiving peer; no new audience or peer approval is created' }
@@ -47,7 +47,7 @@ export class TicketFileHost {
     const record = reserved.delivery, previouslyAccepted = this.files.view(record).reportAccepted
     if (!this.current(context)) { reserved.rollbackFresh(); return { ok: false, code: 'file-delivery-binding-changed', delivery: this.files.view(record) } }
     let report: Record<string, unknown>
-    try { report = this.p.report(sender, { state: state as 'progress' | 'ready', summary: this.files.summary(record, summary), ...(answers ? { answers } : {}) }, ticketId, pullRequest) }
+    try { report = this.p.report(sender, { state: state as 'progress' | 'ready', summary: this.files.summary(record, summary), ...(answers ? { answers } : {}), ...(question === null ? { question: null } : {}) }, ticketId, pullRequest) }
     catch {
       const committed = !previouslyAccepted && this.receipted(record)
       if (committed) this.files.acceptedReport(record); else reserved.rollbackFresh()
