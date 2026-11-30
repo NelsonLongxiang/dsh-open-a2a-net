@@ -15,6 +15,8 @@ import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { scopeKeyOf } from '../../src/superagent/host/role-tools.ts'
 import { apply, type Config } from '../../src/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { MockGuiConnection, mockGuiLogin } from './harness.ts'
@@ -54,9 +56,18 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
     const R_ID = 'session-a0000000aaaa1111'
     const M_ID = 'session-b1111111bbbb2222'
     const agents = ctx.get('agents') as unknown as ManyAgents
-    for (const [id, name] of [[R_ID, 'router'], [M_ID, 'member']] as const) {
-      agents.map.set(id, { id: SessionId(id), session: { id: SessionId(id), events: [], title: name }, steer() {}, followup() {} } as unknown as Agent)
-    }
+    const scopes: Array<ReturnType<typeof createScope>> = []
+    await ctx.plugin({ inject: ['tools'], apply(scopedHost: Context) {
+      for (const [id, name] of [[R_ID, 'router'], [M_ID, 'member']] as const) {
+        const agent = { id: SessionId(id), session: { id: SessionId(id), events: [], title: name }, steer() {}, followup() {} } as unknown as Agent & { ctx: Context }
+        const scope = createScope(scopedHost, agent)
+        scopes.push(scope)
+        agent.ctx = scope.ctx
+        expect(scopeKeyOf(agent.ctx)).toBe(agent)
+        expect(typeof agent.ctx.tools?.schemas).toBe('function')
+        agents.map.set(id, agent)
+      }
+    } })
 
     apply(ctx, {
       apiKey: '',
@@ -98,7 +109,7 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
         unresolved: [expect.objectContaining({
           role: 'member',
           name: 'mcp__workbench-market__dataset_list',
-          reason: 'mcp-server-missing',
+          reason: 'mcp-server-unregistered',
           server: 'workbench-market',
           suggestions: ['mcp__json-workbench-market__dataset_list'],
         })],
@@ -109,13 +120,13 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
         effective: [],
         unresolved: [expect.objectContaining({
           name: 'mcp__workbench-market__dataset_list',
-          reason: 'mcp-server-missing',
+          reason: 'mcp-server-unregistered',
           suggestions: ['mcp__json-workbench-market__dataset_list'],
         })],
       })
       expect(st1.health.find(p => p.code === 'extra-tool-unresolved')).toMatchObject({
         title: 'workbench-market',
-        reason: 'mcp-server-missing',
+        reason: 'mcp-server-unregistered',
       })
 
       // Fix to the real registered public name: unresolved clears, effective contains it, health clears.
@@ -131,7 +142,20 @@ describe('#920 end-to-end wiring through src/index.ts and /__dsh_a2a/superagent'
         unresolved: [],
       })
       expect(st2.health.filter(p => p.code === 'extra-tool-unresolved')).toEqual([])
+
+      // A known registration can still be absent from the member's real scoped runtime.
+      const member = agents.get(SessionId(M_ID)) as Agent & { ctx: Context }
+      const lift = member.ctx.tools.restrict({ deny: ['mcp__json-workbench-market__dataset_list'] })
+      try {
+        const scoped = await post('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['mcp__json-workbench-market__dataset_list'] } } })
+        expect(scoped).toMatchObject({ ok: true, unresolved: expect.arrayContaining([expect.objectContaining({ reason: 'not-in-session-scope' })]) })
+        const state = await (await globalThis.fetch(base + '/__dsh_a2a/superagent')).json() as Record<string, any>
+        expect(state.memberTools.find((r: any) => r.session === M_ID)).toMatchObject({ effective: [], unresolved: [expect.objectContaining({ reason: 'not-in-session-scope' })] })
+        expect(state.health).toContainEqual(expect.objectContaining({ code: 'extra-tool-unresolved', reason: 'not-in-session-scope' }))
+      } finally { lift() }
+      expect(await post('/__dsh_a2a/superagent', { action: 'settings', settings: { extraTools: { member: ['mcp__json-workbench-market__dataset_list'] } } })).toMatchObject({ ok: true, unresolved: [] })
     } finally {
+      for (const scope of scopes) await scope.dispose()
       await ctx.fiber.dispose()
     }
   })

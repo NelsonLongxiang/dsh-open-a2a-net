@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 import { TeamHealthBanner, cleanName as clientCleanName } from '../../src/client/TeamHealthBanner.tsx'
 import { cleanName as hostCleanName, NAME_MAX } from '../../src/superagent/host/health-reminders.ts'
-import { en } from '../../src/client/locales.ts'
+import { en, zh } from '../../src/client/locales.ts'
 
 const t = ((key: string, values?: Record<string, string>) => Object.entries(values ?? {}).reduce((text, [name, value]) => text.replace(`{${name}}`, value), (en as Record<string, string>)[key] ?? key)) as never
 const serve = (health: unknown[]) => vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ decisions: [], health }) }) as Response))
@@ -52,6 +52,26 @@ describe('the two name cleaners (host and banner twin)', () => {
 })
 
 describe('the health banner', () => {
+  it.each([
+    [en, 'outside the member session scope', 'unknown session scope', 'configuration and connection state are unknown'],
+    [zh, '不在成员会话作用域', '会话作用域未知', '配置与连接状态未知'],
+  ])('distinguishes known scope gaps, unknown scopes and unknown MCP configuration in each language', async (dictionary, gap, unknown, config) => {
+    const translate = ((key: string, values?: Record<string, string>) => Object.entries(values ?? {}).reduce((text, [name, value]) => text.replace('{'+name+'}', value), (dictionary as Record<string, string>)[key] ?? key)) as never
+    serve([
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'known_tool', reason: 'not-in-session-scope', detail: 'session-m1' },
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'pending_tool', reason: 'session-scope-unknown', detail: 'session-m2' },
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'server', reason: 'mcp-server-unregistered', detail: 'server_tool' },
+    ])
+    render(<TeamHealthBanner t={translate} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain(gap)
+    expect(alert.textContent).toContain(unknown)
+    expect(alert.textContent).toContain(config)
+    expect(alert.textContent).toContain('session-m1')
+    expect(alert.textContent).toContain('session-m2')
+    expect(alert.textContent).not.toContain('unconfigured MCP server')
+  })
+
   it('says how many problems and what they are, with the team', async () => {
     serve([{ code: 'router-not-loaded', team: 'ops', session: 'session-a0000000aaaa' }, { code: 'ticket-quiet', team: 'docs', title: '写文档', minutes: 75 }])
     render(<TeamHealthBanner t={t} />)
@@ -61,11 +81,11 @@ describe('the health banner', () => {
   })
   it('shows unresolved extraTools missing MCP server and missing tool health rows (#920)', async () => {
     serve([
-      { code: 'extra-tool-unresolved', team: 'ops', title: 'workbench-market', reason: 'mcp-server-missing', detail: 'mcp__workbench-market__dataset_list' },
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'workbench-market', reason: 'mcp-server-unregistered', detail: 'mcp__workbench-market__dataset_list' },
       { code: 'extra-tool-unresolved', team: 'ops', title: 'ghost_tool', reason: 'tool-not-registered', detail: '宿主未注册该工具' },
     ])
     render(<TeamHealthBanner t={t} />)
-    expect(await screen.findByText(/ops：extraTools references unconfigured MCP server workbench-market/)).toBeTruthy()
+    expect(await screen.findByText(/ops：extraTools MCP server workbench-market has no registered tools/)).toBeTruthy()
     expect(screen.getByText(/ops：extraTools entry ghost_tool is not registered/)).toBeTruthy()
   })
   it('says a router\'s turn failed, and why', async () => {

@@ -1,18 +1,19 @@
 /**
  * #920: validate `extraTools` entries against the tools actually registered on this host and in each
- * member's scope, surface missing MCP servers and closest public-name candidates at write time, in
+ * member's scope, surface missing registrations and closest public-name candidates at write time, in
  * team state, and in team health.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/extra-tools
  */
 import type { HealthProblem } from './health-reminders.ts'
 import type { TeamSettings } from './policy.ts'
-import { blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { blockableTool, grantClass, grantableTool, roleToolRefusal, type Role } from './role-tools.ts'
 
 export type UnresolvedExtraToolReason =
-  | 'mcp-server-missing'
+  | 'mcp-server-unregistered'
   | 'team-mcp-server-missing'
   | 'tool-not-registered'
   | 'not-in-session-scope'
+  | 'session-scope-unknown'
   | 'blocked-by-policy'
   | 'not-grantable'
 
@@ -21,6 +22,7 @@ export interface UnresolvedExtraTool {
   readonly name: string
   readonly reason: UnresolvedExtraToolReason
   readonly server?: string
+  readonly session?: string
   readonly suggestions?: readonly string[]
   readonly nextStep: string
 }
@@ -144,10 +146,10 @@ function classifyMissing(
     return {
       role,
       name,
-      reason: 'mcp-server-missing',
+      reason: 'mcp-server-unregistered',
       server: parsed.server,
       ...sug,
-      nextStep: `MCP server "${parsed.server}" is not configured on this host. Configure it in the host DSH MCP settings (cordis.yml / MCP connectors) or update extraTools to a registered public tool name.${sugHint}`,
+      nextStep: `No tools from MCP server "${parsed.server}" are registered on this host; its configuration and connection state are unknown. Check host DSH MCP settings (cordis.yml / MCP connectors) and discovery status, or use a registered public tool name.${sugHint}`,
     }
   }
   if (parsed?.kind === 'team' && !servers.teamMcp.has(parsed.server)) {
@@ -167,7 +169,7 @@ function classifyMissing(
     ...(parsed !== undefined ? { server: parsed.server } : {}),
     ...sug,
     nextStep: parsed !== undefined
-      ? `MCP server "${parsed.server}" is configured, but "${name}" is not a registered public tool name.${sugHint}`
+      ? `Tool "${name}" is not registered. Check MCP server "${parsed.server}" configuration and discovery status; registrations do not prove its configuration state.${sugHint}`
       : `Tool "${name}" is not registered on this host.${sugHint}`,
   }
 }
@@ -241,12 +243,16 @@ export function buildMemberToolsView(
         unresolved.push({ role: cls, name, reason: 'blocked-by-policy', nextStep: `Tool "${name}" is blocked by blockedTools for this team's members; remove it from blockedTools to allow it.` })
         continue
       }
+      if (roleToolRefusal(role, name, undefined, configured, blocked) !== undefined) {
+        unresolved.push({ role: cls, name, reason: 'not-grantable', nextStep: `Tool "${name}" is refused by the existing ${role} role policy.` })
+        continue
+      }
       if (visibleSet !== undefined) {
         if (visibleSet.has(name)) effective.push(name)
-        else if (regSet.has(name)) unresolved.push({ role: cls, name, reason: 'not-in-session-scope', nextStep: `Tool "${name}" is registered on this host, but not visible in session ${session}'s tool scope.` })
+        else if (regSet.has(name)) unresolved.push({ role: cls, name, session, reason: 'not-in-session-scope', nextStep: `Tool "${name}" is registered on this host, but not visible in session ${session}'s tool scope.` })
         else unresolved.push(classifyMissing(cls, name, registered, servers))
       } else {
-        if (regSet.has(name)) effective.push(name)
+        if (regSet.has(name)) unresolved.push({ role: cls, name, session, reason: 'session-scope-unknown', nextStep: `Tool "${name}" is registered, but this session's tool scope is unknown. Load the session and verify its scope before treating the tool as effective.` })
         else unresolved.push(classifyMissing(cls, name, registered, servers))
       }
     }
@@ -263,55 +269,28 @@ export function buildMemberToolsView(
 }
 
 /**
- * Group unresolved extraTools entries into team health problems: one problem per missing MCP server
- * (or per missing non-server tool) naming the missing server, affected tools, closest candidates, and where to configure.
+ * Group unresolved extraTools by reason and tool/server, preserving affected sessions and name candidates.
+ * Registration absence alone never proves that a host MCP server is unconfigured.
  */
 export function unresolvedExtraToolHealth(unresolved: readonly UnresolvedExtraTool[]): HealthProblem[] {
-  const byServer = new Map<string, { reason: 'mcp-server-missing' | 'team-mcp-server-missing'; server: string; names: Set<string>; suggestions: Set<string> }>()
-  const byTool = new Map<string, { name: string; server?: string; suggestions: Set<string> }>()
+  const groups = new Map<string, { title: string; reason: UnresolvedExtraToolReason; names: Set<string>; sessions: Set<string>; suggestions: Set<string> }>()
   for (const item of unresolved) {
-    if (item.reason === 'mcp-server-missing' || item.reason === 'team-mcp-server-missing') {
-      const server = item.server ?? item.name
-      const key = `${item.reason}:${server}`
-      let group = byServer.get(key)
-      if (group === undefined) {
-        group = { reason: item.reason, server, names: new Set(), suggestions: new Set() }
-        byServer.set(key, group)
-      }
-      group.names.add(item.name)
-      for (const s of item.suggestions ?? []) group.suggestions.add(s)
-    } else if (item.reason === 'tool-not-registered') {
-      let group = byTool.get(item.name)
-      if (group === undefined) {
-        group = { name: item.name, ...(item.server !== undefined ? { server: item.server } : {}), suggestions: new Set() }
-        byTool.set(item.name, group)
-      }
-      for (const s of item.suggestions ?? []) group.suggestions.add(s)
+    const byServer = item.reason === 'mcp-server-unregistered' || item.reason === 'team-mcp-server-missing'
+    const title = byServer ? (item.reason === 'team-mcp-server-missing' ? 'team:' : '') + (item.server ?? item.name) : item.name
+    const key = item.reason + ':' + title
+    let group = groups.get(key)
+    if (group === undefined) {
+      group = { title, reason: item.reason, names: new Set(), sessions: new Set(), suggestions: new Set() }
+      groups.set(key, group)
     }
+    group.names.add(item.name)
+    if (item.session !== undefined) group.sessions.add(item.session)
+    for (const suggestion of item.suggestions ?? []) group.suggestions.add(suggestion)
   }
-  const out: HealthProblem[] = []
-  for (const group of byServer.values()) {
-    const names = [...group.names].join(', ')
-    const sugs = [...group.suggestions].slice(0, 3)
-    const detail = sugs.length > 0 ? `${names}；相近已注册：${sugs.join(', ')}` : names
-    out.push({
-      code: 'extra-tool-unresolved',
-      title: group.reason === 'team-mcp-server-missing' ? `team:${group.server}` : group.server,
-      reason: group.reason,
-      detail,
-    })
-  }
-  for (const group of byTool.values()) {
-    const sugs = [...group.suggestions].slice(0, 3)
-    const parts: string[] = []
-    if (group.server !== undefined) parts.push(`服务器 ${group.server} 已存在但未注册该工具`)
-    if (sugs.length > 0) parts.push(`相近已注册：${sugs.join(', ')}`)
-    out.push({
-      code: 'extra-tool-unresolved',
-      title: group.name,
-      reason: 'tool-not-registered',
-      detail: parts.length > 0 ? parts.join('；') : '宿主未注册该工具',
-    })
-  }
-  return out
+  return [...groups.values()].map(group => ({
+    code: 'extra-tool-unresolved',
+    title: group.title,
+    reason: group.reason,
+    detail: [...group.names, ...(group.sessions.size > 0 ? ['sessions: ' + [...group.sessions].join(', ')] : []), ...[...group.suggestions].slice(0, 3)].join('; '),
+  }))
 }

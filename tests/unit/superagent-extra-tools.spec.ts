@@ -84,7 +84,7 @@ describe('#920 extraTools parsing and closest candidate matching', () => {
       expect.objectContaining({
         role: 'member',
         name: 'mcp__workbench-market__dataset_list',
-        reason: 'mcp-server-missing',
+        reason: 'mcp-server-unregistered',
         server: 'workbench-market',
         suggestions: ['mcp__json-workbench-market__dataset_list'],
       }),
@@ -105,12 +105,55 @@ describe('#920 extraTools parsing and closest candidate matching', () => {
 })
 
 describe('#920 settings write, state memberTools, and health warnings', () => {
+  it('reports a known member scope gap consistently in save, state and health, and clears it after binding', async () => {
+    const name = 'mcp__ok__run'
+    let scope: string[] = []
+    const { h, preset } = makeHost({ registered: () => [name], sessionTools: () => scope, loaded: new Set(['session-r', 'session-m1', 'session-m2']) })
+    try {
+      const saved = h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)
+      expect(saved).toMatchObject({ ok: true, unresolved: expect.arrayContaining([expect.objectContaining({ name, reason: 'not-in-session-scope' })]) })
+      const row = h.memberTools().find(r => r.session === 'session-m1')!
+      expect(row).toMatchObject({ effective: [], unresolved: [expect.objectContaining({ name, reason: 'not-in-session-scope' })] })
+      const problem = h.health().find(p => p.code === 'extra-tool-unresolved')
+      expect(problem).toMatchObject({ title: name, reason: 'not-in-session-scope' })
+      expect(problemText(problem!)).toContain('会话')
+      scope = [name]
+      expect(h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)).toMatchObject({ ok: true, unresolved: [] })
+      expect(h.memberTools().find(r => r.session === 'session-m1')?.effective).toEqual([name])
+      expect(h.health().filter(p => p.code === 'extra-tool-unresolved')).toEqual([])
+    } finally { await h.stop() }
+  })
+
+  it('never calls unknown session scope effective or overrides canonical role refusal for unloaded members', async () => {
+    const { h, preset } = makeHost({ registered: () => ['a2a_route', 'mcp__ok__run'], loaded: new Set(['session-r']) })
+    try {
+      h.saveSettings({ extraTools: { member: ['a2a_route', 'mcp__ok__run'] } }, () => true, preset)
+      expect(h.memberTools().find(r => r.session === 'session-m1')).toMatchObject({
+        sessionLoaded: false, effective: [], unresolved: [
+          expect.objectContaining({ name: 'a2a_route', reason: 'not-grantable' }),
+          expect.objectContaining({ name: 'mcp__ok__run', reason: 'session-scope-unknown' }),
+        ],
+      })
+    } finally { await h.stop() }
+  })
+
+  it('treats an absent host MCP registration as unknown configuration, including when another tool from the server is registered', () => {
+    for (const registered of [[], ['mcp__ready__other']]) {
+      const item = resolveExtraTools({ member: ['mcp__ready__run'] }, registered).unresolved[0]!
+      expect(item.reason).toBe(registered.length === 0 ? 'mcp-server-unregistered' : 'tool-not-registered')
+      expect(item.nextStep).toContain('configuration')
+      expect(item.nextStep).not.toContain('is not configured')
+      expect(item.nextStep).not.toContain('is configured, but')
+      expect(item.nextStep).not.toContain('Add it')
+    }
+  })
+
   it('saves extraTools normally while returning unresolved entries with closest candidates and emitting grouped health warnings', async () => {
     let registered = ['bash', 'mcp__json-workbench-market__dataset_list', 'mcp__json-workbench-market__dataset_query']
     const { h, preset } = makeHost({
       registered: () => registered,
-      sessionTools: id => id === 'session-m1' ? registered : undefined,
-      loaded: new Set(['session-r', 'session-m1']),
+      sessionTools: () => registered,
+      loaded: new Set(['session-r', 'session-m1', 'session-m2']),
     })
 
     const saved = h.saveSettings({
@@ -135,7 +178,7 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     expect(saved.unresolved?.[0]).toMatchObject({
       role: 'member',
       name: 'mcp__workbench-market__dataset_query',
-      reason: 'mcp-server-missing',
+      reason: 'mcp-server-unregistered',
       server: 'workbench-market',
       suggestions: ['mcp__json-workbench-market__dataset_query'],
     })
@@ -150,7 +193,7 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     expect(unresolvedProblem).toMatchObject({
       code: 'extra-tool-unresolved',
       title: 'workbench-market',
-      reason: 'mcp-server-missing',
+      reason: 'mcp-server-unregistered',
     })
     expect(unresolvedProblem?.detail).toContain('mcp__workbench-market__dataset_list')
     expect(unresolvedProblem?.detail).toContain('mcp__json-workbench-market__dataset_list')
@@ -170,7 +213,7 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     registered = ['bash']
     expect(h.health().find(p => p.code === 'extra-tool-unresolved')).toMatchObject({
       title: 'json-workbench-market',
-      reason: 'mcp-server-missing',
+      reason: 'mcp-server-unregistered',
     })
     await h.stop()
   })
@@ -208,19 +251,21 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
       effective: ['mcp__ok__run'],
       unresolved: [
         expect.objectContaining({ name: 'mcp__preset_only__tool', reason: 'not-in-session-scope' }),
-        expect.objectContaining({ name: 'mcp__missing__call', reason: 'mcp-server-missing', server: 'missing' }),
+        expect.objectContaining({ name: 'mcp__missing__call', reason: 'mcp-server-unregistered', server: 'missing' }),
         expect.objectContaining({ name: 'bash', reason: 'blocked-by-policy' }),
       ],
     })
 
-    // Unloaded member m2 falls back to host registeredTools while marking sessionLoaded: false.
+    // An unloaded member has unknown scope; host registrations do not prove tools are effective.
     const m2Row = st.memberTools.find(r => r.session === 'session-m2')
     expect(m2Row).toMatchObject({
       role: 'member',
       sessionLoaded: false,
-      effective: ['mcp__ok__run', 'mcp__preset_only__tool'],
+      effective: [],
       unresolved: [
-        expect.objectContaining({ name: 'mcp__missing__call', reason: 'mcp-server-missing' }),
+        expect.objectContaining({ name: 'mcp__ok__run', reason: 'session-scope-unknown' }),
+        expect.objectContaining({ name: 'mcp__preset_only__tool', reason: 'session-scope-unknown' }),
+        expect.objectContaining({ name: 'mcp__missing__call', reason: 'mcp-server-unregistered' }),
         expect.objectContaining({ name: 'bash', reason: 'blocked-by-policy' }),
       ],
     })
@@ -239,14 +284,14 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
 
   it('unresolvedExtraToolHealth separates missing host MCP servers, missing team MCP servers, and missing tools', () => {
     const problems = unresolvedExtraToolHealth([
-      { role: 'member', name: 'mcp__s1__a', reason: 'mcp-server-missing', server: 's1', nextStep: 'x' },
-      { role: 'member', name: 'mcp__s1__b', reason: 'mcp-server-missing', server: 's1', nextStep: 'x' },
+      { role: 'member', name: 'mcp__s1__a', reason: 'mcp-server-unregistered', server: 's1', nextStep: 'x' },
+      { role: 'member', name: 'mcp__s1__b', reason: 'mcp-server-unregistered', server: 's1', nextStep: 'x' },
       { role: 'member', name: 'team__t1__a', reason: 'team-mcp-server-missing', server: 't1', nextStep: 'x' },
       { role: 'member', name: 'custom_missing', reason: 'tool-not-registered', nextStep: 'x' },
     ])
     expect(problems).toHaveLength(3)
     expect(problems.map(p => [p.title, p.reason])).toEqual([
-      ['s1', 'mcp-server-missing'],
+      ['s1', 'mcp-server-unregistered'],
       ['team:t1', 'team-mcp-server-missing'],
       ['custom_missing', 'tool-not-registered'],
     ])
@@ -267,7 +312,7 @@ describe('#920 CLI a2a-net user state --team output', () => {
           unresolved: [{
             role: 'member',
             name: 'mcp__workbench-market__dataset_list',
-            reason: 'mcp-server-missing',
+            reason: 'mcp-server-unregistered',
             server: 'workbench-market',
             suggestions: ['mcp__json-workbench-market__dataset_list'],
             nextStep: 'Configure MCP server',
@@ -281,6 +326,7 @@ describe('#920 CLI a2a-net user state --team output', () => {
           effective: [],
           unresolved: [],
         },
+        { session: 'session-m2', name: '未加载成员', role: 'member', sessionLoaded: false, effective: [], unresolved: [{ role: 'member', name: 'registered_tool', reason: 'session-scope-unknown', nextStep: 'Load the session to verify' }] },
       ],
     }
     const server = createServer((req, res) => {
@@ -296,11 +342,12 @@ describe('#920 CLI a2a-net user state --team output', () => {
     try {
       const plain = await execFileAsync(process.execPath, [CLI, 'user', 'state', '--team', 'ops', '--home', `http://127.0.0.1:${addr.port}`], { env })
       expect(plain.stdout).toContain('t1  working  供数任务')
-      expect(plain.stdout).toContain('tools  采集席 (member)  effective: mcp__ygl__trees  unresolved: mcp__workbench-market__dataset_list[mcp-server-missing (did you mean mcp__json-workbench-market__dataset_list?)]')
+      expect(plain.stdout).toContain('tools  采集席 (member)  effective: mcp__ygl__trees  unresolved: mcp__workbench-market__dataset_list[mcp-server-unregistered (did you mean mcp__json-workbench-market__dataset_list?)]')
       expect(plain.stdout).not.toContain('tools  总工')
+      expect(plain.stdout).toContain('tools  未加载成员 (member)  effective: (none)  unresolved: registered_tool[session-scope-unknown]')
 
       const jsonOut = await execFileAsync(process.execPath, [CLI, 'user', 'state', '--team', 'ops', '--json', '--home', `http://127.0.0.1:${addr.port}`], { env })
-      expect(JSON.parse(jsonOut.stdout).memberTools).toHaveLength(2)
+      expect(JSON.parse(jsonOut.stdout).memberTools).toHaveLength(3)
     } finally {
       await new Promise<void>(r => server.close(() => r()))
     }

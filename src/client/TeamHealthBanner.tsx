@@ -35,8 +35,11 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'mcp-no-seat') return team + t('team.healthMcpNoSeat', { server: row.title ?? '' })
   if (row.code === 'mcp-token-unavailable') return team + t('team.healthMcpUnavailable', { server: row.title ?? '' })
   if (row.code === 'extra-tool-unresolved') {
-    if (row.reason === 'mcp-server-missing') return team + t('team.healthExtraToolMissingServer', { server: row.title ?? '', detail: row.detail ?? '' })
+    if (row.reason === 'mcp-server-unregistered') return team + t('team.healthExtraToolMissingServer', { server: row.title ?? '', detail: row.detail ?? '' })
     if (row.reason === 'team-mcp-server-missing') return team + t('team.healthExtraToolMissingTeamServer', { server: (row.title ?? '').replace(/^team:/, ''), detail: row.detail ?? '' })
+    if (row.reason === 'not-in-session-scope') return team + t('team.healthExtraToolScope', { tool: row.title ?? '', detail: row.detail ?? '' })
+    if (row.reason === 'session-scope-unknown') return team + t('team.healthExtraToolUnknownScope', { tool: row.title ?? '', detail: row.detail ?? '' })
+    if (row.reason === 'not-grantable' || row.reason === 'blocked-by-policy') return team + t('team.healthExtraToolPolicy', { tool: row.title ?? '', detail: row.detail ?? '' })
     return team + t('team.healthExtraToolNotRegistered', { tool: row.title ?? '', detail: row.detail ?? '' })
   }
   if (row.code === 'member-not-loaded') return team + t('team.healthMember', { session: who })
@@ -77,7 +80,7 @@ export function TeamHealthBanner({ t }: PropsLocale<'a2aNet'>) {
   return (
     <div role="alert" className={styles.health}>
       <strong>{t('team.healthTitle', { count: String(rows.length) })}</strong>
-      {rows.slice(0, 5).map(row => <span key={`${row.code}:${row.session ?? row.ticketId ?? row.title ?? ''}:${row.team}`}>{healthLine(row, t)}</span>)}
+      {rows.slice(0, 5).map(row => <span key={`${row.code}:${row.reason ?? ''}:${row.session ?? row.ticketId ?? row.title ?? ''}:${row.team}`}>{healthLine(row, t)}</span>)}
       <a className={styles.link} href="/__dsh_a2a_nexus/" target="_blank" rel="noreferrer">{t('team.open')}</a>
     </div>
   )
