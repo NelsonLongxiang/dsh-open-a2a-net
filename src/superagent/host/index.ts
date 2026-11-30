@@ -37,6 +37,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
+import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
@@ -3268,7 +3269,7 @@ export class SuperagentHost {
     }
   }
 
-  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean } } | { ok: false; error: string } {
+  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean }; unresolved?: readonly UnresolvedExtraTool[] } | { ok: false; error: string } {
     // Repositories are checked against the pool this write leads to: the canvas and router it names, or the current ones.
     const fields = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
     const pick = <K extends 'canvas' | 'router'>(key: K): string | undefined => key in fields ? (typeof fields[key] === 'string' && fields[key] !== '' ? fields[key] as string : undefined) : this.settingsValue[key]
@@ -3324,7 +3325,10 @@ export class SuperagentHost {
     const castOff = turnedOff.length > 0 ? this.withdrawCastsFor(turnedOff) : undefined
     this.executor.launch()
     this.pass()
-    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}) }
+    const registered = this.d.registeredTools?.()
+    const unresolved = registered !== undefined ? this.unresolvedExtraTools(registered) : undefined
+    const reportUnresolved = unresolved !== undefined && ('extraTools' in fields || unresolved.length > 0)
+    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}), ...(reportUnresolved ? { unresolved } : {}) }
   }
 
   /**
@@ -3438,6 +3442,8 @@ export class SuperagentHost {
       for (const member of members) if (!loaded(member)) out.push({ code: 'member-not-loaded', session: member })
     }
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
+    const registered = this.d.registeredTools?.()
+    if (registered !== undefined) out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
@@ -3504,6 +3510,25 @@ export class SuperagentHost {
     return out
   }
 
+  /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
+  private unresolvedExtraTools(registered: readonly string[]): readonly UnresolvedExtraTool[] {
+    const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
+    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+    const unique = new Map<string, UnresolvedExtraTool>()
+    for (const item of [...host, ...members.flatMap(row => row.unresolved)]) {
+      const key = JSON.stringify([item.role, item.name, item.reason, item.session])
+      unique.set(key, item)
+    }
+    return [...unique.values()]
+  }
+
+  /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
+  memberTools(): MemberToolsView[] {
+    const registered = this.d.registeredTools?.()
+    if (registered === undefined) return []
+    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+  }
+
   /** When a waiting Assignment began waiting: its createdAt, or undefined when the ticket or Assignment is gone. */
   private queuedSince(q: QueuedAssignment): string | undefined {
     const ticket = this.store.tickets.get(q.ticketId)
@@ -3539,6 +3564,7 @@ export class SuperagentHost {
       refusals: { counts: Object.fromEntries(this.refusalCounts), recent: [...this.refusalRecent] },
       credentialAudit: [...this.credentialHits],
       mcp: { servers: this.mcp.status(), calls: this.mcp.calls().slice(-50) },
+      memberTools: this.memberTools(),
       settingsHistory: this.settingsHistory.list(),
       casts: this.castsView(),
       modelResults: Object.fromEntries(this.modelResults),

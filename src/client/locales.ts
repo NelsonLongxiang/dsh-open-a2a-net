@@ -54,6 +54,12 @@ export type A2aNetKey =
   | 'team.healthRouterFailed'
   | 'team.healthMcpNoSeat'
   | 'team.healthMcpUnavailable'
+  | 'team.healthExtraToolMissingServer'
+  | 'team.healthExtraToolMissingTeamServer'
+  | 'team.healthExtraToolNotRegistered'
+  | 'team.healthExtraToolScope'
+  | 'team.healthExtraToolUnknownScope'
+  | 'team.healthExtraToolPolicy'
   | 'team.healthMember'
   | 'team.healthQuiet'
   | 'team.healthQueued'
@@ -136,6 +142,12 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthMcpNoSeat': '团队 MCP 服务器 {server} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌',
   'team.healthMcpUnavailable': '团队 MCP 服务器 {server} 换不到席位令牌，成员对它的调用会失败（详情见团队页健康）',
+  'team.healthExtraToolMissingServer': 'extraTools 引用的 MCP 服务器 {server} 没有已注册工具（{detail}）；配置与连接状态未知，请核对 DSH MCP 设置及工具发现状态',
+  'team.healthExtraToolScope': 'extraTools 工具 {tool} 已注册但不在成员会话作用域（{detail}）；请核对会话工具绑定',
+  'team.healthExtraToolUnknownScope': 'extraTools 工具 {tool} 的会话作用域未知，尚未确认为生效（{detail}）；请加载会话后核验',
+  'team.healthExtraToolPolicy': 'extraTools 工具 {tool} 被现有角色或团队策略拒绝（{detail}）；请核对配置中的工具名',
+  'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
+  'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
   'team.healthMember': '成员会话 {session} 没有加载，工单派不给它，打开这个会话即可',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
@@ -231,6 +243,12 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthMcpNoSeat': 'Team MCP server {server} is not usable yet: no team member has a seat id, and the market issues tokens only to seats in the roster',
   'team.healthMcpUnavailable': 'Team MCP server {server}: no seat token can be had, so members\' calls to it fail (details in the team health)',
+  'team.healthExtraToolMissingServer': 'extraTools MCP server {server} has no registered tools ({detail}); configuration and connection state are unknown; check DSH MCP settings and tool discovery',
+  'team.healthExtraToolScope': 'extraTools entry {tool} is registered but outside the member session scope ({detail}); check session tool bindings',
+  'team.healthExtraToolUnknownScope': 'extraTools entry {tool} has unknown session scope and is not confirmed effective ({detail}); load the session to verify',
+  'team.healthExtraToolPolicy': 'extraTools entry {tool} is refused by existing role or team policy ({detail}); check the configured tool name',
+  'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
+  'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',
   'team.healthMember': 'Member session {session} is not loaded, so tickets cannot reach it. Open that session',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',

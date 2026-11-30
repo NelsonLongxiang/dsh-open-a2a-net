@@ -2391,6 +2391,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
     selectModel: (sessionId, pick) => selectSessionModel(sessionNodes.has(sessionId), ctx.get('sessionController' as never), sessionId, pick),
     staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) void staffing?.cardDecided(changeId, ref, confirmed) },
     mcpToolsChanged: () => teamMcpTools?.refresh(),
+    registeredTools: () => {
+      const registry = ctx.get('tools') as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+      if (registry?.schemas === undefined) return undefined
+      const names = new Set<string>()
+      try { for (const s of registry.schemas()) names.add(s.name) } catch { /* ignore */ }
+      for (const agent of sessionNodes.values()) {
+        try {
+          const t = (agent as unknown as RoleAgent).ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+          const scope = scopeKeyOf((agent as unknown as RoleAgent).ctx)
+          if (t?.schemas !== undefined && scope !== undefined) for (const s of t.schemas(scope)) names.add(s.name)
+        } catch { /* ignore */ }
+      }
+      return [...names]
+    },
+    sessionTools: id => {
+      const agent = sessionNodes.get(id) as unknown as RoleAgent | undefined
+      if (agent === undefined) return undefined
+      try {
+        const t = agent.ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+        const scope = scopeKeyOf(agent.ctx)
+        if (t?.schemas === undefined || scope === undefined) return undefined
+        return t.schemas(scope).map(s => s.name)
+      } catch { return undefined }
+    },
     // Seat tokens for the market's MCP: the node key signs the exchange; the root is the origin this host publishes its card on.
     seatSigner: { root: () => originOf(ownCardUrl), host: () => ownCanvasFingerprint, sign: text => edSign(undefined, Buffer.from(text, 'utf8'), nodePrivateKey).toString('base64') },
     bootSettled: () => bootPrewarm.settled(),
