@@ -21,6 +21,12 @@ const posts = (f: ReturnType<typeof serve>) => f.mock.calls.filter(([, init]) =>
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 describe('the decisions view', () => {
+  it('#821 retains the approver identity in a settled receipt', async () => {
+    serve([card({ source: 'observer', observerResult: { generation: 'v-approver', role: 'approver', name: 'Named reviewer', at: '2026-11-30T01:00:00Z', state: 'applied', option: '升级', reason: 'fixture', canCorrect: false } })])
+    render(<DecisionList t={t} />)
+    expect((await screen.findByText(/Approver decision · Named reviewer/)).textContent).toContain(en['team.observerState.applied'])
+    expect(screen.queryByRole('button', { name: en['team.approve'] })).toBeNull()
+  })
   it('marks the recommendation, and approves it with one click at P2', async () => {
     const f = serve([card()])
     render(<DecisionList t={t} />)

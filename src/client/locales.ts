@@ -74,6 +74,7 @@ export type A2aNetKey =
   | 'team.healthQueuedAllBusy'
   | 'team.decisionsCount'
   | 'team.observerDecision'
+  | 'team.approverDecision'
   | 'team.observerCorrect'
   | 'team.observerCorrection'
   | 'team.observerState.pending'
@@ -161,6 +162,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthQueuedStalled': '有空闲成员，但这些工单一直没派出去，原因不明；可请总工改派',
   'team.healthQueuedAllBusy': '所有成员都在忙',
   'team.decisionsCount': '待你决定（{count}）',
+  'team.approverDecision': '审批人代决 · {name} · {at} · {option} · {state}',
   'team.observerDecision': '观察者代决 · {name} · {at} · {option} · {state}',
   'team.observerCorrect': '记录改判，不撤回原动作',
   'team.observerCorrection': '属主改判：{option}',
@@ -262,6 +264,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthQueuedStalled': 'a member is free, yet these tickets have not gone out; the cause is not known, the router can reassign',
   'team.healthQueuedAllBusy': 'every member is busy',
   'team.decisionsCount': 'Waiting for your decision ({count})',
+  'team.approverDecision': 'Approver decision · {name} · {at} · {option} · {state}',
   'team.observerDecision': 'Observer decision · {name} · {at} · {option} · {state}',
   'team.observerCorrect': 'Record correction without undoing the original action',
   'team.observerCorrection': 'Owner correction: {option}',

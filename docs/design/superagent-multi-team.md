@@ -35,10 +35,12 @@ Today one DSH instance runs one team. `SuperagentHost` holds one settings file, 
   - 「接这一单，并把发送方加进名单」: the same, and the sender also goes on `bots.a2a`. Later messages then pass through the bot path: `auto` plus a matching rule.
   - 「不接」: the sender gets the refusal receipt, saying the owner declined.
 
+  A waiting card also says what listing the sender would do under the team's accept mode and rules at the time it is read (2026-12-01). A listed sender's later requests take the bot path and raise no `sender` card: under `off` they are refused; under `observe` none opens a new ticket (a rule match is recorded as "would accept"); under `auto` only a match with an enabled rule opens one. Outside `off` the router may still attach such a request to an open ticket or only confirm it. An owner who means to take just this message chooses 「接这一单」.
+
   While the card waits, the sender gets an `acknowledged` receipt, so its row leaves the queue count, and the tab shows it as waiting. No new trust is added: the decision is the receiving owner's, typed by them (D10). Limits keep a stranger from filling the decision list:
   - one waiting card per sender, and at most ten at a time;
   - a message older than a day is not held;
-  - every other unlisted message is refused as before.
+  - every other unlisted message is refused as before. A refusal caused by one of the two card limits says which (the sender already has a request waiting, or too many wait) and that this message is refused, to be sent again if still needed. A message refused before its sender was listed gets no card either; its refusal says so.
 
 - **M13 A linked host's session reaches a superagent team (owner ruling 2026-11-14, option B).** Two instances that use the same zone (the default `dsh`) could not ask each other's superagent teams: the host gate's target-level rule (F5) wanted the caller to share a team with the team itself, and a team session joins no other team. Now a request — never a receipt — reaches a superagent team's canvas address when:
   - it carries a bound OriginClaim from a root card, not this host's own key and not a CLI identity;
