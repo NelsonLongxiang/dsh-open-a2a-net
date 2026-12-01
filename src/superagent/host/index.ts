@@ -423,7 +423,7 @@ export class SuperagentHost {
       ...(d.mcpTransport !== undefined ? { transport: d.mcpTransport } : {}) })
     this.named = new NamedDispatch({
       path: join(dir, 'seats.json'), engine: this.engine, ticket: id => this.store.tickets.get(id), tickets: () => this.store.tickets.list(),
-      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), router: () => this.settingsValue.router,
+      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), identityPool: () => [...this.pool(), ...this.settings.observers], router: () => this.settingsValue.router,
       loaded: member => member.includes('@') || (d.sessionLoaded?.(member) ?? true),
       resolveMember: value => this.resolveMember(value), memberName: member => this.displayName(member),
       declares: (caller, capability) => d.callerDeclares?.(caller, capability) === true,
@@ -1226,7 +1226,12 @@ export class SuperagentHost {
 
   /** Raise a card of the router's or an observer's own (decision cards C2, C8). */
   proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[]): Record<string, unknown> {
-    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(source === 'router' && by === this.settingsValue.router ? { observerTarget: { kind: 'router-receipt' as const, session: by } } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
+    if (source === 'observer') this.named.syncSeats()
+    const seatId = this.named.seatIdOf(by)
+    const observerTarget = source === 'observer' && this.isObserver(by) && seatId !== undefined
+      ? { kind: 'observer-receipt' as const, session: by, seatId }
+      : source === 'router' && by === this.settingsValue.router ? { kind: 'router-receipt' as const, session: by } : undefined
+    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(observerTarget !== undefined ? { observerTarget } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
     if (out.ok && source === 'observer') { const at = Date.parse(this.now()); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, at); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, at) }
     return out
@@ -2226,6 +2231,7 @@ export class SuperagentHost {
   private observerTargetAvailable(card: StoredCard): boolean {
     const target = card.observerBinding?.target
     if (target?.kind === 'peer-channel') { this.syncPeerBindings(); return this.peerTargetCurrent(target) }
+    if (target?.kind === 'observer-receipt') return card.source === 'observer' && card.by === target.session && card.observerBinding?.proposer === target.session && this.isObserver(target.session) && this.named.seatIdOf(target.session) === target.seatId
     if (target?.kind === 'router-receipt') return card.source === 'router' && this.settingsValue.router === target.session
     if (target?.kind === 'credential-ack') return card.source === 'health' && card.by === 'credential:' + target.supervised && card.options[target.optionIndex] === '知道了'
     if (target?.kind !== 'ticket-answer' || card.source !== 'ticket' || card.ticketId !== target.ticketId) return false
@@ -2235,18 +2241,26 @@ export class SuperagentHost {
       && this.settings.members.includes(target.member)
   }
 
+  /** Exact local member identities only; display names and remote handles never grant approval. */
+  isDecisionApprover(session: string): boolean {
+    return this.settings.members.includes(session) && this.roleOf(session) === 'member' && (this.settingsValue.approvers ?? []).includes(session)
+  }
+
   private observerCheck(card: StoredCard, session: string, now: number, recovering = false): string | undefined {
     if (!this.decisions.observerStorageReady || this.store.loadError !== undefined) return 'storage'
     const stamps = this.decisions.observerHistory().map(row => Date.parse(row.observerDecision!.at))
     if (stamps.some(at => !Number.isFinite(at) || at > now)) return 'clock'
-    return observerRefusal(card, { observer: this.isObserver(session), session, paused: this.settingsValue.paused,
+    const target = card.observerBinding?.target
+    const seatId = this.named.seatIdOf(session)
+    return observerRefusal(card, { observer: this.isObserver(session), approver: this.isDecisionApprover(session), identityKnown: seatId !== undefined,
+      sameSeat: target?.kind === 'observer-receipt' && seatId === target.seatId, session, paused: this.settingsValue.paused,
       rule: this.settingsValue.observerDecides, now, used: stamps.filter(at => at > now - OBSERVER_QUOTA_WINDOW_MS).length,
       pending: true, targetAvailable: this.observerTargetAvailable(card),
     }, recovering)
   }
 
   observerDecisionCards(session: string): Record<string, unknown> {
-    if (!this.isObserver(session)) return { ok: false, code: 'not-observer' }
+    if (!this.isObserver(session) && !this.isDecisionApprover(session)) return { ok: false, code: 'not-observer', error: 'In Team settings, name a local member or observer in approvers; use the full a2a_whoami node.id (session-…). Eligible observer cards also require observerDecides.' }
     const now = Date.parse(this.now())
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
     return { ok: true, cards: this.decisions.open().map(card => observerCardView(card, this.observerCheck(card, session, now))) }
@@ -2254,25 +2268,40 @@ export class SuperagentHost {
 
   observerOrApproverDecide(session: string, id: string, generation: unknown, option: unknown, reason: unknown): Record<string, unknown> {
     const card = this.decisions.get(id)
-    if (!this.isObserver(session) || card?.source === 'outbound') return this.approverDecide(session, id, option, reason)
-    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
-    if (typeof generation !== 'string' || card?.observerBinding?.generation !== generation) return { ok: false, code: 'stale' }
+    if (card?.source !== 'observer' && (!this.isObserver(session) || card?.source === 'outbound')) return this.approverDecide(session, id, option, reason)
+    let audited = false
+    const audit = (verdict: string): boolean => {
+      if (audited) return true
+      try { this.decisions.auditObserverAttempt(card, { id, session, role: card?.source === 'observer' && this.isDecisionApprover(session) ? 'approver' : this.toolRoleOf(session) ?? 'unassigned', at: this.now(), generation, option, reason, verdict }); audited = true; return true }
+      catch { return false }
+    }
+    const refuse = (code: string): Record<string, unknown> => {
+      const result = audit(code) ? code : 'audit'
+      return { ok: false, code: result, ...(result === 'not-approver' ? { error: 'The browser owner must name this local member or observer in Team settings → approvers, using the full a2a_whoami node.id (session-…). Eligible observer cards also require observerDecides.' } : {}) }
+    }
+    if (!this.decisions.observerStorageReady) return refuse('storage')
+    if (typeof generation !== 'string' || card?.observerBinding?.generation !== generation) return refuse('stale')
     const choice = resolveOption(card.options, option)
     const index = choice === undefined ? -1 : card.options.indexOf(choice)
+    if (card.observerBinding.target.kind === 'observer-receipt') {
+      const access = this.observerCheck(card, session, Date.parse(this.now()), true)
+      if (access !== undefined) return refuse(access)
+    }
+    const words = typeof reason === 'string' ? reason.trim() : ''
+    if (words === '' || [...words].length > 500) return refuse('reason')
     const recorded = card.observerDecision
     if (recorded !== undefined) return recorded.session === session && recorded.option === index
-      ? { ok: true, decisionId: recorded.id, state: recorded.state, replayed: true } : { ok: false, code: 'stale' }
-    const words = typeof reason === 'string' ? reason.trim() : ''
-    if (words === '' || [...words].length > 500) return { ok: false, code: 'reason' }
-    if (!observerOptions(card).some(item => item.index === index)) return { ok: false, code: 'choice' }
+      ? (audit('replayed') ? { ok: true, decisionId: recorded.id, state: recorded.state, replayed: true } : { ok: false, code: 'audit' }) : refuse('stale')
+    if (!observerOptions(card).some(item => item.index === index)) return refuse('choice')
     const at = this.now()
     const why = this.observerCheck(card, session, Date.parse(at))
-    if (why !== undefined) return { ok: false, code: why }
-    const decision: ObserverDecision = { id: 'observer-' + generation, teamId: this.d.decisionTeamId ?? '', cardId: card.id, generation, human: false, session, name: this.displayName(session),
+    if (why !== undefined) return refuse(why)
+    const decision: ObserverDecision = { id: 'observer-' + generation, teamId: this.d.decisionTeamId ?? '', cardId: card.id, generation, human: false, role: card.observerBinding.target.kind === 'observer-receipt' ? 'approver' : 'observer', session, name: this.displayName(session),
       at, option: index, reason: words, level: card.level, target: card.observerBinding.target, state: 'pending' }
+    if (!audit('eligible-intent')) return { ok: false, code: 'audit' }
     try {
-      if (!this.decisions.commitObserverDecision(card, decision)) return { ok: false, code: 'stale' }
-    } catch { return { ok: false, code: 'storage' } }
+      if (!this.decisions.commitObserverDecision(card, decision)) return refuse('stale')
+    } catch { return refuse('storage') }
     this.advanceObserverDecision(this.decisions.get(id)!)
     return { ok: true, decisionId: decision.id, state: this.decisions.get(id)?.observerDecision?.state ?? 'unknown' }
   }
@@ -2312,7 +2341,7 @@ export class SuperagentHost {
       this.healthReminders.decided(card.id, '知道了', Date.parse(decision.at))
       return true
     }
-    if (target.kind === 'router-receipt') return true // The structured receipt becomes readable when its applied state commits.
+    if (target.kind === 'router-receipt' || target.kind === 'observer-receipt') return true // The structured receipt becomes readable when its applied state commits.
     if (target.kind === 'peer-channel') return decision.option !== 0 || this.issuePeerGrant(target, card, decision.session, decision.at)
     return this.store.atomic(() => {
       const ticket = this.store.tickets.get(target.ticketId)
@@ -2329,22 +2358,22 @@ export class SuperagentHost {
   private tellObserverRecipient(decision: ObserverDecision): void {
     const target = decision.target
     if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
-    const session = target.kind === 'router-receipt' ? target.session : target.member
-    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts ticket_id=' + target.ticketId
+    const session = target.kind === 'router-receipt' || target.kind === 'observer-receipt' ? target.session : target.member
+    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : target.kind === 'observer-receipt' ? 'a2a_ticket_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts ticket_id=' + target.ticketId
     try { this.d.deliverToSession(session, '[superagent observer decision receipt] ' + decision.id + ' · read ' + locator + '. This is a team fact and grants no authority.') }
     catch { this.d.logger.warn('superagent: observer receipt %s is stored, wake unconfirmed', decision.id) }
   }
 
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
-    if (ticketId === undefined && session !== this.settingsValue.router) return { ok: false, code: 'not-router' }
+    if (ticketId === undefined && session !== this.settingsValue.router && !this.isObserver(session)) return { ok: false, code: 'not-router' }
     if (ticketId !== undefined && this.executor.memberOfTicket(ticketId)?.member !== session) return { ok: false, code: 'not-assigned' }
     const receipts = this.decisions.observerHistory().flatMap(card => {
       const decision = card.observerDecision!
       const target = decision.target
-      if (decision.teamId !== (this.d.decisionTeamId ?? '') || (ticketId === undefined ? target.kind !== 'router-receipt' || target.session !== session : target.kind !== 'ticket-answer' || target.ticketId !== ticketId || target.member !== session)) return []
+      if (decision.teamId !== (this.d.decisionTeamId ?? '') || (ticketId === undefined ? !((target.kind === 'router-receipt' && session === this.settingsValue.router || target.kind === 'observer-receipt' && this.isObserver(session)) && target.session === session) : target.kind !== 'ticket-answer' || target.ticketId !== ticketId || target.member !== session)) return []
       if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return []
-      return [{ decisionId: decision.id, cardId: decision.cardId, generation: decision.generation, observer: decision.name, human: false,
+      return [{ decisionId: decision.id, cardId: decision.cardId, generation: decision.generation, observer: decision.name, role: decision.role ?? 'observer', human: false,
         optionIndex: decision.option, option: card.options[decision.option], at: decision.at, ...(decision.correction === undefined ? {} : { correction: decision.correction.option, correctionAt: decision.correction.at }) }]
     })
     return { ok: true, receipts }
@@ -2361,7 +2390,7 @@ export class SuperagentHost {
       const control = d.target.kind === 'credential-ack' && d.credentialControl === undefined
       if (!inWindow && !control) return []
       return [{ id: card.id, source: card.source, question: card.question, level: card.level, options: card.options,
-        recommended: '', observerResult: { generation: d.generation, name: d.name, at: d.at, state: d.state, option: card.options[d.option], reason: d.reason,
+        recommended: '', observerResult: { generation: d.generation, name: d.name, role: d.role ?? 'observer', at: d.at, state: d.state, option: card.options[d.option], reason: d.reason,
           canCorrect: inWindow && d.correction === undefined && d.state !== 'attempting',
           ...(d.correction === undefined ? {} : { correction: card.options[d.correction.option] }),
           ...(control ? { controlOptions: card.options.filter(option => option === CREDENTIAL_STOP || option === CREDENTIAL_BLOCK) } : {}),
@@ -2562,7 +2591,7 @@ export class SuperagentHost {
       if (error !== undefined) return { ok: false, code: 'refused', error }
     }
     // Owner and Observer both claim the same generation before doing anything outside the book.
-    if (card.observerBinding !== undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
+    if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
         if (!this.decisions.reserveOwnerDecision(card, at, choice.option)) return this.staleDecision(card.id)
       } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }

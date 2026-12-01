@@ -11,6 +11,15 @@ const mount = (s: Record<string, unknown>) => {
 }
 
 describe('the automatic approval section', () => {
+  it('#821 leaves delegation off and names both roles before sending an explicit maxLevel', () => {
+    const { fields, q } = mount(base)
+    expect(document.body.textContent).toContain('审批人名单中的本机成员或观察者')
+    expect(document.body.textContent).toContain('不包含编制确认')
+    expect(q('开启规则内代决').checked).toBe(false)
+    expect(fields.patch()).toEqual({ patch: {} })
+    q('开启规则内代决').checked = true
+    expect(fields.patch()).toEqual({ patch: { observerDecides: { maxLevel: 'P1', perHour: 10 } } })
+  })
   it('starts off with P3, 30 minutes and no sources, and sends nothing untouched', () => {
     const { fields, q } = mount(base)
     expect(q('打开决策卡自动采纳').checked).toBe(false)

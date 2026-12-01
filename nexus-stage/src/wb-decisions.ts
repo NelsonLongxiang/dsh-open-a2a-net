@@ -38,7 +38,7 @@ export interface DecisionCard {
   readonly inputs: Readonly<Record<string, CardInput>>
   /** #888 D5: the host took the recommendation on the owner's setting; the owner may still decide it. */
   readonly autoApproved?: { readonly at: string; readonly minutes: number }
-  readonly observerResult?: { generation: string; name: string; at: string; state: string; option: string; reason: string; canCorrect: boolean; correction?: string; controlOptions: string[] }
+  readonly observerResult?: { generation: string; name: string; role?: 'observer' | 'approver'; at: string; state: string; option: string; reason: string; canCorrect: boolean; correction?: string; controlOptions: string[] }
 }
 
 export interface CardInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }
@@ -94,7 +94,7 @@ export function cardOf(raw: unknown): DecisionCard | undefined {
   }
   const result = r.observerResult !== null && typeof r.observerResult === 'object' ? r.observerResult as Json : undefined
   const observerResult = result === undefined || typeof result.generation !== 'string' || typeof result.name !== 'string' || typeof result.at !== 'string' || typeof result.option !== 'string' ? undefined : {
-    generation: result.generation, name: result.name, at: result.at, state: str(result.state), option: result.option, reason: str(result.reason), canCorrect: result.canCorrect === true,
+    generation: result.generation, name: result.name, role: result.role === 'approver' ? 'approver' as const : 'observer' as const, at: result.at, state: str(result.state), option: result.option, reason: str(result.reason), canCorrect: result.canCorrect === true,
     ...(typeof result.correction === 'string' ? { correction: result.correction } : {}),
     controlOptions: Array.isArray(result.controlOptions) ? result.controlOptions.filter((choice): choice is string => typeof choice === 'string' && options.includes(choice)) : [],
   }
@@ -370,7 +370,7 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     const node = el('div', 'wb-sa-decision')
     node.dataset.card = card.id
     const state = new Map([['pending', '待处理'], ['attempting', '执行中'], ['applied', '已应用'], ['failed', '未应用'], ['unknown', '结果未知']]).get(result.state) ?? '状态未知'
-    node.append(el('div', 'wb-sa-question', card.question), el('div', 'wb-sa-hint', '观察者代决 · ' + result.name + ' · ' + result.at + ' · ' + result.option + ' · ' + state))
+    node.append(el('div', 'wb-sa-question', card.question), el('div', 'wb-sa-hint', (result.role === 'approver' ? '审批人代决 · ' : '观察者代决 · ') + result.name + ' · ' + result.at + ' · ' + result.option + ' · ' + state))
     if (result.reason !== '') node.append(el('div', 'wb-sa-hint', result.reason))
     if (result.correction !== undefined) node.append(el('div', 'wb-sa-hint', '属主改判：' + result.correction))
     if (result.canCorrect) {

@@ -152,8 +152,8 @@ export function ownAddresses(handleOf: ((id: string) => string) | undefined, can
  * @returns the reason to record, or the refusal.
  */
 export function approverCheck(input: { readonly approvers: readonly string[]; readonly role: string | undefined; readonly card: { readonly source: string; readonly by: string } | undefined; readonly session: string; readonly reason: unknown }): { ok: true; reason: string } | { ok: false; code: string; error: string } {
-  if (!input.approvers.includes(input.session) || (input.role !== 'member' && input.role !== 'observer')) return { ok: false, code: 'not-approver', error: 'only a member or observer the owner named as an approver decides outbound cards' }
-  if (input.card === undefined || input.card.source !== 'outbound') return { ok: false, code: 'card', error: 'an approver decides only waiting outbound cards' }
+  if (!input.approvers.includes(input.session) || (input.role !== 'member' && input.role !== 'observer')) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id) to decide outbound cards' }
+  if (input.card === undefined || input.card.source !== 'outbound') return { ok: false, code: 'card', error: 'this outbound approval path decides only waiting outbound cards; observer-proposed cards use kind cards plus owner-enabled observerDecides' }
   if (input.card.by === input.session) return { ok: false, code: 'own', error: 'an approver does not decide a card it raised' }
   const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
   return reason === '' ? { ok: false, code: 'reason', error: 'give the reason for the decision' } : { ok: true, reason: reason.slice(0, 500) }
