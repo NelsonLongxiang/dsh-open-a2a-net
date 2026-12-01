@@ -80,6 +80,43 @@ describe('#921 local member handle dispatch', () => {
     } finally { await h.stop() }
   })
 
+  it('refuses empty, whitespace, empty or non-hex id8 and a reserved dsh/ prefix for a local member', async () => {
+    const h = await team()
+    try {
+      for (const input of ['', '   ', 'lab/', 'lab/zzzzzzzz', 'dsh/aaaa1111', '/aaaa1111']) expect(h.resolveMember(input), JSON.stringify(input)).toBeUndefined()
+      expect(h.memberListLine()).toContain('[lab/aaaa1111]')
+    } finally { await h.stop() }
+  })
+
+  it('matches a handle case-insensitively, including an uppercase id8 copied from a status card', async () => {
+    const h = await team()
+    try {
+      expect(h.resolveMember('LAB/AAAA1111')).toBe(A)
+      expect(h.resolveMember('lab/AAAA1111')).toBe(A)
+    } finally { await h.stop() }
+  })
+
+  it('refuses a split whose later part names an unknown member before any ticket exists', async () => {
+    const h = await team()
+    try {
+      const result = splitRequest(h, { trigger_id: ask(h, ASKED), title: 'Both', scope: 'bounded', reason: 'requested', asked: ASKED,
+        parts: [{ title: 'First', scope: 'one', member: 'lab/aaaa1111' }, { title: 'Second', scope: 'two', member: 'lab/ffff9999' }] })
+      expect(result).toMatchObject({ ok: false, code: 'member' })
+      expect(h.store.tickets.list()).toHaveLength(0)
+    } finally { await h.stop() }
+  })
+
+  it('assign refuses an ambiguous or foreign handle and keeps the member it already has', async () => {
+    const h = await team({ members: [A, TWIN, B] })
+    try {
+      const ticket = accept(h, 'lab/bbbb2222').ticket_id as string
+      expect(h.assignTicket(ticket, 'lab/aaaa1111')).toMatchObject({ ok: false })
+      expect(h.executor.memberOfTicket(ticket)?.member).toBe(B)
+      expect(h.assignTicket(ticket, 'other/bbbb2222')).toMatchObject({ ok: false })
+      expect(h.executor.memberOfTicket(ticket)?.member).toBe(B)
+    } finally { await h.stop() }
+  })
+
   it('does not reinterpret a foreign handle as a member name', async () => {
     const h = await team({ names: { [B]: 'other/aaaa1111' } })
     try { expect(h.resolveMember('other/aaaa1111')).toBeUndefined() } finally { await h.stop() }
