@@ -2444,7 +2444,10 @@ export class SuperagentHost {
     const autoAcked = this.decisions.autoAcked(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
     // #888 D5 I3: cards the host took automatically stay a day too, so the owner sees them and may decide again.
     const autoApproved = this.decisions.autoApprovedSince(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
-    return [...this.decisions.open().filter(card => card.source !== 'ticket'), ...autoAcked, ...autoApproved, ...onTickets]
+    // M12: a waiting sender card says what listing its sender would do under the settings in force now.
+    const open = this.decisions.open().filter(card => card.source !== 'ticket')
+      .map(card => card.source === 'sender' ? { ...card, reason: `${senderListEffect(this.settingsValue)}\n${card.reason ?? ''}` } : card)
+    return [...open, ...autoAcked, ...autoApproved, ...onTickets]
   }
 
   /**
@@ -2908,22 +2911,25 @@ export class SuperagentHost {
   /**
    * Design M12: a message the gate refused only for its sender not being on the bot list waits on a `sender` card for the
    * owner, within limits: one waiting card per sender, {@link SENDER_CARDS_MAX} at a time, a message at most a day old.
-   * @returns the message's state; `busy` (its sender already has a card waiting) or `full` (too many wait) when a limit
-   * kept it off a card, so its refusal can say so; undefined when it is not held for another reason (refused as before).
+   * @returns the message's state; `listed` (its sender has been put on the list since it was refused), `busy` (its sender
+   * already has a card waiting) or `full` (too many wait) when it gets no card for that, so its refusal can say so;
+   * undefined when it is not held for another reason (refused as before).
    */
-  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | 'busy' | 'full' | undefined {
+  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined {
     const known = this.senderChoice(triggerId)
     if (known !== undefined) return known
     const trigger = this.store.triggers.get(triggerId)
     if (trigger === undefined || trigger.source !== 'a2a' || trigger.human === true || trigger.channel?.address.task === undefined) return undefined
     if (Date.parse(this.now()) - Date.parse(trigger.at) > SENDER_HOLD_MAX_AGE_MS || this.a2a.answered(trigger.channel.address.task)) return undefined
+    // A card would call a listed sender unlisted: the message was judged before the listing, and a new one is judged anew.
+    if (this.settingsValue.bots.a2a.includes(trigger.actor.id)) return 'listed'
     const open = this.decisions.open().filter(card => card.source === 'sender')
     if (open.some(card => this.store.triggers.get(card.by)?.actor.id === trigger.actor.id)) return 'busy'
     if (open.length >= SENDER_CARDS_MAX) return 'full'
     const who = trigger.actor.id
     const out = this.decisions.propose({ source: 'sender', by: triggerId, at: this.now(),
       question: clip(`${who} 发来一条需求，发送方不在团队名单上：接不接？`, 400),
-      reason: clip(`发送方不在团队的 A2A 名单上，团队不会自己接。\n${senderListEffect(this.settingsValue)}\n需求原文：\n${trigger.text}`, 3_000),
+      reason: clip(`发送方不在团队的 A2A 名单上，团队不会自己接。需求原文：\n${trigger.text}`, 3_000),
       spec: { level: 'P1', options: [SENDER_TAKE, SENDER_TAKE_LIST, SENDER_DECLINE], recommended: SENDER_TAKE } })
     if (!out.ok) { this.d.logger.warn('superagent: no sender card for %s: %s', triggerId, out.error); return undefined }
     this.d.logger.info('superagent: A2A message %s from %s waits on the owner (card %s)', triggerId, trigger.actor.id, out.id)

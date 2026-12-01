@@ -65,9 +65,10 @@ export interface A2aReceiptsDeps {
   /**
    * Design M12: a message refused only because its sender is not on the bot list may wait on the owner's `sender` card.
    * `hold` while it waits (the sender is told so once), `taken` once the owner took it (the engine judges it again),
-   * `declined` when the owner said no, undefined when it is not held (it is refused as before).
+   * `declined` when the owner said no; `listed`, `busy` or `full` when it gets no card for that reason (it is refused,
+   * saying which); undefined when it is not held (it is refused as before).
    */
-  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | 'busy' | 'full' | undefined
+  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined
   /** The task ledger's state of a request the team identity received; see {@link LedgerOwed}. */
   readonly ledger?: (task: string) => LedgerOwed
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
@@ -262,9 +263,10 @@ export class A2aReceipts {
             if (held === 'hold') { holding.push(triggerId); return }
             if (held === 'taken') return
             if (held === 'declined') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队主人没有接这一单。The team\'s owner declined this request.' })); return }
-            // A limit kept it off a card: say which, so the sender waits instead of sending the same request again.
-            if (held === 'busy') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而且它已有一条需求在等团队主人决定，这条没有另出卡；等那一条有结果后再发。The team did not take this message: the sender is not on the team\'s list and already has a request waiting for the team\'s owner, so this one was not put to the owner; send it again after that one is decided.' })); return }
-            if (held === 'full') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而等团队主人决定的名单外需求已到上限，这条没有出卡；稍后再发。The team did not take this message: the sender is not on the team\'s list and too many such requests are already waiting for the team\'s owner; send it again later.' })); return }
+            // No card for a reason the sender can act on: say it was refused, why, and when sending it again can work.
+            if (held === 'listed') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：它在发送方加进名单之前到达，已拒收；仍需要的话重新发。The team did not take this message: it arrived before the sender was put on the team\'s list; send it again if it is still needed.' })); return }
+            if (held === 'busy') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而且它已有一条需求在等团队主人决定，这条没有另出卡，已拒收；那一条决定后仍需要的话，重新发这一条。The team did not take this message: the sender is not on the team\'s list and already has a request waiting for the team\'s owner, so this one was refused and not put to the owner; once that one is decided, send this one again if it is still needed.' })); return }
+            if (held === 'full') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而等团队主人决定的名单外需求已到上限，这条没有出卡，已拒收；稍后仍需要的话重新发。The team did not take this message: the sender is not on the team\'s list and too many such requests are already waiting for the team\'s owner, so this one was refused; send it again later if it is still needed.' })); return }
           }
           consider(triggerId, () => ({ outcome: 'rejected', text: clip(`团队未接这条消息：${notTakenText(reason)}。The team did not take this message: ${reason === undefined ? 'no reason recorded' : reasonText(reason)}.`, 1_000) }))
         })
