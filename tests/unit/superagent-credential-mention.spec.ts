@@ -81,6 +81,26 @@ describe('run_code: a mention elsewhere in the same call is not a target (#895 r
     recordedOnly("console.log('cli.json'); const cfg = { file: 'README.md' }; const { file: local } = cfg; readFileSync(local)")
   })
 
+  it('nested binding: nested object declaration keeps its card', () => {
+    carded("const cfg = { outer: { file: '/fixture/.npmrc' } }; const { outer: { file: local } } = cfg; readFileSync(local)", 'credential-file')
+  })
+
+  it('nested binding: nested array in object declaration keeps its card', () => {
+    carded("const cfg = { files: ['/fixture/.npmrc'] }; const { files: [local] } = cfg; readFileSync(local)", 'credential-file')
+  })
+
+  it('nested binding: multiline nested declaration keeps its card', () => {
+    carded("const cfg = { outer: { file: '/fixture/.npmrc' } };\nconst {\n outer: { file: local }\n} = cfg; readFileSync(local)", 'credential-file')
+  })
+
+  it('nested binding: unrelated source remains record-only', () => {
+    recordedOnly("console.log('cli.json'); const cfg = { outer: { file: 'README.md' } }; const { outer: { file: local } } = cfg; readFileSync(local)")
+  })
+
+  it('nested binding: source property names do not taint an unrelated local', () => {
+    recordedOnly("const cfg = { outer: { file: '/fixture/.npmrc' } }; const { outer: { file: local } } = cfg; const file = 'README.md'; readFileSync(file)")
+  })
+
   it("requests with a credential header and another session's file keep their cards", () => {
     carded('await fetch(url, { headers: { "Authorization": "' + BEARER + '" } })', 'authorization-header')
     carded("console.log('x'); await fetch(url, { headers: { 'x-api-key': 'abc' } })", 'authorization-header')

@@ -278,7 +278,7 @@ function siteWindow(code: string, at: number, cap = 1200): string {
 }
 
 /** Split a binding at top-level punctuation, not inside a pattern or a quoted/default value. */
-function bindingParts(text: string, separator: string): string[] {
+function bindingParts(text: string, separator: string, firstOnly = false): string[] {
   const out: string[] = []
   let from = 0, depth = 0, quote = ''
   for (let i = 0; i < text.length; i++) {
@@ -291,7 +291,11 @@ function bindingParts(text: string, separator: string): string[] {
     if (ch === '"' || ch === "'" || ch.charCodeAt(0) === 96) { quote = ch; continue }
     if ('{[('.includes(ch)) depth++
     else if ('}])'.includes(ch)) depth--
-    else if (depth === 0 && ch === separator) { out.push(text.slice(from, i)); from = i + 1 }
+    else if (depth === 0 && ch === separator) {
+      out.push(text.slice(from, i))
+      if (firstOnly) return out
+      from = i + 1
+    }
   }
   out.push(text.slice(from))
   return out
@@ -335,7 +339,8 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
   const declared = declaredParams(code)
   // A declaration, a loop over one, or a plain assignment: `let p; p = '…'` still carries the target (#895 residual).
   const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
-  const destructure = /(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([^\n;]{0,400})/g
+  // Scan to the top-level '=' using the same balanced-pattern splitter as paramNames; the first '}' may be nested.
+  const destructure = /(?:const|let|var)\s*(?=\{)/g
   const callback = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
   for (let pass = 0; pass < 3; pass++) {
     let m: RegExpExecArray | null
@@ -348,7 +353,13 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
       if (carried(iterable)) names.add(name)
     }
     destructure.lastIndex = 0
-    while ((m = destructure.exec(code)) !== null) if (carried(m[2]!)) for (const name of paramNames('{' + m[1]! + '}')) names.add(name)
+    while ((m = destructure.exec(code)) !== null) {
+      const tail = code.slice(destructure.lastIndex)
+      const pattern = bindingParts(tail, '=', true)[0]!.trimEnd()
+      if (!pattern.endsWith('}') || tail[pattern.length] === undefined) continue
+      const value = tail.slice(pattern.length).replace(/^\s*=\s*/, '').split(/[\n;]/)[0]!.slice(0, 400)
+      if (carried(value)) for (const name of paramNames(pattern)) names.add(name)
+    }
     callback.lastIndex = 0
     while ((m = callback.exec(code)) !== null) {
       if (!carried(m[1]!)) continue
