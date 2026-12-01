@@ -999,6 +999,9 @@ describe('design M12: a request from an unlisted sender waits on the owner', () 
     await settle()
     expect(cardOf('1')).toMatchObject({ level: 'P1', options: ['接这一单', SENDER_TAKE_LIST, SENDER_DECLINE] })
     expect(cardOf('1')!.reason).toContain('request 1')
+    // Under observe, listing the sender ends both the tickets and these cards: the card says so before the owner chooses.
+    expect(cardOf('1')!.reason).toContain('observe')
+    expect(cardOf('1')!.reason).toContain('只记录「本会接」，不开新单，也不再出这张卡')
     expect(ackFor(first)!.at(-1)).toContain('团队主人决定')
     expect(receiptFor(first)).toBeUndefined()
     // One waiting card per sender: the same sender's next message is refused as before.
@@ -1006,6 +1009,8 @@ describe('design M12: a request from an unlisted sender waits on the owner', () 
     await settle()
     expect(cardOf('2')).toBeUndefined()
     expect(receiptFor(second)!.at(-1)).toContain('名单')
+    // ...and is told why it was not held, so it waits for that card instead of sending again and again.
+    expect(receiptFor(second)!.at(-1)).toContain('已有一条需求在等团队主人决定')
     // The owner must choose; declining tells the sender so.
     expect(h.decide(cardOf('1')!.id, 'choose', undefined, '再说吧')).toMatchObject({ ok: false, code: 'choice' })
     expect(h.decide(cardOf('1')!.id, 'choose', SENDER_DECLINE)).toMatchObject({ ok: true, taken: false })
@@ -1024,6 +1029,35 @@ describe('design M12: a request from an unlisted sender waits on the owner', () 
     expect(h.engine.candidate('3')).toMatchObject({ strength: 'explicit' })
   })
 
+  it('under observe, a listed sender gets neither a ticket nor a card: the consequence the card names', async () => {
+    const { SuperagentHost, SENDER_TAKE_LIST } = await import('../../src/superagent/host/index.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const h = new SuperagentHost({ canvasTeam: canvasOf(['session-r', 'session-m']), home: mkdtempSync(join(tmpdir(), 'sa-sender-listed-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+      homeUrl: () => 'http://127.0.0.1:1', now: () => '2026-11-07T00:05:00.000Z',
+      runCli: async args => args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' })
+    expect(h.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'observe', rules: [{ name: 'deps', text: 'Upgrade.' }] }, () => true)).toMatchObject({ ok: true })
+    const sender = 'dsh/cccccccc'
+    const receive = (n: string) => { const task = `direct-${n.padStart(12, '0')}`; h.engine.receive({ ...wb(n, `ctx-${n}`), source: 'a2a', threads: [{ source: 'a2a', id: `ctx-${n}` }], actor: { source: 'a2a', id: sender }, human: false, channel: { source: 'a2a', thread: `a2a:ctx-${n}`, address: { caller: sender, task, context: `ctx-${n}` } }, addressed: 'direct', meta: { proof: 'cli-identity', admission: 'cli-deposit', taskId: task } } as never); h.pass() }
+    receive('1')
+    expect(h.decide(h.decisionCards().find(c => c.source === 'sender')!.id, 'choose', SENDER_TAKE_LIST)).toMatchObject({ ok: true, taken: true })
+    receive('2')
+    expect(h.engine.candidate('2')).toMatchObject({ strength: 'inferred' })
+    routeItem(h, { trigger_id: '2', kind: 'accept', title: 'bump', scope: 's', reason: 'r', rules: ['deps'] })
+    expect(h.store.decisions.byThread('a2a:ctx-2').at(-1)).toMatchObject({ kind: 'ignore', reason: [{ code: 'observed' }] })
+    expect(h.decisionCards().filter(c => c.source === 'sender' && c.by === '2')).toEqual([])
+    await h.stop()
+  })
+
+  it('says what listing the sender would do under each accept mode', async () => {
+    const { senderListEffect } = await import('../../src/superagent/host/cards.ts')
+    const rule = { name: 'deps', text: 'Upgrade.', enabled: true }
+    expect(senderListEffect({ acceptMode: 'observe', rules: [rule] })).toContain('只记录「本会接」，不开新单')
+    expect(senderListEffect({ acceptMode: 'off', rules: [rule] })).toContain('新需求一律不接')
+    expect(senderListEffect({ acceptMode: 'auto', rules: [{ ...rule, enabled: false }] })).toContain('没有启用的接单规则')
+    expect(senderListEffect({ acceptMode: 'auto', rules: [rule] })).toContain('匹配启用的接单规则才开单')
+    for (const acceptMode of ['observe', 'off', 'auto'] as const) expect(senderListEffect({ acceptMode, rules: [rule] })).toContain('不再出这张卡')
+  })
+
   it('does not hold an old message, and at most ten wait at a time', async () => {
     const { SuperagentHost, SENDER_CARDS_MAX } = await import('../../src/superagent/host/index.ts')
     const h = new SuperagentHost({ canvasTeam: canvasOf(['session-r']), home: mkdtempSync(join(tmpdir(), 'sa-sender-cap-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
@@ -1036,7 +1070,8 @@ describe('design M12: a request from an unlisted sender waits on the owner', () 
     }
     expect(put('1', 'dsh/00000001', '2026-11-07T00:00:00.000Z')).toBeUndefined()
     for (let i = 0; i < SENDER_CARDS_MAX; i++) expect(put(String(10 + i), `dsh/1000000${String(i)}`, '2026-11-08T11:00:00.000Z')).toBe('hold')
-    expect(put('99', 'dsh/99999999', '2026-11-08T11:00:00.000Z')).toBeUndefined()
+    expect(put('99', 'dsh/99999999', '2026-11-08T11:00:00.000Z')).toBe('full')
+    expect(put('98', 'dsh/10000000', '2026-11-08T11:00:00.000Z')).toBe('busy')
   })
 })
 

@@ -35,10 +35,12 @@ Today one DSH instance runs one team. `SuperagentHost` holds one settings file, 
   - 「接这一单，并把发送方加进名单」: the same, and the sender also goes on `bots.a2a`. Later messages then pass through the bot path: `auto` plus a matching rule.
   - 「不接」: the sender gets the refusal receipt, saying the owner declined.
 
+  The card also says, before the owner chooses, what listing the sender would do under the team's current accept mode and rules (2026-12-01): a listed sender's later requests go the bot path and raise no `sender` card again, so under `observe` they are only recorded as "would accept", under `off` or `auto` without an enabled rule they open nothing, and only `auto` with a matching rule opens a ticket. An owner who means to take just this message chooses 「接这一单」.
+
   While the card waits, the sender gets an `acknowledged` receipt, so its row leaves the queue count, and the tab shows it as waiting. No new trust is added: the decision is the receiving owner's, typed by them (D10). Limits keep a stranger from filling the decision list:
   - one waiting card per sender, and at most ten at a time;
   - a message older than a day is not held;
-  - every other unlisted message is refused as before.
+  - every other unlisted message is refused as before. A refusal caused by one of the two card limits says which (the sender already has a request waiting, or too many wait), so the sender waits or sends it again later instead of reading it as a flat "not on the list".
 
 - **M13 A linked host's session reaches a superagent team (owner ruling 2026-11-14, option B).** Two instances that use the same zone (the default `dsh`) could not ask each other's superagent teams: the host gate's target-level rule (F5) wanted the caller to share a team with the team itself, and a team session joins no other team. Now a request — never a receipt — reaches a superagent team's canvas address when:
   - it carries a bound OriginClaim from a root card, not this host's own key and not a CLI identity;

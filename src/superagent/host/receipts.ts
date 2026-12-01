@@ -65,7 +65,7 @@ export interface A2aReceiptsDeps {
    * `hold` while it waits (the sender is told so once), `taken` once the owner took it (the engine judges it again),
    * `declined` when the owner said no, undefined when it is not held (it is refused as before).
    */
-  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | undefined
+  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | 'busy' | 'full' | undefined
   /** The task ledger's state of a request the team identity received; see {@link LedgerOwed}. */
   readonly ledger?: (task: string) => LedgerOwed
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
@@ -253,6 +253,9 @@ export class A2aReceipts {
             if (held === 'hold') { holding.push(triggerId); return }
             if (held === 'taken') return
             if (held === 'declined') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队主人没有接这一单。The team\'s owner declined this request.' })); return }
+            // A limit kept it off a card: say which, so the sender waits instead of sending the same request again.
+            if (held === 'busy') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而且它已有一条需求在等团队主人决定，这条没有另出卡；等那一条有结果后再发。The team did not take this message: the sender is not on the team\'s list and already has a request waiting for the team\'s owner, so this one was not put to the owner; send it again after that one is decided.' })); return }
+            if (held === 'full') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而等团队主人决定的名单外需求已到上限，这条没有出卡；稍后再发。The team did not take this message: the sender is not on the team\'s list and too many such requests are already waiting for the team\'s owner; send it again later.' })); return }
           }
           consider(triggerId, () => ({ outcome: 'rejected', text: clip(`团队未接这条消息：${notTakenText(reason)}。The team did not take this message: ${reason === undefined ? 'no reason recorded' : reasonText(reason)}.`, 1_000) }))
         })
