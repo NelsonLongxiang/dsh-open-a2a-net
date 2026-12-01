@@ -56,7 +56,7 @@ import { A2aReceipts, END_RECEIPT_GRACE_MS } from './receipts.ts'
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
 /** How long a declined tool request stays declined before the tool may be asked about again (design tool-requests T4). */
 export const TOOL_ASK_AGAIN_MS = 24 * 3_600_000
-import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
+import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
 import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
@@ -2473,7 +2473,10 @@ export class SuperagentHost {
     const autoAcked = this.decisions.autoAcked(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
     // #888 D5 I3: cards the host took automatically stay a day too, so the owner sees them and may decide again.
     const autoApproved = this.decisions.autoApprovedSince(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
-    return [...this.decisions.open().filter(card => card.source !== 'ticket'), ...autoAcked, ...autoApproved, ...onTickets]
+    // M12: a waiting sender card says what listing its sender would do under the settings in force now.
+    const open = this.decisions.open().filter(card => card.source !== 'ticket')
+      .map(card => card.source === 'sender' ? { ...card, reason: `${senderListEffect(this.settingsValue)}\n${card.reason ?? ''}` } : card)
+    return [...open, ...autoAcked, ...autoApproved, ...onTickets]
   }
 
   /**
@@ -2937,16 +2940,21 @@ export class SuperagentHost {
   /**
    * Design M12: a message the gate refused only for its sender not being on the bot list waits on a `sender` card for the
    * owner, within limits: one waiting card per sender, {@link SENDER_CARDS_MAX} at a time, a message at most a day old.
-   * @returns the message's state, or undefined when it is not held (refused as before).
+   * @returns the message's state; `listed` (its sender has been put on the list since it was refused), `busy` (its sender
+   * already has a card waiting) or `full` (too many wait) when it gets no card for that, so its refusal can say so;
+   * undefined when it is not held for another reason (refused as before).
    */
-  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | undefined {
+  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined {
     const known = this.senderChoice(triggerId)
     if (known !== undefined) return known
     const trigger = this.store.triggers.get(triggerId)
     if (trigger === undefined || trigger.source !== 'a2a' || trigger.human === true || trigger.channel?.address.task === undefined) return undefined
     if (Date.parse(this.now()) - Date.parse(trigger.at) > SENDER_HOLD_MAX_AGE_MS || this.a2a.answered(trigger.channel.address.task)) return undefined
+    // A card would call a listed sender unlisted: the message was judged before the listing, and a new one is judged anew.
+    if (this.settingsValue.bots.a2a.includes(trigger.actor.id)) return 'listed'
     const open = this.decisions.open().filter(card => card.source === 'sender')
-    if (open.length >= SENDER_CARDS_MAX || open.some(card => this.store.triggers.get(card.by)?.actor.id === trigger.actor.id)) return undefined
+    if (open.some(card => this.store.triggers.get(card.by)?.actor.id === trigger.actor.id)) return 'busy'
+    if (open.length >= SENDER_CARDS_MAX) return 'full'
     const who = trigger.actor.id
     const out = this.decisions.propose({ source: 'sender', by: triggerId, at: this.now(),
       question: clip(`${who} 发来一条需求，发送方不在团队名单上：接不接？`, 400),
