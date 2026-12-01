@@ -9,6 +9,7 @@ import type { TeamSettings } from './policy.ts'
 import { blockableTool, grantClass, grantableTool, roleToolRefusal, type Role } from './role-tools.ts'
 
 export type UnresolvedExtraToolReason =
+  | 'tool-registry-unavailable'
   | 'mcp-server-unregistered'
   | 'team-mcp-server-missing'
   | 'tool-not-registered'
@@ -135,10 +136,15 @@ function configuredServers(registered: readonly string[], teamMcpServers: readon
 function classifyMissing(
   role: 'router' | 'member',
   name: string,
-  registered: readonly string[],
+  registered: readonly string[] | undefined,
   servers: { hostMcp: Set<string>; teamMcp: Set<string> },
 ): UnresolvedExtraTool {
   const parsed = parseMcpToolName(name)
+  if (registered === undefined) return {
+    role, name, reason: 'tool-registry-unavailable',
+    ...(parsed !== undefined ? { server: parsed.server } : {}),
+    nextStep: 'The host tool registry is unavailable; this entry is not confirmed effective. Check host tool discovery and read team state again. This does not establish whether an MCP server is configured or connected.',
+  }
   const suggestions = closestTools(name, registered)
   const sug = suggestions.length > 0 ? { suggestions } : {}
   const sugHint = suggestions.length > 0 ? ` Did you mean ${suggestions.join(', ')}?` : ''
@@ -177,11 +183,11 @@ function classifyMissing(
 /** Resolve all configured extraTools entries against the host's registered tool names. */
 export function resolveExtraTools(
   extraTools: TeamSettings['extraTools'],
-  registered: readonly string[],
+  registered: readonly string[] | undefined,
   teamMcpServers: readonly string[] = [],
 ): { readonly effective: { readonly router: readonly string[]; readonly member: readonly string[] }; readonly unresolved: readonly UnresolvedExtraTool[] } {
   const regSet = new Set(registered)
-  const servers = configuredServers(registered, teamMcpServers)
+  const servers = configuredServers(registered ?? [], teamMcpServers)
   const effective = { router: [] as string[], member: [] as string[] }
   const unresolved: UnresolvedExtraTool[] = []
   for (const role of ['router', 'member'] as const) {
@@ -191,6 +197,11 @@ export function resolveExtraTools(
       seen.add(name)
       if (role === 'router' && !grantableTool('router', name)) {
         unresolved.push({ role, name, reason: 'not-grantable', nextStep: `Tool "${name}" cannot be granted to the router role.` })
+        continue
+      }
+      // Preserve the existing host-registration view when known; only fill the previously silent unknown-registry path.
+      if (role === 'member' && registered === undefined && roleToolRefusal(role, name, undefined, extraTools?.member) !== undefined) {
+        unresolved.push({ role, name, reason: 'not-grantable', nextStep: `Tool "${name}" is refused by the existing member role policy.` })
         continue
       }
       if (regSet.has(name)) effective[role].push(name)
@@ -203,14 +214,14 @@ export function resolveExtraTools(
 /** Per-member view of effective and unresolved extraTools for superagent state and `a2a-net user state`. */
 export function buildMemberToolsView(
   settings: TeamSettings,
-  registered: readonly string[],
+  registered: readonly string[] | undefined,
   sessionToolsOf: ((sessionId: string) => readonly string[] | undefined) | undefined,
   sessionLoadedOf: ((sessionId: string) => boolean) | undefined,
   memberNameOf: (sessionId: string) => string | undefined,
 ): MemberToolsView[] {
   const regSet = new Set(registered)
   const teamMcpServers = (settings.mcp ?? []).map(s => s.name)
-  const servers = configuredServers(registered, teamMcpServers)
+  const servers = configuredServers(registered ?? [], teamMcpServers)
   const blocked = settings.blockedTools ?? []
   const entries: Array<{ session: string; role: 'router' | 'member' | 'observer' }> = []
   const seenSessions = new Set<string>()

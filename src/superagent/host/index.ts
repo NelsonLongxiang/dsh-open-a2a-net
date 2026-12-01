@@ -3452,8 +3452,8 @@ export class SuperagentHost {
     this.executor.launch()
     this.pass()
     const registered = this.d.registeredTools?.()
-    const unresolved = registered !== undefined ? this.unresolvedExtraTools(registered) : undefined
-    const reportUnresolved = unresolved !== undefined && ('extraTools' in fields || unresolved.length > 0)
+    const unresolved = this.unresolvedExtraTools(registered)
+    const reportUnresolved = 'extraTools' in fields || unresolved.length > 0
     return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}), ...(reportUnresolved ? { unresolved } : {}) }
   }
 
@@ -3569,7 +3569,7 @@ export class SuperagentHost {
     }
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
-    if (registered !== undefined) out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
+    out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
@@ -3637,11 +3637,13 @@ export class SuperagentHost {
   }
 
   /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
-  private unresolvedExtraTools(registered: readonly string[]): readonly UnresolvedExtraTool[] {
+  private unresolvedExtraTools(registered: readonly string[] | undefined): readonly UnresolvedExtraTool[] {
     const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
     const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
     const unique = new Map<string, UnresolvedExtraTool>()
-    for (const item of [...host, ...members.flatMap(row => row.unresolved)]) {
+    // A role with member rows has per-session evidence; the host fallback only covers roles without a session.
+    const fallback = host.filter(item => !members.some(row => grantClass(row.role) === item.role))
+    for (const item of [...fallback, ...members.flatMap(row => row.unresolved)]) {
       const key = JSON.stringify([item.role, item.name, item.reason, item.session])
       unique.set(key, item)
     }
@@ -3651,7 +3653,6 @@ export class SuperagentHost {
   /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
   memberTools(): MemberToolsView[] {
     const registered = this.d.registeredTools?.()
-    if (registered === undefined) return []
     return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
   }
 

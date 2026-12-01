@@ -59,6 +59,7 @@ export type A2aNetKey =
   | 'team.healthExtraToolNotRegistered'
   | 'team.healthExtraToolScope'
   | 'team.healthExtraToolUnknownScope'
+  | 'team.healthExtraToolRegistryUnavailable'
   | 'team.healthExtraToolPolicy'
   | 'team.healthMember'
   | 'team.healthQuiet'
@@ -146,6 +147,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingServer': 'extraTools 引用的 MCP 服务器 {server} 没有已注册工具（{detail}）；配置与连接状态未知，请核对 DSH MCP 设置及工具发现状态',
   'team.healthExtraToolScope': 'extraTools 工具 {tool} 已注册但不在成员会话作用域（{detail}）；请核对会话工具绑定',
   'team.healthExtraToolUnknownScope': 'extraTools 工具 {tool} 的会话作用域未知，尚未确认为生效（{detail}）；请加载会话后核验',
+  'team.healthExtraToolRegistryUnavailable': 'extraTools 工具 {tool} 尚未确认生效：宿主工具注册表不可用（{detail}）；请核对工具发现并重新读取团队状态，MCP 配置与连接状态未知',
   'team.healthExtraToolPolicy': 'extraTools 工具 {tool} 被现有角色或团队策略拒绝（{detail}）；请核对配置中的工具名',
   'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
   'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
@@ -248,6 +250,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingServer': 'extraTools MCP server {server} has no registered tools ({detail}); configuration and connection state are unknown; check DSH MCP settings and tool discovery',
   'team.healthExtraToolScope': 'extraTools entry {tool} is registered but outside the member session scope ({detail}); check session tool bindings',
   'team.healthExtraToolUnknownScope': 'extraTools entry {tool} has unknown session scope and is not confirmed effective ({detail}); load the session to verify',
+  'team.healthExtraToolRegistryUnavailable': 'extraTools entry {tool} is not confirmed effective: the host tool registry is unavailable ({detail}); check tool discovery and read team state again; MCP configuration and connection state are unknown',
   'team.healthExtraToolPolicy': 'extraTools entry {tool} is refused by existing role or team policy ({detail}); check the configured tool name',
   'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
   'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',

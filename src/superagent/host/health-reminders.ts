@@ -98,7 +98,8 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`
   : problem.code === 'extra-tool-unresolved' ? (
-    problem.reason === 'mcp-server-unregistered' ? `extraTools 引用的 MCP 服务器 ${problem.title ?? ''} 没有已注册工具（${problem.detail ?? ''}）；配置与连接状态未知，请核对本机 DSH MCP 配置（cordis.yml / MCP 连接器）及工具发现状态`
+    problem.reason === 'tool-registry-unavailable' ? `extraTools 工具 ${problem.title ?? ''} 尚未确认生效：宿主工具注册表不可用（${problem.detail ?? ''}）；请核对宿主工具发现并重新读取团队状态，不据此判断 MCP 配置或连接状态`
+    : problem.reason === 'mcp-server-unregistered' ? `extraTools 引用的 MCP 服务器 ${problem.title ?? ''} 没有已注册工具（${problem.detail ?? ''}）；配置与连接状态未知，请核对本机 DSH MCP 配置（cordis.yml / MCP 连接器）及工具发现状态`
     : problem.reason === 'team-mcp-server-missing' ? `extraTools 引用了未配置的团队 MCP 服务器 ${(problem.title ?? '').replace(/^team:/, '')}（${problem.detail ?? ''}）；请在团队设置的 mcp 列表添加该服务器，或改用已注册的公开工具名`
     : problem.reason === 'not-in-session-scope' ? `extraTools 工具 ${problem.title ?? ''} 已注册但不在成员会话作用域（${problem.detail ?? ''}）；请核对会话工具绑定`
     : problem.reason === 'session-scope-unknown' ? `extraTools 工具 ${problem.title ?? ''} 的会话作用域未知，尚未确认为生效（${problem.detail ?? ''}）；请加载会话后核验`
