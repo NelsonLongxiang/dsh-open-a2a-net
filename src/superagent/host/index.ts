@@ -1008,15 +1008,30 @@ export class SuperagentHost {
   }
   /** The stable seat id a member's team MCP calls are made as (#690 F1): the member's own, from the roster. */
   mcpSeatOf(member: string): string | undefined { return this.named.seatIdOf(member) }
+  private localSeatHandle(member: string): string | undefined {
+    if (isChildTeam(member) || this.settings.remoteMembers.some(row => row.ref === member)) return undefined
+    const handle = this.d.handleOf?.(member), parts = handle?.split('/')
+    return parts?.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!) ? handle : undefined
+  }
+
   memberListLine(): string {
-    // Names that read the same once cleaned also show their id, so the router can still name the one it means.
-    const pool = this.pool(), shown = pool.map(id => this.displayName(id))
-    const twice = new Set(shown.filter((name, i) => shown.indexOf(name) !== i))
-    return `The team's members: ${pool.map((id, i) => twice.has(shown[i]!) ? `${shown[i]} (${id})` : shown[i]).join('; ') || '(none)'}.`
+    const rows = this.pool().map(id => {
+      const name = this.displayName(id), handle = this.localSeatHandle(id)
+      return `${name === id ? id : `${name} (${id})`}${handle === undefined ? '' : ` [${handle}]`}`
+    })
+    return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
   /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
-  resolveMember(value: string): string | undefined { return this.resolveSeat(value, this.pool()) }
+  resolveMember(value: string): string | undefined {
+    const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
+    // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
+    if (parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)) {
+      const matches = this.pool().filter(id => this.localSeatHandle(id)?.toLowerCase() === wanted)
+      return matches.length === 1 ? matches[0] : undefined
+    }
+    return this.resolveSeat(value, this.pool())
+  }
 
   private resolveSeat(value: string, members: readonly string[]): string | undefined {
     const wanted = value.trim().toLowerCase()
