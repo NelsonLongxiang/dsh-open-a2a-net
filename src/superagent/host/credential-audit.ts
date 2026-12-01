@@ -277,17 +277,39 @@ function siteWindow(code: string, at: number, cap = 1200): string {
   return code.slice(at, Math.min(at + cap, code.length))
 }
 
+/** The parameter names a list declares: `a, b = 1, { c }, ...rest`. */
+function paramNames(list: string): string[] {
+  const out: string[] = []
+  for (const raw of list.split(',')) {
+    const name = raw.trim().replace(/^\.\.\./, '').split(/[:=]/)[0]!.trim()
+    if (/^[A-Za-z_$][\w$]*$/.test(name)) out.push(name)
+  }
+  return out
+}
+
+/** The names a function or arrow declares; call sites and callbacks bind their parameters to carried values. */
+function declaredParams(code: string): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  for (const m of code.matchAll(/function\s*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)/g)) out.set(m[1]!, paramNames(m[2]!))
+  for (const m of code.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>/g)) out.set(m[1]!, paramNames(m[2] ?? m[3] ?? ''))
+  return out
+}
+
 /**
- * Names whose own value carries a protected target: a declaration, or a loop over one, whose text holds the name. A read of
- * such a name reads the target; a name listed or mentioned without being carried is only a mention (#895 residual).
+ * Names whose own value carries a protected target: a declaration, a loop over one, a plain assignment, a destructuring
+ * from such a value, a callback over such a list, or a call that passes it on. A read of such a name reads the target; a
+ * name listed or mentioned without being carried is only a mention (#895 residual; review R1–R3 added the bindings).
  */
 function carryingNames(code: string, kind: CredentialKind): Set<string> {
   const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFile(text) : matchesOther(text))
   const names = new Set<string>()
   const carried = (text: string): boolean => hit(text) || [...names].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  const declared = declaredParams(code)
   // A declaration, a loop over one, or a plain assignment: `let p; p = '…'` still carries the target (#895 residual).
   const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
-  for (let pass = 0; pass < 2; pass++) {
+  const destructure = /(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([^\n;]{0,400})/g
+  const callback = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
+  for (let pass = 0; pass < 3; pass++) {
     let m: RegExpExecArray | null
     decl.lastIndex = 0
     while ((m = decl.exec(code)) !== null) {
@@ -297,6 +319,20 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
       const iterable = m[2] === undefined || m[2] === null ? value : value.slice(0, value.indexOf(')') < 0 ? 200 : value.indexOf(')'))
       if (carried(iterable)) names.add(name)
     }
+    destructure.lastIndex = 0
+    while ((m = destructure.exec(code)) !== null) if (carried(m[2]!)) for (const name of paramNames(m[1]!)) names.add(name)
+    callback.lastIndex = 0
+    while ((m = callback.exec(code)) !== null) {
+      if (!carried(m[1]!)) continue
+      if (m[2] !== undefined) for (const name of paramNames(m[2])) names.add(name)
+      else if (m[3] !== undefined) names.add(m[3])
+      else if (m[4] !== undefined) for (const name of declared.get(m[4]) ?? []) names.add(name)
+    }
+    for (const [callee, params] of declared) {
+      const call = new RegExp('\\b' + callee.replace(/\$/g, '\\$') + '\\s*\\(([^)]*)\\)', 'g')
+      let c: RegExpExecArray | null
+      while ((c = call.exec(code)) !== null) if (carried(c[1]!)) for (const name of params) names.add(name)
+    }
   }
   return names
 }
@@ -304,7 +340,9 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
 /**
  * Whether a program text reads, sends or copies a protected place, or makes a request with a credential header. A name that
  * is only enumerated or mentioned elsewhere in the same call is not a target (#895 residual); the read, send or copy that
- * names it, or a value carrying it, is.
+ * names it, or a value carrying it, is. A read whose argument is a function parameter stays a card while the code carries a
+ * protected value anywhere (review R1): whether that parameter holds the target cannot be read from the call, so it fails
+ * closed rather than passing a real read.
  */
 function codeCard(code: string, kind: CredentialKind): boolean {
   if (kind === 'authorization-header') return AUTH_HEADER.test(code) && AUTH_REQUEST_CODE.test(code)
@@ -312,10 +350,12 @@ function codeCard(code: string, kind: CredentialKind): boolean {
   const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFile(text) : matchesOther(text))
   const carrying = carryingNames(read, kind)
   const mentions = (text: string): boolean => [...carrying].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  const params = carrying.size === 0 ? new Set<string>() : new Set([...declaredParams(read).values()].flat())
+  const bound = (text: string): boolean => [...params].some(name => new RegExp('\\b' + name + '\\b').test(text))
   const sites = new RegExp(READ_CODE.source, 'g')
   for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
     const window = siteWindow(read, m.index)
-    if (hit(window) || mentions(window)) return true
+    if (hit(window) || mentions(window) || bound(window)) return true
   }
   return false
 }

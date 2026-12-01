@@ -37,6 +37,13 @@ describe('run_code: a mention elsewhere in the same call is not a target (#895 r
     carded("const names = ['/home/dev/.npmrc']\nfor (const n of names) { const t = readFileSync(n) }", 'credential-file')
   })
 
+  it('binds carried values to parameters and destructuring, so a helper read still raises the card', () => {
+    carded("const p = '/home/dev/.ssh/id_rsa'\nfunction load(x) { return readFileSync(x) }\nload(p)", 'credential-file')
+    carded("const cfg = { file: '/home/dev/.ssh/id_rsa' }\nconst { file } = cfg\nreadFileSync(file)", 'credential-file')
+    carded("const paths = ['/home/dev/.ssh/id_rsa']\npaths.forEach(p => readFileSync(p))", 'credential-file')
+    carded("const paths = ['/home/dev/.npmrc']\nconst read = p => readFileSync(p)\npaths.map(read)", 'credential-file')
+  })
+
   it("requests with a credential header and another session's file keep their cards", () => {
     carded('await fetch(url, { headers: { "Authorization": "' + BEARER + '" } })', 'authorization-header')
     carded("console.log('x'); await fetch(url, { headers: { 'x-api-key': 'abc' } })", 'authorization-header')
