@@ -277,13 +277,41 @@ function siteWindow(code: string, at: number, cap = 1200): string {
   return code.slice(at, Math.min(at + cap, code.length))
 }
 
-/** The parameter names a list declares: `a, b = 1, { c }, ...rest`. */
+/** Split a binding at top-level punctuation, not inside a pattern or a quoted/default value. */
+function bindingParts(text: string, separator: string): string[] {
+  const out: string[] = []
+  let from = 0, depth = 0, quote = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (quote !== '') {
+      if (ch === '\\') { i++; continue }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch.charCodeAt(0) === 96) { quote = ch; continue }
+    if ('{[('.includes(ch)) depth++
+    else if ('}])'.includes(ch)) depth--
+    else if (depth === 0 && ch === separator) { out.push(text.slice(from, i)); from = i + 1 }
+  }
+  out.push(text.slice(from))
+  return out
+}
+
+/** Actual local bindings, not property keys: `field: local` binds local; defaults are values, not bindings. */
 function paramNames(list: string): string[] {
   const out: string[] = []
-  for (const raw of list.split(',')) {
-    const name = raw.trim().replace(/^\.\.\./, '').split(/[:=]/)[0]!.trim()
-    if (/^[A-Za-z_$][\w$]*$/.test(name)) out.push(name)
+  const add = (raw: string): void => {
+    const pattern = bindingParts(raw.trim().replace(/^\.\.\./, ''), '=')[0]!.trim()
+    if (pattern.startsWith('{') && pattern.endsWith('}')) {
+      for (const property of bindingParts(pattern.slice(1, -1), ',')) {
+        const pair = bindingParts(property, ':')
+        add(pair.length > 1 ? pair.slice(1).join(':') : property)
+      }
+    } else if (pattern.startsWith('[') && pattern.endsWith(']')) {
+      for (const element of bindingParts(pattern.slice(1, -1), ',')) add(element)
+    } else if (/^[A-Za-z_$][\w$]*$/.test(pattern)) out.push(pattern)
   }
+  for (const raw of bindingParts(list, ',')) add(raw)
   return out
 }
 
@@ -320,7 +348,7 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
       if (carried(iterable)) names.add(name)
     }
     destructure.lastIndex = 0
-    while ((m = destructure.exec(code)) !== null) if (carried(m[2]!)) for (const name of paramNames(m[1]!)) names.add(name)
+    while ((m = destructure.exec(code)) !== null) if (carried(m[2]!)) for (const name of paramNames('{' + m[1]! + '}')) names.add(name)
     callback.lastIndex = 0
     while ((m = callback.exec(code)) !== null) {
       if (!carried(m[1]!)) continue

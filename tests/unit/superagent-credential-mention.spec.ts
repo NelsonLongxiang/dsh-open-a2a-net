@@ -37,11 +37,48 @@ describe('run_code: a mention elsewhere in the same call is not a target (#895 r
     carded("const names = ['/home/dev/.npmrc']\nfor (const n of names) { const t = readFileSync(n) }", 'credential-file')
   })
 
-  it('binds carried values to parameters and destructuring, so a helper read still raises the card', () => {
+  it('R1 function parameter keeps its card independently', () => {
     carded("const p = '/home/dev/.ssh/id_rsa'\nfunction load(x) { return readFileSync(x) }\nload(p)", 'credential-file')
+  })
+
+  it('R2 shorthand destructuring keeps its card independently', () => {
     carded("const cfg = { file: '/home/dev/.ssh/id_rsa' }\nconst { file } = cfg\nreadFileSync(file)", 'credential-file')
+  })
+
+  it('R3 inline callback keeps its card independently', () => {
     carded("const paths = ['/home/dev/.ssh/id_rsa']\npaths.forEach(p => readFileSync(p))", 'credential-file')
+  })
+
+  it('R4 named callback keeps its card independently', () => {
     carded("const paths = ['/home/dev/.npmrc']\nconst read = p => readFileSync(p)\npaths.map(read)", 'credential-file')
+  })
+
+  it('review R2: renamed object binding keeps the protected source card', () => {
+    carded("const cfg = { file: '/fixture/.npmrc' }\nconst { file: local } = cfg\nreadFileSync(local)", 'credential-file')
+  })
+
+  it('review R2: destructured function parameter keeps the protected source card', () => {
+    carded("const cfg = { file: '/fixture/.npmrc' }\nfunction load({ file: local }) { return readFileSync(local) }\nload(cfg)", 'credential-file')
+  })
+
+  it('review R2: destructured arrow parameter keeps the protected source card', () => {
+    carded("const cfg = { file: '/fixture/.npmrc' }\nconst load = ({ file: local }) => readFileSync(local)\nload(cfg)", 'credential-file')
+  })
+
+  it('review R2: defaulted renamed binding keeps the protected source card', () => {
+    carded("const cfg = { file: '/fixture/.npmrc' }\nconst { file: local = 'README.md' } = cfg\nreadFileSync(local)", 'credential-file')
+  })
+
+  it('review R2: a property key is not the local bound by a rename', () => {
+    recordedOnly("const cfg = { file: '/fixture/.npmrc' }; const { file: local } = cfg; const file = 'README.md'; readFileSync(file)")
+  })
+
+  it('review R2: documented conservative parameter fallback may card an unrelated helper read', () => {
+    carded("const names = ['cli.json']; function load(x) { return readFileSync(x) }; load('README.md')", 'credential-file')
+  })
+
+  it('review R2: a same-named unrelated field does not carry a mention into its renamed local', () => {
+    recordedOnly("console.log('cli.json'); const cfg = { file: 'README.md' }; const { file: local } = cfg; readFileSync(local)")
   })
 
   it("requests with a credential header and another session's file keep their cards", () => {
