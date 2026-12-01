@@ -1010,14 +1010,19 @@ export class SuperagentHost {
   }
 
   /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
-  resolveMember(value: string): string | undefined { return this.resolveSeat(value, this.pool()) }
+  resolveMember(value: string): string | undefined {
+    const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
+    // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
+    if (parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)) {
+      const matches = this.pool().filter(id => this.localSeatHandle(id)?.toLowerCase() === wanted)
+      return matches.length === 1 ? matches[0] : undefined
+    }
+    return this.resolveSeat(value, this.pool())
+  }
 
   private resolveSeat(value: string, members: readonly string[]): string | undefined {
-    const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
-    const qualified = parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)
+    const wanted = value.trim().toLowerCase()
     const matches = members.filter(id => {
-      // A qualified local handle is not a display name or a remote alias; only this supplied pool may match it.
-      if (qualified) return this.localSeatHandle(id)?.toLowerCase() === wanted
       const short = id.replace(/^session-/, '')
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
