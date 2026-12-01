@@ -55,6 +55,10 @@ export interface SuperagentHostDeps {
   readonly seatTokenFetch?: import('./seat-token.ts').SeatTokenFetch
   /** superagent-team-mcp: a team's MCP tools changed; the plugin registers the tools members may call again. */
   readonly mcpToolsChanged?: () => void
+  /** #920: all public tool names currently registered on this host, or undefined when no tool registry is present. */
+  readonly registeredTools?: () => readonly string[] | undefined
+  /** #920: the tool names visible in one loaded session's scope, or undefined when unloaded or unavailable. */
+  readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
@@ -67,6 +71,10 @@ export interface SuperagentHostDeps {
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   readonly stageFiles?: (sessionId: string, paths: readonly string[], canvas: string) => { ok: true; files: DecisionFile[] } | { ok: false; code: string; error: string }
+  /** #952: grant files an approved outbound card holds to the other team's address; the held bytes must still be on the file channel. */
+  readonly grantFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => { ok: true } | { ok: false; error: string }
+  /** #952: revoke the card's held grants (and the target's, when it was granted). */
+  readonly revokeFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => void
   /** Where this team's state lives instead, when it is not the instance's primary team (design M2). */
   readonly stateDir?: string
   readonly decisionTeamId?: string

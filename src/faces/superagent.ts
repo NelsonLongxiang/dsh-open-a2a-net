@@ -219,6 +219,8 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               // Design superagent-reevaluate-note D1: the owner asks for a fresh judgement of a stored message.
               send(200, sa.reevaluate(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
             } else if (fields.action === 'admit-root') {
+              // The owner's decision, so the same browser-owner proof as the other owner-only actions, before any effect.
+              if (!requireBrowserOwner(req, send)) return
               // superagent-root-team S5: the owner lets a root team on another host send this team requests.
               const handle = typeof fields.handle === 'string' ? fields.handle.trim() : ''
               // Two links, both the owner's: the wire's (a requester link on the team's canvas, pinned to the root's home host)
@@ -341,17 +343,32 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { teamId?: unknown; id?: unknown; how?: unknown; generation?: unknown; option?: unknown; note?: unknown; files?: unknown }
-          const team = superagentTeams.get(typeof fields.teamId === 'string' ? fields.teamId : undefined)
-          if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+          const requestedTeamId = typeof fields.teamId === 'string' ? fields.teamId : ''
+          const id = typeof fields.id === 'string' ? fields.id : ''
+          const team = superagentTeams.get(requestedTeamId === '' ? undefined : requestedTeamId)
           // A member's shell on this machine passes the control route; deciding is the owner's alone (C5).
           if (fields.how === 'observer-correct' || fields.how === 'credential-control') {
             if (!requireBrowserOwner(req, send, false)) return
-            send(200, team.ownerObserverDecision(typeof fields.id === 'string' ? fields.id : '', fields.how, fields.generation, fields.option, fields.note))
+            if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+            send(200, team.ownerObserverDecision(id, fields.how, fields.generation, fields.option, fields.note))
             return
           }
-          const id = typeof fields.id === 'string' ? fields.id : ''
-          const peerCard = team.isPeerChannelCard(id)
+          // #934 (comment 7179965170): check whether a waiting card belongs to another team on this instance,
+          // but enforce owner/delegate auth (and peer-channel browser-only proof) before disclosing teamId.
+          const matchingCards = id !== '' ? superagentTeams.decisionCards().filter(card => card.id === id) : []
+          const waitingOnOtherTeam = matchingCards.some(card => (typeof card.teamId === 'string' ? card.teamId : '') === requestedTeamId)
+            ? undefined
+            : matchingCards[0]
+          const otherTeamId = waitingOnOtherTeam !== undefined ? (typeof waitingOnOtherTeam.teamId === 'string' ? waitingOnOtherTeam.teamId : '') : undefined
+          const peerCard = (team?.isPeerChannelCard(id) ?? false) || waitingOnOtherTeam?.source === 'peer-channel'
+            || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isPeerChannelCard(id) ?? false))
           if (!requireBrowserOwner(req, send, !peerCard)) return
+          if (waitingOnOtherTeam !== undefined && otherTeamId !== undefined) {
+            const error = otherTeamId === '' ? '这张卡属于主团队（teamId 为空），请不要传错 teamId' : `这张卡属于团队 ${otherTeamId}，请带 teamId`
+            send(200, { ok: false, code: 'team', teamId: otherTeamId, error })
+            return
+          }
+          if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
           if (peerCard) {
             void team.checkPeerDecision(id, fields.option).then(current => {
               send(200, current ? team.decide(id, fields.how, fields.option, fields.note, fields.files, true) : { ok: false, code: 'not-granted' })

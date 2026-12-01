@@ -16,9 +16,10 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
+import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
 import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
@@ -29,7 +30,7 @@ import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRun
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
-import { approverCheck, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
+import { approverCheck, fileCardLines, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, withFileRefs, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
 import {legacyOutboundApproval} from './legacy-outbound-approval.ts'
 import { OutboundResults, RESULT_UNAVAILABLE } from './outbound-results.ts'
 import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from './outbound-disclosure.ts'
@@ -37,6 +38,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
+import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
@@ -46,6 +48,7 @@ import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { hostAutoDecisionNote } from './auto-decision.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
 import { searchTeam } from './search.ts'
@@ -369,6 +372,8 @@ export class SuperagentHost {
     this.outboundResults = new OutboundResults({ indexPath: join(dir, 'outbound-results.json'), bodyPath: join(dir, 'outbound-bodies.json'), now: () => Date.parse(this.now()), logger: d.logger })
     this.outbound = new OutboundRequests({ path: join(dir, 'outbound.json'), result: credential => { this.outboundResults.register(credential) }, ask: (address, text, task, sender) => this.a2a.askApproved(address, text, task!, sender!),
       sender: create => create ? this.a2a.ensureIdentity() : Promise.resolve(this.a2a.address ?? ''), approval: record => this.outboundApproval(record),
+      grantFiles: record => this.d.grantFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')) ?? { ok: false, error: 'this host cannot grant files' },
+      revokeFiles: record => this.d.revokeFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')),
       narrowReceipt:(binding,caller,message)=>this.d.narrowRecovery?.receipt(binding,caller,message)===true,
       narrowNote:(ticketId,text)=>{try{const ticket=this.store.tickets.get(ticketId);if(!ticket||ticket.ended)return false;if(!ticket.inputs.some(input=>input.kind==='note'&&input.text===text))this.engine.note(ticketId,text);return true}catch{return false}},
       query: async (record, attempt) => d.outboundOutcome?.({ sender: attempt.sender, task: attempt.task, address: record.address, message: record.approval!.message }) ?? { delivery: 'unknown' }, logger: d.logger, now: () => this.now(),
@@ -556,6 +561,8 @@ export class SuperagentHost {
 
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
   memberIdle(sessionId: string): void { this.memberEvent(sessionId, 'idle') }
+  /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
+  haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
   memberFailed(sessionId: string, error: unknown): void {
     if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error); return }
@@ -1860,15 +1867,17 @@ export class SuperagentHost {
     }
     let checked = check()
     if (!checked.ok) return checked
+    const staged = this.stageCardFiles(session, ask.files)
+    if (!staged.ok) return staged
     if (CLI_HANDLE_RE.test(checked.address)) {
       if (!await this.a2a.admitsOutboundCli(checked.address)) return { ok: false, code: 'address', error: 'the CLI handle must have a local canvas link and pass admission' }
       // Ownership or capacity may have changed while admission was checked.
       checked = check()
       if (!checked.ok) return checked
     }
-    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: checked.title } })
-    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session)
-    return out.ok ? { ok: true, card_id: out.id } : out
+    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}${fileCardLines(staged.files)}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), ...(staged.files.length > 0 ? { files: staged.files } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: checked.title, ...(staged.files.length > 0 ? { files: staged.files } : {}) } })
+    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session, staged.files)
+    return out.ok ? { ok: true, card_id: out.id, ...(staged.files.length > 0 ? { files: staged.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 })) } : {}) } : out
   }
 
   /** Validate retained server-owned approval, not recovery-call text or a member's assertion. */
@@ -1883,10 +1892,11 @@ export class SuperagentHost {
       || !Number.isFinite(Date.parse(card.decided.at)) || Date.parse(this.now()) < Date.parse(card.decided.at)
       || Date.parse(this.now()) - Date.parse(card.decided.at) > 30 * 86_400_000
       || payload.ticketId !== record.ticketId || payload.address !== record.address || payload.text !== record.text
+      || JSON.stringify(payload.files?.map(f => f.sha256) ?? []) !== JSON.stringify(record.files?.map(f => f.sha256) ?? [])
       || payload.team === '' || payload.team !== this.settingsValue.canvas) return deny('outbound-approval', '缺少相符且有效的原批准载荷，未恢复发送；旧记录需维护核账。')
     const title = payload.title.length > 80 ? payload.title.slice(0, 80) + '…' : payload.title
     return { ok: true, at: card.decided.at, team: payload.team,
-      message: '[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text }
+      message: withFileRefs('[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text, payload.files) }
   }
 
   async prepareNarrowOutbound(card:string,task:string,receiver:{home:string;key:string;session:string},reconciliation:string):Promise<Record<string,unknown>> {try{return {ok:true,proposal:await this.narrowOutbound.prepare(card,task,receiver,reconciliation)}}catch{return {ok:false,code:'narrow-recovery-refused',error:'原批准、尝试链或精确接收身份无法可靠核验，未发送。'}}}
@@ -2830,14 +2840,42 @@ export class SuperagentHost {
       const github = row.message.channel.source === GITHUB_SOURCE
       // Design github-issues G5: a reply on an issue's thread goes back as a comment while the source is on.
       if (this.settingsValue.paused || (github ? this.settingsValue.sources.github !== true : !this.a2a.allowed(row.message as never))) continue
+      // #918: a failed A2A reply stays pending, but not eligible on every five-second pass.
+      if (!github && row.retry !== undefined) {
+        const nowMs = Date.parse(this.now())
+        if (!validReplyRetry(row.retry) || !Number.isFinite(nowMs)) continue
+        if (nowMs < Date.parse(row.retry.nextAt)) continue
+      }
+      // Persist the next eligible time BEFORE side effects: a restart in the send/catch window cannot bypass cooldown.
+      if (!github) this.store.atomic(() => {
+        const current = this.store.messages.get(row.message.id)
+        if (current?.status === 'pending') this.store.messages.save({ ...current, retry: failedReplyRetry(current.retry, Date.parse(this.now())) })
+      })
       this.sending.add(row.message.id)
       void (github ? this.issues.send(row.message.channel.address, row.message.text) : this.a2a.send(row.message as never)).then(result => {
         this.store.atomic(() => {
           const now = this.store.messages.get(row.message.id)
           if (now === undefined || now.status !== 'pending') return
-          this.store.messages.save(result === 'sent' ? { ...now, status: 'sent', sentAt: this.now() } : { ...now, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
+          this.store.messages.save(result === 'sent' ? { ...now, retry: undefined, status: 'sent', sentAt: this.now() } : { ...now, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
         })
-      }, (error: unknown) => { this.d.logger.warn('superagent: a2a reply %s not sent yet: %s', row.message.id, String(error)) })
+      }, (_error: unknown) => {
+        // Extend from failure completion too: a slow failed attempt must not consume its own cooldown.
+        if (!github) this.store.atomic(() => {
+          const current = this.store.messages.get(row.message.id)
+          if (current?.status !== 'pending' || current.retry === undefined || !validReplyRetry(current.retry)) return
+          const failedAt = monotonicRetryTime(current.retry, Date.parse(this.now()))
+          // Preserve Source semantics: even at the age limit, a recovered send succeeds first.
+          // Only another failed attempt can end a reply that remained unsent for 24 hours.
+          if (failedAt - Date.parse(current.retry.firstFailedAt) >= REPLY_RETRY_MAX_AGE_MS) {
+            this.store.messages.save({ ...current, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'reply-unsent-24h' })
+            return
+          }
+          this.store.messages.save({ ...current, retry: extendReplyRetry(current.retry, failedAt) })
+        })
+        // The Source health owns the safe refusal reason. Command errors can contain private reply text.
+        this.d.logger.warn(this.store.messages.get(row.message.id)?.status === 'dropped' ? 'superagent: reply %s remained unsent for 24 hours after another failed attempt' : 'superagent: reply %s remains pending; retry is delayed', row.message.id)
+      })
+        .catch(() => { this.d.logger.warn('superagent: reply status could not be persisted; original checkpoint retained') })
         .finally(() => { this.sending.delete(row.message.id) })
     }
   }
@@ -3132,7 +3170,15 @@ export class SuperagentHost {
       // Levels are only ever P2 or P3 (parseSettings), so P0 and P1 never pass; a card already recorded is refused by the record.
       if (!(rule.sources as readonly string[]).includes(card.source) || !(rule.levels as readonly string[]).includes(card.level)) continue
       if (card.recommended === '' || !card.options.includes(card.recommended) || needsInput(card)) continue
-      if (nowMs - Math.max(Date.parse(card.at), armedMs) < rule.afterMinutes * 60_000) continue
+      // A ticket card waits from the moment its question reached the person (the gate's clock) or when it was raised, whichever
+      // is later, and only while the ticket still waits on exactly this question and not on a person (blocked or failed).
+      let since = Date.parse(card.at)
+      if (card.source === 'ticket') {
+        const live = this.autoTicketTarget(card)
+        if (live === undefined) continue
+        since = Math.max(since, live.reachedMs)
+      }
+      if (nowMs - Math.max(since, armedMs) < rule.afterMinutes * 60_000) continue
       if (!this.decisions.autoApproveRecord(card.id, at, rule.afterMinutes, `auto-${randomUUID()}`)) continue
       this.decisions.autoApproveDecide(card.id)
       const done = this.decisions.get(card.id)
@@ -3144,8 +3190,42 @@ export class SuperagentHost {
     return taken
   }
 
+  /** #888 D5 phase two: the open ticket a ticket card still belongs to, when its question is the one the card asks and no person is waited on. */
+  private autoTicketTarget(card: StoredCard): { ticket: Ticket; reachedMs: number } | undefined {
+    if (card.source !== 'ticket' || card.ticketId === undefined) return undefined
+    const ticket = this.store.tickets.get(card.ticketId)
+    if (ticket === undefined || ticket.ended !== undefined || ticket.attention === undefined || waitsForPerson(ticket)) return undefined
+    if (ticketCardId(ticket.id, ticket.attention.question) !== card.id || this.questionGate.held(ticket.id)) return undefined
+    return { ticket, reachedMs: this.questionGate.reachedAt(ticket.id) ?? 0 }
+  }
+
+  /**
+   * #888 D5 phase two: the decision reaches the ticket as a host note, written together with clearing its question, and only
+   * then is the delivery marked done. The note carries the delivery id, so a restart in between finds it and does not write a
+   * second one; a ticket that no longer waits on this question gets nothing.
+   */
+  private applyAutoTicket(card: StoredCard): void {
+    const auto = card.autoApproved
+    if (auto === undefined || auto.deliveredAt !== undefined || card.ticketId === undefined) return
+    try {
+      this.store.atomic(() => {
+        const ticket = this.store.tickets.get(card.ticketId!)
+        if (ticket === undefined || ticket.inputs.some(input => input.id === auto.deliveryId)) return
+        if (ticket.ended !== undefined || ticket.attention === undefined || ticketCardId(ticket.id, ticket.attention.question) !== card.id) return
+        const at = this.now()
+        ticket.inputs.push(hostAutoDecisionNote(auto.deliveryId, card.id, card.recommended, auto.minutes, at))
+        delete ticket.attention
+        ticket.updatedAt = at
+        this.store.tickets.save(ticket)
+      })
+    } catch (error) { this.d.logger.warn('superagent: automatic decision %s not written to its ticket yet: %s', card.id, String(error)); return }
+    this.decisions.autoApproveDelivered(card.id, this.now())
+    this.pass()
+  }
+
   /** #888 D5: the host note to the proposer; marked delivered only once it reached the session. */
   private tellAutoApproved(card: StoredCard): void {
+    if (card.source === 'ticket') { this.applyAutoTicket(card); return }
     const auto = card.autoApproved
     if (auto === undefined || auto.deliveredAt !== undefined) return
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
@@ -3218,7 +3298,7 @@ export class SuperagentHost {
     }
   }
 
-  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean } } | { ok: false; error: string } {
+  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean }; unresolved?: readonly UnresolvedExtraTool[] } | { ok: false; error: string } {
     // Repositories are checked against the pool this write leads to: the canvas and router it names, or the current ones.
     const fields = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
     const pick = <K extends 'canvas' | 'router'>(key: K): string | undefined => key in fields ? (typeof fields[key] === 'string' && fields[key] !== '' ? fields[key] as string : undefined) : this.settingsValue[key]
@@ -3274,7 +3354,10 @@ export class SuperagentHost {
     const castOff = turnedOff.length > 0 ? this.withdrawCastsFor(turnedOff) : undefined
     this.executor.launch()
     this.pass()
-    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}) }
+    const registered = this.d.registeredTools?.()
+    const unresolved = registered !== undefined ? this.unresolvedExtraTools(registered) : undefined
+    const reportUnresolved = unresolved !== undefined && ('extraTools' in fields || unresolved.length > 0)
+    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}), ...(reportUnresolved ? { unresolved } : {}) }
   }
 
   /**
@@ -3388,6 +3471,8 @@ export class SuperagentHost {
       for (const member of members) if (!loaded(member)) out.push({ code: 'member-not-loaded', session: member })
     }
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
+    const registered = this.d.registeredTools?.()
+    if (registered !== undefined) out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
@@ -3454,6 +3539,25 @@ export class SuperagentHost {
     return out
   }
 
+  /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
+  private unresolvedExtraTools(registered: readonly string[]): readonly UnresolvedExtraTool[] {
+    const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
+    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+    const unique = new Map<string, UnresolvedExtraTool>()
+    for (const item of [...host, ...members.flatMap(row => row.unresolved)]) {
+      const key = JSON.stringify([item.role, item.name, item.reason, item.session])
+      unique.set(key, item)
+    }
+    return [...unique.values()]
+  }
+
+  /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
+  memberTools(): MemberToolsView[] {
+    const registered = this.d.registeredTools?.()
+    if (registered === undefined) return []
+    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+  }
+
   /** When a waiting Assignment began waiting: its createdAt, or undefined when the ticket or Assignment is gone. */
   private queuedSince(q: QueuedAssignment): string | undefined {
     const ticket = this.store.tickets.get(q.ticketId)
@@ -3489,11 +3593,15 @@ export class SuperagentHost {
       refusals: { counts: Object.fromEntries(this.refusalCounts), recent: [...this.refusalRecent] },
       credentialAudit: [...this.credentialHits],
       mcp: { servers: this.mcp.status(), calls: this.mcp.calls().slice(-50) },
+      memberTools: this.memberTools(),
       settingsHistory: this.settingsHistory.list(),
       casts: this.castsView(),
       modelResults: Object.fromEntries(this.modelResults),
       ...(this.prs.problem !== undefined ? { pullRequestProblem: this.prs.problem } : {}),
       ...(this.issues.problem !== undefined ? { githubIssuesProblem: this.issues.problem } : {}),
+      // #918: metadata only; neither the reply body nor command errors belong in this retry view.
+      replyRetries: this.store.messages.list().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
+        .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
       executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
