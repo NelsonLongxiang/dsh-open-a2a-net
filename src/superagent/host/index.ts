@@ -820,11 +820,54 @@ export class SuperagentHost {
   /** A member's name as it is shown anywhere (#851 review, non-blocking 3): the same cleaning as the health problems; the id when nothing is left. */
   private displayName(id: string): string { return cleanName(this.memberName(id)) ?? id }
 
+  /** Cleanup is a journaled hold, not an assumption that stop/ignore succeeded. A retry uses the same parent. */
+  private abandonParts(parent: string, trigger: string, children: readonly string[], triggers: readonly string[], error: string): { ok: false; code: string; error: string } {
+    try {
+      // A decide may commit then throw; derive any created tickets from the received part triggers as well.
+      const accepted = this.store.decisions.list().filter(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
+      const all = [...new Set([...children, ...accepted.flatMap(d => d.ticketId === undefined ? [] : [d.ticketId])])]
+      this.splits.cleanup(parent, trigger, all, triggers, error)
+      const reason = 'the split did not start: part preparation failed'
+      for (const id of all) {
+        const ticket = this.store.tickets.get(id)
+        if (ticket === undefined) throw Error('created part ticket is unavailable')
+        if (ticket.ended === undefined) this.engine.stopTicket(id, reason)
+        if (this.store.tickets.get(id)?.ended === undefined) throw Error('part stop was not confirmed')
+      }
+      for (const id of triggers) {
+        if (this.store.triggers.get(id) === undefined) continue
+        if (accepted.some(d => d.triggerIds.includes(id))) continue
+        const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
+        if (prior === undefined) {
+          const settled = this.engine.decide(id, { kind: 'ignore', reason })
+          if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
+        }
+        const stillPending = this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
+        if (stillPending) throw Error('part trigger still waits for evaluation')
+      }
+      this.splits.cleanupReleased(trigger)
+      return { ok: false, code: 'part', error }
+    } catch (fault) {
+      this.d.logger.warn('superagent: split cleanup held: %s', String(fault))
+      return { ok: false, code: 'split-cleanup', error: error + '; cleanup not confirmed: ' + String(fault) + '; parent and parts held; retry this split request after recovery' }
+    }
+  }
+
+  /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
+  retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
+    const cleanup = this.splits.cleanupFor(triggerId)
+    if (cleanup === undefined) return undefined
+    const out = cleanup.released ? { ok: false as const, code: 'part', error: cleanup.error }
+      : this.abandonParts(cleanup.parent, triggerId, cleanup.children, cleanup.triggers, cleanup.error)
+    if (out.code === 'split-cleanup') return { ...out, ticket_id: cleanup.parent }
+    this.releaseSplit(cleanup.parent)
+    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead', ticket_id: cleanup.parent }
+  }
   /** A split that failed after its parent was accepted: the parent runs as an ordinary ticket after all. */
   releaseSplit(parentId: string): void {
     const ticket = this.store.tickets.get(parentId)
     const latest = ticket?.assignments.at(-1)
-    if (ticket !== undefined && !ticket.ended && latest !== undefined && latest.state === 'pending') this.executor.start(ticket, latest)
+    if (ticket !== undefined && !ticket.ended && !this.splitHeld(parentId) && latest !== undefined && latest.state === 'pending') this.executor.start(ticket, latest)
   }
 
   /** S3: the part of a split that an answer goes to: the one with an open question, else the first still open. */
@@ -837,7 +880,7 @@ export class SuperagentHost {
   private splitHeld(ticketId: string): boolean {
     if (this.splits.isParent(ticketId)) return true
     const ticket = this.store.tickets.get(ticketId)
-    return ticket !== undefined && this.splits.isSplitting(ticket.origin.triggerId)
+    return ticket !== undefined && (this.splits.isSplitting(ticket.origin.triggerId) || this.splits.cleanupHeld(ticketId, ticket.origin.triggerId))
   }
 
   /** S1: whether `asked` is the request's own words (whitespace aside), so a split happens only when the request asks for parts. */
@@ -858,7 +901,8 @@ export class SuperagentHost {
     const origin = parent === undefined ? undefined : this.store.triggers.get(parent.origin.triggerId)
     if (parent === undefined || origin === undefined || parent.ended) return { ok: false, code: 'ticket', error: 'no open ticket with that id' }
     const rules = parent.mandate.basis.rules ?? []
-    const children: string[] = []
+    const children: string[] = [], triggers: string[] = []
+    const failed = (error: string) => this.abandonParts(parentId, origin.id, children, triggers, error)
     const refused: Array<{ part: number; member: string }> = []
     const at = this.now()
     for (const [index, part] of parts.entries()) {
@@ -866,11 +910,12 @@ export class SuperagentHost {
       const child = { ...origin, id: `split-${parentId.slice(0, 8)}-${String(index + 1)}-${randomUUID().slice(0, 8)}`, at,
         threads: [{ source: thread.source, id: `${thread.id}#part${String(index + 1)}` }],
         text: `[part ${String(index + 1)}/${String(parts.length)} of «${parent.title}»] ${part.scope}`, meta: { ...origin.meta, splitOf: parentId } }
+      triggers.push(child.id)
       try {
         const received = this.engine.receive(child as Trigger)
-        if (received !== 'stored') return { ok: false, code: 'part', error: `part ${String(index + 1)} was not taken in (${received})` }
+        if (received !== 'stored') return failed(`part ${String(index + 1)} was not taken in (${received})`)
         const decision = this.engine.decide(child.id, { kind: 'accept', title: part.title, scope: part.scope, reason, ...(rules.length > 0 ? { rules: [...rules] } : {}) } as never)
-        if (decision.ticketId === undefined) return { ok: false, code: 'part', error: `part ${String(index + 1)} opened no ticket` }
+        if (decision.ticketId === undefined) return failed(`part ${String(index + 1)} opened no ticket`)
         children.push(decision.ticketId)
         const named = this.named.namedOf(parentId)
         // Ticket eabe1586 (#865 review): a part named to a member the owner took this work off is not recorded as that
@@ -880,7 +925,7 @@ export class SuperagentHost {
         if (excluded) refused.push({ part: index + 1, member: part.member! })
         else if (part.member !== undefined) this.executor.setMember(decision.ticketId, part.member)
         else if (named !== undefined) this.named.accepted(decision.ticketId, named)
-      } catch (error) { return { ok: false, code: 'part', error: `part ${String(index + 1)}: ${String(error)}` } }
+      } catch (error) { return failed(`part ${String(index + 1)}: ${String(error)}`) }
     }
     this.splits.record(parentId, children, asked, at)
     this.d.logger.info('superagent: ticket %s split into %s', parentId, children.join(', '))
@@ -3049,7 +3094,7 @@ export class SuperagentHost {
     // #739 review R1: a candidate card names the team's kb scope, which waits on the ygl-trees version read.
     if (router === undefined || this.settingsValue.paused || !this.yglReady()) return
     for (const [evalId, entry] of this.candidates) {
-      if (entry.delivered) continue
+      if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.list().filter(t => !t.ended)
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
       if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
