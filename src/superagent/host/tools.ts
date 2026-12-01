@@ -15,6 +15,7 @@ import type { SuperagentHost } from './index.ts'
 import { OBSERVER_OPEN_MAX, proposerKind } from './policy.ts'
 import { grantableTool, memberBoundary, roleTools } from './role-tools.ts'
 import { parseDecision } from './decisions.ts'
+import { COMPLETED_WITHOUT_TICKET } from './receipts.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -76,10 +77,12 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
         return { ok: false, trigger_id: triggerId, code: 'repo', error: `no member works in ${repo}; the team's repositories: ${known.length > 0 ? known.join(', ') : '(none — accept without repo)'}` }
       }
       if (memberName !== undefined && member === undefined) return { ok: false, trigger_id: triggerId, code: 'member', error: `no such member: ${memberName}. ${host.memberListLine()}` }
-      if (memberName === undefined && named === undefined && host.membersProfiled()) return { ok: false, trigger_id: triggerId, code: 'member', error: `this team's members have roles and rules: name the one this work fits as member. ${host.memberListLine()}` }
+      // #921: a split's coordinating parent is held from members (splitHeld), so it names none; only an ordinary accept must.
+      if (memberName === undefined && named === undefined && host.membersProfiled() && !host.splits.isSplitting(triggerId)) return { ok: false, trigger_id: triggerId, code: 'member', error: `this team's members have roles and rules: name the one this work fits as member. ${host.memberListLine()}` }
       const acknowledgement = str(item.acknowledgement), name = str(item.name), note = str(item.note)
       outcome = { kind: 'accept', title, scope, reason, ...(acknowledgement !== undefined ? { acknowledgement } : {}), ...(name !== undefined ? { name } : {}), ...(note !== undefined ? { note } : {}), ...(rules.length > 0 ? { rules } : {}) }
-    } else if (kind === 'ignore') outcome = candidate?.strength === 'inferred' && rules.length === 0 && item.rules !== undefined
+    } else if (kind === 'complete') outcome = { kind: 'ignore', reason: { code: COMPLETED_WITHOUT_TICKET, values: { text: reason } } }
+    else if (kind === 'ignore') outcome = candidate?.strength === 'inferred' && rules.length === 0 && item.rules !== undefined
       ? { kind: 'ignore', reason, audit: { assessed: true, rules: [] } }
       : { kind: 'ignore', reason }
     else if (kind === 'stop') {
@@ -89,7 +92,7 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
       const proposer = candidate?.triggers.map(t => proposerKind(t.actor)).find(k => k !== undefined)
       if (proposer !== undefined) return { ok: false, trigger_id: triggerId, code: `${proposer}-stop`, error: `${proposer === 'observer' ? "an observer's" : "a member's"} request cannot stop a ticket: accept, attach or ignore it` }
       outcome = { kind: 'stop', ticketId, reason }
-    } else return { ok: false, trigger_id: triggerId, code: 'kind', error: 'kind must be accept, attach, stop or ignore' }
+    } else return { ok: false, trigger_id: triggerId, code: 'kind', error: 'kind must be accept, attach, stop, complete or ignore' }
     const decision = host.engine.decide(triggerId, { ...outcome, ...(evalId !== undefined ? { evalId } : {}) })
     // The repository stays with the host (the engine has no such field); it is set before the first Assignment launches.
     const repoSet = decision.kind === 'accept' && decision.ticketId !== undefined && repo !== undefined
@@ -195,7 +198,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_route',
-    description: 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop) or ignore (reason). Items are processed independently.',
+    description: 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop), complete (confirm receipt or completion without opening a ticket, with reason in the request language), or ignore (decline with reason). Items are processed independently.',
     parameters: {
       items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo? }. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
     },
@@ -216,7 +219,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     name: 'superagent_read',
     description: 'Team router only: read the candidate holding a trigger (kind candidate, trigger_id), one ticket (kind ticket, ticket_id) or the open and recent tickets (kind tickets), or recent decisions and the rules they named (kind decisions).',
     parameters: {
-      kind: { type: 'string', required: true, description: 'candidate | ticket | tickets | decisions | outbound_result' },
+      kind: { type: 'string', required: true, description: 'candidate | ticket | tickets | decisions | decision-receipts | outbound_result' },
       trigger_id: { type: 'string', description: 'For kind candidate.' },
       ticket_id: { type: 'string', description: 'For kind ticket and outbound_result.' },
       task_id: { type: 'string', description: 'For kind outbound_result: the outbound request task.' },
@@ -227,6 +230,8 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { kind: string; trigger_id?: string; ticket_id?: string; task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
+      if (args.kind === 'peer-channel-audit') return json(h.peerChannelAdmin(callerOf(exec), 'audit', args.ticket_id)) as Record<string, JsonValue>
+      if (args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(String((exec.agent as { id: unknown } | undefined)?.id ?? ''))) as Record<string, JsonValue>
       // #881 v2 B1: before every other branch, never wrongId, no similar or available ids.
       if (args.kind === 'outbound_result') return json(h.outboundResult(String((exec.agent as { id: unknown } | undefined)?.id ?? ''), String(args.ticket_id ?? ''), String(args.task_id ?? ''))) as Record<string, JsonValue>
       if (args.kind === 'candidate') {
@@ -312,6 +317,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       ticket_id: { type: 'string', required: true, description: 'The ticket this report is about: the id on its assignment card.' },
       state: { type: 'string', required: true, description: 'progress | waiting | ready | blocked | failed | dropped' },
       summary: { type: 'string', required: true, description: 'What changed, with evidence; links for results.' },
+      peer_channel: { type: 'object', additionalProperties: true, description: 'Request seven days of messaging to one teammate on this held ticket. Summary is the reason. Leave custom decision fields empty.' },
       question: { type: 'string', description: 'One concrete question for the ticket owner; empty to keep, "null" to clear. A question needs options and recommended.' },
       options: { type: 'array', items: { type: 'string' }, description: 'With a question: the 2 to 6 choices the owner decides between.' },
       recommended: { type: 'string', description: 'With a question: the option you recommend, copied exactly from options.' },
@@ -324,7 +330,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('ticket report', value) },
     presentCall: args => ({ card: 'generic', title: `ticket report: ${String(args.state)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; state: string; summary: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; ygl?: string[] }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; state: string; summary: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
@@ -333,6 +339,11 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (ticketId === undefined) return { ok: false, code: 'missing', error: 'ticket_id is required: the id on the ticket\'s assignment card' }
       const said = str(args.summary)
       if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
+      if (args.peer_channel !== undefined) {
+        if (typeof args.peer_channel?.to !== 'string' || args.question !== undefined || args.options !== undefined || args.level !== undefined ||
+          args.inputs !== undefined || args.files !== undefined || args.recommended !== undefined || args.pull_request !== undefined) return { ok: false, code: 'peer-channel-arguments' }
+        return json(await h.proposePeerChannel(me, ticketId, args.peer_channel.to, said)) as Record<string, JsonValue>
+      }
       const ygl = Array.isArray(args.ygl) ? args.ygl.map(id => String(id).trim()).filter(id => id !== '') : []
       if (ygl.length > 40 || ygl.some(id => id.length > 120)) return { ok: false, code: 'ygl', error: 'ygl takes at most 40 ids of at most 120 characters' }
       const remind = h.settings.serves?.members.includes(me) === true ? undefined : h.yglReadyRefusal(me, ticketId, args.state, ygl)
@@ -546,7 +557,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Observer phase 2 (T5-A): the observer casts a card into one of its team's sessions; off unless the owner turns it on.
   ctx.tools.register(defineTool({
     name: 'a2a_card_cast',
-    description: 'Team observer only: cast one card from this host\'s prompt-template library into another session of your team. It goes in at that session\'s next step as a visible message naming you, your reason and its basis; it is not an instruction and grants nothing. Pick the card with a2a_ticket_read kind library or templates (each card says kind workshop or template). Name what the cast rests on in basis: ticket:<id> of this team, event:<id>, or none: <why>. Works only while the owner has turned observerCast on and the host has dsh-prompt-templates with the cast service; one copy of a card waits per session, and a queued card survives a restart. How it goes in (mode): insert (default: at the session\'s next step, waking it), queue (at the first step of its next turn, without waking it), trigger (only into an idle member, never the router: queued and woken now; at most once every 30 minutes per session), or release (armed now and cast later, once, when its condition holds: when ticket:<id> <person|person:<action>|working|idle|ended>, idle:<minutes 10..1440>, or at:<ISO time>; then says how it goes in; it expires after expires_hours, default 24; at most 5 armed per session). See or withdraw what waits, and the releases, with a2a_card_queue. Record each cast in ygl-trees.',
+    description: 'Team observer only: cast one card from this host\'s prompt-template library into another session of your team. It goes in at that session\'s next step as a visible message naming you, your reason and its basis; it is not an instruction and grants nothing. Pick the card with a2a_ticket_read kind library or templates (each card says kind workshop or template). Name what the cast rests on in basis: ticket:<id> of this team, event:<id>, or none: <why>. Works only while the owner has turned observerCast on and the host has dsh-prompt-templates with the cast service; one copy of a card waits per session, and a queued card survives a restart. How it goes in (mode): insert (default: at the session\'s next step, waking it), queue (at the first step of its next turn, without waking it), trigger (only into an idle session, and into the router only if the owner allows it: queued and woken now; at most once every 30 minutes per session), or release (armed now and cast later, once, when its condition holds: when ticket:<id> <person|person:<action>|working|idle|ended>, idle:<minutes 10..1440>, or at:<ISO time>; then says how it goes in; it expires after expires_hours, default 24; at most 5 armed per session). A member the owner turned casting off for takes no card (member-off). An event basis must name a trigger this team recorded; otherwise write none: <what you saw>. See or withdraw what waits, and the releases, with a2a_card_queue. Record each cast in ygl-trees.',
     parameters: {
       session_id: { type: 'string', required: true, description: 'The team session to cast into.' },
       template_id: { type: 'string', required: true, description: 'The card id, from kind library or templates.' },
@@ -593,7 +604,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // #902 S1: the observer sees, and may withdraw, the cards waiting for its own team's sessions.
   ctx.tools.register(defineTool({
     name: 'a2a_card_queue',
-    description: 'Team observer only: list the cards cast into your team\'s sessions — waiting, delivered, withdrawn or expired, newest first, with the reason and basis but not the text — or withdraw one that still waits (action withdraw, with its session_id and id). Also lists your releases (armed, released, expired, withdrawn or failed, with the result); withdraw an armed one by its id (r-…). A withdrawn card never goes in. Only your own team\'s sessions are shown or touched.',
+    description: 'Team observer only: list the cards cast into your team\'s sessions — waiting, delivered, withdrawn or expired, newest first, with the reason and basis but not the text — or withdraw one that still waits (action withdraw, with its session_id and id). Also lists your team\'s releases (armed, releasing, released, expired, withdrawn or failed, with the result); withdraw an armed one by its id (r-…). Rows say mine when you cast them; you withdraw only your own, and the owner withdraws the rest. A withdrawn card never goes in. Only your own team\'s sessions are shown or touched.',
     parameters: {
       action: { type: 'string', description: 'list (default) or withdraw.' },
       session_id: { type: 'string', description: 'One team session; required to withdraw.' },
@@ -637,37 +648,66 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Design outbound-requests O1, O2: asking another team on a ticket, through a P0 card the owner or an approver decides.
   ctx.tools.register(defineTool({
     name: 'a2a_outbound_request',
-    description: 'Team session only: ask another team for something this ticket needs. You do not message other teams yourself: this raises a P0 decision card with the address and your exact text, and the host sends it from the team\'s A2A identity once the owner, or an approver the owner named, approves. Their formal receipt comes back to the ticket as a note. The router may ask on any open ticket; a member or an observer only on the ticket it holds. address: another team\'s, <zone>/<id8> or <zone>/canvas/<name> (optionally @<fp8>).',
+    description: 'Team session only: ask another team for something this ticket needs. You do not message other teams yourself: this raises a P0 decision card with the address and your exact text, and the host sends it from the team\'s A2A identity once the owner, or an approver the owner named, approves. Their formal receipt comes back to the ticket as a note. The router may ask on any open ticket; a member or an observer only on the ticket it holds. address: <zone>/<id8> or <zone>/canvas/<name> (optionally @<fp8>), or a linked and admitted CLI handle <zone>/<16 hex>.',
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The open ticket this is for.' },
       address: { type: 'string', required: true, description: 'The other team\'s A2A address.' },
       text: { type: 'string', required: true, description: 'Exactly what to send (at most 4000 characters); nothing else from the ticket goes with it.' },
       why: { type: 'string', required: true, description: 'Why the ticket needs it, for whoever decides.' },
+      files: { type: 'array', items: { type: 'string' }, description: 'Optional files from your workspace to send with the request (at most 16, each within the file channel limit). The card lists each name, byte count and sha256; the host grants them to the other team only after approval, and the other team pulls them with a2a_file_fetch.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_outbound_request', value) },
     presentCall: args => ({ card: 'generic', title: `a2a_outbound_request → ${String(args.address)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id?: string; address?: string; text?: string; why?: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id?: string; address?: string; text?: string; why?: string; files?: string[] }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
       if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_outbound_request serves only the sessions of a superagent team on this host' }
-      return h.requestOutbound(me, args) as Record<string, JsonValue>
+      return await h.requestOutbound(me, args) as Record<string, JsonValue>
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'a2a_team_message',
+    description: 'Send context to an approved teammate. Use a stable message_id. With status=true only look up the existing attempt. Queued says nothing about reading or accepting work.',
+    parameters: {
+      to: { type: 'string', required: true, description: 'The approved teammate’s unique name or session identity.' },
+      ticket_id: { type: 'string', description: 'Required if more than one held ticket grants this destination.' },
+      message_id: { type: 'string', required: true, description: 'Stable id for this exact message.' },
+      text: { type: 'string', description: 'Context to send.' },
+      file: { type: 'object', additionalProperties: true, description: 'File reference metadata only, on confirmed shared storage.' },
+      status: { type: 'boolean', description: 'Look up the existing attempt without sending.' },
+    },
+    output: { ...anyProps, render: (_args, value) => said('team message', value) },
+    presentCall: () => ({ card: 'generic', title: 'Team message', kind: 'other', rawInput: null }),
+    execute: async (args: { status?: boolean }, exec): Promise<Record<string, JsonValue>> => {
+      const h = host(exec), me = callerOf(exec)
+      if (!h || !me || h.roleOf(me) !== 'member') return { ok: false, code: 'not-granted' }
+      return json(await h.teamMessage(me, args, args.status === true)) as Record<string, JsonValue>
     },
   }))
 
   // Design outbound-requests O3: an approver the owner named decides outbound cards it did not raise, with a reason.
   ctx.tools.register(defineTool({
     name: 'a2a_decision_decide',
-    description: 'Approvers only (a member or observer the owner named in the team settings): decide a waiting outbound card, a request to send something to another team. Read the card first (a2a_ticket_read kind decisions, or the card text you were shown). option: 批准：以团队名义发出, or 拒绝. Give the reason. You cannot decide a card you raised, nor any other kind of card.',
+    description: 'Named approvers decide outbound cards as before. Team observers may decide an eligible local card using its generation from a2a_ticket_read kind=cards. Give one existing option and a reason.',
     parameters: {
-      card_id: { type: 'string', required: true, description: 'The card\'s id.' },
-      option: { type: 'string', required: true, description: 'One of the card\'s options.' },
+      card_id: { type: 'string', required: true, description: 'The card id, or the grant id when revoking.' },
+      revoke_grant: { type: 'boolean', description: 'Observer only. Revoke the named team message grant.' },
+      generation: { type: 'string', description: 'Exact version from kind=cards for an observer decision.' },
+      option: { type: 'string', required: true, description: 'One of the card’s options. For revoke_grant, use revoke.' },
       reason: { type: 'string', required: true, description: 'Why, in a sentence or two; it is recorded with the decision.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_decision_decide', value) },
     presentCall: args => ({ card: 'generic', title: `a2a_decision_decide ${String(args.card_id)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { card_id?: string; option?: string; reason?: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { card_id?: string; generation?: string; option?: string; reason?: string; revoke_grant?: boolean }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
       if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_decision_decide serves only the sessions of a superagent team on this host' }
-      const out = h.approverDecide(me, String(args.card_id ?? ''), args.option, args.reason)
+      if (args.revoke_grant === true) {
+        if (!h.isObserver(me) || typeof args.reason !== 'string' || !args.reason.trim()) return { ok: false, code: 'not-authorized' }
+        return json(h.peerChannelAdmin(me, 'revoke', args.card_id, args.reason)) as Record<string, JsonValue>
+      }
+      const id = String(args.card_id ?? '')
+      if (h.isObserver(me) && h.isPeerChannelCard(id) && !await h.checkPeerDecision(id, args.option)) return { ok: false, code: 'not-granted' }
+      const out = h.observerOrApproverDecide(me, id, args.generation, args.option, args.reason)
       // Approving is not delivering (live check): the host sends it now, and the answer reaches the asking ticket as a note.
       return (out.approved === true ? { ...out, note: 'Approved. The host sends the text from the team\'s A2A identity now; whether it went out, and the other team\'s receipt, reach the asking ticket as notes.' } : out) as Record<string, JsonValue>
     },
@@ -679,7 +719,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     name: 'a2a_ticket_read',
     description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: the outbound cards waiting for a decision, with their ids. It changes nothing.',
     parameters: {
-      kind: { type: 'string', required: true, description: 'mine | ticket | team | decisions | health | library | templates | interventions | outbound | outbound_result' },
+      kind: { type: 'string', required: true, description: 'mine | ticket | team | decisions | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session.' },
       since: { type: 'string', description: 'For kind interventions: only rows at or after this ISO time.' },
       source: { type: 'string', description: 'For kind interventions: schedule | event | manual | plugin (manual = the owner sending a card by hand).' },
@@ -692,7 +732,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { kind?: string; ticket_id?: string; task_id?: string; session_id?: string; since?: string; source?: string; limit?: number }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
+      if (h !== undefined && me !== undefined && args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(me, args.ticket_id)) as Record<string, JsonValue>
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member' || !h.settings.members.includes(me)) return { ok: false, code: 'not-member', error: 'a2a_ticket_read serves only the members on this host of a superagent team' }
+      if (args.kind === 'peer-channels' || args.kind === 'peer-channel-audit') return json(h.peerChannelAdmin(me, args.kind === 'peer-channels' ? 'list' : 'audit', args.ticket_id)) as Record<string, JsonValue>
+      if (args.kind === 'cards') return json(h.observerDecisionCards(me)) as Record<string, JsonValue>
       // #881 v2 B1: the outbound result status, before every other branch; the host decides who may see what.
       if (args.kind === 'outbound_result') return json(h.outboundResult(me, String(args.ticket_id ?? ''), String(args.task_id ?? ''))) as Record<string, JsonValue>
       const observer = h.isObserver(me)

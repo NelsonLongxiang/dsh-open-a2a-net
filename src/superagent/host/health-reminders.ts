@@ -45,7 +45,9 @@ export const observerNotice = (problem: HealthProblem, key: string): string =>
   `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），一小时内没有处理就直接交属主。处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
 
 /** The problems a reminder card is about, one key each. */
-export const problemKey = (problem: HealthProblem): string => problem.code === 'tickets-queued'
+export const problemKey = (problem: HealthProblem): string => problem.code === 'extra-tool-unresolved'
+  ? `${problem.code}:${problem.reason ?? ''}:${problem.title ?? ''}`
+  : problem.code === 'tickets-queued'
   // One card per thing the tickets wait for: the oldest ticket in the group changes as tickets launch, the member does not.
   ? `${problem.code}:${problem.reason ?? ''}:${problem.session ?? problem.repo ?? ''}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
@@ -95,6 +97,14 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'router-turn-failed' ? `总工会话 ${whoOf(problem)} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`
+  : problem.code === 'extra-tool-unresolved' ? (
+    problem.reason === 'mcp-server-unregistered' ? `extraTools 引用的 MCP 服务器 ${problem.title ?? ''} 没有已注册工具（${problem.detail ?? ''}）；配置与连接状态未知，请核对本机 DSH MCP 配置（cordis.yml / MCP 连接器）及工具发现状态`
+    : problem.reason === 'team-mcp-server-missing' ? `extraTools 引用了未配置的团队 MCP 服务器 ${(problem.title ?? '').replace(/^team:/, '')}（${problem.detail ?? ''}）；请在团队设置的 mcp 列表添加该服务器，或改用已注册的公开工具名`
+    : problem.reason === 'not-in-session-scope' ? `extraTools 工具 ${problem.title ?? ''} 已注册但不在成员会话作用域（${problem.detail ?? ''}）；请核对会话工具绑定`
+    : problem.reason === 'session-scope-unknown' ? `extraTools 工具 ${problem.title ?? ''} 的会话作用域未知，尚未确认为生效（${problem.detail ?? ''}）；请加载会话后核验`
+    : problem.reason === 'not-grantable' || problem.reason === 'blocked-by-policy' ? `extraTools 工具 ${problem.title ?? ''} 被现有角色或团队策略拒绝（${problem.detail ?? ''}）；请核对配置中的工具名`
+    : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
+  )
   : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
   : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
   : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`

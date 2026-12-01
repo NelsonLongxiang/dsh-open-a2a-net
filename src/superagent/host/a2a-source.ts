@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { EXIT_GONE, EXIT_RECEIPT_CONFLICT, HEALTH, KIND, KV, LINK_RULES, createA2aKind, replyAllowed, seatArgs, sendReply, watch, type A2aConfig, type ReceiptOutcome, type ReceiptSeat, type SendOptions } from '../a2a-watch.ts'
 import type { Commands, Health, OutboundMessage, ReceiveResult, SourceContext, TicketView, Trigger } from '../source-types.ts'
 /** The declarations last handed to a publish (superagent-root-team S5). */
@@ -73,13 +74,13 @@ export interface A2aSourceDeps {
    * Design v5 (D2): send a `receipt` or `route` on the canvas team's behalf from the host's own process face, when the
    * task came through the team's canvas address; stdout of the CLI contract, or undefined to run the CLI as before.
    */
-  readonly teamSend?: (args: readonly string[]) => Promise<string | undefined>
+  readonly teamSend?: (args: readonly string[], mailbox?: string) => Promise<string | undefined>
 }
 
 /** One CLI run: stdout on exit 0, otherwise an Error carrying `exitCode` (a2a-watch reads it) and the stderr text. */
 export function runCli(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI_PATH, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], ...(signal !== undefined ? { signal } : {}) })
+    const child = spawn(process.execPath, [CLI_PATH, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...(signal !== undefined ? { signal } : {}) })
     let stdout = '', stderr = ''
     const timer = setTimeout(() => child.kill('SIGTERM'), CLI_TIMEOUT_MS)
     child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -175,7 +176,7 @@ export class A2aSource {
       run: async (program, args) => {
         if (program !== 'a2a-net') throw new Error(`the a2a Source runs only a2a-net, not ${program}`)
         if (this.d.homeUrl() === undefined) throw new Error('this host is not listening yet')
-        const sent = await this.d.teamSend?.(args)
+        const sent = await this.d.teamSend?.(args, this.address)
         if (sent !== undefined) return sent
         return await (this.d.run ?? runCli)(args, this.env(), signal)
       },
@@ -249,7 +250,7 @@ export class A2aSource {
       ...(step.ahead !== undefined ? ['--ahead', String(step.ahead)] : []), ...(step.tickets !== undefined && step.tickets.length > 0 ? ['--tickets', JSON.stringify(step.tickets)] : []),
       ...seatArgs(step.by), '--json', '--exit-class', '--', step.summary.replace(/\s+/g, ' ').trim().slice(0, 400) || step.state]
     try {
-      return (await this.d.teamSend(args)) === undefined ? 'gone' : 'sent'
+      return (await this.d.teamSend(args, this.address)) === undefined ? 'gone' : 'sent'
     } catch (error) {
       const code = (error as { exitCode?: unknown }).exitCode
       if (code === EXIT_GONE || code === 2) return 'gone'
@@ -313,11 +314,22 @@ export class A2aSource {
     return await this.routeAs(address, text, undefined, task, true)
   }
 
+  /** Require the host's proof of an operator-established link and pinned home for a remote CLI target. */
+  async admitsOutboundCli(address: string): Promise<boolean> {
+    try {
+      const result = JSON.parse(await this.context.commands.run('a2a-net', ['admission', address, '--json'])) as { admitted?: unknown; rule?: unknown }
+      return result.admitted === true && result.rule === 'remote-ref-cli'
+    } catch { return false }
+  }
+
   /** Send one persisted approved outbound attempt; no automatic retry under another task id. */
   async askApproved(address: string, text: string, task: string, sender: string): Promise<string | undefined> {
     if (sender === '' || this.address !== sender) throw new RouteRefused('团队发送身份变化，未执行 route。', task, 'not-sent')
-    // A reviewer admission asks about the reverse reply link, not outbound authority.
-    // The approved card authorizes only the sender scope; wire signature/deposit/receiver admission still apply.
+    if (CLI_HANDLE_RE.test(address)) {
+      if (!await this.admitsOutboundCli(address)) throw new RouteRefused('CLI target no longer has a verified canvas link and admission.', task, 'not-sent')
+      if (this.address !== sender) throw new RouteRefused('团队发送身份变化，未执行 route。', task, 'not-sent')
+    }
+    // The card authorizes only sender scope; wire signature, deposit and receiver admission still apply.
     return await this.routeAs(address, text, undefined, task)
   }
 

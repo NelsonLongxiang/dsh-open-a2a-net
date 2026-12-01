@@ -577,6 +577,82 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
     return { h, sent, turn, accept, cards, toRouter, tick }
   }
 
+  it('a note on the ticket before work begins goes into the assignment card, and its delivery and read times are recorded', async () => {
+    const m = await team()
+    try {
+      const one = m.accept('第一', '一')
+      m.h.engine.note(one.ticket, '停写：不要做业务写入')
+      await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      expect(m.cards('[superagent assignment]')[0]).toContain('停写：不要做业务写入')
+      await m.tick()
+      // Carried by the card, so not sent a second time as an input.
+      expect(m.cards('[superagent input]').some(t => t.includes('停写：不要做业务写入'))).toBe(false)
+      const times = () => (m.h as unknown as { executor: { noteTimes(id: string): Record<string, { deliveredAt: string; readAt?: string }> } }).executor.noteTimes(one.ticket)
+      expect(Object.values(times())).toHaveLength(1)
+      expect(Object.values(times())[0]!.readAt).toBeUndefined()
+      m.h.memberClaimed('session-a')
+      expect(Object.values(times())[0]!.readAt).toBeDefined()
+    } finally { await m.h.stop() }
+  })
+
+  it('a note that arrives after work began is delivered as an input and gets delivery and read times', async () => {
+    const m = await team()
+    try {
+      const one = m.accept('第一', '一')
+      await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      m.h.engine.note(one.ticket, '后到的备注')
+      await vi.waitFor(() => { expect(m.cards('[superagent input]').some(t => t.includes('后到的备注'))).toBe(true) })
+      const times = (m.h as unknown as { executor: { noteTimes(id: string): Record<string, { deliveredAt: string; readAt?: string }> } }).executor.noteTimes(one.ticket)
+      expect(Object.values(times)).toHaveLength(1)
+      m.h.memberClaimed('session-a')
+      expect(Object.values(times)[0]!.readAt).toBeDefined()
+    } finally { await m.h.stop() }
+  })
+
+  it('note delivery and read times survive a restart of the executor', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-notes-'))
+    let m = await team({ home })
+    const times = (host: typeof m.h, ticket: string) => (host as unknown as { executor: { noteTimes(id: string): Record<string, { deliveredAt: string; readAt?: string }> } }).executor.noteTimes(ticket)
+    let ticket = '', before: Record<string, { deliveredAt: string; readAt?: string }> = {}
+    try {
+      const one = m.accept('第一', '一'); ticket = one.ticket
+      m.h.engine.note(ticket, '停写：不要做业务写入')
+      await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      await m.tick()
+      m.h.memberClaimed('session-a')
+      before = { ...times(m.h, ticket) }
+      expect(Object.values(before)).toHaveLength(1)
+      expect(Object.values(before)[0]!.readAt).toBeDefined()
+    } finally { await m.h.stop() }
+    m = await team({ home })
+    try {
+      expect(times(m.h, ticket)).toEqual(before)
+    } finally { await m.h.stop() }
+  })
+
+  it('after a person stops the ticket, the member\'s tool calls are refused with a receipt until the cancelled turn ends', async () => {
+    const { RoleTools } = await import('../../src/superagent/host/role-tools.ts')
+    let running = true
+    const m = await team({ cancelTurn: () => running })
+    try {
+      const one = m.accept('第一', '一')
+      await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      const tools = new RoleTools({ roleOf: id => id === 'session-a' ? 'member' : undefined, haltedOf: id => m.h.haltedOf(id), agentOf: () => undefined, logger: { warn: () => {} } })
+      const member = { id: 'session-a' } as never
+      expect(tools.guard('write', member)).toBeUndefined()
+      m.h.engine.stopTicket(one.ticket, 'owner stop')
+      expect(tools.guard('write', member)).toContain(one.ticket)
+      expect(tools.guard('bash', member)).toContain('stopped by a person')
+      expect(tools.guard('a2a_ticket_report', member)).toBeUndefined()
+      // Only report and acknowledgement run: every other tool, other a2a_* ones included, is refused with the ticket named.
+      expect(tools.guard('a2a_ticket_ack', member)).toBeUndefined()
+      for (const name of ['a2a_route', 'a2a_file_fetch', 'a2a_outbound_request', 'a2a_ticket_request', 'a2a_ticket_handback']) expect(tools.guard(name, member), name).toContain(one.ticket)
+      running = false
+      m.h.memberIdle('session-a')
+      expect(tools.guard('write', member)).toBeUndefined()
+    } finally { await m.h.stop() }
+  })
+
   it('a turn that ends without a report reports waiting with the member\'s last words, and frees the member', async () => {
     const m = await team()
     try {
@@ -619,6 +695,13 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
       expect(m.h.executor.bindingOf('session-a')).toBeUndefined()
       expect(m.h.store.tickets.get(one.ticket)!.ended).toBeUndefined()
       expect(m.h.executor.ticketsOf('session-a')).toEqual([one.ticket])
+      expect(m.h.executor.loadOf('session-a')).toMatchObject({ active: 1, blocked: 0, waiting: 1 })
+      expect(m.h.report('session-a', { state: 'blocked', summary: '依赖不可用' }, one.ticket)).toMatchObject({ ok: true })
+      expect(m.h.executor.loadOf('session-a')).toMatchObject({ active: 1, blocked: 1, waiting: 0 })
+      expect(m.h.report('session-a', { state: 'progress', summary: '依赖已恢复' }, one.ticket)).toMatchObject({ ok: true })
+      expect(m.h.executor.loadOf('session-a')).toMatchObject({ active: 1, blocked: 0, waiting: 0 })
+      expect(m.h.report('session-a', { state: 'ready', summary: '已完成' }, one.ticket)).toMatchObject({ ok: true })
+      expect(m.h.executor.loadOf('session-a')).toMatchObject({ active: 0, blocked: 0, waiting: 0 })
     } finally { await m.h.stop() }
   })
 
@@ -1027,6 +1110,31 @@ describe('design M12: a request from an unlisted sender waits on the owner', () 
     await settle()
     expect(receiptFor(third)).toBeUndefined()
     expect(h.engine.candidate('3')).toMatchObject({ strength: 'explicit' })
+
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const explanation = '仅确认收到，无需开单'
+    const confirmed = receive('4', 'dsh/cccccccc')
+    await settle()
+    expect(h.decide(cardOf('4')!.id, 'choose', '接这一单')).toMatchObject({ ok: true, taken: true })
+    await settle()
+    expect(routeItem(h, { trigger_id: '4', kind: 'complete', reason: explanation })).toMatchObject({ ok: true })
+    await settle()
+    const completed = receiptFor(confirmed)!
+    expect(completed[completed.indexOf('--outcome') + 1]).toBe('completed')
+    expect(completed.at(-1)).toBe(explanation)
+    expect(h.store.tickets.list()).toHaveLength(0)
+
+    const refused = receive('5', 'dsh/dddddddd')
+    await settle()
+    expect(h.decide(cardOf('5')!.id, 'choose', '接这一单')).toMatchObject({ ok: true, taken: true })
+    await settle()
+    // The same words carry a different outcome when the router explicitly declines.
+    expect(routeItem(h, { trigger_id: '5', kind: 'ignore', reason: explanation })).toMatchObject({ ok: true })
+    await settle()
+    const rejected = receiptFor(refused)!
+    expect(rejected[rejected.indexOf('--outcome') + 1]).toBe('rejected')
+    expect(h.store.tickets.list()).toHaveLength(0)
+    await h.stop()
   })
 
   it('under observe, a listed sender gets neither a ticket nor a card: the consequence the card names', async () => {
@@ -1170,7 +1278,10 @@ describe('spec audit: follow-ups, the owner answering, the terminal', () => {
     h.pass()
     const accepted = routeItem(h, { trigger_id: '1', kind: 'accept', title: 'bump', scope: 's', reason: 'r', rules: ['deps'] }) as { ticket_id: string }
     await vi.waitFor(() => { expect(sent.some(([id, t]) => id === 'session-m' && t.startsWith('[superagent assignment]'))).toBe(true) })
-    expect(h.answer(accepted.ticket_id, '用 CSV')).toMatchObject({ ok: false, code: 'no-question' })
+    // #929: no open question is no longer a refusal: the owner's text is a note for the holder, an option has nothing to pick.
+    expect(h.answer(accepted.ticket_id, '先用 CSV 试')).toMatchObject({ ok: true, noted: true })
+    await vi.waitFor(() => { expect(sent.some(([id, t]) => id === 'session-m' && t.includes('[属主留言] 先用 CSV 试'))).toBe(true) })
+    expect(h.answer(accepted.ticket_id, '', '乙')).toMatchObject({ ok: false, code: 'no-question' })
     expect(h.report('session-m', { state: 'waiting', summary: '要问', question: '用哪种格式？' }, accepted.ticket_id)).toMatchObject({ ok: true })
     const answered = h.answer(accepted.ticket_id, '用 CSV') as { triggerId: string }
     expect(answered).toMatchObject({ ok: true })
@@ -1332,6 +1443,10 @@ describe('design v5: the team is a canvas team', () => {
     // On the member preset it works again.
     presets['session-c'] = 'superagent-member'
     expect(h.assignedWork('assign', 'dsh/cccccccc', KEY_A, 'work')).toEqual({ ok: true })
+    expect(h.state().servesProblem).toBeUndefined()
+    presets['session-c'] = 'superagent-member-work'
+    expect(h.serveTeam({ url: 'http://127.0.0.1:8', key: KEY_A }, ['session-c'], () => true, id => presets[id])).toEqual({ ok: true })
+    expect(h.assignedWork('assign', 'dsh/cccccccc', KEY_A, 'office work')).toEqual({ ok: true })
     expect(h.state().servesProblem).toBeUndefined()
   })
 
