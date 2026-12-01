@@ -262,11 +262,62 @@ const SEARCH_TERM_CALL = new RegExp(
   String.raw`\b(?:tools\.)?web_search\s*\(\s*(?:${QUOTED}|\{\s*(?:(?:[A-Za-z_$][\w$]*|${QUOTED})\s*:\s*(?:${QUOTED})\s*(?:,\s*)?)*\})\s*\)`, 'g')
 const withoutSearchTerms = (code: string): string => code.replace(SEARCH_TERM_CALL, 'web_search()')
 
-/** Whether a program text (a generic executor's code) reads a protected place or makes a request with a credential header. */
+/** The call that starts at `at`: its balanced parentheses when it has them, else a short window (#895 residual). */
+function siteWindow(code: string, at: number, cap = 1200): string {
+  const open = code.indexOf('(', at)
+  if (open < 0 || open - at > 40) return code.slice(at, Math.min(at + 200, code.length))
+  let depth = 0, quote = ''
+  for (let i = open; i < code.length && i - at <= cap; i++) {
+    const ch = code[i]!
+    if (quote !== '') { if (ch === '\\') { i++; continue } if (ch === quote) quote = ''; continue }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue }
+    if (ch === '(') depth++
+    else if (ch === ')') { depth--; if (depth === 0) return code.slice(at, i + 1) }
+  }
+  return code.slice(at, Math.min(at + cap, code.length))
+}
+
+/**
+ * Names whose own value carries a protected target: a declaration, or a loop over one, whose text holds the name. A read of
+ * such a name reads the target; a name listed or mentioned without being carried is only a mention (#895 residual).
+ */
+function carryingNames(code: string, kind: CredentialKind): Set<string> {
+  const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFile(text) : matchesOther(text))
+  const names = new Set<string>()
+  const carried = (text: string): boolean => hit(text) || [...names].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  // A declaration, a loop over one, or a plain assignment: `let p; p = '…'` still carries the target (#895 residual).
+  const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
+  for (let pass = 0; pass < 2; pass++) {
+    let m: RegExpExecArray | null
+    decl.lastIndex = 0
+    while ((m = decl.exec(code)) !== null) {
+      const name = m[1] ?? m[2] ?? m[3]!
+      if (names.has(name)) continue
+      const value = code.slice(decl.lastIndex, Math.min(decl.lastIndex + 600, code.length))
+      const iterable = m[2] === undefined || m[2] === null ? value : value.slice(0, value.indexOf(')') < 0 ? 200 : value.indexOf(')'))
+      if (carried(iterable)) names.add(name)
+    }
+  }
+  return names
+}
+
+/**
+ * Whether a program text reads, sends or copies a protected place, or makes a request with a credential header. A name that
+ * is only enumerated or mentioned elsewhere in the same call is not a target (#895 residual); the read, send or copy that
+ * names it, or a value carrying it, is.
+ */
 function codeCard(code: string, kind: CredentialKind): boolean {
   if (kind === 'authorization-header') return AUTH_HEADER.test(code) && AUTH_REQUEST_CODE.test(code)
   const read = withoutSearchTerms(code)
-  return (kind === 'credential-file' ? matchesFile(read) : matchesOther(read)) && READ_CODE.test(read)
+  const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFile(text) : matchesOther(text))
+  const carrying = carryingNames(read, kind)
+  const mentions = (text: string): boolean => [...carrying].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  const sites = new RegExp(READ_CODE.source, 'g')
+  for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
+    const window = siteWindow(read, m.index)
+    if (hit(window) || mentions(window)) return true
+  }
+  return false
 }
 
 /** Tools whose arguments are notes, descriptions or reports: text the host passes on, never a target. */
