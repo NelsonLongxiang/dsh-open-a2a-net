@@ -857,7 +857,10 @@ const printOut = (out, line) => { if (has('--json') || line === undefined) { con
 async function cmdUserNode(words) {
   const [op, arg] = words
   const PATH = '/__dsh_a2a/node-ops'
-  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}`
+  // #936: preserve false; an older/malformed reply is unknown, never a clean declaration.
+  const shownBoolean = value => typeof value === 'boolean' ? String(value) : 'UNKNOWN'
+  const installSummary = out => op === 'install' ? `; declaration.updated=${shownBoolean(out.declaration?.updated)}` : ''
+  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
   const waitRestarted = async (pid) => {
     const until = Date.now() + Number(flag('--timeout') ?? '120') * 1000
     while (Date.now() < until) {
@@ -867,12 +870,12 @@ async function cmdUserNode(words) {
     return undefined
   }
   const finish = async (out, before) => {
-    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}; restart to load it`)); return }
+    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`)); return }
     const answer = op === 'restart' ? out : out.restart
-    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
+    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
     const after = await waitRestarted(before.pid)
     if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
-    console.log(`[node] ${line(homeKey(), after)}`)
+    console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
   }
   if (op === 'status') {
     const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
