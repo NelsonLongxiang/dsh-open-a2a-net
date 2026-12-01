@@ -4418,6 +4418,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
 
   const infoTools = createInfoTools({
+    approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
     ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, peerStore, taskLedger,

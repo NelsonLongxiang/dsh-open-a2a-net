@@ -193,8 +193,8 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   const autoPerHour = input('每小时最多自动采纳几张（1–60）', String(aa.perHour), '10')
   autoBox.append(row(autoOn, '打开自动采纳'), row(autoP3, 'P3'), row(autoP2, 'P2'), row(autoRouter, '总工提的卡'), row(autoObserver, '观察者提的卡'), row(autoTicket, '工单提问的卡（成员在工单上向你提的问题）'), autoMinutes, autoPerHour)
 
-  const observerBox = section('观察者代决', '开启后，观察者可代决新到且符合动作范围的卡。敏感处置与需要填写的卡由属主处理。')
-  const observerOn = check('开启观察者代决', s.observerDecides !== undefined)
+  const observerBox = section('规则内代决（观察者与审批人）', 'observerDecides 默认关闭。开启后，观察者保留原有合规卡范围；审批人名单中的本机成员或观察者可代决其他观察者自提的新卡。禁止批自己的卡或同一已知席位的卡，共用本团队级别与小时配额；P0、敏感处置、无绑定和需填写的卡仍由属主处理。最高级别须明确选择。')
+  const observerOn = check('开启规则内代决', s.observerDecides !== undefined)
   const observerLevel = el('select', 'wb-sa-select')
   observerLevel.setAttribute('aria-label', '观察者代决最高级别')
   for (const level of ['P1', 'P2', 'P3']) {
@@ -205,9 +205,9 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   observerLevel.value = s.observerDecides?.maxLevel ?? 'P1'
   observerLevel.addEventListener('change', mark)
   const observerCap = input('每小时观察者代决上限（1–60）', String(s.observerDecides?.perHour ?? 10), '10')
-  observerBox.append(row(observerOn, '开启观察者代决'), observerLevel, observerCap)
+  observerBox.append(row(observerOn, '开启规则内代决'), observerLevel, observerCap)
 
-  const approverBox = section('审批人', '团队想请别的团队做事时，会提一张「对外请求」P0 决策卡。除了你，这里列出的成员或观察者也能代为审批（必须写理由，不能批自己提的卡）。填会话 id，一行一个；总工不能当审批人。这一块的修改需要在已登录的界面里保存。')
+  const approverBox = section('审批人', '这里列出的本机成员或观察者可审批其他人发起的对外请求；开启 observerDecides 后，也可按该规则处理其他观察者自提的卡，不包含编制确认等属主专有卡。必须写理由，禁止自批；总工和远端成员不能当审批人。填完整 session-… id（一行一个），可从 a2a_whoami 的 node.id 复制并用 approval.approver 自查；名称和显示席位不是授权标识。修改须在已登录的属主界面保存。')
   const approvers = area('审批人', (s.approvers ?? []).join('\n'), 2, '一行一个会话 id，例如 session-0123abcd-…')
   approverBox.appendChild(approvers)
 

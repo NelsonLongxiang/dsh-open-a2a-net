@@ -108,6 +108,16 @@ beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw n
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('superagent engine in the a2a host', () => {
+  it('#821 whoami reports only the caller approval status and follows live owner settings', async () => {
+    const m = await mount(tmpHome())
+    try {
+      expect(await m.team(R_ID, [M_ID, X_ID], { approvers: [M_ID] })).toMatchObject({ ok: true })
+      expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: true, observer: false, delegationEnabled: false } })
+      expect(await m.tool('a2a_whoami', m.X, {})).toMatchObject({ approval: { approver: false, observer: false, delegationEnabled: false } })
+      expect(await m.sa({ action: 'settings', settings: { approvers: [X_ID] } })).toMatchObject({ ok: true })
+      expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: false } })
+    } finally { await m.dispose() }
+  })
   it.each([false, true])('authorizes one-way team messaging through a real Owner card (remote recipient=%s)', async remote => {
     const [pa, pb] = await Promise.all([reservePort(), reservePort()])
     const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
