@@ -820,6 +820,19 @@ export class SuperagentHost {
   /** A member's name as it is shown anywhere (#851 review, non-blocking 3): the same cleaning as the health problems; the id when nothing is left. */
   private displayName(id: string): string { return cleanName(this.memberName(id)) ?? id }
 
+  /**
+   * #1003 review P2-1: a split that fails after its parent was accepted must leave no part behind. Each part that was
+   * already created is stopped with its reason, so it can never be assigned beside the parent that now runs the request as
+   * one ticket; the caller then releases the parent.
+   */
+  private abandonParts(children: readonly string[]): void {
+    for (const id of children) {
+      const ticket = this.store.tickets.get(id)
+      if (ticket === undefined || ticket.ended !== undefined) continue
+      try { this.engine.stopTicket(id, 'the split did not start: a later part failed, so this part never ran') } catch (error) { this.d.logger.warn('superagent: part %s not stopped: %s', id, String(error)) }
+    }
+  }
+
   /** A split that failed after its parent was accepted: the parent runs as an ordinary ticket after all. */
   releaseSplit(parentId: string): void {
     const ticket = this.store.tickets.get(parentId)
@@ -868,9 +881,9 @@ export class SuperagentHost {
         text: `[part ${String(index + 1)}/${String(parts.length)} of «${parent.title}»] ${part.scope}`, meta: { ...origin.meta, splitOf: parentId } }
       try {
         const received = this.engine.receive(child as Trigger)
-        if (received !== 'stored') return { ok: false, code: 'part', error: `part ${String(index + 1)} was not taken in (${received})` }
+        if (received !== 'stored') { this.abandonParts(children); return { ok: false, code: 'part', error: `part ${String(index + 1)} was not taken in (${received})` } }
         const decision = this.engine.decide(child.id, { kind: 'accept', title: part.title, scope: part.scope, reason, ...(rules.length > 0 ? { rules: [...rules] } : {}) } as never)
-        if (decision.ticketId === undefined) return { ok: false, code: 'part', error: `part ${String(index + 1)} opened no ticket` }
+        if (decision.ticketId === undefined) { this.abandonParts(children); return { ok: false, code: 'part', error: `part ${String(index + 1)} opened no ticket` } }
         children.push(decision.ticketId)
         const named = this.named.namedOf(parentId)
         // Ticket eabe1586 (#865 review): a part named to a member the owner took this work off is not recorded as that
@@ -880,7 +893,7 @@ export class SuperagentHost {
         if (excluded) refused.push({ part: index + 1, member: part.member! })
         else if (part.member !== undefined) this.executor.setMember(decision.ticketId, part.member)
         else if (named !== undefined) this.named.accepted(decision.ticketId, named)
-      } catch (error) { return { ok: false, code: 'part', error: `part ${String(index + 1)}: ${String(error)}` } }
+      } catch (error) { this.abandonParts(children); return { ok: false, code: 'part', error: `part ${String(index + 1)}: ${String(error)}` } }
     }
     this.splits.record(parentId, children, asked, at)
     this.d.logger.info('superagent: ticket %s split into %s', parentId, children.join(', '))
