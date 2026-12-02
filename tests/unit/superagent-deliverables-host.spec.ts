@@ -177,14 +177,20 @@ describe('delivery integration uses actual accepted engine reports', () => {
     expect(f.h.deliverables.hasPendingTicket(parent)).toBe(true)
     expect(await reply('router', { ...args, deliverable: { result: 'different.md', to: 'owner' } })).toMatchObject({ ok: false, code: 'integration-locked' })
     expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
-    expect(await reply('router', args)).toMatchObject({ ok: true, duplicate: true, integrationPending: true })
+    expect(await reply('router', args)).toMatchObject({ ok: true, duplicate: true, integrationPending: true, code: 'member-attribution-pending' })
     expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
     await f.h.stop()
     const restored = new SuperagentHost(f.deps as never)
     cleanupBeforeTempDirs(() => restored.stop())
     expect(restored.deliverableRows()).toEqual([])
     expect(restored.deliverables.integration(parent)?.projected).toBeUndefined()
-    expect(restored.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
+    expect(restored.integrateDeliveryResult('router', parent, args.deliverable, args.text)).toMatchObject({
+      ok: true, duplicate: true, integrationPending: true, code: 'member-attribution-pending',
+    })
+    const replies = restored.store.messages.list().filter(r => r.message.ticketId === parent && r.message.kind === 'reply')
+    expect(replies).toHaveLength(1)
+    expect(replies[0]?.status).toBe('sent')
+    expect(restored.deliverableRows()).toEqual([])
   })
   it('settled roots and failed splits refuse integration without queuing a result or locking an intent', async () => {
     const f = await fixture(true)

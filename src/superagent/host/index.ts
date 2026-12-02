@@ -2932,13 +2932,13 @@ export class SuperagentHost {
       this.recoverDeliveries()
       const parent = this.successfulDeliverySplit(root)
       if (!parent) return refuse('split', 'only a successful completed split root in this team can be integrated')
-      if (this.deliveryResultSettled(parent)) return refuse('settled', 'the formal result is settled or its settlement cannot be read')
       const old = this.deliverables.integration(root)
       if (old) {
         if (old.input.result !== input.result || old.input.to !== input.to || old.text !== text) return refuse('integration-locked', 'first integration is locked; a different declaration cannot replace it')
         if (!this.acceptedIntegration(old)) return refuse('integration-stale', 'integration witness no longer matches the split')
         return { ok: true, duplicate: true, integrationPending: !this.integrationDelivered(old) || old.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: old.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
       }
+      if (this.deliveryResultSettled(parent)) return refuse('settled', 'the formal result is settled or its settlement cannot be read')
       const declarations = this.acceptedDeliveryGroup(root)
       if (!declarations || !this.deliverables.conflicts().some(c => c.deliverableId === root)) return refuse('delivery-conflict', 'a current accepted conflicting declaration group is required')
       const children = [...this.splits.children(root)]
@@ -2968,7 +2968,7 @@ export class SuperagentHost {
       && children.length >= 2 && ['completed', 'merged'].includes(parent.ended?.outcome ?? '')
       && children.every(id => ['completed', 'merged'].includes(this.store.tickets.get(id)?.ended?.outcome ?? '')) ? parent : undefined
   }
-  private deliveryResultSettled(parent: Ticket): boolean {
+  private deliveryResultSettled(parent: Ticket, ownReplyId?: string): boolean {
     const trigger = this.store.triggers.get(parent.origin.triggerId)
     const channel = trigger?.channel ?? parent.channels[0]
     if (!channel) return true
@@ -2976,8 +2976,9 @@ export class SuperagentHost {
     if (task !== undefined) {
       try { return this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled' } catch { return true }
     }
-    // Workbench/result messages commit as sent in the same store.
-    return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent')
+    // Workbench result messages commit as sent in this store. An exact integration witness
+    // may exclude its own reply, but not another reply or an unattributed A2A settlement.
+    return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent' && r.message.id !== ownReplyId)
   }
   private acceptedDeliveryGroup(root: string): PendingDelivery[] | undefined {
     const group = this.deliverables.pendingFor(root)
@@ -3016,7 +3017,7 @@ export class SuperagentHost {
   }
   private acceptedIntegration(i: DeliveryIntegration): boolean {
     const parent = this.successfulDeliverySplit(i.root)
-    if (!parent || i.projected !== true && this.deliveryResultSettled(parent) || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || this.deliverySplitVersion(i.root) !== i.splitVersion) return false
+    if (!parent || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || this.deliverySplitVersion(i.root) !== i.splitVersion) return false
     if (!i.declarations.every(p => this.deliveryRoot(p.reportingTicket) === i.root
       && this.store.tickets.get(p.reportingTicket)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-intent:' + p.intentId))) return false
     if (i.declarations.some(p => this.store.tickets.get(p.reportingTicket)?.assignments.find(a => a.id === p.assignmentId)?.report?.state !== 'ready')) return false
@@ -3027,7 +3028,8 @@ export class SuperagentHost {
       const { projected: _projected, ...original } = i
       const message = this.store.messages.get(witness.replyId)?.message
       return witness.version === 1 && JSON.stringify(witness.integration) === JSON.stringify(original)
-        && message?.ticketId === i.root && message.kind === 'reply' && message.text === i.text
+        && message?.id === witness.replyId && message.ticketId === i.root && message.kind === 'reply' && message.text === i.text
+        && (i.projected === true || !this.deliveryResultSettled(parent, message.id))
         && (i.projected === true ? this.deliverables.pendingFor(i.root).length === 0 : JSON.stringify(this.acceptedDeliveryGroup(i.root)) === JSON.stringify(i.declarations))
     } catch { return false }
   }
