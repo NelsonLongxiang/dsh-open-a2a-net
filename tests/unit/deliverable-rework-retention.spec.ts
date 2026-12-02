@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+vi.mock('node:fs', async importOriginal => { const actual = await importOriginal<typeof import('node:fs')>(); return { ...actual, renameSync: vi.fn(actual.renameSync) } })
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -44,12 +45,31 @@ describe('authoritative rework lineage is not a title cache', () => {
     expect(named.rework(f.returned(1, 'unknown-original'))).toBe(true)
     expect(() => new NamedDispatch(f.deps).reworkLink('ticket-return-1')).toThrow('lineage unavailable')
   })
-  it('propagates seats save failure to the caller so an enclosing ticket transaction can roll back', () => {
+  it('injects a save failure only after constructing a valid readable book and reaching acceptance', async () => {
     const f = fixture()
-    mkdirSync(f.path) // rename cannot replace this directory
-    const named = new NamedDispatch(f.deps)
-    expect(() => named.rework(f.returned(1))).toThrow()
-    f.tickets.delete('ticket-return-1') // enclosing repository rollback; no claim that an accepted ticket remains
-    expect(() => new NamedDispatch(f.deps).reworkLink('ticket-return-1')).toThrow('lineage store unavailable')
+    writeFileSync(f.path, JSON.stringify({ seats: {}, named: {}, holds: {} }))
+    const named = new NamedDispatch(f.deps), decide = vi.spyOn(f.deps.engine, 'decide')
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs')
+    let saveReached = false
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      if (String(to) === f.path) { saveReached = true; throw Error('injected seats rename failure') }
+      return actual.renameSync(from, to)
+    })
+    try {
+      expect(() => named.rework(f.returned(1))).toThrow('injected seats rename failure')
+      expect(decide).toHaveBeenCalledOnce(); expect(saveReached).toBe(true)
+      expect(f.tickets.has('ticket-return-1')).toBe(true) // leaf fixture has no outer repository rollback
+      expect(new NamedDispatch(f.deps).reworkLink('ticket-return-1')).toBeUndefined() // no edge was persisted
+    } finally { vi.mocked(renameSync).mockImplementation(actual.renameSync); decide.mockRestore() }
+    // Same path, same input, without the injected fault succeeds. superagent-named-dispatch.spec.ts covers the real outer rollback.
+    expect(named.rework('return-1')).toBe(true)
+    expect(new NamedDispatch(f.deps).reworkLink('ticket-return-1')?.previous).toBe('original')
+  })
+  it('separately refuses a malformed book at construction rather than claiming it exercised save', () => {
+    const f = fixture()
+    writeFileSync(f.path, '{broken')
+    const named = new NamedDispatch(f.deps), decide = vi.spyOn(f.deps.engine, 'decide')
+    expect(() => named.rework(f.returned(1))).toThrow('lineage store unavailable')
+    expect(decide).not.toHaveBeenCalled()
   })
 })

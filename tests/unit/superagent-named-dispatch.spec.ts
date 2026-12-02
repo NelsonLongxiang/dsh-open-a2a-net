@@ -7,13 +7,15 @@
 import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+vi.mock('node:fs', async importOriginal => { const actual = await importOriginal<typeof import('node:fs')>(); return { ...actual, renameSync: vi.fn(actual.renameSync) } })
+import { readFileSync, renameSync } from 'node:fs'
 import { answerChoice, parseDispatch } from '../../src/superagent/host/named-dispatch.ts'
 import { key } from '../../src/superagent/source-types.ts'
 
 const bot = 'market/0123456789abcdef'
 
-async function team(options: { declares?: readonly string[]; profiled?: boolean } = {}) {
+async function team(options: { declares?: readonly string[]; profiled?: boolean; home?: string } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const declared = new Set(options.declares ?? ['directedSeats', 'reworkReturns'])
@@ -21,8 +23,9 @@ async function team(options: { declares?: readonly string[]; profiled?: boolean 
   const members = ['session-r', 'session-a', 'session-b']
   const calls: string[][] = []
   const told: string[] = []
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'sa-named-'))
   const host = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: members, remote: [] } : undefined,
-    home: mkdtempSync(join(tmpdir(), 'sa-named-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: (id: string, text: string) => { if (id === 'session-r') told.push(text); return true }, interval: () => () => {},
+    home, logger: { info: () => {}, warn: () => {} }, deliverToSession: (id: string, text: string) => { if (id === 'session-r') told.push(text); return true }, interval: () => () => {},
     homeUrl: () => 'http://127.0.0.1:1', sessionName: (id: string) => id, sessionLoaded: (id: string) => loaded.has(id),
     callerDeclares: (caller: string, capability: string) => caller === bot && declared.has(capability),
     runCli: async (args: string[]) => { calls.push(args); return args[0] === 'admission' ? JSON.stringify({ admitted: true, rule: 'cli-deposit' }) : '{}' } } as never)
@@ -42,7 +45,7 @@ async function team(options: { declares?: readonly string[]; profiled?: boolean 
   }
   const accept = (triggerId: string, member?: string) => routeItem(host, { trigger_id: triggerId, kind: 'accept', title: '问候语', scope: '写一句问候语', reason: '市场派工', rules: ['deps'], ...(member !== undefined ? { member } : {}) } as never)
   const holder = (ticketId: string) => host.executor.list().find(b => b.ticketId === ticketId)?.member
-  return { host, calls, told, settle, receive, accept, holder, loaded, members }
+  return { host, home, calls, told, settle, receive, accept, holder, loaded, members }
 }
 
 const named = (seat: string, text = '写一句问候语。') => `[A2A dispatch] ${JSON.stringify({ for: seat })}\n${text}`
@@ -248,6 +251,73 @@ describe('a named seat that cannot take the ticket', () => {
 })
 
 describe('rework the market returns', () => {
+  it('rolls back the real receive transaction on seats rename failure, then reaccepts the same input after restart', async () => {
+    const t = await team(), original = t.accept(t.receive('save-original-000001', 'original'), 'session-b')
+    await t.settle()
+    t.host.report('session-b', { state: 'ready', summary: 'done' }, original.ticket_id as string)
+    await t.settle()
+    const before = t.host.store.tickets.list(), task = 'save-return-00000001', id = key('a2a', bot, task)
+    const text = '[A2A dispatch] {"rework":{"of":"save-original-000001"}}\nrevise'
+    const path = join(t.home, 'superagent', 'seats.json'), beforeSeats = readFileSync(path, 'utf8')
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs')
+    const decide = vi.spyOn(t.host.engine, 'decide')
+    let saveReached = false
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      if (String(to) === path) { saveReached = true; throw Error('injected seats save failure') }
+      return actual.renameSync(from, to)
+    })
+    try {
+      expect(() => t.receive(task, text)).toThrow('injected seats save failure')
+      expect(decide).toHaveBeenCalledOnce(); expect(saveReached).toBe(true)
+      expect(t.host.store.triggers.get(id)).toBeUndefined()
+      expect(t.host.store.tickets.list()).toEqual(before)
+      expect(readFileSync(path, 'utf8')).toBe(beforeSeats)
+    } finally { vi.mocked(renameSync).mockImplementation(actual.renameSync); decide.mockRestore() }
+    await t.host.stop()
+    const restored = await team({ home: t.home })
+    expect(restored.host.store.triggers.get(id)).toBeUndefined()
+    expect(restored.host.store.tickets.list()).toEqual(before)
+    restored.receive(task, text) // identical input now succeeds on the same persistent path
+    const accepted = restored.host.store.tickets.list().find(x => x.origin.triggerIds.includes(id))!
+    expect(accepted).toBeDefined()
+    expect(restored.host.named.reworkLink(accepted.id)?.previous).toBe(original.ticket_id)
+    await restored.host.stop()
+  })
+  it('ignores an orphan seats edge after outer state rename failed, including restart, then repairs by normal receive replay', async () => {
+    const t = await team(), original = t.accept(t.receive('outer-original-00001', 'original'), 'session-b')
+    await t.settle()
+    t.host.report('session-b', { state: 'ready', summary: 'done' }, original.ticket_id as string)
+    await t.settle()
+    const before = t.host.store.tickets.list(), task = 'outer-return-0000001', id = key('a2a', bot, task)
+    const text = '[A2A dispatch] {"rework":{"of":"outer-original-00001"}}\nrevise'
+    const seats = join(t.home, 'superagent', 'seats.json'), state = join(t.home, 'superagent', 'state.json')
+    const actual = await vi.importActual<typeof import('node:fs')>('node:fs')
+    let seatsCommitted = false, outerSaveReached = false
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      if (String(to) === state && seatsCommitted) { outerSaveReached = true; throw Error('injected outer state save failure') }
+      const result = actual.renameSync(from, to)
+      if (String(to) === seats) seatsCommitted = true
+      return result
+    })
+    try {
+      expect(() => t.receive(task, text)).toThrow('injected outer state save failure')
+      expect(seatsCommitted).toBe(true); expect(outerSaveReached).toBe(true)
+      expect(t.host.store.triggers.get(id)).toBeUndefined()
+      expect(t.host.store.tickets.list()).toEqual(before)
+    } finally { vi.mocked(renameSync).mockImplementation(actual.renameSync) }
+    const saved = JSON.parse(readFileSync(seats, 'utf8')) as { reworkLinks: Record<string, { event: string }> }
+    const orphan = Object.entries(saved.reworkLinks).find(([, edge]) => edge.event === id)![0]
+    expect(t.host.named.reworkLink(orphan)).toBeUndefined()
+    await t.host.stop()
+    const restored = await team({ home: t.home })
+    expect(restored.host.named.reworkLink(orphan)).toBeUndefined()
+    expect(restored.host.store.triggers.get(id)).toBeUndefined()
+    restored.receive(task, text)
+    const accepted = restored.host.store.tickets.list().find(x => x.origin.triggerIds.includes(id))!
+    expect(restored.host.named.reworkLink(accepted.id)?.previous).toBe(original.ticket_id)
+    expect(restored.host.store.tickets.list().filter(x => x.origin.triggerIds.includes(id))).toHaveLength(1)
+    await restored.host.stop()
+  })
   it('is taken in at once as a new ticket on the member that did the returned one', async () => {
     const t = await team()
     const original = t.accept(t.receive('direct-000000000020', '写一句问候语。'), 'session-b')
