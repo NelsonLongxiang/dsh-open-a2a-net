@@ -33,7 +33,7 @@ team is the host-provided canvas address, never the local registry id; unavailab
 - CLI: a2a user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID].
 - In-process a2aDeliverables: list(teamId?), forSession(sessionId), score(proof,teamId,id,score,reason?,feedback?).
 
-The score proof is a private WeakMap capability minted from the actual authenticated request. It binds team, id, score, reason and feedback, expires in 30 seconds and is consumed once. Consumption rechecks current authority, including delegate revocation. Caller-supplied {ok:true} objects refuse. Templates use the HTTP route. Omitted legacy delegate scope retains authority; explicit scope needs deliverable.score.
+The score proof is a private WeakMap capability minted from the actual authenticated request. It binds team, id, score, reason and feedback, expires in 30 seconds and is consumed once. Consumption rechecks current authority, including delegate revocation. Caller-supplied {ok:true} objects refuse. Templates use the HTTP route. Scoring is never inherited: an omitted (legacy) delegate scope does not retain it, and only an explicit deliverable.score scope opens it, so an agent holding an unscoped token cannot grade its own team's work.
 
 Before changing a score, the existing owner audit must record score-intent with actor, team, target and score, without reason/feedback text. Audit failure prevents writing. Intent is not success: a ledger save failure returns unconfirmed; the ledger is authoritative. Duplicate scores do not move timestamps, but attempts remain audited. Only the latest row-local score is stored.
 

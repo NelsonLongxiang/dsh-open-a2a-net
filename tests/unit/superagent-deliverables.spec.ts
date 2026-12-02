@@ -148,10 +148,13 @@ describe('request-bound owner scoring capability', () => {
     vi.useFakeTimers(); const cap = f.capability(); vi.advanceTimersByTime(30_001)
     expect(f.book.score(cap, 'primary', ID, 4, 'useful')).toMatchObject({ ok: false })
   })
-  it('keeps legacy unscoped tokens authorized and requires the new action on explicitly scoped tokens', () => {
+  it('never lets a legacy unscoped token score, and requires the explicit action on a scoped one', () => {
     const f = fixture(); f.record()
+    // An unscoped token keeps its old authority everywhere else, but the owner's score is not inherited: an agent that
+    // holds such a token must not grade its own team's work.
     const legacy = issueOwnerDelegate(f.store, 'legacy', 30, f.io)
-    expect(f.book.score(f.capability(legacy.token), 'primary', ID, 4, 'useful')).toMatchObject({ ok: true })
+    expect(f.proof(legacy.token)).toMatchObject({ ok: false, code: 'owner-delegate-scope' })
+    expect(browserOwnerProof(f.owner, { ...f.request(legacy.token), method: 'GET' })).toMatchObject({ ok: true })
     writeFileSync(f.store, '{"delegates":[]}')
     const reader = issueOwnerDelegate(f.store, 'reader', 30, f.io, ['team.read'])
     expect(f.proof(reader.token)).toMatchObject({ ok: false, code: 'owner-delegate-scope' })

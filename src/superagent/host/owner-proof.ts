@@ -128,7 +128,10 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     if (found === undefined || !found.ok) return { ok: false, status: 403, code: 'owner-delegate', error: `属主代理凭证无效（${found === undefined ? 'unconfigured' : found.reason}），未执行操作。` }
     // A deferred proof writes nothing yet: the route validates first and commits the line only for what it accepted (#951).
     const action = ownerRouteAction(request)
-    if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) return scopeRefusal
+    // Scoring a delivery is the owner's judgement of the team's work, so it is never inherited: an unscoped (legacy) token
+    // that is held by an agent must not be able to grade that agent's own team. Only an explicit 'deliverable.score' scope opens it.
+    if (action === 'deliverable.score') { if (found.scope?.includes('deliverable.score') !== true) return scopeRefusal }
+    else if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) return scopeRefusal
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
     if (options.deferAudit === true) return deferred(found, { id: found.id, name: found.name }, onBehalfOf)
