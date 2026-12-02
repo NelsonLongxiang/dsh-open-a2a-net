@@ -120,6 +120,7 @@ export class DeliverableBook {
     return rows.length === 1 && !this.blockedIntegrations.has(rows[0]!.row.deliverableId) && !this.declarationConflict(rows[0]!.row.deliverableId) ? structuredClone(rows[0]!.row) : undefined
   }
   pendingFor(root: string): PendingDelivery[] { return structuredClone(this.data.pending.filter(p => p.deliverableId === root)) }
+  integrations(): DeliveryIntegration[] { return structuredClone(this.data.integrations) }
   integration(root: string): DeliveryIntegration | undefined { return structuredClone(this.data.integrations.find(i => i.root === root)) }
   prepareIntegration(value: Omit<DeliveryIntegration, 'intentId' | 'projected'>): DeliveryIntegration {
     if (this.data.integrations.some(i => i.root === value.root)) throw Error('integration already locked')
@@ -132,13 +133,15 @@ export class DeliverableBook {
     this.persist({ ...this.data, integrations: this.data.integrations.filter(i => i.intentId !== intentId || i.projected) })
   }
   /** Only the host's exact note/outbox witness authorizes integration, never reportingTicket=root. */
-  recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null): void {
+  recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null, delivered: (i: DeliveryIntegration) => boolean = () => false): void {
     for (const i of [...this.data.integrations]) {
       const verdict = accepted(structuredClone(i))
       if (verdict !== true) this.blockedIntegrations.add(i.root)
       else this.blockedIntegrations.delete(i.root)
       if (verdict === null && !i.projected) { this.discardIntegration(i.intentId); continue }
       if (verdict !== true || i.projected) continue
+      // A queued integration is not yet a delivery: the formal result must have gone out or settled first.
+      if (!delivered(structuredClone(i))) continue
       const group = this.pendingFor(i.root)
       if (JSON.stringify(group) !== JSON.stringify(i.declarations)) continue
       // R2 approval is not approval of a mixed-member attribution contract (R5).

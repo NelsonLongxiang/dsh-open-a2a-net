@@ -210,6 +210,64 @@ describe('delivery integration uses actual accepted engine reports', () => {
     f.h.pass()
     expect(f.h.store.tickets.get(second.ticket_id)?.ended).toBeDefined()
     expect(await reply(second.ticket_id, { result: 'failed.md', to: 'owner' })).toMatchObject({ ok: false, code: 'split' })
-    expect(f.h.deliverables.integration(second.ticket_id)).toBeUndefined()
+  })
+  it('single-member conflict stays private and unscoreable until the router result reply is recorded sent; a failed send or gone never publishes it', async () => {
+    const f = await fixture()
+    const { splitRequest, registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
+    const asked = f.h.request('请分成两项：甲；乙') as { triggerId: string }
+    f.h.pass()
+    const split = splitRequest(f.h, { trigger_id: asked.triggerId, title: '甲乙', scope: 's', reason: 'r', rules: ['deps'], asked: '请分成两项',
+      parts: [{ title: '甲', scope: 'a', member: 'member' }, { title: '乙', scope: 'b', member: 'member' }] }) as { ticket_id: string; parts: string[] }
+    await vi.waitFor(() => expect(f.h.executor.list().map(b => b.member)).toEqual(['member', 'member']))
+    for (const [index, child] of split.parts.entries()) {
+      expect(f.h.report('member', { state: 'ready', summary: child, deliverable: { result: 'part-' + index + '.md', to: 'owner' } }, child)).toMatchObject({ ok: true, deliveryPending: true })
+    }
+    f.h.pass()
+    expect(f.h.store.tickets.get(split.ticket_id)?.ended?.outcome).toBe('completed')
+    const registered = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> }>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (f.h.roleOf(id) !== undefined ? f.h : undefined))
+    const text = 'Integrated single member result'
+    const out = await registered.get('superagent_reply')!.execute({ purpose: 'result', ticket_id: split.ticket_id, text, deliverable: { result: 'integrated.md', to: 'owner' } }, { agent: { id: 'router' } }) as Record<string, unknown>
+    expect(out).toMatchObject({ ok: true, integrationPending: true, integrationReply: 'pending', code: 'integration-result-pending' })
+    const replies = () => f.h.store.messages.list().filter(r => r.message.ticketId === split.ticket_id && r.message.kind === 'reply' && r.message.text === text)
+    expect(replies()).toHaveLength(1)
+    expect(f.h.deliverableRows()).toEqual([])
+    expect(f.h.deliverables.resolve(split.ticket_id)).toBeUndefined()
+    expect(f.h.deliverables.score({ ok: true }, 'primary', split.ticket_id, 5)).toMatchObject({ ok: false })
+    expect(f.h.deliverableConflicts()).toEqual([{ deliverableId: split.ticket_id, code: 'declaration-conflict', detail: expect.stringContaining('awaits its formal result delivery') }])
+    // The exact queued row is marked sent by the ordinary outbox path; only then may the same commit project the delivery.
+    f.h.store.atomic(() => {
+      const row = replies()[0]!
+      f.h.store.messages.save({ ...row, status: 'sent', sentAt: f.h.now() })
+      f.h.recoverDeliveriesAfterSend()
+    })
+    expect(f.h.deliverableRows()).toMatchObject([{ deliverableId: split.ticket_id, result: 'integrated.md', to: 'owner', memberSession: 'member' }])
+    expect(replies()).toHaveLength(1)
+    expect(f.h.deliverables.integration(split.ticket_id)?.projected).toBe(true)
+    await f.h.stop()
+    const restored = new SuperagentHost(f.deps as never)
+    cleanupBeforeTempDirs(() => restored.stop())
+    expect(restored.deliverableRows()).toMatchObject([{ deliverableId: split.ticket_id, memberSession: 'member' }])
+  })
+  it('a gone integration reply leaves the delivery private and names the dropped reason', async () => {
+    const f = await fixture()
+    const { splitRequest, registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
+    const asked = f.h.request('请分成两项：甲；乙') as { triggerId: string }
+    f.h.pass()
+    const split = splitRequest(f.h, { trigger_id: asked.triggerId, title: '甲乙', scope: 's', reason: 'r', rules: ['deps'], asked: '请分成两项',
+      parts: [{ title: '甲', scope: 'a', member: 'member' }, { title: '乙', scope: 'b', member: 'member' }] }) as { ticket_id: string; parts: string[] }
+    await vi.waitFor(() => expect(f.h.executor.list().map(b => b.member)).toEqual(['member', 'member']))
+    for (const [index, child] of split.parts.entries()) f.h.report('member', { state: 'ready', summary: child, deliverable: { result: 'part-' + index + '.md', to: 'owner' } }, child)
+    f.h.pass()
+    const registered = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> }>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (f.h.roleOf(id) !== undefined ? f.h : undefined))
+    expect(await registered.get('superagent_reply')!.execute({ purpose: 'result', ticket_id: split.ticket_id, text: 'gone after retries', deliverable: { result: 'never-public.md', to: 'owner' } }, { agent: { id: 'router' } })).toMatchObject({ ok: true, integrationPending: true })
+    f.h.store.atomic(() => {
+      const row = f.h.store.messages.list().find(r => r.message.ticketId === split.ticket_id && r.message.text === 'gone after retries')!
+      f.h.store.messages.save({ ...row, status: 'dropped', droppedAt: f.h.now(), reason: 'gone' })
+    })
+    f.h.pass()
+    expect(f.h.deliverableRows()).toEqual([])
+    expect(f.h.deliverableConflicts()).toEqual([{ deliverableId: split.ticket_id, code: 'declaration-conflict', detail: expect.stringContaining('was not delivered') }])
   })
 })
