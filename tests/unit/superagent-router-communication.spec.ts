@@ -54,7 +54,8 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   // #902 S1: the observer's card line names the basis, the card kinds and a2a_card_queue; S2 adds a2a_card_draft.
   // Owner 2026-11-25 (forward personas): each rule now leads with the action or allowed path, keeping its force; router, member and observer gain one wrap-up line.
   // Owner 2026-11-26 (fewer steps): router and observer gain a 「Fewer steps」 block (one matter one card, one named lead, read-before-change, no acknowledgement-only messages).
-  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: 'a0f345bf20cddd113de9124423f3defe754d74751830c6ab57564e4fa0e10b85' }
+  // Owner 2026-12-02 (#1012): the observer adds the full final delivery number as a knowledge tag; scores stay in the ledger.
+  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: 'b2e6f9537c950b7202414af89359bf8416f4b87ae1f1193e6f8143503539f920' }
   for (const [role, sha] of Object.entries(originalPrefixes)) {
     const original = readFileSync(new URL('src/superagent/prompts/' + role + '.md', root), 'utf8')
     expect(digest(original)).toBe(sha)
