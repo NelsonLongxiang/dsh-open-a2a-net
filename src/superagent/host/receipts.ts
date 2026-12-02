@@ -56,6 +56,7 @@ export interface A2aReceiptsDeps {
   /** Whether the team's A2A Source is on: nothing is receipted while it is off. */
   readonly a2aOn: () => boolean
   readonly now: () => string
+  readonly artifactsOf?: (ticketId: string) => readonly { kind: string; id: string; title?: string }[]
   /** market N1c: the seat an acknowledgement names as the one that took the ticket up. */
   readonly seatOf?: (ticketId: string) => ReceiptSeat | undefined
   /** superagent-split: a part's parent (a part gets no acknowledgement and no ending receipt of its own). */
@@ -172,7 +173,7 @@ export class A2aReceipts {
         const ended = split?.outcome ?? ticket.ended!.outcome
         const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
         try {
-          const result = await this.d.a2a.send({ id: `a2a-end:${key}`, channel, text, kind: 'notice', ticketId: ticket.id }, split !== undefined ? { ...(split.outcome !== undefined ? { outcome: split.outcome } : {}), tickets: split.tickets } : {})
+          const result = await this.d.a2a.send({ id: `a2a-end:${key}`, channel, text, kind: 'notice', ticketId: ticket.id }, { ...(split !== undefined ? { ...(split.outcome !== undefined ? { outcome: split.outcome } : {}), tickets: split.tickets } : {}), ...(this.d.artifactsOf !== undefined ? { artifacts: this.d.artifactsOf(ticket.id) } : {}) })
           this.endReceipted.add(key)
           this.d.logger.info('superagent: ticket %s ended; its A2A request %s got the ending receipt (%s)', ticket.id, channel.address.task ?? '?', result)
         } catch (error) { this.d.logger.warn('superagent: ending receipt for ticket %s failed (retried later): %s', ticket.id, String(error)) }

@@ -43,7 +43,36 @@ export interface BrowserOwnerConnection {
   admit(request: Pick<IncomingMessage, 'headers'>): { readonly peer: { readonly id: string } } | { readonly rejection: 401 | 403 }
 }
 
-/** What a deferred proof hands back: who was verified, and the one call that writes the audit line (false = could not be written). */
+/** Request-bound, single-use delivery score capabilities. Never accept an agent-supplied {ok:true}. */
+export interface ScoreTarget { team: string; id: string; score: number; reason: string; feedback: string }
+const scoreCapabilities = new WeakMap<object, { target: ScoreTarget; at: number; proof: DeferredOwnerProof; recheck: () => boolean }>()
+export function deliverableScoreProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, target: ScoreTarget): { ok: true; capability: object } | Exclude<BrowserOwnerProof, { ok: true }> {
+  if (request.method !== 'POST' || request.url?.split('?')[0] !== '/__dsh_a2a/superagent/deliverables') return scopeRefusal
+  const proof = browserOwnerProof(connection, request, { deferAudit: true })
+  if (!proof.ok) return proof
+  const capability = Object.freeze({ ok: true })
+  const method = request.method, url = request.url, token = request.headers[OWNER_DELEGATE_HEADER], behalf = request.headers[ON_BEHALF_OF_HEADER]
+  scoreCapabilities.set(capability, { target: { ...target }, at: Date.now(), proof, recheck: () => {
+    if (request.method !== method || request.url !== url || request.headers[OWNER_DELEGATE_HEADER] !== token || request.headers[ON_BEHALF_OF_HEADER] !== behalf) return false
+    const fresh = browserOwnerProof(connection, request, { deferAudit: true })
+    return fresh.ok && fresh.delegate?.id === proof.delegate?.id
+  } })
+  return { ok: true, capability }
+}
+/** Consume before writing: an audit intent can survive a failed ledger save, never a false score-success receipt. */
+export function consumeScoreProof(value: unknown, target: ScoreTarget): string | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const kept = scoreCapabilities.get(value)
+  if (!kept) return undefined
+  scoreCapabilities.delete(value)
+  if (Date.now() - kept.at < 0 || Date.now() - kept.at > 30_000
+    || Object.keys(target).some(k => target[k as keyof ScoreTarget] !== kept.target[k as keyof ScoreTarget])) return undefined
+  if (!kept.recheck()) return undefined
+  if (!kept.proof.commit({ action: 'deliverable.score', phase: 'score-intent', team: target.team, target: target.id, score: target.score })) return undefined
+  return kept.proof.delegate === undefined ? 'browser-owner' : 'delegate:' + kept.proof.delegate.id
+}
+
+/** Verified principal and deferred audit commit; false means the audit could not be written. */
 export interface DeferredOwnerProof {
   readonly ok: true
   /** The verified delegate; undefined when the owner is logged in at the browser (the line then reads id null, name browser-owner). */
