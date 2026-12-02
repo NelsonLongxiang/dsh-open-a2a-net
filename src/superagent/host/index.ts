@@ -37,6 +37,7 @@ import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from '.
 import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
+import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
@@ -206,6 +207,7 @@ export class SuperagentHost {
   /** The A2A executor (PR-C1): the owner's fixed member pool, one worker slot each. */
   readonly executor: MemberExecutor
   private readonly decisions: DecisionBook
+  readonly deliverables: DeliverableBook
   /** The team's settings saves, for the team page's 设置 (each team keeps its own, with its state). */
   private readonly settingsHistory: SettingsHistory
   /** The team's health reminders: one card per problem, taken back when it goes away (reliability R7). */
@@ -248,6 +250,8 @@ export class SuperagentHost {
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
+    this.deliverables = new DeliverableBook(join(dir, 'deliverables.json'), () => this.now())
+    try { this.recoverDeliveries() } catch { d.logger.warn('superagent: delivery intents await storage recovery') }
     this.exclusionsPath = join(dir, 'credential-exclusions.json')
     try { const raw = JSON.parse(readFileSync(this.exclusionsPath, 'utf8')) as unknown; if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) for (const [trigger, session] of Object.entries(raw as Record<string, unknown>)) if (typeof session === 'string') this.credentialExclusions.set(trigger, session) } catch { /* none yet */ }
     const assessor: Assessor = {
@@ -290,6 +294,7 @@ export class SuperagentHost {
       resultPending: (ticketId, task) => this.resultPending(ticketId, task),
       seatOf: ticketId => this.seatOf(ticketId),
       choicesOf: ticketId => this.choicesOf(ticketId),
+      artifactsOf: id => this.deliveryArtifacts(id),
       splitOf: ticketId => this.splitView(ticketId),
       logger: d.logger, ...(d.runCli !== undefined ? { run: d.runCli } : {}), ...(d.teamSend !== undefined ? { teamSend: d.teamSend } : {}), ...(d.a2aPollSeconds !== undefined ? { pollSeconds: d.a2aPollSeconds } : {}),
     })
@@ -329,7 +334,7 @@ export class SuperagentHost {
       save: value => { try { mkdirSync(dir, { recursive: true }); const tmp = `${progressPath}.tmp-${randomUUID()}`; writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 }); renameSync(tmp, progressPath) } catch (error) { d.logger.warn('superagent: progress state not saved: %s', String(error)) } },
       logger: d.logger,
     })
-    this.receipts = new A2aReceipts({ store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
+    this.receipts = new A2aReceipts({ artifactsOf: id => this.deliveryArtifacts(id), store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
       parentOf: ticketId => this.splits.parentOf(ticketId), splitView: ticketId => this.splitView(ticketId), senderHold: triggerId => this.senderHold(triggerId), ...(d.receiptLedger !== undefined ? { ledger: d.receiptLedger } : {}), logger: d.logger })
     this.prs = new PrFollower({
       path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.list(), engine: () => this.engine, gh: d.gh ?? defaultGh,
@@ -705,7 +710,7 @@ export class SuperagentHost {
     // the whole report instead of falling back to a bare card. Inputs without a question are refused too.
     if (typeof r.question === 'string') { const decision = parseDecision(r); if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}` } }
     else if (r.inputs !== undefined && r.inputs !== null) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner' }
-    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined)
+    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(r.deliverable !== undefined ? { deliverable: r.deliverable } : {}), ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined)
   }
 
   /** A Pi seat's turn fact for its current run (#688): the executor hears it. */
@@ -733,7 +738,7 @@ export class SuperagentHost {
   }
 
   /** PR-C2, member host side: a served member's report goes to the team host (it answers whether it took it). */
-  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; ticket_id?: string; pull_request?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
+  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; ticket_id?: string; pull_request?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
     const serves = this.settingsValue.serves
     if (serves === undefined || !serves.members.includes(member) || this.d.signedPost === undefined || this.d.handleOf === undefined) return { ok: false, code: 'not-member', error: 'this session serves no team' }
     try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
@@ -957,6 +962,7 @@ export class SuperagentHost {
           this.engine.report(parentId, { state: 'failed', summary })
           this.engine.stopTicket(parentId, 'a part of the split did not complete')
         }
+        this.recoverDeliveries()
         this.d.logger.info('superagent: split ticket %s ended (%s)', parentId, done ? 'completed' : 'failed')
       } catch (error) { this.d.logger.warn('superagent: split ticket %s not ended: %s', parentId, String(error)) }
     }
@@ -2857,7 +2863,9 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string): { ok: true; ticketId: string; stage: unknown } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true } | { ok: false; code: string; error: string } {
+    const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
+    if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
     const binding = ticketId === undefined ? this.executor.bindingOf(member) : this.executor.bindingFor(member, ticketId)
     if (binding === undefined) return ticketId === undefined ? { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' } : this.notYours(member, ticketId)
     const current = this.store.tickets.get(binding.ticketId)
@@ -2868,8 +2876,38 @@ export class SuperagentHost {
       const refused = this.followPullRequest(binding.ticketId, pullRequest)
       if (refused !== undefined) return refused
     }
+    let intent: string | undefined
+    if (input !== undefined) {
+      try {
+        this.recoverDeliveries()
+        intent = this.deliverables.prepare(this.deliveryMetadata(binding.ticketId, binding.assignmentId, member, input, report.summary))
+      } catch { return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' } }
+    }
     let ticket: Ticket
-    try { ticket = this.engine.report(binding.ticketId, report) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    try {
+      ticket = this.store.atomic(() => {
+        const accepted = this.engine.report(binding.ticketId, report)
+        if (intent !== undefined) {
+          // Existing TicketInput kind, no upstream/schema change. This witness commits with the accepted report.
+          accepted.inputs.push({ id: 'deliverable-intent:' + intent, kind: 'note', text: 'Accepted final-delivery declaration', at: this.now() })
+          this.store.tickets.save(accepted)
+        }
+        return accepted
+      })
+    } catch (error) {
+      if (intent !== undefined) { try { this.deliverables.discard(intent) } catch { /* unmatched intent is never a row */ } }
+      return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
+    }
+    let delivery: DeliverableRow | undefined, deliveryUnconfirmed = false, deliveryPending = false
+    if (intent !== undefined) {
+      try {
+        const finalId = this.deliveryRoot(ticket.id)
+        const finalTicket = this.store.tickets.get(finalId)
+        if (finalId !== ticket.id && finalTicket?.ended?.outcome !== 'completed' && finalTicket?.ended?.outcome !== 'merged') deliveryPending = true
+        else delivery = this.deliverables.complete(intent)
+      }
+      catch { deliveryUnconfirmed = true } // retained intent reconciles against the real accepted report after restart
+    }
     const stage = ticket.ended ? { stage: 'ended', outcome: ticket.ended.outcome } : ticketStage(ticket)
     if (decision !== undefined && typeof report.question === 'string') this.decisions.forTicket({ ticketId: ticket.id, by: member, question: report.question, questionVersion: ticket.attention?.id, newQuestion: current?.attention?.id !== ticket.attention?.id, spec: { level: decision.level, options: decision.options, recommended: decision.recommended, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) }, at: this.now(), ...(decision.files !== undefined ? { files: decision.files } : {}) })
     // R7b: a new question for a person goes to the observer first; the person path waits while it holds it.
@@ -2877,7 +2915,72 @@ export class SuperagentHost {
     const route = asks ? this.questionGate.ask(ticket.id, member, ticket.title, ticket.attention!.question, Date.parse(this.now())) : 'person'
     this.relayReport(ticket.id, report.state, report.summary, route === 'observer')
     this.pass()
-    return { ok: true, ticketId: ticket.id, stage }
+    return { ok: true, ticketId: ticket.id, stage, ...(delivery !== undefined ? { deliverable: delivery } : {}), ...(deliveryUnconfirmed ? { deliveryUnconfirmed: true as const } : {}), ...(deliveryPending ? { deliveryPending: true as const } : {}) }
+  }
+
+  private recoverDeliveries(): void {
+    this.deliverables.recover(p => {
+      if (this.store.loadError !== undefined) return false
+      const source = this.store.tickets.get(p.reportingTicket)
+      if (source?.inputs.some(input => input.id === 'deliverable-intent:' + p.intentId && input.kind === 'note') !== true) return null
+      const final = this.store.tickets.get(p.deliverableId)
+      if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
+      return true
+    })
+  }
+  private deliveryArtifacts(id: string): Array<{ kind: string; id: string }> {
+    this.recoverDeliveries()
+    if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) throw Error('delivery ledger unconfirmed; receipt retained for retry')
+    return this.deliverables.forTicket(id).map(row => ({ kind: 'deliverable', id: row.deliverableId }))
+  }
+  private deliveryTeam(): string { return this.d.decisionTeamId || 'primary' }
+  private deliveryLabel(): string { const canvas = this.settingsValue.canvas; return canvas === undefined ? 'primary' : this.d.canvasLabel?.(canvas) ?? canvas }
+  deliverableRows(): Array<DeliverableRow & { displayId: string }> {
+    try { this.recoverDeliveries() } catch { /* retain pending intent, never fabricate a row */ }
+    return this.deliverables.list().map(row => ({ ...row, displayId: this.deliveryLabel().replace(/\s/g, '') + '-' + row.deliverableId.slice(0, 8) }))
+  }
+  scoreDeliverable(proof: unknown, id: string, score: unknown, reason: unknown, feedback: unknown): Record<string, unknown> {
+    return this.deliverables.score(proof, this.deliveryTeam(), id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
+  }
+  private deliveryRoot(id: string): string {
+    const path = new Set<string>()
+    for (let depth = 0; depth < 16; depth++) {
+      if (path.has(id)) throw Error('split ancestry cycle')
+      path.add(id)
+      const parent = this.splits.parentOf(id)
+      if (!parent) return id
+      id = parent
+    }
+    throw Error('split ancestry too deep')
+  }
+  private deliveryMetadata(ticketId: string, assignmentId: string, member: string, input: DeliverableInput, summary: string): ReadyDelivery {
+    const at = this.now(), ticket = this.store.tickets.get(ticketId)!
+    const ids = new Set<string>(), events = new Set<string>(), seen = new Set<string>()
+    const root = (id: string): string => this.deliveryRoot(id)
+    const family = (id: string): void => {
+      if (ids.has(id)) return
+      ids.add(id)
+      for (const child of this.splits.children(id)) family(child)
+    }
+    const final = root(ticketId)
+    for (let id: string | undefined = final; id !== undefined;) {
+      if (seen.has(id)) throw Error('rework ancestry cycle')
+      seen.add(id); family(id)
+      const link = this.named.reworkLink(id)
+      if (!link) break
+      events.add('return:' + link.event)
+      id = root(link.previous)
+    }
+    const previous = this.deliverables.list().find(row => row.ticketIds.some(id => ids.has(id)))
+    for (const review of this.reviews.list()) if (previous !== undefined && (ticket.follows ?? []).some(f => !f.closed) && ids.has(review.ticketId)) {
+      const failures = [...(review.deliveryFailures ?? []), ...(review.verdict?.checked === 'verified' && !review.verdict.pass ? [{ task: review.task, head: review.head, at: review.verdict.at }] : [])]
+      for (const fail of failures) if (Date.parse(fail.at) > Date.parse(previous.window.end) && Date.parse(fail.at) <= Date.parse(at)) events.add('review:' + fail.task + ':' + fail.head)
+    }
+    const seat = this.seatOf(ticketId)
+    const assignment = ticket.assignments.find(a => a.id === assignmentId)
+    return { deliverableId: final, ticketIds: [...ids], team: this.deliveryTeam(), memberSession: member,
+      seatId: seat?.seatId ?? seat?.seat ?? member, start: assignment?.startedAt ?? assignment?.createdAt ?? ticket.createdAt,
+      at, assignmentId, reportingTicket: ticketId, summary, input, reworkEvents: [...events], priorReport: JSON.stringify(assignment?.report ?? null) }
   }
 
   /** Design D1: the ticket follows the pull request its member named, so `ready` ends it only when that pull request ends. */
@@ -3060,6 +3163,7 @@ export class SuperagentHost {
     this.flushCandidates()
     this.flushOutbox()
     this.settleSplits()
+    try { this.recoverDeliveries() } catch { this.d.logger.warn('superagent: delivery ledger reconciliation remains pending') }
     try { this.admitChildren() } catch (error) { this.d.logger.warn('superagent: child teams not checked yet: %s', String(error)) }
     try { this.a2a.syncDeclarations() } catch (error) { this.d.logger.warn('superagent: declarations not synced yet: %s', String(error)) }
     try { this.named.tick() } catch (error) { this.d.logger.warn('superagent: named dispatch pass failed: %s', String(error)) }
@@ -3699,6 +3803,8 @@ export class SuperagentHost {
       // #918: metadata only; neither the reply body nor command errors belong in this retry view.
       replyRetries: this.store.messages.list().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
         .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
+      deliverables: this.deliverableRows(),
+      deliverablesReady: this.deliverables.ready,
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
       executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },

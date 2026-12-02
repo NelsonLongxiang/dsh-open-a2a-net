@@ -43,7 +43,7 @@ export function answerChoice(delivered: string): typeof WAIT | typeof SWAP | und
 interface SeatRow { member: string; left?: string }
 interface Hold { wanted: string; why: string; asked?: string; answered?: 'wait'; choosing?: true }
 /** `reworks`: a rework ticket's original title (the first request's), so a return of a return is titled after that one. */
-interface Stored { seats: Record<string, SeatRow>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string> }
+interface Stored { seats: Record<string, SeatRow>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string>; reworkLinks?: Record<string, { previous: string; event: string }> }
 /** How many rework tickets' original titles are kept. */
 const REWORKS_CAP = 500
 const REWORK_TITLE = '打回重做'
@@ -82,7 +82,7 @@ export class NamedDispatch {
     try {
       if (existsSync(d.path)) {
         const raw = JSON.parse(readFileSync(d.path, 'utf8')) as Partial<Stored>
-        this.data = { seats: raw.seats ?? {}, named: raw.named ?? {}, holds: raw.holds ?? {}, ...(raw.reworks !== undefined ? { reworks: raw.reworks } : {}) }
+        this.data = { seats: raw.seats ?? {}, named: raw.named ?? {}, holds: raw.holds ?? {}, ...(raw.reworks !== undefined ? { reworks: raw.reworks } : {}), ...(raw.reworkLinks !== undefined ? { reworkLinks: raw.reworkLinks } : {}) }
       }
     } catch { this.data = { seats: {}, named: {}, holds: {} } }
   }
@@ -180,6 +180,11 @@ export class NamedDispatch {
 
   /** Whether a ticket came from a named dispatch. */
   isNamed(ticketId: string): boolean { return this.data.named[ticketId] !== undefined }
+  /** Only host-accepted rework returns have ancestry; titles alone never join deliveries. */
+  reworkLink(ticketId: string): { previous: string; event: string } | undefined {
+    const row = this.data.reworkLinks?.[ticketId]
+    return row && typeof row.previous === 'string' && typeof row.event === 'string' ? { ...row } : undefined
+  }
   /** A named ticket's seat, for its parts (ruling c). */
   namedOf(ticketId: string): string | undefined { return this.data.named[ticketId] }
 
@@ -330,6 +335,9 @@ export class NamedDispatch {
     } catch (error) { this.d.logger.warn('superagent: rework return %s not taken in: %s', triggerId, String(error)); return false }
     if (ticketId === undefined) return false
     this.d.logger.info('superagent: rework return of %s accepted as ticket %s', of, ticketId)
+    if (returned !== undefined) {
+      this.data.reworkLinks = Object.fromEntries([...Object.entries(this.data.reworkLinks ?? {}), [ticketId, { previous: returned.id, event: triggerId }]].slice(-REWORKS_CAP))
+    }
     if (root !== undefined && root !== '') {
       this.data.reworks = Object.fromEntries([...Object.entries(this.data.reworks ?? {}), [ticketId, root]].slice(-REWORKS_CAP))
       this.save()
