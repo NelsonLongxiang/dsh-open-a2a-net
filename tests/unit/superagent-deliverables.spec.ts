@@ -80,11 +80,11 @@ describe('delivery ledger persistence and event identity', () => {
     b.recover(() => true); expect(b.list()).toEqual([])
     expect(b.conflicts()).toEqual([{ deliverableId: root, code: 'declaration-conflict' }])
     expect(b.hasPendingTicket(root)).toBe(true)
-    // A genuine final-ticket integration is the only declaration permitted to resolve conflicting parts.
+    // A root-shaped ordinary intent is not an authorized router integration.
     b.prepare(input({ input: { result: 'combined.md', to: 'owner' } }))
     b.recover(() => true)
-    expect(b.list()).toMatchObject([{ result: 'combined.md', to: 'owner' }])
-    expect(b.hasPendingTicket(root)).toBe(false)
+    expect(b.list()).toEqual([])
+    expect(b.hasPendingTicket(root)).toBe(true)
   })
   it('collapses provably identical split declarations and cancels failed parents without a delivery', () => {
     const f = fixture()

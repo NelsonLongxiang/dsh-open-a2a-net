@@ -268,15 +268,20 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       ticket_id: { type: 'string' },
       trigger_id: { type: 'string' },
       question: { type: 'string', description: 'For attention: the stored question, copied exactly.' },
+      deliverable: { type: 'object', additionalProperties: true, description: 'For result with an explicit successful split-root ticket_id only: {result,to}, integrate current accepted conflicting declarations. Router submission is not executor attribution; mixed-member projection waits for R5.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent reply', value) },
     presentCall: args => ({ card: 'generic', title: `superagent reply (${String(args.purpose)})`, kind: 'other', rawInput: args }),
-    execute: async (args: { purpose: string; text: string; ticket_id?: string; trigger_id?: string; question?: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { purpose: string; text: string; ticket_id?: string; trigger_id?: string; question?: string; deliverable?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       if (!['answer', 'result', 'attention'].includes(args.purpose)) return { ok: false, code: 'purpose', error: 'purpose must be answer, result or attention' }
       const text = str(args.text)
       if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
+      if (args.deliverable !== undefined) {
+        if (args.purpose !== 'result' || str(args.ticket_id) === undefined || args.trigger_id !== undefined || args.question !== undefined) return { ok: false, code: 'integration-arguments', error: 'integration needs result and an explicit root ticket_id only' }
+        return json(h.integrateDeliveryResult(String(exec.agent!.id), args.ticket_id!, args.deliverable, text)) as Record<string, JsonValue>
+      }
       // An attention reply is the person's only sight of the member's question: carry it verbatim (router acceptance RJ8).
       const question = str(args.question)
       const sent = args.purpose === 'attention' && question !== undefined ? attentionText(text, question) : text

@@ -132,4 +132,84 @@ describe('delivery integration uses actual accepted engine reports', () => {
     f.h.store.atomic(() => { const t = f.h.store.tickets.get(parent)!; t.ended = { at: t.updatedAt, by: 'executor', outcome: 'completed' }; f.h.store.tickets.save(t) })
     expect(f.h.deliverableRows()).toMatchObject([{ deliverableId: parent, ticketIds: [parent, child] }])
   })
+  it('real split: conflicting parts are not published; the current router integrates through the normal result tool; restart and score keep one root delivery', async () => {
+    const f = await fixture()
+    const { splitRequest, registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
+    const t = f.h.request('请分成两项：甲写文档；乙写审校说明') as { triggerId: string }
+    f.h.pass()
+    const split = splitRequest(f.h, { trigger_id: t.triggerId, title: '文档与审校', scope: '文档与审校', reason: 'r', rules: ['deps'], asked: '请分成两项',
+      parts: [{ title: '甲：文档' }, { title: '乙：审校', member: 'member-two' }] }) as { ok: boolean; ticket_id: string; parts: string[] }
+    expect(split.ok).toBe(true)
+    const parent = split.ticket_id, children = split.parts
+    Object.assign((f.h as unknown as { settingsValue: { members: string[]; observers: string[] } }).settingsValue, { members: ['router', 'member', 'member-two'], observers: ['observer'] })
+    const childA = f.h.store.tickets.get(children[0]!)!, childB = f.h.store.tickets.get(children[1]!)!
+    await vi.waitFor(() => { expect(f.h.executor.list().map(b => b.member).sort()).toEqual(['member', 'member-two']) })
+    const declared = (child: typeof childA, member: string, input: Record<string, string>) => {
+      const out = f.h.report(member, { state: 'ready', summary: member + ' final', deliverable: input }, child.id)
+      expect(out).toMatchObject({ ok: true, deliveryPending: true })
+    }
+    declared(childA, 'member', { result: 'manual.md', to: 'requester' }); declared(childB, 'member-two', { result: 'review.md', to: 'reviewer' })
+    f.h.pass()
+    f.h.store.atomic(() => { const ticket = f.h.store.tickets.get(parent)!; ticket.ended = { at: ticket.updatedAt, by: 'executor', outcome: 'completed' }; f.h.store.tickets.save(ticket) })
+    f.h.pass()
+    expect(f.h.deliverableRows()).toEqual([])
+    expect(f.h.deliverables.conflicts()).toEqual([{ deliverableId: parent, code: 'declaration-conflict' }])
+    expect(f.h.report('member', { state: 'ready', summary: 'cannot integrate', deliverable: delivery }, parent)).toMatchObject({ ok: false })
+
+    const registered = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> }>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (f.h.roleOf(id) !== undefined ? f.h : undefined))
+    const reply = (session: string, args: Record<string, unknown>) => registered.get('superagent_reply')!.execute(args, { agent: { id: session } }) as Promise<Record<string, unknown>>
+    const args = { purpose: 'result', ticket_id: parent, text: 'Integrated manual and review', deliverable: { result: 'combined.md', to: 'owner' } }
+    for (const session of ['member', 'member-two', 'observer', 'stranger']) expect(await reply(session, args)).toMatchObject({ ok: false, code: 'not-router' })
+    expect(await reply('router', { ...args, purpose: 'attention' })).toMatchObject({ ok: false, code: 'integration-arguments' })
+    expect(await reply('router', { ...args, ticket_id: children[0] })).toMatchObject({ ok: false, code: 'split' })
+    expect(await reply('router', { ...args, deliverable: { result: ' ', to: 'owner' } })).toMatchObject({ ok: false, code: 'deliverable' })
+    expect(f.h.deliverableRows()).toEqual([])
+    expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(0)
+    // Different-member projection is exactly the attribution contract R5 has not approved; the witness stays pending.
+    expect(await reply('router', args)).toMatchObject({ ok: true, integrationPending: true, code: 'member-attribution-pending' })
+    expect(f.h.deliverableRows()).toEqual([])
+    expect(f.h.deliverables.hasPendingTicket(parent)).toBe(true)
+    expect(await reply('router', { ...args, deliverable: { result: 'different.md', to: 'owner' } })).toMatchObject({ ok: false, code: 'integration-locked' })
+    expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
+    expect(await reply('router', args)).toMatchObject({ ok: true, duplicate: true, integrationPending: true })
+    expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
+    await f.h.stop()
+    const restored = new SuperagentHost(f.deps as never)
+    cleanupBeforeTempDirs(() => restored.stop())
+    expect(restored.deliverableRows()).toEqual([])
+    expect(restored.deliverables.integration(parent)?.projected).toBeUndefined()
+    expect(restored.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
+  })
+  it('settled roots and failed splits refuse integration without queuing a result or locking an intent', async () => {
+    const f = await fixture()
+    const { splitRequest, registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
+    const asked = f.h.request('请分成两项：甲；乙') as { triggerId: string }
+    f.h.pass()
+    const split = splitRequest(f.h, { trigger_id: asked.triggerId, title: '甲乙', scope: 's', reason: 'r', rules: ['deps'], asked: '请分成两项',
+      parts: [{ title: '甲', scope: 'a' }, { title: '乙', scope: 'b', member: 'member' }] }) as { ticket_id: string; parts: string[] }
+    await vi.waitFor(() => expect(f.h.executor.list()).toHaveLength(2))
+    for (const child of split.parts) f.h.report(f.h.executor.list().find(b => b.ticketId === child)!.member, { state: 'ready', summary: child }, child)
+    f.h.pass()
+    expect(f.h.store.tickets.get(split.ticket_id)?.ended?.outcome).toBe('completed')
+    const registered = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> }>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (f.h.roleOf(id) !== undefined ? f.h : undefined))
+    const reply = (root: string, deliverable?: unknown) => registered.get('superagent_reply')!.execute({ purpose: 'result', ticket_id: root, text: 'result', ...(deliverable !== undefined ? { deliverable } : {}) }, { agent: { id: 'router' } }) as Promise<Record<string, unknown>>
+    expect(await reply(split.ticket_id, { result: 'not-a-conflict.md', to: 'owner' })).toMatchObject({ ok: false, code: 'delivery-conflict' })
+    expect(await reply(split.ticket_id)).toMatchObject({ ok: true })
+    expect(await reply(split.ticket_id, { result: 'late.md', to: 'owner' })).toMatchObject({ ok: false, code: 'settled' })
+    expect(f.h.deliverables.integration(split.ticket_id)).toBeUndefined()
+    expect(f.h.store.messages.list().filter(r => r.message.ticketId === split.ticket_id && r.message.kind === 'reply')).toHaveLength(1)
+
+    const secondAsk = f.h.request('请分成两项：丙；丁') as { triggerId: string }
+    f.h.pass()
+    const second = splitRequest(f.h, { trigger_id: secondAsk.triggerId, title: '丙丁', scope: 's', reason: 'r', rules: ['deps'], asked: '请分成两项',
+      parts: [{ title: '丙', scope: 'c' }, { title: '丁', scope: 'd' }] }) as { ticket_id: string; parts: string[] }
+    f.h.engine.stopTicket(second.parts[0]!, 'failure for test')
+    f.h.engine.stopTicket(second.parts[1]!, 'failure for test')
+    f.h.pass()
+    expect(f.h.store.tickets.get(second.ticket_id)?.ended).toBeDefined()
+    expect(await reply(second.ticket_id, { result: 'failed.md', to: 'owner' })).toMatchObject({ ok: false, code: 'split' })
+    expect(f.h.deliverables.integration(second.ticket_id)).toBeUndefined()
+  })
 })

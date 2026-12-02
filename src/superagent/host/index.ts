@@ -14,7 +14,7 @@
  */
 import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
@@ -37,7 +37,7 @@ import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from '.
 import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
-import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow } from './deliverables.ts'
+import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
@@ -251,7 +251,6 @@ export class SuperagentHost {
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
     this.deliverables = new DeliverableBook(join(dir, 'deliverables.json'), () => this.now(), d.decisionTeamId || 'primary')
-    try { this.recoverDeliveries() } catch { d.logger.warn('superagent: delivery intents await storage recovery') }
     this.exclusionsPath = join(dir, 'credential-exclusions.json')
     try { const raw = JSON.parse(readFileSync(this.exclusionsPath, 'utf8')) as unknown; if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) for (const [trigger, session] of Object.entries(raw as Record<string, unknown>)) if (typeof session === 'string') this.credentialExclusions.set(trigger, session) } catch { /* none yet */ }
     const assessor: Assessor = {
@@ -438,6 +437,7 @@ export class SuperagentHost {
       profiled: () => this.membersProfiled(), tellRouter: text => { const router = this.settingsValue.router; if (router !== undefined && router !== '') this.d.deliverToSession(router, `${text}\n${this.memberListLine()}`) },
       now: () => this.now(), logger: d.logger,
     })
+    try { this.recoverDeliveries() } catch { d.logger.warn('superagent: delivery intents await storage recovery') }
   }
 
   private now(): string { return this.d.now?.() ?? new Date().toISOString() }
@@ -2922,6 +2922,94 @@ export class SuperagentHost {
     return { ok: true, ticketId: ticket.id, stage, ...(delivery !== undefined ? { deliverable: delivery } : {}), ...(deliveryUnconfirmed ? { deliveryUnconfirmed: true as const } : {}), ...(deliveryPending ? { deliveryPending: true as const } : {}) }
   }
 
+  /** Existing router result permission, narrowed further for the approved split integration action. */
+  integrateDeliveryResult(session: string, root: string, value: unknown, text: string): Record<string, unknown> {
+    const refuse = (code: string, error: string): Record<string, unknown> => ({ ok: false, code, error })
+    if (session !== this.routerSession || this.isObserver(session)) return refuse('not-router', 'only the current team router may integrate')
+    const input = parseDeliverable(value)
+    if (!input || typeof text !== 'string' || text.trim() === '' || text.length > 12000) return refuse('deliverable', 'integration needs result, recipient and reply text')
+    try {
+      this.recoverDeliveries()
+      const parent = this.successfulDeliverySplit(root)
+      if (!parent) return refuse('split', 'only a successful completed split root in this team can be integrated')
+      if (this.deliveryResultSettled(parent)) return refuse('settled', 'the formal result is settled or its settlement cannot be read')
+      const old = this.deliverables.integration(root)
+      if (old) {
+        if (old.input.result !== input.result || old.input.to !== input.to || old.text !== text) return refuse('integration-locked', 'first integration is locked; a different declaration cannot replace it')
+        if (!this.acceptedIntegration(old)) return refuse('integration-stale', 'integration witness no longer matches the split')
+        return { ok: true, duplicate: true, integrationPending: old.projected !== true, ...(old.projected ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: 'member-attribution-pending' }) }
+      }
+      const declarations = this.acceptedDeliveryGroup(root)
+      if (!declarations || !this.deliverables.conflicts().some(c => c.deliverableId === root)) return refuse('delivery-conflict', 'a current accepted conflicting declaration group is required')
+      const children = [...this.splits.children(root)]
+      const integration = this.deliverables.prepareIntegration({ root, children, declarations, by: session, at: this.now(), input, text, splitVersion: this.deliverySplitVersion(root) })
+      try {
+        this.store.atomic(() => {
+          // No async boundary: live router/settlement/group are checked again at the repository commit boundary.
+          if (session !== this.routerSession || this.deliveryResultSettled(parent) || JSON.stringify(this.acceptedDeliveryGroup(root)) !== JSON.stringify(declarations) || this.deliverySplitVersion(root) !== integration.splitVersion) throw Error('integration precondition changed')
+          const reply = this.engine.reply({ purpose: 'result', ticketId: root, text })
+          const ticket = this.store.tickets.get(root)!
+          ticket.inputs.push({ id: 'deliverable-integration:' + integration.intentId, kind: 'note', at: integration.at,
+            text: JSON.stringify({ version: 1, integration, replyId: reply.id }) })
+          this.store.tickets.save(ticket)
+        })
+      } catch (error) {
+        try { this.deliverables.discardIntegration(integration.intentId) } catch { /* no matching witness: recovery discards it */ }
+        return refuse('integration-refused', error instanceof Error ? error.message : String(error))
+      }
+      try { this.recoverDeliveries() } catch { return { ok: true, integrationPending: true, code: 'storage', error: 'accepted integration witness retained; projection unconfirmed' } }
+      const kept = this.deliverables.integration(root)!
+      return { ok: true, integrationPending: kept.projected !== true, ...(kept.projected ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: 'member-attribution-pending' }) }
+    } catch (error) { return refuse('integration-unavailable', error instanceof Error ? error.message : String(error)) }
+  }
+  private successfulDeliverySplit(root: string): Ticket | undefined {
+    const parent = this.store.tickets.get(root), children = this.splits.children(root)
+    return parent && this.splits.isParent(root) && this.splits.parentOf(root) === undefined && !this.splits.failed(root)
+      && children.length >= 2 && ['completed', 'merged'].includes(parent.ended?.outcome ?? '')
+      && children.every(id => ['completed', 'merged'].includes(this.store.tickets.get(id)?.ended?.outcome ?? '')) ? parent : undefined
+  }
+  private deliveryResultSettled(parent: Ticket): boolean {
+    const trigger = this.store.triggers.get(parent.origin.triggerId)
+    const channel = trigger?.channel ?? parent.channels[0]
+    if (!channel) return true
+    const task = channel.address.task
+    if (task !== undefined) {
+      try { return this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled' } catch { return true }
+    }
+    // Workbench/result messages commit as sent in the same store.
+    return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent')
+  }
+  private acceptedDeliveryGroup(root: string): PendingDelivery[] | undefined {
+    const group = this.deliverables.pendingFor(root)
+    if (group.length < 2 || !group.every(p => p.reportingTicket !== root && this.deliveryRoot(p.reportingTicket) === root
+      && this.store.tickets.get(p.reportingTicket)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-intent:' + p.intentId))) return undefined
+    return group
+  }
+  private deliverySplitVersion(root: string): string {
+    const parent = this.store.tickets.get(root)!
+    const children = this.splits.children(root).map(id => {
+      const t = this.store.tickets.get(id)!
+      return { id, origin: t.origin, ended: t.ended, assignments: t.assignments, inputs: t.inputs.map(n => n.id) }
+    })
+    return createHash('sha256').update(JSON.stringify({ root, origin: parent.origin, ended: parent.ended, children })).digest('hex')
+  }
+  private acceptedIntegration(i: DeliveryIntegration): boolean {
+    const parent = this.successfulDeliverySplit(i.root)
+    if (!parent || i.projected !== true && this.deliveryResultSettled(parent) || JSON.stringify(this.splits.children(i.root)) !== JSON.stringify(i.children) || this.deliverySplitVersion(i.root) !== i.splitVersion) return false
+    if (!i.declarations.every(p => this.deliveryRoot(p.reportingTicket) === i.root
+      && this.store.tickets.get(p.reportingTicket)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-intent:' + p.intentId))) return false
+    if (i.declarations.some(p => this.store.tickets.get(p.reportingTicket)?.assignments.find(a => a.id === p.assignmentId)?.report?.state !== 'ready')) return false
+    const note = parent.inputs.find(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId)
+    if (note?.kind !== 'note') return false
+    try {
+      const witness = JSON.parse(note.text) as { version: number; integration: DeliveryIntegration; replyId: string }
+      const { projected: _projected, ...original } = i
+      const message = this.store.messages.get(witness.replyId)?.message
+      return witness.version === 1 && JSON.stringify(witness.integration) === JSON.stringify(original)
+        && message?.ticketId === i.root && message.kind === 'reply' && message.text === i.text
+        && (i.projected === true ? this.deliverables.pendingFor(i.root).length === 0 : JSON.stringify(this.acceptedDeliveryGroup(i.root)) === JSON.stringify(i.declarations))
+    } catch { return false }
+  }
   private recoverDeliveries(): void {
     this.deliverables.recover(p => {
       if (this.store.loadError !== undefined) return false
@@ -2931,6 +3019,7 @@ export class SuperagentHost {
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
       return true
     })
+    this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i))
   }
   private deliveryArtifacts(id: string): Array<{ kind: string; id: string; title?: string }> {
     this.recoverDeliveries()

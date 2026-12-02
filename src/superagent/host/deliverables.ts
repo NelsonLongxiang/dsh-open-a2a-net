@@ -21,11 +21,18 @@ export interface ReadyDelivery {
   lifecycleSource?: 'root-assignment' | 'ticket-created-at'
   input: DeliverableInput; reworkEvents: string[]
 }
-interface Pending extends ReadyDelivery { intentId: string }
+export interface PendingDelivery extends ReadyDelivery { intentId: string }
+type Pending = PendingDelivery
+/** A router submission is not an executor report or a member attribution contract. */
+export interface DeliveryIntegration {
+  intentId: string; root: string; children: string[]; declarations: PendingDelivery[]
+  by: string; at: string; input: DeliverableInput; text: string; splitVersion: string
+  projected?: true
+}
 interface Declaration { reportingTicket: string; memberSession: string; result: string; to: string }
 interface KeptRow { row: DeliverableRow; events: string[]; declaration?: Declaration }
-interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[] }
-interface Memory { entries: KeptRow[]; pending: Pending[] }
+interface Store { version: 1; rows: DeliverableRow[]; events: Record<string, string[]>; declarations?: Record<string, Declaration>; pending: Pending[]; integrations?: DeliveryIntegration[] }
+interface Memory { entries: KeptRow[]; pending: Pending[]; integrations: DeliveryIntegration[] }
 const text = (x: unknown, limit: number): x is string => typeof x === 'string' && x.trim() !== '' && x.length <= limit
 const time = (x: unknown): x is string => typeof x === 'string' && Number.isFinite(Date.parse(x))
 export function parseDeliverable(value: unknown): DeliverableInput | undefined {
@@ -53,9 +60,18 @@ function validReady(p: ReadyDelivery): boolean {
     && text(p.assignmentId, 200) && text(p.reportingTicket, 200) && (p.memberStart === undefined || p.memberStart === null || time(p.memberStart) && Date.parse(p.memberStart) <= Date.parse(p.at))
     && Array.isArray(p.reworkEvents) && p.reworkEvents.every(x => text(x, 500))
 }
+function validIntegration(i: DeliveryIntegration): boolean {
+  return i !== null && typeof i === 'object' && text(i.intentId, 100) && text(i.root, 200) && text(i.by, 500) && time(i.at)
+    && /^[a-f0-9]{64}$/.test(i.splitVersion)
+    && typeof i.text === 'string' && i.text.trim() !== '' && i.text.length <= 12000 && parseDeliverable(i.input) !== undefined
+    && Array.isArray(i.children) && i.children.length >= 2 && i.children.every(c => text(c, 200)) && new Set(i.children).size === i.children.length
+    && Array.isArray(i.declarations) && i.declarations.length > 0 && i.declarations.every(p => validReady(p) && text(p.intentId, 100) && p.deliverableId === i.root)
+    && (i.projected === undefined || i.projected === true)
+}
 export class DeliverableBook {
-  private data: Memory = { entries: [], pending: [] }
+  private data: Memory = { entries: [], pending: [], integrations: [] }
   private readable = true
+  private readonly blockedIntegrations = new Set<string>()
   constructor(private readonly path: string, private readonly now = () => new Date().toISOString(), private readonly scope = 'primary') {
     if (!existsSync(path)) return
     try {
@@ -64,8 +80,10 @@ export class DeliverableBook {
         || x.rows.some(row => !validRow(row) || !Array.isArray(x.events[row.deliverableId]) || !x.events[row.deliverableId]!.every(e => text(e, 500)))
         || x.pending.some(p => !p || !validReady(p) || !text(p.intentId, 100))
         || (x.declarations !== undefined && (x.declarations === null || typeof x.declarations !== 'object' || Array.isArray(x.declarations) || Object.values(x.declarations).some(d => !d || !text(d.reportingTicket, 200) || !text(d.memberSession, 500) || parseDeliverable(d) === undefined)))
+        || (x.integrations !== undefined && (!Array.isArray(x.integrations) || x.integrations.some(i => !validIntegration(i))))
+        || new Set((x.integrations ?? []).map(i => i.root)).size !== (x.integrations ?? []).length
         || new Set(x.rows.map(row => row.deliverableId)).size !== x.rows.length) throw Error('invalid delivery ledger')
-      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending }
+      this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [] }
     } catch { this.readable = false }
   }
   get ready(): boolean { return this.readable }
@@ -73,11 +91,11 @@ export class DeliverableBook {
     if (!this.readable) throw Error('delivery ledger unavailable')
     mkdirSync(dirname(this.path), { recursive: true })
     const tmp = this.path + '.tmp-' + randomUUID()
-    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
+    try { writeFileSync(tmp, JSON.stringify({ version: 1, rows: next.entries.map(e => e.row), events: Object.fromEntries(next.entries.map(e => [e.row.deliverableId, e.events])), declarations: Object.fromEntries(next.entries.filter(e => e.declaration).map(e => [e.row.deliverableId, e.declaration!])), pending: next.pending, integrations: next.integrations } satisfies Store), { mode: 0o600, flag: 'wx', flush: true }); renameSync(tmp, this.path) }
     finally { try { rmSync(tmp, { force: true }) } catch { /* rename is the commit; cleanup cannot undo it */ } }
     this.data = next // rename succeeded; cleanup failure cannot leave memory on the old table
   }
-  list(): DeliverableRow[] { return structuredClone(this.data.entries.filter(e => !this.declarationConflict(e.row.deliverableId)).map(e => e.row)).sort((a, b) => b.at.localeCompare(a.at)) }
+  list(): DeliverableRow[] { return structuredClone(this.data.entries.filter(e => !this.blockedIntegrations.has(e.row.deliverableId) && !this.declarationConflict(e.row.deliverableId)).map(e => e.row)).sort((a, b) => b.at.localeCompare(a.at)) }
   forSession(session: string): DeliverableRow[] { return this.list().filter(r => r.memberSession === session) }
   /** Diagnostics reveal conflicts without projecting any unconfirmed row as a scored delivery. */
   conflicts(): Array<{ deliverableId: string; code: 'declaration-conflict' }> {
@@ -85,22 +103,63 @@ export class DeliverableBook {
   }
   private declarationConflict(id: string): boolean {
     const group = this.data.pending.filter(p => p.deliverableId === id)
-    if (group.some(p => p.reportingTicket === id)) return false // explicit final integration supersedes part declarations
     const old = this.data.entries.find(e => e.row.deliverableId === id)
     const includeOld = old && !group.every(p => p.reportingTicket === old.declaration?.reportingTicket)
     const declarations = [...group.map(p => ({ ...p.input, memberSession: p.memberSession })), ...(includeOld ? [{ result: old.row.result, to: old.row.to, memberSession: old.row.memberSession }] : [])]
     return new Set(declarations.map(d => JSON.stringify([d.result, d.to, d.memberSession]))).size > 1
   }
-  hasPendingTicket(ticket: string): boolean { return this.data.pending.some(p => p.ticketIds.includes(ticket)) }
+  hasPendingTicket(ticket: string): boolean { return this.data.pending.some(p => p.ticketIds.includes(ticket)) || this.data.integrations.some(i => this.blockedIntegrations.has(i.root) && [i.root, ...i.children].includes(ticket)) }
   forTicket(ticket: string): DeliverableRow[] { return this.list().filter(r => r.ticketIds.includes(ticket)) }
   resolve(id: string, label?: string): DeliverableRow | undefined {
     const exact = this.data.entries.find(e => e.row.deliverableId === id)
-    if (exact) return this.declarationConflict(exact.row.deliverableId) ? undefined : structuredClone(exact.row)
+    if (exact) return this.blockedIntegrations.has(exact.row.deliverableId) || this.declarationConflict(exact.row.deliverableId) ? undefined : structuredClone(exact.row)
     if (!label || !id.startsWith(label.replace(/\s/g, '') + '-')) return undefined
     const prefix = id.slice(label.replace(/\s/g, '').length + 1)
     if (!/^[a-f0-9]{8}$/i.test(prefix)) return undefined
     const rows = this.data.entries.filter(e => e.row.deliverableId.startsWith(prefix))
-    return rows.length === 1 && !this.declarationConflict(rows[0]!.row.deliverableId) ? structuredClone(rows[0]!.row) : undefined
+    return rows.length === 1 && !this.blockedIntegrations.has(rows[0]!.row.deliverableId) && !this.declarationConflict(rows[0]!.row.deliverableId) ? structuredClone(rows[0]!.row) : undefined
+  }
+  pendingFor(root: string): PendingDelivery[] { return structuredClone(this.data.pending.filter(p => p.deliverableId === root)) }
+  integration(root: string): DeliveryIntegration | undefined { return structuredClone(this.data.integrations.find(i => i.root === root)) }
+  prepareIntegration(value: Omit<DeliveryIntegration, 'intentId' | 'projected'>): DeliveryIntegration {
+    if (this.data.integrations.some(i => i.root === value.root)) throw Error('integration already locked')
+    const integration = { ...structuredClone(value), intentId: randomUUID() }
+    if (!validIntegration(integration)) throw Error('invalid delivery integration')
+    this.persist({ ...this.data, integrations: [...this.data.integrations, integration] })
+    return structuredClone(integration)
+  }
+  discardIntegration(intentId: string): void {
+    this.persist({ ...this.data, integrations: this.data.integrations.filter(i => i.intentId !== intentId || i.projected) })
+  }
+  /** Only the host's exact note/outbox witness authorizes integration, never reportingTicket=root. */
+  recoverIntegrations(accepted: (i: DeliveryIntegration) => boolean | null): void {
+    for (const i of [...this.data.integrations]) {
+      const verdict = accepted(structuredClone(i))
+      if (verdict !== true) this.blockedIntegrations.add(i.root)
+      else this.blockedIntegrations.delete(i.root)
+      if (verdict === null && !i.projected) { this.discardIntegration(i.intentId); continue }
+      if (verdict !== true || i.projected) continue
+      const group = this.pendingFor(i.root)
+      if (JSON.stringify(group) !== JSON.stringify(i.declarations)) continue
+      // R2 approval is not approval of a mixed-member attribution contract (R5).
+      if (new Set(group.map(p => p.memberSession)).size !== 1) continue
+      const first = group[0]!
+      if (!group.every(p => p.team === first.team)) continue
+      const old = this.data.entries.find(e => e.row.deliverableId === i.root)
+      const events = [...new Set(group.flatMap(p => p.reworkEvents))]
+      const start = old?.row.window.start ?? group.map(p => p.start).sort()[0]!
+      const sameSeat = group.every(p => p.seatId === first.seatId)
+      const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: i.root,
+        ticketIds: [...new Set([i.root, ...(old?.row.ticketIds ?? []), ...i.children, ...group.flatMap(p => p.ticketIds)])], team: first.team,
+        memberSession: first.memberSession, seatId: sameSeat ? first.seatId : null,
+        window: { start, end: i.at }, at: old?.row.at ?? i.at, ...i.input,
+        windowScope: 'delivery-lifecycle', memberWindow: null,
+        metadata: { team: first.team === null ? 'unknown' : 'canvas-address', seat: sameSeat && first.seatId !== null ? 'stable-seat' : 'unknown', memberWindow: 'unsupported', lifecycleWindow: old?.row.metadata?.lifecycleWindow ?? first.lifecycleSource ?? 'ticket-created-at' },
+        rework: (old?.row.rework ?? 0) + events.filter(e => !old?.events.includes(e)).length }
+      const kept: KeptRow = { row, events: [...new Set([...(old?.events ?? []), ...events])], declaration: { reportingTicket: i.root, memberSession: first.memberSession, ...i.input } }
+      this.persist({ entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept],
+        pending: this.data.pending.filter(p => p.deliverableId !== i.root), integrations: this.data.integrations.map(x => x.intentId === i.intentId ? { ...x, projected: true } : x) })
+    }
   }
   /** Persist intent before the engine report; rejected reports discard it. Recovery only uses retained matching reports. */
   prepare(input: ReadyDelivery): string {
@@ -115,7 +174,7 @@ export class DeliverableBook {
     const initial = this.data.pending.find(p => p.intentId === intentId)
     if (!initial) throw Error('delivery intent unavailable')
     const group = this.data.pending.filter(p => p.deliverableId === initial.deliverableId)
-    const p = group.find(p => p.reportingTicket === p.deliverableId) ?? initial
+    const p = initial
     if (this.declarationConflict(p.deliverableId)) throw Error('conflicting split declarations; final integration required')
     const events = [...new Set(p.reworkEvents)]
     // A returned delivery can acquire a new final ticket id. Only explicit ancestry/events join the old row.
@@ -124,12 +183,11 @@ export class DeliverableBook {
     if (candidates.length > 1) throw Error('ambiguous delivery lineage')
     const old = candidates[0]
     const oldDeclaration = old?.declaration
-    const explicitIntegration = p.reportingTicket === p.deliverableId && oldDeclaration?.reportingTicket !== p.deliverableId
-    if (old && !explicitIntegration && old.row.deliverableId === p.deliverableId && oldDeclaration?.reportingTicket !== p.reportingTicket
+    if (old && old.row.deliverableId === p.deliverableId && oldDeclaration?.reportingTicket !== p.reportingTicket
       && (old.row.result !== p.input.result || old.row.to !== p.input.to || old.row.memberSession !== p.memberSession)) throw Error('conflicting delivery declaration')
     const newEvents = events.filter(id => !old?.events.includes(id))
     let kept: KeptRow
-    if (old && ((!explicitIntegration && newEvents.length === 0) || old.row.deliverableId !== p.deliverableId && old.row.ticketIds.includes(p.deliverableId))) kept = old // duplicate ready is a no-op, including the window and score
+    if (old && (newEvents.length === 0 || old.row.deliverableId !== p.deliverableId && old.row.ticketIds.includes(p.deliverableId))) kept = old // duplicate ready is a no-op, including the window and score
     else {
       const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: p.deliverableId,
         ticketIds: [...new Set([p.deliverableId, ...(old?.row.ticketIds ?? []), ...p.ticketIds])], team: p.team,
@@ -140,7 +198,7 @@ export class DeliverableBook {
         ...p.input, rework: (old?.row.rework ?? 0) + newEvents.length }
       kept = { row, events: [...new Set([...(old?.events ?? []), ...events])], declaration: { reportingTicket: p.reportingTicket, memberSession: p.memberSession, ...p.input } }
     }
-    this.persist({ entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept], pending: this.data.pending.filter(x => !group.some(g => g.intentId === x.intentId)) })
+    this.persist({ ...this.data, entries: old ? this.data.entries.map(e => e === old ? kept : e) : [...this.data.entries, kept], pending: this.data.pending.filter(x => !group.some(g => g.intentId === x.intentId)) })
     return structuredClone(kept.row)
   }
   recover(accepted: (p: ReadyDelivery & { intentId: string }) => boolean | null): void {
