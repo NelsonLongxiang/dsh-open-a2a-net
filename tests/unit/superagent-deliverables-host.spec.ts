@@ -101,8 +101,8 @@ describe('delivery integration uses actual accepted engine reports', () => {
     const signedPost = vi.fn(async (..._args: unknown[]) => ({ ok: true }))
     const h = new SuperagentHost({ home: mkdtempSync(join(tmpdir(), 'delivery-forward-')), logger: { info() {}, warn() {} }, deliverToSession: () => true, interval: () => () => {}, handleOf: (id: string) => 'fixture/' + id, signedPost } as never)
     cleanupBeforeTempDirs(() => h.stop())
-    // Isolated host fixture: assign the already validated serving settings, no network or credential file.
-    Object.assign((h as unknown as { settingsValue: object }).settingsValue, { serves: { url: 'https://team.example.invalid', key: 'fixture', team: 'fixture/canvas/team', members: ['remote-member'] } })
+    // Use the owner setup path; mutating settingsValue on a fresh host also mutates its shared defaults.
+    expect(h.serveTeam({ url: 'https://team.example.invalid', key: 'A'.repeat(44), canvas: 'fixture/canvas/team@01234567' }, ['remote-member'], () => true)).toEqual({ ok: true })
     expect(await h.forwardReport('remote-member', { state: 'ready', summary: 'usable', deliverable: delivery, ticket_id: 'remote-ticket' })).toMatchObject({ ok: true })
     expect(signedPost).toHaveBeenCalledWith('https://team.example.invalid', '/a2a/superagent-team', { op: 'report', member: 'fixture/remote-member', report: { state: 'ready', summary: 'usable', deliverable: delivery, ticket_id: 'remote-ticket' } })
     expect(h.deliverableRows()).toEqual([])
@@ -184,6 +184,8 @@ describe('delivery integration uses actual accepted engine reports', () => {
     cleanupBeforeTempDirs(() => restored.stop())
     expect(restored.deliverableRows()).toEqual([])
     expect(restored.deliverables.integration(parent)?.projected).toBeUndefined()
+    expect(restored.routerSession).toBe('router')
+    expect(restored.integrateDeliveryResult('member', parent, args.deliverable, args.text)).toMatchObject({ ok: false, code: 'not-router' })
     expect(restored.integrateDeliveryResult('router', parent, args.deliverable, args.text)).toMatchObject({
       ok: true, duplicate: true, integrationPending: true, code: 'member-attribution-pending',
     })
