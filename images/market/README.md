@@ -10,6 +10,6 @@ The SVG files are editable sources. PNGs are browser-canvas rasterizations of th
 
 Source and raster artwork use this repository’s MIT license. No third-party icons, font files, screenshots or other image bytes are bundled; system font names merely select fonts already present on the rendering system.
 
-Capability reference: the guide shipped with stable 0.8.3 at commit 1c96510912c4a87786d3fc2ee513cac0bb87904f. The artwork intentionally uses a version-independent SUPERAGENT TEAMS label. Artwork is explanatory, not a compatibility or acceptance test.
+Capability reference: the guide shipped with stable 0.8.5 (see [src/skill/references/superagent.md](../../src/skill/references/superagent.md) at the v0.8.5 tag). The artwork intentionally uses a version-independent SUPERAGENT TEAMS label. Artwork is explanatory, not a compatibility or acceptance test.
 
 Community consumers discover the 1–8 curated PNG paths through the root screenshots.json next to package.json. The schema field is named screenshots, but these entries are explicitly disclosed illustrations, not actual product UI. Reviewers may request further labeling.

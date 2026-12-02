@@ -5,10 +5,61 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
-## 0.8.4（正式版候选，待整体验收与发布）
+## 0.8.5（正式版候选，待最终发版树完整门与发布）
 
-- 状态：计划 2026-11-29 发布到 npm 的 `latest`。发布 PR 待非作者整体验收与合入。已发布版本、标签与制品校验值在 npm 读回后另记。
-- 冻结源：`release/0.8.4` 的 `7229b9d6e3e9212ce2b8b059010f44821db1ff5f`（#982）。发布候选把该提交合到 `master` `0f9d321a272563d744b23840800ec7e89efff3b1`，保留主线已有的稳定版文案和历史记录。#985 画布回执返程、#981 回执与 CLI 外联修复、#986 队内交流授权归 0.8.5。
+- 状态：2026-12-03 切出候选。发布前对最终候选树完整跑一次 `pnpm verify:core`（本机评审线），通过后按[发布闸门](release-gate.md)由 .156 单机打包并发布；npm 读回结果另记「已发布」。
+- 冻结源：功能冻结 `c5bee1953b0d052f5fa620b01892ad47792f99df`；集成为 `next/0.8` 的 `7716ce49738ad8acc9d67c7ac180c9d645f8e12c`（#1009 验证夹具已含）。发布候选把该提交合到 `master`（0.8.4 的 `bf292ddeefa2ff3fddde4765f6c129da1d22dae3`），保留 0.8.3／0.8.4 的正式版文案和历史记录，再改版本号与说明。
+- 相对 0.8.4 截点 `7229b9d6` 的 20 个合入 PR：#940、#981、#985、#986、#988、#992、#993、#994、#995、#996、#997、#998、#999、#1000、#1001、#1003、#1005、#1006、#1008、#1009。#1007、#1010、#1011、#991、#1012 与健康提醒退避归 0.8.6，不在本版。
+
+### 能力与行为变化
+
+0.8.5 聚焦团队通信、审批与派工：让收件、拒收和审批状态更清晰，并在拆单失败或回执发送失败时避免重复执行或频繁重发。
+
+### 新增
+
+- 路由器可对无需建票的请求直接回「已完成」及理由；明确忽略仍回拒绝。出站审批可选择已通过链接和准入校验的远端 CLI 收件人。[#981](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/981)
+- 经有权人员审批，可向获准队友发起绑定工单、限期七天的定向通信。授权不是通用跨队访问，也不支持远端共享文件。[#986](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/986)
+- 出站审批卡可附工作区文件，展示文件名、大小和摘要。审批前不把文件授予对端；拒绝、暂存过期或授权失败时，不发送该请求的内容。[#992](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/992)
+- 支持指定网络配置热加载，并提供只读网络诊断与双边链路核对。仅交付 #838 第一批 H＋A，不是全量热加载。[#995](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/995)
+- 工单提问卡可按现有规则纳入自动审批。默认仍关闭、来源列表为空；必须显式选择工单来源并启用。[#998](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/998)
+- 用户范围 CLI 增加带理由停止工单的入口，沿用宿主已有权限与持久化。[#1001](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1001)
+- 观察席提案绑定服务端回执与具名本地审批人，排除本人或同席审批；能力默认关闭，仍需配置等级上限及满足原有约束。[#1005](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1005)
+
+### 修复
+
+- 为失败的待发回执增加可跨重启保存的重试退避，避免每轮频繁发送；保留原回执与最终终止规则。[#940](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/940)
+- 远端团队出站请求的确认和结果按原任务关联回程；链路失效或发生变化时保留待回执状态。[#985](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/985)
+- 开工前收到的补充消息随派工卡送达，记录送达与阅读时间；工单被停后限制该执行者继续调用业务工具，保留回报和确认入口。[#993](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/993)
+- 根工单准入动作执行前须通过浏览器属主身份校验，与其他仅属主操作一致。[#996](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/996)
+- 减少普通网页搜索触发凭据访问告警的误报；敏感目标保护不变。[#997](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/997)
+- 保存团队附加工具配置时，列出未注册或成员不可用的工具并给出建议；状态与健康面显示有效项和未解析项，不会因此授予额外权限。[#999](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/999)
+- 有权审批的用户若选错团队，仍待决定的卡会提示所属团队，不再误显示过期；仅提示，不替用户执行决定。[#1000](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1000)
+- 本队接单、拆单和分派可用能唯一识别成员的合法本地句柄；不扩大成员池、观察席或对端权限。[#1003](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1003)
+- 发送方卡解释加入名单的实际后果，区分限额与名单相关拒收提示。不改变 observe／auto 策略，也不放宽限额。[#1006](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1006)
+- 拆单中途失败会保存清理进度。确认子票及已接收触发项完成清理，并保存解除留置记录后，才回退到父票单独执行；清理结果不明则继续留置，避免父子重复派工。[#1008](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1008)
+
+### 文档／验证
+
+- 同步简化方案文档状态：S1–S3 已交，S4 仍有前提，不是新增运行时能力。[#994](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/994)
+- 调整 Linux 超大请求测试夹具，避免进程参数长度限制抢先失败；不改产品体积门，Windows 原跳过项不变。[#988](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/988)
+- 修复 Windows 链接工作树布局测试夹具。仅验证基础设施，不是 #936 的产品修复，也不是 Windows 节点安装已通过。[#1009](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1009)
+
+### 已知限制
+
+- 自动审批和观察席裁决不默认开启。具名审批约束绑定的是系统身份，不能据此证明两个会话背后一定是两个不同的人；不改变已有审批、限额和准入规则。
+- 拆单清理状态不明时保留留置，不强制启动父票；先沿原工单核清实际状态。这不是任意存储损坏恢复保证。
+- 本版不宣称真实 GUI、Windows 节点安装、真实属主配置或跨机现场已验证。正式发行与各节点实际部署是两件事；发布后以批准的制品和加载回执为准。
+
+### 发布清单（合入 master 并获批准后）
+
+1. 按[发布闸门](release-gate.md)的现行做法，由 .156（13080 基础设施组）普通 fetch，核对 `origin/master` 和干净检出的 HEAD 等于发布单记录的合并提交。
+2. 用 pnpm 11.28.5 安装锁定的开发依赖：`pnpm install --frozen-lockfile`。当前包无运行时 dependencies。作用域源配置由发布席在检出内管理。
+3. 在同一检出用 `npm pack` 打包，再把刚打出的 tgz 发布至 npmjs 的 `latest`。记录源码提交、环境、文件字节数、SHA-256、SHA-1 和 SRI；按批准的口径处理 Git tag。
+4. 公开读回 `latest=0.8.5` 和具体版本的 `dist.shasum`、`dist.integrity`，下载比对该 tgz。核对结果写入单独的「记录已发布」提交。
+
+## 0.8.4（正式版，已发布到 npm 的 `latest` 标签）
+
+- 状态（2026-11-27）：标签 `v0.8.4` 指向发布合并提交 `bf292ddeefa2ff3fddde4765f6c129da1d22dae3`（发版 PR #989）。npmjs 发布时间 `2026-11-27T22:03:19Z`，`dist-tags.latest=0.8.4`；`dist.shasum=65612ddde9a24077b9e530ec1a11859cb0dfa752`。GitHub 上只有标签，没有对应的 Release 条目。SHA-256、integrity 与字节数未在原发布回执中留存，发布 0.8.5 时未重新下载核对，留待补记。
 - 相对 0.8.3 截点 `1ace0a76` 的 13 个合入 PR：#958、#959、#957、#964、#966、#963、#962、#974、#975、#977、#979、#970、#982。发版整体验收检查冻结边界、实际合成树、完整 `pnpm verify` 和包入口。
 
 ### 能力与行为变化

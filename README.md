@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Stable release:** npm `latest` is **0.8.3** as checked on 2026-11-27. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
+> **Stable release:** npm `latest` is **0.8.5** as checked on 2026-12-03. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -40,7 +40,7 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [Superagent guide shipped with 0.8.3](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/1c96510912c4a87786d3fc2ee513cac0bb87904f/src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
+See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
 
 ### How is this different from an ordinary canvas team?
 
