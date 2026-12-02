@@ -55,7 +55,7 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   // Owner 2026-11-25 (forward personas): each rule now leads with the action or allowed path, keeping its force; router, member and observer gain one wrap-up line.
   // Owner 2026-11-26 (fewer steps): router and observer gain a 「Fewer steps」 block (one matter one card, one named lead, read-before-change, no acknowledgement-only messages).
   // Owner 2026-12-02 (#1012): the observer adds the full final delivery number as a knowledge tag; scores stay in the ledger.
-  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: 'b2e6f9537c950b7202414af89359bf8416f4b87ae1f1193e6f8143503539f920' }
+  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: '3099de6063582506a44d23170555fcea0c89f1e579f3bd23ded31eb59702b7c2' }
   for (const [role, sha] of Object.entries(originalPrefixes)) {
     const original = readFileSync(new URL('src/superagent/prompts/' + role + '.md', root), 'utf8')
     expect(digest(original)).toBe(sha)
