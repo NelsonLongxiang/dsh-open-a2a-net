@@ -65,7 +65,7 @@ export interface A2aSourceDeps {
   readonly splitOf?: (ticketId: string) => { tickets: readonly unknown[]; outcome?: 'completed' | 'failed' } | undefined
   /** market N1d: the answers a ticket's open question offers (from the member's question report) and the recommended one. */
   readonly choicesOf?: (ticketId: string) => SendOptions['choices']
-  readonly artifactsOf?: (ticketId: string) => SendOptions['artifacts']
+  readonly artifactsOf?: (ticketId: string, messageId: string) => SendOptions['artifacts']
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** Mailbox poll interval in seconds (a2a-watch default 15 here); tests shorten it. */
   readonly pollSeconds?: number
@@ -416,7 +416,7 @@ export class A2aSource {
     }
     if (message.ticketId !== undefined && options.artifacts === undefined && options.resultArtifacts === undefined && this.d.artifactsOf !== undefined) {
       const ticketId = message.ticketId
-      options = { ...options, resultArtifacts: () => this.d.artifactsOf!(ticketId) ?? [] }
+      options = { ...options, resultArtifacts: () => this.d.artifactsOf!(ticketId, message.id) ?? [] }
     }
     const by = message.ticketId !== undefined ? this.d.seatOf?.(message.ticketId) : undefined
     const choices = message.ticketId !== undefined ? this.d.choicesOf?.(message.ticketId) : undefined

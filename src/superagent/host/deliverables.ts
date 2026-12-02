@@ -72,6 +72,7 @@ export class DeliverableBook {
   private data: Memory = { entries: [], pending: [], integrations: [] }
   private readable = true
   private readonly blockedIntegrations = new Set<string>()
+  private readonly unpublishedIntegrations = new Set<string>()
   constructor(private readonly path: string, private readonly now = () => new Date().toISOString(), private readonly scope = 'primary') {
     if (!existsSync(path)) return
     try {
@@ -84,6 +85,7 @@ export class DeliverableBook {
         || new Set((x.integrations ?? []).map(i => i.root)).size !== (x.integrations ?? []).length
         || new Set(x.rows.map(row => row.deliverableId)).size !== x.rows.length) throw Error('invalid delivery ledger')
       this.data = { entries: x.rows.map(row => ({ row, events: x.events[row.deliverableId]!, declaration: x.declarations?.[row.deliverableId] })), pending: x.pending, integrations: x.integrations ?? [] }
+      for (const i of this.data.integrations) this.unpublishedIntegrations.add(i.root)
     } catch { this.readable = false }
   }
   get ready(): boolean { return this.readable }
@@ -95,7 +97,8 @@ export class DeliverableBook {
     finally { try { rmSync(tmp, { force: true }) } catch { /* rename is the commit; cleanup cannot undo it */ } }
     this.data = next // rename succeeded; cleanup failure cannot leave memory on the old table
   }
-  list(): DeliverableRow[] { return structuredClone(this.data.entries.filter(e => !this.blockedIntegrations.has(e.row.deliverableId) && !this.declarationConflict(e.row.deliverableId)).map(e => e.row)).sort((a, b) => b.at.localeCompare(a.at)) }
+  private visible(id: string): boolean { return !this.blockedIntegrations.has(id) && !this.unpublishedIntegrations.has(id) && !this.declarationConflict(id) }
+  list(): DeliverableRow[] { return structuredClone(this.data.entries.filter(e => this.visible(e.row.deliverableId)).map(e => e.row)).sort((a, b) => b.at.localeCompare(a.at)) }
   forSession(session: string): DeliverableRow[] { return this.list().filter(r => r.memberSession === session) }
   /** Diagnostics reveal conflicts without projecting any unconfirmed row as a scored delivery. */
   conflicts(): Array<{ deliverableId: string; code: 'declaration-conflict' }> {
@@ -112,21 +115,27 @@ export class DeliverableBook {
   forTicket(ticket: string): DeliverableRow[] { return this.list().filter(r => r.ticketIds.includes(ticket)) }
   resolve(id: string, label?: string): DeliverableRow | undefined {
     const exact = this.data.entries.find(e => e.row.deliverableId === id)
-    if (exact) return this.blockedIntegrations.has(exact.row.deliverableId) || this.declarationConflict(exact.row.deliverableId) ? undefined : structuredClone(exact.row)
+    if (exact) return this.visible(exact.row.deliverableId) ? structuredClone(exact.row) : undefined
     if (!label || !id.startsWith(label.replace(/\s/g, '') + '-')) return undefined
     const prefix = id.slice(label.replace(/\s/g, '').length + 1)
     if (!/^[a-f0-9]{8}$/i.test(prefix)) return undefined
     const rows = this.data.entries.filter(e => e.row.deliverableId.startsWith(prefix))
-    return rows.length === 1 && !this.blockedIntegrations.has(rows[0]!.row.deliverableId) && !this.declarationConflict(rows[0]!.row.deliverableId) ? structuredClone(rows[0]!.row) : undefined
+    return rows.length === 1 && this.visible(rows[0]!.row.deliverableId) ? structuredClone(rows[0]!.row) : undefined
   }
   pendingFor(root: string): PendingDelivery[] { return structuredClone(this.data.pending.filter(p => p.deliverableId === root)) }
   integrations(): DeliveryIntegration[] { return structuredClone(this.data.integrations) }
+  /** Private projection for the host exact witnessed result-send path, never a public lookup. */
+  integrationArtifact(root: string): DeliverableRow | undefined {
+    if (this.blockedIntegrations.has(root) || !this.data.integrations.some(i => i.root === root && i.projected)) return undefined
+    return structuredClone(this.data.entries.find(e => e.row.deliverableId === root)?.row)
+  }
   integration(root: string): DeliveryIntegration | undefined { return structuredClone(this.data.integrations.find(i => i.root === root)) }
   prepareIntegration(value: Omit<DeliveryIntegration, 'intentId' | 'projected'>): DeliveryIntegration {
     if (this.data.integrations.some(i => i.root === value.root)) throw Error('integration already locked')
     const integration = { ...structuredClone(value), intentId: randomUUID() }
     if (!validIntegration(integration)) throw Error('invalid delivery integration')
     this.persist({ ...this.data, integrations: [...this.data.integrations, integration] })
+    this.unpublishedIntegrations.add(integration.root)
     return structuredClone(integration)
   }
   discardIntegration(intentId: string): void {
@@ -138,10 +147,10 @@ export class DeliverableBook {
       const verdict = accepted(structuredClone(i))
       if (verdict !== true) this.blockedIntegrations.add(i.root)
       else this.blockedIntegrations.delete(i.root)
+      if (verdict === true && delivered(structuredClone(i))) this.unpublishedIntegrations.delete(i.root)
+      else this.unpublishedIntegrations.add(i.root)
       if (verdict === null && !i.projected) { this.discardIntegration(i.intentId); continue }
       if (verdict !== true || i.projected) continue
-      // A queued integration is not yet a delivery: the formal result must have gone out or settled first.
-      if (!delivered(structuredClone(i))) continue
       const group = this.pendingFor(i.root)
       if (JSON.stringify(group) !== JSON.stringify(i.declarations)) continue
       // R2 approval is not approval of a mixed-member attribution contract (R5).

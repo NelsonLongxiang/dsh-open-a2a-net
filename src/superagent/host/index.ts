@@ -293,7 +293,7 @@ export class SuperagentHost {
       resultPending: (ticketId, task) => this.resultPending(ticketId, task),
       seatOf: ticketId => this.seatOf(ticketId),
       choicesOf: ticketId => this.choicesOf(ticketId),
-      artifactsOf: id => this.deliveryArtifacts(id),
+      artifactsOf: (id, messageId) => this.deliveryArtifacts(id, messageId),
       splitOf: ticketId => this.splitView(ticketId),
       logger: d.logger, ...(d.runCli !== undefined ? { run: d.runCli } : {}), ...(d.teamSend !== undefined ? { teamSend: d.teamSend } : {}), ...(d.a2aPollSeconds !== undefined ? { pollSeconds: d.a2aPollSeconds } : {}),
     })
@@ -2937,7 +2937,7 @@ export class SuperagentHost {
       if (old) {
         if (old.input.result !== input.result || old.input.to !== input.to || old.text !== text) return refuse('integration-locked', 'first integration is locked; a different declaration cannot replace it')
         if (!this.acceptedIntegration(old)) return refuse('integration-stale', 'integration witness no longer matches the split')
-        return { ok: true, duplicate: true, integrationPending: old.projected !== true, ...(old.projected ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: 'member-attribution-pending' }) }
+        return { ok: true, duplicate: true, integrationPending: !this.integrationDelivered(old) || old.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: old.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
       }
       const declarations = this.acceptedDeliveryGroup(root)
       if (!declarations || !this.deliverables.conflicts().some(c => c.deliverableId === root)) return refuse('delivery-conflict', 'a current accepted conflicting declaration group is required')
@@ -2959,8 +2959,7 @@ export class SuperagentHost {
       }
       try { this.recoverDeliveries() } catch { return { ok: true, integrationPending: true, code: 'storage', error: 'accepted integration witness retained; projection unconfirmed' } }
       const kept = this.deliverables.integration(root)!
-      const pending = kept.projected !== true
-      return { ok: true, integrationPending: pending, integrationReply: this.integrationReply(kept)?.status ?? 'unconfirmed', ...(pending ? { code: this.integrationProblem(root) === undefined ? 'member-attribution-pending' : 'integration-result-pending' } : { deliverable: this.deliverables.forTicket(root)[0] }) }
+      return { ok: true, integrationPending: !this.integrationDelivered(kept) || kept.projected !== true, ...(this.deliverables.forTicket(root)[0] ? { deliverable: this.deliverables.forTicket(root)[0] } : { code: kept.projected ? 'integration-result-pending' : 'member-attribution-pending' }) }
     } catch (error) { return refuse('integration-unavailable', error instanceof Error ? error.message : String(error)) }
   }
   private successfulDeliverySplit(root: string): Ticket | undefined {
@@ -2969,41 +2968,16 @@ export class SuperagentHost {
       && children.length >= 2 && ['completed', 'merged'].includes(parent.ended?.outcome ?? '')
       && children.every(id => ['completed', 'merged'].includes(this.store.tickets.get(id)?.ended?.outcome ?? '')) ? parent : undefined
   }
-  /** The integration reply's transport state; undefined when its retained note names no queued reply. */
-  private integrationReply(i: DeliveryIntegration): StoredMessage | undefined {
-    try {
-      const note = this.store.tickets.get(i.root)?.inputs.find(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId)
-      const witness = note?.kind === 'note' ? JSON.parse(note.text) as { replyId: string } : undefined
-      return witness === undefined ? undefined : this.store.messages.get(witness.replyId)
-    } catch { return undefined }
-  }
-  private integrationDelivered(i: DeliveryIntegration): boolean {
-    const parent = this.store.tickets.get(i.root)
-    if (parent === undefined) return false
-    const trigger = this.store.triggers.get(parent.origin.triggerId)
-    const channel = trigger?.channel ?? parent.channels[0]
-    if (channel?.address.task !== undefined && (this.a2a.answered(channel.address.task) || this.d.receiptLedger?.(channel.address.task) === 'settled')) return true
-    const row = this.integrationReply(i)
-    return row?.message.ticketId === i.root && row.message.kind === 'reply' && row.status === 'sent'
-  }
-  /** Fail closed when the formal result is settled, queued elsewhere, dropped or cannot be identified. */
   private deliveryResultSettled(parent: Ticket): boolean {
     const trigger = this.store.triggers.get(parent.origin.triggerId)
     const channel = trigger?.channel ?? parent.channels[0]
     if (!channel) return true
     const task = channel.address.task
     if (task !== undefined) {
-      try { if (this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled') return true } catch { return true }
+      try { return this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled' } catch { return true }
     }
     // Workbench/result messages commit as sent in the same store.
     return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent')
-  }
-  integrationProblem(root: string): string | undefined {
-    const i = this.deliverables.integration(root)
-    if (i === undefined || i.projected === true) return undefined
-    const row = this.integrationReply(i)
-    if (row?.status === 'dropped') return 'integration result was not delivered: ' + (row.reason ?? 'dropped')
-    return 'integration awaits its formal result delivery; delivery is not public or scoreable yet'
   }
   private acceptedDeliveryGroup(root: string): PendingDelivery[] | undefined {
     const group = this.deliverables.pendingFor(root)
@@ -3018,6 +2992,27 @@ export class SuperagentHost {
       return { id, origin: t.origin, ended: t.ended, assignments: t.assignments, inputs: t.inputs.map(n => n.id) }
     })
     return createHash('sha256').update(JSON.stringify({ root, origin: parent.origin, ended: parent.ended, children })).digest('hex')
+  }
+  private integrationReply(i: DeliveryIntegration): StoredMessage | undefined {
+    try {
+      const note = this.store.tickets.get(i.root)?.inputs.find(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId)
+      return note?.kind === 'note' ? this.store.messages.get((JSON.parse(note.text) as { replyId: string }).replyId) : undefined
+    } catch { return undefined }
+  }
+  private integrationDelivered(i: DeliveryIntegration): boolean {
+    const reply = this.integrationReply(i)
+    if (!reply || reply.status === 'dropped') return false
+    if (reply.status === 'sent') return true
+    try {
+      const task = reply.message.channel.source === 'a2a' ? reply.message.channel.address.task : undefined
+      return task !== undefined && (this.a2a.answered(task) || this.d.receiptLedger?.(task) === 'settled')
+    } catch { return false }
+  }
+  integrationProblem(root: string): string | undefined {
+    const i = this.deliverables.integration(root)
+    if (!i || this.integrationDelivered(i)) return undefined
+    const reply = this.integrationReply(i)
+    return reply?.status === 'dropped' ? 'integration result not delivered: ' + (reply.reason ?? 'dropped') : 'integration result awaits formal delivery'
   }
   private acceptedIntegration(i: DeliveryIntegration): boolean {
     const parent = this.successfulDeliverySplit(i.root)
@@ -3045,14 +3040,20 @@ export class SuperagentHost {
       if (p.deliverableId !== p.reportingTicket && final?.ended?.outcome !== 'completed' && final?.ended?.outcome !== 'merged') return final?.ended ? null : false
       return true
     })
-    this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.store.loadError !== undefined ? false : this.integrationDelivered(i))
+    this.deliverables.recoverIntegrations(i => this.store.loadError !== undefined ? false : this.store.tickets.get(i.root)?.inputs.some(n => n.kind === 'note' && n.id === 'deliverable-integration:' + i.intentId) !== true ? null : this.acceptedIntegration(i), i => this.integrationDelivered(i))
   }
-  private deliveryArtifacts(id: string): Array<{ kind: string; id: string; title?: string }> {
+  private deliveryArtifacts(id: string, messageId: string): Array<{ kind: string; id: string; title?: string }> {
     this.recoverDeliveries()
-    if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) {
-      const problem = this.deliverables.integrations().filter(i => !i.projected && [i.root, ...i.children].includes(id)).map(i => this.integrationProblem(i.root)).find(v => v !== undefined)
-      throw Error(problem ?? 'delivery ledger unconfirmed; receipt retained for retry')
+    const integration = this.deliverables.integration(id)
+    if (integration && !this.integrationDelivered(integration)) {
+      const reply = this.integrationReply(integration)
+      const row = this.deliverables.integrationArtifact(id)
+      // This callback runs only after sendReply classified a first non-attention formal result.
+      // An unrelated reply/fallback cannot borrow the unpublished integration's artifact.
+      if (reply?.status === 'pending' && reply.message.id === messageId && row && this.acceptedIntegration(integration)) return [{ kind: 'deliverable', id: row.deliverableId, title: row.result }]
+      throw Error(this.integrationProblem(id) ?? 'integration attribution is unconfirmed')
     }
+    if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) throw Error('delivery ledger unconfirmed; receipt retained for retry')
     return this.deliverables.forTicket(id).map(row => ({ kind: 'deliverable', id: row.deliverableId, title: row.result }))
   }
   private deliveryTeam(): string | null {
@@ -3061,17 +3062,12 @@ export class SuperagentHost {
     return address?.includes('/canvas/') ? address : null
   }
   private deliveryLabel(): string { const canvas = this.settingsValue.canvas; return canvas === undefined ? 'primary' : this.d.canvasLabel?.(canvas) ?? canvas }
-  /** Unresolved declaration groups, including why a queued integration is not yet a public delivery. */
-  deliverableConflicts(): Array<{ deliverableId: string; code: string; detail?: string }> {
-    return this.deliverables.conflicts().map(c => ({ ...c, detail: this.integrationProblem(c.deliverableId) }))
-  }
-  /** Called inside the outbox commit that records a result reply as sent; the same reconciliation the read path uses. */
-  recoverDeliveriesAfterSend(): void { this.recoverDeliveries() }
   deliverableRows(): Array<DeliverableRow & { displayId: string }> {
     try { this.recoverDeliveries() } catch { /* retain pending intent, never fabricate a row */ }
     return this.deliverables.list().map(row => ({ ...row, displayId: this.deliveryLabel().replace(/\s/g, '') + '-' + row.deliverableId.slice(0, 8) }))
   }
   scoreDeliverable(proof: unknown, id: string, score: unknown, reason: unknown, feedback: unknown): Record<string, unknown> {
+    try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
     return this.deliverables.score(proof, this.d.decisionTeamId || 'primary', id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
   }
   private deliveryRoot(id: string): string {
@@ -3187,10 +3183,7 @@ export class SuperagentHost {
           const now = this.store.messages.get(row.message.id)
           if (now === undefined || now.status !== 'pending') return
           this.store.messages.save(result === 'sent' ? { ...now, retry: undefined, status: 'sent', sentAt: this.now() } : { ...now, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
-          // The queued integration becomes a delivery only in the same commit that records its formal result as sent.
-          if (result === 'sent' && now.message.kind === 'reply') this.recoverDeliveriesAfterSend()
         })
-      }, (_error: unknown) => {
       }, (_error: unknown) => {
         // Extend from failure completion too: a slow failed attempt must not consume its own cooldown.
         if (!github) this.store.atomic(() => {
@@ -3943,7 +3936,7 @@ export class SuperagentHost {
         .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       deliverables: this.deliverableRows(),
       deliverablesReady: this.deliverables.ready,
-      deliverableConflicts: this.deliverableConflicts(),
+      deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
       executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
