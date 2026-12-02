@@ -92,7 +92,14 @@ export function healthText(problem: SaHealth, sessionName: (id: string) => strin
   return problem.code
 }
 
+export interface SaDeliverable {
+  readonly deliverableId: string; readonly displayId: string; readonly ticketIds: readonly string[]
+  readonly result: string; readonly to: string; readonly rework: number; readonly window: { start: string; end: string }
+  readonly ownerScore?: number; readonly ownerReason?: string; readonly scoredAt?: string
+}
 export interface SaState {
+  readonly deliverables?: readonly SaDeliverable[]
+  readonly deliverablesReady?: boolean
   readonly health?: readonly SaHealth[]
   readonly settings: SaSettings; readonly policyVersion: string
   /** This instance's teams, and which one this state is, added by the poll. */
@@ -161,6 +168,8 @@ export interface SaSession { readonly id: string; readonly name?: string; readon
 export interface SuperagentPaneDeps {
   /** POST /__dsh_a2a/superagent. */
   act(body: Json): Promise<Json>
+  /** Same-origin owner POST to the delivery ledger route. */
+  scoreDeliverable?(body: Json): Promise<Json>
   /** Re-read the state after a write (the next poll otherwise). */
   refresh(): void
   /** The team page's 搜索: GET the current team's records for a query (empty query: no results). */
@@ -528,6 +537,35 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (ticket.delivery !== undefined) kv(card, '投递', ticket.delivery.error)
     const report = latestReport(ticket)
     if (report !== undefined) kv(card, '报告', `${REPORT[report.state] ?? report.state} · ${report.summary}`)
+    for (const row of last?.deliverables ?? []) if (row.ticketIds.includes(ticket.id)) {
+      kv(card, '交付', row.displayId + ' · ' + row.result + ' → ' + row.to)
+      kv(card, '属主评分', row.ownerScore === undefined ? '未评分' : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
+      if (deps.scoreDeliverable && last?.deliverablesReady !== false) {
+        const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-input'), note = el('span', 'wb-sa-hint')
+        const teamId = last?.selectedTeam ?? '', buttons: HTMLButtonElement[] = []
+        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = row.ownerReason ?? ''
+        reason.setAttribute('aria-label', '交付评分理由 ' + row.displayId)
+        for (let score = 1; score <= 5; score++) {
+          const button = el('button', 'wb-btn' + (row.ownerScore === score ? ' is-active' : ''), String(score))
+          button.type = 'button'; button.setAttribute('aria-label', row.displayId + ' 评分 ' + score); button.setAttribute('aria-pressed', String(row.ownerScore === score))
+          button.addEventListener('click', () => {
+            if (pendingTeam !== undefined || (last?.selectedTeam ?? '') !== teamId || !card.isConnected) return
+            for (const b of buttons) b.disabled = true
+            reason.disabled = true
+            void deps.scoreDeliverable!({ teamId, id: row.deliverableId, score, reason: reason.value }).then(out => {
+              if (pendingTeam !== undefined || (last?.selectedTeam ?? '') !== teamId) return
+              note.textContent = out.ok === true ? '已评分' : String(out.error ?? out.code ?? '评分未确认')
+              if (out.ok === true) deps.refresh()
+            }).catch(() => { note.textContent = '评分未确认，请刷新核对后再试' }).finally(() => {
+              for (const b of buttons) b.disabled = false
+              reason.disabled = false
+            })
+          })
+          buttons.push(button); controls.appendChild(button)
+        }
+        controls.append(reason, note); card.appendChild(controls)
+      }
+    }
     if (ticket.ended?.reason !== undefined) kv(card, '结束', ticket.ended.reason)
     for (const outbound of last?.outbound?.filter(row => row.ticketId === ticket.id) ?? []) {
       const detail = el('div', 'wb-sa-hint')

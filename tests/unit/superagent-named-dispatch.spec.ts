@@ -267,13 +267,15 @@ describe('rework the market returns', () => {
     const t = await team()
     const original = t.accept(t.receive('direct-000000000030', '写一句问候语。'), 'session-b')
     await t.settle()
-    t.host.report('session-b', { state: 'ready', summary: '晴空万里' }, original.ticket_id as string)
+    t.host.report('session-b', { state: 'ready', summary: '晴空万里', deliverable: { result: 'greeting.txt', to: 'requester' } }, original.ticket_id as string)
     await t.settle()
     t.receive('direct-000000000031', '[A2A dispatch] {"rework":{"of":"direct-000000000030"}}\n[打回重做] 改成蓝色。')
     await t.settle()
     const first = t.host.store.tickets.list().find(x => x.title.startsWith('打回重做'))!
     const firstMember = t.holder(first.id)!
-    t.host.report(firstMember, { state: 'ready', summary: '蓝天下' }, first.id)
+    expect(t.host.named.reworkLink(first.id)?.previous).toBe(original.ticket_id)
+    t.host.report(firstMember, { state: 'ready', summary: '蓝天下', deliverable: { result: 'greeting-v2.txt', to: 'requester' } }, first.id)
+    expect(t.host.deliverableRows()).toMatchObject([{ deliverableId: first.id, rework: 1 }])
     await t.settle()
     // The market returns the rework itself: \`of\` is the delivery it rejected, the rework's task.
     t.receive('direct-000000000032', '[A2A dispatch] {"rework":{"of":"direct-000000000031"}}\n[打回重做] 十字以内。')
@@ -281,6 +283,7 @@ describe('rework the market returns', () => {
     const second = t.host.store.tickets.list().find(x => x.id !== first.id && x.title.startsWith('打回重做'))!
     expect(first.title).toBe('打回重做：问候语')
     expect(second.title).toBe('打回重做：问候语')
+    expect(t.host.named.reworkLink(second.id)?.previous).toBe(first.id)
     expect(t.host.executor.memberOfTicket(second.id)?.member ?? t.holder(second.id)).toBe(firstMember)
     await t.host.stop()
   })

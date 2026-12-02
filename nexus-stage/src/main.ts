@@ -302,6 +302,10 @@ const bench = createWorkbench({
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
     },
     refresh() { void pollSuperagent() },
+    async scoreDeliverable(body) {
+      const res = await controlFetch('/__dsh_a2a/superagent/deliverables', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: '评分结果未确认，请刷新核对' } }
+    },
     async search(query) {
       const res = await controlFetch(`/__dsh_a2a/superagent?search=${encodeURIComponent(query)}${selectedTeam !== '' ? `&teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
