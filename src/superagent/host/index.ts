@@ -250,7 +250,7 @@ export class SuperagentHost {
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
-    this.deliverables = new DeliverableBook(join(dir, 'deliverables.json'), () => this.now())
+    this.deliverables = new DeliverableBook(join(dir, 'deliverables.json'), () => this.now(), d.decisionTeamId || 'primary')
     try { this.recoverDeliveries() } catch { d.logger.warn('superagent: delivery intents await storage recovery') }
     this.exclusionsPath = join(dir, 'credential-exclusions.json')
     try { const raw = JSON.parse(readFileSync(this.exclusionsPath, 'utf8')) as unknown; if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) for (const [trigger, session] of Object.entries(raw as Record<string, unknown>)) if (typeof session === 'string') this.credentialExclusions.set(trigger, session) } catch { /* none yet */ }
@@ -334,7 +334,7 @@ export class SuperagentHost {
       save: value => { try { mkdirSync(dir, { recursive: true }); const tmp = `${progressPath}.tmp-${randomUUID()}`; writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 }); renameSync(tmp, progressPath) } catch (error) { d.logger.warn('superagent: progress state not saved: %s', String(error)) } },
       logger: d.logger,
     })
-    this.receipts = new A2aReceipts({ artifactsOf: id => this.deliveryArtifacts(id), store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
+    this.receipts = new A2aReceipts({ store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
       parentOf: ticketId => this.splits.parentOf(ticketId), splitView: ticketId => this.splitView(ticketId), senderHold: triggerId => this.senderHold(triggerId), ...(d.receiptLedger !== undefined ? { ledger: d.receiptLedger } : {}), logger: d.logger })
     this.prs = new PrFollower({
       path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.list(), engine: () => this.engine, gh: d.gh ?? defaultGh,
@@ -2880,7 +2880,7 @@ export class SuperagentHost {
     if (input !== undefined) {
       try {
         this.recoverDeliveries()
-        intent = this.deliverables.prepare(this.deliveryMetadata(binding.ticketId, binding.assignmentId, member, input, report.summary))
+        intent = this.deliverables.prepare(this.deliveryMetadata(binding.ticketId, binding.assignmentId, member, input))
       } catch { return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' } }
     }
     let ticket: Ticket
@@ -2904,7 +2904,11 @@ export class SuperagentHost {
         const finalId = this.deliveryRoot(ticket.id)
         const finalTicket = this.store.tickets.get(finalId)
         if (finalId !== ticket.id && finalTicket?.ended?.outcome !== 'completed' && finalTicket?.ended?.outcome !== 'merged') deliveryPending = true
-        else delivery = this.deliverables.complete(intent)
+        else {
+          this.recoverDeliveries()
+          delivery = this.deliverables.forTicket(ticket.id)[0]
+          if (!delivery || this.deliverables.hasPendingTicket(ticket.id)) deliveryUnconfirmed = true
+        }
       }
       catch { deliveryUnconfirmed = true } // retained intent reconciles against the real accepted report after restart
     }
@@ -2928,19 +2932,23 @@ export class SuperagentHost {
       return true
     })
   }
-  private deliveryArtifacts(id: string): Array<{ kind: string; id: string }> {
+  private deliveryArtifacts(id: string): Array<{ kind: string; id: string; title?: string }> {
     this.recoverDeliveries()
     if (!this.deliverables.ready || this.deliverables.hasPendingTicket(id)) throw Error('delivery ledger unconfirmed; receipt retained for retry')
-    return this.deliverables.forTicket(id).map(row => ({ kind: 'deliverable', id: row.deliverableId }))
+    return this.deliverables.forTicket(id).map(row => ({ kind: 'deliverable', id: row.deliverableId, title: row.result }))
   }
-  private deliveryTeam(): string { return this.d.decisionTeamId || 'primary' }
+  private deliveryTeam(): string | null {
+    const canvas = this.settingsValue.canvas
+    const address = canvas === undefined ? undefined : this.d.peerTeamAddress?.(canvas)?.replace(/@[a-f0-9]+$/i, '')
+    return address?.includes('/canvas/') ? address : null
+  }
   private deliveryLabel(): string { const canvas = this.settingsValue.canvas; return canvas === undefined ? 'primary' : this.d.canvasLabel?.(canvas) ?? canvas }
   deliverableRows(): Array<DeliverableRow & { displayId: string }> {
     try { this.recoverDeliveries() } catch { /* retain pending intent, never fabricate a row */ }
     return this.deliverables.list().map(row => ({ ...row, displayId: this.deliveryLabel().replace(/\s/g, '') + '-' + row.deliverableId.slice(0, 8) }))
   }
   scoreDeliverable(proof: unknown, id: string, score: unknown, reason: unknown, feedback: unknown): Record<string, unknown> {
-    return this.deliverables.score(proof, this.deliveryTeam(), id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
+    return this.deliverables.score(proof, this.d.decisionTeamId || 'primary', id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
   }
   private deliveryRoot(id: string): string {
     const path = new Set<string>()
@@ -2953,7 +2961,7 @@ export class SuperagentHost {
     }
     throw Error('split ancestry too deep')
   }
-  private deliveryMetadata(ticketId: string, assignmentId: string, member: string, input: DeliverableInput, summary: string): ReadyDelivery {
+  private deliveryMetadata(ticketId: string, assignmentId: string, member: string, input: DeliverableInput): ReadyDelivery {
     const at = this.now(), ticket = this.store.tickets.get(ticketId)!
     const ids = new Set<string>(), events = new Set<string>(), seen = new Set<string>()
     const root = (id: string): string => this.deliveryRoot(id)
@@ -2976,11 +2984,14 @@ export class SuperagentHost {
       const failures = [...(review.deliveryFailures ?? []), ...(review.verdict?.checked === 'verified' && !review.verdict.pass ? [{ task: review.task, head: review.head, at: review.verdict.at }] : [])]
       for (const fail of failures) if (Date.parse(fail.at) > Date.parse(previous.window.end) && Date.parse(fail.at) <= Date.parse(at)) events.add('review:' + fail.task + ':' + fail.head)
     }
-    const seat = this.seatOf(ticketId)
     const assignment = ticket.assignments.find(a => a.id === assignmentId)
+    const roots = [...seen].map(id => this.store.tickets.get(id)).filter((t): t is Ticket => t !== undefined)
+    const starts = roots.flatMap(t => t.assignments.map(a => a.startedAt ?? a.createdAt)).filter(t => Number.isFinite(Date.parse(t))).sort()
+    const activeBinding = this.executor.bindingFor(member, ticketId)
+    const memberStart = activeBinding?.assignmentId === assignmentId ? assignment?.startedAt ?? assignment?.createdAt : undefined
     return { deliverableId: final, ticketIds: [...ids], team: this.deliveryTeam(), memberSession: member,
-      seatId: seat?.seatId ?? seat?.seat ?? member, start: assignment?.startedAt ?? assignment?.createdAt ?? ticket.createdAt,
-      at, assignmentId, reportingTicket: ticketId, summary, input, reworkEvents: [...events], priorReport: JSON.stringify(assignment?.report ?? null) }
+      seatId: this.named.seatIdOf(member) ?? null, start: starts[0] ?? ticket.createdAt, lifecycleSource: starts.length ? 'root-assignment' : 'ticket-created-at', memberStart: memberStart ?? null,
+      at, assignmentId, reportingTicket: ticketId, input, reworkEvents: [...events] }
   }
 
   /** Design D1: the ticket follows the pull request its member named, so `ready` ends it only when that pull request ends. */
@@ -3805,6 +3816,7 @@ export class SuperagentHost {
         .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       deliverables: this.deliverableRows(),
       deliverablesReady: this.deliverables.ready,
+      deliverableConflicts: this.deliverables.conflicts(),
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
       executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },

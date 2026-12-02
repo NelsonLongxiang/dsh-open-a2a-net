@@ -459,6 +459,8 @@ export interface SendOptions {
   /** superagent-split S4: a split request's parts, carried on its formal receipt as `--tickets`. */
   readonly tickets?: readonly unknown[]
   readonly artifacts?: readonly { kind: string; id: string; title?: string }[]
+  /** Resolve only immediately before a new formal result receipt, never for attention/held/follow-up messages. */
+  readonly resultArtifacts?: () => readonly { kind: string; id: string; title?: string }[]
   /** market N1d: the answers a ticket's question offers and the recommended one, carried as `--options` / `--default`. */
   readonly choices?: { readonly options: readonly string[]; readonly recommended?: string }
 }
@@ -530,10 +532,11 @@ export async function sendReply(ctx: SourceContext, commands: Commands, message:
     const questionId = attention && receiptable(task) && stamps(ctx, KV.answered)[task] === undefined ? questionIdFor(task, ticket!.attention!.id) : undefined
     const first = questionId === undefined && options.holdReceipt !== true && stamps(ctx, KV.answered)[task] === undefined
     if (first && !receiptable(task)) return gone(`Task ${task} cannot carry a receipt (its id is not a CLI task id); the reply was not sent`)
+    const artifacts = first && !attention ? options.resultArtifacts?.() ?? options.artifacts : undefined
     const args = questionId !== undefined
       ? ['receipt', task, '--to', caller, '--attention', '--question-id', questionId, ...choiceArgs(options.choices), ...seatArgs(options.by), '--json', '--exit-class', '--', text.replace(/\s+/g, ' ').trim().slice(0, 2000)]
       : first
-      ? ['receipt', task, '--to', caller, ...(attention ? ['--attention'] : ['--outcome', options.outcome ?? receiptOutcome(ticket)]), ...seatArgs(options.by), ...(!attention && options.artifacts !== undefined && options.artifacts.length > 0 ? ['--artifacts', JSON.stringify(options.artifacts.slice(0, 16))] : []), ...(!attention && options.tickets !== undefined && options.tickets.length > 0 ? ['--tickets', JSON.stringify(options.tickets.slice(0, 16))] : []), '--json', '--exit-class', '--', text]
+      ? ['receipt', task, '--to', caller, ...(attention ? ['--attention'] : ['--outcome', options.outcome ?? receiptOutcome(ticket)]), ...seatArgs(options.by), ...(artifacts !== undefined && artifacts.length > 0 ? ['--artifacts', JSON.stringify(artifacts.slice(0, 16))] : []), ...(!attention && options.tickets !== undefined && options.tickets.length > 0 ? ['--tickets', JSON.stringify(options.tickets.slice(0, 16))] : []), '--json', '--exit-class', '--', text]
       : ['route', caller, '--task', `${LOOP_PREFIX}${key(message.id)}`, '--context', context ?? task, '--json', '--exit-class', '--', text]
     try {
       await commands.run(PROGRAM, args)

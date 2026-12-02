@@ -27,7 +27,7 @@ import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
 import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
-import { issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -310,11 +310,11 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
-          if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
+          if ((req.headers[OWNER_DELEGATE_HEADER] !== undefined || needsTeamDelegateProof(req)) && !requireBrowserOwner(req, send)) return
           const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('teamId') ?? ''
           const team = superagentTeams.get(id)
           if (!team) { send(404, { ok: false, code: 'team', error: 'no such team' }); return }
-          send(team.deliverables.ready ? 200 : 503, { ok: team.deliverables.ready, deliverables: team.deliverableRows() }); return
+          send(team.deliverables.ready ? 200 : 503, { ok: team.deliverables.ready, deliverables: team.deliverableRows(), conflicts: team.deliverables.conflicts() }); return
         }
         if (req.method !== 'POST') { send(405, { ok: false, code: 'method' }); return }
         readJsonBody(req, res, body => {

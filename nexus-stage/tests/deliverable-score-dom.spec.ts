@@ -38,4 +38,33 @@ describe('delivery owner scoring on the actual ticket card', () => {
     pane.update(state({ selectedTeam: 'other', deliverables: [] }), [], Date.now() + 1000)
     old.click(); expect(score).not.toHaveBeenCalled()
   })
+  it('shares the in-flight lock across same-team polling redraws and related ticket cards', async () => {
+    let finish!: (out: Record<string, unknown>) => void
+    const score = vi.fn(() => new Promise<Record<string, unknown>>(resolve => { finish = resolve }))
+    const refresh = vi.fn(), pane = createSuperagentPane({ act: vi.fn(async () => ({ ok: true })), refresh, scoreDeliverable: score })
+    document.body.appendChild(pane.root)
+    const related = { ...ticket, id: 'related-ticket' }, relatedRow = { ...row, ticketIds: [ticket.id, related.id] }
+    const start = Date.now()
+    pane.update(state({ tickets: [ticket, related], deliverables: [relatedRow] }), [], start); pane.select('tickets')
+    pane.root.querySelector<HTMLButtonElement>('button[aria-label*="评分"]')!.click()
+    pane.update(state({ tickets: [{ ...ticket, title: 'poll changed title' }, related], deliverables: [relatedRow] }), [], start + 61_000)
+    const fresh = [...pane.root.querySelectorAll<HTMLButtonElement>('button[aria-label*="评分"]')]
+    expect(fresh).toHaveLength(10); expect(fresh.every(b => b.disabled)).toBe(true)
+    fresh.at(-1)!.click(); expect(score).toHaveBeenCalledTimes(1)
+    finish({ ok: true }); await flush()
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(fresh.every(b => !b.disabled)).toBe(true)
+  })
+  it('does not show an old response as confirmation after leaving and returning to the team', async () => {
+    let finish!: (out: Record<string, unknown>) => void
+    const score = vi.fn(() => new Promise<Record<string, unknown>>(resolve => { finish = resolve })), refresh = vi.fn()
+    const pane = createSuperagentPane({ act: vi.fn(async () => ({ ok: true })), refresh, scoreDeliverable: score })
+    document.body.appendChild(pane.root); pane.update(state(), [], Date.now()); pane.select('tickets')
+    pane.root.querySelector<HTMLButtonElement>('button[aria-label*="评分"]')!.click()
+    pane.update(state({ selectedTeam: 'other', deliverables: [] }), [], Date.now() + 1)
+    pane.update(state(), [], Date.now() + 2)
+    expect([...pane.root.querySelectorAll<HTMLButtonElement>('button[aria-label*="评分"]')].every(b => b.disabled)).toBe(true)
+    finish({ ok: true }); await flush()
+    expect(refresh).not.toHaveBeenCalled(); expect(pane.root.textContent).not.toContain('已评分')
+  })
 })

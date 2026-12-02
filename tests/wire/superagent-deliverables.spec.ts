@@ -14,7 +14,7 @@ beforeEach(() => { const dir = mkdtempSync(join(tmpdir(), 'delivery-face-')); co
 afterEach(() => { configureOwnerDelegates(undefined) })
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'delivery-face-ledger-')), book = new DeliverableBook(join(dir, 'deliverables.json'))
-  book.complete(book.prepare({ deliverableId: ID, ticketIds: [ID], team: 'primary', memberSession: 'member', seatId: 'seat', start: AT, at: AT, reportingTicket: ID, assignmentId: 'a', summary: 'usable', priorReport: 'null', input: { result: 'file.txt', to: 'owner' }, reworkEvents: [] }))
+  book.complete(book.prepare({ deliverableId: ID, ticketIds: [ID], team: 'primary', memberSession: 'member', seatId: 'seat', start: AT, at: AT, reportingTicket: ID, assignmentId: 'a', input: { result: 'file.txt', to: 'owner' }, reworkEvents: [] }))
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   const score = vi.fn((proof, id, value, reason, feedback) => book.score(proof, 'primary', id, value, reason ?? '', feedback ?? ''))
   const ownerCheck = vi.fn((req: IncomingMessage) => req.headers.cookie === 'owner-test=1' ? { peer: { id: 'owner' } } : { rejection: 401 })

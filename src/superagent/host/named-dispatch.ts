@@ -43,7 +43,7 @@ export function answerChoice(delivered: string): typeof WAIT | typeof SWAP | und
 interface SeatRow { member: string; left?: string }
 interface Hold { wanted: string; why: string; asked?: string; answered?: 'wait'; choosing?: true }
 /** `reworks`: a rework ticket's original title (the first request's), so a return of a return is titled after that one. */
-interface Stored { seats: Record<string, SeatRow>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string>; reworkLinks?: Record<string, { previous: string; event: string }> }
+interface Stored { seats: Record<string, SeatRow>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string>; reworkLinks?: Record<string, { previous: string | null; event: string }> }
 /** How many rework tickets' original titles are kept. */
 const REWORKS_CAP = 500
 const REWORK_TITLE = '打回重做'
@@ -77,6 +77,7 @@ export interface NamedDeps {
 
 export class NamedDispatch {
   private data: Stored = { seats: {}, named: {}, holds: {} }
+  private lineageReadable = true
 
   constructor(private readonly d: NamedDeps) {
     try {
@@ -84,10 +85,11 @@ export class NamedDispatch {
         const raw = JSON.parse(readFileSync(d.path, 'utf8')) as Partial<Stored>
         this.data = { seats: raw.seats ?? {}, named: raw.named ?? {}, holds: raw.holds ?? {}, ...(raw.reworks !== undefined ? { reworks: raw.reworks } : {}), ...(raw.reworkLinks !== undefined ? { reworkLinks: raw.reworkLinks } : {}) }
       }
-    } catch { this.data = { seats: {}, named: {}, holds: {} } }
+    } catch { this.data = { seats: {}, named: {}, holds: {} }; this.lineageReadable = false }
   }
 
   private save(): void {
+    if (!this.lineageReadable) throw Error('rework lineage store unavailable')
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
     try { writeFileSync(temporary, JSON.stringify(this.data), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
@@ -182,8 +184,18 @@ export class NamedDispatch {
   isNamed(ticketId: string): boolean { return this.data.named[ticketId] !== undefined }
   /** Only host-accepted rework returns have ancestry; titles alone never join deliveries. */
   reworkLink(ticketId: string): { previous: string; event: string } | undefined {
+    if (!this.lineageReadable) throw Error('rework lineage store unavailable')
     const row = this.data.reworkLinks?.[ticketId]
-    return row && typeof row.previous === 'string' && typeof row.event === 'string' ? { ...row } : undefined
+    if (!row) return undefined
+    const ticket = this.d.ticket(ticketId), previous = row.previous === null ? undefined : this.d.ticket(row.previous), trigger = this.d.trigger(row.event)
+    if (!ticket) return undefined // orphan from a rolled-back outer transaction is not authoritative
+    // seats.json may have committed before the enclosing ticket repository rolled back.
+    // Never use an edge without its matching accepted ticket origin and trusted return declaration.
+    const proof = trigger?.meta.proof
+    const declared = trigger === undefined ? undefined : parseDispatch(trigger.text)?.line.rework?.of
+    if (!previous || !ticket.origin.triggerIds.includes(row.event) || typeof proof !== 'string' || !TRUSTED_PROOFS.has(proof) || declared === undefined
+      || !previous.origin.triggerIds.includes(key('a2a', trigger!.actor.id, declared))) throw Error('rework lineage unavailable')
+    return { previous: previous.id, event: row.event }
   }
   /** A named ticket's seat, for its parts (ruling c). */
   namedOf(ticketId: string): string | undefined { return this.data.named[ticketId] }
@@ -315,6 +327,7 @@ export class NamedDispatch {
    * not asked, and the light path does not attach it anywhere.
    */
   rework(triggerId: string): boolean {
+    if (!this.lineageReadable) throw Error('rework lineage store unavailable')
     const trigger = this.d.trigger(triggerId)
     const line = this.believed(trigger, REWORK_CAPABILITY)
     if (trigger === undefined || line?.rework === undefined) return false
@@ -335,13 +348,13 @@ export class NamedDispatch {
     } catch (error) { this.d.logger.warn('superagent: rework return %s not taken in: %s', triggerId, String(error)); return false }
     if (ticketId === undefined) return false
     this.d.logger.info('superagent: rework return of %s accepted as ticket %s', of, ticketId)
-    if (returned !== undefined) {
-      this.data.reworkLinks = Object.fromEntries([...Object.entries(this.data.reworkLinks ?? {}), [ticketId, { previous: returned.id, event: triggerId }]].slice(-REWORKS_CAP))
-    }
+    // Authoritative lineage is not the bounded title cache. Unresolved ancestry remains explicitly unavailable.
+    this.data.reworkLinks = { ...(this.data.reworkLinks ?? {}), [ticketId]: { previous: returned?.id ?? null, event: triggerId } }
     if (root !== undefined && root !== '') {
       this.data.reworks = Object.fromEntries([...Object.entries(this.data.reworks ?? {}), [ticketId, root]].slice(-REWORKS_CAP))
-      this.save()
     }
+    // Save even when the original title is absent; a later title-cache eviction cannot erase lineage.
+    this.save()
     const wanted = this.believed(trigger, NAMED_CAPABILITY)?.for
     if (wanted !== undefined) { this.accepted(ticketId, wanted); return true }
     const last = returned !== undefined ? this.d.lastMemberOf(returned.id) : undefined

@@ -400,7 +400,7 @@ export class A2aSource {
    * a notice — goes out as a follow-up in the same context, and the requester's row stays owed until the result settles
    * it. Whether or not the acknowledgement has gone out yet: it is sent asynchronously and may come second.
    */
-  async send(message: OutboundMessage, options: { outcome?: ReceiptOutcome; tickets?: readonly unknown[]; artifacts?: readonly { kind: string; id: string; title?: string }[] } = {}): Promise<'sent' | 'gone'> {
+  async send(message: OutboundMessage, options: Pick<SendOptions, 'outcome' | 'tickets' | 'artifacts' | 'resultArtifacts'> = {}): Promise<'sent' | 'gone'> {
     const task = message.channel.address.task
     const hold = task !== undefined && message.ticketId !== undefined && this.d.resultPending?.(message.ticketId, task) === true
     // superagent-split S4: whoever sends a split request's result (the router's reply or the host's ending receipt), it
@@ -414,13 +414,13 @@ export class A2aSource {
         if (!message.text.trimStart().startsWith(marker)) message = { ...message, text: `${marker}：${message.text}` }
       }
     }
-    if (message.ticketId !== undefined && options.artifacts === undefined) {
-      const artifacts = this.d.artifactsOf?.(message.ticketId)
-      if (artifacts?.length) options = { ...options, artifacts }
+    if (message.ticketId !== undefined && options.artifacts === undefined && options.resultArtifacts === undefined && this.d.artifactsOf !== undefined) {
+      const ticketId = message.ticketId
+      options = { ...options, resultArtifacts: () => this.d.artifactsOf!(ticketId) ?? [] }
     }
     const by = message.ticketId !== undefined ? this.d.seatOf?.(message.ticketId) : undefined
     const choices = message.ticketId !== undefined ? this.d.choicesOf?.(message.ticketId) : undefined
-    if (!hold && options.outcome === undefined && options.tickets === undefined && options.artifacts === undefined && by === undefined && choices === undefined) return await this.kindValue.channel.send({ commands: this.context.commands }, message)
+    if (!hold && options.outcome === undefined && options.tickets === undefined && options.artifacts === undefined && options.resultArtifacts === undefined && by === undefined && choices === undefined) return await this.kindValue.channel.send({ commands: this.context.commands }, message)
     return await sendReply(this.context, this.context.commands, message, undefined, { ...(hold ? { holdReceipt: true } : {}), ...(by !== undefined ? { by } : {}), ...(choices !== undefined ? { choices } : {}), ...options })
   }
 }

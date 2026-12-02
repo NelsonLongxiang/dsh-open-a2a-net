@@ -9,7 +9,7 @@ import { browserOwnerProof, configureOwnerDelegates, deliverableScoreProof } fro
 import { OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate, OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 
 const AT = '2026-11-25T00:00:00.000Z', ID = 'a1234567000000000000000000000000'
-const input = (over: Partial<ReadyDelivery> = {}): ReadyDelivery => ({ deliverableId: ID, ticketIds: [ID], team: 'primary', memberSession: 'member', seatId: 'seat-one', start: AT, at: AT, assignmentId: 'assignment', reportingTicket: ID, summary: 'real usable result', input: { result: 'result.md', to: 'owner' }, reworkEvents: [], priorReport: 'null', ...over })
+const input = (over: Partial<ReadyDelivery> = {}): ReadyDelivery => ({ deliverableId: ID, ticketIds: [ID], team: 'primary', memberSession: 'member', seatId: 'seat-one', start: AT, at: AT, assignmentId: 'assignment', reportingTicket: ID, input: { result: 'result.md', to: 'owner' }, reworkEvents: [], ...over })
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'sa-delivery-')), path = join(dir, 'deliverables.json')
   const book = new DeliverableBook(path, () => AT)
@@ -70,6 +70,50 @@ describe('delivery ledger persistence and event identity', () => {
     expect(f.book.resolve('Team-a1234567', 'Team')).toBeUndefined()
     expect(f.book.resolve(ID)?.deliverableId).toBe(ID)
     const copy = f.book.list(); copy[0]!.ticketIds.push('not-real'); expect(f.book.forTicket('not-real')).toEqual([])
+  })
+  it('holds different split declarations across restart instead of silently selecting the first', () => {
+    const f = fixture(), root = ID
+    f.book.prepare(input({ reportingTicket: 'child-a', ticketIds: [root, 'child-a', 'child-b'] }))
+    f.book.prepare(input({ reportingTicket: 'child-b', ticketIds: [root, 'child-a', 'child-b'], memberSession: 'other-member', input: { result: 'other.md', to: 'other-recipient' } }))
+    const b = new DeliverableBook(f.path)
+    b.recover(() => false); expect(b.list()).toEqual([])
+    b.recover(() => true); expect(b.list()).toEqual([])
+    expect(b.conflicts()).toEqual([{ deliverableId: root, code: 'declaration-conflict' }])
+    expect(b.hasPendingTicket(root)).toBe(true)
+    // A genuine final-ticket integration is the only declaration permitted to resolve conflicting parts.
+    b.prepare(input({ input: { result: 'combined.md', to: 'owner' } }))
+    b.recover(() => true)
+    expect(b.list()).toMatchObject([{ result: 'combined.md', to: 'owner' }])
+    expect(b.hasPendingTicket(root)).toBe(false)
+  })
+  it('collapses provably identical split declarations and cancels failed parents without a delivery', () => {
+    const f = fixture()
+    for (const reportingTicket of ['child-a', 'child-b']) f.book.prepare(input({ reportingTicket }))
+    f.book.recover(() => true); expect(f.book.list()).toHaveLength(1)
+    const failed = fixture()
+    for (const reportingTicket of ['child-a', 'child-b']) failed.book.prepare(input({ reportingTicket }))
+    failed.book.recover(() => null)
+    expect(failed.book.list()).toEqual([]); expect(failed.book.hasPendingTicket(ID)).toBe(false)
+  })
+  it('separates lifecycle from member contribution and never carries the prior member start to a new member', () => {
+    const f = fixture(); f.record({ memberStart: AT })
+    const next = 'c1234567000000000000000000000000', start = '2026-11-26T00:00:00Z'
+    const revised = f.record({ deliverableId: next, ticketIds: [next, ID], reportingTicket: next,
+      memberSession: 'new-member', memberStart: start, start, at: '2026-11-27T00:00:00Z',
+      team: null, seatId: null, reworkEvents: ['return:one'] })
+    expect(revised.window.start).toBe(AT)
+    expect(revised.memberWindow).toEqual({ start, end: '2026-11-27T00:00:00Z' })
+    expect(revised.metadata).toMatchObject({ team: 'unknown', seat: 'unknown', memberWindow: 'assignment' })
+    expect(revised.team).toBeNull(); expect(revised.seatId).toBeNull()
+  })
+  it('does not silently project different declarations that arrive after an earlier sibling was projected', () => {
+    const f = fixture()
+    f.book.complete(f.book.prepare(input({ reportingTicket: 'child-a' })))
+    f.book.prepare(input({ reportingTicket: 'child-b', memberSession: 'other', input: { result: 'other.md', to: 'owner' } }))
+    f.book.recover(() => true)
+    expect(f.book.list()).toEqual([])
+    expect(f.book.resolve(ID)).toBeUndefined()
+    expect(f.book.conflicts()).toHaveLength(1)
   })
   it('fails closed on malformed state rather than replacing it with an empty ledger', () => {
     const f = fixture(); writeFileSync(f.path, '{broken')
