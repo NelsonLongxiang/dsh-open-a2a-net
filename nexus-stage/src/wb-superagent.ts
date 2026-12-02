@@ -404,9 +404,9 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   const scorePending = new Map<string, object>()
   const scoreKey = (team: string, id: string): string => JSON.stringify([team, id])
   const syncScoreLocks = (): void => {
-    for (const group of body.querySelectorAll<HTMLElement>('[data-score-key]')) {
+    for (const group of Array.from(body.querySelectorAll<HTMLElement>('[data-score-key]'))) {
       const busy = scorePending.has(group.dataset.scoreKey!)
-      for (const control of group.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input,button')) control.disabled = busy
+      for (const control of Array.from(group.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input,button'))) control.disabled = busy
     }
   }
   function switchTeam(id: string): void {
