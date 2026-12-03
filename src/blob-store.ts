@@ -26,7 +26,7 @@
  */
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 /** One file's ceiling, in bytes (64 MiB; design §8). */
 export const BLOB_FILE_MAX = 64 * 1024 * 1024
@@ -107,6 +107,48 @@ export function parseFileRef(text: string): { sha256: string; size: number; name
   // Only the origin is a pull target: a path, query or credentials on the URL are refused.
   if (from.username !== '' || from.password !== '' || (from.pathname !== '/' && from.pathname !== '') || from.search !== '' || from.hash !== '') return undefined
   return { sha256: m[1] as string, size, name: sanitizeBlobName(name), from: from.origin }
+}
+
+/** A same-host local file reference (#922): points directly at a local path with its sha256 (no byte copy, no grant). */
+export interface LocalFileRef {
+  readonly local: true
+  readonly sha256: string
+  readonly size: number
+  readonly name: string
+  readonly path: string
+}
+
+/** Max encoded length of a BLOB_NAME_MAX (120 UTF-16 unit) name: 3-byte UTF-8 chars expand 9x under encodeURIComponent. */
+export const LOCAL_NAME_ENCODED_MAX = BLOB_NAME_MAX * 9
+/** Max UTF-8 byte length of a local filesystem path carried in a same-host reference (matches POSIX PATH_MAX). */
+export const LOCAL_PATH_BYTES_MAX = 4096
+/** Max encoded length of a LOCAL_PATH_BYTES_MAX path (every byte percent-encoded is 3 ASCII chars). */
+export const LOCAL_PATH_ENCODED_MAX = LOCAL_PATH_BYTES_MAX * 3
+
+const LOCAL_FILE_REF_RE = new RegExp(
+  `\\[A2A file\\] v1 local sha256=([0-9a-f]{64}) size=(\\d{1,12}) name=(\\S{1,${String(LOCAL_NAME_ENCODED_MAX)}}) path=(\\S{1,${String(LOCAL_PATH_ENCODED_MAX)}})`,
+)
+
+/** Format a same-host local reference line (#922). */
+export function formatLocalFileRef(ref: { sha256: string; size: number; name: string; path: string }): string {
+  return `[A2A file] v1 local sha256=${ref.sha256} size=${String(ref.size)} name=${encodeURIComponent(sanitizeBlobName(ref.name))} path=${encodeURIComponent(ref.path)}`
+}
+
+/** Parse a same-host local reference line (#922); undefined when malformed, non-absolute, or beyond local path limits. */
+export function parseLocalFileRef(text: string): LocalFileRef | undefined {
+  const m = LOCAL_FILE_REF_RE.exec(text)
+  if (m === null) return undefined
+  const size = Number(m[2])
+  if (!Number.isSafeInteger(size) || size > BLOB_FILE_MAX) return undefined
+  let name: string
+  let filePath: string
+  try {
+    name = decodeURIComponent(m[3] as string)
+    filePath = decodeURIComponent(m[4] as string)
+  } catch { return undefined }
+  if (name.length === 0 || name.length > BLOB_NAME_MAX) return undefined
+  if (filePath === '' || Buffer.byteLength(filePath, 'utf8') > LOCAL_PATH_BYTES_MAX || /[\u0000\r\n]/.test(filePath) || !isAbsolute(filePath)) return undefined
+  return { local: true, sha256: m[1] as string, size, name: sanitizeBlobName(name), path: filePath }
 }
 
 export class BlobStore {

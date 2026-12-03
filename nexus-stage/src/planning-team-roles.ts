@@ -9,6 +9,28 @@
  */
 import type { SaState } from './wb-superagent'
 
+/** Lightweight member entry from `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SaMemberRow {
+  readonly sessionId: string
+  readonly name: string
+  readonly seatId?: string
+  readonly role: 'router' | 'observer' | 'member'
+  readonly loaded: boolean
+  readonly remote?: boolean
+  readonly repo?: string
+  readonly tip?: string
+}
+
+/** Lightweight team member snapshot from `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SaMembersView {
+  readonly teamId: string
+  readonly canvas: string | null
+  readonly router: string | null
+  readonly members: readonly SaMemberRow[]
+}
+
+export type TeamRoleSource = SaState | SaMembersView
+
 /** Who plays which role in the bound team canvas, read from the team's state. */
 export interface TeamRoles {
   readonly canvas: string
@@ -36,6 +58,32 @@ export function teamRolesOf(state: SaState | null): TeamRoles | undefined {
   return { canvas: s.canvas, ...(s.router !== undefined ? { router: s.router } : {}), members: new Map(s.members.map(id => [id, s.repos?.[id]])), observers: new Set(s.observers ?? []), remote: new Map(s.remoteMembers.map(r => [remoteCardId(r.ref), s.repos?.[r.ref]])), tips: new Map([...s.members.map(id => [id, profileTip(s.profiles?.[id])] as const), ...s.remoteMembers.map(r => [remoteCardId(r.ref), profileTip(s.profiles?.[r.ref])] as const)].filter(([, tip]) => tip !== '')) }
 }
 
+/** Read the bound canvas and member roles from the lightweight `/__dsh_a2a/superagent/members` view (#1031). */
+export function teamRolesOfMembers(view: SaMembersView | null): TeamRoles | undefined {
+  if (view === null || view.canvas === null || view.canvas === '') return undefined
+  const members = new Map<string, string | undefined>()
+  const observers = new Set<string>()
+  const remote = new Map<string, string | undefined>()
+  const tips = new Map<string, string>()
+  let router = view.router ?? undefined
+  for (const row of view.members) {
+    if (row.role === 'router') {
+      router = row.sessionId
+      continue
+    }
+    if (row.remote === true) {
+      const cardId = remoteCardId(row.sessionId)
+      remote.set(cardId, row.repo)
+      if (row.tip !== undefined && row.tip !== '') tips.set(cardId, row.tip)
+      continue
+    }
+    members.set(row.sessionId, row.repo)
+    if (row.role === 'observer') observers.add(row.sessionId)
+    if (row.tip !== undefined && row.tip !== '') tips.set(row.sessionId, row.tip)
+  }
+  return { canvas: view.canvas, ...(router !== undefined ? { router } : {}), members, observers, remote, tips }
+}
+
 /** What the badge shows of a role: the repository without its owner. The tooltip has it whole. */
 export const roleLabel = (text: string): string => text.replace(/ · [^/（]+\//, ' · ')
 
@@ -50,8 +98,8 @@ export function roleText(roles: TeamRoles | undefined, id: string): string | und
 }
 
 export interface TeamRoleDecorator {
-  /** The teams' latest states: every team on this instance (null: this host runs no team). */
-  update(states: SaState | null | readonly SaState[]): void
+  /** The teams' latest states or lightweight member views: every team on this instance (null: this host runs no team). */
+  update(states: TeamRoleSource | null | readonly TeamRoleSource[]): void
   /** The planning view rendered: mark its frames and cards. */
   decorate(frames: ReadonlyMap<string, HTMLElement>, nodes: ReadonlyMap<string, HTMLElement>): void
 }
@@ -91,8 +139,11 @@ export function createTeamRoleDecorator(): TeamRoleDecorator {
   }
   return {
     update(states) {
-      const list = states === null ? [] : 'settings' in states ? [states as SaState] : [...states as readonly SaState[]]
-      teams = list.flatMap(state => { const roles = teamRolesOf(state); return roles === undefined ? [] : [roles] })
+      const list: readonly TeamRoleSource[] = states === null ? [] : Array.isArray(states) ? states : [states]
+      teams = list.flatMap(entry => {
+        const roles = 'settings' in entry ? teamRolesOf(entry) : teamRolesOfMembers(entry)
+        return roles === undefined ? [] : [roles]
+      })
       apply()
     },
     decorate(f, n) { frames = f; nodes = n; apply() },
