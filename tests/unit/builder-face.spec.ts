@@ -20,6 +20,8 @@ const inventory = (): InventoryInput => ({
     ref: 't1',
     settings: {
       canvas: 'ops', router: 'r1', members: ['m1'], observers: [],
+      approvers: ['m1'],
+      sources: { a2a: true }, progressOff: false, decisionPush: true, reviewer: 'dsh/12345678',
       rules: [{ name: 'intake', text: 'take ops tickets', enabled: true }], dispatch: 'by skill',
       profiles: { m1: { role: 'runs deploys' } }, repos: { m1: 'owner/repo' }, acceptMode: 'auto',
       // Not in InventoryTeam's type: what a raw settings object also holds, and must not leak.
@@ -29,9 +31,13 @@ const inventory = (): InventoryInput => ({
     seatOf: s => (s === 'm1' ? 'seat-1' : undefined),
     children: [],
   }],
+  canvases: [{ name: 'plain-bridge', members: [{ ref: 'free', kind: 'local' }, { ref: 'dsh/446ce672', kind: 'remote' }] }],
   sessions: ['r1', 'm1', 'b1', 'free'],
-  nameOf: s => ({ r1: 'Router', m1: 'Deployer', b1: '组队顾问', free: 'Spare' } as Record<string, string>)[s] ?? s,
+  unjoinedSessions: ['local-unjoined'],
+  nameOf: s => ({ r1: 'Router', m1: 'Deployer', b1: '组队顾问', free: 'Spare', 'local-unjoined': 'NewLocal' } as Record<string, string>)[s] ?? s,
   presetOf: s => (s === 'b1' ? 'superagent-builder' : 'superagent-member'),
+  seatNameOf: s => (s === 'm1' ? '部署席' : undefined),
+  titlePinnedOf: s => s === 'r1',
   staffing: [
     { id: 'bp-1', state: 'awaiting', source: 'owner-local', at: at.toISOString(), ops: [{ op: 'member.add' }], by: { session: 'b1' } },
     { id: 'bp-0', state: 'done', source: 'owner-local', at: at.toISOString(), ops: [{ op: 'team.rules.set' }], by: { session: 'b1' } },
@@ -88,10 +94,22 @@ describe('/__dsh_a2a/superagent/builder', () => {
     expect((await call('GET', '/__dsh_a2a/superagent/builder?view=inventory')).status).toBe(401)
   })
 
-  it('view=inventory is the builder\'s inventory: teams, members by seat, rule revisions — never credentials, admission, GitHub or MCP', async () => {
+  it('view=inventory is the builder\'s inventory: teams, approvers, A2A settings, plain canvases, unjoined candidates, rule revisions — never credentials, admission, GitHub or MCP (#968 I3)', async () => {
     const out = await call('GET', '/__dsh_a2a/superagent/builder?view=inventory', { [OWNER_DELEGATE_HEADER]: token })
     expect(out.status).toBe(200)
-    expect(out.body).toMatchObject({ ok: true, teams: [{ team: 't1', canvas: 'ops', router: { session: 'r1', name: 'Router' }, members: [{ seatId: 'seat-1', session: 'm1', role: 'runs deploys', revision: 2 }], rules: { teamRevision: 3, dispatchRevision: 1 } }] })
+    expect(out.body).toMatchObject({
+      ok: true,
+      teams: [{
+        team: 't1', canvas: 'ops',
+        router: { session: 'r1', name: 'Router', titlePinned: true },
+        members: [{ seatId: 'seat-1', session: 'm1', role: 'runs deploys', seatNameSet: true, revision: 2 }],
+        approvers: [{ session: 'm1', name: 'Deployer' }],
+        a2aSettings: { sources: { a2a: true }, progressOff: false, decisionPush: true, reviewer: 'dsh/12345678' },
+        rules: { teamRevision: 3, dispatchRevision: 1 },
+      }],
+      canvases: [{ canvas: 'plain-bridge', members: [{ member: 'free', kind: 'local', name: 'Spare' }, { member: 'dsh/446ce672', kind: 'remote' }] }],
+    })
+    expect((out.body.candidates as Array<{ session: string; joined: boolean }>).find(c => c.session === 'local-unjoined')).toMatchObject({ session: 'local-unjoined', name: 'NewLocal', joined: false })
     expect((out.body.staffing as Array<{ id: string }>).map(e => e.id)).toEqual(['bp-1', 'bp-0'])
     for (const leak of ['SECRET-KEY', 'someone', 'acct', 'http://x', 'apiKey', 'allowed', 'github', 'mcp']) expect(out.text).not.toContain(leak)
   })
