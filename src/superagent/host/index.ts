@@ -16,7 +16,7 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -47,12 +47,12 @@ import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
-import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
 import { searchTeam } from './search.ts'
-import { A2aReceipts, END_RECEIPT_GRACE_MS } from './receipts.ts'
+import { A2aReceipts, END_RECEIPT_GRACE_MS, END_RECEIPT_HORIZON_MS } from './receipts.ts'
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
 /** How long a declined tool request stays declined before the tool may be asked about again (design tool-requests T4). */
 export const TOOL_ASK_AGAIN_MS = 24 * 3_600_000
@@ -273,8 +273,10 @@ export class SuperagentHost {
     const outbox: Outbox = {
       send: message => {
         if (this.store.messages.get(message.id) !== undefined) return
-        const workbench = message.channel.source === 'workbench'
-        this.store.messages.save({ message, status: workbench ? 'sent' : 'pending', queuedAt: this.now(), ...(workbench ? { sentAt: this.now() } : {}) })
+        // #1019: human/CLI workbench replies have no target session and are sent once stored; member/observer requests stay
+        // pending until actually delivered to the requesting session (local or remote).
+        const immediate = message.channel.source === 'workbench' && this.workbenchProposerOf(message) === undefined
+        this.store.messages.save({ message, status: immediate ? 'sent' : 'pending', queuedAt: this.now(), ...(immediate ? { sentAt: this.now() } : {}) })
       },
       status: id => this.store.messages.get(id)?.status,
       withdraw: id => {
@@ -722,7 +724,7 @@ export class SuperagentHost {
     if (serves === undefined || serves.key !== signerKey) return { ok: false, code: 'not-team', error: 'this host serves no team under that key' }
     const local = typeof memberHandle === 'string' ? this.d.localSessionOf?.(memberHandle) : undefined
     if (local === undefined || !serves.members.includes(local)) return { ok: false, code: 'not-member', error: 'that session does not serve this team' }
-    if (op !== 'assign' && op !== 'input' && op !== 'stop') return { ok: false, code: 'op', error: 'op must be assign, input or stop' }
+    if (op !== 'assign' && op !== 'input' && op !== 'stop' && op !== 'reply') return { ok: false, code: 'op', error: 'op must be assign, input, stop or reply' }
     // v5 acceptance F4: a serve stored before presets (or a session since swapped) takes no new work on another preset;
     // a stop still reaches it.
     const wrongPreset = op === 'stop' ? undefined : presetRefusal(undefined, [local], this.d.presetOf ?? (() => undefined), true)
@@ -2766,9 +2768,24 @@ export class SuperagentHost {
   /** The last model selection per session, for the team page (review of #566). */
   private readonly modelResults = new Map<string, { model: string; at: string; ok: boolean; error?: string }>()
 
+  /** #1019: flush any pending workbench replies queued for one newly loaded local session. */
+  private flushWorkbenchRepliesFor(session: string): void {
+    if (this.store.loadError !== undefined || this.settingsValue.paused) return
+    for (const row of this.store.messages.list()) {
+      if (row.status !== 'pending' || row.message.channel.source !== 'workbench' || this.sending.has(row.message.id)) continue
+      if (this.workbenchProposerOf(row.message)?.target === session) this.deliverWorkbenchProposerReply(row)
+    }
+  }
+
+  /** #1019: catch up a just-loaded local team session (model choice and any queued replies waiting for it). */
+  onSessionLoaded(session: string): void {
+    this.applyModelFor(session)
+  }
+
   /** Put one local team session's model choice through (owner 2026-11-10): what a just-loaded session catches up with. */
   applyModelFor(session: string): void {
     try {
+      this.flushWorkbenchRepliesFor(session)
       const pick = this.modelPickFor(session)
       if (pick === undefined) return
       const select = this.d.selectModel
@@ -2925,10 +2942,150 @@ export class SuperagentHost {
     return now.rules.some(rule => rule.name === ROOT_RULE && rule.enabled) ? now.bots.a2a.filter(handle => handle.startsWith('superagent-team/')) : []
   }
 
-  /** Send pending a2a Channel messages; a thrown send stays pending for the next pass (a2a-watch gives up after 24h). */
+  /** #1019: the requesting member or observer session behind a workbench Trigger, if any. */
+  private workbenchProposerOfTrigger(trigger: Trigger | undefined): { kind: 'member' | 'observer'; target: string } | undefined {
+    if (trigger?.actor.source !== 'workbench') return undefined
+    const member = memberOfActor(trigger.actor.id)
+    if (member !== undefined && member !== '') return { kind: 'member', target: member }
+    const observer = observerOfActor(trigger.actor.id)
+    if (observer !== undefined && observer !== '') return { kind: 'observer', target: observer }
+    return undefined
+  }
+
+  /** #1019: resolve the requesting member or observer session for a workbench Outbox message. */
+  private workbenchProposerOf(message: OutboundMessage): { kind: 'member' | 'observer'; target: string } | undefined {
+    if (message.channel.source !== 'workbench') return undefined
+    const triggerId = message.channel.address.trigger
+    let trigger = triggerId !== undefined && triggerId !== '' ? this.store.triggers.get(triggerId) : undefined
+    if (trigger === undefined && message.ticketId !== undefined) {
+      const ticket = this.store.tickets.get(message.ticketId)
+      trigger = ticket !== undefined ? this.store.triggers.get(ticket.origin.triggerId) : undefined
+    }
+    return this.workbenchProposerOfTrigger(trigger)
+  }
+
+  /** #1019: format a workbench thread reply/receipt for delivery to the requesting member or observer session. */
+  private formatWorkbenchProposerReply(message: OutboundMessage): string {
+    const triggerId = message.channel.address.trigger
+    const ticket = message.ticketId !== undefined ? this.store.tickets.get(message.ticketId) : undefined
+    const parts = [`thread ${message.channel.thread}`]
+    if (triggerId !== undefined && triggerId !== '') parts.push(`trigger ${triggerId}`)
+    if (message.ticketId !== undefined) parts.push(`ticket ${message.ticketId}${ticket !== undefined ? ` «${ticket.title}»` : ''}`)
+    parts.push(message.kind)
+    return `[superagent reply] ${parts.join(' · ')}\n${message.text}`
+  }
+
+  /**
+   * #1019: deliver one pending workbench reply/receipt to its requesting member (local or remote) or observer session.
+   * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
+   */
+  private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    const proposer = this.workbenchProposerOf(row.message)
+    if (proposer === undefined) {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(row.message.id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      return
+    }
+    const text = this.formatWorkbenchProposerReply(row.message)
+    const remote = proposer.kind === 'member' ? this.settings.remoteMembers.find(r => r.ref === proposer.target) : undefined
+    const looksRemote = proposer.kind === 'member' && (proposer.target.includes('@') || proposer.target.includes('/'))
+    if (remote !== undefined || looksRemote) {
+      if (remote === undefined) return
+      if (remote.platform === PI_PLATFORM) {
+        this.store.atomic(() => {
+          const now = this.store.messages.get(row.message.id)
+          if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
+        })
+        return
+      }
+      if (this.d.signedPost === undefined || remote.url === '') return
+      this.sending.add(row.message.id)
+      void this.d.signedPost(remote.url, '/a2a/superagent-member', {
+        op: 'reply',
+        member: remote.ref.replace(/@[0-9a-f]{8}$/, ''),
+        ...(row.message.ticketId !== undefined ? { ticket: row.message.ticketId } : {}),
+        thread: row.message.channel.thread,
+        text,
+      }).then(out => {
+        if (out?.ok === true) {
+          this.store.atomic(() => {
+            const now = this.store.messages.get(row.message.id)
+            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+          })
+          return
+        }
+        this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
+      }, () => {
+        this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
+      }).catch(() => {
+        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
+      }).finally(() => { this.sending.delete(row.message.id) })
+      return
+    }
+    if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
+    this.sending.add(row.message.id)
+    try {
+      if (this.d.deliverToSession(proposer.target, text) !== true) return
+      this.store.atomic(() => {
+        const now = this.store.messages.get(row.message.id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+    } catch (error) {
+      this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
+    } finally { this.sending.delete(row.message.id) }
+  }
+
+  /**
+   * #1019: ended tickets originating from a member or observer workbench request get a closeout receipt on their thread
+   * (queued in Outbox and delivered to the requesting session) if no result reply went out in time.
+   */
+  private receiptEndedWorkbenchRequests(): boolean {
+    const now = Date.parse(this.now())
+    if (!Number.isFinite(now)) return false
+    const messages = this.store.messages.list()
+    let queued = false
+    for (const ticket of this.store.tickets.list()) {
+      if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) continue
+      const trigger = this.store.triggers.get(ticket.origin.triggerId)
+      if (trigger?.source !== 'workbench' || trigger.channel === undefined) continue
+      if (this.workbenchProposerOfTrigger(trigger) === undefined) continue
+      const endedMs = Date.parse(ticket.ended.at)
+      if (!Number.isFinite(endedMs)) continue
+      const since = now - endedMs
+      if (since > END_RECEIPT_HORIZON_MS) continue
+      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      if (since < grace) continue
+      const id = `wb-end:${ticket.id}`
+      if (this.store.messages.get(id) !== undefined) continue
+      const readyAt = [...ticket.assignments].reverse().find(a => a.report?.state === 'ready')?.report?.at
+      const sinceReply = readyAt !== undefined && readyAt < ticket.ended.at ? readyAt : ticket.ended.at
+      const replied = messages.some(row => row.message.ticketId === ticket.id && row.message.channel.source === 'workbench' && row.status !== 'dropped'
+        && (row.message.kind === 'notice' || (row.message.kind === 'reply' && row.queuedAt >= sinceReply)))
+      if (replied) continue
+      const summary = [...ticket.assignments].reverse().find(a => a.report !== undefined)?.report?.summary
+      const split = this.splitView(ticket.id)
+      const ended = split?.outcome ?? ticket.ended.outcome
+      const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
+      this.store.atomic(() => {
+        if (this.store.messages.get(id) !== undefined) return
+        this.store.messages.save({ message: { id, channel: trigger.channel!, text, kind: 'notice', ticketId: ticket.id }, status: 'pending', queuedAt: this.now() })
+      })
+      queued = true
+    }
+    return queued
+  }
+
+  /** Send pending Channel messages (workbench proposer replies, a2a, github); failed sends stay pending for retry. */
   private flushOutbox(): void {
     for (const row of this.store.messages.list()) {
-      if (row.status !== 'pending' || (row.message.channel.source !== 'a2a' && row.message.channel.source !== GITHUB_SOURCE) || this.sending.has(row.message.id)) continue
+      if (row.status !== 'pending' || this.sending.has(row.message.id)) continue
+      if (row.message.channel.source === 'workbench') {
+        if (!this.settingsValue.paused) this.deliverWorkbenchProposerReply(row)
+        continue
+      }
+      if (row.message.channel.source !== 'a2a' && row.message.channel.source !== GITHUB_SOURCE) continue
       const github = row.message.channel.source === GITHUB_SOURCE
       // Design github-issues G5: a reply on an issue's thread goes back as a comment while the source is on.
       if (this.settingsValue.paused || (github ? this.settingsValue.sources.github !== true : !this.a2a.allowed(row.message as never))) continue
@@ -3071,6 +3228,7 @@ export class SuperagentHost {
     this.prs.tick()
     this.issues.tick()
     this.receipts.tick()
+    if (this.receiptEndedWorkbenchRequests()) this.flushOutbox()
     this.progress.tick()
   }
 
@@ -3583,6 +3741,35 @@ export class SuperagentHost {
     for (const p of this.outbound.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.reviews.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
+    // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
+    const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
+    for (const row of this.store.messages.list()) {
+      if (row.status !== 'pending' || row.message.channel.source !== 'workbench') continue
+      const proposer = this.workbenchProposerOf(row.message)
+      if (proposer === undefined) continue
+      const queuedMs = Date.parse(row.queuedAt)
+      const prev = undeliveredReplies.get(proposer.target)
+      if (prev === undefined) {
+        undeliveredReplies.set(proposer.target, { count: 1, oldestMs: Number.isFinite(queuedMs) ? queuedMs : now, ...(row.message.ticketId !== undefined ? { ticketId: row.message.ticketId } : {}), thread: row.message.channel.thread })
+      } else {
+        prev.count += 1
+        if (Number.isFinite(queuedMs) && queuedMs < prev.oldestMs) {
+          prev.oldestMs = queuedMs
+          if (row.message.ticketId !== undefined) prev.ticketId = row.message.ticketId
+          prev.thread = row.message.channel.thread
+        }
+      }
+    }
+    for (const [session, item] of undeliveredReplies) {
+      out.push({
+        code: 'reply-undelivered',
+        session,
+        count: item.count,
+        minutes: Math.max(0, Math.floor((now - item.oldestMs) / 60_000)),
+        ...(item.ticketId !== undefined ? { ticketId: item.ticketId, title: this.store.tickets.get(item.ticketId)?.title ?? item.ticketId } : {}),
+        detail: `thread ${item.thread}`,
+      })
+    }
     for (const refused of this.decisionPush.problems()) out.push({ code: 'decision-push-refused', title: `${this.settings.canvas ?? ''}/${refused.cardId}`, detail: refused.why })
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
