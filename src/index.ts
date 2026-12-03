@@ -184,7 +184,7 @@ import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
-import { createFileTools } from './tools/files.ts'
+import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
 import { BLOB_FILE_MAX, BlobStore, formatFileRef } from './blob-store.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
@@ -4653,8 +4653,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
 
   actTools.registerRoute()
-  // #91 file channel F2: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
-  const fileTools = createFileTools({ ctx, config, blobStore, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders })
+  // #91 file channel F2 + #922 same-host local ref: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
+  const fileTools = createFileTools({ ctx, config, blobStore, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
   fileTools.registerFileSend()
   fileTools.registerFileFetch()
   fileTools.registerFileGrants()
