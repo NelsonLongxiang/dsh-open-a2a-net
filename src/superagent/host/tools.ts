@@ -131,13 +131,19 @@ export function splitRequest(host: SuperagentHost, input: { trigger_id?: unknown
     names.push(memberName)
   }
   if (!host.askedIn(triggerId, asked)) return { ok: false, code: 'not-asked', error: 'asked is not in the request: split only a request that asks for separate parts, and copy its words exactly. Otherwise accept it as one ticket.' }
+  const cleanup = host.retrySplitCleanup(triggerId)
+  if (cleanup !== undefined) return cleanup as Record<string, JsonValue>
   host.splits.beginFor(triggerId)
   try {
     const accepted = routeItem(host, { trigger_id: triggerId, kind: 'accept', title: input.title, scope: input.scope, reason, ...(input.rules !== undefined ? { rules: input.rules } : {}) })
     const parent = typeof accepted.ticket_id === 'string' ? accepted.ticket_id : undefined
     if (accepted.ok !== true || parent === undefined) return accepted
     const out = host.splitParent(parent, asked, parts, reason)
-    if (!out.ok) { host.releaseSplit(parent); return { ok: false, code: out.code, error: `${out.error}; the request was accepted as one ticket (${parent}) instead`, ticket_id: parent } }
+    if (!out.ok) {
+      if (out.code === 'split-cleanup') return { ...out, ticket_id: parent }
+      host.releaseSplit(parent)
+      return { ok: false, code: out.code, error: `${out.error}; the request was accepted as one ticket (${parent}) instead`, ticket_id: parent }
+    }
     // Ticket eabe1586: a part named to an excluded member is reported, as accept reports it; that part goes to another member.
     const refused = out.refused.map(r => ({ part: r.part, code: 'excluded', error: `${names[r.part - 1] ?? r.member} is excluded from part ${String(r.part)}: the owner took this work off it on a credential-access card; it goes to another member` }))
     return { ok: true, trigger_id: triggerId, ticket_id: parent, parts: out.children, ...(refused.length > 0 ? { member_refused: refused } : {}) }
@@ -267,20 +273,30 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       ticket_id: { type: 'string' },
       trigger_id: { type: 'string' },
       question: { type: 'string', description: 'For attention: the stored question, copied exactly.' },
+      deliverable: { type: 'object', additionalProperties: true, description: 'For result with an explicit successful split-root ticket_id only: {result,to}, integrate current accepted conflicting declarations. Router submission is not executor attribution; mixed-member projection waits for R5.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent reply', value) },
     presentCall: args => ({ card: 'generic', title: `superagent reply (${String(args.purpose)})`, kind: 'other', rawInput: args }),
-    execute: async (args: { purpose: string; text: string; ticket_id?: string; trigger_id?: string; question?: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { purpose: string; text: string; ticket_id?: string; trigger_id?: string; question?: string; deliverable?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       if (!['answer', 'result', 'attention'].includes(args.purpose)) return { ok: false, code: 'purpose', error: 'purpose must be answer, result or attention' }
       const text = str(args.text)
       if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
+      if (args.deliverable !== undefined) {
+        if (args.purpose !== 'result' || str(args.ticket_id) === undefined || args.trigger_id !== undefined || args.question !== undefined) return { ok: false, code: 'integration-arguments', error: 'integration needs result and an explicit root ticket_id only' }
+        return json(h.integrateDeliveryResult(String(exec.agent!.id), args.ticket_id!, args.deliverable, text)) as Record<string, JsonValue>
+      }
       // An attention reply is the person's only sight of the member's question: carry it verbatim (router acceptance RJ8).
       const question = str(args.question)
       const sent = args.purpose === 'attention' && question !== undefined ? attentionText(text, question) : text
       const request = { purpose: args.purpose as 'answer' | 'result' | 'attention', text: sent, ...(str(args.ticket_id) !== undefined ? { ticketId: str(args.ticket_id)! } : {}), ...(str(args.trigger_id) !== undefined ? { triggerId: str(args.trigger_id)! } : {}), ...(str(args.question) !== undefined ? { question: str(args.question)! } : {}) } as ReplyRequest
-      try { const reply = h.engine.reply(request); return { ok: true, reply: json(reply) } } catch (error) { return refusal(h, error, { ...(str(args.trigger_id) !== undefined ? { trigger: str(args.trigger_id)! } : {}), ...(str(args.ticket_id) !== undefined ? { ticket: str(args.ticket_id)! } : {}) }) }
+      try {
+        const reply = h.engine.reply(request)
+        h.pass()
+        const status = h.store.messages.get(reply.id)?.status ?? reply.status
+        return { ok: true, reply: json({ ...reply, status }) }
+      } catch (error) { return refusal(h, error, { ...(str(args.trigger_id) !== undefined ? { trigger: str(args.trigger_id)! } : {}), ...(str(args.ticket_id) !== undefined ? { ticket: str(args.ticket_id)! } : {}) }) }
     },
   }))
 
@@ -322,6 +338,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       ticket_id: { type: 'string', required: true, description: 'The ticket this report is about: the id on its assignment card.' },
       state: { type: 'string', required: true, description: 'progress | waiting | ready | blocked | failed | dropped' },
       summary: { type: 'string', required: true, description: 'What changed, with evidence; links for results.' },
+      deliverable: { type: 'object', properties: { result: { type: 'string', required: true }, to: { type: 'string', required: true } }, additionalProperties: false, description: 'Only with ready: a usable final result handed to the owner/business recipient; {result: path or file number, to: recipient}. Omit on pickup/transfer/review/intermediate reports.' },
       peer_channel: { type: 'object', additionalProperties: true, description: 'Request seven days of messaging to one teammate on this held ticket. Summary is the reason. Leave custom decision fields empty.' },
       question: { type: 'string', description: 'One concrete question for the ticket owner; empty to keep, "null" to clear. A question needs options and recommended.' },
       options: { type: 'array', items: { type: 'string' }, description: 'With a question: the 2 to 6 choices the owner decides between.' },
@@ -337,7 +354,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('ticket report', value) },
     presentCall: args => ({ card: 'generic', title: `ticket report: ${String(args.state)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; state: string; summary: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; state: string; summary: string; deliverable?: unknown; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
@@ -348,7 +365,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
       if (args.peer_channel !== undefined) {
         if (typeof args.peer_channel?.to !== 'string' || args.question !== undefined || args.options !== undefined || args.level !== undefined ||
-          args.inputs !== undefined || args.files !== undefined || args.file_to !== undefined || args.delivery_key !== undefined || args.recommended !== undefined || args.pull_request !== undefined) return { ok: false, code: 'peer-channel-arguments' }
+          args.inputs !== undefined || args.files !== undefined || args.file_to !== undefined || args.delivery_key !== undefined || args.recommended !== undefined || args.pull_request !== undefined || args.deliverable !== undefined) return { ok: false, code: 'peer-channel-arguments' }
         return json(await h.proposePeerChannel(me, ticketId, args.peer_channel.to, said)) as Record<string, JsonValue>
       }
       const ygl = Array.isArray(args.ygl) ? args.ygl.map(id => String(id).trim()).filter(id => id !== '') : []
@@ -374,7 +391,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (wantFiles && serving) return { ok: false, code: 'files', error: 'files on a question go only to a team on this host' }
       const staged = wantFiles ? h.stageCardFiles(me, args.files) : { ok: true as const, files: [] }
       if (!staged.ok) return json(staged) as Record<string, JsonValue>
-      const report = { state: args.state as 'progress', summary, ...(question !== undefined ? { question } : {}), ...(str(args.answers) !== undefined ? { answers: str(args.answers)! } : {}) }
+      const report = { state: args.state as 'progress', summary, ...(args.deliverable !== undefined ? { deliverable: args.deliverable } : {}), ...(question !== undefined ? { question } : {}), ...(str(args.answers) !== undefined ? { answers: str(args.answers)! } : {}) }
       // PR-C2: a session serving another host's team reports there, signed by this host's key.
       const out = serving ? await h.forwardReport(me, { ...report, ...(decision !== undefined ? { options: decision.options, recommended: decision.recommended, level: decision.level, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) } : {}), ticket_id: ticketId, ...(str(args.pull_request) !== undefined ? { pull_request: str(args.pull_request)! } : {}) }) : h.report(me, { ...report, ...(decision !== undefined ? { decision: { ...decision, ...(staged.files.length > 0 ? { files: staged.files } : {}) } } : {}) }, ticketId, str(args.pull_request))
       return json(out) as Record<string, JsonValue>
@@ -701,11 +718,11 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Design outbound-requests O3: an approver the owner named decides outbound cards it did not raise, with a reason.
   ctx.tools.register(defineTool({
     name: 'a2a_decision_decide',
-    description: 'Named approvers decide outbound cards as before. Team observers may decide an eligible local card using its generation from a2a_ticket_read kind=cards. Give one existing option and a reason.',
+    description: 'Named approvers decide outbound cards as before. With owner-enabled observerDecides they may also decide eligible observer-proposed cards, never their own. Team observers keep their other eligible local cards. Read kind=cards for the exact generation; give one existing option and a reason.',
     parameters: {
       card_id: { type: 'string', required: true, description: 'The card id, or the grant id when revoking.' },
       revoke_grant: { type: 'boolean', description: 'Observer only. Revoke the named team message grant.' },
-      generation: { type: 'string', description: 'Exact version from kind=cards for an observer decision.' },
+      generation: { type: 'string', description: 'Exact generation from kind=cards for a delegated local decision.' },
       option: { type: 'string', required: true, description: 'One of the card’s options. For revoke_grant, use revoke.' },
       reason: { type: 'string', required: true, description: 'Why, in a sentence or two; it is recorded with the decision.' },
     },
@@ -730,7 +747,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // acts on tickets through this (owner 2026-11-10: a scheduled turn reads where things stand before it acts).
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_read',
-    description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: the outbound cards waiting for a decision, with their ids. It changes nothing.',
+    description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.',
     parameters: {
       kind: { type: 'string', required: true, description: 'mine | ticket | team | decisions | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session.' },
@@ -769,7 +786,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       }
       // Design outbound-requests O3: an approver finds the waiting outbound cards here (live check: a member approver could not list them).
       if (args.kind === 'outbound') {
-        if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'kind outbound is for the approvers the owner named in the team settings' }
+        if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id); kind outbound is for that list' }
         return { ok: true, cards: json(h.decisionCards().filter(card => card.source === 'outbound').map(card => ({ id: card.id, question: card.question, ...(card.reason !== undefined ? { reason: card.reason } : {}), by: card.by, at: card.at, options: card.options }))) }
       }
       if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, health, library, templates and interventions are for observers; a member reads kind mine or ticket' }

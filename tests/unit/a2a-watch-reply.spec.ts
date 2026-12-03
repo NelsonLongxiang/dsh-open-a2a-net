@@ -310,3 +310,16 @@ describe('plan P · pages for rows or a loss, and one heartbeat an hour with the
     expect(pages(f).filter(p => p.heartbeat)).toEqual([expect.objectContaining({ rounds: 1, rows: 2 })])
   })
 })
+
+describe('delivery artifacts in ending receipt envelope', () => {
+  it('carries full delivery identifiers together with split parts only on a formal result receipt', async () => {
+    const f = fake(cli()), artifacts = [{ kind: 'deliverable', id: 'full-final-ticket-number' }]
+    await sendReply(f.ctx, f.commands, message(), at(T0), { artifacts, tickets: [{ id: 'part' }] })
+    const receipt = f.runs.find(args => args[1] === 'receipt')!
+    expect(JSON.parse(receipt[receipt.indexOf('--artifacts') + 1]!)).toEqual(artifacts)
+    expect(JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!)).toEqual([{ id: 'part' }])
+    const held = fake(cli())
+    await sendReply(held.ctx, held.commands, message(), at(T0), { artifacts, holdReceipt: true })
+    expect(held.runs.some(args => args.includes('--artifacts'))).toBe(false)
+  })
+})

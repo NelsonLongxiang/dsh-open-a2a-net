@@ -35,6 +35,7 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'mcp-no-seat') return team + t('team.healthMcpNoSeat', { server: row.title ?? '' })
   if (row.code === 'mcp-token-unavailable') return team + t('team.healthMcpUnavailable', { server: row.title ?? '' })
   if (row.code === 'extra-tool-unresolved') {
+    if (row.reason === 'tool-registry-unavailable') return team + t('team.healthExtraToolRegistryUnavailable', { tool: row.title ?? '', detail: row.detail ?? '' })
     if (row.reason === 'mcp-server-unregistered') return team + t('team.healthExtraToolMissingServer', { server: row.title ?? '', detail: row.detail ?? '' })
     if (row.reason === 'team-mcp-server-missing') return team + t('team.healthExtraToolMissingTeamServer', { server: (row.title ?? '').replace(/^team:/, ''), detail: row.detail ?? '' })
     if (row.reason === 'not-in-session-scope') return team + t('team.healthExtraToolScope', { tool: row.title ?? '', detail: row.detail ?? '' })
@@ -43,6 +44,7 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
     return team + t('team.healthExtraToolNotRegistered', { tool: row.title ?? '', detail: row.detail ?? '' })
   }
   if (row.code === 'member-not-loaded') return team + t('team.healthMember', { session: who })
+  if (row.code === 'reply-undelivered') return team + t('team.healthReplyUndelivered', { session: cleanName(row.name) ?? (row.session?.startsWith('session-') ? row.session.slice(8, 16) : row.session ?? ''), count: String(row.count ?? 1) })
   if (row.code === 'ticket-quiet') return team + t('team.healthQuiet', { title: row.title ?? row.ticketId ?? '', minutes: String(row.minutes ?? 0) })
   if (row.code === 'tickets-queued') {
     const session = who, repo = row.repo ?? ''

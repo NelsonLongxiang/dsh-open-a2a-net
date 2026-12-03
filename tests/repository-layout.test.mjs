@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, symlinkSync, renameSync, lstatSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, symlinkSync, renameSync, lstatSync, openSync, closeSync, ftruncateSync } from 'node:fs'
 import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
@@ -165,7 +165,12 @@ test('separate git directory pointer is not mistaken for a registered linked wor
 test('linked worktree also accepts a Git-readable relative gitdir pointer', t => {
   const { linked } = worktreeFixture(t)
   const admin = git(linked, 'rev-parse', '--absolute-git-dir').trim()
-  writeFileSync(join(linked, '.git'), 'gitdir: ' + relative(linked, admin) + '\n')
+  const pointer = 'gitdir: ' + relative(linked, admin) + '\n'
+  // Git for Windows marks this existing pointer hidden: the default 'w' open is refused (EPERM), so rewrite it in place.
+  const fd = openSync(join(linked, '.git'), 'r+')
+  try { writeFileSync(fd, pointer); ftruncateSync(fd, Buffer.byteLength(pointer)) } finally { closeSync(fd) }
+  assert.equal(readFileSync(join(linked, '.git'), 'utf8'), pointer)
+  assert.equal(git(linked, 'rev-parse', '--absolute-git-dir').trim(), admin)
   assert.deepEqual(checkRepositoryLayout(linked).findings, [])
 })
 
