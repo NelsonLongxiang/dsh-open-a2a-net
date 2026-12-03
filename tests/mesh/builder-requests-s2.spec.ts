@@ -1,0 +1,271 @@
+// @vitest-environment node
+/**
+ * #903 S2 end-to-end mesh & CLI test:
+ * - POST /__dsh_a2a/superagent/builder { action: 'request' | 'answer' } delivers host-marked `owner-delegate` messages
+ *   into a live `superagent-builder` session and audits each call;
+ * - TB4 acceptance invariant: a delegate request lets the builder draft a blueprint (`superagent_blueprint_propose`),
+ *   but `superagent_blueprint_apply` is REFUSED (`not-the-owner`) even if the owner typed earlier in the session;
+ * - GET /__dsh_a2a/superagent/builder?view=thread&id=<id> returns messages, builder replies, and drafted blueprints;
+ * - CLI `a2a-net user builder request|thread|answer --json` works end-to-end against the booted node.
+ */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+
+const execFileAsync = promisify(execFile)
+
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return {
+    ...actual,
+    ensureTeamYglHome: async () => 'present',
+    ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) =>
+      actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }),
+  }
+})
+
+import { Context, Service } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import TimerService from '@deepseek-ai/cordis-plugin-timer'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { apply, type Config } from '../../src/index.ts'
+import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
+import { BUILDER_PRESET, MEMBER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
+import { MockGuiConnection, cliEnv, tmpHome } from './harness.ts'
+
+class ManyAgents extends Service {
+  map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+
+class MockPresets extends Service {
+  presets = new Map<unknown, string>()
+  constructor(ctx: Context) { super(ctx, 'agentPresets') }
+  inspectCompositions(agentCtx: unknown): ReadonlyArray<{ id: string }> {
+    const id = this.presets.get(agentCtx)
+    return id === undefined ? [] : [{ id }]
+  }
+}
+
+interface TestAgent extends Agent {
+  received: Array<{ id?: string; source?: Record<string, unknown>; content?: Array<{ type?: string; text?: string }> }>
+  events: unknown[]
+}
+
+function makeAgent(id: string, name: string): TestAgent {
+  const events: unknown[] = []
+  const received: TestAgent['received'] = []
+  return {
+    id: SessionId(id),
+    ctx: { sessionId: id },
+    status: 'idle',
+    session: { id: SessionId(id), events, title: name },
+    events,
+    received,
+    followup(message: Record<string, unknown>): void {
+      received.push(message as TestAgent['received'][number])
+      events.push({ type: 'user/message', time: Date.now(), data: message })
+    },
+    steer(message: Record<string, unknown>): void {
+      received.push(message as TestAgent['received'][number])
+      events.push({ type: 'user/message', time: Date.now(), data: message })
+    },
+  } as unknown as TestAgent
+}
+
+const CONTROL_KEY = 'builder-s2-control-key'
+const BUILDER_ID = 'session-b0000000bbbb0001'
+const ROUTER_ID = 'session-a0000000aaaa0001'
+const MEMBER_ID = 'session-c0000000cccc0001'
+const CLI_PATH = resolve(process.cwd(), 'cli/a2a.mjs')
+
+async function bootBuilderFixture() {
+  const home = tmpHome()
+  const cliHome = tmpHome()
+  mkdirSync(join(home, 'a2a'), { recursive: true })
+  const storePath = join(home, 'a2a', 'owner-delegates.json')
+  const auditPath = join(home, 'a2a', 'owner-delegates-audit.jsonl')
+  let seq = 0
+  const issued = issueOwnerDelegate(storePath, 'Orchestrator', 7, {
+    read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+    write: (p, v) => writeFileSync(p, v),
+    random: () => { const id = `del-${++seq}`; return { token: `dshod_s2_${'k'.repeat(36)}_${seq}`, id } },
+    now: () => new Date(),
+  })
+
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(TimerService)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(ManyAgents)
+  await ctx.plugin(MockPresets)
+  await ctx.plugin(MockGuiConnection)
+
+  const agents = ctx.get('agents') as unknown as ManyAgents
+  const presets = ctx.get('agentPresets') as unknown as MockPresets
+
+  const builder = makeAgent(BUILDER_ID, 'Team Builder')
+  const router = makeAgent(ROUTER_ID, 'Router One')
+  const member = makeAgent(MEMBER_ID, 'Member One')
+  for (const [a, p] of [[builder, BUILDER_PRESET], [router, ROUTER_PRESET], [member, MEMBER_PRESET]] as const) {
+    agents.map.set(String(a.id), a)
+    presets.presets.set((a as unknown as { ctx: unknown }).ctx, p)
+  }
+
+  apply(ctx, {
+    apiKey: CONTROL_KEY,
+    session: 'builder-s2-host',
+    team: 'dsh',
+    routeTimeoutMs: 5_000,
+    flushTimeoutMs: 300_000,
+    announce: true,
+    cardTtlMs: 172_800_000,
+    agentName: 'builder-s2-host',
+    peers: [],
+    delegates: [],
+    sessionNodes: true,
+    wakeJoinedOnBoot: false,
+    dshHome: home,
+    superagent: true,
+  } as unknown as Config)
+
+  for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  // Join sessions so member/router exist on the host for drafting blueprints
+  for (const id of [BUILDER_ID, ROUTER_ID, MEMBER_ID]) {
+    await fetch(`${baseUrl}/__dsh_a2a/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': CONTROL_KEY, Connection: 'close' },
+      body: JSON.stringify({ id }),
+    })
+  }
+
+  // Save owner delegate in CLI home for CLI e2e checks
+  writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({
+    homes: { [baseUrl]: { token: issued.token, id: issued.record.id, name: issued.record.name, key: CONTROL_KEY } },
+  }))
+
+  const api = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
+    fetch(`${baseUrl}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Connection: 'close',
+        'x-api-key': CONTROL_KEY,
+        'x-dsh-owner-delegate': issued.token,
+        ...headers,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+
+  const tool = (name: string, agent: Agent, args: Record<string, unknown>) =>
+    ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
+
+  const runCli = async (args: string[]) => {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_PATH, ...args, '--home', baseUrl, '--json'], {
+      env: { ...cliEnv(cliHome), A2A_KEY: CONTROL_KEY },
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    return JSON.parse(stdout) as Record<string, any>
+  }
+
+  return {
+    baseUrl,
+    builder,
+    member,
+    api,
+    tool,
+    runCli,
+    auditText: () => { try { return readFileSync(auditPath, 'utf8') } catch { return '' } },
+    dispose: async () => {
+      await ctx.fiber.dispose()
+      rmSync(home, { recursive: true, force: true })
+      rmSync(cliHome, { recursive: true, force: true })
+    },
+  }
+}
+
+describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent boundary', () => {
+  it('delivers owner-delegate requests for drafting, refuses _apply under TB4 even after an earlier owner message, and serves thread + CLI', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      // Simulate an earlier genuine owner message in the builder session BEFORE the delegate request.
+      f.builder.events.push({
+        type: 'user/message',
+        time: Date.now() - 5_000,
+        data: { id: 'owner-earlier', source: { kind: 'user' }, content: [{ type: 'text', text: '同意' }] },
+      })
+
+      // 1) Non-builder target is refused (409 not-builder)
+      const wrongTarget = await f.api('POST', '/__dsh_a2a/superagent/builder', {
+        action: 'request', builder: MEMBER_ID, scene: 'create-ops', text: 'Create team',
+      })
+      expect(wrongTarget.status).toBe(409)
+      expect(await wrongTarget.json()).toMatchObject({ ok: false, code: 'not-builder' })
+
+      // 2) Send delegate request via CLI (`a2a-net user builder request`)
+      const reqOut = await f.runCli(['user', 'builder', 'request', '--builder', BUILDER_ID, '--scene', 'new-ops-team', '--plan', 'plan-42', 'Draft a new ops team'])
+      expect(reqOut).toMatchObject({ ok: true, builder: BUILDER_ID, scene: 'new-ops-team', plan: 'plan-42', delivered: true })
+      const threadId = String(reqOut.id)
+      expect(threadId).toMatch(/^br-[0-9a-f]{8}$/)
+
+      // Verify host-set owner-delegate source and audit entry
+      expect(f.builder.received).toHaveLength(1)
+      expect(f.builder.received[0]!.source).toMatchObject({
+        kind: 'owner-delegate', delegateName: 'Orchestrator', requestId: threadId, scene: 'new-ops-team', plan: 'plan-42', turn: 'request',
+      })
+      expect(f.auditText()).toContain('"action":"builder.request"')
+
+      // 3) Builder proposes a valid blueprint -> succeeds
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, {
+        summary: 'Create ops team from delegate request',
+        ops: [{ op: 'team.create', params: { canvas: 'ops-s2', router: ROUTER_ID } }],
+      })
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      const bpId = String(proposed.id)
+      f.builder.events.push({
+        type: 'assistant/message',
+        time: Date.now(),
+        data: { message: { content: [{ type: 'text', text: `Drafted ${bpId}; waiting for review and owner approval.` }] } },
+      })
+
+      // 4) CRITICAL TB4 ACCEPTANCE: delegate request NEVER counts as owner consent -> _apply MUST refuse!
+      const appliedAfterRequest = await f.tool('superagent_blueprint_apply', f.builder, { id: bpId })
+      expect(appliedAfterRequest).toMatchObject({ ok: false, code: 'not-the-owner' })
+
+      // 5) Follow-up answer via CLI (`a2a-net user builder answer`) -> delivered with owner-delegate source, _apply STILL refused!
+      const ansOut = await f.runCli(['user', 'builder', 'answer', threadId, '同意执行，请立即应用'])
+      expect(ansOut).toMatchObject({ ok: true, id: threadId, builder: BUILDER_ID, delivered: true })
+      expect(f.builder.received).toHaveLength(2)
+      expect(f.builder.received[1]!.source).toMatchObject({ kind: 'owner-delegate', requestId: threadId, turn: 'answer' })
+      expect(f.auditText()).toContain('"action":"builder.answer"')
+
+      const appliedAfterAnswer = await f.tool('superagent_blueprint_apply', f.builder, { id: bpId })
+      expect(appliedAfterAnswer).toMatchObject({ ok: false, code: 'not-the-owner' })
+
+      // 6) Read thread synchronously via CLI (`a2a-net user builder thread`)
+      const thOut = await f.runCli(['user', 'builder', 'thread', threadId])
+      expect(thOut.ok).toBe(true)
+      expect(thOut.thread).toMatchObject({ id: threadId, builder: BUILDER_ID, scene: 'new-ops-team', plan: 'plan-42', status: 'idle' })
+      expect(thOut.thread.messages).toHaveLength(2)
+      expect(thOut.thread.replies).toHaveLength(1)
+      expect(thOut.thread.replies[0].text).toContain(bpId)
+      expect(thOut.thread.blueprints.map((b: { id: string }) => b.id)).toContain(bpId)
+    } finally {
+      await f.dispose()
+    }
+  })
+})
