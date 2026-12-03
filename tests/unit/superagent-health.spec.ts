@@ -168,7 +168,7 @@ describe('queued tickets (field report 2026-11-19: eleven queued for days beside
     await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(first) })
     const second = m.open()
     m.h.executor.setMember(second, 'session-a')
-    expect(m.h.queueOf(second)).toEqual({ reason: 'member-busy', member: 'session-a', since: expect.any(String) })
+    expect(m.h.queueOf(second)).toEqual({ reason: 'member-busy', member: 'session-a', since: expect.any(String), priority: 'normal' })
     expect(m.h.queueOf(first)).toBeUndefined()
     expect((m.h.state().executor as { queued: unknown[] }).queued).toEqual([expect.objectContaining({ ticketId: second, reason: 'member-busy', member: 'session-a', since: expect.any(String) })])
     const { registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
@@ -176,7 +176,7 @@ describe('queued tickets (field report 2026-11-19: eleven queued for days beside
     registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (m.h.roleOf(id) !== undefined ? m.h : undefined))
     const asRouter = { agent: { id: 'session-r' }, signal: new AbortController().signal }
     const one = await registered.get('superagent_read')!.execute({ kind: 'ticket', ticket_id: second }, asRouter)
-    expect(one.queue).toEqual({ reason: 'member-busy', member: 'session-a', since: expect.any(String) })
+    expect(one.queue).toEqual({ reason: 'member-busy', member: 'session-a', since: expect.any(String), priority: 'normal' })
     const all = await registered.get('superagent_read')!.execute({ kind: 'tickets' }, asRouter)
     expect(all.tickets.find((t: { id: string }) => t.id === second).queue).toMatchObject({ reason: 'member-busy' })
     expect(all.tickets.find((t: { id: string }) => t.id === first).queue).toBeNull()

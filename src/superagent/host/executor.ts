@@ -121,6 +121,54 @@ export function transientError(error: unknown): boolean {
 
 /** How many tickets' last members the executor keeps (market N1c: who did an ended ticket's work). */
 const LAST_MEMBERS_CAP = 500
+/** #965: bounded consecutive priority launches before one waiting normal ticket takes the next slot (anti-starvation). */
+export const PRIORITY_QUOTA = 3
+/** #965: how many scheduling audit entries persist in executor.json (newest kept). */
+const SCHEDULING_AUDIT_CAP = 500
+
+/** #965: explicit two-tier queue priority for pending tickets (stable FIFO within each tier). */
+export type TicketPriority = 'normal' | 'priority'
+
+/** #965: persisted scheduling priority state for an open ticket. */
+export interface TicketPriorityState {
+  readonly priority: TicketPriority
+  readonly reason: string
+  readonly by: string
+  readonly at: string
+  readonly approval?: string
+}
+
+/** #965: persisted auditable record of a pre-dispatch priority or seat-designation change. */
+export interface SchedulingAuditEntry {
+  readonly id: string
+  readonly ticketId: string
+  readonly at: string
+  readonly actor: string
+  readonly reason: string
+  readonly approval?: string
+  readonly before: { readonly priority: TicketPriority; readonly member?: string }
+  readonly after: { readonly priority: TicketPriority; readonly member?: string }
+}
+
+/** #965: input to an atomic, idempotent pre-dispatch scheduling update. */
+export interface ApplySchedulingInput {
+  readonly ticketId: string
+  readonly priority?: TicketPriority
+  /** `string`: designate that seat; `null`: clear seat designation; `undefined`: leave unchanged. */
+  readonly member?: string | null
+  readonly reason: string
+  readonly actor: string
+  readonly approval?: string
+  readonly at: string
+}
+
+/** #965: result of an atomic pre-dispatch scheduling update. */
+export interface ApplySchedulingResult {
+  readonly changed: boolean
+  readonly before: { readonly priority: TicketPriority; readonly member?: string }
+  readonly after: { readonly priority: TicketPriority; readonly member?: string }
+  readonly audit?: SchedulingAuditEntry
+}
 
 export class MemberExecutor implements Executor {
   private bindings: Binding[]
@@ -147,6 +195,12 @@ export class MemberExecutor implements Executor {
   private assignmentWorkspaces: Record<string, string>
   /** The member a ticket stays with. `named`: the router chose it, so the ticket waits for it (design D5); otherwise it is where the ticket last ran (D7). */
   private ticketMembers: Record<string, { member: string; named: boolean }>
+  /** #965: explicit scheduling priority per open ticket (absent means `normal`). */
+  private ticketPriorities: Record<string, TicketPriorityState>
+  /** #965: persisted audit trail of scheduling priority and seat-designation changes. */
+  private schedulingAudit: SchedulingAuditEntry[]
+  /** #965: consecutive `priority` launches while a `normal` ticket was waiting; bounds priority burst to PRIORITY_QUOTA. */
+  private priorityStreak: number
   /**
    * market N1c: the member each ticket last ran on, kept after the ticket ends (ticketMembers is not), so the ending
    * receipt can name who did the work. Pruned to tickets the store still keeps, newest LAST_MEMBERS_CAP.
@@ -199,6 +253,9 @@ export class MemberExecutor implements Executor {
     this.ticketRepos = stored.repos
     this.assignmentWorkspaces = stored.workspaces ?? {}
     this.ticketMembers = stored.ticketMembers ?? {}
+    this.ticketPriorities = stored.ticketPriorities ?? {}
+    this.schedulingAudit = stored.schedulingAudit ?? []
+    this.priorityStreak = stored.priorityStreak ?? 0
     this.lastMembers = stored.lastMembers ?? {}
     this.prepared = stored.prepared ?? {}
     this.noteRecords = stored.noteRecords ?? {}
@@ -236,14 +293,33 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-      return { workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos, ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}), lastMembers, ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}), ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}) }
+      const ticketPriorities = Object.fromEntries(
+        Object.entries(raw.ticketPriorities ?? {}).filter((entry): entry is [string, TicketPriorityState] => {
+          const v = entry[1] as Partial<TicketPriorityState> | null | undefined
+          return v !== null && typeof v === 'object' && (v.priority === 'normal' || v.priority === 'priority') && typeof v.reason === 'string' && typeof v.by === 'string' && typeof v.at === 'string'
+        }),
+      )
+      const schedulingAudit = Array.isArray(raw.schedulingAudit)
+        ? raw.schedulingAudit.filter((row): row is SchedulingAuditEntry => {
+          const v = row as Partial<SchedulingAuditEntry> | null | undefined
+          return v !== null && typeof v === 'object' && typeof v.id === 'string' && typeof v.ticketId === 'string' && typeof v.at === 'string' && typeof v.actor === 'string' && typeof v.reason === 'string' && v.before !== undefined && v.after !== undefined
+        })
+        : []
+      const priorityStreak = typeof raw.priorityStreak === 'number' && Number.isInteger(raw.priorityStreak) && raw.priorityStreak >= 0 ? raw.priorityStreak : 0
+      return {
+        workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos,
+        ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}),
+        ticketPriorities, schedulingAudit, priorityStreak, lastMembers,
+        ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}),
+        ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}),
+      }
     } catch { return { bindings: [], parked: [], repos: {} } }
   }
   private save(): void {
@@ -252,12 +328,14 @@ export class MemberExecutor implements Executor {
     // An ended ticket's repository is no longer needed.
     this.ticketRepos = Object.fromEntries(Object.entries(this.ticketRepos).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     this.ticketMembers = Object.fromEntries(Object.entries(this.ticketMembers).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
+    this.ticketPriorities = Object.fromEntries(Object.entries(this.ticketPriorities).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
+    this.schedulingAudit = this.schedulingAudit.slice(-SCHEDULING_AUDIT_CAP)
     this.prepared = Object.fromEntries(Object.entries(this.prepared).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended })) as Record<string, true>
     this.lastMembers = Object.fromEntries(Object.entries(this.lastMembers).filter(([id]) => this.d.ticket(id) !== undefined).slice(-LAST_MEMBERS_CAP))
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -334,16 +412,112 @@ export class MemberExecutor implements Executor {
 
   memberOfTicket(ticketId: string): { member: string; named: boolean } | undefined { return this.ticketMembers[ticketId] }
 
+  /** #965: current scheduling priority of a ticket (`normal` when unset). */
+  priorityOf(ticketId: string): TicketPriority { return this.ticketPriorities[ticketId]?.priority ?? 'normal' }
+
+  /** #965: persisted priority state (including reason, actor, timestamp and optional approval). */
+  priorityStateOf(ticketId: string): TicketPriorityState | undefined { return this.ticketPriorities[ticketId] }
+
+  /** #965: all open ticket priority records, for host state projection. */
+  priorities(): Readonly<Record<string, TicketPriorityState>> { return { ...this.ticketPriorities } }
+
+  /** #965: persisted scheduling audit trail (newest last), optionally filtered to one ticket. */
+  schedulingAuditList(ticketId?: string): readonly SchedulingAuditEntry[] {
+    return ticketId === undefined ? [...this.schedulingAudit] : this.schedulingAudit.filter(row => row.ticketId === ticketId)
+  }
+
   /**
-   * Why each waiting Assignment has not launched, oldest first (field report 2026-11-19: eleven tickets sat queued for days
-   * beside four idle members, and nobody could see what they waited for). `launching` means a member is free for it and no
-   * delivery to it has been refused yet; `delivery-refused` means one was (#744 review R1), with the member last tried.
+   * #965: atomically and idempotently apply a pre-dispatch priority and/or named-seat decision, persisting both the new
+   * state and an auditable before/after record before triggering launch. A no-op repeats nothing.
+   */
+  applyScheduling(input: ApplySchedulingInput): ApplySchedulingResult {
+    const beforePriority = this.priorityOf(input.ticketId)
+    const existingMember = this.ticketMembers[input.ticketId]
+    const beforeMember = existingMember?.named === true ? existingMember.member : undefined
+    const before = { priority: beforePriority, ...(beforeMember !== undefined ? { member: beforeMember } : {}) }
+    const nextPriority = input.priority ?? beforePriority
+    const nextMember = input.member === undefined ? beforeMember : input.member === null ? undefined : input.member
+    const after = { priority: nextPriority, ...(nextMember !== undefined ? { member: nextMember } : {}) }
+    if (nextPriority === beforePriority && nextMember === beforeMember) {
+      return { changed: false, before, after }
+    }
+    const prevPriorityState = this.ticketPriorities[input.ticketId]
+    const prevMemberState = existingMember === undefined ? undefined : { ...existingMember }
+    const audit: SchedulingAuditEntry = {
+      id: `sched-${randomBytes(6).toString('hex')}`,
+      ticketId: input.ticketId,
+      at: input.at,
+      actor: input.actor,
+      reason: input.reason,
+      ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
+      before,
+      after,
+    }
+    if (input.priority !== undefined || prevPriorityState !== undefined) {
+      this.ticketPriorities[input.ticketId] = {
+        priority: nextPriority,
+        reason: input.reason,
+        by: input.actor,
+        at: input.at,
+        ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
+      }
+    }
+    if (input.member === null) {
+      if (existingMember?.named === true) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
+    } else if (typeof input.member === 'string') {
+      this.ticketMembers[input.ticketId] = { member: input.member, named: true }
+    }
+    this.schedulingAudit.push(audit)
+    try {
+      this.save()
+    } catch (error) {
+      this.schedulingAudit.pop()
+      if (prevPriorityState === undefined) Reflect.deleteProperty(this.ticketPriorities, input.ticketId)
+      else this.ticketPriorities[input.ticketId] = prevPriorityState
+      if (prevMemberState === undefined) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
+      else this.ticketMembers[input.ticketId] = prevMemberState
+      throw error
+    }
+    queueMicrotask(() => this.launch())
+    return { changed: true, before, after, audit }
+  }
+
+  /**
+   * #965: effective launch order over waiting assignments.
+   * Priority tickets precede normal tickets with stable FIFO within each tier; after PRIORITY_QUOTA consecutive priority
+   * launches while normal tickets waited, the oldest waiting normal ticket is placed first to prevent starvation.
+   */
+  private orderedWaiting(): { ticketId: string; assignmentId: string }[] {
+    const priorityItems: { ticketId: string; assignmentId: string }[] = []
+    const normalItems: { ticketId: string; assignmentId: string }[] = []
+    for (const item of this.waiting) {
+      if (this.priorityOf(item.ticketId) === 'priority') priorityItems.push(item)
+      else normalItems.push(item)
+    }
+    if (priorityItems.length > 0 && normalItems.length > 0 && this.priorityStreak >= PRIORITY_QUOTA) {
+      return [normalItems[0]!, ...priorityItems, ...normalItems.slice(1)]
+    }
+    return [...priorityItems, ...normalItems]
+  }
+
+  /**
+   * Why each waiting Assignment has not launched, in effective launch order (field report 2026-11-19: eleven tickets sat
+   * queued for days beside four idle members, and nobody could see what they waited for). `launching` means a member is
+   * free for it and no delivery to it has been refused yet; `delivery-refused` means one was (#744 review R1), with the
+   * member last tried.
    */
   queued(): QueuedAssignment[] {
     const members = this.d.members()
     const cap = this.d.maxConcurrent?.() ?? 0
-    return this.waiting.map(({ ticketId, assignmentId }): QueuedAssignment => {
-      const base = { ticketId, assignmentId }
+    return this.orderedWaiting().map(({ ticketId, assignmentId }): QueuedAssignment => {
+      const priority = this.priorityOf(ticketId)
+      const pState = this.ticketPriorities[ticketId]
+      const base = {
+        ticketId,
+        assignmentId,
+        priority,
+        ...(pState !== undefined ? { priorityReason: pState.reason, priorityBy: pState.by, priorityAt: pState.at, ...(pState.approval !== undefined ? { priorityApproval: pState.approval } : {}) } : {}),
+      }
       const free = (q: QueuedAssignment): QueuedAssignment => {
         const refused = this.refused.get(assignmentId)
         return refused === undefined ? q : { ...base, reason: 'delivery-refused', member: refused.member, refusedAt: refused.at, ...(q.repo !== undefined ? { repo: q.repo } : {}) }
@@ -397,8 +571,9 @@ export class MemberExecutor implements Executor {
   }
   /** How many tickets wait for a member ahead of this one; undefined when it is not waiting (superagent-market-progress-roster P1). */
   queueAhead(ticketId: string): number | undefined {
-    const at = this.waiting.findIndex(w => w.ticketId === ticketId)
-    return at < 0 ? undefined : new Set(this.waiting.slice(0, at).map(w => w.ticketId)).size
+    const ordered = this.orderedWaiting()
+    const at = ordered.findIndex(w => w.ticketId === ticketId)
+    return at < 0 ? undefined : new Set(ordered.slice(0, at).map(w => w.ticketId)).size
   }
   /** The member a ticket last ran on, also after it ended (market N1c). */
   lastMemberOf(ticketId: string): string | undefined { return this.lastMembers[ticketId] }
@@ -507,7 +682,7 @@ export class MemberExecutor implements Executor {
         this.deliver(ticket, assignment)
         progressed = true
       }
-      for (const next of [...this.waiting]) {
+      for (const next of this.orderedWaiting()) {
         const engine = this.d.engine()
         const ticket = this.d.ticket(next.ticketId)
         const assignment = ticket?.assignments.find(a => a.id === next.assignmentId)
@@ -566,8 +741,12 @@ export class MemberExecutor implements Executor {
           if (tried !== undefined) this.refused.set(assignment.id, { member: tried, at: new Date().toISOString() })
           continue
         }
+        const launchedPriority = this.priorityOf(ticket.id)
+        const normalWaiting = this.waiting.some(w => w !== next && this.priorityOf(w.ticketId) === 'normal')
         this.waiting = this.waiting.filter(w => w !== next)
         this.refused.delete(assignment.id)
+        if (launchedPriority === 'priority' && normalWaiting) this.priorityStreak += 1
+        else this.priorityStreak = 0
         if (bound === undefined) { this.captureWorkspace(assignment.id, member); bound = { member, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run }; this.bindings.push(bound) }
         if (this.ticketMembers[ticket.id] === undefined) this.ticketMembers[ticket.id] = { member, named: false }
         delete this.lastMembers[ticket.id]
@@ -585,6 +764,8 @@ export class MemberExecutor implements Executor {
         if (ended !== undefined && this.bindings.includes(bound)) this.memberIdle(member, ended.turn)
         if (preparing !== undefined) void this.prepareThenAssign(ticket.id, assignment.id, member, preparing)
         progressed = true
+        // Re-evaluate orderedWaiting() after each launch so bounded priority quota applies across simultaneous free slots.
+        break
       }
     }
   }
@@ -861,6 +1042,13 @@ export class MemberExecutor implements Executor {
 export interface QueuedAssignment {
   readonly ticketId: string
   readonly assignmentId: string
+  /** #965: effective scheduling priority of this queued ticket (`normal` or `priority`). */
+  readonly priority: TicketPriority
+  /** #965: persisted scheduling priority metadata when explicitly set or revoked. */
+  readonly priorityReason?: string
+  readonly priorityBy?: string
+  readonly priorityAt?: string
+  readonly priorityApproval?: string
   /** `all-excluded` (ticket 877ca64f): every member who could take it is one the owner took this work off; `member` names one. */
   readonly reason: 'launching' | 'paused' | 'delivery-refused' | 'member-busy' | 'member-absent' | 'no-repo-member' | 'repo-busy' | 'all-busy' | 'at-cap' | 'all-excluded'
   readonly member?: string
