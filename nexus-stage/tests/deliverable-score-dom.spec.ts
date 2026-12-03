@@ -4,7 +4,7 @@ import { createSuperagentPane, type SaState, type SaTicket } from '../src/wb-sup
 const ticket: SaTicket = { id: 'final-ticket', title: 'usable result', createdAt: '2026-11-25T00:00:00Z', updatedAt: '2026-11-25T00:00:00Z', mandate: { strength: 'explicit', scope: 'only this result', basis: { via: 'addressed' }, actor: { source: 'workbench', id: 'owner' } }, channels: [], assignments: [], inputs: [], stage: null, ended: { at: '2026-11-25T00:00:00Z', outcome: 'completed' } }
 const row = { deliverableId: ticket.id, displayId: 'Team-final-ti', ticketIds: [ticket.id], result: '<img src=x onerror=alert(1)>', to: 'owner', rework: 1, ownerScore: 3, ownerReason: 'original', scoredAt: '2026-11-24T00:00:00Z', window: { start: '2026-11-23T00:00:00Z', end: '2026-11-25T00:00:00Z' } }
 const state = (over: Partial<SaState> = {}): SaState => ({ settings: { canvas: 'team', router: 'router', members: ['member'], acceptMode: 'observe', paused: false, sources: { workbench: true, a2a: false }, remoteMembers: [] }, selectedTeam: '1234abcd', policyVersion: 'v', a2a: { enabled: false, address: null, health: {} }, executor: { bindings: [] }, threads: [], tickets: [ticket], deliverables: [row], deliverablesReady: true, ...over })
-afterEach(() => { document.body.replaceChildren(); localStorage.clear() })
+afterEach(() => { document.body.replaceChildren(); window.localStorage?.clear() })
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve() }
 describe('delivery owner scoring on the actual ticket card', () => {
   it('uses plain text, exact full id and captured team, with one in-flight score request', async () => {
