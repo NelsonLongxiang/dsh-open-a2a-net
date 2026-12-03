@@ -31,11 +31,27 @@ async function node(polls: Array<Record<string, unknown>>, start: Record<string,
   return { url: `http://127.0.0.1:${String((s.address() as { port: number }).port)}`, seen, close: () => new Promise<void>(resolve => s.close(() => resolve())) }
 }
 
-function run(home: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+type CliResult = { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean; executionError: string | null; stdout: string; stderr: string }
+
+function run(home: string, args: string[]): Promise<CliResult> {
   return new Promise(resolve => {
     execFile(process.execPath, [CLI, ...args], { env: cliEnv(home), timeout: 30_000 }, (error, stdout, stderr) => {
-      resolve({ code: error === null ? 0 : Number((error as { code?: unknown }).code ?? 1), stdout: String(stdout), stderr: String(stderr) })
+      const code = error?.code
+      const executionError = typeof code === 'string' ? code : null
+      // Only execFile's timeout kills this child, apart from its separately reported maxBuffer error.
+      resolve({ code: error === null ? 0 : typeof code === 'number' ? code : null,
+        signal: error?.signal ?? null, timedOut: error?.killed === true && executionError === null,
+        executionError, stdout, stderr })
     })
+  })
+}
+
+function expectExit(out: CliResult, code: number, fixture: string) {
+  const { stdout: _stdout, stderr, ...status } = out
+  // Use known fixture text only; never put raw child stdout/stderr or delegate secrets in diagnostics.
+  const markers = ['refused', 'expired', 'already wait', 'ABCD-EFGH'].filter(marker => stderr.includes(marker))
+  expect(status, JSON.stringify({ fixture, stderrBytes: Buffer.byteLength(stderr), markers })).toEqual({
+    code, signal: null, timedOut: false, executionError: null,
   })
 }
 
@@ -45,7 +61,7 @@ describe('#933 user pair', () => {
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-'))
     try {
       const out = await run(home, ['user', 'pair', '--home', n.url, '--name', 'laptop', '--days', '7', '--poll-ms', '200'])
-      expect(out.code).toBe(0)
+      expectExit(out, 0, 'approval')
       expect(out.stderr).toContain('ABCD-EFGH')
       expect(out.stdout).toContain('paired with')
       for (const text of [out.stdout, out.stderr]) { expect(text).not.toContain(TOKEN); expect(text).not.toContain('s3cret') }
@@ -60,7 +76,7 @@ describe('#933 user pair', () => {
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-'))
     try {
       const out = await run(home, ['user', 'pair', '--home', n.url, '--poll-ms', '200'])
-      expect(out.code).toBe(1)
+      expectExit(out, 1, 'refusal')
       expect(out.stderr).toContain('refused')
       expect(existsSync(join(home, 'owner-delegates.json'))).toBe(false)
     } finally { rmSync(home, { recursive: true, force: true }); await n.close() }
@@ -70,9 +86,9 @@ describe('#933 user pair', () => {
     const waited = await node([{ state: 'waiting' }], { expiresAt: new Date(Date.now() - 4_500).toISOString() })
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-'))
     try {
-      for (const n of [told, waited]) {
+      for (const [reason, n] of [['node expiry', told], ['elapsed expiry', waited]] as const) {
         const out = await run(home, ['user', 'pair', '--home', n.url, '--poll-ms', '200'])
-        expect(out.code).toBe(1)
+        expectExit(out, 1, reason)
         expect(out.stderr).toContain('expired')
       }
       expect(existsSync(join(home, 'owner-delegates.json'))).toBe(false)
@@ -83,7 +99,7 @@ describe('#933 user pair', () => {
     const home = mkdtempSync(join(tmpdir(), 'cli-pair-'))
     try {
       const out = await run(home, ['user', 'pair', '--home', n.url])
-      expect(out.code).toBe(1)
+      expectExit(out, 1, 'start refusal')
       expect(out.stderr).toContain('already wait')
     } finally { rmSync(home, { recursive: true, force: true }); await n.close() }
   })
