@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, readOwnerDelegateAudit, readOwnerDelegateCaller, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { browserOwnerProof, configureOwnerDelegates, type BrowserOwnerConnection } from '../../src/superagent/host/owner-proof.ts'
 
 let dir = ''
@@ -71,5 +71,60 @@ describe('owner delegate', () => {
 
   it('without the header the browser-owner proof is unchanged', () => {
     expect(browserOwnerProof(refusingHost, req())).toMatchObject({ ok: false, status: 401, code: 'owner-proof' })
+  })
+
+  it('#951 S3: records action, target seat, and sanitized caller header across immediate and deferred audit paths', () => {
+    const { token, record } = issueOwnerDelegate(store, 'coach', 30, io())
+    // Immediate audit derives route action + session query target + sanitized caller (e.g. user-serve instance).
+    const immediateReq = {
+      method: 'GET',
+      url: '/__dsh_a2a/user/session?id=session-alpha-1&limit=10',
+      headers: { [OWNER_DELEGATE_HEADER]: token, [OWNER_DELEGATE_CALLER_HEADER]: '  [user-serve:inst-1]\n' },
+    }
+    expect(browserOwnerProof(refusingHost, immediateReq)).toEqual({ ok: true })
+    // Deferred audit preserves route-specific action/target while keeping header-derived caller.
+    const deferredReq = {
+      method: 'POST',
+      url: '/__dsh_a2a/user/session/prompt',
+      headers: { [OWNER_DELEGATE_HEADER]: token, [OWNER_DELEGATE_CALLER_HEADER]: 'user-serve:inst-2' },
+    }
+    const proof = browserOwnerProof(refusingHost, deferredReq, { deferAudit: true })
+    expect(proof.ok).toBe(true)
+    if (proof.ok) expect(proof.commit({ action: 'prompt-steer', target: 'session-beta-2' })).toBe(true)
+    // Oversized or array caller headers are omitted without failing authorization.
+    expect(readOwnerDelegateCaller('x'.repeat(81))).toBeUndefined()
+    expect(readOwnerDelegateCaller(['a', 'b'])).toBeUndefined()
+    const oversizedReq = {
+      method: 'POST',
+      url: '/__dsh_a2a/superagent/decisions',
+      headers: { [OWNER_DELEGATE_HEADER]: token, [OWNER_DELEGATE_CALLER_HEADER]: 'x'.repeat(81) },
+    }
+    expect(browserOwnerProof(refusingHost, oversizedReq)).toEqual({ ok: true })
+
+    const lines = readOwnerDelegateAudit(audit)
+    expect(lines).toHaveLength(3)
+    // Newest-first order
+    expect(lines[0]).toMatchObject({ id: record.id, name: 'coach', method: 'POST', path: '/__dsh_a2a/superagent/decisions', action: 'decision.decide' })
+    expect(lines[0]!.caller).toBeUndefined()
+    expect(lines[1]).toMatchObject({ id: record.id, name: 'coach', method: 'POST', path: '/__dsh_a2a/user/session/prompt', action: 'prompt-steer', target: 'session-beta-2', caller: 'user-serve:inst-2' })
+    expect(lines[2]).toMatchObject({ id: record.id, name: 'coach', method: 'GET', path: '/__dsh_a2a/user/session', action: 'session.read', target: 'session-alpha-1', caller: 'user-serve:inst-1' })
+  })
+
+  it('#951 S3: readOwnerDelegateAudit filters by delegate id, honors limit, and skips malformed or missing files', () => {
+    expect(readOwnerDelegateAudit(join(dir, 'absent.jsonl'))).toEqual([])
+    const a = issueOwnerDelegate(store, 'alpha', 30, io())
+    const b = issueOwnerDelegate(store, 'beta', 30, io())
+    expect(browserOwnerProof(refusingHost, { method: 'GET', url: '/__dsh_a2a/superagent/members', headers: { [OWNER_DELEGATE_HEADER]: a.token, [OWNER_DELEGATE_CALLER_HEADER]: 'cli-a' } })).toEqual({ ok: true })
+    expect(browserOwnerProof(refusingHost, { method: 'POST', url: '/__dsh_a2a/superagent/decisions', headers: { [OWNER_DELEGATE_HEADER]: b.token, [OWNER_DELEGATE_CALLER_HEADER]: 'cli-b' } })).toEqual({ ok: true })
+    expect(browserOwnerProof(refusingHost, { method: 'GET', url: '/__dsh_a2a/superagent/teams', headers: { [OWNER_DELEGATE_HEADER]: a.token, [OWNER_DELEGATE_CALLER_HEADER]: 'cli-a-2' } })).toEqual({ ok: true })
+    // Inject corrupt lines into the JSONL file — reader must skip them safely.
+    writeFileSync(audit, `${readFileSync(audit, 'utf8')}not-json\n{"broken":true}\n`)
+
+    const onlyA = readOwnerDelegateAudit(audit, { delegateId: a.record.id })
+    expect(onlyA.map(r => r.caller)).toEqual(['cli-a-2', 'cli-a'])
+    expect(readOwnerDelegateAudit(audit, { delegateId: a.record.id, limit: 1 }).map(r => r.caller)).toEqual(['cli-a-2'])
+    const onlyB = readOwnerDelegateAudit(audit, { delegateId: b.record.id })
+    expect(onlyB).toHaveLength(1)
+    expect(onlyB[0]).toMatchObject({ id: b.record.id, action: 'decision.decide', caller: 'cli-b' })
   })
 })
