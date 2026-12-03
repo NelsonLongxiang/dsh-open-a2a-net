@@ -123,6 +123,12 @@ export class JsonRepositories implements Repositories {
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
     open: (): Ticket[] => this.tickets.list().filter(ticket => !ticket.ended),
     active: (): Ticket[] => this.tickets.list().filter(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Read-only count without cloning every stored ticket payload. */
+    countWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): number => {
+      let count = 0
+      for (const ticket of this.ticketRows.values()) if (predicate(ticket)) count += 1
+      return count
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),

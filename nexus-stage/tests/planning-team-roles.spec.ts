@@ -4,7 +4,7 @@
  * `superagent 团队`, the router's card 总工, each member's card 成员 (and its repository). Unbinding takes the marks away.
  */
 import { describe, expect, it } from 'vitest'
-import { createTeamRoleDecorator, roleLabel, roleText, teamRolesOf } from '../src/planning-team-roles.ts'
+import { createTeamRoleDecorator, roleLabel, roleText, teamRolesOf, teamRolesOfMembers, type SaMembersView } from '../src/planning-team-roles.ts'
 import { createCardElement } from '../src/planning-card.ts'
 import type { SaState } from '../src/wb-superagent.ts'
 
@@ -102,5 +102,49 @@ describe('planning view: the superagent team canvas and its roles', () => {
     d.update(null)
     expect(document.createElement('div').querySelector('.sa-team')).toBeNull()
     for (const el of [...frames.values(), ...nodes.values()]) expect(el.querySelector('.sa-team, .sa-role')).toBeNull()
+  })
+
+  it('decorates member, router, observer, and remote badges from the lightweight /members view (#1031)', () => {
+    expect(teamRolesOfMembers(null)).toBeUndefined()
+    expect(teamRolesOfMembers({ teamId: '', canvas: null, router: R, members: [] })).toBeUndefined()
+    const remoteRef = 'dsh/3a0d2c35@46744199'
+    const remoteCard = 'member-dsh-3a0d2c35-46744199'
+    const view: SaMembersView = {
+      teamId: 'team-2',
+      canvas: 'docs',
+      router: R,
+      members: [
+        { sessionId: R, name: 'Router', role: 'router', loaded: true },
+        { sessionId: M, name: 'Member', role: 'member', loaded: true, repo: 'o/net', tip: '角色：写文档\n规则 a：接文档' },
+        { sessionId: O, name: 'Observer', role: 'observer', loaded: false, repo: 'o/obs' },
+        { sessionId: remoteRef, name: 'Remote', role: 'member', loaded: true, remote: true, repo: 'acceptance/c5' },
+      ],
+    }
+    const roles = teamRolesOfMembers(view)!
+    expect(roleText(roles, R)).toBe('总工')
+    expect(roleText(roles, M)).toBe('成员 · o/net')
+    expect(roleText(roles, O)).toBe('观察者 · o/obs')
+    expect(roleText(roles, remoteCard)).toBe('成员 · acceptance/c5（远端）')
+
+    const frames = new Map([['ops', frame('ops')], ['docs', frame('docs')], ['plain', frame('plain')]])
+    const cardM = createCardElement(M); cardM.title = '原提示'
+    const nodes = new Map([
+      [R, createCardElement(R)],
+      [M, cardM],
+      [O, createCardElement(O)],
+      [remoteCard, createCardElement(remoteCard)],
+    ])
+    const d = createTeamRoleDecorator()
+    d.decorate(frames, nodes)
+    // Mixes full state (selected team) + lightweight members view (other team), matching pollSuperagent().
+    d.update([state({ canvas: 'ops' }), view])
+    expect(frames.get('ops')!.classList.contains('is-superagent-team')).toBe(true)
+    expect(frames.get('docs')!.classList.contains('is-superagent-team')).toBe(true)
+    expect(frames.get('plain')!.classList.contains('is-superagent-team')).toBe(false)
+    expect(nodes.get(R)!.querySelector(':scope > .sa-role')?.textContent).toBe('总工')
+    expect(nodes.get(M)!.querySelector(':scope > .sa-role')?.textContent).toBe('成员 · net')
+    expect(nodes.get(M)!.title).toBe('原提示\n角色：写文档\n规则 a：接文档')
+    expect(nodes.get(O)!.querySelector(':scope > .sa-role')?.textContent).toBe('观察者 · obs')
+    expect(nodes.get(remoteCard)!.querySelector(':scope > .sa-role')?.textContent).toBe('成员 · c5（远端）')
   })
 })

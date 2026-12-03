@@ -332,11 +332,12 @@ describe('registration', () => {
     const inject = vi.fn((_services: string[], run: (s: typeof scope) => void) => { run(scope) })
     return { ctx: { inject } as never, inject, types, slots }
   }
-  it('adds a tab type with a guide card and its body, under the same id', async () => {
-    serve(bound)
+  it('adds a tab type with a guide card and its body, under the same id, probing the lightweight members endpoint', async () => {
+    const f = serve(bound)
     const c = client()
     registerTeamRequest(c.ctx, 'a2aNet')
     await waitFor(() => { expect(c.types).toHaveLength(2) })
+    expect(f.mock.calls.map(([url]) => url)).toEqual(['/__dsh_a2a/superagent/members'])
     expect(c.types[1]).toMatchObject({ kind: 'a2a-team-decisions' })
     // One view: only the team view has a guide card; an old decisions tab shows the same view.
     expect(c.types[1]).not.toHaveProperty('guide')
@@ -349,6 +350,7 @@ describe('registration', () => {
     const c = client()
     registerTeamRequest(c.ctx, 'a2aNet')
     await waitFor(() => { expect(f).toHaveBeenCalled() })
+    expect(f.mock.calls.map(([url]) => url)).toEqual(['/__dsh_a2a/superagent/members'])
     await Promise.resolve()
     expect(c.inject).not.toHaveBeenCalled()
   })

@@ -57,6 +57,34 @@ import { A2aReceipts, END_RECEIPT_GRACE_MS, END_RECEIPT_HORIZON_MS } from './rec
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
 /** How long a declined tool request stays declined before the tool may be asked about again (design tool-requests T4). */
 export const TOOL_ASK_AGAIN_MS = 24 * 3_600_000
+
+/** Lightweight member entry returned by `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SuperagentMemberRow {
+  /** Session id for local members/router, or remote reference for remote members. */
+  readonly sessionId: string
+  /** Seat display name (cleaned session title or id fallback). */
+  readonly name: string
+  /** Stable seat id when assigned. */
+  readonly seatId?: string
+  /** Team role for this member. */
+  readonly role: 'router' | 'observer' | 'member'
+  /** Whether the session is currently loaded in this host (remote members are reported as true). */
+  readonly loaded: boolean
+  /** True when the member lives on another host. */
+  readonly remote?: boolean
+  /** Repository assigned to this member (`owner/name`), when configured. */
+  readonly repo?: string
+  /** Tooltip summary of the member's profile role and enabled rules, when configured. */
+  readonly tip?: string
+}
+
+/** Lightweight team member snapshot returned by `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SuperagentMembersView {
+  readonly teamId: string
+  readonly canvas: string | null
+  readonly router: string | null
+  readonly members: readonly SuperagentMemberRow[]
+}
 import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
 import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
@@ -4145,6 +4173,79 @@ export class SuperagentHost {
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
       tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
+  }
+
+  /**
+   * Lightweight member snapshot (`GET /__dsh_a2a/superagent/members`, #1031):
+   * returns only the team's member roster (session id, seat name, role, loaded state, plus optional seatId/remote/repo/tip)
+   * with no tickets, threads, deliverables, reports, or activity.
+   */
+  membersView(): SuperagentMembersView {
+    const s = this.settings
+    const observers = new Set(s.observers)
+    const seen = new Set<string>()
+    const members: SuperagentMemberRow[] = []
+    const profileTip = (id: string): string | undefined => {
+      const profile = s.profiles[id]
+      if (profile === undefined) return undefined
+      const lines = [
+        ...(profile.role !== undefined ? [`角色：${profile.role}`] : []),
+        ...profile.rules.filter(r => r.enabled).map(r => `规则 ${r.name}：${r.text}`),
+      ]
+      return lines.length > 0 ? lines.join('\n') : undefined
+    }
+    const pushLocal = (id: string, role: 'router' | 'observer' | 'member'): void => {
+      if (seen.has(id)) return
+      seen.add(id)
+      const seatId = this.named.seatIdOf(id)
+      const repo = s.repos[id]
+      const tip = profileTip(id)
+      members.push({
+        sessionId: id,
+        name: this.displayName(id),
+        ...(seatId !== undefined ? { seatId } : {}),
+        role,
+        loaded: this.d.sessionLoaded ? this.d.sessionLoaded(id) : true,
+        ...(repo !== undefined ? { repo } : {}),
+        ...(tip !== undefined ? { tip } : {}),
+      })
+    }
+    if (s.router !== undefined) pushLocal(s.router, 'router')
+    for (const id of s.members) {
+      if (id.includes('@')) continue
+      pushLocal(id, observers.has(id) ? 'observer' : 'member')
+    }
+    for (const remote of s.remoteMembers) {
+      if (seen.has(remote.ref)) continue
+      seen.add(remote.ref)
+      const seatId = this.named.seatIdOf(remote.ref)
+      const repo = s.repos[remote.ref]
+      const tip = profileTip(remote.ref)
+      members.push({
+        sessionId: remote.ref,
+        name: this.displayName(remote.ref),
+        ...(seatId !== undefined ? { seatId } : {}),
+        role: 'member',
+        loaded: true,
+        remote: true,
+        ...(repo !== undefined ? { repo } : {}),
+        ...(tip !== undefined ? { tip } : {}),
+      })
+    }
+    for (const id of s.serves?.members ?? []) {
+      pushLocal(id, observers.has(id) ? 'observer' : 'member')
+    }
+    return {
+      teamId: this.d.decisionTeamId ?? '',
+      canvas: s.canvas ?? null,
+      router: s.router ?? null,
+      members,
+    }
+  }
+
+  /** Number of open tickets currently waiting on a person (matches workbench `personTickets()`, zero-clone). */
+  personWaitingCount(): number {
+    return this.store.tickets.countWhere(ticket => ticket.ended === undefined && ticketStage(ticket).stage === 'person')
   }
 
   /** A ticket as the router reads it. */
