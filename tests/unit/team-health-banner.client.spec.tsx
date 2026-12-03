@@ -53,20 +53,22 @@ describe('the two name cleaners (host and banner twin)', () => {
 
 describe('the health banner', () => {
   it.each([
-    [en, 'outside the member session scope', 'unknown session scope', 'configuration and connection state are unknown'],
-    [zh, '不在成员会话作用域', '会话作用域未知', '配置与连接状态未知'],
-  ])('distinguishes known scope gaps, unknown scopes and unknown MCP configuration in each language', async (dictionary, gap, unknown, config) => {
+    [en, 'outside the member session scope', 'unknown session scope', 'configuration and connection state are unknown', 'the host tool registry is unavailable'],
+    [zh, '不在成员会话作用域', '会话作用域未知', '配置与连接状态未知', '宿主工具注册表不可用'],
+  ])('distinguishes known scope gaps, unknown scopes and unknown MCP configuration in each language', async (dictionary, gap, unknown, config, registry) => {
     const translate = ((key: string, values?: Record<string, string>) => Object.entries(values ?? {}).reduce((text, [name, value]) => text.replace('{'+name+'}', value), (dictionary as Record<string, string>)[key] ?? key)) as never
     serve([
       { code: 'extra-tool-unresolved', team: 'ops', title: 'known_tool', reason: 'not-in-session-scope', detail: 'session-m1' },
       { code: 'extra-tool-unresolved', team: 'ops', title: 'pending_tool', reason: 'session-scope-unknown', detail: 'session-m2' },
       { code: 'extra-tool-unresolved', team: 'ops', title: 'server', reason: 'mcp-server-unregistered', detail: 'server_tool' },
+      { code: 'extra-tool-unresolved', team: 'ops', title: 'unverified_tool', reason: 'tool-registry-unavailable', detail: 'session-m3' },
     ])
     render(<TeamHealthBanner t={translate} />)
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain(gap)
     expect(alert.textContent).toContain(unknown)
     expect(alert.textContent).toContain(config)
+    expect(alert.textContent).toContain(registry)
     expect(alert.textContent).toContain('session-m1')
     expect(alert.textContent).toContain('session-m2')
     expect(alert.textContent).not.toContain('unconfigured MCP server')
