@@ -27,11 +27,12 @@ async function harness(members: string[] = ['session-a'], pilot?: { catalog?: ty
   // Tokens live 200 s (under the 5-minute refresh margin), so every call exchanges again: the exchange is where we hold it.
   let hold: Promise<void> | undefined
   let holdAfterCall = false
+  let enteredHold: (() => void) | undefined
   let exchanges = 0
   const tokenFetch = async (_url: string, init: { body: string }) => {
     const req = JSON.parse(init.body) as { host: string; seat_id: string }
     exchanges++
-    if (hold !== undefined && (!holdAfterCall || sent.some(s => s.method === 'tools/call'))) await hold
+    if (hold !== undefined && (!holdAfterCall || sent.some(s => s.method === 'tools/call'))) { enteredHold?.(); await hold }
     return { status: 200, headers: { get: () => null }, json: async () => ({ token: `tok-${String(exchanges)}`, token_type: 'Bearer', expires_in: 200, seat: { host: req.host, seat_id: req.seat_id } }) }
   }
   const sent: Array<{ method: string; tool?: string | undefined; args?: unknown; seat?: string | undefined }> = []
@@ -76,8 +77,8 @@ async function harness(members: string[] = ['session-a'], pilot?: { catalog?: ty
   let release: (() => void) | undefined
   return {
     h, def, defs, running, sent, teams,
-    held: (afterCall = false) => { holdAfterCall = afterCall; hold = new Promise<void>(r => { release = r }) },
-    release: () => { const r = release; hold = undefined; r?.() },
+    held: (afterCall = false) => { holdAfterCall = afterCall; hold = new Promise<void>(r => { release = r }); return new Promise<void>(r => { enteredHold = r }) },
+    release: () => { const r = release; hold = undefined; enteredHold = undefined; r?.() },
     refuseNextCall: (count = 1) => { refusedCalls = count },
     setLocal: (next: string[]) => { local = next },
     toolCalls: () => sent.filter(s => s.method === 'tools/call').length,
@@ -167,6 +168,30 @@ describe('explicit market ygl pilot', () => {
   const writeTool = 'team__m__ygla__write'
   const search = { domain: 'kb', action: 'search', query: 'example' }
   const add = { domain: 'kb', action: 'add', name: 'Example', body: 'Synthetic note' }
+
+  it.each([false, true])('rechecks the market scope after a pending token exchange (scope changed=%s)', async changed => {
+    const t = await harness(undefined, {})
+    try {
+      const write = t.defs.get(writeTool)!, enteredTokenWait = t.held()
+      const pending = write.execute(add, { agent: { id: t.running.member } })
+      await enteredTokenWait
+      expect(t.toolCalls()).toBe(0)
+      const scope = changed ? 'bench:team-b' : 'bench:team-a'
+      expect(t.h.saveSettings({ mcp: [{ ...pilotServer, marketYgl: { ...pilotServer.marketYgl, scope } }] }, () => true)).toMatchObject({ ok: true })
+      t.release()
+      const out = await pending
+      if (changed) {
+        expect(out).toMatchObject({ ok: false, code: 'changed' })
+        expect(t.toolCalls()).toBe(0)
+        expect(t.h.mcp.calls().at(-1)).toMatchObject({ outcome: 'refused' })
+      } else {
+        expect(out).toMatchObject({ ok: true })
+        expect(t.sent.filter(row => row.method === 'tools/call')).toEqual([
+          expect.objectContaining({ tool: 'ygla__write', args: { ...add, scope: 'bench:team-a' }, seat: t.h.mcpSeatOf(t.running.member) }),
+        ])
+      }
+    } finally { t.release(); await t.h.stop() }
+  })
 
   it('uses separate seat authority and a fixed scope, and restricts the router to the compatibility read tool', async () => {
     const t = await harness(undefined, {})
