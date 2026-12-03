@@ -319,13 +319,18 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
       'grep -n -C 5 ".dsh/sessions/" tests/wire/session-log.spec.ts',
       'rg -A 3 "cli.json" tests/wire/session-log.spec.ts',
       'rg -B 2 -m 10 ".npmrc" tests/wire/session-log.spec.ts',
+      'rg -t ts ".a2a/" tests/wire/session-log.spec.ts',
       'rg -g "*.spec.ts" ".npmrc" tests/',
       'sed -n -e "/.env/p" tests/wire/session-log.spec.ts',
       'awk -F : "/cli.json/ { print \\$1 }" tests/wire/session-log.spec.ts',
     ]) recordedOnly('bash', bash(command))
 
-    // Paired real protected targets still raise P1 cards even with option values.
+    // Paired real protected targets still raise P1 cards even with option values or boolean flags (GNU grep -T / ag -t).
     carded('bash', bash('grep -n -C 5 token ~/.ssh/config'), 'credential-file')
+    carded('bash', bash('grep -T secret ~/.ssh/id_rsa'), 'credential-file')
+    carded('bash', bash('grep -rT pattern ~/.aws/credentials'), 'credential-file')
+    carded('bash', bash('ag -t pattern ~/.ssh/id_rsa'), 'credential-file')
+    carded('bash', bash('rg -T py pattern ~/.ssh/id_rsa'), 'credential-file')
     carded('bash', bash('grep -e apiKey ~/.dsh/profiles/superagent/cordis.patch.yml'), 'credential-file')
     carded('bash', bash('rg -g "**/.env" token .'), 'credential-file')
     carded('bash', bash('grep -f ~/.ssh/id_rsa tests/wire/session-log.spec.ts'), 'credential-file')
@@ -333,22 +338,30 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
     carded('bash', bash('awk -f ~/.npmrc tests/wire/session-log.spec.ts'), 'credential-file')
   })
 
-  it('inline node -e and python3 -c reading test/source files and checking sensitive strings raise no card, while real protected reads still card', () => {
+  it('inline node -e, bun -e, and python3 -c reading test/source files and checking sensitive strings raise no card, while real protected reads still card', () => {
     for (const command of [
       'node -e "const s = fs.readFileSync(\'tests/wire/session-log.spec.ts\', \'utf8\'); console.log(s.includes(\'cli.json\'))"',
       'python3 -c "s = open(\'tests/wire/session-log.spec.ts\').read(); print(\'.npmrc\' in s)"',
       'node -p "require(\'fs\').readFileSync(\'tests/wire/session-log.spec.ts\', \'utf8\').includes(\'.dsh/sessions/\')"',
+      'node -e "const k = obj.key + 1; const s = fs.readFileSync(\'tests/wire/session-log.spec.ts\', \'utf8\'); if (row.key === \'a\') console.log(res.token, k, s.length)"',
     ]) recordedOnly('bash', bash(command))
 
-    // Paired real protected reads inside inline node/python still card.
+    // Paired real protected reads inside inline node/bun/deno/python still card (incl. openSync/readSync, Bun.file, fs.promises, cp).
     carded('bash', bash('node -e "require(\'fs\').readFileSync(\'/home/dev/.npmrc\')"'), 'credential-file')
     carded('bash', bash('node -e "const p = \'/home/dev/.ssh/id_rsa\'; require(\'fs\').readFileSync(p)"'), 'credential-file')
+    carded('bash', bash('node -e "const fs=require(\'fs\');const fd=fs.openSync(process.env.HOME+\'/.ssh/id_rsa\',\'r\');const b=Buffer.alloc(4096);fs.readSync(fd,b,0,4096,0)"'), 'credential-file')
+    carded('bash', bash('node -e "require(\'fs\').promises.readFile(\'/home/dev/.npmrc\',\'utf8\')"'), 'credential-file')
+    carded('bash', bash('node -e "require(\'fs\').cp(\'/home/dev/.ssh/id_rsa\',\'/tmp/out\',()=>{})"'), 'credential-file')
+    carded('bash', bash('bun -e "console.log(await Bun.file(process.env.HOME+\'/.ssh/id_rsa\').text())"'), 'credential-file')
+    carded('bash', bash('deno -e "console.log(await Deno.readTextFile(\'/home/dev/.ssh/id_rsa\'))"'), 'credential-file')
+    carded('bash', bash('node -e "const p = \'server.key\'; require(\'fs\').readFileSync(p)"'), 'credential-file')
+    carded('bash', bash('node -e "const p = \'api.token\'; require(\'fs\').readFileSync(p)"'), 'credential-file')
     carded('bash', bash('python3 -c "print(open(\'/home/dev/.ssh/id_rsa\').read())"'), 'credential-file')
     carded('bash', bash('python3 -c "from pathlib import Path; print(Path(\'/home/dev/.ssh/id_rsa\').read_text())"'), 'credential-file')
     carded('bash', bash('node -e "console.log(process.argv[1])" ~/.ssh/id_rsa'), 'credential-file')
   })
 
-  it('non-credential source/test paths and JS property accesses (.token / .key) do not trigger credential-file, while real token/key/secret files still card', () => {
+  it('non-credential source/test paths and JS property accesses (.token / .key) do not false-card, while bare .key/.token and secret configs still card', () => {
     for (const [tool, args] of [
       ['read', { file_path: 'tests/wire/session-log.spec.ts' }],
       ['read', { file_path: 'tests/unit/foo.token.spec.ts' }],
@@ -356,13 +369,13 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
       ['read', { file_path: 'src/secrets/index.ts' }],
       ['bash', bash('cat tests/unit/foo.token.spec.ts')],
       ['bash', bash('cat src/secrets/index.ts')],
-      ['bash', bash('node -e "const k = obj.key + 1; console.log(res.token, k)"')],
-      ['bash', bash('node -e "if (row.key === \'a\' || row.key) console.log(user.token)"')],
     ] as const) {
       expect(credentialVerdict(tool, args), `${tool} ${JSON.stringify(args)}`).toEqual({ kinds: [], card: [] })
     }
+    recordedOnly('bash', bash('node -e "const k = obj.key + 1; console.log(res.token, k)"'))
+    recordedOnly('bash', bash('node -e "if (row.key === \'a\' || row.key) console.log(user.token)"'))
 
-    // Paired real credential files under any directory still card.
+    // Paired real credential files (including bare .key / .token with shell operators and /app/secrets/config.js) still card.
     carded('read', { file_path: '/home/dev/app.token' }, 'credential-file')
     carded('read', { file_path: SCRATCH + '/secrets/trial.token' }, 'credential-file', 'other-session')
     carded('read', { file_path: '/run/secrets/db_password' }, 'credential-file')
@@ -370,6 +383,13 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
     carded('read', { file_path: 'tests/secrets/server.pem' }, 'credential-file')
     carded('read', { file_path: '/home/dev/tls.key' }, 'credential-file')
     carded('bash', bash('cat server.key | base64'), 'credential-file')
+    carded('bash', bash('cat server.key && echo ok'), 'credential-file')
+    carded('bash', bash('cp server.key /tmp/x'), 'credential-file')
+    carded('bash', bash('cat server.key > /tmp/copy'), 'credential-file')
+    carded('bash', bash('cat tls.key -n'), 'credential-file')
+    carded('bash', bash('cat api.token'), 'credential-file')
+    carded('bash', bash('cat deploy.token'), 'credential-file')
+    carded('bash', bash('cat /app/secrets/config.js'), 'credential-file')
     carded('read', { file_path: 'tests/fixtures/team-cli/cli.json' }, 'credential-file')
   })
 
@@ -381,12 +401,14 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
     recordedOnly('Bash', { command: 'grep -C 5 "cli.json" tests/wire/session-log.spec.ts' })
     recordedOnly('run_code', { code: 'await tools.bash({ command: "grep -C 5 \'cat ~/.ssh/id_rsa\' tests/wire/session-log.spec.ts" })' })
 
-    // Paired real targets via aliases and run_code tools.bash still card.
+    // Paired real targets via aliases and run_code tools.bash (including escaped newlines and hex/unicode escapes) still card.
     carded('Read', { file_path: '/home/dev/.ssh/id_rsa' }, 'credential-file')
     carded('read_file', { Path: '/home/dev/.npmrc' }, 'credential-file')
     carded('Grep', { pattern: 'x', path: '.', glob: '**/.env' }, 'credential-file')
     carded('Bash', { command: 'cat ~/.ssh/id_ed25519' }, 'credential-file')
     carded('run_code', { code: 'await tools.bash({ command: "cat ~/.ssh/id_rsa" })' }, 'credential-file')
+    carded('run_code', { code: "await tools.bash({ command: 'echo hi\\ncat ~/.aws/credentials' })" }, 'credential-file')
+    carded('run_code', { code: "await tools.bash({ command: 'echo hi\\x0acat ~/.aws/credentials' })" }, 'credential-file')
     carded('run_code', { code: 'const c = "cat ~/.ssh/id_rsa"; await tools.bash({ command: c })' }, 'credential-file')
   })
 })
