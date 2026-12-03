@@ -9,8 +9,31 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/health-reminders
  */
 
+import { createHash } from 'node:crypto'
+
 /** One health problem, as health() reports it. */
-export interface HealthProblem { readonly code: string; readonly session?: string; readonly name?: string; readonly ticketId?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number }
+export interface HealthProblem { readonly code: string; readonly session?: string; readonly name?: string; readonly ticketId?: string; readonly task?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number }
+
+/** One deduplicated `receipt-unsettled` delivery record (#1022). */
+export interface ReceiptUnsettledDedupRow {
+  readonly key: string
+  readonly dedupKey: string
+  readonly ticketId: string
+  readonly task: string
+  readonly code: string
+  readonly firstDeliveredAt: number
+  readonly duplicates: number
+  readonly lastSeenAt: number
+}
+
+/** Optional persistence and audit hook for deduplicated `receipt-unsettled` alerts (#1022). */
+export interface HealthDedupOptions {
+  readonly persist?: {
+    readonly load: () => ReadonlyArray<ReceiptUnsettledDedupRow>
+    readonly save: (rows: ReadonlyArray<ReceiptUnsettledDedupRow>) => void
+  }
+  readonly onDuplicate?: (row: ReceiptUnsettledDedupRow) => void
+}
 
 /** How often the host looks (reliability R7: 对照上游的每小时,这里 15 分钟). */
 export const HEALTH_TICK_MS = 15 * 60_000
@@ -44,12 +67,26 @@ export const healthToken = (key: string): string => `[健康 ${key}]`
 export const observerNotice = (problem: HealthProblem, key: string): string =>
   `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），一小时内没有处理就直接交属主。处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
 
+/** Outbound/review task id of a `receipt-unsettled` problem (#1022). */
+export const receiptUnsettledTask = (problem: HealthProblem): string =>
+  problem.task ?? (/task\s+([^\s：:]+)/.exec(problem.detail ?? '')?.[1] ?? '')
+
+/** Content digest of a `receipt-unsettled` alert for deduplication (#1022). */
+export const receiptUnsettledDigest = (problem: HealthProblem): string =>
+  createHash('sha256').update(`${problem.title ?? ''}\0${problem.detail ?? ''}`).digest('hex').slice(0, 16)
+
+/** Deduplication key = (ticketId, outbound task id, alert code, content digest) (#1022). */
+export const receiptUnsettledDedupKey = (problem: HealthProblem): string =>
+  `${problem.ticketId ?? ''}|${receiptUnsettledTask(problem)}|${problem.code}|${receiptUnsettledDigest(problem)}`
+
 /** The problems a reminder card is about, one key each. */
 export const problemKey = (problem: HealthProblem): string => problem.code === 'extra-tool-unresolved'
   ? `${problem.code}:${problem.reason ?? ''}:${problem.title ?? ''}`
   : problem.code === 'tickets-queued'
   // One card per thing the tickets wait for: the oldest ticket in the group changes as tickets launch, the member does not.
   ? `${problem.code}:${problem.reason ?? ''}:${problem.session ?? problem.repo ?? ''}`
+  : problem.code === 'receipt-unsettled' && receiptUnsettledTask(problem) !== ''
+  ? `${problem.code}:${problem.ticketId ?? ''}:${receiptUnsettledTask(problem)}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
 
 /** Why queued tickets wait, as a person reads it (field report 2026-11-19). */
@@ -122,6 +159,8 @@ export class HealthReminders {
   private readonly held = new Map<string, { readonly until: number }>()
   /** Problems the observer was told about and has not acted on yet; kept through `observer.persist` across restarts. */
   private readonly pending = new Map<string, { readonly observer: string; readonly since: number }>()
+  /** #1022: delivered `receipt-unsettled` alerts keyed by problemKey, storing their dedupKey + duplicate count. */
+  private readonly deliveredDedup = new Map<string, ReceiptUnsettledDedupRow>()
   private loaded = false
 
   constructor(
@@ -130,6 +169,7 @@ export class HealthReminders {
     private readonly openCards: () => ReadonlyArray<{ id: string; reason?: string }>,
     private readonly at: () => string,
     private readonly observer?: HealthObserver,
+    private readonly dedup?: HealthDedupOptions,
   ) {}
 
   /** One look: rebuild the pairing from the open cards, take back what went away, raise cards for what is new. */
@@ -142,6 +182,22 @@ export class HealthReminders {
         if (typeof row.key === 'string' && typeof row.observer === 'string' && Number.isFinite(row.since)) this.pending.set(row.key, { observer: row.observer, since: row.since })
       }
     } catch { /* start empty */ }
+    try {
+      for (const row of this.dedup?.persist?.load() ?? []) {
+        if (typeof row.key === 'string' && typeof row.dedupKey === 'string' && typeof row.code === 'string' && Number.isFinite(row.firstDeliveredAt) && Number.isFinite(row.duplicates) && Number.isFinite(row.lastSeenAt)) {
+          this.deliveredDedup.set(row.key, {
+            key: row.key,
+            dedupKey: row.dedupKey,
+            ticketId: typeof row.ticketId === 'string' ? row.ticketId : '',
+            task: typeof row.task === 'string' ? row.task : '',
+            code: row.code,
+            firstDeliveredAt: row.firstDeliveredAt,
+            duplicates: row.duplicates,
+            lastSeenAt: row.lastSeenAt,
+          })
+        }
+      }
+    } catch { /* start empty */ }
   }
 
   /** Keep the observer hours; a failed write leaves them in memory for this run. */
@@ -149,9 +205,15 @@ export class HealthReminders {
     try { this.observer?.persist?.save(this.observerHolds()) } catch { /* memory still holds them */ }
   }
 
+  /** Keep the deduplicated `receipt-unsettled` records; a failed write leaves them in memory for this run. */
+  private saveDedup(): void {
+    try { this.dedup?.persist?.save(this.dedupRecords()) } catch { /* memory still holds them */ }
+  }
+
   tick(problems: readonly HealthProblem[], now: number): void {
     this.load()
     const before = JSON.stringify(this.observerHolds())
+    const beforeDedup = JSON.stringify(this.dedupRecords())
     // A restart empties the map: the open cards say which problems still have a card (the key rides in reason).
     if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
     const keys = new Set(problems.map(problemKey))
@@ -162,8 +224,31 @@ export class HealthReminders {
       this.held.delete(key)
     }
     for (const key of [...this.pending.keys()]) if (!keys.has(key)) this.pending.delete(key)
+    for (const key of [...this.deliveredDedup.keys()]) if (!keys.has(key)) this.deliveredDedup.delete(key)
     for (const problem of problems) {
       const key = problemKey(problem)
+      const isReceiptUnsettled = problem.code === 'receipt-unsettled'
+      const dedupKey = isReceiptUnsettled ? receiptUnsettledDedupKey(problem) : undefined
+      if (isReceiptUnsettled && dedupKey !== undefined) {
+        const prev = this.deliveredDedup.get(key)
+        if (prev !== undefined) {
+          if (prev.dedupKey === dedupKey) {
+            const updated: ReceiptUnsettledDedupRow = { ...prev, duplicates: prev.duplicates + 1, lastSeenAt: now }
+            this.deliveredDedup.set(key, updated)
+            this.dedup?.onDuplicate?.(updated)
+            continue
+          }
+          // Content or status changed: clear old dedup/hold/open card so the updated alert is delivered normally.
+          this.deliveredDedup.delete(key)
+          this.held.delete(key)
+          this.pending.delete(key)
+          const oldCard = this.open.get(key)
+          if (oldCard !== undefined) {
+            this.takeBack(oldCard)
+            this.open.delete(key)
+          }
+        }
+      }
       if (this.open.has(key)) continue
       const hold = this.held.get(key)
       if (hold !== undefined && now < hold.until) continue
@@ -179,21 +264,59 @@ export class HealthReminders {
         this.pending.delete(key)
         why ||= observer === told.observer ? '（观察者一小时内没有处理）' : '（观察者会话没有加载）'
       } else if (observer !== undefined) {
-        // Reserve before the callback: an observer that acts synchronously must not lose that accepted action.
-        const reservation = { observer, since: now }
-        this.pending.set(key, reservation)
-        let delivered = false
-        try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
-        catch { why = '（观察者通知交付未确认，转交属主）' }
-        if (delivered) continue
-        if (this.pending.get(key) === reservation) this.pending.delete(key)
-        why ||= '（观察者通知未送达，转交属主）'
+        if (isReceiptUnsettled && dedupKey !== undefined) {
+          let delivered = false
+          try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
+          catch { why = '（观察者通知交付未确认，转交属主）' }
+          if (delivered) {
+            this.deliveredDedup.set(key, {
+              key,
+              dedupKey,
+              ticketId: problem.ticketId ?? '',
+              task: receiptUnsettledTask(problem),
+              code: problem.code,
+              firstDeliveredAt: now,
+              duplicates: 0,
+              lastSeenAt: now,
+            })
+            continue
+          }
+          why ||= '（观察者通知未送达，转交属主）'
+        } else {
+          // Reserve before the callback: an observer that acts synchronously must not lose that accepted action.
+          const reservation = { observer, since: now }
+          this.pending.set(key, reservation)
+          let delivered = false
+          try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
+          catch { why = '（观察者通知交付未确认，转交属主）' }
+          if (delivered) continue
+          if (this.pending.get(key) === reservation) this.pending.delete(key)
+          why ||= '（观察者通知未送达，转交属主）'
+        }
       }
       const cardId = this.raise(`健康自检：${problemText(problem)}。${why}`, key, this.at())
-      if (cardId !== undefined) this.open.set(key, cardId)
+      if (cardId !== undefined) {
+        this.open.set(key, cardId)
+        if (isReceiptUnsettled && dedupKey !== undefined) {
+          this.deliveredDedup.set(key, {
+            key,
+            dedupKey,
+            ticketId: problem.ticketId ?? '',
+            task: receiptUnsettledTask(problem),
+            code: problem.code,
+            firstDeliveredAt: now,
+            duplicates: 0,
+            lastSeenAt: now,
+          })
+        }
+      }
     }
     if (JSON.stringify(this.observerHolds()) !== before) this.save()
+    if (JSON.stringify(this.dedupRecords()) !== beforeDedup) this.saveDedup()
   }
+
+  /** Deduplicated `receipt-unsettled` alert records, for state inspection and tests (#1022). */
+  dedupRecords(): ReadonlyArray<ReceiptUnsettledDedupRow> { return [...this.deliveredDedup.values()] }
 
   /**
    * The observer filed a request or raised a card (R7a): each problem it was told about whose token the text carries is
