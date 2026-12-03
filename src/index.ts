@@ -2468,6 +2468,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Staffing changes (S1a): the host's executor, through the canvas and team routes' own checks.
   // T5-B (dispatcher's PT-4 addition 1): whether a session holds an open a2a ticket, for dsh-prompt-templates' wrap-up
   // self-check. Read-only; undefined (unknown) when this host runs no superagent team.
+  ctx.provide('a2aDeliverables' as never, {
+    list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
+    forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
+    score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+  } as never)
   ctx.provide('a2aTickets' as never, {
     hasOpenTicket: (sessionId: string): boolean | undefined => holdsOpenTicket(superagentTeams?.all(), sessionId),
   } as never)

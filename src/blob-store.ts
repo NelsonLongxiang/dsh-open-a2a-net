@@ -113,14 +113,25 @@ export interface LocalFileRef {
   readonly path: string
 }
 
+/** Max encoded length of a BLOB_NAME_MAX (120 UTF-16 unit) name: 3-byte UTF-8 chars expand 9x under encodeURIComponent. */
+export const LOCAL_NAME_ENCODED_MAX = BLOB_NAME_MAX * 9
+/** Max UTF-8 byte length of a local filesystem path carried in a same-host reference (matches POSIX PATH_MAX). */
+export const LOCAL_PATH_BYTES_MAX = 4096
+/** Max encoded length of a LOCAL_PATH_BYTES_MAX path (every byte percent-encoded is 3 ASCII chars). */
+export const LOCAL_PATH_ENCODED_MAX = LOCAL_PATH_BYTES_MAX * 3
+
+const LOCAL_FILE_REF_RE = new RegExp(
+  `\\[A2A file\\] v1 local sha256=([0-9a-f]{64}) size=(\\d{1,12}) name=(\\S{1,${String(LOCAL_NAME_ENCODED_MAX)}}) path=(\\S{1,${String(LOCAL_PATH_ENCODED_MAX)}})`,
+)
+
 /** Format a same-host local reference line (#922). */
 export function formatLocalFileRef(ref: { sha256: string; size: number; name: string; path: string }): string {
   return `[A2A file] v1 local sha256=${ref.sha256} size=${String(ref.size)} name=${encodeURIComponent(sanitizeBlobName(ref.name))} path=${encodeURIComponent(ref.path)}`
 }
 
-/** Parse a same-host local reference line (#922); undefined when malformed or non-absolute. */
+/** Parse a same-host local reference line (#922); undefined when malformed, non-absolute, or beyond local path limits. */
 export function parseLocalFileRef(text: string): LocalFileRef | undefined {
-  const m = /\[A2A file\] v1 local sha256=([0-9a-f]{64}) size=(\d{1,12}) name=(\S{1,512}) path=(\S{1,4096})/.exec(text)
+  const m = LOCAL_FILE_REF_RE.exec(text)
   if (m === null) return undefined
   const size = Number(m[2])
   if (!Number.isSafeInteger(size) || size > BLOB_FILE_MAX) return undefined
@@ -130,7 +141,8 @@ export function parseLocalFileRef(text: string): LocalFileRef | undefined {
     name = decodeURIComponent(m[3] as string)
     filePath = decodeURIComponent(m[4] as string)
   } catch { return undefined }
-  if (filePath === '' || /[\u0000\r\n]/.test(filePath) || !isAbsolute(filePath)) return undefined
+  if (name.length === 0 || name.length > BLOB_NAME_MAX) return undefined
+  if (filePath === '' || Buffer.byteLength(filePath, 'utf8') > LOCAL_PATH_BYTES_MAX || /[\u0000\r\n]/.test(filePath) || !isAbsolute(filePath)) return undefined
   return { local: true, sha256: m[1] as string, size, name: sanitizeBlobName(name), path: filePath }
 }
 

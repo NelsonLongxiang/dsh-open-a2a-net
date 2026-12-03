@@ -60,6 +60,24 @@ describe('#922 formatLocalFileRef / parseLocalFileRef', () => {
     })
   })
 
+  it('round-trips maximum-length CJK and Unicode filenames whose percent-encoded name exceeds 512 chars (#1021 B1)', () => {
+    const cjk80 = `${'月'.repeat(80)}.txt` // 84 chars, 244 UTF-8 bytes, 724 URL-encoded chars
+    const cjk120 = '月'.repeat(120) // 120 UTF-16 units, 1080 URL-encoded chars (exact max)
+    const emoji120 = '🚀'.repeat(60) // 120 UTF-16 units, 240 UTF-8 bytes, 720 URL-encoded chars
+    for (const name of [cjk80, cjk120, emoji120]) {
+      const filePath = join(tmpdir(), name)
+      const line = formatLocalFileRef({ sha256: sha(name), size: 12, name, path: filePath })
+      expect(parseFileRef(line)).toBeUndefined()
+      expect(parseLocalFileRef(line)).toEqual({
+        local: true,
+        sha256: sha(name),
+        size: 12,
+        name,
+        path: filePath,
+      })
+    }
+  })
+
   it('rejects relative paths, NUL/newlines, malformed digests, and oversized declarations', () => {
     const goodSha = sha('x')
     expect(parseLocalFileRef(`[A2A file] v1 local sha256=${goodSha} size=1 name=a.txt path=relative%2Fa.txt`)).toBeUndefined()
@@ -133,6 +151,34 @@ describe('#922 a2a_file_send + a2a_file_fetch on the same host', () => {
     })
     expect(existsSync(join(receiver.ws, FILE_INBOX_DIR))).toBe(false)
     expect(toolTaint('a2a_file_fetch', fetched)).toBe('a2a-file_fetch')
+  })
+
+  it('round-trips a real 80-char Chinese filename end-to-end through a2a_file_send -> ref -> a2a_file_fetch (#1021 B1)', async () => {
+    const h = harness()
+    const chineseName = `${'月'.repeat(80)}.txt` // 84 chars, 244 UTF-8 bytes, 724 encoded chars (>512)
+    const file = join(h.ws, chineseName)
+    const content = 'unicode-roundtrip-payload'
+    writeFileSync(file, content)
+    const sent = await h.run('a2a_file_send', { paths: [chineseName], team: 'dsh/bbbb2222' })
+    expect(sent.ok).toBe(true)
+    expect(sent.local).toBe(true)
+    const ref = (sent.refs as string[])[0]!
+    expect(ref.includes(`name=${encodeURIComponent(chineseName)}`)).toBe(true)
+
+    const receiver = harness({ sessionTeamOf: () => 'dsh/bbbb2222' })
+    const fetched = await receiver.run('a2a_file_fetch', { ref })
+    expect(fetched).toEqual({
+      ok: true,
+      local: true,
+      path: realpathSync(file),
+      size: Buffer.byteLength(content),
+      sha256: sha(content),
+      name: chineseName,
+      from: 'local',
+    })
+    expect(existsSync(join(receiver.ws, FILE_INBOX_DIR))).toBe(false)
+    expect(h.store.usage()).toMatchObject({ files: 0, bytes: 0 })
+    expect(h.routed).toHaveLength(0)
   })
 
   it('supports multiple files on same host (omitting single-file top-level path/sha256) and resolves symlinks to real path', async () => {

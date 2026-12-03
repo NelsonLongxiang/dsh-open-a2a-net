@@ -166,6 +166,11 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
             localFiles.push({ path: realPath, sha256, size: bytes.byteLength, name })
           }
           const refs = localFiles.map(f => formatLocalFileRef(f))
+          // Round-trip guard (#1021 B1): never return ok:true with a local ref that parseLocalFileRef would reject.
+          const unparseableIdx = refs.findIndex(r => parseLocalFileRef(r) === undefined)
+          if (unparseableIdx >= 0) {
+            return { ok: false, code: 'bad-path', error: `cannot encode local file reference for ${localFiles[unparseableIdx]!.path}`, peer_content: false }
+          }
           const single = localFiles.length === 1 ? localFiles[0] : undefined
           return {
             ok: true,
