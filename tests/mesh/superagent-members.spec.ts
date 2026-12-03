@@ -78,6 +78,7 @@ const O1_ID = 'session-c1111111cccc1111'
 const U1_ID = 'session-d1111111dddd1111'
 const R2_ID = 'session-a2222222aaaa2222'
 const M2_ID = 'session-b2222222bbbb2222'
+const SERVED_ID = 'session-e1111111eeee1111'
 
 /** Seed 50 realistic open tickets (~8 MB total JSON) directly into the primary team's state.json. */
 function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): void {
@@ -162,10 +163,22 @@ function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): vo
   }))
 }
 
-async function bootFixture(options: { seedHeavy?: boolean } = {}) {
+async function bootFixture(options: { seedHeavy?: boolean; seedServed?: boolean } = {}) {
   const home = tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
   if (options.seedHeavy === true) seedHeavyStore(home, 50, 5)
+  if (options.seedServed === true) {
+    const dir = join(home, 'a2a', 'superagent')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+      serves: {
+        url: 'http://remote.example',
+        key: 'A'.repeat(44),
+        members: [SERVED_ID],
+        team: 'other/canvas/far@deadbeef',
+      },
+    }))
+  }
 
   const storePath = join(home, 'a2a', 'owner-delegates.json')
   let nextDelegate = 0
@@ -198,6 +211,7 @@ async function bootFixture(options: { seedHeavy?: boolean } = {}) {
     [U1_ID, 'Offline Delta', MEMBER_PRESET],
     [R2_ID, 'Router Second', ROUTER_PRESET],
     [M2_ID, 'Member Second', MEMBER_PRESET],
+    [SERVED_ID, 'Served Remote Worker', MEMBER_PRESET],
   ]
   const created = defs.map(([id, name, preset]) => {
     const a = makeAgent(id, name)
@@ -340,6 +354,26 @@ describe('GET /__dsh_a2a/superagent/members (#1031)', () => {
       expect(missing.status).toBe(404)
       const methodNotAllowed = await f.send('/__dsh_a2a/superagent/members', { method: 'POST', key: true })
       expect(methodNotAllowed.status).toBe(405)
+    } finally { await f.dispose() }
+  })
+
+  it('excludes sessions listed only in settings.serves.members so served-team workers are never mistaken for local team members', async () => {
+    const f = await bootFixture({ seedServed: true })
+    try {
+      // Full state exposes serves.members separately as before.
+      const fullRes = await f.send('/__dsh_a2a/superagent', { key: true })
+      expect(fullRes.status).toBe(200)
+      const fullBody = await fullRes.json() as { serves?: { members?: string[] }; settings?: { members?: string[] } }
+      expect(fullBody.serves?.members).toEqual([SERVED_ID])
+      expect(fullBody.settings?.members).not.toContain(SERVED_ID)
+
+      // Lightweight /members returns only this team's own roster, never serves.members.
+      const res = await f.send('/__dsh_a2a/superagent/members', { key: true })
+      expect(res.status).toBe(200)
+      const body = await res.json() as { members: Array<{ sessionId: string; role: string }> }
+      const ids = body.members.map(m => m.sessionId)
+      expect(ids).toEqual([R1_ID, M1_ID, O1_ID, U1_ID])
+      expect(ids).not.toContain(SERVED_ID)
     } finally { await f.dispose() }
   })
 

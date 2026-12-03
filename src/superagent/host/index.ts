@@ -4177,8 +4177,11 @@ export class SuperagentHost {
 
   /**
    * Lightweight member snapshot (`GET /__dsh_a2a/superagent/members`, #1031):
-   * returns only the team's member roster (session id, seat name, role, loaded state, plus optional seatId/remote/repo/tip)
+   * returns only this team's own member roster (router, local members/observers, and remote members —
+   * session id, seat name, role, loaded state, plus optional seatId/remote/repo/tip)
    * with no tickets, threads, deliverables, reports, or activity.
+   * Local sessions in `settings.serves.members` (serving another host's team) are intentionally excluded
+   * so callers checking membership of this team never conflate served sessions with local team members.
    */
   membersView(): SuperagentMembersView {
     const s = this.settings
@@ -4231,9 +4234,6 @@ export class SuperagentHost {
         ...(repo !== undefined ? { repo } : {}),
         ...(tip !== undefined ? { tip } : {}),
       })
-    }
-    for (const id of s.serves?.members ?? []) {
-      pushLocal(id, observers.has(id) ? 'observer' : 'member')
     }
     return {
       teamId: this.d.decisionTeamId ?? '',
