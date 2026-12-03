@@ -145,6 +145,29 @@ describe('observer decision policy', () => {
     } finally { await f.host.stop() }
   })
 
+  it('#1013 retires an ended ticket from the owner board without deleting its audit or receipt', async () => {
+    const f = fixture()
+    const ticketId = 'ticket-retired', question = 'a completed question'
+    try {
+      f.host.store.atomic(() => f.host.store.tickets.save({ id: ticketId, title: 'fixture', updatedAt: new Date(T0).toISOString(), attention: { id: 'q1', question }, inputs: [] } as never))
+      vi.spyOn(f.host.executor, 'memberOfTicket').mockReturnValue({ member: worker } as never)
+      const book = bookOf(f.host)
+      book.forTicket({ ticketId, question, questionVersion: 'q1', by: worker, at: new Date(f.clock.now).toISOString(), spec })
+      const card = f.cards().find(row => row.eligible)!
+      expect(choose(f.host, card.cardId, card.generation)).toMatchObject({ ok: true, state: 'applied' })
+      expect(f.host.observerDecisionBoard()).toHaveLength(1)
+      const ticket = f.host.store.tickets.get(ticketId)!
+      f.host.store.atomic(() => f.host.store.tickets.save({ ...ticket, ended: { outcome: 'completed', at: new Date(f.clock.now).toISOString() } } as never))
+      expect(f.host.decisionCards()).toHaveLength(0)
+      expect(f.host.observerDecisionBoard()).toEqual([])
+      expect(book.observerHistory()).toHaveLength(1)
+      expect(f.host.observerDecisionReceipts(worker, ticketId)).toMatchObject({ receipts: [{ cardId: card.cardId, generation: card.generation }] })
+      const restored = f.open()
+      try { expect(restored.observerDecisionBoard()).toEqual([]); expect(bookOf(restored).observerHistory()).toHaveLength(1) }
+      finally { await restored.stop() }
+    } finally { await f.host.stop() }
+  })
+
   it('restores the archived decision after answering and opening the same question again', async () => {
     const f = fixture()
     const ticketId = 'ticket-archive'
