@@ -169,15 +169,19 @@ describe('explicit market ygl pilot', () => {
   const search = { domain: 'kb', action: 'search', query: 'example' }
   const add = { domain: 'kb', action: 'add', name: 'Example', body: 'Synthetic note' }
 
-  it.each([false, true])('rechecks the market scope after a pending token exchange (scope changed=%s)', async changed => {
+  it.each([['scope', false], ['scope', true], ['prefix', false], ['prefix', true]] as const)('rechecks the market %s after a pending token exchange (changed=%s)', async (field, changed) => {
     const t = await harness(undefined, {})
     try {
       const write = t.defs.get(writeTool)!, enteredTokenWait = t.held()
       const pending = write.execute(add, { agent: { id: t.running.member } })
       await enteredTokenWait
       expect(t.toolCalls()).toBe(0)
-      const scope = changed ? 'bench:team-b' : 'bench:team-a'
-      expect(t.h.saveSettings({ mcp: [{ ...pilotServer, marketYgl: { ...pilotServer.marketYgl, scope } }] }, () => true)).toMatchObject({ ok: true })
+      const marketYgl = { ...pilotServer.marketYgl }
+      if (changed) {
+        if (field === 'scope') marketYgl.scope = 'bench:team-b'
+        else marketYgl.prefix = 'yglb'
+      }
+      expect(t.h.saveSettings({ mcp: [{ ...pilotServer, marketYgl }] }, () => true)).toMatchObject({ ok: true })
       t.release()
       const out = await pending
       if (changed) {
