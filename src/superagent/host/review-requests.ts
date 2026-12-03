@@ -33,6 +33,8 @@ export interface ReviewRecord {
   /** #877: the team identity the task id was recorded under; a retry is refused if it changed. Absent on the session path. */
   sender?: string
   verdict?: ReviewVerdict
+  /** Verified FAIL events survive the next head replacing the latest review request. */
+  deliveryFailures?: Array<{ task: string; head: string; at: string }>
   /** #881 v2 B2: reviewer receipts the network ledger did not settle positively: kept, never a verdict. */
   unsettled?: UnsettledReceipt[]
 }
@@ -146,6 +148,10 @@ export class ReviewRequests {
     this.flushStartNotes()
     const reviewer = this.d.reviewer()
     const current = this.records[thread]
+    if (current?.verdict?.checked === 'verified' && !current.verdict.pass && !(current.deliveryFailures ?? []).some(e => e.task === current.task)) {
+      current.deliveryFailures = [...(current.deliveryFailures ?? []), { task: current.task, head: current.head, at: current.verdict.at }]
+      this.save()
+    }
     // #877: a request recorded with its task id whose outcome is not known yet is asked again under that same id.
     const retry = current !== undefined && current.head === head && current.state === 'asking' && current.task !== '' && current.sender !== undefined
     if (reviewer === undefined || this.asking.has(thread) || (current?.head === head && !retry)) return
@@ -160,7 +166,7 @@ export class ReviewRequests {
         // #877: the task id and the team identity are recorded before the send; a restart or a failed send keeps them.
         const sender = retry ? current.sender! : await this.d.sender!()
         const id = retry ? current.task : (this.d.taskId?.() ?? `rev-${randomUUID()}`)
-        if (!retry) { this.records[thread] = { thread, ticketId, head, task: id, reviewer, at: new Date().toISOString(), state: 'asking', sender }; this.save() }
+        if (!retry) { this.records[thread] = { thread, ticketId, head, task: id, reviewer, ...(current?.deliveryFailures ? { deliveryFailures: current.deliveryFailures } : {}), at: new Date().toISOString(), state: 'asking', sender }; this.save() }
         // #885 review B4: asked again, it goes to the reviewer the id was recorded for, never to a newly configured one.
         const to = retry ? current.reviewer : reviewer
         let task: string | undefined
@@ -174,18 +180,18 @@ export class ReviewRequests {
         if (task !== id) throw new Error(`review request answered for task ${task}, not ${id}; kept to ask again under ${id}`)
         // #885 review B2: a verdict that arrived while the send was in flight is kept.
         const now = this.records[thread]
-        this.records[thread] = { thread, ticketId, head, task, reviewer: to, at: now!.at, sender, ...(now?.verdict !== undefined ? { verdict: now.verdict } : {}) }
+        this.records[thread] = { thread, ticketId, head, task, reviewer: to, ...(now?.deliveryFailures ? { deliveryFailures: now.deliveryFailures } : {}), at: now!.at, sender, ...(now?.verdict !== undefined ? { verdict: now.verdict } : {}) }
         this.save()
         return
       }
       // Recorded before the send: a restart before the task id is kept finds it (see the constructor).
-      this.records[thread] = { thread, ticketId, head, task: '', reviewer, at: new Date().toISOString(), state: 'asking' }
+      this.records[thread] = { thread, ticketId, head, task: '', reviewer, ...(current?.deliveryFailures ? { deliveryFailures: current.deliveryFailures } : {}), at: new Date().toISOString(), state: 'asking' }
       this.save()
       let task: string | undefined
       // A thrown send is tried again on a later read, as before: the record goes back to what it was.
       try { task = await this.d.ask(reviewer, text) } catch (error) { restore(); throw error }
       if (task === undefined) { restore(); this.d.logger.warn('superagent: the reviewer %s is not linked; no review request was sent', reviewer); return }
-      this.records[thread] = { thread, ticketId, head, task, reviewer, at: this.records[thread]!.at }
+      this.records[thread] = { thread, ticketId, head, task, reviewer, ...(current?.deliveryFailures ? { deliveryFailures: current.deliveryFailures } : {}), at: this.records[thread]!.at }
       this.save()
     } finally { this.asking.delete(thread) }
   }
@@ -219,6 +225,7 @@ export class ReviewRequests {
     const read = readVerdict(trigger.text, record.head)
     // #885 review B2: the reviewer answered this task, so it is no longer being asked (a later read does not ask again).
     delete record.state
+    if (read.checked === 'verified' && !read.pass) record.deliveryFailures = [...(record.deliveryFailures ?? []).filter(e => e.task !== record.task), { task: record.task, head: record.head, at: trigger.at }]
     record.verdict = { pass: read.pass, checked: read.checked, ...(read.reason !== undefined ? { reason: read.reason } : {}), text: clip(trigger.text, 500), at: trigger.at }
     this.save()
     const label = read.checked === 'verified' ? `已核对完整提交 ${record.head}` : `参考，未核验：${read.reason ?? ''}`
