@@ -453,8 +453,11 @@ export class MemberExecutor implements Executor {
         ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
       }
     }
-    if (input.member === null) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
-    else if (typeof input.member === 'string') this.ticketMembers[input.ticketId] = { member: input.member, named: true }
+    if (input.member === null) {
+      if (existingMember?.named === true) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
+    } else if (typeof input.member === 'string') {
+      this.ticketMembers[input.ticketId] = { member: input.member, named: true }
+    }
     this.schedulingAudit.push(audit)
     try {
       this.save()

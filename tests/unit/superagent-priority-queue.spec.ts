@@ -110,6 +110,9 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
   })
 
   it('bounds consecutive priority launches by PRIORITY_QUOTA so waiting normal tickets are not starved', async () => {
+    const MAX_TEST_QUOTA = 10
+    expect(PRIORITY_QUOTA, `PRIORITY_QUOTA must stay bounded (<= ${MAX_TEST_QUOTA}) to prevent starving normal tickets`).toBeGreaterThanOrEqual(1)
+    expect(PRIORITY_QUOTA, `PRIORITY_QUOTA must stay bounded (<= ${MAX_TEST_QUOTA}) to prevent starving normal tickets`).toBeLessThanOrEqual(MAX_TEST_QUOTA)
     const m = await makeTeam({ local: ['session-r', 'session-m1'] })
     const t0 = m.accept('busy-0')
     await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t0) })
@@ -378,5 +381,58 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
       configureOwnerDelegates(undefined)
       await m.h.stop()
     }
+  })
+
+  it('rolls back priority, designated seat, and audit trail when persistence fails in applyScheduling', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'] })
+    const t0 = m.accept('busy-m1', { member: 'session-m1' })
+    const t0b = m.accept('busy-m2', { member: 'session-m2' })
+    await vi.waitFor(() => {
+      expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t0)
+      expect(m.h.executor.bindingOf('session-m2')?.ticketId).toBe(t0b)
+    })
+    const q1 = m.accept('queued-rollback', { member: 'session-m1' })
+    expect(m.h.executor.priorityOf(q1)).toBe('normal')
+    expect(m.h.executor.memberOfTicket(q1)).toEqual({ member: 'session-m1', named: true })
+    expect(m.h.executor.schedulingAuditList(q1)).toHaveLength(0)
+
+    const saveSpy = vi.spyOn(m.h.executor as unknown as { save: () => void }, 'save').mockImplementation(() => {
+      throw new Error('disk full')
+    })
+    try {
+      expect(() => m.h.scheduleTicket({
+        ticketId: q1,
+        priority: 'priority',
+        member: 'session-m2',
+        reason: 'should roll back',
+        actor: 'browser-owner',
+      })).toThrow('disk full')
+      expect(m.h.executor.priorityOf(q1)).toBe('normal')
+      expect(m.h.executor.memberOfTicket(q1)).toEqual({ member: 'session-m1', named: true })
+      expect(m.h.executor.schedulingAuditList(q1)).toHaveLength(0)
+    } finally {
+      saveSpy.mockRestore()
+      await m.h.stop()
+    }
+  })
+
+  it('clearing designated seat alongside a priority change preserves a non-named retry seat preference (D7)', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
+    const t0 = m.accept('busy-m1', { member: 'session-m1' })
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t0) })
+    const q1 = m.accept('retry-preferred')
+    // Simulate a D7 non-named seat preference recorded from a previous attempt.
+    ;(m.h.executor as unknown as { ticketMembers: Record<string, { member: string; named: boolean }> }).ticketMembers[q1] = { member: 'session-m1', named: false }
+
+    const res = m.h.scheduleTicket({
+      ticketId: q1,
+      priority: 'priority',
+      member: null,
+      reason: 'promote without wiping retry preference',
+      actor: 'browser-owner',
+    })
+    expect(res).toMatchObject({ ok: true, changed: true, priority: 'priority' })
+    expect(m.h.executor.memberOfTicket(q1)).toEqual({ member: 'session-m1', named: false })
+    await m.h.stop()
   })
 })
