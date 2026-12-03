@@ -2425,7 +2425,7 @@ describe('a2a control-route authorization', () => {
   describe('#783: the host\'s logged-in browser owner behind a reverse proxy', () => {
     const PROXIED = 'https://dsh.tailnet.example.ts.net'
     /** Mount the plugin with a host Connection that admits only PROXIED with the fixture browser login. */
-    async function mountWithConnection(overrides: Partial<Config> = {}, connection: 'mock' | 'none' | 'throws' = 'mock'): Promise<{ ctx: Context; state: (req: FakeReq) => FakeRes; admitted: () => number }> {
+    async function mountWithConnection(overrides: Partial<Config> = {}, connection: 'mock' | 'none' | 'throws' = 'mock'): Promise<{ ctx: Context; state: (req: FakeReq) => FakeRes; route: (path: string, req: FakeReq) => FakeRes; admitted: () => number }> {
       const ctx = new Context()
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
@@ -2453,6 +2453,13 @@ describe('a2a control-route authorization', () => {
         state: (req: FakeReq) => {
           const res = fakeResponse()
           stateRoute.handler(req, res)
+          return res
+        },
+        route: (path: string, req: FakeReq) => {
+          const found = routes.find(entry => entry.path === path)
+          if (found === undefined) throw new Error(`route not registered: ${path}`)
+          const res = fakeResponse()
+          found.handler(req, res)
           return res
         },
         admitted: () => connection === 'mock' ? (ctx.get('connection') as unknown as MockGuiConnection).requests.length : 0,
@@ -2519,9 +2526,29 @@ describe('a2a control-route authorization', () => {
       }
       // Loopback alone is not a key on a keyed host.
       expect(state(request({}, '127.0.0.1')).state.status).toBe(401)
-      // A cross-site page is refused before the host is asked, even with a valid login.
+      // A cross-site page is refused before the host is asked, even with a valid login: an origin refusal (403, #1024).
       const before = admitted()
-      expect(state(proxied({ 'sec-fetch-site': 'cross-site' })).state.status).toBe(401)
+      for (const headers of [{ 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' }, { 'sec-fetch-site': 'cross-site', 'x-api-key': 'wrong' }]) {
+        const res = state(proxied(headers))
+        expect(res.state.status, JSON.stringify(headers)).toBe(403)
+        expect(res.state.body).toContain('untrusted origin')
+      }
+      expect(admitted()).toBe(before)
+      await ctx.fiber.dispose()
+    })
+
+    it('5d. #1024: on a keyed host the real outer gate refuses a cross-site score with 403 and nothing behind it runs', async () => {
+      const { ctx, route, admitted } = await mountWithConnection({ apiKey: 'sekrit', superagent: true, dshHome: tmpHome() })
+      await vi.waitFor(() => { expect(route('/__dsh_a2a/superagent/deliverables', request({}, '127.0.0.1')).state.status).toBe(401) })
+      const before = admitted()
+      const touched: string[] = []
+      const req = { ...proxied({ 'sec-fetch-site': 'cross-site' }), method: 'POST', url: '/__dsh_a2a/superagent/deliverables' }
+      // Any body read would subscribe to the request stream.
+      Object.assign(req, { on: (event: string) => { touched.push(event); return req } })
+      const res = route('/__dsh_a2a/superagent/deliverables', req)
+      expect(res.state.status).toBe(403)
+      expect(res.state.body).toContain('untrusted origin')
+      expect(touched).toEqual([])
       expect(admitted()).toBe(before)
       await ctx.fiber.dispose()
     })
