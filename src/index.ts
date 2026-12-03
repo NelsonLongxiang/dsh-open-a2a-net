@@ -39,7 +39,7 @@ import { CanvasStore, canvasNameReserved, isRemoteMemberRef, legacyBareMember } 
 import { childRegistration, linkRootRequester } from './canvas-root.ts'
 import { inactiveContextError } from './context-live.ts'
 import { splitQualifiedMember, memberProvenance, qualifiedSessionMember, pinnedCallerDeclares } from './canvas-member.ts'
-import { decodeSessionLog, extractTranscript, TRANSCRIPT_MAX_FILE_BYTES } from './session-transcript.ts'
+import { readTranscriptTail, TRANSCRIPT_MAX_FILE_BYTES } from './session-transcript.ts'
 import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
@@ -3844,7 +3844,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (logPath === undefined) return { ok: false, error: 'no log artifact for this session' }
     const stat = statSync(logPath)
     if (stat.size > TRANSCRIPT_MAX_FILE_BYTES) return { ok: false, error: 'session log exceeds the size cap' }
-    const entries = extractTranscript(decodeSessionLog(readFileSync(logPath)), limit)
+    const entries = readTranscriptTail(readFileSync(logPath), { limit })
     return { ok: true, id, messages: entries.map(entry => ({ role: entry.role, text: entry.text, ...(entry.time !== undefined ? { time: entry.time } : {}) })) }
   }
 
