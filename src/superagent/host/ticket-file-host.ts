@@ -1,5 +1,5 @@
 /** #983: the existing owner-approved peer binding selects one local receiver, never a canvas audience. */
-import { resolve } from 'node:path'
+import { resolveTicketFilePaths } from './ticket-file-source.ts'
 import type { BlobGrant } from '../../blob-store.ts'
 import { PeerChannelBook, PEER_CHANNEL_LIFETIME } from './peer-channel.ts'
 import { NO_TICKET_FILE_REFERENCE, TicketFiles, ticketFileReportHash, type TicketFileChannel, type TicketFileContext, type TicketDelivery } from './ticket-files.ts'
@@ -45,7 +45,7 @@ export class TicketFileHost {
     if (!context) return { ok: false, code: 'file-delivery-not-granted', delivery: NO_TICKET_FILE_REFERENCE, error: 'ordinary files require this local held assignment and its existing owner-approved local receiving peer; no new audience or peer approval is created' }
     const cwd = this.p.cwd(sender)
     if (!cwd) return { ok: false, code: 'project-root-unknown', delivery: NO_TICKET_FILE_REFERENCE }
-    const reserved = this.files.prepare(context, paths.map(path => resolve(cwd, path)), state, summary, deliveryKey as string | undefined)
+    const reserved = this.files.prepare(context, resolveTicketFilePaths(context.workspace, cwd, paths as string[]), state, summary, deliveryKey as string | undefined)
     if (!reserved.ok) return { ...reserved }
     const record = reserved.delivery, previouslyAccepted = this.files.view(record).reportAccepted
     if (!this.current(context)) { reserved.rollbackFresh(); return { ok: false, code: 'file-delivery-binding-changed', delivery: this.files.view(record) } }

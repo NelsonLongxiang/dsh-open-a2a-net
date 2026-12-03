@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -16,11 +16,12 @@ const router = 'session-router', sender = 'session-sender', receiver = 'session-
 const origin = 'http://127.0.0.1:3999'
 const remoteRef = 'remote/01234567@abcdef12'
 type Def = { name: string; execute(args: unknown, exec: unknown): Promise<Record<string, any>> }
-async function team(remote = false, initialWorkspaceKnown = true) {
-  const home = mkdtempSync(join(tmpdir(), 'ticket-file-host-')), project = join(home, 'project')
-  mkdirSync(project); writeFileSync(join(project, 'package.json'), '{}')
+async function team(remote = false, initialWorkspaceKnown = true, ancestorAlias = false) {
+  const home = mkdtempSync(join(tmpdir(), 'ticket-file-host-')), project = ancestorAlias ? join(home, 'actual-parent', 'project') : join(home, 'project')
+  mkdirSync(project, { recursive: true }); writeFileSync(join(project, 'package.json'), '{}')
   let members = [router,sender,receiver,stranger]
   let cwd = project, workspaceVisible = initialWorkspaceKnown
+  if (ancestorAlias) { const parentAlias = join(home, 'parent-alias'); symlinkSync(join(home, 'actual-parent'), parentAlias, 'dir'); cwd = join(parentAlias, 'project') }
   const sent: Array<[string,string]> = []
   const clock = { now: Date.parse('2026-11-26T10:00:00Z') }
   const store = new BlobStore(join(home, 'file-channel'), () => clock.now)
@@ -50,10 +51,37 @@ async function team(remote = false, initialWorkspaceKnown = true) {
   const dir = join(project,'tmp',ticket); mkdirSync(dir, { recursive: true })
   const path = join(dir,'artifact.bin'), bytes = Buffer.from([0,255,1,2,9,13]); writeFileSync(path,bytes)
   const approve = async (to = receiver) => { clock.now++; const proposed = await h.proposePeerChannel(sender,ticket,to,'Receive the isolated current ticket artifact'); expect(proposed).toMatchObject({ ok: true }); expect(h.decide(proposed.id as string,'choose','o1',undefined,undefined,true)).toMatchObject({ ok: true, granted: true }) }
-  return { h, open, store, project, path, bytes, sent, call, ticket, approve, network, clock, wire, setWorkspace: (next: string) => { cwd = next; workspaceVisible = true }, removeSender: () => { members = members.filter(id => id !== sender); h.poolChanged() }, removeReceiver: () => { members = members.filter(id => id !== receiver); h.poolChanged() } }
+  return { h, open, store, project, path, bytes, sent, call, ticket, approve, network, clock, wire, workspace: cwd, setWorkspace: (next: string) => { cwd = next; workspaceVisible = true }, removeSender: () => { members = members.filter(id => id !== sender); h.poolChanged() }, removeReceiver: () => { members = members.filter(id => id !== receiver); h.poolChanged() } }
 }
 
 describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
+  it.each([false, true])('delivers through the Host-captured ancestor alias (nested cwd=%s) only to the approved receiver', async nested => {
+    const f = await team(false, true, true)
+    try {
+      await f.approve()
+      if (nested) f.setWorkspace(join(f.workspace, 'tmp', f.ticket))
+      const path = nested ? 'artifact.bin' : join('tmp', f.ticket, 'artifact.bin')
+      const out = await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'Alias workspace artifact', files: [path], file_to: receiver })
+      expect(out.ok, String(out.code)).toBe(true)
+      expect(out).toMatchObject({ ok: true, delivery: { state: 'granted', reportAccepted: true }, notificationQueued: true })
+      const ref = out.delivery.files[0].ref
+      expect(await f.call('a2a_file_fetch', stranger, { ref })).toMatchObject({ ok: false, code: 'not-granted' })
+      const fetched = await f.call('a2a_file_fetch', receiver, { ref })
+      expect(fetched).toMatchObject({ ok: true, sha256: createHash('sha256').update(f.bytes).digest('hex') })
+      expect(readFileSync(fetched.path as string)).toEqual(f.bytes)
+      expect(f.network).not.toHaveBeenCalled()
+    } finally { await f.h.stop() }
+  })
+  it('does not normalize a changed cwd through a link inside the captured workspace', async () => {
+    const f = await team(false, true, true)
+    try {
+      await f.approve()
+      const alias = join(f.project, 'internal-alias'); symlinkSync(join(f.project, 'tmp', f.ticket), alias, 'dir')
+      f.setWorkspace(alias)
+      expect(await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'Refuse internal alias', files: ['artifact.bin'], file_to: receiver })).toMatchObject({ ok: false, code: 'source-path-denied' })
+      expect(f.store.grantsBy(sender)).toEqual([])
+    } finally { await f.h.stop() }
+  })
   it.each(['progress', 'ready'])('ordinary files preserve the merged deliverable semantics for %s', async state => {
     const f = await team()
     try {

@@ -10,15 +10,32 @@ const inside = (path: string, root: string): boolean => { const r = relative(roo
 const marker = (root: string): boolean => ['.git', 'package.json'].some(name => { try { return existsSync(join(root, name)) && !lstatSync(join(root, name)).isSymbolicLink() } catch { return false } })
 const protectedPart = (part: string): boolean => part.startsWith('.') || ['data', 'home', 'state', 'credentials', 'secrets', 'node_modules', 'a2a-inbox', 'feedback'].includes(part.toLowerCase()) || /\.(?:db|sqlite|sqlite3|key|pem|p12|pfx|kdbx)$/i.test(part)
 
+/** Resolve a Host-known cwd spelling against the immutable assignment root, without following source-file links. */
+export function resolveTicketFilePaths(workspace: string, cwd: string, paths: readonly string[]): string[] {
+  const absolute = paths.map(path => resolve(cwd, path))
+  try {
+    const root = realpathSync(workspace), physicalCwd = realpathSync(cwd)
+    const spelling = resolve(cwd, relative(physicalCwd, root))
+    if (lstatSync(spelling).isSymbolicLink() || realpathSync(spelling) !== root) return absolute
+    return absolute.map(path => inside(path, spelling) ? resolve(root, relative(spelling, path)) : path)
+  } catch { return absolute } // Unproven aliases keep their original spelling for the reader's strict scope checks.
+}
+
 /** All paths are checked and read before the caller creates any grant. No scans or ambient system homes. */
 export function readTicketFileSources(workspace: string, ticketId: string, paths: readonly string[], repo?: string): TicketFileSource[] {
   if (!/^[A-Za-z0-9._-]{1,80}$/.test(ticketId) || !isAbsolute(workspace)) throw new TicketFileSourceError('project-root-unknown')
   if (paths.length < 1 || paths.length > 16 || paths.some(p => typeof p !== 'string' || p.length > 2048 || /[\u0000-\u001f]/.test(p))) throw new TicketFileSourceError('files')
+  const workspacePath = resolve(workspace)
   let cwd: string
-  try { cwd = realpathSync(workspace); if (cwd !== resolve(workspace)) throw new TicketFileSourceError('source-path-denied') } catch { throw new TicketFileSourceError('project-root-unknown') }
+  try {
+    if (lstatSync(workspacePath).isSymbolicLink()) throw new TicketFileSourceError('source-path-denied')
+    cwd = realpathSync(workspacePath)
+  } catch (error) { if (error instanceof TicketFileSourceError) throw error; throw new TicketFileSourceError('project-root-unknown') }
   const seen = new Set<string>()
   return paths.map(p => {
-    const abs = resolve(cwd, p)
+    // Rebase only the host-known workspace spelling; links within it remain subject to the checks below.
+    const workspaceAbs = resolve(workspacePath, p)
+    const abs = inside(workspaceAbs, workspacePath) ? resolve(cwd, relative(workspacePath, workspaceAbs)) : workspaceAbs
     if (!inside(abs, cwd)) throw new TicketFileSourceError('source-path-denied')
     const first = relative(cwd, abs).split(sep)[0]!
     const rootedProject = marker(cwd)

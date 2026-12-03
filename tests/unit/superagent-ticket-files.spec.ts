@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, linkSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, linkSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BlobStore, LOCAL_TICKET_BLOB_PREFIX } from '../../src/blob-store.ts'
@@ -33,6 +33,32 @@ describe('#983 scoped ticket artifact source', () => {
     const link = join(f.artifact, 'link.txt'); symlinkSync(outside, link)
     for (const p of [outside, hidden, link, join(f.project, 'tmp', 'another-ticket', 'x')]) expect(() => readTicketFileSources(f.project, f.context.ticketId, [p])).toThrow()
     expect(f.store.grantsBy('sender')).toHaveLength(0)
+  })
+  it.each([
+    [false, 'relative'], [false, 'workspace-absolute'], [false, 'canonical-absolute'],
+    [true, 'relative'], [true, 'workspace-absolute'], [true, 'canonical-absolute'],
+  ] as const)('accepts an ancestor symlink (container=%s, path=%s), but refuses links inside the workspace', (container, pathKind) => {
+    const f = fixture(), parent = join(f.root, 'actual-parent'), project = join(parent, 'workspace', 'project')
+    const artifact = join(project, 'tmp', f.context.ticketId), a = join(artifact, 'a.txt')
+    mkdirSync(artifact, { recursive: true }); writeFileSync(join(project, 'package.json'), '{}'); writeFileSync(a, 'one')
+    const parentAlias = join(f.root, 'parent-alias'); symlinkSync(parent, parentAlias, 'dir')
+    const workspace = container ? join(parentAlias, 'workspace') : join(parentAlias, 'workspace', 'project')
+    const localPath = join(...(container ? ['project'] : []), 'tmp', f.context.ticketId, 'a.txt')
+    const input = pathKind === 'relative' ? localPath : pathKind === 'workspace-absolute' ? join(workspace, localPath) : a
+    const source = readTicketFileSources(workspace, f.context.ticketId, [input], 'owner/project')[0]!
+    expect(source).toMatchObject({ project: realpathSync(project), name: 'a.txt', size: 3 })
+    expect(new TextDecoder().decode(source.bytes)).toBe('one')
+    const fileAlias = join(artifact, 'file-alias.txt'); symlinkSync(a, fileAlias)
+    const dirAlias = join(project, 'tmp', 'ticket-alias'); symlinkSync(artifact, dirAlias, 'dir')
+    expect(() => readTicketFileSources(workspace, f.context.ticketId, [fileAlias])).toThrow('source-path-denied')
+    expect(() => readTicketFileSources(workspace, f.context.ticketId, [join(dirAlias, 'a.txt')])).toThrow('source-path-denied')
+    expect(f.store.grantsBy('sender')).toEqual([])
+  })
+  it('preserves the workspace-leaf symlink refusal code and still distinguishes a missing workspace', () => {
+    const f = fixture(), alias = join(f.root, 'project-alias')
+    symlinkSync(f.project, alias, 'dir')
+    expect(() => readTicketFileSources(alias, f.context.ticketId, [join('tmp', f.context.ticketId, 'a.txt')])).toThrow('source-path-denied')
+    expect(() => readTicketFileSources(join(f.root, 'missing'), f.context.ticketId, [f.a])).toThrow('project-root-unknown')
   })
   it('refuses a ticket-local hard link to bytes outside its namespace before granting anything', () => {
     const f = fixture(), outside = join(f.root, 'outside.txt'), alias = join(f.artifact, 'hard.txt')
