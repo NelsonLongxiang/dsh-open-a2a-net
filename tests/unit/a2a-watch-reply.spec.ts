@@ -193,12 +193,36 @@ describe('P3-8 · failures retry until 24 hours, then the message is gone with a
     expect(f.state.get(KV.sendFailed)).toEqual({ 'reply:0123': new Date(T0).toISOString() })
     await expect(sendReply(f.ctx, f.commands, message(), at(T0 + GONE_AFTER_MS - 1))).rejects.toThrow('exited 1')
     expect(f.state.get(KV.sendFailed)).toEqual({ 'reply:0123': new Date(T0).toISOString() })
-    expect(f.reports).toEqual([])
+    // 3.65 (2026-11-23): each failed attempt is reported at once, the reply kept for another try.
+    expect(f.reports).toEqual([0, 1].map(() => ['a2a-reply', expect.objectContaining({ state: 'error', detail: expect.stringContaining('kept for another try'), values: { task: 'task-1' } })]))
+    f.reports.length = 0
     expect(await sendReply(f.ctx, f.commands, message(), at(T0 + GONE_AFTER_MS))).toBe('gone')
     expect(f.reports).toEqual([['a2a-reply', expect.objectContaining({ state: 'error', detail: expect.stringContaining('24 hours'), values: { task: 'task-1' } })]])
     expect(f.state.get(KV.sendFailed)).toEqual({})
     // The health record keeps the task id, never the free text.
-    expect(f.state.get(KV.healthLog)).toEqual([expect.objectContaining({ entry: 'a2a-reply', values: { task: 'task-1' } })])
+    expect(f.state.get(KV.healthLog)).toEqual([0, 1, 2].map(() => expect.objectContaining({ entry: 'a2a-reply', values: { task: 'task-1' } })))
+    expect(JSON.stringify(f.state.get(KV.healthLog))).not.toContain('kept for another try')
+  })
+
+  it('3.65: a refused send is reported at once with the CLI\'s own reason, and the warning clears when the reply goes out', async () => {
+    let refused = true
+    const refusal = Object.assign(new CliExit(1), { stdout: JSON.stringify({ error: 'not forwarded: target is outside sender scope: no team membership', delivery: 'not-sent', class: 'retry' }) })
+    const f = fake(cli({ receipt: () => { if (refused) throw refusal; return '{"delivered":true,"class":"sent"}' } }))
+    await expect(sendReply(f.ctx, f.commands, message(), at(T0))).rejects.toThrow('exited 1')
+    expect(f.reports).toEqual([['a2a-reply', expect.objectContaining({ state: 'error', detail: expect.stringContaining('outside sender scope'), values: { task: 'task-1' } })]])
+    expect(f.state.get(KV.answered)).toBeUndefined()
+    refused = false
+    expect(await sendReply(f.ctx, f.commands, message(), at(T0 + 60_000))).toBe('sent')
+    expect(f.reports.at(-1)).toEqual(['a2a-reply', expect.objectContaining({ state: 'ready', values: { task: 'task-1' } })])
+    expect(f.state.get(KV.sendFailed)).toEqual({})
+  })
+
+  it('#853 review: without a CLI reason the warning uses fixed wording, never the error message (it may hold the command line)', async () => {
+    const f = fake(cli({ receipt: () => { throw Object.assign(new CliExit(1), { message: 'a2a-net receipt task-1 --to dsh/aaaa1111 -- the PR is ready' }) } }))
+    await expect(sendReply(f.ctx, f.commands, message(), at(T0))).rejects.toThrow()
+    const detail = (f.reports[0]![1] as Health).detail
+    expect(detail).toContain('the a2a-net command failed (exit 1)')
+    expect(detail).not.toContain('the PR is ready')
   })
 
   it('a failed recheck counts as a failure too, and a later success clears the record', async () => {
@@ -284,5 +308,18 @@ describe('plan P · pages for rows or a loss, and one heartbeat an hour with the
     f.ctx.receive = receive
     await pollMailbox(f.ctx, new AbortController().signal, at(T0 + 30_000))
     expect(pages(f).filter(p => p.heartbeat)).toEqual([expect.objectContaining({ rounds: 1, rows: 2 })])
+  })
+})
+
+describe('delivery artifacts in ending receipt envelope', () => {
+  it('carries full delivery identifiers together with split parts only on a formal result receipt', async () => {
+    const f = fake(cli()), artifacts = [{ kind: 'deliverable', id: 'full-final-ticket-number' }]
+    await sendReply(f.ctx, f.commands, message(), at(T0), { artifacts, tickets: [{ id: 'part' }] })
+    const receipt = f.runs.find(args => args[1] === 'receipt')!
+    expect(JSON.parse(receipt[receipt.indexOf('--artifacts') + 1]!)).toEqual(artifacts)
+    expect(JSON.parse(receipt[receipt.indexOf('--tickets') + 1]!)).toEqual([{ id: 'part' }])
+    const held = fake(cli())
+    await sendReply(held.ctx, held.commands, message(), at(T0), { artifacts, holdReceipt: true })
+    expect(held.runs.some(args => args.includes('--artifacts'))).toBe(false)
   })
 })

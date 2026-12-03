@@ -4,13 +4,37 @@
  * The host looks at its health every 15 minutes. A problem that is new raises one decision card (P2: 去处理 or 先忽略
  * 24 小时); the same problem while it lasts raises nothing more, a problem that goes away takes its undecided card back,
  * and a decision holds the reminder off (24 h for 忽略, an hour otherwise). The boot grace period raises nothing.
+ * receipt-unsettled is the exception: after one successful delivery, unchanged repeats are only recorded.
  * Each team's host keeps its own reminders. The card carries its problem's key in `reason`, so a restart rebuilds the
  * pairing from the open cards and a problem that went away while the host was down still takes its card back.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/health-reminders
  */
 
+import { createHash } from 'node:crypto'
+
 /** One health problem, as health() reports it. */
-export interface HealthProblem { readonly code: string; readonly session?: string; readonly ticketId?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number }
+export interface HealthProblem { readonly code: string; readonly session?: string; readonly name?: string; readonly ticketId?: string; readonly task?: string; readonly detail?: string; readonly title?: string; readonly reason?: string; readonly repo?: string; readonly count?: number; readonly minutes?: number }
+
+/** One deduplicated `receipt-unsettled` delivery record (#1022). */
+export interface ReceiptUnsettledDedupRow {
+  readonly key: string
+  readonly dedupKey: string
+  readonly ticketId: string
+  readonly task: string
+  readonly code: string
+  readonly firstDeliveredAt: number
+  readonly duplicates: number
+  readonly lastSeenAt: number
+}
+
+/** Optional persistence and audit hook for deduplicated `receipt-unsettled` alerts (#1022). */
+export interface HealthDedupOptions {
+  readonly persist?: {
+    readonly load: () => ReadonlyArray<ReceiptUnsettledDedupRow>
+    readonly save: (rows: ReadonlyArray<ReceiptUnsettledDedupRow>) => void
+  }
+  readonly onDuplicate?: (row: ReceiptUnsettledDedupRow) => void
+}
 
 /** How often the host looks (reliability R7: 对照上游的每小时,这里 15 分钟). */
 export const HEALTH_TICK_MS = 15 * 60_000
@@ -42,12 +66,28 @@ export const healthToken = (key: string): string => `[健康 ${key}]`
 
 /** What the observer is told about a problem it sees first. */
 export const observerNotice = (problem: HealthProblem, key: string): string =>
-  `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），一小时内没有处理就直接交属主。处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
+  `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），${problem.code === 'receipt-unsettled' ? '相同告警后续仅记录，不再重复通知或自动升级属主；状态或内容变化后再通知。' : '一小时内没有处理就直接交属主。'}处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
+
+/** Outbound/review task id of a `receipt-unsettled` problem (#1022). */
+export const receiptUnsettledTask = (problem: HealthProblem): string =>
+  problem.task ?? (/task\s+([^\s：:]+)/.exec(problem.detail ?? '')?.[1] ?? '')
+
+/** Content digest of a `receipt-unsettled` alert for deduplication (#1022). */
+export const receiptUnsettledDigest = (problem: HealthProblem): string =>
+  createHash('sha256').update(`${problem.title ?? ''}\0${problem.detail ?? ''}`).digest('hex').slice(0, 16)
+
+/** Deduplication key = (ticketId, outbound task id, alert code, content digest) (#1022). */
+export const receiptUnsettledDedupKey = (problem: HealthProblem): string =>
+  `${problem.ticketId ?? ''}|${receiptUnsettledTask(problem)}|${problem.code}|${receiptUnsettledDigest(problem)}`
 
 /** The problems a reminder card is about, one key each. */
-export const problemKey = (problem: HealthProblem): string => problem.code === 'tickets-queued'
+export const problemKey = (problem: HealthProblem): string => problem.code === 'extra-tool-unresolved'
+  ? `${problem.code}:${problem.reason ?? ''}:${problem.title ?? ''}`
+  : problem.code === 'tickets-queued'
   // One card per thing the tickets wait for: the oldest ticket in the group changes as tickets launch, the member does not.
   ? `${problem.code}:${problem.reason ?? ''}:${problem.session ?? problem.repo ?? ''}`
+  : problem.code === 'receipt-unsettled' && receiptUnsettledTask(problem) !== ''
+  ? `${problem.code}:${problem.ticketId ?? ''}:${receiptUnsettledTask(problem)}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
 
 /** Why queued tickets wait, as a person reads it (field report 2026-11-19). */
@@ -59,23 +99,57 @@ export function queuedText(problem: HealthProblem, name: (session: string) => st
     : problem.reason === 'repo-busy' ? `只能派给负责仓库 ${problem.repo ?? ''} 的成员，他们都在忙`
     : problem.reason === 'delivery-refused' ? `派给成员 ${who} 时被拒绝，还在重试；看看这个成员的会话或它所在主机是否接收，或请总工改派`
     : problem.reason === 'launch-stalled' ? '有空闲成员，但这些工单一直没派出去，原因不明；可请总工改派，或查看主机日志'
+    : problem.reason === 'all-excluded' ? `可派的成员都被排除了：属主在凭据访问审计卡上把这项工作从 ${who} 手上停掉，宿主不会再派给它；请给团队加成员，或手动处理这张工单`
     : problem.reason === 'at-cap' ? '团队已到同时运行的上限'
     : '所有成员都在忙'
   return `${String(problem.count ?? 1)} 张工单排队超过 ${String(problem.minutes ?? 0)} 分钟（最久的是「${problem.title ?? problem.ticketId ?? ''}」）：${waits}`
 }
 
 /** What a problem's card says, in the words the health banner already uses (no internal codes). */
+/** The member a problem is about: its seat name or title when the host has one, else the session id. */
+/** The longest member name a health problem shows: the banner's `detail` is cut at the same length. */
+export const NAME_MAX = 120
+/**
+ * A member's name as it is shown (follow-up of the #846 review): the name comes from the session's own metadata and was printed
+ * as it is. Only the display changes, never the problem's key (that is the session id). An empty result means "no name".
+ */
+export const cleanName = (name: string | undefined): string | undefined => {
+  if (name === undefined) return undefined
+  // Line breaks and tabs become one space; other control characters, bidirectional controls and invisible marks are dropped.
+  // The joiners U+200C and U+200D stay: composite emoji (a family) and several scripts (Persian) need them. Tag characters
+  // (U+E0000..) stay too: subdivision-flag emoji are made of them, and a name comes from the session's own metadata.
+  // eslint-disable-next-line no-control-regex
+  const clean = name.replace(/[\n\r\t\u2028\u2029]+/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g, '').replace(/ {2,}/g, ' ').trim()
+  if (clean === '') return undefined
+  const chars = Array.from(clean)
+  return chars.length > NAME_MAX ? `${chars.slice(0, NAME_MAX - 1).join('')}…` : clean
+}
+const whoOf = (problem: HealthProblem): string => cleanName(problem.name) ?? problem.session ?? ''
+
 export const problemText = (problem: HealthProblem): string =>
-  problem.code === 'router-not-loaded' ? `总工会话 ${problem.session ?? ''} 没有加载，需求送不到它，打开这个会话即可`
+  problem.code === 'router-not-loaded' ? `总工会话 ${whoOf(problem)} 没有加载，需求送不到它，打开这个会话即可`
+  : problem.code === 'receipt-unsettled' ? `工单「${problem.title ?? ''}」收到的回执（${problem.detail ?? ''}）没有被网络台账正向结算，没有写进工单；请求仍在等待结果，请人工查看`
+  : problem.code === 'outbound-note-pending' ? `工单「${problem.title ?? ''}」对外请求（${problem.detail ?? ''}）的回执已收到并保存，但写进工单的备注还没写成，系统会继续重试`
+  : problem.code === 'outbound-note-ticket-ended' ? `工单「${problem.title ?? ''}」已结束后才收到对外请求（${problem.detail ?? ''}）的回执：没有重开工单，也不会重发原请求，回执已保存，请人工查看`
+  : problem.code === 'reply-undelivered' ? `给 ${whoOf(problem)} 的 ${String(problem.count ?? 1)} 条请求回复尚未送达${problem.title !== undefined ? `（含「${problem.title}」）` : ''}，会话未加载或远端未接收，系统会继续重试`
   : problem.code === 'decision-push-refused' ? `决策卡 ${problem.title ?? ''} 没有推到市场：${problem.detail ?? ''}；市场上这张卡会停在原来的状态，请在本机工作台上处理`
-  : problem.code === 'router-turn-failed' ? `总工会话 ${problem.session ?? ''} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
+  : problem.code === 'router-turn-failed' ? `总工会话 ${whoOf(problem)} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`
-  : problem.code === 'member-not-loaded' ? `成员会话 ${problem.session ?? ''} 没有加载，工单派不给它，打开这个会话即可`
-  : problem.code === 'tickets-queued' ? queuedText(problem)
-  : problem.code === 'session-wait-overdue' ? `成员会话 ${problem.session ?? ''} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`
-  : problem.code === 'session-orphan-stop' ? `成员会话 ${problem.session ?? ''} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`
-  : problem.code === 'session-no-selfcheck' ? `成员会话 ${problem.session ?? ''} 持单 ${String(problem.minutes ?? 0)} 分钟，一条收尾自查记录都没有（可能出错、中断或没加载）；工单「${problem.title ?? problem.ticketId ?? ''}」`
+  : problem.code === 'extra-tool-unresolved' ? (
+    problem.reason === 'tool-registry-unavailable' ? `extraTools 工具 ${problem.title ?? ''} 尚未确认生效：宿主工具注册表不可用（${problem.detail ?? ''}）；请核对宿主工具发现并重新读取团队状态，不据此判断 MCP 配置或连接状态`
+    : problem.reason === 'mcp-server-unregistered' ? `extraTools 引用的 MCP 服务器 ${problem.title ?? ''} 没有已注册工具（${problem.detail ?? ''}）；配置与连接状态未知，请核对本机 DSH MCP 配置（cordis.yml / MCP 连接器）及工具发现状态`
+    : problem.reason === 'team-mcp-server-missing' ? `extraTools 引用了未配置的团队 MCP 服务器 ${(problem.title ?? '').replace(/^team:/, '')}（${problem.detail ?? ''}）；请在团队设置的 mcp 列表添加该服务器，或改用已注册的公开工具名`
+    : problem.reason === 'not-in-session-scope' ? `extraTools 工具 ${problem.title ?? ''} 已注册但不在成员会话作用域（${problem.detail ?? ''}）；请核对会话工具绑定`
+    : problem.reason === 'session-scope-unknown' ? `extraTools 工具 ${problem.title ?? ''} 的会话作用域未知，尚未确认为生效（${problem.detail ?? ''}）；请加载会话后核验`
+    : problem.reason === 'not-grantable' || problem.reason === 'blocked-by-policy' ? `extraTools 工具 ${problem.title ?? ''} 被现有角色或团队策略拒绝（${problem.detail ?? ''}）；请核对配置中的工具名`
+    : `extraTools 中的工具 ${problem.title ?? ''} 未在宿主注册（${problem.detail ?? ''}）；请核对已注册的工具公开名`
+  )
+  : problem.code === 'member-not-loaded' ? `成员会话 ${whoOf(problem)} 没有加载，工单派不给它，打开这个会话即可`
+  : problem.code === 'tickets-queued' ? queuedText(problem, session => cleanName(problem.name) ?? session)
+  : problem.code === 'session-wait-overdue' ? `成员会话 ${whoOf(problem)} 登记的等待已过期限（${problem.detail ?? ''}，已过 ${String(problem.minutes ?? 0)} 分钟），还没有被叫醒；工单「${problem.title ?? problem.ticketId ?? ''}」`
+  : problem.code === 'session-orphan-stop' ? `成员会话 ${whoOf(problem)} 上一次停下是孤儿停（没做完，也没登记任何会叫它回来的东西）；工单「${problem.title ?? problem.ticketId ?? ''}」`
+  : problem.code === 'session-no-selfcheck' ? `成员会话 ${whoOf(problem)} 持单 ${String(problem.minutes ?? 0)} 分钟，一条收尾自查记录都没有（可能出错、中断或没加载）；工单「${problem.title ?? problem.ticketId ?? ''}」`
   : problem.ticketId !== undefined ? `工单 ${problem.ticketId} 很久没有动静`
   : `问题 ${problem.code}`
 
@@ -87,6 +161,8 @@ export class HealthReminders {
   private readonly held = new Map<string, { readonly until: number }>()
   /** Problems the observer was told about and has not acted on yet; kept through `observer.persist` across restarts. */
   private readonly pending = new Map<string, { readonly observer: string; readonly since: number }>()
+  /** #1022: delivered `receipt-unsettled` alerts keyed by problemKey, storing their dedupKey + duplicate count. */
+  private readonly deliveredDedup = new Map<string, ReceiptUnsettledDedupRow>()
   private loaded = false
 
   constructor(
@@ -95,6 +171,7 @@ export class HealthReminders {
     private readonly openCards: () => ReadonlyArray<{ id: string; reason?: string }>,
     private readonly at: () => string,
     private readonly observer?: HealthObserver,
+    private readonly dedup?: HealthDedupOptions,
   ) {}
 
   /** One look: rebuild the pairing from the open cards, take back what went away, raise cards for what is new. */
@@ -107,6 +184,22 @@ export class HealthReminders {
         if (typeof row.key === 'string' && typeof row.observer === 'string' && Number.isFinite(row.since)) this.pending.set(row.key, { observer: row.observer, since: row.since })
       }
     } catch { /* start empty */ }
+    try {
+      for (const row of this.dedup?.persist?.load() ?? []) {
+        if (typeof row.key === 'string' && typeof row.dedupKey === 'string' && typeof row.code === 'string' && Number.isFinite(row.firstDeliveredAt) && Number.isFinite(row.duplicates) && Number.isFinite(row.lastSeenAt)) {
+          this.deliveredDedup.set(row.key, {
+            key: row.key,
+            dedupKey: row.dedupKey,
+            ticketId: typeof row.ticketId === 'string' ? row.ticketId : '',
+            task: typeof row.task === 'string' ? row.task : '',
+            code: row.code,
+            firstDeliveredAt: row.firstDeliveredAt,
+            duplicates: row.duplicates,
+            lastSeenAt: row.lastSeenAt,
+          })
+        }
+      }
+    } catch { /* start empty */ }
   }
 
   /** Keep the observer hours; a failed write leaves them in memory for this run. */
@@ -114,9 +207,15 @@ export class HealthReminders {
     try { this.observer?.persist?.save(this.observerHolds()) } catch { /* memory still holds them */ }
   }
 
+  /** Keep the deduplicated `receipt-unsettled` records; a failed write leaves them in memory for this run. */
+  private saveDedup(): void {
+    try { this.dedup?.persist?.save(this.dedupRecords()) } catch { /* memory still holds them */ }
+  }
+
   tick(problems: readonly HealthProblem[], now: number): void {
     this.load()
     const before = JSON.stringify(this.observerHolds())
+    const beforeDedup = JSON.stringify(this.dedupRecords())
     // A restart empties the map: the open cards say which problems still have a card (the key rides in reason).
     if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
     const keys = new Set(problems.map(problemKey))
@@ -127,8 +226,31 @@ export class HealthReminders {
       this.held.delete(key)
     }
     for (const key of [...this.pending.keys()]) if (!keys.has(key)) this.pending.delete(key)
+    for (const key of [...this.deliveredDedup.keys()]) if (!keys.has(key)) this.deliveredDedup.delete(key)
     for (const problem of problems) {
       const key = problemKey(problem)
+      const isReceiptUnsettled = problem.code === 'receipt-unsettled'
+      const dedupKey = isReceiptUnsettled ? receiptUnsettledDedupKey(problem) : undefined
+      if (isReceiptUnsettled && dedupKey !== undefined) {
+        const prev = this.deliveredDedup.get(key)
+        if (prev !== undefined) {
+          if (prev.dedupKey === dedupKey) {
+            const updated: ReceiptUnsettledDedupRow = { ...prev, duplicates: prev.duplicates + 1, lastSeenAt: now }
+            this.deliveredDedup.set(key, updated)
+            this.dedup?.onDuplicate?.(updated)
+            continue
+          }
+          // Content or status changed: clear old dedup/hold/open card so the updated alert is delivered normally.
+          this.deliveredDedup.delete(key)
+          this.held.delete(key)
+          this.pending.delete(key)
+          const oldCard = this.open.get(key)
+          if (oldCard !== undefined) {
+            this.takeBack(oldCard)
+            this.open.delete(key)
+          }
+        }
+      }
       if (this.open.has(key)) continue
       const hold = this.held.get(key)
       if (hold !== undefined && now < hold.until) continue
@@ -144,21 +266,59 @@ export class HealthReminders {
         this.pending.delete(key)
         why ||= observer === told.observer ? '（观察者一小时内没有处理）' : '（观察者会话没有加载）'
       } else if (observer !== undefined) {
-        // Reserve before the callback: an observer that acts synchronously must not lose that accepted action.
-        const reservation = { observer, since: now }
-        this.pending.set(key, reservation)
-        let delivered = false
-        try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
-        catch { why = '（观察者通知交付未确认，转交属主）' }
-        if (delivered) continue
-        if (this.pending.get(key) === reservation) this.pending.delete(key)
-        why ||= '（观察者通知未送达，转交属主）'
+        if (isReceiptUnsettled && dedupKey !== undefined) {
+          let delivered = false
+          try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
+          catch { why = '（观察者通知交付未确认，转交属主）' }
+          if (delivered) {
+            this.deliveredDedup.set(key, {
+              key,
+              dedupKey,
+              ticketId: problem.ticketId ?? '',
+              task: receiptUnsettledTask(problem),
+              code: problem.code,
+              firstDeliveredAt: now,
+              duplicates: 0,
+              lastSeenAt: now,
+            })
+            continue
+          }
+          why ||= '（观察者通知未送达，转交属主）'
+        } else {
+          // Reserve before the callback: an observer that acts synchronously must not lose that accepted action.
+          const reservation = { observer, since: now }
+          this.pending.set(key, reservation)
+          let delivered = false
+          try { delivered = this.observer!.tell(observer, observerNotice(problem, key)) === true }
+          catch { why = '（观察者通知交付未确认，转交属主）' }
+          if (delivered) continue
+          if (this.pending.get(key) === reservation) this.pending.delete(key)
+          why ||= '（观察者通知未送达，转交属主）'
+        }
       }
       const cardId = this.raise(`健康自检：${problemText(problem)}。${why}`, key, this.at())
-      if (cardId !== undefined) this.open.set(key, cardId)
+      if (cardId !== undefined) {
+        this.open.set(key, cardId)
+        if (isReceiptUnsettled && dedupKey !== undefined) {
+          this.deliveredDedup.set(key, {
+            key,
+            dedupKey,
+            ticketId: problem.ticketId ?? '',
+            task: receiptUnsettledTask(problem),
+            code: problem.code,
+            firstDeliveredAt: now,
+            duplicates: 0,
+            lastSeenAt: now,
+          })
+        }
+      }
     }
     if (JSON.stringify(this.observerHolds()) !== before) this.save()
+    if (JSON.stringify(this.dedupRecords()) !== beforeDedup) this.saveDedup()
   }
+
+  /** Deduplicated `receipt-unsettled` alert records, for state inspection and tests (#1022). */
+  dedupRecords(): ReadonlyArray<ReceiptUnsettledDedupRow> { return [...this.deliveredDedup.values()] }
 
   /**
    * The observer filed a request or raised a card (R7a): each problem it was told about whose token the text carries is

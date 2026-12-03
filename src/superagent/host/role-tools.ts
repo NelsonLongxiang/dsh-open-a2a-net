@@ -27,6 +27,8 @@ export type Role = 'router' | 'member' | 'observer' | 'builder'
  */
 export const ROUTER_PRESET = 'superagent-router'
 export const MEMBER_PRESET = 'superagent-member'
+export const MEMBER_WORK_PRESET = 'superagent-member-work'
+export const MEMBER_PRESETS: ReadonlySet<string> = new Set([MEMBER_PRESET, MEMBER_WORK_PRESET])
 /** A member who may also open tickets (design D15): the preset is what makes a session one. */
 export const OBSERVER_PRESET = 'superagent-observer'
 /** The team builder (组队顾问, docs/design/superagent-builder.md TB1): no team role; it reads and proposes, the owner decides. */
@@ -45,17 +47,65 @@ export const SCHEDULE_TOOLS: readonly string[] = ['schedule_create', 'schedule_e
 export const SELF_TOOLS: readonly string[] = ['a2a_whoami']
 
 /**
+ * The session's own lessons and wrap-up self-check (dsh-prompt-templates, its LESSON_SELF_TOOLS): each takes its session from
+ * the calling agent (exec.agent.session.header.id), never from a parameter, and reads or writes only that session's own rows
+ * and session-scoped templates; no other session, file, shell or credential, and a proposed lesson type stays pending until
+ * the owner approves it. The allowlisted roles (router, builder) need them to close a workshop card round; members and
+ * observers have them already (they are not on MEMBER_DENY). Not team tools: a session outside a team keeps them too.
+ */
+export const SELF_REFLECT_TOOLS: readonly string[] = ['lesson_write', 'lesson_none', 'lesson_keep', 'lesson_timeline', 'lesson_type_propose', 'selfcheck_write', 'selfcheck_conclude']
+
+/**
  * ygl-trees, the team's memory, through its MCP server (the presets mount it as `ygl`; the server runs outside the session's
  * sandbox, which keeps the CLI from opening the shared workspace). Its MCP face has no delete or admin action. The router
- * only reads; members and observers read, write, verify and check health (owner 2026-11-10).
+ * only reads; members and observers read, write, verify and check health (owner 2026-11-10). `trees` (ygl-trees/1) is the
+ * same server's single entry point: the router gets it narrowed to the old read routes; the old four names stay for one release.
  */
-export const YGL_READ_TOOLS: readonly string[] = ['mcp__ygl__read']
+/** ygl-trees' single progressive-disclosure tool (ygl-trees PR #311, contract ygl-trees/1): {domain, action, params}. */
+export const YGL_TREES = 'mcp__ygl__trees'
+/**
+ * The routes the old read-only `mcp__ygl__read` tool offered (ygl-trees master 546976ac, packages/ops/tools/src/mcp.ts
+ * READ_ROUTES). Through `trees` the router keeps exactly these, plus `help`: its reading does not shrink and nothing else is
+ * added. Read and write action names never overlap there, so a write route never matches.
+ */
+export const YGL_TREES_READ_ROUTES: Readonly<Record<string, readonly string[]>> = {
+  agent: ['brief', 'match', 'log'], kb: ['search', 'list', 'show'], library: ['list', 'show'],
+  research: ['query-list', 'source-list', 'source-search', 'source-show', 'evidence-list', 'evidence-show', 'claim-list', 'claim-show', 'claim-evaluate', 'claim-calibration', 'predict-list'],
+  tree: ['state', 'list', 'show'], node: ['can', 'ready', 'path', 'ancestors', 'descendants', 'validate'], task: ['list'], rel: ['list'],
+  produce: ['report-show', 'report-list'], project: ['list', 'show'], db: ['stats', 'timeline'], skill: ['list', 'match', 'show'],
+}
+const plainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+/**
+ * Why a router's `trees` call is refused (owner's option A), or undefined for help and the old read routes. #897 review B2:
+ * the outer shape is checked as ygl-trees' dispatcher checks it before dispatch (546976ac mcp-trees.ts): an object with only
+ * domain, action and params; params, when present, a plain object; help takes at most params.action. The parameters of a
+ * read route are then the dispatcher's to validate against that route's schema: none of them can turn a read into a write.
+ */
+export function yglTreesReadRefusal(args: unknown): string | undefined {
+  const refuse = (what: string): string => `[superagent-role-tools] the team router only reads the team's memory: ${YGL_TREES} takes help and the read routes, not ${what}`
+  if (!plainObject(args)) return refuse('a call that is not an object')
+  const extra = Object.keys(args).find(k => k !== 'domain' && k !== 'action' && k !== 'params')
+  if (extra !== undefined) return refuse(`an unknown field ${JSON.stringify(extra)}`)
+  if (Object.prototype.hasOwnProperty.call(args, 'params') && !plainObject(args.params)) return refuse('params that are not an object')
+  const { domain, action } = args as { domain?: unknown; action?: unknown }
+  // #897 re-review B2: the selectors are checked before any of them goes into the refusal's text, so no value can throw there.
+  if (action !== undefined && typeof action !== 'string') return refuse('an action that is not a string')
+  if (domain !== undefined && typeof domain !== 'string') return refuse('a domain that is not a string')
+  if (action === 'help') {
+    const helpExtra = plainObject(args.params) ? Object.keys(args.params).find(k => k !== 'action') : undefined
+    if (helpExtra !== undefined) return refuse(`help with params.${JSON.stringify(helpExtra)}`)
+    return undefined
+  }
+  if (typeof domain === 'string' && typeof action === 'string' && Object.prototype.hasOwnProperty.call(YGL_TREES_READ_ROUTES, domain) && YGL_TREES_READ_ROUTES[domain]!.includes(action)) return undefined
+  return refuse(`${domain ?? '?'}/${action ?? '?'}`)
+}
+export const YGL_READ_TOOLS: readonly string[] = ['mcp__ygl__read', YGL_TREES]
 export const YGL_WORK_TOOLS: readonly string[] = [...YGL_READ_TOOLS, 'mcp__ygl__write', 'mcp__ygl__verify', 'mcp__ygl__doctor']
 
 /** The router's reads (owner 2026-11-18): files, search and skills, to see which member and repository a request fits. */
 export const ROUTER_READ_TOOLS: readonly string[] = ['read', 'glob', 'grep', 'skill']
 
-export const ROUTER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...YGL_READ_TOOLS, ...ROUTER_READ_TOOLS, 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose']
+export const ROUTER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...SELF_REFLECT_TOOLS, ...YGL_READ_TOOLS, ...ROUTER_READ_TOOLS, 'a2a_tool_request', 'a2a_outbound_request', 'superagent_route', 'superagent_split', 'superagent_read', 'superagent_reply', 'superagent_status', 'superagent_note', 'superagent_request', 'superagent_assign', 'superagent_rules_propose', 'superagent_rules_apply', 'superagent_decision_propose']
 
 /** Upstream `WORK_TOOLS` (src/app/sessions.ts) without the tools that start, list, message or interrupt other sessions. */
 export const MEMBER_WORK_TOOLS: readonly string[] = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list',
@@ -65,7 +115,7 @@ export const MEMBER_WORK_TOOLS: readonly string[] = ['read', 'write', 'edit', 'r
 export const MEMBER_TOOLS: readonly string[] = [...MEMBER_WORK_TOOLS, ...SCHEDULE_TOOLS, ...SELF_TOOLS, ...YGL_WORK_TOOLS, 'a2a_outbound_request', 'a2a_decision_decide', 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_ticket_request', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_file_fetch']
 
 /** An observer's tools: a member's, and its own decision cards (design D15; since #717 every member may file a request). */
-export const OBSERVER_TOOLS: readonly string[] = [...MEMBER_TOOLS, 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast']
+export const OBSERVER_TOOLS: readonly string[] = [...MEMBER_TOOLS, 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft']
 
 /** #791: the network as this host sees it, read-only — peers, routes in flight, the task ledger, reachable teams. Nothing sends. */
 export const BUILDER_CHECK_TOOLS: readonly string[] = ['a2a_status', 'a2a_tasks', 'a2a_teams']
@@ -73,15 +123,18 @@ export const BUILDER_CHECK_TOOLS: readonly string[] = ['a2a_status', 'a2a_tasks'
 export const BUILDER_ISSUE_TOOLS: readonly string[] = ['superagent_issue_propose', 'superagent_issue_file']
 
 /**
- * The team builder's tools (TB2): its own inventory and the rule templates, read-only files, and its own schedules and
- * identity. Everything else is refused at the call, whatever its preset carries: no shell, no writes, no other session, no
- * A2A sending, no canvas or team route. Blueprints (BS2) go to the host's staffing executor, never straight to a route.
+ * The team builder's tools (TB2): its own inventory and the rule templates, read-only files and skills, and its own schedules
+ * and identity. Everything else is refused at the call, whatever its preset carries: no shell, no writes, no other session, no
+ * A2A sending, no canvas or team route. A loaded skill is text to read: it grants no tool, and what a skill's text asks for
+ * does not widen this list (#83). Blueprints (BS2) go to the host's staffing executor, never straight to a route.
  * #791: it also reads the network to check itself, and drafts issues the host files after the owner agrees.
  */
-export const BUILDER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...BUILDER_CHECK_TOOLS, 'read', 'glob', 'grep', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
+export const BUILDER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...SELF_REFLECT_TOOLS, ...BUILDER_CHECK_TOOLS, 'read', 'glob', 'grep', 'skill', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
 
 /** The tools only a team's sessions have: a session with no role is not offered them. */
-export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_decision_decide', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
+const PEER_CHANNEL_TOOL = 'a2a_team_message'
+
+export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !SELF_REFLECT_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', PEER_CHANNEL_TOOL, 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
 
 /**
  * Design tool-requests T6 (owner 2026-11-11: granting tools one by one was too much to operate). A member or an observer may
@@ -131,15 +184,25 @@ export function grantableTool(role: Role, name: string): boolean {
 /** The role class a granted tool is kept under: an observer shares the members' grants (design tool-requests T1). */
 export const grantClass = (role: Role): 'router' | 'member' => role === 'router' ? 'router' : 'member'
 
+/**
+ * #825 review: what the owner's blockedTools can take from a member or an observer: a tool beyond its role's list, or one of
+ * its work tools (bash, edit, read…). Never its team tools (reporting, tickets, schedules, its own ygl), which it needs to
+ * report and be stopped, and never the run_code transport.
+ */
+export function blockableTool(role: Role, name: string): boolean {
+  return !TRANSPORT.has(name) && (!roleTools(role).includes(name) || MEMBER_WORK_TOOLS.includes(name))
+}
+
 export function roleToolRefusal(role: Role, name: string, args?: unknown, granted: readonly string[] = [], blocked: readonly string[] = []): string | undefined {
   if (TRANSPORT.has(name)) return undefined
   if (role === 'builder') return roleTools(role).includes(name) ? scheduleTargetRefusal(name, args) : `[superagent-role-tools] the team builder only reads and proposes, through ${BUILDER_TOOLS.join(', ')}; ${name} is not one of them`
   if (role !== 'router') {
     // T6: a member or an observer has everything but the boundary and what the owner blocked.
-    if (blocked.includes(name) && !roleTools(role).includes(name)) return `[superagent-role-tools] the owner has blocked ${name} for this team's members`
+    if (blocked.includes(name) && blockableTool(role, name)) return `[superagent-role-tools] the owner has blocked ${name} for this team's members`
     if (memberBoundary(role, name)) return `[superagent-role-tools] a team member works with its host's tools and reports with a2a_ticket_report; ${name} leaves the team (other sessions, subagents, A2A sending or another role's tools)`
     return scheduleTargetRefusal(name, args)
   }
+  if (name === YGL_TREES && roleTools(role).includes(name)) return yglTreesReadRefusal(args)
   if (roleTools(role).includes(name) || (granted.includes(name) && grantableTool(role, name))) return scheduleTargetRefusal(name, args)
   return `[superagent-role-tools] the team router acts only through ${ROUTER_TOOLS.join(', ')}; ${name} is not one of them`
 }
@@ -171,10 +234,13 @@ export function scopeKeyOf(ctx: unknown): object | undefined {
 export interface RoleToolsDeps {
   /** A local session's role in the team (or the team this host serves). */
   readonly roleOf: (sessionId: string) => Role | undefined
+  readonly peerMessageOf?: (sessionId: string) => boolean
   /** Tools the owner granted this session's team for its role (design tool-requests T1). */
   readonly grantedOf?: (sessionId: string) => readonly string[]
   /** The tools the owner blocked for this team's members and observers (T6). */
   readonly blockedOf?: (sessionId: string) => readonly string[]
+  /** The ticket the owner stopped under this member's running turn, while that turn has not ended. */
+  readonly haltedOf?: (sessionId: string) => string | undefined
   /** A grantable tool was refused: the host may raise a request and say so in the refusal (T3). */
   readonly onRefused?: (sessionId: string, role: Role, name: string) => string | undefined
   /** A loaded agent by session id (for a subagent's parents). */
@@ -213,7 +279,13 @@ export class RoleTools {
   /** The global guard: a role session (or its subagent) calls only its role's tools. */
   guard(name: string, agent: RoleAgent | undefined, args?: unknown): string | undefined {
     const held = this.roleSessionOf(agent)
+    if (name === PEER_CHANNEL_TOOL) {
+      return (held?.role === 'member' || held?.role === 'observer') && held.session === String(agent?.id) && this.d.peerMessageOf?.(held.session) === true ? undefined : '[superagent] not-granted'
+    }
     if (held === undefined) return undefined
+    // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
+    const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
+    if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
     const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], this.d.blockedOf?.(held.session) ?? [])
     // T6: a member's refusal is the boundary or the owner's block, which a card would only ask about again.
     if (refusal === undefined || held.role !== 'router' || !grantableTool(held.role, name)) return refusal
@@ -230,7 +302,8 @@ export class RoleTools {
     const role = this.d.roleOf(id)
     const granted = role === undefined ? [] : (this.d.grantedOf?.(id) ?? []).filter(name => grantableTool(role, name))
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []
-    const key = `${granted.join(',')}|${blocked.join(',')}`
+    const peerMessage = (role === 'member' || role === 'observer') && this.d.peerMessageOf?.(id) === true
+    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
@@ -250,7 +323,7 @@ export class RoleTools {
     const has = (name: string): boolean => { try { return tools.get(name, scope) !== undefined } catch { return false } }
     if (role === 'member' || role === 'observer') {
       // T6: a member or an observer sees everything its scope has but the boundary and the owner's blocks.
-      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (memberBoundary(role, name) || (blocked.includes(name) && !roleTools(role).includes(name))) && has(name))
+      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }

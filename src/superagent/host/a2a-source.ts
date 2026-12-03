@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { EXIT_GONE, EXIT_RECEIPT_CONFLICT, HEALTH, KIND, KV, LINK_RULES, createA2aKind, replyAllowed, seatArgs, sendReply, watch, type A2aConfig, type ReceiptOutcome, type ReceiptSeat, type SendOptions } from '../a2a-watch.ts'
 import type { Commands, Health, OutboundMessage, ReceiveResult, SourceContext, TicketView, Trigger } from '../source-types.ts'
 /** The declarations last handed to a publish (superagent-root-team S5). */
@@ -64,6 +65,7 @@ export interface A2aSourceDeps {
   readonly splitOf?: (ticketId: string) => { tickets: readonly unknown[]; outcome?: 'completed' | 'failed' } | undefined
   /** market N1d: the answers a ticket's open question offers (from the member's question report) and the recommended one. */
   readonly choicesOf?: (ticketId: string) => SendOptions['choices']
+  readonly artifactsOf?: (ticketId: string, messageId: string) => SendOptions['artifacts']
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** Mailbox poll interval in seconds (a2a-watch default 15 here); tests shorten it. */
   readonly pollSeconds?: number
@@ -73,13 +75,13 @@ export interface A2aSourceDeps {
    * Design v5 (D2): send a `receipt` or `route` on the canvas team's behalf from the host's own process face, when the
    * task came through the team's canvas address; stdout of the CLI contract, or undefined to run the CLI as before.
    */
-  readonly teamSend?: (args: readonly string[]) => Promise<string | undefined>
+  readonly teamSend?: (args: readonly string[], mailbox?: string) => Promise<string | undefined>
 }
 
 /** One CLI run: stdout on exit 0, otherwise an Error carrying `exitCode` (a2a-watch reads it) and the stderr text. */
 export function runCli(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI_PATH, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], ...(signal !== undefined ? { signal } : {}) })
+    const child = spawn(process.execPath, [CLI_PATH, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...(signal !== undefined ? { signal } : {}) })
     let stdout = '', stderr = ''
     const timer = setTimeout(() => child.kill('SIGTERM'), CLI_TIMEOUT_MS)
     child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -175,7 +177,7 @@ export class A2aSource {
       run: async (program, args) => {
         if (program !== 'a2a-net') throw new Error(`the a2a Source runs only a2a-net, not ${program}`)
         if (this.d.homeUrl() === undefined) throw new Error('this host is not listening yet')
-        const sent = await this.d.teamSend?.(args)
+        const sent = await this.d.teamSend?.(args, this.address)
         if (sent !== undefined) return sent
         return await (this.d.run ?? runCli)(args, this.env(), signal)
       },
@@ -249,7 +251,7 @@ export class A2aSource {
       ...(step.ahead !== undefined ? ['--ahead', String(step.ahead)] : []), ...(step.tickets !== undefined && step.tickets.length > 0 ? ['--tickets', JSON.stringify(step.tickets)] : []),
       ...seatArgs(step.by), '--json', '--exit-class', '--', step.summary.replace(/\s+/g, ' ').trim().slice(0, 400) || step.state]
     try {
-      return (await this.d.teamSend(args)) === undefined ? 'gone' : 'sent'
+      return (await this.d.teamSend(args, this.address)) === undefined ? 'gone' : 'sent'
     } catch (error) {
       const code = (error as { exitCode?: unknown }).exitCode
       if (code === EXIT_GONE || code === 2) return 'gone'
@@ -300,11 +302,35 @@ export class A2aSource {
     return await this.routeAs(address, text, context)
   }
 
+  /**
+   * #877 (owner decision 2026-11-24): ask the reviewer with a task id recorded before the send, from the team identity, so
+   * a retry after an unknown outcome reuses the same id and the send chain answers with the first result instead of a
+   * second request. Refused before anything runs when the team identity changed since the id was recorded (as
+   * askApproved). The reviewer must still be linked; undefined when not.
+   */
+  async askReviewAs(address: string, text: string, task: string, sender: string): Promise<string | undefined> {
+    if (sender === '' || this.address !== sender) throw new RouteRefused('团队发送身份变化，未执行 route。', task, 'not-sent')
+    const check = JSON.parse(await this.context.commands.run('a2a-net', ['admission', address, '--json'])) as { admitted?: unknown; rule?: unknown }
+    if (check.admitted !== true || typeof check.rule !== 'string' || !LINK_RULES.has(check.rule)) return undefined
+    return await this.routeAs(address, text, undefined, task, true)
+  }
+
+  /** Require the host's proof of an operator-established link and pinned home for a remote CLI target. */
+  async admitsOutboundCli(address: string): Promise<boolean> {
+    try {
+      const result = JSON.parse(await this.context.commands.run('a2a-net', ['admission', address, '--json'])) as { admitted?: unknown; rule?: unknown }
+      return result.admitted === true && result.rule === 'remote-ref-cli'
+    } catch { return false }
+  }
+
   /** Send one persisted approved outbound attempt; no automatic retry under another task id. */
   async askApproved(address: string, text: string, task: string, sender: string): Promise<string | undefined> {
     if (sender === '' || this.address !== sender) throw new RouteRefused('团队发送身份变化，未执行 route。', task, 'not-sent')
-    // A reviewer admission asks about the reverse reply link, not outbound authority.
-    // The approved card authorizes only the sender scope; wire signature/deposit/receiver admission still apply.
+    if (CLI_HANDLE_RE.test(address)) {
+      if (!await this.admitsOutboundCli(address)) throw new RouteRefused('CLI target no longer has a verified canvas link and admission.', task, 'not-sent')
+      if (this.address !== sender) throw new RouteRefused('团队发送身份变化，未执行 route。', task, 'not-sent')
+    }
+    // The card authorizes only sender scope; wire signature, deposit and receiver admission still apply.
     return await this.routeAs(address, text, undefined, task)
   }
 
@@ -314,11 +340,15 @@ export class A2aSource {
    * that address), while a child team answers from its host's face, never from its canvas address — the check said no
    * and nothing was sent (test host, 2026-11-12). The child's own admission of this identity still applies to the send.
    */
-  async routeAs(address: string, text: string, context?: string, task?: string): Promise<string | undefined> {
+  async routeAs(address: string, text: string, context?: string, task?: string, replayHeld = false): Promise<string | undefined> {
     const route = async (): Promise<string | undefined> => {
       const args = ['route', address, '--json', ...(context !== undefined ? ['--context', context] : []), ...(task !== undefined ? ['--task', task] : []), '--', text]
       const stdout = task !== undefined ? await (this.d.run ?? runCli)(args, this.env()) : await this.context.commands.run('a2a-net', args)
-      const sent = JSON.parse(stdout) as { task_id?: unknown; routed?: unknown; delivered?: unknown; acceptance?: unknown; prior?: { status?: unknown }; error?: unknown }
+      const sent = JSON.parse(stdout) as { task_id?: unknown; routed?: unknown; delivered?: unknown; acceptance?: unknown; prior?: { found?: unknown; status?: unknown }; error?: unknown; replay?: unknown; received?: unknown; code?: unknown }
+      // #885 review B3: a review request asked again under its own task id gets the CLI's replay answer (cli/a2a.mjs: the
+      // host's 409 body plus received and the prior outcome). The reviewer's host already holds that task, pending or
+      // completed: the request is there once, so that is the answer. A failed prior, a conflict or an unknown outcome is not.
+      if (replayHeld && task !== undefined && sent.task_id === task && sent.replay === true && sent.received === true && sent.code === -32003 && sent.acceptance !== 'unknown' && sent.prior?.found === true && (sent.prior.status === 'pending' || sent.prior.status === 'completed')) return task
       if (task !== undefined && (sent.task_id !== task || (sent.delivered !== true && sent.routed !== true) || sent.acceptance === 'unknown' || (sent.prior !== undefined && sent.prior.status !== 'completed') || sent.error !== undefined)) throw new RouteRefused('原 task 的接纳未确认，请对账，不重派。', task)
       return typeof sent.task_id === 'string' ? sent.task_id : undefined
     }
@@ -370,7 +400,7 @@ export class A2aSource {
    * a notice — goes out as a follow-up in the same context, and the requester's row stays owed until the result settles
    * it. Whether or not the acknowledgement has gone out yet: it is sent asynchronously and may come second.
    */
-  async send(message: OutboundMessage, options: { outcome?: ReceiptOutcome; tickets?: readonly unknown[] } = {}): Promise<'sent' | 'gone'> {
+  async send(message: OutboundMessage, options: Pick<SendOptions, 'outcome' | 'tickets' | 'artifacts' | 'resultArtifacts'> = {}): Promise<'sent' | 'gone'> {
     const task = message.channel.address.task
     const hold = task !== undefined && message.ticketId !== undefined && this.d.resultPending?.(message.ticketId, task) === true
     // superagent-split S4: whoever sends a split request's result (the router's reply or the host's ending receipt), it
@@ -384,9 +414,13 @@ export class A2aSource {
         if (!message.text.trimStart().startsWith(marker)) message = { ...message, text: `${marker}：${message.text}` }
       }
     }
+    if (message.ticketId !== undefined && options.artifacts === undefined && options.resultArtifacts === undefined && this.d.artifactsOf !== undefined) {
+      const ticketId = message.ticketId
+      options = { ...options, resultArtifacts: () => this.d.artifactsOf!(ticketId, message.id) ?? [] }
+    }
     const by = message.ticketId !== undefined ? this.d.seatOf?.(message.ticketId) : undefined
     const choices = message.ticketId !== undefined ? this.d.choicesOf?.(message.ticketId) : undefined
-    if (!hold && options.outcome === undefined && options.tickets === undefined && by === undefined && choices === undefined) return await this.kindValue.channel.send({ commands: this.context.commands }, message)
+    if (!hold && options.outcome === undefined && options.tickets === undefined && options.artifacts === undefined && options.resultArtifacts === undefined && by === undefined && choices === undefined) return await this.kindValue.channel.send({ commands: this.context.commands }, message)
     return await sendReply(this.context, this.context.commands, message, undefined, { ...(hold ? { holdReceipt: true } : {}), ...(by !== undefined ? { by } : {}), ...(choices !== undefined ? { choices } : {}), ...options })
   }
 }

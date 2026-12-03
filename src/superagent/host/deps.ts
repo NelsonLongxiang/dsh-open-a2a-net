@@ -55,6 +55,10 @@ export interface SuperagentHostDeps {
   readonly seatTokenFetch?: import('./seat-token.ts').SeatTokenFetch
   /** superagent-team-mcp: a team's MCP tools changed; the plugin registers the tools members may call again. */
   readonly mcpToolsChanged?: () => void
+  /** #920: all public tool names currently registered on this host, or undefined when no tool registry is present. */
+  readonly registeredTools?: () => readonly string[] | undefined
+  /** #920: the tool names visible in one loaded session's scope, or undefined when unloaded or unavailable. */
+  readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
@@ -67,13 +71,23 @@ export interface SuperagentHostDeps {
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   readonly stageFiles?: (sessionId: string, paths: readonly string[], canvas: string) => { ok: true; files: DecisionFile[] } | { ok: false; code: string; error: string }
+  /** #952: grant files an approved outbound card holds to the other team's address; the held bytes must still be on the file channel. */
+  readonly grantFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => { ok: true } | { ok: false; error: string }
+  /** #952: revoke the card's held grants (and the target's, when it was granted). */
+  readonly revokeFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => void
   /** Where this team's state lives instead, when it is not the instance's primary team (design M2). */
   readonly stateDir?: string
+  readonly decisionTeamId?: string
   /** Whether another team on this instance holds a canvas: one canvas is one team. */
   readonly canvasTaken?: (canvas: string, self: SuperagentHost) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** Put text into a live local session as a follow-up; false when the session is not live here. */
   readonly deliverToSession: (sessionId: string, text: string) => boolean
+  readonly peerTeamAddress?: (canvas: string) => string
+  readonly peerHostMatches?: (url: string, key: string) => Promise<boolean>
+  readonly peerSharedFiles?: (sender: string, recipient: string) => boolean
+  readonly deliverPeerMessage?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
+  readonly peerDeliveryStatus?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
   /** Stop a session's running turn; true when one was running. */
   readonly cancelTurn?: (sessionId: string) => boolean
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
@@ -104,7 +118,24 @@ export interface SuperagentHostDeps {
    * Undefined when the plugin, or a version with the service, is not on this host. The plugin recognizes the caller as
    * this a2a plugin; who may ask (the team's observer, into its own team's sessions) is checked here, before this call.
    */
-  readonly castCard?: (input: { sessionId: string; templateId: string; reason: string }) => { ok: boolean; code?: string; error?: string; queued?: number } | undefined
+  /** #902 S3: whether a local session is in a turn now (true), idle (false), or unknown here (undefined). */
+  readonly sessionBusy?: (sessionId: string) => boolean | undefined
+  /**
+   * #902 review (#910 B1): what the plugin's cast declares it does (dsh-prompt-templates #89+). Undefined on an older
+   * plugin: then only insert is offered, since an older cast may ignore a mode it does not know.
+   */
+  readonly castCapabilities?: () => { modes: readonly string[]; origin: boolean; confirmedDelivery: boolean } | undefined
+  readonly castCard?: (input: { sessionId: string; templateId: string; reason: string; basis?: string; authorSession?: string; mode?: 'queue'; origin?: string }) => { ok: boolean; code?: string; error?: string; queued?: number; id?: string } | undefined
+  /**
+   * #902 S1: the same plugin's durable cast queue — list (no text) and withdraw. Undefined when the plugin, or a version
+   * with the queue, is not on this host.
+   */
+  readonly castQueue?: () => { list(filter: { sessionId?: string; state?: string; limit?: number; origin?: string }): { ok: boolean; items?: unknown[]; code?: string; error?: string }; withdraw(input: { sessionId: string; id: string; origin?: string }): { ok: boolean; withdrawn?: boolean; code?: string; error?: string } } | undefined
+  /**
+   * #902 S2: the same plugin's author-session cards — write (create or edit) and delete a card in one session's own
+   * templates. Undefined when the plugin, or a version with them (#87), is not on this host.
+   */
+  readonly cardDrafts?: () => { draft(input: { authorSession: string; id?: string; name: string; content: string; description?: string }): { ok: boolean; id?: string; name?: string; content_sha256?: string; created?: boolean; code?: string; error?: string }; remove(input: { authorSession: string; id: string }): { ok: boolean; deleted?: boolean; code?: string; error?: string }; /** #908 review: whether the author session still has that template. */ has(authorSession: string, id: string): boolean } | undefined
   /** This host's API key (the CLI's control credential). */
   readonly apiKey?: () => string | undefined
   /** The origin this host publishes as its own (its card URL's): what the team identity's claims are bound to. */
@@ -116,6 +147,14 @@ export interface SuperagentHostDeps {
     transport:(permit:RecoveryPermit,mode:'send'|'query',current:()=>boolean)=>Promise<{accepted:boolean;ready?:boolean}>
     receipt:(binding:RecoveryBinding,caller:string,message:string)=>boolean
   }
+  /** #888 D3: whether a staged file is still on the file channel (an input that is a file must be). */
+  readonly blobExists?: (sha256: string) => boolean
+  /** #881 v2: the host's disclosure policy for outbound result bodies; absent means deny all. */
+  readonly disclosure?: import('./outbound-disclosure.ts').DisclosurePolicy
+  /** #881 v2: mark a session restricted before a body reaches it; true only when the mark is on disk. */
+  readonly restrict?: (sessionId: string) => boolean
+  /** #881 v2: whether a session received an outbound result body. */
+  readonly restricted?: (sessionId: string) => boolean
   readonly outboundOutcome?: (input: { sender: string; task: string; address: string; message: string }) => { delivery: 'unknown' | 'not-sent' | 'accepted' }
   /**
    * PR-C2: a signed request to another a2a host (OriginClaim, body-bound, on this host's card key). Absent: no remote
@@ -141,9 +180,10 @@ export interface SuperagentHostDeps {
   /** docs/design/superagent-pi-platform.md P3: put a card into a Pi seat's CLI mailbox; false when its deposit is gone or re-keyed. */
   /** `run`: the mailbox row's context id (#688 R2/C1): the binding's run id for work, `stop.<run>` for a stop of that run. */
   readonly piDeliver?: (handle: string, pinnedKey: string, text: string, ticketId: string, run?: string) => boolean
+  readonly canvasLabel?: (name: string) => string | undefined
   readonly canvasTeam?: (name: string) => { readonly local: readonly string[]; readonly remote: readonly RemoteMember[]; /** superagent-root-team: a root's child teams. */ readonly children?: ReadonlyArray<{ readonly ref: string; readonly slots: number }> } | undefined
   /** Design v5 (D2): the host-face sender of the team's replies to requests that came through its canvas address. */
-  readonly teamSend?: (args: readonly string[]) => Promise<string | undefined>
+  readonly teamSend?: (args: readonly string[], mailbox?: string) => Promise<string | undefined>
   /**
    * superagent-market-progress-roster P3: whether a canvas remote member (its pinned ref) declares a capability on its
    * verified card, and the roster report's send — a fire-and-forget direct message from this host's process face (no

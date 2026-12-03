@@ -30,9 +30,17 @@ Status: implemented, 2026-11-11.
 - **Parent.** The ticket stays as the parent. The executor takes it back from its member: an assignment not started is never launched, and one that started is stopped with a note. It assigns the parent to nobody after that: the parent only coordinates.
 - **Children.**
   - For each part, the host files an internal request: source `workbench`, actor `split:<parent>`, text = the part's scope, on the parent's thread. It decides that request `accept` at once, with the part's title and scope and the parent's rules. The router's split is the decision, so no router turn is spent per part.
-  - The child is assigned like any ticket (to `member` when named).
+  - The child is assigned like any ticket (to `member` when named). A part named to a member the owner took the request's work off on a credential-access card is the exception, as for accept: that part records no member, goes to a member that is not excluded, and the split result lists it under `member_refused` with code `excluded` (ticket eabe1586).
   - The host records `parent → children`, persisted next to the executor's state.
 - **Progress.** The parent's progress steps list the children in `tickets`: each child's title, seat and state, then `ended` with its outcome. While children run, the parent's own state is `working`.
+
+### S2a. Failure while preparing parts (#1008)
+
+- A preparation failure is not a running part's failed result. Before falling back to the parent's original single ticket, the host must confirm all created part tickets ended and every received but unaccepted part trigger was settled with an ignore decision. A receive or accept may commit before throwing; cleanup checks stored decisions as well as locally returned ticket ids.
+- The failed attempt is journaled separately from a successful parent–children split. An unknown or failed stop/trigger settlement returns `split-cleanup`, holds the parent and parts from dispatch, and keeps internal part candidates from going to the router. Ordinary passes and restart do not release the hold or recreate the parts. Cleanup failure is not reported as single-ticket fallback success.
+- Recovery is explicit: after repairing the underlying stop/storage fault, the router repeats the same split call with its original trigger. The host retries cleanup against the same journal and parent, not a new accept or new children. Only confirmed cleanup plus a saved release marker permits single-ticket fallback. A failed release-marker write restores the in-memory hold; restarting from the last journal stays held. Repeat calls after recovery remain idempotent.
+- Original part tickets/trigger decisions remain auditable; aborted children keep their parent mapping so they do not send independent formal receipts. An aborted preparation is not entered into successful-split aggregation.
+- The journal is not a distributed transaction or a guarantee against arbitrary storage corruption/process loss before the failure journal was saved. If the journal cannot be saved, the current process stays held; durable recovery must first inspect/repair that storage state. No operator should force-release, erase state or accept the internal part trigger as a substitute for cleanup.
 
 ### S3. Questions, follow-ups and receipts
 

@@ -58,6 +58,13 @@ const PROOF_VALUES: ReadonlySet<string> = new Set(['origin-claim', 'claim-mismat
 const LOG_VALUE_KEYS: ReadonlySet<string> = new Set(['count', 'lost', 'after', 'epochChanged', 'task'])
 /** The mailbox's duplicate markers a row record may keep. */
 const DUP_VALUES: ReadonlySet<string> = new Set(['sync-answered'])
+/** #881 v2 B2: the ledger verdicts a receipt row may carry (cli-deposit MAIL_SETTLEMENTS; a test pins the two together). */
+export const SETTLEMENT_VALUES: ReadonlySet<string> = new Set(['settled', 'held', 'refused', 'none', 'pending'])
+/**
+ * #881 v2 B2: how long a read waits at a receipt row whose verdict is still pending (its settlement runs just after it is
+ * stored, or on the 1-second recovery scan) before taking it as it is: pending, which no reader accepts as an answer.
+ */
+export const RECEIPT_VERDICT_HOLD_MS = 5 * 60_000
 
 /** Where one mailbox row went, as the shadow acceptance reads it (A5). */
 export type RowOutcome = 'stored' | 'duplicate' | 'filtered:unverified' | 'filtered:unlinked' | 'filtered:loop' | 'filtered:receipt' | 'duplicateCopy' | 'unreadable'
@@ -215,6 +222,9 @@ interface MailRow {
   receipt_for?: string
   dup?: string
   admission?: string
+  settlement?: string
+  settlement_reason?: string
+  truncated?: true
 }
 
 /** Where one mailbox row went: a Trigger (whose scope then decides), a duplicate copy, or unreadable. */
@@ -238,6 +248,8 @@ export function translate(row: unknown, epoch: string): Translation {
   const proof = typeof mail.proof === 'string' ? mail.proof : undefined
   const receiptFor = typeof mail.receipt_for === 'string' && mail.receipt_for !== '' ? mail.receipt_for : undefined
   const admission = typeof mail.admission === 'string' && ADMISSION_VALUES.has(mail.admission) ? mail.admission : undefined
+  const settlement = receiptFor !== undefined && typeof mail.settlement === 'string' && SETTLEMENT_VALUES.has(mail.settlement) ? mail.settlement : undefined
+  const settlementReason = settlement !== undefined && typeof mail.settlement_reason === 'string' && mail.settlement_reason !== '' ? mail.settlement_reason.slice(0, 64) : undefined
   // A reply rechecks the caller on the face it came in by: this host's own sessions on the local face, the rest on the wire.
   const ingress: Record<string, string> = proof === 'in-process' ? { ingress: 'local' } : {}
   return {
@@ -261,6 +273,11 @@ export function translate(row: unknown, epoch: string): Translation {
         ...(proof !== undefined ? { proof } : {}),
         ...(receiptFor !== undefined ? { receiptFor } : {}),
         ...(admission !== undefined ? { admission } : {}),
+        // #881 v2 B2: the network ledger's verdict on this receipt, from the row's field (never from the text).
+        ...(settlement !== undefined ? { settlement } : {}),
+        ...(settlementReason !== undefined ? { settlementReason } : {}),
+        // #881 v2: the mailbox cut this text (gh#113); a cut receipt never yields a result body.
+        ...(mail.truncated === true ? { truncated: true } : {}),
         // Observation only: what S13 ② would have given a verified caller. S21 replaced it with the rule-based inferred
         // path; it rides along for the audit and nothing reads it for a decision.
         ...(proof !== undefined && TRUSTED_PROOFS.has(proof) ? { s13Strength: 'explicit-if-allowed' } : {}),
@@ -326,8 +343,12 @@ export async function pollMailbox(ctx: SourceContext, signal: AbortSignal, now: 
   const summary: RoundSummary = { read: page.mail.length, triggers: 0, duplicateCopies: 0, unreadable: 0, next: page.next, ...(loss !== undefined ? { loss } : {}) }
   // Each row's record is written as soon as the row is through, so an interrupted round keeps what it did; the cursor
   // moves only after every row of the round has its record (D1).
+  let held: string | undefined
   for (const row of page.mail) {
     if (signal.aborted) throw new Error('The a2a Source stopped during the read')
+    // #881 v2 B2: a receipt whose verdict is not decided yet is read again next round, from just before it.
+    const wait = pendingReceiptSeq(row, now().getTime())
+    if (wait !== undefined) { held = `${page.epoch}:${String(wait - 1)}`; break }
     const result = translate(row, page.epoch)
     const raw = isRecord(row) ? row : {}
     const base = { epoch: page.epoch, seq: Number.isInteger(raw.seq) ? raw.seq as number : null,
@@ -346,9 +367,20 @@ export async function pollMailbox(ctx: SourceContext, signal: AbortSignal, now: 
     recordRows(ctx, [{ ...base, outcome }])
     ctx.threads.describe(threadKey(result.trigger.threads[0]!), { label: `A2A ${result.trigger.actor.id}` })
   }
-  ctx.state.set(KV.cursor, page.next)
+  const next = held ?? page.next
+  summary.next = next
+  ctx.state.set(KV.cursor, next)
   noteRound(ctx, header, firstRound)
   return summary
+}
+
+/** #881 v2 B2: the seq of a receipt row to wait at — its verdict still pending and younger than the hold — else undefined. */
+export function pendingReceiptSeq(row: unknown, nowMs: number): number | undefined {
+  if (!isRecord(row)) return undefined
+  const mail = row as Partial<MailRow>
+  if (mail.settlement !== 'pending' || typeof mail.receipt_for !== 'string' || mail.receipt_for === '' || mail.dup === 'sync-answered') return undefined
+  if (!Number.isInteger(mail.seq) || (mail.seq as number) < 1 || typeof mail.at !== 'number') return undefined
+  return nowMs - mail.at < RECEIPT_VERDICT_HOLD_MS ? mail.seq : undefined
 }
 
 /** The row outcome for a Trigger the Engine filtered: this kind's scope says why (unverified when it gives no reason it knows). */
@@ -426,6 +458,9 @@ export interface SendOptions {
   readonly by?: ReceiptSeat
   /** superagent-split S4: a split request's parts, carried on its formal receipt as `--tickets`. */
   readonly tickets?: readonly unknown[]
+  readonly artifacts?: readonly { kind: string; id: string; title?: string }[]
+  /** Resolve only immediately before a new formal result receipt, never for attention/held/follow-up messages. */
+  readonly resultArtifacts?: () => readonly { kind: string; id: string; title?: string }[]
   /** market N1d: the answers a ticket's question offers and the recommended one, carried as `--options` / `--default`. */
   readonly choices?: { readonly options: readonly string[]; readonly recommended?: string }
 }
@@ -459,6 +494,15 @@ export function questionIdFor(task: string, attentionId: string): string | undef
  * in the same context with an a2a- task id (O2, L1). A class of gone, a vanished link, or 24 hours of failures since the
  * first one end the message as gone with a health record; any other failure throws so the Outbox retries.
  */
+/** Why a send failed, for the health record: the CLI's own `error` from its --json stdout when there is one, else the error. */
+function sendFailureReason(error: unknown): string {
+  const stdout = (error as { stdout?: unknown } | null)?.stdout
+  try { const out = JSON.parse(typeof stdout === 'string' ? stdout : '') as { error?: unknown }; if (typeof out.error === 'string' && out.error !== '') return out.error.slice(0, 300) } catch { /* not JSON */ }
+  // #853 review: never the error's own message — a command runner may put the command line (the reply text) in it.
+  const code = exitCodeOf(error)
+  return `the a2a-net command failed${code !== undefined ? ` (exit ${String(code)})` : ''} without a reason on stdout`
+}
+
 export async function sendReply(ctx: SourceContext, commands: Commands, message: OutboundMessage, now: () => Date = () => new Date(), options: SendOptions = {}): Promise<'sent' | 'gone'> {
   const at = now()
   const nowMs = at.getTime()
@@ -488,10 +532,11 @@ export async function sendReply(ctx: SourceContext, commands: Commands, message:
     const questionId = attention && receiptable(task) && stamps(ctx, KV.answered)[task] === undefined ? questionIdFor(task, ticket!.attention!.id) : undefined
     const first = questionId === undefined && options.holdReceipt !== true && stamps(ctx, KV.answered)[task] === undefined
     if (first && !receiptable(task)) return gone(`Task ${task} cannot carry a receipt (its id is not a CLI task id); the reply was not sent`)
+    const artifacts = first && !attention ? options.resultArtifacts?.() ?? options.artifacts : undefined
     const args = questionId !== undefined
       ? ['receipt', task, '--to', caller, '--attention', '--question-id', questionId, ...choiceArgs(options.choices), ...seatArgs(options.by), '--json', '--exit-class', '--', text.replace(/\s+/g, ' ').trim().slice(0, 2000)]
       : first
-      ? ['receipt', task, '--to', caller, ...(attention ? ['--attention'] : ['--outcome', options.outcome ?? receiptOutcome(ticket)]), ...seatArgs(options.by), ...(!attention && options.tickets !== undefined && options.tickets.length > 0 ? ['--tickets', JSON.stringify(options.tickets.slice(0, 16))] : []), '--json', '--exit-class', '--', text]
+      ? ['receipt', task, '--to', caller, ...(attention ? ['--attention'] : ['--outcome', options.outcome ?? receiptOutcome(ticket)]), ...seatArgs(options.by), ...(artifacts !== undefined && artifacts.length > 0 ? ['--artifacts', JSON.stringify(artifacts.slice(0, 16))] : []), ...(!attention && options.tickets !== undefined && options.tickets.length > 0 ? ['--tickets', JSON.stringify(options.tickets.slice(0, 16))] : []), '--json', '--exit-class', '--', text]
       : ['route', caller, '--task', `${LOOP_PREFIX}${key(message.id)}`, '--context', context ?? task, '--json', '--exit-class', '--', text]
     try {
       await commands.run(PROGRAM, args)
@@ -502,12 +547,17 @@ export async function sendReply(ctx: SourceContext, commands: Commands, message:
       if (!((first || questionId !== undefined) && code === EXIT_RECEIPT_CONFLICT)) throw error
     }
     if (first) setStamp(ctx, KV.answered, task, at.toISOString(), ANSWERED_RECORD_CAP, nowMs)
+    // A reply that failed before and has now gone out clears the warning it raised.
+    if (stamps(ctx, KV.sendFailed)[message.id] !== undefined) reportError(ctx, HEALTH.reply, { state: 'ready', detail: `Task ${task}'s reply went out after an earlier failure`, at: at.toISOString(), values: { task: String(task) } }, now)
     setStamp(ctx, KV.sendFailed, message.id, undefined, SEND_FAILED_RECORD_CAP, nowMs)
     return 'sent'
   } catch (error) {
     const firstFailure = stamps(ctx, KV.sendFailed)[message.id]
     if (firstFailure !== undefined && nowMs - Date.parse(firstFailure) >= GONE_AFTER_MS) return gone(`Task ${task}'s reply stayed unsent for 24 hours; last: ${String(error)}`)
     if (firstFailure === undefined) setStamp(ctx, KV.sendFailed, message.id, at.toISOString(), SEND_FAILED_RECORD_CAP, nowMs)
+    // Every failed attempt is visible at once (3.65, 2026-11-23: a refused reply was silent until dropped). The reply is
+    // kept and tried again; only after GONE_AFTER_MS unsent is it gone.
+    reportError(ctx, HEALTH.reply, { state: 'error', detail: `Task ${String(task)}'s reply is not sent yet and is kept for another try (dropped after 24 hours unsent): ${sendFailureReason(error)}`, at: at.toISOString(), values: { task: String(task ?? '') } }, now)
     throw error
   }
 }

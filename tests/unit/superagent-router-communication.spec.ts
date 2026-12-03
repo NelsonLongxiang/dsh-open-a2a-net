@@ -27,15 +27,18 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 it('ships generated inline router text without changing preset ids or composition', () => {
   expect(patch).toBe(renderPresetPatch())
-  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], observer: ['observer', 'team-transport'] })
-  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-observer', 'superagent-builder'])
+  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], 'member-work': ['member', 'member-work', 'team-transport'], observer: ['observer', 'team-transport'] })
+  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder'])
   expect(prompt).toBe(presetPrompt('router'))
   const expectedComposition = {
-    'superagent-router': '0b7ca64fa013e3e8295f5bb7c963d25b757e7a3abbff26828dd679f0cde1d814',
+    // #900: the Windows ygl MCP row runs this node on the resolved entry script (router, member, observer).
+    'superagent-router': 'f12ec5d5dc39720854535dce63a9ea7906bfddf93500c4af4f3bc525e637fcb0',
     // Owner 2026-11-19: members and observers gain the PTC executor (code mode by default); router and builder unchanged.
-    'superagent-member': '37e7d7d7e52ce01c9c79c32f2c330515c29054f2b582a97ac67350a9f8f9577a',
-    'superagent-observer': '37e7d7d7e52ce01c9c79c32f2c330515c29054f2b582a97ac67350a9f8f9577a',
-    'superagent-builder': '04658b48dfdf35e0c2dea710a6f58e4efca5f0ffaca3dfa5c566dfab76175390',
+    'superagent-member': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
+    'superagent-member-work': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
+    'superagent-observer': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
+    // #83: the builder gains the read-only search and skill rows, so its composition digest moves with them.
+    'superagent-builder': '4e36bbf212a2b60b8f677618d92f2b3450d48a6e61f328d3d2d25d6f1c961775',
   }
   for (const row of presets) {
     expect(digest(JSON.stringify(row.config!.plugins.filter((p: Row) => p.id !== 'persona')))).toBe(expectedComposition[row.config!.id as keyof typeof expectedComposition])
@@ -45,10 +48,14 @@ it('ships generated inline router text without changing preset ids or compositio
 })
 
 it('adds only the shared boundary to original worker personas and leaves the builder unchanged', () => {
-  // Target next/0.8 78e077c; preserve its member-proposal text and original worker semantics. The member's prefix adds the R7b question
+  // #888 D6 adds one sentence on option inputs to each persona's owner-reporting line. Target next/0.8 78e077c; preserve its member-proposal text and original worker semantics. The member's prefix adds the R7b question
   // contract (four parts); the observer's is D19's
   // rewrite (workbench-market 18: takes no tickets, tags and counts stuck points, sees health problems first — R7a).
-  const originalPrefixes = { member: 'dd48170602723c933cd0101026fc05c91b02fdd813535ff144c2de9efed4956e', observer: '1cfe304325f5868e61c68cb5e2ea666a16b8d1a9f9e2b35c9ae2c5e1656f05be' }
+  // #902 S1: the observer's card line names the basis, the card kinds and a2a_card_queue; S2 adds a2a_card_draft.
+  // Owner 2026-11-25 (forward personas): each rule now leads with the action or allowed path, keeping its force; router, member and observer gain one wrap-up line.
+  // Owner 2026-11-26 (fewer steps): router and observer gain a 「Fewer steps」 block (one matter one card, one named lead, read-before-change, no acknowledgement-only messages).
+  // Owner 2026-12-02 (#1012): the observer adds the full final delivery number as a knowledge tag; scores stay in the ledger.
+  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: '3099de6063582506a44d23170555fcea0c89f1e579f3bd23ded31eb59702b7c2' }
   for (const [role, sha] of Object.entries(originalPrefixes)) {
     const original = readFileSync(new URL('src/superagent/prompts/' + role + '.md', root), 'utf8')
     expect(digest(original)).toBe(sha)
@@ -59,7 +66,27 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   const builder = persona(presets.find(row => row.config?.id === 'superagent-builder')!).prefix as string
   expect(builder).toContain('only after their own reply in this session call superagent_issue_file')
   expect(builder).toContain('you never touch GitHub yourself')
-  expect(digest(builder)).toBe('972bb277f63a594b57f73bd3c261f593e27f0f2454f9fe65110a282ac3b14ddb')
+  // #83 (owner-approved minimal fix) added one sentence to the builder's persona: a loaded skill is guidance to read and
+  // grants no tool. Pin the new text as #791 did.
+  expect(builder).toContain('A skill is guidance you read: it gives you no tool')
+  // #903 S2 (owner ruling 2026-11-25): builder treats host-marked owner-delegate messages as authorised drafting requests, never consent.
+  expect(builder).toContain('host source owner-delegate')
+  expect(builder).toContain('never call superagent_blueprint_apply or superagent_issue_file from it')
+  expect(digest(builder)).toBe('23ea9ec0505642cd6f8682b45218fed87d2d79b6147bef0a1b7ca1f6166d9118')
+})
+
+it('adds office rules to the member persona without changing its tool composition', () => {
+  const member = presets.find(row => row.config?.id === 'superagent-member')!
+  const office = presets.find(row => row.config?.id === 'superagent-member-work')!
+  const tools = (row: Row) => row.config!.plugins.filter((plugin: Row) => plugin.id !== 'persona')
+  expect(tools(office)).toEqual(tools(member))
+  const approvedText = readFileSync(new URL('src/superagent/prompts/member-work.md', root), 'utf8')
+  // #972, issue body updated 2026-11-27T06:05:27Z, requires this exact Markdown block.
+  expect(digest(approvedText)).toBe('25bfaa95d05254f3d487e0a890e8c18ce6fe34ab25e63163182224708081f497')
+  const fragment = approvedText.trim()
+  const officePrompt = persona(office).prefix as string
+  expect(officePrompt).toBe(presetPrompt('member-work'))
+  expect(officePrompt.replace(fragment + '\n\n', '')).toBe(persona(member).prefix)
 })
 
 it('retains upstream member initiative as a proposal, never a self-assignment or an external send', () => {
@@ -80,6 +107,16 @@ describe.each(['router', 'member', 'observer'])('%s host-managed transport contr
     expect(rendered).not.toContain('{{')
     expect(rendered).toMatchSnapshot()
   })
+})
+
+it('gives office dispatch and decision cards their concrete approval criteria', () => {
+  expect(prompt).toContain('the end result, the one action that needs approval, and what the member must return')
+  expect(prompt).toContain('Cite the standing team rule for boundaries')
+  const observer = presetPrompt('observer')
+  for (const clause of ['investigation, offline calculation and implementation on a copy', 'changing an official sheet, writing to an official dataset, or delivering externally',
+    'locations, before and after values, and the effect on quantities and amounts', 'choices would leave the result the same', 'approval from the person with authority']) {
+    expect(observer).toContain(clause)
+  }
 })
 
 const channels = [

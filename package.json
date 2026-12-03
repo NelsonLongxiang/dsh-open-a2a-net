@@ -1,6 +1,6 @@
 {
   "name": "@nelsonlongxiang/dsh-open-a2a-net",
-  "version": "0.8.1-preview.28",
+  "version": "0.8.6",
   "description": "Open A2A network plugin for DeepSeek Harness: signed agent cards, decentralized peer/zone discovery, direct routing model tools, and joinable session nodes with a sidebar control",
   "type": "module",
   "main": "lib/index.js",
@@ -25,6 +25,10 @@
     "./receipt": {
       "types": "./lib/types/receipt.d.ts",
       "default": "./lib/receipt.js"
+    },
+    "./sdk/user": {
+      "types": "./lib/types/sdk/user.d.ts",
+      "default": "./lib/sdk/user.js"
     },
     "./sdk/wire": {
       "types": "./lib/types/sdk/wire.d.ts",
@@ -112,6 +116,7 @@
     "verify:layout": "node --test tests/repository-layout.test.mjs && node scripts/verify-repository-layout.mjs",
     "verify:storefront": "node --test tests/market-metadata.test.mjs",
     "reanchor:arch": "node scripts/reanchor-architecture.mjs",
+    "mutate": "node scripts/mutation-run.mjs",
     "verify:nexus": "node scripts/verify-nexus-ci.mjs && npm --prefix nexus-stage run build && npm --prefix nexus-stage run test && git diff --exit-code -- assets/nexusDist/assets && git diff --ignore-cr-at-eol --exit-code -- assets/nexusDist/index.html",
     "verify": "node scripts/verify-temp-clean.mjs",
     "verify:core": "pnpm verify:presets && pnpm verify:layout && pnpm verify:storefront && pnpm typecheck && pnpm verify:docs && pnpm build && pnpm test && pnpm test:build-layout && pnpm verify:nexus"

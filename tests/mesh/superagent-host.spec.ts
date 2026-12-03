@@ -27,8 +27,11 @@ import { apply, type Config } from '../../src/index.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, postJson, reservePort } from './harness.ts'
+import { createHash } from 'node:crypto'
+import { readdirSync, statSync } from 'node:fs'
+import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, postJson, reservePort, runContext, tmpHome } from './harness.ts'
 import {A2aSource} from '../../src/superagent/host/a2a-source.ts'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import {pollMailbox} from '../../src/superagent/a2a-watch.ts'
 
 class ManyAgents extends Service {
@@ -92,12 +95,111 @@ async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) 
   }
   return { ctx, port, agents, R: R!, M: M!, O: O!, X: X!, post, sa, state, tool, team, dispose: async () => { await ctx.fiber.dispose() } }
 }
+function findOutboundFile(dir: string): string {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) { const hit = (() => { try { return findOutboundFile(p) } catch { return '' } })(); if (hit !== '') return hit } else if (name === 'outbound.json') return p
+  }
+  throw new Error('no outbound.json')
+}
 const triggerIn = (card: string): string => /^trigger (\S+) /m.exec(card)![1]!
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('superagent engine in the a2a host', () => {
+  it('#821 whoami reports only the caller approval status and follows live owner settings', async () => {
+    const m = await mount(tmpHome())
+    try {
+      expect(await m.team(R_ID, [M_ID, X_ID], { approvers: [M_ID] })).toMatchObject({ ok: true })
+      expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: true, observer: false, delegationEnabled: false } })
+      expect(await m.tool('a2a_whoami', m.X, {})).toMatchObject({ approval: { approver: false, observer: false, delegationEnabled: false } })
+      expect(await m.sa({ action: 'settings', settings: { approvers: [X_ID] } })).toMatchObject({ ok: true })
+      expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: false } })
+    } finally { await m.dispose() }
+  })
+  it.each([false, true])('authorizes one-way team messaging through a real Owner card (remote recipient=%s)', async remote => {
+    const [pa, pb] = await Promise.all([reservePort(), reservePort()])
+    const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
+    const home = mkdtempSync(join(tmpdir(), 'team-peer-origin-'))
+    const a = await mount(home, { team: 'alpha', originClaimUrl: au, teamScopeInfo: false, teamScopeRouting: false, peers: remote ? [bu] : [] }, pa)
+    const b = remote ? await bootNode({ name: 'peer-target', session: 'peer-target', team: 'beta', agentId: X_ID,
+      port: pb, peers: [au], originClaimUrl: bu, home: tmpHome(), sessionNodes: true, superagent: true, teamScopeInfo: false, teamScopeRouting: false, silent: true }) : undefined
+    try {
+      const handle = 'beta/d3333333'
+      if (b !== undefined) {
+        expect(await (await postJson(b.baseUrl, '/__dsh_a2a/join', { id: X_ID })).json()).toMatchObject({ id: X_ID, team: handle })
+        for (const id of [R_ID, M_ID]) expect(await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+        const added = await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id: handle, peer: bu })
+        expect(added, JSON.stringify(added)).toMatchObject({ ok: true })
+        expect(await a.sa({ action: 'settings', settings: { canvas: 'team', router: R_ID } })).toMatchObject({ ok: true })
+        const topology = await fetch(au + '/__dsh_a2a/state').then(r => r.json()) as any
+        const team = topology.canvas.teams.find((row: any) => row.name === 'team').id
+        const served = await postJson(b.baseUrl, '/__dsh_a2a/superagent', { action: 'serve', team, members: [X_ID] }).then(res => res.json())
+        expect(served, JSON.stringify(served)).toMatchObject({ ok: true })
+      } else expect(await a.team(R_ID, [M_ID, X_ID])).toMatchObject({ ok: true })
+      const peer = remote ? (await a.state()).executor.remoteMembers[0].ref : X_ID
+      const request = await a.sa({ action: 'request', text: 'Open the team message fixture' })
+      await vi.waitFor(() => expect(a.R.steered.some(text => text.includes(request.triggerId))).toBe(true))
+      const accepted = await a.tool('superagent_route', a.R, { items: [{ kind: 'accept', trigger_id: request.triggerId, title: 'Peer message fixture', scope: 'Check the grant', reason: 'Owner fixture', member: M_ID }] })
+      const ticket = accepted.results[0].ticket_id
+      await vi.waitFor(async () => expect((await a.state()).executor.bindings.some((row: any) => row.ticketId === ticket && row.member === M_ID)).toBe(true))
+      const args = { to: peer, ticket_id: ticket, message_id: 'peer-test', text: 'A scoped team message' }
+      expect(await a.tool('a2a_team_message', a.M, args)).toMatchObject({ ok: false, code: 'not-granted' })
+      const card = await a.tool('a2a_ticket_report', a.M, { state: 'progress', ticket_id: ticket, summary: 'Coordinate with this teammate', peer_channel: { to: peer } })
+      expect(card, JSON.stringify(card)).toMatchObject({ ok: true, id: expect.any(String) })
+      expect(await a.post('/__dsh_a2a/superagent/decisions', { id: card.id, how: 'choose', option: 'o1' })).toMatchObject({ ok: true, granted: true })
+      const whoami = await a.tool('a2a_whoami', a.M, {})
+      expect(whoami.peerChannels).toMatchObject([{ ticketId: ticket, recipient: peer, expiresAt: expect.any(Number) }])
+      const grant = whoami.peerChannels[0].id
+      expect(await a.tool('a2a_team_message', a.M, { ...args, to: O_ID })).toMatchObject({ ok: false, code: 'not-granted' })
+      if (remote) {
+        const original = SuperagentHost.prototype.peerMemberDelivery
+        const delivery = vi.spyOn(SuperagentHost.prototype, 'peerMemberDelivery').mockImplementation(function (this: SuperagentHost, ...params) {
+          const result = original.apply(this, params)
+          return params[0] === 'peer-channel-message' && result.status === 'queued' ? { ok: true, status: 'unknown' } : result
+        })
+        try {
+          expect(await a.tool('a2a_team_message', a.M, args)).toMatchObject({ ok: true, status: 'unknown' })
+          expect(await a.tool('a2a_team_message', a.M, { ...args, status: true })).toMatchObject({ ok: true, status: 'queued' })
+          const calls = delivery.mock.calls.filter(([op]) => op === 'peer-channel-status')
+          expect(calls).toHaveLength(1)
+          expect(Object.keys(calls[0]![4] as object).sort()).toEqual(['grantId', 'id', 'nonce', 'receivingBinding'])
+        } finally { delivery.mockRestore() }
+      } else expect(await a.tool('a2a_team_message', a.M, args)).toMatchObject({ ok: true, status: 'queued' })
+      const received = () => b ? b.steered.map(line => typeof line === 'string' ? line : JSON.stringify(line)) : a.X.steered
+      await vi.waitFor(() => expect(received().filter(line => line.includes(args.text))).toHaveLength(1))
+      expect(await a.tool('a2a_team_message', a.M, args)).toMatchObject({ ok: true, status: 'queued', replayed: true })
+      expect(await a.tool('a2a_team_message', a.M, { ...args, text: 'Different payload' })).toMatchObject({ ok: false, code: 'conflict' })
+      expect(await a.tool('a2a_team_message', a.M, { ...args, status: true })).toMatchObject({ ok: true, status: 'queued' })
+      const reverse = b ? await b.ctx.tools.get('a2a_team_message')!.execute({ ...args, to: M_ID }, runContext(b.agents.agent))
+        : await a.tool('a2a_team_message', a.X, { ...args, to: M_ID })
+      expect(reverse).toMatchObject({ ok: false, code: 'not-granted' })
+      if (b !== undefined) {
+        const unsigned = await postJson(b.baseUrl, '/a2a/superagent-member', { op: 'peer-channel-message', member: handle, team: 'alpha/canvas/team', message: args })
+        expect(await unsigned.json()).toMatchObject({ ok: false, code: 'untrusted-origin' })
+        expect(received().filter(line => line.includes(args.text))).toHaveLength(1)
+      }
+      const file = { path: '/fixture/reference-only', sha256: 'a'.repeat(64) }
+      const fileArgs = { to: peer, message_id: 'file-ref', file }
+      const result = await a.tool('a2a_team_message', a.M, fileArgs)
+      expect(result).toMatchObject(remote ? { ok: false, code: 'shared-files-unverified' } : { ok: true, status: 'queued' })
+      if (!remote) await vi.waitFor(() => expect(received().some(line => line.includes(file.path) && line.includes(file.sha256))).toBe(true))
+      expect(await a.tool('a2a_ticket_read', a.M, { kind: 'peer-channel-audit', ticket_id: ticket })).toMatchObject({ ok: false, code: 'not-authorized' })
+      const owner = await a.post('/__dsh_a2a/superagent/peer-channels', { op: 'audit', id: ticket })
+      expect(owner.ok).toBe(true)
+      expect(owner.messages.filter((message: any) => message.id === 'peer-test')).toMatchObject([{ id: 'peer-test', ticketId: ticket, text: args.text, status: 'queued', sender: M_ID, recipient: peer }])
+      expect(received().filter(line => line.includes(args.text))).toHaveLength(1)
+      expect(received().filter(line => line.includes('[superagent assignment]'))).toHaveLength(0)
+      expect(await a.post('/__dsh_a2a/superagent/peer-channels', { op: 'revoke', id: grant })).toMatchObject({ ok: true })
+      expect(await a.tool('a2a_team_message', a.M, { ...args, message_id: 'after-revoke' })).toMatchObject({ ok: false, code: 'not-granted' })
+      expect((await a.tool('a2a_whoami', a.M, {})).peerChannels).toBeUndefined()
+    } finally {
+      await a.dispose()
+      await b?.dispose()
+    }
+  }, 60_000)
+
   it.each([false,true])('single-request legacy owner recovery completes original ticket; lost response=%s',async lost=>{
     let source:A2aSource|undefined
     const start=A2aSource.prototype.start,sourceSpy=vi.spyOn(A2aSource.prototype,'start').mockImplementation(function(this:A2aSource){source=this;return start.call(this)})
@@ -203,6 +305,175 @@ describe('superagent engine in the a2a host', () => {
       expect(m.O.steered).toHaveLength(1)
     } finally { await m.dispose() }
   }, 45_000)
+
+  it.each(['observe', 'enforce'] as const)('returns approved canvas outbound receipts through the original host in %s mode (#984)', async settlementAuth => {
+    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
+    const url = (port: number) => 'http://127.0.0.1:' + port
+    const options = { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth }
+    const a = await mount(mkdtempSync(join(tmpdir(), 'sa-984-origin-')), { ...options, team: 'alpha', session: 'sa-984-a', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
+    const b = await mount(mkdtempSync(join(tmpdir(), 'sa-984-target-')), { ...options, team: 'beta', session: 'sa-984-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const network = async () => await (await fetch(url(aPort) + '/__dsh_a2a/state')).json() as Record<string, any>
+    try {
+      expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect((await a.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
+      const requester = (await a.state()).a2a.address as string
+      expect(await b.team(R_ID, [], { sources: { a2a: true }, bots: { a2a: [requester] }, acceptMode: 'auto', rules: [{ name: 'fixture', text: 'Accept test requests.' }] })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect((await b.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
+      expect(await b.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'requesters', id: requester, home: url(aPort) })).toMatchObject({ ok: true })
+      expect(await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destinations', id: requester })).toMatchObject({ ok: true })
+      expect(await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destinations', id: 'beta/a0000000', peer: url(bPort) })).toMatchObject({ ok: true })
+
+      const request = await a.sa({ action: 'request', text: 'Open an origin ticket' })
+      await vi.waitFor(() => expect(a.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 8_000 })
+      const opened = await a.tool('superagent_route', a.R, { items: [{ trigger_id: request.triggerId, kind: 'accept', title: 'Origin ticket', scope: 'fixture', reason: 'owner fixture', member: M_ID }] })
+      const ticket = opened.results[0].ticket_id
+      const address = 'beta/canvas/team'
+      const text = 'Approved request for the remote canvas team'
+      const raised = await a.tool('a2a_outbound_request', a.M, { ticket_id: ticket, address, text, why: 'fixture' })
+      expect(raised).toMatchObject({ ok: true })
+      expect(await a.post('/__dsh_a2a/superagent/decisions', { id: raised.card_id, how: 'choose', option: '批准：以团队名义发出' })).toMatchObject({ ok: true, approved: true })
+      const outbound = async () => (await a.state()).outbound.find((row: any) => row.card === raised.card_id)
+      await vi.waitFor(async () => {
+        const row = await outbound()
+        expect(row, JSON.stringify(row)).toMatchObject({ state: 'sent', attempts: [{ delivery: 'accepted' }] })
+      }, { timeout: 15_000 })
+      const task = (await outbound()).task
+      await vi.waitFor(() => expect(b.R.steered.some(message => message.includes('[superagent candidate]') && message.includes(text))).toBe(true), { timeout: 25_000 })
+      const candidate = b.R.steered.find(message => message.includes('[superagent candidate]') && message.includes(text))!
+      const accepted = await b.tool('superagent_route', b.R, { items: [{ trigger_id: triggerIn(candidate), kind: 'accept', title: 'Remote ticket', scope: 'fixture', reason: 'fixture', rules: ['fixture'] }] })
+      expect(accepted.results[0]).toMatchObject({ ok: true, ticket_id: expect.any(String) })
+      await vi.waitFor(async () => {
+        expect((await network()).tasks.find((row: any) => row.taskId === task)).toMatchObject({ status: 'pending', acknowledgedAt: expect.any(Number) })
+        expect(await outbound()).toMatchObject({ state: 'sent' })
+        const notes = (await a.state()).tickets.find((row: any) => row.id === ticket).inputs
+        expect(notes.filter((row: any) => row.kind === 'note' && row.text.includes(task) && row.text.includes('尚未结束'))).toHaveLength(1)
+      }, { timeout: 30_000 })
+      expect((await network()).settlement.refusals.filter((row: any) => row.taskId === task)).toEqual([])
+
+      expect(await b.sa({ action: 'stop', ticket_id: accepted.results[0].ticket_id, reason: 'End the remote fixture ticket' })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => {
+        expect((await network()).archived.filter((row: any) => row.taskId === task)).toMatchObject([{ disposition: 'result', outcome: 'abandoned', settledBy: { chain_role: 'host-face' } }])
+        expect(await outbound()).toMatchObject({ state: 'answered', task, noted: true })
+        const notes = (await a.state()).tickets.find((row: any) => row.id === ticket).inputs
+        expect(notes.filter((row: any) => row.kind === 'note' && row.text.startsWith('对外请求（' + address + '，task ' + task + '）的回执：'))).toHaveLength(1)
+      }, { timeout: 30_000 })
+      expect((await network()).settlement.refusals.filter((row: any) => row.taskId === task)).toEqual([])
+    } finally {
+      await Promise.all([a.dispose(), b.dispose()])
+    }
+  }, 90_000)
+
+  it('#952: an outbound card carries files, grants them only on approval, and the other team pulls them by sha256', async () => {
+    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
+    const url = (port: number) => 'http://127.0.0.1:' + port
+    const options = { teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0 }
+    const a = await mount(mkdtempSync(join(tmpdir(), 'sa-952-origin-')), { ...options, team: 'alpha', session: 'sa-952-a', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
+    const b = await mount(mkdtempSync(join(tmpdir(), 'sa-952-target-')), { ...options, team: 'beta', session: 'sa-952-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
+    const content = Buffer.from('attachment for the other team\n中文也要完整')
+    const digest = createHash('sha256').update(content).digest('hex')
+    writeFileSync(join(work, 'deliverable.txt'), content)
+    ;(a.M as unknown as { session: { header?: unknown } }).session.header = { cwd: work }
+    const inbox = mkdtempSync(join(tmpdir(), 'sa-952-inbox-'))
+    ;(b.R as unknown as { session: { header?: unknown } }).session.header = { cwd: inbox }
+    try {
+      expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect((await a.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
+      const requester = (await a.state()).a2a.address as string
+      expect(await b.team(R_ID, [], { sources: { a2a: true }, bots: { a2a: [requester] }, acceptMode: 'auto', rules: [{ name: 'fixture', text: 'Accept test requests.' }] })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect((await b.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
+      expect(await b.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'requesters', id: requester, home: url(aPort) })).toMatchObject({ ok: true })
+      expect(await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destinations', id: requester })).toMatchObject({ ok: true })
+      expect(await a.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destinations', id: 'beta/a0000000', peer: url(bPort) })).toMatchObject({ ok: true })
+      const request = await a.sa({ action: 'request', text: 'Open an origin ticket' })
+      await vi.waitFor(() => expect(a.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 8_000 })
+      const opened = await a.tool('superagent_route', a.R, { items: [{ trigger_id: request.triggerId, kind: 'accept', title: 'Origin ticket', scope: 'fixture', reason: 'owner fixture', member: M_ID }] })
+      const ticket = opened.results[0].ticket_id
+      const text = 'Please review the attached deliverable'
+      const raised = await a.tool('a2a_outbound_request', a.M, { ticket_id: ticket, address: 'beta/canvas/team', text, why: 'fixture', files: ['deliverable.txt'] })
+      expect(raised).toMatchObject({ ok: true, files: [{ name: 'deliverable.txt', size: content.length, sha256: digest }] })
+      const listed: any = await (await globalThis.fetch(url(aPort) + '/__dsh_a2a/superagent/decisions', { headers: mockGuiLogin() })).json()
+      const card = listed.decisions.find((row: any) => row.id === raised.card_id)
+      expect(card.question).toContain('deliverable.txt（' + String(content.length) + ' 字节，sha256 ' + digest + '）')
+      // Before approval nothing is granted to the other team: only the card's own holding grant exists.
+      expect((await a.tool('a2a_file_grants', a.M, {})).grants.map((grant: any) => grant.to)).toEqual(['alpha/canvas/team'])
+      expect(await a.post('/__dsh_a2a/superagent/decisions', { id: raised.card_id, how: 'choose', option: '批准：以团队名义发出' })).toMatchObject({ ok: true, approved: true })
+      await vi.waitFor(async () => expect((await a.state()).outbound.find((row: any) => row.card === raised.card_id)).toMatchObject({ state: 'sent' }), { timeout: 15_000 })
+      expect((await a.tool('a2a_file_grants', a.M, {})).grants.map((grant: any) => grant.to).sort()).toEqual(['alpha/canvas/team', 'beta/canvas/team'])
+      await vi.waitFor(() => expect(b.R.steered.some(message => message.includes('[superagent candidate]') && message.includes(text))).toBe(true), { timeout: 25_000 })
+      const candidate = b.R.steered.find(message => message.includes('[superagent candidate]') && message.includes(text))!
+      const refLine = candidate.split('\n').find(line => line.startsWith('[A2A file] v1'))
+      expect(refLine, candidate).toBeDefined()
+      const fetched = await b.tool('a2a_file_fetch', b.R, { ref: refLine })
+      expect(fetched, JSON.stringify(fetched)).toMatchObject({ ok: true, sha256: digest })
+      expect(createHash('sha256').update(readFileSync(fetched.path as string)).digest('hex')).toBe(digest)
+    } finally {
+      await Promise.all([a.dispose(), b.dispose()])
+    }
+  }, 120_000)
+
+  it('#952: declining an outbound card with files revokes its grants and sends nothing', async () => {
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-952-decline-')), { teamScopeRouting: true, forwardDirect: false })
+    const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
+    writeFileSync(join(work, 'draft.txt'), 'not to be sent')
+    ;(m.M as unknown as { session: { header?: unknown } }).session.header = { cwd: work }
+    try {
+      expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
+      await vi.waitFor(async () => expect((await m.state()).a2a.address ?? '').not.toBe(''), { timeout: 8000 })
+      const sender = (await m.state()).a2a.address as string
+      expect(await m.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destination', id: sender })).toMatchObject({ ok: true })
+      const request = await m.sa({ action: 'request', text: 'decline fixture' })
+      await vi.waitFor(() => expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 8000 })
+      const accepted = await m.tool('superagent_route', m.R, { items: [{ trigger_id: request.triggerId, kind: 'accept', title: 'decline', scope: 'fixture', reason: 'owner fixture', member: M_ID }] })
+      const ticket = accepted.results[0].ticket_id
+      const raised = await m.tool('a2a_outbound_request', m.M, { ticket_id: ticket, address: 'dsh/canvas/destination', text: 'with a file', why: 'fixture', files: ['draft.txt'] })
+      expect(raised.ok, JSON.stringify(raised)).toBe(true)
+      expect((await m.tool('a2a_file_grants', m.M, {})).grants).toHaveLength(1)
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { id: raised.card_id, how: 'choose', option: '拒绝' })).toMatchObject({ ok: true, approved: false })
+      expect((await m.tool('a2a_file_grants', m.M, {})).grants).toHaveLength(0)
+      expect((await m.state()).outbound.find((row: any) => row.card === raised.card_id)).toMatchObject({ state: 'declined' })
+      expect(m.O.steered).toHaveLength(0)
+    } finally { await m.dispose() }
+  }, 60_000)
+
+  it('#952: recovery refuses an approved outbound whose files no longer match the approved payload, and sends nothing', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-952-tamper-'))
+    const work = mkdtempSync(join(tmpdir(), 'sa-952-work-'))
+    writeFileSync(join(work, 'a.txt'), 'approved bytes')
+    let m = await mount(home, { teamScopeRouting: true, forwardDirect: false })
+    ;(m.M as unknown as { session: { header?: unknown } }).session.header = { cwd: work }
+    try {
+      expect(await m.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
+      let sender = ''
+      await vi.waitFor(async () => { sender = (await m.state()).a2a.address ?? ''; expect(sender).not.toBe('') }, { timeout: 8000 })
+      expect(await m.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'destination', id: sender })).toMatchObject({ ok: true })
+      const request = await m.sa({ action: 'request', text: 'tamper fixture' })
+      await vi.waitFor(() => expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 8000 })
+      const accepted = await m.tool('superagent_route', m.R, { items: [{ trigger_id: request.triggerId, kind: 'accept', title: 'tamper', scope: 'fixture', reason: 'owner fixture', member: M_ID }] })
+      const ticket = accepted.results[0].ticket_id
+      await vi.waitFor(async () => expect((await m.state()).executor.bindings.some((row: any) => row.ticketId === ticket && row.member === M_ID)).toBe(true), { timeout: 8000 })
+      const raised = await m.tool('a2a_outbound_request', m.M, { ticket_id: ticket, address: 'dsh/canvas/destination', text: 'approved with a file', why: 'fixture', files: ['a.txt'] })
+      expect(raised.ok, JSON.stringify(raised)).toBe(true)
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { id: raised.card_id, how: 'choose', option: '批准：以团队名义发出' })).toMatchObject({ ok: true, approved: true })
+      let failed: any
+      await vi.waitFor(async () => { failed = (await m.state()).outbound.find((row: any) => row.card === raised.card_id); expect(failed).toMatchObject({ state: 'failed', attempts: [{ delivery: 'not-sent' }] }) }, { timeout: 15000 })
+      const task = failed.task
+      await m.dispose()
+      // The retained record's files are altered on disk: they no longer match the approved payload.
+      const path = findOutboundFile(home)
+      const store = JSON.parse(readFileSync(path, 'utf8')) as Record<string, any>
+      const rows = Array.isArray(store.records) ? store.records : Object.values(store.records ?? store)
+      const row = rows.find((r: any) => r?.card === raised.card_id)
+      expect(row?.files?.length).toBe(1)
+      row.files[0].sha256 = 'f'.repeat(64)
+      writeFileSync(path, JSON.stringify(store))
+      m = await mount(home, { teamScopeRouting: true, forwardDirect: true })
+      await vi.waitFor(async () => expect((await m.state()).a2a.address ?? '').not.toBe(''), { timeout: 8000 })
+      const retry = await m.sa({ action: 'outbound-retry', card_id: raised.card_id, task_id: task })
+      expect(retry, JSON.stringify(retry)).toMatchObject({ ok: false, code: 'outbound-approval' })
+      expect(m.O.steered).toHaveLength(0)
+    } finally { await m.dispose() }
+  }, 60_000)
 
   it.each(['home', 'foreign'] as const)('R2: %s-owned canvas binds the exact wire fingerprint without redirecting a foreign owner to home', async owner => {
     const home = mkdtempSync(join(tmpdir(), 'sa-owned-recovery-'))
@@ -341,6 +612,9 @@ describe('superagent engine in the a2a host', () => {
       const again = await m.tool('superagent_route', m.R, { items: [{ trigger_id: trigger, kind: 'accept', title: 'again', scope: 'y', reason: 'z' }] })
       expect(again.results[0].ticket_id ?? ticketId).toBe(ticketId)
       expect((await m.state()).tickets).toHaveLength(1)
+      // #929 gap 2: the owner can ask where the request went (the same endpoint `user request status` uses)
+      expect(await m.sa({ action: 'request-status', trigger_id: asked.triggerId })).toMatchObject({ ok: true, triggerId: asked.triggerId, status: 'ticketed', tickets: [{ id: ticketId, title: '节点列表搜索框' }] })
+      expect(await m.sa({ action: 'request-status', trigger_id: 'not-a-trigger' })).toMatchObject({ ok: false, code: 'trigger' })
 
       // 4) The owner's follow-up on that Thread goes to the ticket (Subscription fan-out), not to a new Eval.
       const before = m.R.steered.length
@@ -350,12 +624,16 @@ describe('superagent engine in the a2a host', () => {
       expect(s.tickets[0].inputs.some((i: any) => i.kind === 'trigger' && i.triggerId === follow.triggerId)).toBe(true)
       await new Promise(r => setTimeout(r, 100))
       expect(m.R.steered.length).toBe(before)
+      expect(await m.sa({ action: 'request-status', trigger_id: follow.triggerId })).toMatchObject({ ok: true, status: 'ticketed', tickets: [{ id: ticketId }] })
 
       // 5) A second request: the router ignores it, with a reason; no ticket.
       const chat = await m.sa({ action: 'request', text: '今天天气怎么样' })
       await vi.waitFor(() => { expect(m.R.steered.some(t => t.includes(chat.triggerId))).toBe(true) }, { timeout: 8000 })
       expect(await m.tool('superagent_route', m.R, { items: [{ trigger_id: chat.triggerId, kind: 'ignore', reason: '闲聊，不是工作请求' }] })).toMatchObject({ ok: true, results: [{ decision: 'ignore' }] })
       expect((await m.state()).tickets).toHaveLength(1)
+
+      // #929 gap 2: a request the router ignored is judged, with no ticket
+      expect(await m.sa({ action: 'request-status', trigger_id: chat.triggerId })).toMatchObject({ ok: true, status: 'no-ticket', tickets: [] })
 
       // 6) The router takes no A2A work and sends none — by handle or session id — and sits in no other canvas (v5 R3), so no
       // canvas route can reach it either.

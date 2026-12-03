@@ -43,6 +43,8 @@ export type A2aNetKey =
   | 'team.fromObserver'
   | 'team.fromMember'
   | 'team.fromHealth'
+  | 'team.autoAcked'
+  | 'team.autoApproved'
   | 'team.fromTool'
   | 'team.fromOutbound'
   | 'team.fromSender'
@@ -52,18 +54,40 @@ export type A2aNetKey =
   | 'team.healthRouterFailed'
   | 'team.healthMcpNoSeat'
   | 'team.healthMcpUnavailable'
+  | 'team.healthExtraToolMissingServer'
+  | 'team.healthExtraToolMissingTeamServer'
+  | 'team.healthExtraToolNotRegistered'
+  | 'team.healthExtraToolScope'
+  | 'team.healthExtraToolUnknownScope'
+  | 'team.healthExtraToolRegistryUnavailable'
+  | 'team.healthExtraToolPolicy'
   | 'team.healthMember'
+  | 'team.healthReplyUndelivered'
   | 'team.healthQuiet'
   | 'team.healthQueued'
   | 'team.healthQueuedBusy'
   | 'team.healthQueuedAbsent'
   | 'team.healthQueuedNoRepo'
+  | 'team.healthQueuedExcluded'
   | 'team.healthQueuedRepoBusy'
   | 'team.healthQueuedCap'
   | 'team.healthQueuedRefused'
   | 'team.healthQueuedStalled'
   | 'team.healthQueuedAllBusy'
   | 'team.decisionsCount'
+  | 'team.observerDecision'
+  | 'team.approverDecision'
+  | 'team.observerCorrect'
+  | 'team.observerCorrection'
+  | 'team.observerState.pending'
+  | 'team.observerState.attempting'
+  | 'team.observerState.applied'
+  | 'team.observerState.failed'
+  | 'team.observerState.unknown'
+  | 'team.needsInput'
+  | 'team.countNeedsInput'
+  | 'team.countDirect'
+  | 'team.inputNoFileTarget'
   | 'team.tab'
   | 'team.guide'
   | 'team.pick'
@@ -110,6 +134,8 @@ export const zh: Record<A2aNetKey, string> = {
   'team.fromObserver': '观察者提出',
   'team.fromMember': '成员提问',
   'team.fromHealth': '健康自检',
+  'team.autoApproved': '已自动采纳「{option}」：{minutes} 分钟内没有人处理，宿主已于 {at} 按你的设置采纳推荐项（不是你本人的决定）。仍可改判。',
+  'team.autoAcked': '知道了（超时自动）：{minutes} 分钟内没有人处理，宿主已于 {at} 按「知道了」结卡。仍可改判。',
   'team.fromTool': '工具申请',
   'team.fromOutbound': '对外请求',
   'team.fromSender': '名单外的需求',
@@ -119,18 +145,40 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': '总工会话 {session} 上一回合失败（{detail}），需求在等它判断；常见原因是模型额度用完或服务中断',
   'team.healthMcpNoSeat': '团队 MCP 服务器 {server} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌',
   'team.healthMcpUnavailable': '团队 MCP 服务器 {server} 换不到席位令牌，成员对它的调用会失败（详情见团队页健康）',
+  'team.healthExtraToolMissingServer': 'extraTools 引用的 MCP 服务器 {server} 没有已注册工具（{detail}）；配置与连接状态未知，请核对 DSH MCP 设置及工具发现状态',
+  'team.healthExtraToolScope': 'extraTools 工具 {tool} 已注册但不在成员会话作用域（{detail}）；请核对会话工具绑定',
+  'team.healthExtraToolUnknownScope': 'extraTools 工具 {tool} 的会话作用域未知，尚未确认为生效（{detail}）；请加载会话后核验',
+  'team.healthExtraToolRegistryUnavailable': 'extraTools 工具 {tool} 尚未确认生效：宿主工具注册表不可用（{detail}）；请核对工具发现并重新读取团队状态，MCP 配置与连接状态未知',
+  'team.healthExtraToolPolicy': 'extraTools 工具 {tool} 被现有角色或团队策略拒绝（{detail}）；请核对配置中的工具名',
+  'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
+  'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
   'team.healthMember': '成员会话 {session} 没有加载，工单派不给它，打开这个会话即可',
+  'team.healthReplyUndelivered': '给 {session} 的 {count} 条请求回复尚未送达，会话未加载或远端未接收，系统会继续重试',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
   'team.healthQueuedBusy': '在等成员 {session}，它手上的工单没结束；可让总工改派给空闲成员',
   'team.healthQueuedAbsent': '在等成员 {session}，它已不在团队里；请总工改派',
   'team.healthQueuedNoRepo': '只能派给负责仓库 {repo} 的成员，团队里没有这样的成员',
+  'team.healthQueuedExcluded': '可派的成员都被排除了（属主在凭据审计卡上停掉了 {session} 的这项工作）；请加成员或手动处理',
   'team.healthQueuedRepoBusy': '只能派给负责仓库 {repo} 的成员，他们都在忙',
   'team.healthQueuedCap': '团队已到同时运行的上限',
   'team.healthQueuedRefused': '派给成员 {session} 时被拒绝，还在重试；看看这个成员的会话或它所在主机是否接收',
   'team.healthQueuedStalled': '有空闲成员，但这些工单一直没派出去，原因不明；可请总工改派',
   'team.healthQueuedAllBusy': '所有成员都在忙',
   'team.decisionsCount': '待你决定（{count}）',
+  'team.approverDecision': '审批人代决 · {name} · {at} · {option} · {state}',
+  'team.observerDecision': '观察者代决 · {name} · {at} · {option} · {state}',
+  'team.observerCorrect': '记录改判，不撤回原动作',
+  'team.observerCorrection': '属主改判：{option}',
+  'team.observerState.pending': '待处理',
+  'team.observerState.attempting': '执行中',
+  'team.observerState.applied': '已应用',
+  'team.observerState.failed': '未应用',
+  'team.observerState.unknown': '结果未知',
+  'team.needsInput': '需你填写',
+  'team.countNeedsInput': '需填写 {count}',
+  'team.countDirect': '可直接定 {count}',
+  'team.inputNoFileTarget': '这个选项要附文件，但团队没有绑定画布，现在附不了',
   'team.tab': '团队',
   'team.guide': '处理团队等你决定的事，或给团队提需求，不用离开当前对话',
   'team.pick': '团队',
@@ -190,6 +238,8 @@ export const en: Record<A2aNetKey, string> = {
   'team.fromObserver': 'From an observer',
   'team.fromMember': 'From a member',
   'team.fromHealth': 'Health check',
+  'team.autoApproved': 'Taken automatically: 「{option}」. Nobody decided within {minutes} minutes, so the host took the recommendation at {at} on your setting (not your own decision). You can still decide it.',
+  'team.autoAcked': 'Acknowledged (timed out): nobody decided within {minutes} minutes, so the host closed it as 「知道了」 at {at}. You can still decide it.',
   'team.fromTool': 'Tool request',
   'team.fromOutbound': 'Outbound request',
   'team.fromSender': 'Request from an unlisted sender',
@@ -199,18 +249,40 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthRouterFailed': 'Router session {session}\'s last turn failed ({detail}); requests wait for its judgement. A used-up model quota or an outage is the usual cause',
   'team.healthMcpNoSeat': 'Team MCP server {server} is not usable yet: no team member has a seat id, and the market issues tokens only to seats in the roster',
   'team.healthMcpUnavailable': 'Team MCP server {server}: no seat token can be had, so members\' calls to it fail (details in the team health)',
+  'team.healthExtraToolMissingServer': 'extraTools MCP server {server} has no registered tools ({detail}); configuration and connection state are unknown; check DSH MCP settings and tool discovery',
+  'team.healthExtraToolScope': 'extraTools entry {tool} is registered but outside the member session scope ({detail}); check session tool bindings',
+  'team.healthExtraToolUnknownScope': 'extraTools entry {tool} has unknown session scope and is not confirmed effective ({detail}); load the session to verify',
+  'team.healthExtraToolRegistryUnavailable': 'extraTools entry {tool} is not confirmed effective: the host tool registry is unavailable ({detail}); check tool discovery and read team state again; MCP configuration and connection state are unknown',
+  'team.healthExtraToolPolicy': 'extraTools entry {tool} is refused by existing role or team policy ({detail}); check the configured tool name',
+  'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
+  'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',
   'team.healthMember': 'Member session {session} is not loaded, so tickets cannot reach it. Open that session',
+  'team.healthReplyUndelivered': '{count} request reply(ies) to {session} have not been delivered yet; the session is not loaded or its host did not accept them, and the host will keep retrying',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',
   'team.healthQueuedBusy': 'waiting for member {session}, whose current ticket has not ended; the router can reassign to an idle member',
   'team.healthQueuedAbsent': 'waiting for member {session}, who is no longer on the team; ask the router to reassign',
   'team.healthQueuedNoRepo': 'only members working in {repo} can take them, and the team has none',
+  'team.healthQueuedExcluded': 'every member who could take them is excluded (the owner took this work off {session} on a credential card); add a member or handle it by hand',
   'team.healthQueuedRepoBusy': 'only members working in {repo} can take them, and they are all busy',
   'team.healthQueuedCap': 'the team is at its limit of tickets running at once',
   'team.healthQueuedRefused': 'delivery to member {session} was refused and is being retried; check that member\'s session or its host',
   'team.healthQueuedStalled': 'a member is free, yet these tickets have not gone out; the cause is not known, the router can reassign',
   'team.healthQueuedAllBusy': 'every member is busy',
   'team.decisionsCount': 'Waiting for your decision ({count})',
+  'team.approverDecision': 'Approver decision · {name} · {at} · {option} · {state}',
+  'team.observerDecision': 'Observer decision · {name} · {at} · {option} · {state}',
+  'team.observerCorrect': 'Record correction without undoing the original action',
+  'team.observerCorrection': 'Owner correction: {option}',
+  'team.observerState.pending': 'Pending',
+  'team.observerState.attempting': 'Applying',
+  'team.observerState.applied': 'Recorded',
+  'team.observerState.failed': 'Could not apply',
+  'team.observerState.unknown': 'Outcome unknown',
+  'team.needsInput': 'Needs your input',
+  'team.countNeedsInput': 'Need input: {count}',
+  'team.countDirect': 'Can decide directly: {count}',
+  'team.inputNoFileTarget': 'This option needs a file, but the team has no canvas to send it to',
   'team.tab': 'Team',
   'team.guide': 'Decide what your teams wait for, or send them a request, without leaving this conversation',
   'team.pick': 'Team',

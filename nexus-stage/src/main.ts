@@ -9,10 +9,10 @@
 import { createScopeHintsChip, parseScopeHints, type ScopeHintsChip } from './scope-hints-chip'
 import { createFaultReporter } from './fault'
 import { createWorkbench, type StateBody } from './workbench'
-import { personTickets, type SaState } from './wb-superagent'
+import type { SaState } from './wb-superagent'
 import { decisionLink } from './wb-decisions'
 import { recoveryOwnerResponse } from './request-recovery-panel'
-import { createTeamRoleDecorator } from './planning-team-roles'
+import { createTeamRoleDecorator, type SaMembersView } from './planning-team-roles'
 import { createPlanningView } from './planning-view'
 import { rosterFrames, rosterNameOf } from './planning-roster'
 import { createSaveLoop, type LampState } from './layout-wire'
@@ -302,6 +302,10 @@ const bench = createWorkbench({
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
     },
     refresh() { void pollSuperagent() },
+    async scoreDeliverable(body) {
+      const res = await controlFetch('/__dsh_a2a/superagent/deliverables', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: '评分结果未确认，请刷新核对' } }
+    },
     async search(query) {
       const res = await controlFetch(`/__dsh_a2a/superagent?search=${encodeURIComponent(query)}${selectedTeam !== '' ? `&teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
@@ -311,6 +315,18 @@ const bench = createWorkbench({
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false } }
     },
     selectTeam(id) { rememberTeam(id); void pollSuperagent() },
+    // #933: terminal pairings, allowed or refused through the owner-delegate face (the host requires the owner's own login).
+    pairings: {
+      async list() {
+        const res = await controlFetch('/__dsh_a2a/owner-delegates', { cache: 'no-store' })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return await res.json() as Record<string, unknown>
+      },
+      async act(body) {
+        const res = await controlFetch('/__dsh_a2a/owner-delegates', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        try { return { status: res.status, body: await res.json() as Record<string, unknown> } } catch { return { status: res.status, body: { ok: false, error: `HTTP ${res.status}` } } }
+      },
+    },
     // T8: the decision cards, decided through the owner control face; whether the person is the owner is the host's call.
     decisions: {
       async list() {
@@ -552,17 +568,15 @@ async function pollSuperagent(): Promise<void> {
     // A remembered team that is gone (unbound, another host's list): back to the primary team, not a hidden tab.
     if (asked !== '' && list.ok && !(teams ?? []).some(row => row.id === asked)) { rememberTeam(''); return }
     const own = res.ok ? await res.json() as SaState : null
-    // The planning view marks every team's canvas and roles, not only the one the 团队 tab shows; the picker counts
-    // each other team's tickets waiting on a person.
+    // The planning view marks every team's canvas and roles using the lightweight member read endpoint (#1031),
+    // instead of downloading full team state for every other team.
     const read = await Promise.all((teams ?? []).filter(row => row.id !== asked && row.canvas !== undefined).map(async (row) => {
-      const r = await controlFetch(`/__dsh_a2a/superagent?teamId=${encodeURIComponent(row.id)}`, { cache: 'no-store' }).catch(() => undefined)
-      return [row.id, r?.ok === true ? await r.json() as SaState : undefined] as const
+      const r = await controlFetch(`/__dsh_a2a/superagent/members?teamId=${encodeURIComponent(row.id)}`, { cache: 'no-store' }).catch(() => undefined)
+      return r?.ok === true ? await r.json() as SaMembersView : undefined
     }))
     if (asked !== selectedTeam || generation !== teamGeneration) return
-    const others = read.flatMap(([, other]) => other !== undefined ? [other] : [])
-    const waiting = new Map(read.flatMap(([id, other]) => other !== undefined ? [[id, personTickets(other).length] as const] : []))
-    const rows = (teams ?? []).map(row => waiting.has(row.id) ? { ...row, waiting: waiting.get(row.id) } : row)
-    const state = own === null ? null : { ...own, teams: rows, selectedTeam: asked }
+    const others = read.filter((other): other is SaMembersView => other !== undefined)
+    const state = own === null ? null : { ...own, teams, selectedTeam: asked }
     bench.updateSuperagent(state)
     teamRoles.update(state === null ? null : [state, ...others])
     if (state !== null && linkedCard !== undefined) { bench.openDecision(linkedCard); linkedCard = undefined }

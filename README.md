@@ -4,13 +4,13 @@ English | [中文](README_zh.md)
 
 [![npm](https://img.shields.io/npm/v/@nelsonlongxiang/dsh-open-a2a-net?label=npm)](https://www.npmjs.com/package/@nelsonlongxiang/dsh-open-a2a-net)
 
-**New in the preview: Superagent turns requests into team tickets—a router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
+**Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Version boundary: Superagent teams belong to the opt-in 0.8 preview.** On 2026-11-14 npm `latest` was still 0.7.0 and `preview` was 0.8.1-preview.25. The default install does not imply the new capabilities below.
+> **Version boundary:** npm `latest` is 0.8.2 in the [published release record](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5e550134ecf1dc55075bc905355e45440ee1219b/docs/release.md#082正式版已发布到-npm-的-latest-标签). Team features still depend on the host configuration. The checkout’s CLI can describe commands that are awaiting release, including device-code pairing and the profile dependency updates in #937.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
-## Preview highlight: Superagent turns routing into a visible workflow
+## Superagent turns routing into a visible workflow
 
 ### Follow one request through the team
 
@@ -40,11 +40,11 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [released preview Superagent guide](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/6ca847560f9bc90c17be64e9558f830a4abf5113/src/skill/references/superagent.md). Root teams are still marked in progress and are not represented here as a mature capability.
+See the [Superagent guide shipped with 0.8.2](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5465acecb8312f5c38c2bf80fd82a9110df0879e/src/skill/references/superagent.md). Root teams are still marked in progress and are not represented here as a mature capability.
 
 ### How is this different from an ordinary canvas team?
 
-| Ordinary A2A collaboration | Superagent team (0.8 preview) |
+| Ordinary A2A collaboration | Superagent team |
 | --- | --- |
 | Which sessions are reachable, where does this message go, and has a receipt arrived? | Is this request accepted, who owns the ticket, where does it stand, and what needs a person’s decision? |
 | Discover routable teams; the caller organizes the work | The router accepts and assigns work, fixed members execute it, and reports and follow-ups remain attached to tickets |
@@ -62,7 +62,7 @@ The bundle also defines `a2a-net-ptc` (**A2A 协作（PTC）**), independent of 
 
 ## Superagent, illustrated
 
-The following artwork is **original hand-drawn-style functional illustration with a simulated example—not a product UI capture, interface layout or evidence of completed work**. The illustrations explain the opt-in preview workflow.
+The following artwork is **original hand-drawn-style functional illustration with a simulated example—not a product UI capture, interface layout or evidence of completed work**. The illustrations explain the Superagent workflow.
 
 ![Original Superagent workflow illustration; simulated example, not a product UI](images/market/01-superagent-flow.png)
 
@@ -72,13 +72,7 @@ The following artwork is **original hand-drawn-style functional illustration wit
 
 ## Install and try one request
 
-**For the Superagent preview highlight described here, explicitly opt in:**
-
-```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net@preview
-```
-
-For the 0.7.0 default release’s ordinary A2A network capabilities first:
+Install the stable release (npm `latest`) to use the Superagent workflow on a configured host:
 
 ```sh
 dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
@@ -180,7 +174,7 @@ stays listed as an offline row until re-published), and receives into a mailbox 
 entries kept) instead of being woken:
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net@preview      # or pnpm add -g …; `latest` is still 0.7.0
+npm i -g @nelsonlongxiang/dsh-open-a2a-net            # install the stable CLI from npm latest
 a2a-net init review-seat --home http://127.0.0.1:3080   # identity + home host
 A2A_KEY=... a2a-net publish                              # deposit (key-gated host)
 a2a-net route dsh/1a2b3c4d "status?"                     # async by default; --sync waits for the reply
@@ -190,6 +184,15 @@ a2a-net inbox --new                                      # unread mail; --wait b
 From 0.6.38, `forwardDirect` defaults to `true`: after a local miss the home can forward an authenticated online CLI one hop to a linked peer target. Both operators must link: A links the receiving B member; B links the CLI handle and explicitly pins A as its home. For canvas targets A links only the owner host (#282 S3, same team authorizes; the owner host must run 0.6.37 or later): receipts are admitted and settle only from receivers frozen from the owner's signed card, on that owner's key. With scope and settlement enforcement on, the member-host auto-receipt settles A’s forwarded row and lands in the CLI inbox; `--sync` returns B’s reply, but on the forwarded path a synchronous wait has only a ~15s transport window and times out with `-32005` (delivered, not settled): the target still auto-receipts when it finishes, so reconcile by task id / `inbox` and do not resend blindly; for long work use the default async `route`, then `inbox --wait --renew`. Commands, flags, environment
 variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/cli.md).
 
+
+| CLI family | Available in 0.8.2 |
+|---|---|
+| Delegate lifecycle | `user issue`, `import`, `list`, `revoke`, `nodes` |
+| Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
+| Node operations | `user node status`, `install`, `rollback`, `restart` |
+| Builder (read only) | `user builder inventory`, `list` |
+
+Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 
 ### Pi seats (a Pi agent as a superagent team member)
 
@@ -239,6 +242,9 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `announce` | `false` | Publish this node's agent card for peer discovery. |
 | `isolated` | `false` | Send nothing to any peer: card reads, directory sweeps, routes, remote log reads, canvas pings and fleet canvas-op relays are all refused (gh#193). `a2a/peers.json` is left untouched and refused fetches do not score peers; inbound faces keep answering; the state face shows `isolated: true`. For test and acceptance hosts. |
 | `forwardDirect` | `true` | From 0.6.38, one-hop forwarding is enabled by default for an authenticated online local CLI after a local target miss; sender scope and the hop guard remain enforced. Link B receiving members at A, and link/pin the CLI home A at B; no second forwarding hop. Set `forwardDirect: false` to restore local-only CLI delivery. |
+| `receiptBypassProgressMax` | `20` | Progress receipts per owed task that may skip sender team-scope as the receipt of an admitted task (the bypass's other limits are fixed: one acknowledgement, each attention question once up to `receiptBypassAttentionMax`, only the receipt itself, only to the recorded receipt target, only while the task is owed). Over it, team-scope judges the receipt and a warning is logged. `0` is accepted and lets no progress receipt skip team-scope; only a non-finite or negative value means the default. A very large finite value is effectively no limit. |
+| `receiptBypassProgressIntervalMs` | `60000` | The shortest gap between two such progress receipts for one task; closer ones are judged by team-scope and warned. `0` is accepted and means no interval (the count still applies); only a non-finite or negative value means the default. A very large finite value is effectively no further progress after the first. |
+| `receiptBypassAttentionMax` | `20` | Distinct attention questions per owed task that may skip sender team-scope as the receipt of an admitted task; resending a question that already passed is the same receipt. Over it, team-scope judges the receipt and a warning is logged. `0` is accepted and lets no attention receipt skip team-scope; only a non-finite or negative value means the default. A very large finite value is effectively no limit. |
 | `superagent` | `true` | superagent (design v4, team model v5): run superagent's own domain engine (vendored upstream `src/core`) in this host. It stays idle until a team is bound; `false` turns it off. The team is a canvas team: the owner composes it on the canvas (router and members, local or on other hosts) and binds it at `/__dsh_a2a/superagent` with the router and the allowed senders; its A2A address is the canvas address `<zone>/canvas/<name>`. The router and members run the shipped `superagent-router` / `superagent-member` agent presets; see [`superagent.md`](src/skill/references/superagent.md). Host setup for the team's MCP tools (workbench market, ygl-trees outside the presets; Chinese): [docs/ops/superagent-mcp.md](docs/ops/superagent-mcp.md). |
 | `peers` | `[]` | Seed base URLs; referred peers are learned from their cards. |
 | `delegates` | `[]` | Zone delegations: `{ name, url, publicKey }` published on the card. |
@@ -274,7 +280,7 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `targetQueueCap` | `3` | At most this many unanswered, receipt-owing tasks queue for one target on this host; the next delivery is refused visibly (`-32009 target-queue-full`, nothing delivered). A receipt for a task this host booked and CLI mailboxes are never refused; a canvas team counts as one target. A refused task id is recorded as failed — retry with a new id. A target-attributed final or its own receipt attempt records `answeredAt` and releases queue capacity even if receipt delivery fails; the row remains owed, with unchanged expiry, late-receipt and conservation semantics. State/board queue counts use this same rule. `0` disables (#224/#253). |
 | `taskStaleTtlMs` | `86400000` | Owed-task stale TTL (24h): past it a pending row auto-dead-letters (a late receipt can still settle it). |
 | `dshHome` | `''` | DSH home directory override for the plugin's state (`<home>/a2a/…`); `''` resolves the default home. Journals there are owner-only: mode 0600 on POSIX; on Windows, where file modes do not apply, the host gives `<home>/a2a` an owner-only ACL (current user's SID, inherited by new files) at each start and reports the result as `filePrivacy` in `/__dsh_a2a/state` (#731). |
-| `cardTtlMs` / `flushTimeoutMs` / `routeTimeoutMs` | `172800000` / `300000` / `1800000` | Card lifetime (48h, re-signed every quarter of it); how long a session may go without a final reply before the reply waiter is released with a placeholder answer (5 min); per-call timeout of the `a2a_route` tool (30 min). |
+| `cardTtlMs` / `flushTimeoutMs` / `routeTimeoutMs` | `172800000` / `300000` / `1800000` | Card lifetime (48h, re-signed every quarter of it). It must be a whole number of milliseconds from `100` to `8589934591` (4 × (2^31 − 1) + 3, about 99.4 days, so the quarter-lifetime re-sign timer stays within the Node timer limit); a value that is not a whole number, below `100` or above `8589934591` makes the plugin refuse to start, and is never shortened or rounded; how long a session may go without a final reply before the reply waiter is released with a placeholder answer (5 min); per-call timeout of the `a2a_route` tool (30 min). |
 | `cardCacheTtlMs` / `cardCacheNegativeTtlMs` / `remoteRowsTtlMs` / `stateColdRowsTtlMs` | `60000` / `30000` / `15000` / `5000` | Peer card cache (hit / miss), remote session rows refresh window, and cold-row refresh window of the state face. |
 
 Example — one announcing node with a seed:
@@ -311,28 +317,47 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | --- | --- |
 | `GET /__dsh_a2a/state` | The state face the panel and workbench poll (sessions, canvas, peers, remote rows, activity, ledger). |
 | `POST /__dsh_a2a/join` · `/leave` | Join or leave one session node. |
-| `/__dsh_a2a/canvas` · `/canvas-layout` | Canvas teams (create/remove/add-member/remove-member, plus the owner's confirm-member / restore-suspended / delete-suspended / cli-home-options) and the board layout. |
+| `/__dsh_a2a/canvas` · `/canvas-layout` | Canvas teams (create/remove/add-member/remove-member, plus `set-label` (#953: the team's display label, owner delegate or browser login; the name stays the address) and the owner's confirm-member / restore-suspended / delete-suspended / cli-home-options) and the board layout. |
 | `POST /__dsh_a2a/roster-op` | Owner-controlled roster teams on the planning board (`op`: create — at least two joined local sessions — / add-member / remove-member / dissolve), with the exact names in `teamJoinAllowlist` maintained alongside; it cannot admit remote or unjoined sessions. |
 | `POST /__dsh_a2a/dispatch` | Workbench quick dispatch into a team. |
 | `POST /__dsh_a2a/tasks/abandon` · `/tasks/cancel` | Settle an owed task from the caller side (cancel also makes a best-effort stop notice to the target: a steered notice for a local one, a wire delivery for a remote one — which also carries `cancel_task_id` when the peer's card declares `queuedTaskCancellation`, withdrawing the original task if it is still queued; the reply carries `steered` and `removed`); the row lands in `archived[]`. |
 | `POST /__dsh_a2a/request-recovery` | Browser-owner-only grant/revoke for one reconciled legacy request. Binds the exact signed sender proposal, original attempts, payload and receiver session; creates no standing membership. See the [one-request recovery contract](docs/design/superagent-outbound-requests.md#one-request-continuation-for-reconciled-legacy-failures). |
+| `POST /__dsh_a2a/receipt-capacity/void` | Browser-owner-only void of orphan task deliveries that hold the receipt-protected gate (`{task_ids, reason}`, ids from the state route's `receiptCapacity.holders`). Voids only deliveries that are orphans at that moment; every void is an audit record. That gate (owed receipts + retained deliveries vs TASK_CAP 64) is not `deliveryCapacity`. See [route bookkeeping](docs/protocol/route-bookkeeping-observation.md). |
 | `GET`/`POST /__dsh_a2a/superagent` | Unless `superagent: false`: the engine state (threads, decisions, replies, tickets with stage, the bound canvas and any binding problem), and the owner's actions `settings` (bind `canvas` and `router`; `sources.github` and `github: { repos, intake }` take GitHub issues as requests, owner login required) · `sync-github-allowed` (add the repositories' push collaborators to `allowed.github`, owner login required) · `request` (the workbench Source) · `serve` (serve another host's team by its canvas id) · `stop` · `retry`. |
+| `GET /__dsh_a2a/superagent/members` | Unless `superagent: false`: lightweight member roster (`?teamId=` optional) returning `{ teamId, canvas, router, members }` for this team's own roster (each member's `sessionId`, `name`, `role`, `loaded`, plus optional `seatId`, `remote`, `repo`, `tip`) without tickets, reports, threads, activity, or `serves.members` sessions serving another host's team. Uses the same control and `team.read` delegate authorization as `GET /__dsh_a2a/superagent`. |
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | Unless `superagent: false`: the decision cards waiting for the owner across this instance's teams; POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` decides one; `files` are `[A2A file] v1` reference lines staged for the card's team. Needs the GUI login on a host that has one. |
+| `GET`/`POST /__dsh_a2a/superagent/deliverables` | Candidate step 1: GET `?teamId=` reads that team’s final-delivery ledger and unresolved declaration conflicts. Reads need control authorization; any presented owner delegate is validated (explicit scope: `team.read`), without falling back from an invalid delegate to browser authorization. POST `{ teamId?, id, score, reason?, feedback? }` records an integer owner score 1–5 using browser-owner or live owner-delegate proof (requires the explicit scope `deliverable.score`; an unscoped legacy delegate cannot score), with a pre-write audit intent; a control key alone cannot score. Full final-ticket ids are authoritative; a current unambiguous display alias is accepted. Unknown teams/ids and ambiguous aliases refuse. For conflicting declarations on a successful split, only the current router can submit a bounded integration through `superagent_reply` with `purpose=result` and `deliverable`. A single-member integrated row is readable and scoreable only after its formal result is delivered; a multi-member integration remains pending while the R5 attribution contract is undecided. This describes the candidate, not a deployment. |
 | `GET /__dsh_a2a/superagent/models` | Unless `superagent: false`: the DSH model catalog for the team's settings (the page falls back to free text) |
 | `GET /__dsh_a2a/superagent/decisions/file` | Unless `superagent: false`: `?card=&sha256=&teamId=` downloads a file a card names (its proposer's, or one sent with the decision) while the file channel still holds it (24 h). Needs the GUI login on a host that has one. |
+| `POST /__dsh_a2a/superagent/peer-channels` | Browser owner only. Lists team-message grants, reads the audit of a named ticket, or revokes a named grant. POST { teamId?, op: list / audit / revoke, id?, reason? }. |
 | `GET`/`POST /__dsh_a2a/superagent/teams` | Unless `superagent: false`: this instance's teams; POST `{ canvas, router }` adds one. The list also has the teams linked instances advertise; POST `{ action: 'send', address, session, text }` sends one a request as that session (design M9). `teamId` in a POST body or `?teamId=` on a GET of `/__dsh_a2a/superagent` picks a team by id (design M3). |
+| `GET`/`POST /__dsh_a2a/owner-delegates` | The control API's user scope: owner delegates. GET lists them (never the token). POST `{ action: 'issue', name, days }` issues one and returns its token once (browser owner only); `{ action: 'revoke', id }` revokes one (browser owner or a delegate). A live delegate sent as `X-DSH-Owner-Delegate` next to the control key stands in for the browser owner on decision cards, rules and the other owner-only operations; each use is appended to `a2a/owner-delegates-audit.jsonl`. #933: GET also lists terminal pairings waiting for the owner (no secret, no token); POST `{ action: 'pair-approve' | 'pair-deny', id }` allows or refuses one (the browser owner only; an owner delegate cannot), marking it allowed — the delegate is issued only when the terminal holding the pairing's secret collects it, its token answered once, so a pairing allowed but never collected (expired, or the node restarted) leaves no credential. |
+| `POST /__dsh_a2a/owner-delegates/pair` | #933 terminal pairing (`user pair`): `{ action: 'start', name, days }` answers a short code, a poll secret and a 10-minute expiry; `{ action: 'poll', id, secret }` answers waiting / approved (issued then, with the token, once) / retry (issuing failed; the pairing stays allowed) / denied / expired / not-found (an unknown id and a wrong secret answer alike). Outside the control route and credential-free by design; limited to 3 pairings waiting at once and a per-address start budget, and gated by the owner checking the code before allowing it on the team page. Answers are not cached. |
+| `GET /__dsh_a2a/user/sessions` | #951 S1, the user scope's session list: this node's live and joined sessions with joined, live, archived, role, status and queued inbox (`?team=` keeps one canvas team). Needs the control key plus the owner (a delegate in `X-DSH-Owner-Delegate`, or a browser login): only the key is 401, a bad delegate 403. Writes one audit line before it answers; an unwritable audit is 503. |
+| `GET /__dsh_a2a/user/session` | #951 S1: one page of a session's transcript, `?id=&before=&limit=&chars=` (entries carry their index; `before` pages backward, a `stale` page means the log changed; `chars` up to 4000). Same owner proof and audit as the list. |
+| `GET /__dsh_a2a/user/session/state` | Owner-audited live seat status and inbox counts by source kind (`?id=`). Missing fields are unknown. Queue entries and source details are private. |
+| `POST /__dsh_a2a/user/session/model` | Checks owner permissions and the live, joined target before returning `501 no-model-api`. Actual model selection is deferred. |
+| `POST /__dsh_a2a/user/session/prompt` | #951 S1: `{ id, mode: 'steer'|'queue'|'trigger', text, request_id? }` puts a line into a live, joined seat under `[属主代输入 · <delegate> · mode]` with `source.kind` `a2a-owner-proxy`. Refusals write no audit line: id/mode/text 400, unknown 404, archived / not joined / not live 409, a reused request id with other content 409. An accepted one is audited (action, target, sizes, SHA-256; never the text) before delivery, body limit 100 000 bytes, text 8000 characters. |
+| `POST /__dsh_a2a/user/session/release` | Owner-audited release of a prompt on `idle:` or `at:`. Send `action: arm` with `id`, `text`, `when`, `then` and optional `expires_hours`, `request_id`. Send `action: withdraw` with `release` to withdraw an armed entry. |
+| `GET /__dsh_a2a/user/session/releases` | Owner-audited release metadata, optionally filtered by `?id=`. Prompt text is excluded. An uncertain attempt is never re-delivered. |
+| `POST /__dsh_a2a/user/session/stop` | Owner-audited cancellation request for one live, joined seat (`id`, optional `request_id`). Pending inbox work is kept. An idle seat returns `stopped: false`. |
+| `GET`/`POST /__dsh_a2a/node-ops` | Node operations of the user scope. GET answers this plugin's version, process id, start time, kept backups and the last operations. POST (browser owner or an owner delegate) `{ action: 'install', tgz, sha256, restart?, forceDeps? }` replaces this plugin's own package directory with the `npm pack` tarball (base64): the digest must match, the running package must sit under `node_modules`, a tarball whose `dependencies` differ is refused unless `forceDeps`, the package's `node_modules` moves across and the replaced directory is kept as a backup (newest three). `{ action: 'rollback', id?, restart? }` puts a backup back; `{ action: 'restart' }` asks this node's `dsh-simple-restart` route over loopback. Every operation is appended to `a2a/node-ops/log.jsonl`. |
+| `GET`/`POST /__dsh_a2a/superagent/builder` | The user scope's interface to this host's team builders (#903 S1+S2; browser owner or live owner delegate). `GET ?view=inventory` is the builder inventory (never credentials, admission lists, MCP servers, tool grants, GitHub settings or file paths); `GET ?view=builders` lists builder sessions; `GET ?view=thread&id=` reads a delegate request thread's turns, builder replies and drafted blueprints. `POST { action: 'request', builder, scene, text, plan? }` and `POST { action: 'answer', id, text }` deliver host-marked `owner-delegate` messages into a live builder session for drafting only (never owner consent under TB4/D10). |
 | `GET`/`POST /__dsh_a2a/superagent/staffing` | Staffing changes (S1a): GET lists the ledger; POST `{ action: 'submit', change: { id, summary?, ops }, agree?: true }` or `{ action: 'agree', id }`, from the signed-in DSH interface only. Operations: `team.create`, `member.add` (with an optional profile), `team.rules.set` (scope team / dispatch / member:<seatId>); existing sessions only; a failure is undone in reverse. |
 | `/__dsh_a2a/session-log` · `/remote-session-log` | Session log reads for the workbench. |
-| `/__dsh_a2a/owner-settings` | The owner panel: read (GET) or write (POST) `teamJoinAllowlist`, `teamScope`, `seatNames` and `announce` into the home patch layer (all but `announce` apply immediately; `announce` needs a restart, and GET reports `announceRestartPending`). `seatNames` is a validated full map; omit a session id to clear its label. This owner-authenticated control face is not a model naming tool; local shell/config writers remain inside the existing operator trust boundary. |
+| `/__dsh_a2a/owner-settings` | The owner panel: read (GET) or write (POST) `teamJoinAllowlist`, `teamScope`, `seatNames` and `announce` into the home patch layer (all but `announce` apply immediately; `announce` needs a restart, and GET reports `announceRestartPending`). The home layer's a2a `config` block replaces the profile layer's whole: add keys to the one complete a2a block, never a second short one, and check what took effect on `/__dsh_a2a/state` `host.*`, not in the file ([network-operations §六](docs/guides/network-operations.md), #814). `seatNames` is a validated full map; omit a session id to clear its label. This owner-authenticated control face is not a model naming tool; local shell/config writers remain inside the existing operator trust boundary. |
 | `/__dsh_a2a/fleet-canvas-op` | Relay a canvas operation (`create`, `add-member`, `remove-member`, `remove`) to a peer's `/a2a/canvas-op`, stamped with this node's OriginClaim; the peer's link gate decides. |
 | `/__dsh_a2a/cli-deposit` | Deposit, list, revoke, mailbox reads and admission queries (`admission`, which must be signed by the identity itself) for `a2a-net` CLI identities. |
 | `GET /__dsh_a2a/nodes` · `POST` | Node identities (docs/design/node-identity.md): GET reads the roster or one node (`?name=`); POST is an identity write and needs the `X-API-Key` even on loopback; a host with no `apiKey` refuses every identity write. |
+| `GET /__dsh_a2a/net-doctor` | The network doctor (#838): per hot key (`peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer`) the effective value, its layer and whether the home file and the running value agree, plus offline checks. `?peer=<one of our peers>` also asks that peer's `POST /a2a/link-check` how it sees this host. Read-only. |
 | `POST /__dsh_a2a/blob` | Stage a file for a recipient (`?to=&name=`) — the file channel's write side; peers pull through `GET /a2a/blob`. |
 
 The state face's ledger: `tasks` (pending, each with `settleable`), `tasksStaleCount`, `tasksDead` (with
 `direction` when known), and `archived` — the newest 64 settled rows, newest first, each with `outcome`,
 `endedBy` (`receipt` | `echo` | `abandoned` | `cancelled` | `evicted`), `late: true` when a receipt arrived after the
 caller ended it, and `direction` when known — plus `archivedCount` and `archivedSplit` (count per outcome).
+
+A browser owner can pass `scope` when issuing a delegate or starting a pairing for approval. The response echoes the exact array. A scoped delegate replaces the control key for its allowed methods and paths only. An unscoped delegate keeps the existing control-key requirement. `X-DSH-On-Behalf-Of` accepts JSON with `id` (up to 64 characters) and `name` (up to 32), for audit and prompt attribution. Escape non-ASCII characters in the JSON for HTTP header compatibility. The declared person has no effect on authorization.
 
 ## Stages (visualization surfaces)
 
@@ -429,7 +454,7 @@ the envelope details.
 
 **Which artifact to build against.** npm direct install already includes the
 four subpaths: every npm release from 0.6.24 on carries them (there is no
-release between 0.5.15 and 0.6.24; `latest` is currently 0.7.0), so
+release between 0.5.15 and 0.6.24), so
 `npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box —
 see `examples/external-node/` for a runnable external-node example that
 exercises all four subpaths against an embedded mock peer. The subpath

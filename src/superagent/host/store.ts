@@ -8,13 +8,14 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import type { ReplyRetry } from './reply-backoff.ts'
 import { dirname } from 'node:path'
 import { latestAssignment, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
 
 const clone = <T>(value: T): T => (value === undefined ? value : structuredClone(value))
 
 /** One queued Channel message and what became of it. */
-export interface StoredMessage { readonly message: OutboundMessage; status: ReplyStatus; readonly queuedAt: string; sentAt?: string; droppedAt?: string; reason?: string }
+export interface StoredMessage { readonly message: OutboundMessage; status: ReplyStatus; readonly queuedAt: string; sentAt?: string; droppedAt?: string; reason?: string; retry?: ReplyRetry }
 
 /** The on-disk document. Arrays keep insertion order (tickets are listed newest first by reversing it). */
 interface Snapshot {
@@ -80,9 +81,12 @@ export class JsonRepositories implements Repositories {
     mkdirSync(dirname(this.path), { recursive: true })
     const temporary = `${this.path}.tmp-${randomUUID()}`
     try {
-      writeFileSync(temporary, JSON.stringify(doc), { mode: 0o600, flag: 'wx' })
+      writeFileSync(temporary, JSON.stringify(doc), { mode: 0o600, flag: 'wx', flush: true })
       renameSync(temporary, this.path)
-    } finally { rmSync(temporary, { force: true }) }
+    } catch (error) {
+      try { rmSync(temporary, { force: true }) } catch { /* Keep the original failure. */ }
+      throw error
+    }
   }
 
   /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds. */
@@ -119,6 +123,12 @@ export class JsonRepositories implements Repositories {
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
     open: (): Ticket[] => this.tickets.list().filter(ticket => !ticket.ended),
     active: (): Ticket[] => this.tickets.list().filter(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Read-only count without cloning every stored ticket payload. */
+    countWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): number => {
+      let count = 0
+      for (const ticket of this.ticketRows.values()) if (predicate(ticket)) count += 1
+      return count
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),

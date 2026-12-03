@@ -26,8 +26,10 @@ import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_MAX_LIMIT } from '../session-trans
 import { refuseIfBudgetExhausted } from '../recursion-guard.ts'
 import { peerPayloadFingerprint, WIRE_ERROR_IDEMPOTENCY_CONFLICT, WIRE_ERROR_REPLAY_REJECTED } from '../idempotency-store.ts'
 import { briefOf, type TaskLedger } from '../task-ledger.ts'
-import { parseReceipt, taskIdRefusal } from '../receipt.ts'
+import { holdsRow, parseReceipt, taskIdRefusal } from '../receipt.ts'
 import {receiptMailboxBirth,receiptMailboxHash,type ReceiptMailboxCommit} from '../receipt-mailbox.ts'
+import type { ReceiptSettlement } from '../cli-deposit.ts'
+import { archivedBySameReceipt } from '../task-ledger-rows.ts'
 import { buildAuthorization, claimCovers, nextOf, refusalOf, type Admission, type AuthProof, type RemoteCliProof, type SettlementRefusal, type Settler } from '../task-auth.ts'
 import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted-bookkeeping.ts'
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
@@ -132,6 +134,8 @@ export interface WireDeps {
   /** #114 S6: record the version if it moved and re-judge affected tasks (observe only). */
   readonly observeAuthorization: (cause: string) => void
   readonly scanSessionLogList: () => Array<{ id: string; mtimeMs: number; sizeBytes: number }>
+  /** #881 v2: a session that received an outbound result body is never served to peers. */
+  readonly restrictedSession?: (id: string) => boolean
   readonly readSessionLogTail: (id: string, limit: number) => { ok: true; id: string; messages: Array<{ role: string; text: string; time?: number }> } | { ok: false; error: string }
   readonly taskLedger: TaskLedger
   /**
@@ -148,6 +152,8 @@ export interface WireDeps {
   /** Settles a receipt; returns the enforce refusal of the row its header names (#139), if any. */
   readonly waitForForwardBirth: (message: string) => Promise<void>
   readonly settleAndAnnounce: (message: string, settler?: Settler) => SettlementRefusal | undefined
+  /** #881 v2 B2: the same settlement, with the positive verdict a receipt's mailbox row carries. */
+  readonly settleWithVerdict: (message: string, settler?: Settler) => ReceiptSettlement & { readonly refusal?: SettlementRefusal }
   readonly touchWakeDemand: () => void
   readonly session: string
   readonly resolveAgentForTeam: (team: string) => Agent | undefined
@@ -251,7 +257,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     taskLedger,
     refuseIfFlooded,
     refuseIfQueueFull,
-    settleAndAnnounce, waitForForwardBirth,
+    settleAndAnnounce, settleWithVerdict, waitForForwardBirth,
     session,
     resolveAgentForTeam,
     parseCanvasTeamName,
@@ -468,11 +474,15 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
       }
       if (id === '') {
         try {
-          const rows = scanSessionLogList()
+          const rows = scanSessionLogList().filter(row => d.restrictedSession?.(row.id) !== true)
           send(200, { ok: true, count: rows.length, sessions: rows.slice(0, 50) })
         } catch (error) {
           send(200, { ok: false, error: `transcript list failed: ${error instanceof Error ? error.message : String(error)}` })
         }
+        return
+      }
+      if (d.restrictedSession?.(id) === true) {
+        send(200, { ok: false, error: 'session unavailable' })
         return
       }
       try {
@@ -495,11 +505,16 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     if(commit.originalBirth!==undefined&&(!row&&!archived||receiptMailboxBirth((row??archived)!)!==commit.originalBirth))throw Error('original mailbox receipt task birth changed')
     if(commit.phase!=='pending')return commit.phase
     if(archived?.endedBy==='cancelled'||archived?.endedBy==='abandoned') {
-      cliDeposits.completeReceiptCommit(commit.transportId,'refused');return 'refused'
+      cliDeposits.completeReceiptCommit(commit.transportId,'refused',{settlement:'refused',reason:'task-ended'});return 'refused'
     }
-    const refusal=archived?.endedBy==='receipt'?undefined:settleAndAnnounce(commit.message,commit.settler)
-    const phase=refusal===undefined?'delivered':'refused'
-    cliDeposits.completeReceiptCommit(commit.transportId,phase)
+    // #881 v2 B2: a task another receipt already settled endorses nothing; only a replay of this same receipt (the same
+    // settler and summary, after a stop between settling and recording) keeps its positive verdict. The transport phase is
+    // unchanged: the receipt was delivered either way; what the row's reader sees is the verdict.
+    const verdict:ReceiptSettlement&{readonly refusal?:SettlementRefusal}=archived?.endedBy==='receipt'
+      ?(!holdsRow(parsed.envelope)&&archivedBySameReceipt(archived,commit.settler.caller,parsed.summary)?{settlement:'settled'}:{settlement:'none',reason:'already-settled'})
+      :settleWithVerdict(commit.message,commit.settler)
+    const phase=verdict.refusal===undefined?'delivered':'refused'
+    cliDeposits.completeReceiptCommit(commit.transportId,phase,{settlement:verdict.settlement,...(verdict.reason!==undefined?{reason:verdict.reason}:{})})
     idempotencyStore.recordOutcome(commit.transportId,{status:'completed',reply:'receipt '+phase,receiptDelivery:phase})
     return phase
   }
@@ -790,11 +805,11 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           }
           // Design v5 (v5-B2): a superagent team answers this host's own request from its process face, on its canvas's
           // behalf — admitted for that request's receipt alone (teamReceiptBasis), whatever the target session's links.
-          const teamAnswer = !admission.ok && echoed === null && earlyClaim.ok ? parseReceipt(message) : null
-          if (teamAnswer !== null && earlyClaim.ok) {
-            const basis = d.teamReceiptBasis?.(teamAnswer.taskId, caller, team, teamAnswer.envelope?.onBehalfOf, earlyClaim)
-            if (basis !== undefined) admission = { ok: true, via: 'peer-org', rule: 'peer-org', basis: [basis] }
-          }
+          const teamAnswer = earlyClaim.ok && earlyClaim.cli !== true && isRootOriginUrl(earlyClaim.callerUrl)
+            ? (echoed ?? parseReceipt(message)) : null
+          const teamReceiptBasis = teamAnswer !== null && earlyClaim.ok
+            ? d.teamReceiptBasis?.(teamAnswer.taskId, caller, team, teamAnswer.envelope?.onBehalfOf, earlyClaim) : undefined
+          if (!admission.ok && teamReceiptBasis !== undefined) admission = { ok: true, via: 'peer-org', rule: 'peer-org', basis: [teamReceiptBasis] }
           // Owner ruling 2026-11-14 (option B): a request (never a receipt) from a session on a linked host to a superagent
           // team's canvas address passes the host gate; whether the team takes it is the team owner's decision (M12 card).
           if (!admission.ok && echoed === null && teamAnswer === null && earlyClaim.ok && parseReceipt(message) === null) {
@@ -844,7 +859,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // A verified claim proves the caller only when its signed zone covers it (review of PR #134 P1),
           // and the host face only when it was signed from this very host (round 2: a zone name is not an origin).
           const callerProof: AuthProof = !claim.ok ? 'legacy-window'
-            : admission.rule === 'remote-ref-cli'||admission.rule==='request-recovery' ? 'origin-claim'
+            : admission.rule === 'remote-ref-cli' || admission.rule === 'request-recovery' || teamReceiptBasis !== undefined ? 'origin-claim'
               : claim.cli === true ? (claimCovers(caller, claim.caller) ? 'cli-identity' : 'claim-mismatch')
               : claim.bound !== true ? 'unbound'
                 : !isRootOriginUrl(claim.callerUrl) ? 'claim-mismatch'
@@ -1044,7 +1059,17 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             if (answered === null && cliDeposits.owes(mailTeam)) {
               // p1-mailbox-owes (S33, D-2): delivered, not final — the caller books a debt, this host keeps the owed
               // inbound row (the per-target cap counts it) and records no outcome, so a resend reads pending.
-              taskLedger.trackInbound(taskId, addressed, caller, contextId === '' ? undefined : contextId, true, briefOf(message))
+              // Preserve the exact return address and both verified keys for a team canvas's reply.
+              const auth = mailTeam !== team && admission.rule === 'remote-ref-cli' &&
+                claim.ok && claim.bound && claim.bodyBound === true && claim.cli !== true &&
+                isRootOriginUrl(claim.callerUrl) && cliProof?.key !== undefined
+                ? buildAuthorization(admission, {
+                  caller, proof: callerProof, ingress: 'wire', target: addressed, receiptTarget: caller,
+                  claim: { caller: claim.caller, origin: cliProof.origin }, carrierUrl: cliProof.origin,
+                  carrierKey: claim.card.publicKey, callerKey: cliProof.key,
+                  allowlistVersion: admittedAt.version, receivedAt: admittedAt.at,
+                }) : undefined
+              taskLedger.trackInbound(taskId, addressed, caller, contextId === '' ? undefined : contextId, true, briefOf(message), auth)
               // Design v5 (R5): a sync route to the team answers at once — the team works asynchronously.
               if (mailTeam !== team) {
                 const teamPayload = JSON.stringify({ routed: true, delivered: true, receipt: 'mailbox', team, task_id: taskId, context_id: contextId, task_status: 'TASK_STATE_DELIVERED', note: `delivered to the superagent team ${addressed} — it works asynchronously; its result arrives as this task's receipt` })
@@ -1073,13 +1098,20 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // quiet window around it.
           d.touchWakeDemand()
           const forwardMiss = async (original: string): Promise<void> => {
-            if (!settleDeferred(false)) return
+            // A receipt forwarded from here settles this host's owed row only once the forward went out (3.65, 2026-11-23:
+            // settling first archived the row as completed while the forward was refused not-sent, and the reply was lost).
             // #282 S2 review P1: forward with the id the caller sent — our own `@fp8` must find no other owner.
             const result = await d.forwardDirect({ team: typeof body.team === 'string' ? body.team : team, message, caller, taskId, contextId, noWait,
               auth: buildAuthorization(admission, { caller, proof: callerProof, ...(claim.ok ? { claim: { caller: claim.caller, origin: originOf(claim.callerUrl) } } : {}), ingress: 'wire', allowlistVersion: admittedAt.version, target: team, receiptTarget: caller, receivedAt: admittedAt.at }),
               localCliProof: claim.ok && claim.cli === true && claim.bound && claim.caller === caller, guarded: req.headers['x-a2a-guard'] !== undefined }).catch((error: unknown): A2aRouteResult => ({ ok: false, error: `forwarding unavailable: ${String(error)}`, code: -32000, task_id: taskId }))
             const failure = result.ok ? '' : result.acceptance==='unknown'?ACCEPTANCE_UNKNOWN_NOTE:await d.diagnoseCanvas(team, original + ' — ' + result.error, claim.ok && claim.cli === true && claim.bound && claim.caller === caller ? caller : undefined)
-            if (!result.ok && result.code !== -32005 && result.acceptance!=='unknown') idempotencyStore.recordOutcome(taskId, { status: 'failed', error: failure, ...(result.delivery === 'not-sent' ? { delivery: 'not-sent' as const } : {}) })
+            if (result.ok && result.settlementRefused !== true) { if (!settleDeferred(true)) return }
+            // Not settled: the deferred receipt's journal slot is not needed (release is idempotent).
+            else journalSlot?.()
+            // A forward refused before anything left this host (not-sent) frees the receipt's own transport id, so the same
+            // receipt can be sent again once the cause is fixed; recording it failed made every resend a replay the CLI reads as gone.
+            if (!result.ok && result.code !== -32005 && result.acceptance!=='unknown' && result.delivery === 'not-sent' && parseReceipt(message) !== null) idempotencyStore.releaseUncompleted(taskId, idemFingerprint)
+            else if (!result.ok && result.code !== -32005 && result.acceptance!=='unknown') idempotencyStore.recordOutcome(taskId, { status: 'failed', error: failure, ...(result.delivery === 'not-sent' ? { delivery: 'not-sent' as const } : {}) })
             else if (result.ok && result.task_status === 'TASK_STATE_COMPLETED') idempotencyStore.recordOutcome(taskId, { status: 'completed', reply: result.reply })
             const payload = JSON.stringify(result.ok ? { routed: true, ...(result.task_status === 'TASK_STATE_DELIVERED' ? { delivered: true } : { result: { text: result.reply } }), team, task_id: taskId, context_id: contextId, task_status: result.task_status, acceptance:result.acceptance,consumed: result.consumed, bridge: result.bridge, receipt: result.receipt, ...(result.receiverBookkeeping==='failed'?{receiverBookkeeping:'failed',note:ADMITTED_BOOKKEEPING_NOTE}:{}), forwarded: true } : { acceptance:result.acceptance,...(result.delivery === 'not-sent' ? { delivery: 'not-sent' } : {}),error: failure, code: result.code ?? -32000, receipt: result.receipt, task_id: taskId, team, task_status: result.code === -32005 ? 'TASK_STATE_DELIVERED' : 'TASK_STATE_FAILED', ...(result.next !== undefined ? { next: result.next } : {}), ...(!result.ok && result.acceptance !== 'unknown' && result.refusal !== undefined ? { refusal: result.refusal } : {}), ...(!result.ok && result.acceptance !== 'unknown' && result.capacityRefusals !== undefined ? { capacityRefusals: result.capacityRefusals } : {}) })
             // #298: only a reply the peer itself declares final (`reply_final`; never a host placeholder, review of

@@ -22,7 +22,8 @@
  *
  * Runs on the SDK subpaths only — no @deepseek-ai/* imports.
  */
-import { createHash, generateKeyPairSync, randomUUID, sign as edSign, createPrivateKey } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as edSign, createPrivateKey } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -54,6 +55,13 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
+user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
+          · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
+          · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
+          · user builder inventory [--all] · user builder list [--all]   (the team builders, read-only)
+          (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
 pi 席位:  publish --pi-seat · publish --renew (keeps the last publish's declarations) · ticket read|idle [--text T] [--ticket ID --event ID] · ticket ack|handback --trigger ID -- <text> · ticket report --ticket ID --state S [--question Q --options A|B --recommended A [--level P1]] -- <summary>
           · ticket error [--transient] -- <what failed> · pi install [--dir DIR] [--force]   (docs/design/superagent-pi-platform.md)
 
@@ -114,8 +122,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--event', '--run'])
-const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
+const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
 const HOOK_MODE = process.argv.includes('--hook')
@@ -766,7 +774,7 @@ async function cmdTicket() {
     if (question !== undefined) {
       const options = (flag('--options') ?? '').split('|').map(o => o.trim()).filter(o => o !== '')
       const recommended = flag('--recommended')?.trim(), level = flag('--level')
-      if (options.length < 2 || options.length > 6 || options.some(o => o.length > 300) || new Set(options).size !== options.length) usage('ticket report: --question needs --options A|B|… (2 to 6 different options, each at most 300 characters)')
+      if (options.length < 2 || options.length > 6 || options.some(o => o.length > 1000) || new Set(options).size !== options.length) usage('ticket report: --question needs --options A|B|… (2 to 6 different options, each at most 1000 characters)')
       if (recommended === undefined || !options.includes(recommended)) usage('ticket report: --question needs --recommended, one of the --options copied exactly')
       if (level !== undefined && !['P0', 'P1', 'P2', 'P3'].includes(level)) usage('ticket report: --level is P0, P1, P2 or P3')
       if (question.length > 2000) usage('ticket report: a question is at most 2000 characters')
@@ -818,6 +826,346 @@ async function cmdPi() {
     ? '[pi] next: a2a-net init <seat-name> --home <team host URL>, then a2a-net publish --pi-seat'
     : `[pi] next: a2a-net publish --pi-seat   (identity ${String(id.handle)}; its deposit must be on the team host)`)
   console.log('[pi] then the team owner adds this handle to the team canvas (planning view 建队); installing does not join a team')
+}
+
+
+// ── the control API's user scope (owner delegates) ────────────────────────────────────────────────────────────
+// One file maps each home URL to the delegate token the owner issued there (and, optionally, that home's control key),
+// so one agent can act as the owner across every node of the network. Mode 0600; tokens never go to stdout.
+const DELEGATES = join(IDENTITY_DIR, 'owner-delegates.json')
+const readDelegates = () => { try { const v = JSON.parse(readFileSync(DELEGATES, 'utf8')); return v !== null && typeof v === 'object' && v.homes !== null && typeof v.homes === 'object' ? v : { homes: {} } } catch { return { homes: {} } } }
+const writeDelegates = (book) => { mkdirSync(IDENTITY_DIR, { recursive: true }); const tmp = `${DELEGATES}.${process.pid}.tmp`; writeFileSync(tmp, `${JSON.stringify(book, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 }); renameSync(tmp, DELEGATES) }
+const homeKey = () => home().replace(/\/+$/, '')
+const userHeaders = (base = homeKey()) => {
+  const saved = readDelegates().homes[base]
+  if (saved === undefined || typeof saved.token !== 'string') die(`[user] no owner delegate saved for ${base}: run 'a2a-net user pair --home ${base}' (or 'user issue' on that node, or 'user import --token-file F --home ${base}')`)
+  const key = typeof saved.key === 'string' && flag('--key') === undefined && envValue('A2A_KEY') === undefined ? { 'X-API-Key': saved.key } : {}
+  return { ...keyHeaders(), ...key, 'X-DSH-Owner-Delegate': saved.token }
+}
+const dshHome = () => flag('--dsh-home') ?? envValue('DSH_HOME') ?? join(homedir(), '.dsh')
+
+async function userCall(method, path, body, base = homeKey()) {
+  const res = await homeFetch(`${base}${path}`, { method, headers: { ...userHeaders(base), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+  const out = await replyOf(res)
+  if (res.status === 401) die(keyHint(401))
+  return out
+}
+
+const printOut = (out, line) => { if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return } if (out.ok === false || (out.error !== undefined && out.ok !== true)) die(`[user] ${String(out.error ?? out.code ?? 'refused')}`); line(out) }
+
+// Node operations (/__dsh_a2a/node-ops): update this plugin on a node, roll it back, restart it. One node per call
+// (status --all reads every saved node); a restart is waited for until the node answers with a new process.
+async function cmdUserNode(words) {
+  const [op, arg] = words
+  const PATH = '/__dsh_a2a/node-ops'
+  // #936: preserve false; an older/malformed reply is unknown, never a clean declaration.
+  const shownBoolean = value => typeof value === 'boolean' ? String(value) : 'UNKNOWN'
+  const installSummary = out => op === 'install' ? `; declaration.updated=${shownBoolean(out.declaration?.updated)}` : ''
+  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
+  const waitRestarted = async (pid) => {
+    const until = Date.now() + Number(flag('--timeout') ?? '120') * 1000
+    while (Date.now() < until) {
+      await new Promise(r => setTimeout(r, 2000))
+      try { const s = await userCall('GET', PATH); if (s.ok === true && s.pid !== pid) return s } catch { /* still restarting */ }
+    }
+    return undefined
+  }
+  const finish = async (out, before) => {
+    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`)); return }
+    const answer = op === 'restart' ? out : out.restart
+    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
+    const after = await waitRestarted(before.pid)
+    if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
+    console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
+  }
+  if (op === 'status') {
+    const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
+    for (const base of bases) {
+      try { const s = await userCall('GET', PATH, undefined, base); if (has('--json')) { console.log(JSON.stringify({ home: base, ...s })); continue } console.log(s.ok === true ? line(base, s) : `${base}  ${String(s.error ?? s.code ?? 'no node-ops route (older plugin)')}`) } catch (error) { console.log(`${base}  unreachable: ${String(error?.message ?? error)}`) }
+    }
+    return
+  }
+  const before = await userCall('GET', PATH)
+  if (before.ok !== true) die(`[node] ${homeKey()} has no node operations: ${String(before.error ?? 'older plugin')}`)
+  if (op === 'install') {
+    if (arg === undefined) usage('usage: a2a user node install <package.tgz> [--restart] [--force-deps]')
+    const tgz = readFileSync(arg)
+    const sha256 = createHash('sha256').update(tgz).digest('hex')
+    const declare = npmDeclaration(arg, tgz)
+    console.error(`[node] ${homeKey()}: installing ${basename(arg)} sha256 ${sha256} over ${String(before.version)}; the profile will declare it ${declare === 'npm' ? 'by its npm version' : 'as file: the kept tarball'}`)
+    await finish(await userCall('POST', PATH, { action: 'install', sha256, tgz: tgz.toString('base64'), restart: has('--restart'), forceDeps: has('--force-deps'), declare }), before)
+    return
+  }
+  if (op === 'rollback') { await finish(await userCall('POST', PATH, { action: 'rollback', ...(arg !== undefined ? { id: arg } : {}), restart: has('--restart') }), before); return }
+  if (op === 'restart') { await finish(await userCall('POST', PATH, { action: 'restart' }), before); return }
+  usage('usage: a2a user node status [--all] · node install <tgz> [--restart] [--force-deps] · node rollback [backup id] [--restart] · node restart')
+}
+
+/**
+ * #936: how the node's profile should declare a tarball being installed: `npm` when it is byte for byte the registry's
+ * own package for its version (same sha512 integrity), else `file`. Any failure on the way (no tar, no network, a version
+ * npm does not have) answers `file`, which always matches what is installed.
+ */
+function npmDeclaration(path, tgz) {
+  try {
+    const manifest = JSON.parse(execFileSync('tar', ['-xzOf', path, 'package/package.json'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }))
+    if (manifest.name !== '@nelsonlongxiang/dsh-open-a2a-net' || typeof manifest.version !== 'string' || !/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(manifest.version)) return 'file'
+    const published = execFileSync('npm', ['view', `${manifest.name}@${manifest.version}`, 'dist.integrity'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    return published === `sha512-${createHash('sha512').update(tgz).digest('base64')}` ? 'npm' : 'file'
+  } catch {
+    console.error('[node] could not compare the tarball with the npm registry; the profile will declare it as file:')
+    return 'file'
+  }
+}
+
+// #903 S1: the team builders of a node, read-only — the inventory a builder sees and the builder sessions. --all reads
+// every home that has a saved owner delegate; a home that cannot answer is named with why, never left out.
+/**
+ * #906 review B1: one node's read for a multi-node command. Never exits the process: a refusal (401 included), a node
+ * with no saved delegate, a network failure or a body that is not JSON each become `{ ok: false, home, code, error }`,
+ * so the remaining nodes are still read.
+ */
+async function userReadNode(path, base) {
+  const saved = readDelegates().homes[base]
+  if (saved === undefined || typeof saved.token !== 'string') return { ok: false, home: base, code: 'no-delegate', error: `no owner delegate saved for ${base}` }
+  let res
+  try {
+    const key = typeof saved.key === 'string' && flag('--key') === undefined && envValue('A2A_KEY') === undefined ? { 'X-API-Key': saved.key } : {}
+    res = await homeFetch(`${base}${path}`, { method: 'GET', headers: { ...keyHeaders(), ...key, 'X-DSH-Owner-Delegate': saved.token } })
+  } catch (error) { return { ok: false, home: base, code: 'unreachable', error: `unreachable: ${String(error?.message ?? error)}` } }
+  let out
+  try { out = await res.json() } catch { return { ok: false, home: base, code: 'bad-reply', status: res.status, error: `HTTP ${String(res.status)}: not a JSON reply` } }
+  if (res.status === 401) return { ok: false, home: base, code: 'unauthorized', status: 401, error: String(out?.error ?? 'the node refused the delegate (401): issue or import a fresh one') }
+  if (res.status >= 400 || out?.ok !== true) return { ok: false, home: base, code: String(out?.code ?? `http-${String(res.status)}`), status: res.status, error: String(out?.error ?? `HTTP ${String(res.status)}`) }
+  return { home: base, ...out, ok: true }
+}
+
+async function cmdUserBuilder(words) {
+  const [op, ...rest] = words
+  const PATH = '/__dsh_a2a/superagent/builder'
+  if (op === 'request') {
+    const builder = flag('--builder'), scene = flag('--scene'), plan = flag('--plan')
+    const text = rest.join(' ').trim()
+    if (!builder || !scene || text === '') usage('usage: a2a user builder request --builder <session> --scene "<scene>" [--plan <id>] <text…>')
+    printOut(await userCall('POST', PATH, { action: 'request', builder, scene, text, ...(plan !== undefined ? { plan } : {}) }), out => {
+      console.log(`[user] builder request ${String(out.id)} → ${String(out.builder)} (${String(out.scene)})${out.plan ? ` [plan ${String(out.plan)}]` : ''}`)
+    })
+    return
+  }
+  if (op === 'thread') {
+    const id = rest[0]
+    if (!id) usage('usage: a2a user builder thread <id>')
+    printOut(await userCall('GET', `${PATH}?view=thread&id=${encodeURIComponent(id)}`), out => {
+      const th = out.thread ?? {}
+      console.log(`${String(th.id ?? id)}  builder ${String(th.builder ?? '')}  status ${String(th.status ?? '?')}  scene ${String(th.scene ?? '')}${th.plan ? `  plan ${String(th.plan)}` : ''}`)
+      for (const m of th.messages ?? []) console.log(`  [${String(m.kind)}] ${String(m.by?.name ?? '')}: ${String(m.text ?? '')}`)
+      for (const r of th.replies ?? []) console.log(`  [reply] ${String(r.text ?? '')}`)
+      for (const bp of th.blueprints ?? []) console.log(`  [blueprint] ${String(bp.id)}  ${String(bp.state)}  ${String(bp.summary ?? '')}`)
+    })
+    return
+  }
+  if (op === 'answer') {
+    const [id, ...msg] = rest
+    const text = msg.join(' ').trim()
+    if (!id || text === '') usage('usage: a2a user builder answer <id> <text…>')
+    printOut(await userCall('POST', PATH, { action: 'answer', id, text }), out => {
+      console.log(`[user] answered builder thread ${String(out.id)} → ${String(out.builder)}`)
+    })
+    return
+  }
+  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…>')
+  const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
+  if (bases.length === 0) die('[user] no owner delegate saved for any node')
+  // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.
+  const results = []
+  for (const base of bases) results.push(await userReadNode(`${PATH}?view=${op === 'inventory' ? 'inventory' : 'builders'}`, base))
+  const failed = results.filter(r => r.ok !== true).length
+  if (failed > 0) process.exitCode = 1
+  if (has('--json')) { console.log(JSON.stringify({ ok: failed === 0, nodes: results.length, failed, results })); return }
+  for (const out of results) {
+    const base = out.home
+    if (out.ok !== true) { console.log(`${base}  FAILED ${String(out.code)}: ${String(out.error)}`); continue }
+    if (op === 'list') {
+      const rows = out.builders ?? []
+      if (rows.length === 0) console.log(`${base}  no team builder session`)
+      for (const b of rows) console.log(`${base}  ${String(b.session)}  ${String(b.name)}  ${b.live ? 'live' : 'not loaded'}${b.joined ? '' : ' (not joined)'}  awaiting ${String(b.awaiting)} / drafted ${String(b.recent)}`)
+      continue
+    }
+    console.log(`== ${base}`)
+    for (const t of out.teams ?? []) {
+      console.log(`  team ${String(t.team)}  canvas ${String(t.canvas)}  accept ${String(t.acceptMode)}  rules r${String(t.rules?.teamRevision)} dispatch r${String(t.rules?.dispatchRevision)}`)
+      if (t.router) console.log(`    router  ${String(t.router.name)}  (${String(t.router.session)})`)
+      for (const m of t.members ?? []) console.log(`    ${String(m.kind).padEnd(8)} ${String(m.seatId ?? '-').padEnd(10)} ${String(m.name)}${m.role ? `  · ${String(m.role).slice(0, 60)}` : ''}  r${String(m.revision)}`)
+    }
+    if ((out.candidates ?? []).length > 0) console.log(`  on no team: ${(out.candidates ?? []).map(c => String(c.name)).join('、')}`)
+    const waiting = (out.staffing ?? []).filter(e => e.state === 'awaiting')
+    if (waiting.length > 0) console.log(`  blueprints awaiting the owner: ${waiting.map(e => `${String(e.id)} ${String(e.summary ?? '')}`.trim()).join('; ')}`)
+  }
+}
+
+async function cmdUser() {
+  const [sub, ...words] = positionals()
+  if (sub === 'issue') {
+    // Local issue: writes this node's store directly (owning the host's files is owning the host).
+    const store = join(dshHome(), 'a2a', 'owner-delegates.json')
+    if (!existsSync(join(dshHome(), 'a2a'))) die(`[user] ${join(dshHome(), 'a2a')} does not exist: pass --dsh-home <the DSH home of the node at ${homeKey()}>`)
+    let rows = []
+    try { const v = JSON.parse(readFileSync(store, 'utf8')); if (Array.isArray(v?.delegates)) rows = v.delegates } catch { /* none yet */ }
+    const token = `dshod_${randomBytes(32).toString('base64url')}`
+    const days = Number(flag('--days') ?? '30')
+    const at = new Date()
+    const record = { id: randomUUID(), name: flag('--name') ?? `agent@${homeKey()}`, sha256: createHash('sha256').update(token, 'utf8').digest('hex'), createdAt: at.toISOString(), expiresAt: Number.isFinite(days) && days > 0 ? new Date(at.getTime() + days * 86_400_000).toISOString() : null, revokedAt: null }
+    const tmp = `${store}.${process.pid}.tmp`
+    writeFileSync(tmp, `${JSON.stringify({ delegates: [...rows, record] }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 }); renameSync(tmp, store)
+    const book = readDelegates(); book.homes[homeKey()] = { ...(book.homes[homeKey()] ?? {}), token, id: record.id, name: record.name, expiresAt: record.expiresAt }; writeDelegates(book)
+    console.log(`[user] delegate ${record.id} (${record.name}) issued for ${homeKey()}, ${record.expiresAt === null ? 'no end' : `until ${record.expiresAt}`}; token saved to ${DELEGATES}`)
+    return
+  }
+  if (sub === 'import') {
+    const file = flag('--token-file')
+    if (file === undefined) usage('usage: a2a user import --token-file F [--home URL]')
+    const token = readFileSync(file, 'utf8').trim()
+    if (!/^dshod_[A-Za-z0-9_-]{20,}$/.test(token)) die('[user] that file holds no owner-delegate token')
+    const book = readDelegates(); book.homes[homeKey()] = { ...(book.homes[homeKey()] ?? {}), token }; writeDelegates(book)
+    console.log(`[user] token saved for ${homeKey()}`)
+    return
+  }
+  if (sub === 'pair') {
+    // #933: device-code pairing. The node answers a short code; the owner allows it on that node's team page (their browser
+    // login), and the token is handed once to this terminal, which saves it to the delegate book. The token is never printed.
+    const name = flag('--name') ?? `terminal@${homeKey()}`
+    const days = Number(flag('--days') ?? '30')
+    const pollMs = Math.max(200, Number(flag('--poll-ms') ?? '2000'))
+    const url = `${homeKey()}/__dsh_a2a/owner-delegates/pair`
+    const post = async (body) => replyOf(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))
+    const started = await post({ action: 'start', name, days })
+    if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}`)
+    console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
+    console.error('[user] open that node\'s team page, check the code matches, and allow it there. Waiting…')
+    const until = Date.parse(String(started.expiresAt)) + 5000
+    while (Date.now() < until) {
+      await new Promise(r => setTimeout(r, pollMs))
+      let poll
+      try { poll = await post({ action: 'poll', id: started.id, secret: started.secret }) } catch { continue }
+      if (poll.state === 'waiting' || poll.state === 'retry') continue
+      if (poll.state === 'approved' && typeof poll.token === 'string' && /^dshod_[A-Za-z0-9_-]{20,}$/.test(poll.token)) {
+        try {
+          const book = readDelegates()
+          book.homes[homeKey()] = { ...(book.homes[homeKey()] ?? {}), token: poll.token, id: String(poll.delegateId ?? ''), name }
+          writeDelegates(book)
+        } catch (error) {
+          // The token is spent and cannot be shown; the delegate is live on the node: name it so the owner can revoke it.
+          die(`[user] paired with ${homeKey()}, but the token could not be saved to ${DELEGATES} (${String(error?.message ?? error)}); revoke delegate ${String(poll.delegateId)} on that node and pair again`)
+        }
+        console.log(`[user] paired with ${homeKey()}: delegate ${String(poll.delegateId)} (${name}); token saved to ${DELEGATES}`)
+        return
+      }
+      die(`[user] pairing with ${homeKey()} ${poll.state === 'denied' ? 'was refused on the node' : poll.state === 'expired' ? 'expired before it was allowed' : 'is no longer known to the node'}`)
+    }
+    die(`[user] pairing with ${homeKey()} expired before it was allowed`)
+  }
+  if (sub === 'nodes') {
+    const book = readDelegates()
+    for (const [url, row] of Object.entries(book.homes)) console.log(`${url}  ${String(row.name ?? '')}  ${row.expiresAt === null ? 'no end' : String(row.expiresAt ?? '?')}`)
+    return
+  }
+  if (sub === 'list') { printOut(await userCall('GET', '/__dsh_a2a/owner-delegates'), out => { for (const r of out.delegates ?? []) console.log(`${String(r.id)}  ${String(r.name)}  ${r.revokedAt !== null ? `revoked ${String(r.revokedAt)}` : r.expiresAt === null ? 'no end' : `until ${String(r.expiresAt)}`}`) }); return }
+  if (sub === 'revoke') { const [id] = words; if (id === undefined) usage('usage: a2a user revoke <id>'); printOut(await userCall('POST', '/__dsh_a2a/owner-delegates', { action: 'revoke', id }), out => console.log(out.ok ? `[user] ${id} revoked` : `[user] no live delegate ${id}`)); return }
+  if (sub === 'node') { await cmdUserNode(words); return }
+  if (sub === 'builder') { await cmdUserBuilder(words); return }
+  if (sub === 'teams') { printOut(await userCall('GET', '/__dsh_a2a/superagent/teams'), out => { for (const t of out.teams ?? []) console.log(`${String(t.id || '(primary)').padEnd(24)} ${String(t.address ?? '')}  ${t.open ? 'open' : 'closed'}${typeof t.label === 'string' ? `  ${t.label}` : ''}`) }); return }
+  const team = flag('--team')
+  if (sub === 'ticket') {
+    const [op, id, ...rest] = words
+    const reason = flag('--reason')
+    if (op !== 'stop' || id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined || reason === undefined || reason.trim() === '') usage('usage: a2a user ticket stop --team ID <ticket id> --reason TEXT')
+    const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'stop', teamId: team, ticket_id: id, reason })
+    const confirmed = reply.ok === true && reply.ticket?.id === id && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
+    const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', ticket_id: id }
+    printOut(out, () => console.log(`[user] ${id}  human/stopped`))
+    return
+  }
+  if (sub === 'state') { printOut(await userCall('GET', `/__dsh_a2a/superagent${team !== undefined ? `?teamId=${encodeURIComponent(team)}` : ''}`), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'score') {
+    const [id, raw, ...rest] = words
+    const reason = rest.join(' '), score = Number(raw)
+    if (id === undefined || !/^[1-5]$/.test(raw ?? '') || reason.trim() === '') usage('usage: a2a user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]')
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', { teamId: team ?? '', id, score, reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }), out => console.log(out.ok ? '[user] delivery scored ' + id : '[user] score refused: ' + String(out.error ?? out.code)))
+    return
+  }
+  if (sub === 'decisions') { printOut(await userCall('GET', '/__dsh_a2a/superagent/decisions'), out => { for (const c of out.decisions ?? []) console.log(`${String(c.id)}  ${String(c.level)}  [${String(c.team ?? '')}] ${String(c.question)}${(c.options ?? []).map((o, i) => `\n    ${i + 1}) ${String(o)}`).join('')}\n    recommended: ${c.recommendedId !== undefined ? `${String(c.recommendedId).slice(1)}) ` : ''}${String(c.recommended ?? '')}`) }); return }
+  if (sub === 'decide') {
+    const [id] = words
+    if (id === undefined || (!has('--approve') && flag('--option') === undefined && flag('--note') === undefined)) usage('usage: a2a user decide <card id> (--approve | --option TEXT|o2|2) [--note T]')
+    const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
+    const card = cards.find(c => c.id === id)
+    if (card === undefined) die(`[user] no waiting decision ${id}`)
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: card.teamId, id, how: has('--approve') ? 'approve' : 'choose', ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}) }), () => console.log(`[user] ${id} decided`))
+    return
+  }
+  if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
+    // #929: where a request went — the tickets it became, their stage and latest report (a request whose text is just `status wb-…` is the only one this takes for a query)
+    if (team === undefined) usage('usage: a2a user request status --team ID <trigger id>')
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, trigger_id: words[1] }), out => { console.log(`[user] ${String(out.triggerId)} · ${String(out.status)}`); for (const t of out.tickets ?? []) console.log(`  ${String(t.id)}  ${String(t.stage?.stage ?? '')}${t.stage?.outcome !== undefined ? ' ' + String(t.stage.outcome) : ''}${t.asking === true ? ' (asking)' : ''}  ${String(t.title)}${t.report !== undefined ? `\n    last report: ${String(t.report.state)} · ${String(t.report.summary)}` : ''}`) })
+    return
+  }
+  if (sub === 'request') { const text = words.join(' '); if (text === '' || team === undefined) usage('usage: a2a user request --team ID <text…>'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request', teamId: team, text }), out => console.log(`[user] ${String(out.result)} · trigger ${String(out.triggerId)} · thread ${String(out.thread)}`)); return }
+  if (sub === 'answer') { const [ticket, ...rest] = words; const text = rest.join(' '); const option = flag('--option'); if (ticket === undefined || (text === '' && option === undefined) || team === undefined) usage('usage: a2a user answer --team ID <ticket id> [<text…>] [--option TEXT|o2|2] (an option answers a question that is a card; text alone leaves a ticket with no question a note)'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'answer', teamId: team, ticket_id: ticket, ticketId: ticket, text, ...(option !== undefined ? { option } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`)); return }
+  // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
+  if (sub === 'canvas') {
+    const [op, name, ...rest] = words
+    const label = rest.join(' ')
+    if (op !== 'label' || name === undefined || has('--clear') === (label !== '')) usage('usage: a2a user canvas label <canvas name> (<label…> | --clear)   (the label is display only; put a label that starts with - after --)')
+    printOut(await userCall('POST', '/__dsh_a2a/canvas', { action: 'set-label', name, ...(has('--clear') ? { clear: true } : { label }) }), out => {
+      console.log(out.label === null ? `[user] ${name}: label cleared, shown as ${name}` : `[user] ${name}: label "${String(out.label)}" (address unchanged)`)
+    })
+    return
+  }
+  // #951 S1: the owner's hand on a seat's session. Each needs the owner delegate (or a browser login) on top of the control key.
+  if (sub === 'sessions') {
+    printOut(await userCall('GET', `/__dsh_a2a/user/sessions${team !== undefined ? `?team=${encodeURIComponent(team)}` : ''}`), out => {
+      console.log(`[user] ${String(out.count)} sessions${out.truncated === true ? ' (list cut)' : ''}`)
+      for (const s of out.sessions ?? []) console.log(`  ${String(s.id)}  ${s.live ? 'live' : s.joined ? 'cold' : '-'}${s.joined ? '' : ' (not joined)'}${s.archived ? ' archived' : ''}  ${String(s.status ?? '-')} q${String(s.queued ?? '-')}  ${String(s.role ?? '-')}  ${String(s.name)}`)
+    })
+    return
+  }
+  if (sub === 'session') {
+    const [op, id, ...rest] = words
+    if (op === 'read') {
+      if (id === undefined) usage('usage: a2a user session read <session id> [--before N] [--limit N] [--chars N]')
+      const query = ['--before', '--limit', '--chars'].flatMap(name => flag(name) === undefined ? [] : [`${name.slice(2)}=${encodeURIComponent(flag(name))}`])
+      printOut(await userCall('GET', `/__dsh_a2a/user/session?id=${encodeURIComponent(id)}${query.length > 0 ? `&${query.join('&')}` : ''}`), out => {
+        console.log(`[user] ${String(out.id)} · entries ${String(out.from)}–${String(Number(out.to) - 1)} of ${String(out.total)}${out.stale === true ? ' (the log changed: this is the newest page)' : ''}${Number(out.from) > 0 ? ` · older: --before ${String(out.from)}` : ''}`)
+        for (const e of out.entries ?? []) console.log(`  [${String(e.i)}] ${String(e.role)}: ${String(e.text)}`)
+      })
+      return
+    }
+    if (op === 'stop') {
+      if (id === undefined || rest.length !== 0) usage('usage: a2a user session stop <session id> [--request-id R]')
+      const requestId = flag('--request-id')
+      printOut(await userCall('POST', '/__dsh_a2a/user/session/stop', { id, ...(requestId === undefined ? {} : { request_id: requestId }) }))
+      return
+    }
+    if (op === 'prompt') {
+      const text = rest.join(' ')
+      if (id === undefined || text === '' || has('--steer') === has('--queue')) usage('usage: a2a user session prompt <session id> (--steer | --queue) [--request-id R] -- <text…>   (exactly one of --steer and --queue; the text goes after --)')
+      const requestId = flag('--request-id')
+      printOut(await userCall('POST', '/__dsh_a2a/user/session/prompt', { id, mode: has('--steer') ? 'steer' : 'queue', text, ...(requestId !== undefined ? { request_id: requestId } : {}) }), out => {
+        console.log(`[user] ${String(out.delivered)} to ${String(out.id)}${out.replayed === true ? ' (replayed: this request id was already delivered)' : ''}`)
+      })
+      return
+    }
+    usage('usage: a2a user session read <id> … | a2a user session prompt <id> (--steer|--queue) -- <text…> | a2a user session stop <id> [--request-id R]')
+  }
+  if (sub === 'api') {
+    const [method, path] = words
+    if (method === undefined || path === undefined || !path.startsWith('/')) usage('usage: a2a user api <GET|POST> <path> [--data JSON|@file]')
+    const raw = flag('--data')
+    const body = raw === undefined ? undefined : JSON.parse(raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw)
+    printOut(await userCall(method.toUpperCase(), path, body))
+    return
+  }
+  usage('usage: a2a user issue|import|pair|nodes|node|builder|list|revoke|teams|state|decisions|decide|request|answer|api … (see a2a help)')
 }
 
 async function cmdSuperagent() {
@@ -1482,13 +1830,13 @@ function printDelivery(verb, res, out) {
 function stateCanvasTeams(s) {
   const rows = []
   const owner = String(s.ownerHost ?? home())
-  for (const team of s.canvas?.teams ?? []) rows.push({ team: String(team.id ?? team.team ?? String(s.zone ?? 'dsh') + '/canvas/' + team.name), name: String(team.name), kind: 'canvas', owner, memberCount: (team.members ?? []).length, where: 'local canvas', members: (team.members ?? []).map(m => typeof m === 'string' ? m : m.team ?? m.id) })
+  for (const team of s.canvas?.teams ?? []) rows.push({ team: String(team.id ?? team.team ?? String(s.zone ?? 'dsh') + '/canvas/' + team.name), name: String(team.name), ...(typeof team.label === 'string' && team.label !== '' ? { label: team.label } : {}), kind: 'canvas', owner, memberCount: (team.members ?? []).length, where: 'local canvas', members: (team.members ?? []).map(m => typeof m === 'string' ? m : m.team ?? m.id) })
   const seen = new Set()
   for (const peer of s.peerOrg ?? []) for (const team of peer.org ?? []) {
     const key = String(peer.url) + ':' + String(team.team)
     if (seen.has(key)) continue
     seen.add(key)
-    rows.push({ team: String(team.id || team.team), name: String(team.name), kind: 'canvas', owner: String(peer.url), memberCount: (team.members ?? []).length, where: 'remote canvas', members: team.members ?? [] })
+    rows.push({ team: String(team.id || team.team), name: String(team.name), ...(typeof team.label === 'string' && team.label !== '' ? { label: team.label } : {}), kind: 'canvas', owner: String(peer.url), memberCount: (team.members ?? []).length, where: 'remote canvas', members: team.members ?? [] })
   }
   return rows
 }
@@ -1579,9 +1927,9 @@ async function main() {
       ...(s.remote ?? []).map(x => ({ team: String(x.team ?? ''), name: String(x.name ?? ''), where: `remote · ${String(x.via ?? '')}` })),
       ...stateCanvasTeams(s).map(({ members, ...row }) => row),
     ]
-    const hits = rows.filter(r => q === '' || r.team.toLowerCase().includes(q) || r.name.toLowerCase().includes(q))
+    const hits = rows.filter(r => q === '' || r.team.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || String(r.label ?? '').toLowerCase().includes(q))
     if (has('--json')) { console.log(JSON.stringify(hits, null, 2)); return }
-    for (const r of hits) console.log(`${r.team.padEnd(28)} ${r.name.slice(0, 24).padEnd(26)} [${r.where}${r.kind === 'canvas' ? ` owner=${r.owner} members=${String(r.memberCount)}` : ''}]`)
+    for (const r of hits) console.log(`${r.team.padEnd(28)} ${String(r.label ?? r.name).slice(0, 24).padEnd(26)} [${r.where}${r.kind === 'canvas' ? ` owner=${r.owner} members=${String(r.memberCount)}` : ''}]`)
     if (hits.length === 0) console.log(q === '' ? '(no teams)' : `(no team matches "${q}")`)
     return
   }
@@ -1653,6 +2001,7 @@ async function main() {
   if (cmd === 'receipt') { await cmdReceipt(); return }
   if (cmd === 'admission') { await cmdAdmission(); return }
   if (cmd === 'superagent') { await cmdSuperagent(); return }
+  if (cmd === 'user') { await cmdUser(); return }
   if (cmd === 'ticket') { await cmdTicket(); return }
   if (cmd === 'pi') { await cmdPi(); return }
   if (cmd === 'tell-host' || cmd === 'report') {

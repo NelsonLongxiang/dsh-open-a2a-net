@@ -20,7 +20,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from '../../src/transport-caps.ts'
-import { apply, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
+import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
 import { envelopeFor } from './envelope.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { NodeStore } from '../../src/node-store.ts'
@@ -202,6 +202,83 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+})
+
+describe('#835 review: the node card lifetime is checked before anything is signed', () => {
+  it.each([['missing', undefined], ['NaN', Number.NaN], ['Infinity', Number.POSITIVE_INFINITY], ['zero', 0], ['negative', -1], ['fractional', 150.5], ['below the floor', CARD_TTL_MIN_MS - 1]] as const)('refuses a %s cardTtlMs with an error naming the key, and publishes no card', async (_label, ttl) => {
+    const home = tmpHome()
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(TimerService); await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+    expect(() => apply(ctx, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: home, cardTtlMs: ttl as unknown as number }))).toThrow(/cardTtlMs must be a whole number of milliseconds/)
+    const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+    expect((await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).status).not.toBe(200)
+  })
+
+  it('accepts the floor itself and signs a card that expires one TTL later', async () => {
+    const home = tmpHome()
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(TimerService); await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+    const before = Date.now()
+    expect(() => apply(ctx, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: home, cardTtlMs: CARD_TTL_MIN_MS }))).not.toThrow()
+    const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+    await vi.waitFor(async () => { expect((await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).status).toBe(200) })
+    const card = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).json() as { expiresAt: number }
+    expect(Number.isFinite(card.expiresAt)).toBe(true)
+    expect(card.expiresAt).toBeGreaterThanOrEqual(before)
+    expect(card.expiresAt).toBeLessThanOrEqual(Date.now() + CARD_TTL_MIN_MS)
+  })
+
+  it('pins the floor value itself: 99 ms is refused and 100 ms is accepted', async () => {
+    // #839 review G5: the cases above are relative to CARD_TTL_MIN_MS, so changing the constant kept them green.
+    // Written as numbers, the floor can only move with this test.
+    expect(CARD_TTL_MIN_MS).toBe(100)
+    const mount = async () => {
+      const ctx = new Context()
+      cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+      await ctx.plugin(TimerService); await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+      return ctx
+    }
+    const refused = await mount()
+    expect(() => apply(refused, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: tmpHome(), cardTtlMs: 99 }))).toThrow(/at least 100 \(got 99\)/)
+    const accepted = await mount()
+    expect(() => apply(accepted, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: tmpHome(), cardTtlMs: 100 }))).not.toThrow()
+  })
+
+  it('owner decision 2026-11-23: the ceiling is the timer limit times four, written out as numbers', () => {
+    // The re-sign interval is Math.floor(TTL / 4); Node keeps a delay only up to 2^31 - 1 ms.
+    expect(TIMER_MAX_DELAY_MS).toBe(2 ** 31 - 1)
+    expect(CARD_TTL_MAX_MS).toBe(8_589_934_591)
+    expect(Math.floor(CARD_TTL_MAX_MS / 4)).toBe(2 ** 31 - 1)
+    expect(Math.floor((CARD_TTL_MAX_MS + 1) / 4)).toBe(2 ** 31)
+  })
+
+  it('refuses one millisecond over the ceiling with an error naming the key, and publishes no card', async () => {
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(TimerService); await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+    expect(() => apply(ctx, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: tmpHome(), cardTtlMs: 8_589_934_592 }))).toThrow(/cardTtlMs must be a whole number of milliseconds, at most 8589934591 \(got 8589934592\)/)
+    const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+    expect((await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).status).not.toBe(200)
+  })
+
+  it('accepts the ceiling itself: the card is published and the re-sign timer does not overflow', async () => {
+    const warnings: string[] = []
+    const spy = vi.spyOn(process, 'emitWarning').mockImplementation(((warning: string | Error, type?: unknown) => { warnings.push(String((warning as Error)?.name ?? type ?? warning)) }) as never)
+    try {
+      const ctx = new Context()
+      cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+      await ctx.plugin(TimerService); await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 }); await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime)
+      const before = Date.now()
+      expect(() => apply(ctx, makeConfig({ announce: true, agentName: 'peer-ttl', dshHome: tmpHome(), cardTtlMs: 8_589_934_591 }))).not.toThrow()
+      const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+      await vi.waitFor(async () => { expect((await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).status).toBe(200) })
+      const card = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`)).json() as { expiresAt: number }
+      expect(card.expiresAt).toBeGreaterThanOrEqual(before + 8_589_934_591)
+      expect(warnings.filter(w => /TimeoutOverflow/.test(w))).toEqual([])
+    } finally { spy.mockRestore() }
+  })
 })
 
 describe('C2-R1 ordinary apply factory home isolation', () => {
@@ -2348,7 +2425,7 @@ describe('a2a control-route authorization', () => {
   describe('#783: the host\'s logged-in browser owner behind a reverse proxy', () => {
     const PROXIED = 'https://dsh.tailnet.example.ts.net'
     /** Mount the plugin with a host Connection that admits only PROXIED with the fixture browser login. */
-    async function mountWithConnection(overrides: Partial<Config> = {}, connection: 'mock' | 'none' | 'throws' = 'mock'): Promise<{ ctx: Context; state: (req: FakeReq) => FakeRes; admitted: () => number }> {
+    async function mountWithConnection(overrides: Partial<Config> = {}, connection: 'mock' | 'none' | 'throws' = 'mock'): Promise<{ ctx: Context; state: (req: FakeReq) => FakeRes; route: (path: string, req: FakeReq) => FakeRes; admitted: () => number }> {
       const ctx = new Context()
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
@@ -2376,6 +2453,13 @@ describe('a2a control-route authorization', () => {
         state: (req: FakeReq) => {
           const res = fakeResponse()
           stateRoute.handler(req, res)
+          return res
+        },
+        route: (path: string, req: FakeReq) => {
+          const found = routes.find(entry => entry.path === path)
+          if (found === undefined) throw new Error(`route not registered: ${path}`)
+          const res = fakeResponse()
+          found.handler(req, res)
           return res
         },
         admitted: () => connection === 'mock' ? (ctx.get('connection') as unknown as MockGuiConnection).requests.length : 0,
@@ -2442,9 +2526,29 @@ describe('a2a control-route authorization', () => {
       }
       // Loopback alone is not a key on a keyed host.
       expect(state(request({}, '127.0.0.1')).state.status).toBe(401)
-      // A cross-site page is refused before the host is asked, even with a valid login.
+      // A cross-site page is refused before the host is asked, even with a valid login: an origin refusal (403, #1024).
       const before = admitted()
-      expect(state(proxied({ 'sec-fetch-site': 'cross-site' })).state.status).toBe(401)
+      for (const headers of [{ 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' }, { 'sec-fetch-site': 'cross-site', 'x-api-key': 'wrong' }]) {
+        const res = state(proxied(headers))
+        expect(res.state.status, JSON.stringify(headers)).toBe(403)
+        expect(res.state.body).toContain('untrusted origin')
+      }
+      expect(admitted()).toBe(before)
+      await ctx.fiber.dispose()
+    })
+
+    it('5d. #1024: on a keyed host the real outer gate refuses a cross-site score with 403 and nothing behind it runs', async () => {
+      const { ctx, route, admitted } = await mountWithConnection({ apiKey: 'sekrit', superagent: true, dshHome: tmpHome() })
+      await vi.waitFor(() => { expect(route('/__dsh_a2a/superagent/deliverables', request({}, '127.0.0.1')).state.status).toBe(401) })
+      const before = admitted()
+      const touched: string[] = []
+      const req = { ...proxied({ 'sec-fetch-site': 'cross-site' }), method: 'POST', url: '/__dsh_a2a/superagent/deliverables' }
+      // Any body read would subscribe to the request stream.
+      Object.assign(req, { on: (event: string) => { touched.push(event); return req } })
+      const res = route('/__dsh_a2a/superagent/deliverables', req)
+      expect(res.state.status).toBe(403)
+      expect(res.state.body).toContain('untrusted origin')
+      expect(touched).toEqual([])
       expect(admitted()).toBe(before)
       await ctx.fiber.dispose()
     })
@@ -2515,6 +2619,9 @@ describe('a2a plugin module surface', () => {
       announce: false,
       isolated: false,
       forwardDirect: true,
+      receiptBypassProgressMax: 20,
+      receiptBypassProgressIntervalMs: 60_000,
+      receiptBypassAttentionMax: 20,
       agentName: 'DeepSeek Harness A2A node',
       peers: [],
       delegates: [],

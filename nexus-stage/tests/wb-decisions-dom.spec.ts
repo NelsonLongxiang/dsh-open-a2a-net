@@ -4,7 +4,7 @@
  * here through the same host route as the DSH right bar, and whether the person is the owner is the host's call alone.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { ATTACH_MAX, STAGE_REUSE_MS, CARD_ID, cardOf, createDecisionsGroup, decisionLink, fileHref, oneClick, refusalText, type DecisionCard } from '../src/wb-decisions.ts'
+import { ATTACH_MAX, STAGE_REUSE_MS, CARD_ID, cardOf, inputMet, inputOf, recommendedNeedsInput, createDecisionsGroup, decisionLink, fileHref, oneClick, refusalText, type DecisionCard } from '../src/wb-decisions.ts'
 import { createSuperagentPane } from '../src/wb-superagent.ts'
 
 const XSS = '<img src=x onerror="window.__pwned=1">'
@@ -33,6 +33,32 @@ describe('the deep link: only tab, view and a card id that fits the rule', () =>
       expect(decisionLink(`?tab=team&view=decisions&card=${encodeURIComponent(bad)}`), bad).toBeUndefined()
       expect(CARD_ID.test(bad)).toBe(false)
     }
+  })
+})
+
+describe('the observer decision board', () => {
+  it('#821 shows a named approver receipt as settled approval, retaining its actual role', async () => {
+    const observerResult = { generation: 'approver-v1', role: 'approver', name: 'Named reviewer', at: '2026-11-30T01:00:00Z', state: 'applied', option: '甲', reason: 'fixture', canCorrect: false }
+    const group = createDecisionsGroup({ list: async () => ({ observerDecisions: [row({ observerResult })] }), decide: vi.fn() })
+    document.body.replaceChildren(group.root); await group.refresh()
+    expect(group.root.textContent).toContain('审批人代决 · Named reviewer')
+    expect(group.waiting()).toBe(0)
+    expect(Array.from(group.root.querySelectorAll('button')).some(b => b.textContent?.startsWith('记录改判'))).toBe(false)
+  })
+  it('excludes settled cards from waiting and posts correction and control separately', async () => {
+    const decide = vi.fn(async () => ({ status: 200, body: { ok: true } }))
+    const observerResult = { generation: 'v1', name: 'Observer', at: '2026-11-26T10:00:00Z', state: 'applied', option: '知道了', reason: 'fixture', canCorrect: true, controlOptions: ['停止'] }
+    const group = createDecisionsGroup({ list: async () => ({ decisions: [], observerDecisions: [row({ source: 'health', options: ['知道了', '停止'], observerResult })] }), decide })
+    document.body.replaceChildren(group.root)
+    await group.refresh()
+    expect(group.waiting()).toBe(0)
+    expect(group.root.textContent).toContain('观察者代决')
+    button(group.root, '记录改判').click()
+    await flush()
+    expect(decide).toHaveBeenLastCalledWith({ id: 'd-1', teamId: 't2', generation: 'v1', how: 'observer-correct', option: '停止' })
+    button(group.root, '停止').click()
+    await flush()
+    expect(decide).toHaveBeenLastCalledWith({ id: 'd-1', teamId: 't2', generation: 'v1', how: 'credential-control', option: '停止' })
   })
 })
 
@@ -395,3 +421,78 @@ describe('in the 团队 tab', () => {
 })
 
 export type { DecisionCard }
+
+describe('#888 D4: options that need the owner to fill something in', () => {
+  const plain = (over: Record<string, unknown> = {}) => row({ level: 'P2', options: ['甲', '乙'], recommended: '甲', files: [], address: 'dsh/canvas/team', ...over })
+  it('inputs are read as data: unknown options, kinds or prompts are dropped; a ticket card is listed only with inputs', () => {
+    const card = cardOf(plain({ inputs: { 乙: { kind: 'text', prompt: '写原因' }, 丙: { kind: 'text', prompt: 'p' }, 甲: { kind: 'image', prompt: 'p' } } }))!
+    expect(card.inputs).toEqual({ 乙: { kind: 'text', prompt: '写原因' } })
+    expect(cardOf(plain({ inputs: [] }))!.inputs).toEqual({})
+    expect(cardOf(plain({ source: 'ticket' }))).toBeUndefined()
+    expect(cardOf(plain({ source: 'ticket', inputs: { 乙: { kind: 'file', prompt: 'p' } } }))).toBeDefined()
+    expect(cardOf(plain({ source: 'health', inputs: { 乙: { kind: 'file', prompt: 'p' } } }))).toBeUndefined()
+  })
+  it('no one-click when the recommendation needs input', () => {
+    const card = cardOf(plain({ inputs: { 甲: { kind: 'text', prompt: 'p' } } }))!
+    expect(recommendedNeedsInput(card)).toBe(true)
+    expect(oneClick(card)).toBe(false)
+    expect(oneClick(cardOf(plain({ inputs: { 乙: { kind: 'text', prompt: 'p' } } }))!)).toBe(true)
+  })
+  it('marks the option with its prompt; confirming waits for the words', async () => {
+    const m = mount(() => [plain({ inputs: { 乙: { kind: 'text', prompt: '写下原因' } } })])
+    await m.group.refresh()
+    const card = document.querySelector('[data-card="d-1"]')!
+    expect(card.textContent).toContain('需你填写')
+    expect(card.textContent).toContain('写下原因')
+    const radio = Array.from(card.querySelectorAll<HTMLInputElement>('input[type=radio]'))[1]!
+    radio.checked = true; radio.dispatchEvent(new Event('change'))
+    const confirm = card.querySelector<HTMLButtonElement>('.wb-sa-confirm')!
+    expect(confirm.disabled).toBe(true)
+    const words = card.querySelector<HTMLTextAreaElement>('.wb-sa-decision-note')!
+    words.value = '太贵'; words.dispatchEvent(new Event('input'))
+    expect(confirm.disabled).toBe(false)
+  })
+  it('a file option this page cannot attach to says why', async () => {
+    const m = mount(() => [plain({ inputs: { 乙: { kind: 'file', prompt: '附合同' } } })])
+    await m.group.refresh()
+    const card = document.querySelector('[data-card="d-1"]')!
+    const radio = Array.from(card.querySelectorAll<HTMLInputElement>('input[type=radio]'))[1]!
+    radio.checked = true; radio.dispatchEvent(new Event('change'))
+    const why = card.querySelector<HTMLElement>('.wb-sa-input-why')!
+    expect(why.hidden).toBe(false)
+    expect(card.querySelector<HTMLButtonElement>('.wb-sa-confirm')!.disabled).toBe(true)
+  })
+  it('the count splits by whether the recommendation needs input', async () => {
+    const m = mount(() => [plain({ id: 'a', inputs: { 甲: { kind: 'text', prompt: 'p' } } }), plain({ id: 'b' })])
+    await m.group.refresh()
+    expect(document.querySelector('.wb-led-group-hint')!.textContent).toBe('2（需填写 1 · 可直接定 1）')
+  })
+  it('inputMet: text needs words, file needs a file, text+file both', () => {
+    const card = cardOf(plain({ options: ['a', 'b', 'c'], recommended: 'a', inputs: { a: { kind: 'text', prompt: 'p' }, b: { kind: 'file', prompt: 'p' }, c: { kind: 'text+file', prompt: 'p' } } }))!
+    expect([inputMet(card, 'a', ' ', 1), inputMet(card, 'a', 'x', 0), inputMet(card, 'b', 'x', 0), inputMet(card, 'b', '', 1), inputMet(card, 'c', 'x', 0), inputMet(card, 'c', 'x', 1)]).toEqual([false, true, false, true, false, true])
+  })
+})
+
+describe('#888 D5: a card the host took automatically', () => {
+  it('says so, is not counted as waiting, and can still be decided', async () => {
+    const plain = (over: Record<string, unknown> = {}) => row({ level: 'P3', options: ['甲', '乙'], recommended: '甲', files: [], ...over })
+    const m = mount(() => [plain({ id: 'a', autoApproved: { at: '2026-11-24T10:30:00.000Z', minutes: 30 } }), plain({ id: 'b' })])
+    await m.group.refresh()
+    expect(document.querySelector('[data-card="a"] .wb-sa-auto-approved')?.textContent).toContain('不是你本人的决定')
+    expect(document.querySelector('[data-card="b"] .wb-sa-auto-approved')).toBeNull()
+    expect(m.group.waiting()).toBe(1)
+    expect(document.querySelector('.wb-led-group-hint')!.textContent).toBe('1')
+    expect(cardOf(plain({ autoApproved: { at: 1 } }))!.autoApproved).toBeUndefined()
+  })
+})
+
+describe('#892 review follow-up: inputs are read as own keys only', () => {
+  it('a recommended option called constructor keeps one click and has no inherited input', () => {
+    const card = cardOf(row({ level: 'P2', options: ['constructor', '乙'], recommended: 'constructor', files: [], inputs: { 乙: { kind: 'text', prompt: 'p' } } }))!
+    expect(inputOf(card, 'constructor')).toBeUndefined()
+    expect(inputOf(card, 'toString')).toBeUndefined()
+    expect(recommendedNeedsInput(card)).toBe(false)
+    expect(oneClick(card)).toBe(true)
+    expect(inputOf(card, '乙')).toEqual({ kind: 'text', prompt: 'p' })
+  })
+})

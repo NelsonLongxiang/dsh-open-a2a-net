@@ -39,18 +39,20 @@ import { CanvasStore, canvasNameReserved, isRemoteMemberRef, legacyBareMember } 
 import { childRegistration, linkRootRequester } from './canvas-root.ts'
 import { inactiveContextError } from './context-live.ts'
 import { splitQualifiedMember, memberProvenance, qualifiedSessionMember, pinnedCallerDeclares } from './canvas-member.ts'
-import { decodeSessionLog, extractTranscript, TRANSCRIPT_MAX_FILE_BYTES } from './session-transcript.ts'
+import { readTranscriptTail, TRANSCRIPT_MAX_FILE_BYTES } from './session-transcript.ts'
 import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
 import { fileURLToPath } from 'node:url'
 import { JoinedSessions } from './joined-store.ts'
 import { ExposureStore } from './exposure-store.ts'
-import { applyOwnerSettings, loadSeatNames, type OwnerSettings } from './owner-settings.ts'
-import { CLI_HANDLE_RE, CliDepositStore, remoteCliTarget } from './cli-deposit.ts'
+import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
+import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
+import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
+import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
-import { createDirectForward, ForwardBirths } from './direct-forward.ts'
+import { createDirectForward, ForwardBirths, receiptBypassLimitsFrom } from './direct-forward.ts'
 import { TeamMembershipStore } from './team-store.ts'
 import { PeerStore } from './peer-store.ts'
 import { SelfReferralFilter } from './self-suppress.ts'
@@ -60,6 +62,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
 import { SuperagentHost } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { ReconciliationReminders, type ReminderAgent } from './reconciliation-reminders.ts'
 import { ReconciliationInbox } from './reconciliation-inbox.ts'
@@ -149,29 +152,39 @@ import { createNodeBinder, NodeBindings } from './node-bind.ts'
 import { NodeTasks, settledReminder } from './node-tasks.ts'
 import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
-import { registerBuilderIssueTools, registerBuilderTools } from './superagent/host/builder-tools.ts'
+import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
+import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
+import { registerBuilderFace } from './faces/builder.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
-import { browserOwnerProof, touchesRules } from './superagent/host/owner-proof.ts'
-import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
+import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
+import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
 import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
 import { registerTaskRead } from './tools/task-read.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
+import { registerUserSessionFaces } from './faces/user-sessions.ts'
+import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { registerFileFaces } from './faces/files.ts'
+import { registerNetDoctorFaces } from './faces/net-doctor.ts'
+import { effectiveNetView, localFindings, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { registerSuperagentFaces } from './faces/superagent.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
 import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
 import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
+import { registerNodeOpsFace } from './faces/node-ops.ts'
+import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
+import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
-import { createFileTools } from './tools/files.ts'
+import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
 import { BLOB_FILE_MAX, BlobStore, formatFileRef } from './blob-store.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
@@ -261,8 +274,33 @@ export function directDeliveryExposure(
   return { nonLoopbackPeers, warning }
 }
 
-export function apply(ctx: Context, config: Config): void {
+/** The shortest node-card lifetime `apply()` accepts: the card is re-signed every TTL/4, so this keeps that at 25ms or more. */
+export const CARD_TTL_MIN_MS = 100
+/** The longest delay a Node timer keeps: 2^31 - 1 ms. A longer one is cut to 1 ms (TimeoutOverflowWarning). */
+export const TIMER_MAX_DELAY_MS = 2_147_483_647
+/**
+ * The longest node-card lifetime `apply()` accepts. The card is re-signed every Math.floor(TTL / 4) ms, which must stay
+ * within TIMER_MAX_DELAY_MS: floor(TTL / 4) <= 2^31 - 1 exactly when TTL <= 4 * (2^31 - 1) + 3 = 8_589_934_591 ms
+ * (about 99.4 days). One millisecond more and the re-sign timer runs every millisecond.
+ */
+export const CARD_TTL_MAX_MS = 4 * TIMER_MAX_DELAY_MS + 3
+
+export function apply(ctx: Context, bootConfig: Config): void {
   const logger = ctx.logger('a2a')
+  // #838 H: peers / originClaimUrl / originClaimAudiences / originClaimByPeer are read through one live snapshot that the
+  // home-layer writer swaps after a write (src/live-net-config.ts); every read below goes through `config`, never `bootConfig`.
+  const liveNet = createLiveNetConfig(bootConfig)
+  const config = liveNet.config
+  // The node card's lifetime (#835 review): it sets the signed card's expiresAt and the TTL/4 re-sign timer. A missing,
+  // non-finite, zero or tiny value would sign a NaN or already-expired card and re-sign every millisecond, so refuse to
+  // start instead of guessing a lifetime for a signed card.
+  if (!Number.isSafeInteger(config.cardTtlMs) || config.cardTtlMs < CARD_TTL_MIN_MS) {
+    throw new Error(`a2a: cardTtlMs must be a whole number of milliseconds, at least ${String(CARD_TTL_MIN_MS)} (got ${String(config.cardTtlMs)}); refusing to sign node cards with an invalid lifetime`)
+  }
+  // Owner decision card 2026-11-23 (#839 review, note 2): too long a lifetime is refused at the same place, never shortened.
+  if (config.cardTtlMs > CARD_TTL_MAX_MS) {
+    throw new Error(`a2a: cardTtlMs must be a whole number of milliseconds, at most ${String(CARD_TTL_MAX_MS)} (got ${String(config.cardTtlMs)}): the card is re-signed every TTL/4, and a longer interval overflows the timer into a re-sign every millisecond; refusing to sign node cards with an invalid lifetime`)
+  }
   // Plugin-owned agent skill (obelisk pattern): the packaged SKILL.md rides
   // the standard DSH skill catalog through ctx.skills; uninstall is implicit
   // — the registration disposer unwinds with the fiber, so the skill lives
@@ -298,7 +336,7 @@ export function apply(ctx: Context, config: Config): void {
   // be discovered from a ledger full of unexplained steering.
   const teamWarning = originClaimTeamWarning(config.team)
   if (teamWarning !== undefined) logger.warn(teamWarning)
-  const originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
+  let originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
   for (const row of originClaimByPeer.ignored) logger.warn(originClaimByPeerWarning(row))
   const exposure = directDeliveryExposure(config.peers, config.apiKey)
   if (exposure.warning !== undefined) logger.warn(exposure.warning)
@@ -357,6 +395,36 @@ export function apply(ctx: Context, config: Config): void {
     const expected = linkKeyMap.get(originOf(claim.callerUrl))
     return expected !== undefined && secretEqual(presented, expected)
   }
+  /** #838 A: the address the web server bound, learned when the doctor face registers. */
+  let webBoundHost: '127.0.0.1' | '0.0.0.0' | undefined
+  /** #838 A: this host's own effective network view and offline checks; no peer call, no credential. */
+  function netDoctorReport(): Record<string, unknown> {
+    const patchPath = join(home, 'cordis.patch.yml')
+    const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
+    const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
+    return { ...view, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }) }
+  }
+  /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
+  async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {
+    const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
+    const body = '{}'
+    const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
+    try {
+      const response = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(5_000) })
+      if (response.status === 200) return { status: 'ok', peer, answer: JSON.parse(await response.text()) as unknown }
+      if (response.status === 429) return { status: 'rate-limited', peer }
+      return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
+    } catch (error) { return { status: 'unreachable', peer, error: error instanceof Error ? error.message : String(error) } }
+  }
+  /** #838 A: the peer key gate without any request: the apiKey, or the link key of the declared caller origin. */
+  function peerKeyPrecheck(req: IncomingMessage): boolean {
+    if (config.apiKey === '') return true
+    const presented = String(req.headers['x-api-key'] ?? '')
+    if (secretEqual(presented, config.apiKey)) return true
+    if (!isLinkKey(presented, linkKeyMap, secretEqual)) return false
+    const expected = linkKeyMap.get(originOf(String(req.headers['x-a2a-caller-url'] ?? '')))
+    return expected !== undefined && secretEqual(presented, expected)
+  }
   /**
    * The headers of one signed peer read (the remote session-log proxy): the OriginClaim for `url` (origin and
    * path, no query) and the key for that target — its link key, else this host's apiKey (review of #318 R2).
@@ -364,6 +432,12 @@ export function apply(ctx: Context, config: Config): void {
   function peerRequestHeaders(url: string, method: string): Record<string, string> {
     const key = outboundKeyFor(url, linkKeyMap, config.apiKey)
     return { ...originClaimHeaders({ url, method }), ...(key !== '' ? { 'X-API-Key': key } : {}) }
+  }
+
+  /** A browser page of another site, by the browser's own Sec-Fetch-Site; non-browser clients send none. */
+  function isCrossSite(req: IncomingMessage): boolean {
+    const site = req.headers['sec-fetch-site']
+    return typeof site === 'string' && site !== 'same-origin' && site !== 'none'
   }
 
   /**
@@ -382,8 +456,7 @@ export function apply(ctx: Context, config: Config): void {
     // socket is trusted (the local GUI and operator CLIs); a cross-site
     // page is still rejected even on loopback binds. Off-host control
     // callers must present apiKey.
-    const site = req.headers['sec-fetch-site']
-    if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return false
+    if (isCrossSite(req)) return false
     // A reverse proxy or tunnel on this host (Caddy, nginx, a tunnel agent) reaches us over loopback for EVERY
     // remote client: a forwarding header says the real caller is elsewhere, so loopback trust does not apply —
     // otherwise the workbench shell would hand the apiKey to anyone on the internet. Forging one only denies trust.
@@ -403,11 +476,11 @@ export function apply(ctx: Context, config: Config): void {
    * @returns whether the request is the host's authenticated browser owner.
    */
   function controlTrustedBrowserOwner(req: IncomingMessage): boolean {
-    const site = req.headers['sec-fetch-site']
-    if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') return false
+    if (isCrossSite(req)) return false
     let connection: unknown
     try { connection = ctx.get('connection') } catch { return false }
-    return browserOwnerProof(connection, req).ok
+    // A delegate token never stands in for the control key: only a real browser login opens the route without it.
+    return browserOwnerProof(connection, req, { delegate: false }).ok
   }
 
   /**
@@ -434,14 +507,15 @@ export function apply(ctx: Context, config: Config): void {
 
   /**
    * Answer an unauthorized control request: 401 names the missing key,
-   * 403 names the untrusted origin.
+   * 403 names the untrusted origin. A cross-site browser page is an origin
+   * refusal on a keyed host too (#1024): no key would be asked of it.
    * @param req - the inbound request.
    * @param res - the response.
    */
   function rejectControl(req: IncomingMessage, res: ServerResponse): void {
-    void req
-    const code = config.apiKey !== '' ? 401 : 403
-    const payload = JSON.stringify({ error: config.apiKey !== '' ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin' })
+    const missingKey = config.apiKey !== '' && !isCrossSite(req)
+    const code = missingKey ? 401 : 403
+    const payload = JSON.stringify({ error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin' })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)
   }
@@ -453,7 +527,13 @@ export function apply(ctx: Context, config: Config): void {
    */
   function controlRoute(handler: (req: IncomingMessage, res: ServerResponse) => void): (req: IncomingMessage, res: ServerResponse) => void {
     return (req: IncomingMessage, res: ServerResponse): void => {
-      if (!controlAuthorized(req)) {
+      const scoped = scopedOwnerControl(req)
+      if (scoped === false) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(scopeRefusal))
+        return
+      }
+      if (scoped !== true && !controlAuthorized(req)) {
         rejectControl(req, res)
         return
       }
@@ -585,6 +665,9 @@ export function apply(ctx: Context, config: Config): void {
   // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
   const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
   if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
+  // The control API's user scope: tokens the owner issued with `a2a-net user issue` stand in for the browser owner.
+  const ownerDelegates = new OwnerDelegates(join(home, 'a2a', 'owner-delegates.json'), join(home, 'a2a', 'owner-delegates-audit.jsonl'))
+  configureOwnerDelegates(ownerDelegates)
   const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))
   // Node identity (docs/design/node-identity.md, N1): human-named nodes and their prompt versions.
   const nodeStore = new NodeStore(join(home, 'a2a'))
@@ -631,6 +714,8 @@ export function apply(ctx: Context, config: Config): void {
   const ownCanvasFingerprint = canvasOwnerFingerprint(encodePublicKey(createPublicKey(nodePrivateKey)))
   /** Our own card URL once the web server settles — the OriginClaim anchor. */
   let ownCardUrl = ''
+  /** The card URL the web server's own address gives, kept so clearing `originClaimUrl` falls back to it without a restart. */
+  let ownCardUrlDefault = ''
   /**
    * The OriginClaim envelope headers (gh#9+gh#10, src/origin-claim.ts): the
    * bound form names the target's origin, method and path; the unbound
@@ -758,7 +843,7 @@ export function apply(ctx: Context, config: Config): void {
   const taskLedger = new TaskLedger(join(home, 'a2a', 'tasks.json'), { staleTtlMs: config.taskStaleTtlMs, warn: message => logger.warn(message) })
   const enforceBlockers = taskLedger.settlementEnforceBlockers()
   const enforceRefused = config.settlementAuth === 'enforce' && enforceBlockers.length > 0 ? { reason: 'legacy forwarded canvas debts lack receiver facts', blockers: enforceBlockers } : undefined
-  if (enforceRefused !== undefined) { logger.error('settlementAuth enforce refused; running observe (#125/#275): %s', JSON.stringify(enforceRefused)); config = { ...config, settlementAuth: 'observe' } }
+  if (enforceRefused !== undefined) { logger.error('settlementAuth enforce refused; running observe (#125/#275): %s', JSON.stringify(enforceRefused)); Object.defineProperty(config, 'settlementAuth', { value: 'observe', enumerable: true, writable: true, configurable: true }) /* keep the live getters: never spread config */ }
   // Unjoined-node reporting ingress (design: docs/design/unjoined-report-ingress.md):
   // a one-way signal channel for sessions with no network membership — a
   // fallen-off or never-joined session reports "I exist / I have a task"
@@ -818,6 +903,15 @@ export function apply(ctx: Context, config: Config): void {
     if (receipt !== null) await forwardingBirths.wait(receipt.taskId)
   }
   function settleAndAnnounce(message: string, settler?: Settler): SettlementRefusal | undefined {
+    return settleWithVerdict(message, settler).refusal
+  }
+
+  /**
+   * #881 v2 B2: settle a receipt and say what the ledger did with it, as a positive verdict a mailbox row can carry:
+   * `settled` only when this receipt resolved an owed row, `held` only when an interim one marked it. Silence is never
+   * a verdict: a receipt that settled nothing it may (another identity's row, a task not owed here, an echo) is `none`.
+   */
+  function settleWithVerdict(message: string, settler?: Settler): ReceiptSettlement & { readonly refusal?: SettlementRefusal } {
     const parsedForJudge = parseReceipt(message)
     const judge = settlementJudgeFor(settler, parsedForJudge)
     // W7 slice-2 hook 3: a receipt that correlates an id THIS node's
@@ -837,11 +931,13 @@ export function apply(ctx: Context, config: Config): void {
     // p1-mailbox-owes (S33, a): a row owed by a CLI identity on this host (the inbound row an owing deposit keeps, or a
     // same-host caller's local row) is answered by that identity alone — keyed on the row, so it holds after the deposit
     // lapses too. A receipt header from anyone else names it without touching it: no settlement, no echo, no outcome.
-    if (owedRow !== undefined && (owedRow.direction === 'inbound' || owedRow.peer === 'local') && CLI_HANDLE_RE.test(owedRow.team) && settler?.caller !== owedRow.team) return undefined
+    if (owedRow !== undefined && (owedRow.direction === 'inbound' || owedRow.peer === 'local') && CLI_HANDLE_RE.test(owedRow.team) && settler?.caller !== owedRow.team) return { settlement: 'none', reason: 'not-payer' }
     const owedByHeader = owedRow !== undefined
     // #139 (design §4.4): an enforce refusal of the row the header names is
     // told to the sender on the wire response, not only in /state.
-    const headerVerdict = judge?.enforce === true && owedRow !== undefined ? judge.check(owedRow, false) : undefined
+    // #884 review B1: the judge's word on the owed row, in every mode (the ledger records it, but only enforce acts on it).
+    const rowVerdict = judge !== undefined && owedRow !== undefined ? judge.check(owedRow, false) : undefined
+    const headerVerdict = judge?.enforce === true ? rowVerdict : undefined
     // Capture authority while the owed row is still present; successful resolve archives it.
     const outcomeAllowed = judge?.enforce !== true || (owedRow !== undefined && headerVerdict?.ok === true)
     const resolved = taskLedger.resolveFromMessage(message, judge)
@@ -849,7 +945,11 @@ export function apply(ctx: Context, config: Config): void {
     // settlement seam is not told (its consumers treat a resolution as the end of the task).
     if (holdsRow(parsed?.envelope)) {
       if (resolved?.acknowledged === true) logger.info(`a2a: task ${resolved.taskId} ${parsed?.envelope?.disposition === 'attention' ? 'has a question from' : 'acknowledged by'} its target; it stays owed until the result`)
-      return undefined
+      // #884 review B1: an interim receipt is held only for a row owed here, by a settler the judge accepts. An off-chain
+      // one is refused under enforce (and the sender is told), and under observe marks the row but is no verdict.
+      if (owedRow === undefined) return { settlement: 'none', reason: 'not-owed' }
+      if (rowVerdict !== undefined && !rowVerdict.ok) return judge!.enforce ? { settlement: 'refused', reason: rowVerdict.reason, refusal: { status: 'refused', reason: rowVerdict.reason, task_id: parsed!.taskId } } : { settlement: 'none', reason: rowVerdict.reason }
+      return resolved?.acknowledged === true ? { settlement: 'held' } : { settlement: 'none', reason: 'not-resolved' }
     }
     if(resolved!==undefined)pruneReceiptWaiters()
     if (parsed !== null && parsed.taskId !== '') {
@@ -863,7 +963,7 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     if (resolved === undefined && owedByHeader) {
-      return headerVerdict !== undefined && !headerVerdict.ok ? { status: 'refused', reason: headerVerdict.reason, task_id: parsed!.taskId } : undefined
+      return headerVerdict !== undefined && !headerVerdict.ok ? { settlement: 'refused', reason: headerVerdict.reason, refusal: { status: 'refused', reason: headerVerdict.reason, task_id: parsed!.taskId } } : { settlement: 'none', reason: 'not-resolved' }
     }
     if (resolved === undefined) {
       // F5 (settlement integrity): the formal envelope missed — an inbound
@@ -878,14 +978,29 @@ export function apply(ctx: Context, config: Config): void {
         pruneReceiptWaiters()
         logger.info(`a2a: ${String(echoed.length)} pending task(s) settled by content echo (${echoed.join(', ')})`)
       }
-      return undefined
+      // An echo settles weakly and a receipt for a task not owed here settles nothing: neither is a verdict on this receipt.
+      return { settlement: 'none', reason: 'not-owed' }
     }
     try {
       ctx.emit('a2a/receipt-resolved', resolved)
     } catch (error) {
       logger.warn(`a2a: receipt-resolved listener rejected: ${String(error)}`)
     }
-    return undefined
+    // #884 review B2: resolved without an owed row means a late answer to a row already archived (abandoned, cancelled, or
+    // settled by another receipt): it settled nothing, so it is never a positive verdict. A dead-lettered row is still owed
+    // (the sweep only flips its status): its revival is `late` too, and is judged like any owed row below (#884 review B3).
+    if (!owedByHeader) {
+      const ended = taskLedger.archive().find(r => r.taskId === resolved.taskId)?.endedBy
+      return ended === 'cancelled' || ended === 'abandoned' ? { settlement: 'refused', reason: 'task-ended' } : { settlement: 'none', reason: ended === 'receipt' ? 'already-settled' : 'not-owed' }
+    }
+    // Under observe the ledger still settles an off-chain settler's receipt (and records it as would-refuse): that is not a
+    // positive verdict the team may take as an answer.
+    return offChainSettled(resolved.taskId) ? { settlement: 'none', reason: 'settler-off-chain' } : { settlement: 'settled' }
+  }
+
+  /** #881 v2 B2: whether the row a receipt just settled was settled by an off-chain settler (recorded by the judge). */
+  function offChainSettled(taskId: string): boolean {
+    return taskLedger.archive().find(r => r.taskId === taskId)?.settledBy?.chain_role === 'off-chain'
   }
 
   /**
@@ -939,7 +1054,7 @@ export function apply(ctx: Context, config: Config): void {
   const sidebarSends = new SidebarSends(join(home, 'a2a', 'sidebar-sends.json'))
   const refuseIfFlooded = createFloodGuard(idempotencyStore, recordActivity)
   const ownTask = (taskId: string): boolean => taskLedger.list().some(r => r.taskId === taskId) || taskLedger.archive().some(r => r.taskId === taskId)
-  const refuseIfQueueFull = createQueueGuard(() => taskLedger.list(), () => config.targetQueueCap, ownTask, idempotencyStore, recordActivity, id=>reminderView(taskLedger.reminderState(id)),()=>taskLedger.receiptCapacityAvailable())
+  const refuseIfQueueFull = createQueueGuard(() => taskLedger.list(), () => config.targetQueueCap, ownTask, idempotencyStore, recordActivity, id=>reminderView(taskLedger.reminderState(id)),()=>taskLedger.receiptCapacityAvailable(),()=>taskLedger.receiptCapacityRefusal('no new work delivered; retained results require reconciliation'))
 
   // Unmasked-identity suppression: gossip mirrors peer lists back and forth,
   // so a URL whose fetch just proved it serves this node — or an already
@@ -1974,7 +2089,8 @@ export function apply(ctx: Context, config: Config): void {
       const bound = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
       const urlOverride = config.originClaimUrl ?? ''
       const reachHost = urlOverride !== '' ? '' : bound === '0.0.0.0' && lanIp !== '' ? lanIp : '127.0.0.1'
-      ownCardUrl = urlOverride !== '' ? urlOverride : `http://${reachHost}:${String((webServer as { port: number }).port)}`
+      ownCardUrlDefault = `http://${reachHost !== '' ? reachHost : '127.0.0.1'}:${String((webServer as { port: number }).port)}`
+      ownCardUrl = urlOverride !== '' ? urlOverride : ownCardUrlDefault
       const cardCore = (): CardCore => ({
         name: config.agentName,
         session,
@@ -2107,7 +2223,7 @@ export function apply(ctx: Context, config: Config): void {
             // gh#152: members are read through the local tiers' lens — one of
             // this host's own handles resolves to the session it names, and
             // the two stored shapes of one session publish as ONE handle.
-            ...(named ? { canvasOrg: canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: [...new Set(canvasLocalMembersOf(name))].map(id => sessionNodes.has(id) || joinedSessions.has(id) ? `${config.team}/${id8(id)}` : id) , ...((team => team?.a2aAddress !== undefined ? { superagentTeam: true as const, identity: team.a2aAddress } : {})(superagentTeams?.all().find(team => team.a2aAddress !== undefined && team.settings.canvas === name))), ...(canvasStore.isRoot(name) ? { root: true as const } : {}), ...((admits => admits.length > 0 ? { admits } : {})(superagentTeams?.all().find(team => team.a2aAddress !== undefined && team.settings.canvas === name)?.admittedRoots() ?? [])) })) } : {}),
+            ...(named ? { canvasOrg: canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), ...(canvasStore.labelOf(name) !== undefined ? { label: canvasStore.labelOf(name) } : {}), members: [...new Set(canvasLocalMembersOf(name))].map(id => sessionNodes.has(id) || joinedSessions.has(id) ? `${config.team}/${id8(id)}` : id) , ...((team => team?.a2aAddress !== undefined ? { superagentTeam: true as const, identity: team.a2aAddress } : {})(superagentTeams?.all().find(team => team.a2aAddress !== undefined && team.settings.canvas === name))), ...(canvasStore.isRoot(name) ? { root: true as const } : {}), ...((admits => admits.length > 0 ? { admits } : {})(superagentTeams?.all().find(team => team.a2aAddress !== undefined && team.settings.canvas === name)?.admittedRoots() ?? [])) })) } : {}),
             ...(named && lanIp !== '' ? { lanIp } : {}),
             ...(PLUGIN_VERSION !== '' ? { version: PLUGIN_VERSION } : {}),
             description: `A2A node exposing team ${config.team}${named ? '' : ' (minimal card — OriginClaim envelope required for the full card: X-A2A-Caller/-Url/-Ts/-Sig signed with your card key)'}`,
@@ -2167,6 +2283,10 @@ export function apply(ctx: Context, config: Config): void {
     warn:code=>logger.warn('a2a: sourced followup (%s); check ledger persistence and original task',code),
   })
   const followupRelay = (agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=true): 'inserted'|void => followupDelivery.deliver(agent,text,sender,localFrom,taskId,callerKey,taskExpected)
+  function peerDeliveryStatus(id: string, message: PeerMessage, binding: string): 'queued' | 'unknown' {
+    const delivery = taskLedger.deliveryFor(peerDeliveryId(message, binding))
+    return delivery?.sessionId === id && delivery.callerKey === binding && (delivery.state === 'enqueued' || delivery.state === 'claimed') ? 'queued' : 'unknown'
+  }
   // superagent design v4, PR-B: superagent's domain engine in this host (on by default, idle until a team is bound). The router gets
   // candidate cards in its own session (host relay, not A2A) and decides only through the superagent_* tools.
   let staffing: StaffingExecutor | undefined
@@ -2174,15 +2294,45 @@ export function apply(ctx: Context, config: Config): void {
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger,
     deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
+    peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
+    peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
+    // Both roots use this host's filesystem. Remote members have no shared-files authority.
+    peerSharedFiles: (sender, recipient) => sessionNodes.has(sender) && sessionNodes.has(recipient),
+    deliverPeerMessage: (id, message, binding) => {
+      const agent = sessionNodes.get(id)
+      if (agent === undefined || typeof agent.followup !== 'function') return 'refused'
+      const task = peerDeliveryId(message, binding)
+      try { followupRelay(agent, peerMessageText(message), message.sender, undefined, task, binding, false) }
+      catch { /* The queue may already have accepted the stable message. */ }
+      return peerDeliveryStatus(id, message, binding)
+    },
+    peerDeliveryStatus,
     interval: (fn, ms) => ctx.timer.interval(fn, ms),
     // The team's A2A address (PR-B2b) is a CLI identity the a2a-net CLI runs against this very host.
     homeUrl: () => superagentHomeUrl,
     // T5-B: the idle sweep reads the same host's prompt-template self-check log, and only while that check is on.
     selfChecksOf: sessionId => readSelfChecks(ctx.get('promptTemplates' as never), sessionId),
+    // #902 S3: whether a local session is in a turn now, for trigger and idle releases.
+    sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return undefined; try { return agent.status === 'running' } catch { return undefined } },
     // T5-A: dsh-prompt-templates' cast, reached through this plugin's own context so the plugin recognizes the caller.
+    // #902 review (#910 B1): the plugin's declared cast capabilities (#89+); an older plugin declares none.
+    castCapabilities: () => {
+      const svc = ctx.get('promptTemplates' as never) as { castCapabilities?: () => { modes: readonly string[]; origin: boolean; confirmedDelivery: boolean } } | undefined
+      try { return typeof svc?.castCapabilities === 'function' ? svc.castCapabilities() : undefined } catch { return undefined }
+    },
     castCard: input => {
-      const svc = ctx.get('promptTemplates' as never) as { cast?: (i: typeof input) => { ok: boolean; code?: string; error?: string; queued?: number } } | undefined
+      const svc = ctx.get('promptTemplates' as never) as { cast?: (i: typeof input) => { ok: boolean; code?: string; error?: string; queued?: number; id?: string } } | undefined
       return typeof svc?.cast === 'function' ? svc.cast(input) : undefined
+    },
+    // #902 S2: the same plugin's author-session cards (write and delete), only when the service has them.
+    cardDrafts: () => {
+      const svc = ctx.get('promptTemplates' as never) as { draftCard?: (i: object) => { ok: boolean }; draftDelete?: (i: object) => { ok: boolean }; templates?: (session: string) => Array<{ id: string }> } | undefined
+      return typeof svc?.draftCard === 'function' && typeof svc.draftDelete === 'function' ? { draft: i => svc.draftCard!(i), remove: i => svc.draftDelete!(i), has: (author, id) => { try { return typeof svc.templates === 'function' && svc.templates(author).some(t => t.id === id) } catch { return true } } } : undefined
+    },
+    // #902 S1: the durable cast queue of the same plugin (0.23.1+): list and withdraw, only when the service has them.
+    castQueue: () => {
+      const svc = ctx.get('promptTemplates' as never) as { castQueue?: (f: object) => { ok: boolean; items?: unknown[] }; castWithdraw?: (i: object) => { ok: boolean; withdrawn?: boolean } } | undefined
+      return typeof svc?.castQueue === 'function' && typeof svc.castWithdraw === 'function' ? { list: f => svc.castQueue!(f), withdraw: i => svc.castWithdraw!(i) } : undefined
     },
     claimAudience: () => (ownCardUrl !== '' ? originOf(ownCardUrl) : undefined),
     apiKey: () => config.apiKey,
@@ -2212,6 +2362,7 @@ export function apply(ctx: Context, config: Config): void {
       cliDeposits.mail(handle, 'superagent', text, undefined, { taskId: ticketId, ...(run !== undefined ? { contextId: run } : {}) })
       return true
     },
+    canvasLabel: name => canvasStore.labelOf(name),
     canvasTeam: name => {
       if (!canvasStore.hasTeam(name)) return undefined
       const ownKey = encodePublicKey(createPublicKey(nodePrivateKey))
@@ -2245,6 +2396,30 @@ export function apply(ctx: Context, config: Config): void {
     selectModel: (sessionId, pick) => selectSessionModel(sessionNodes.has(sessionId), ctx.get('sessionController' as never), sessionId, pick),
     staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) void staffing?.cardDecided(changeId, ref, confirmed) },
     mcpToolsChanged: () => teamMcpTools?.refresh(),
+    registeredTools: () => {
+      const registry = ctx.get('tools') as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+      if (registry?.schemas === undefined) return undefined
+      const names = new Set<string>()
+      try { for (const s of registry.schemas()) names.add(s.name) } catch { /* ignore */ }
+      for (const agent of sessionNodes.values()) {
+        try {
+          const t = (agent as unknown as RoleAgent).ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+          const scope = scopeKeyOf((agent as unknown as RoleAgent).ctx)
+          if (t?.schemas !== undefined && scope !== undefined) for (const s of t.schemas(scope)) names.add(s.name)
+        } catch { /* ignore */ }
+      }
+      return [...names]
+    },
+    sessionTools: id => {
+      const agent = sessionNodes.get(id) as unknown as RoleAgent | undefined
+      if (agent === undefined) return undefined
+      try {
+        const t = agent.ctx?.tools as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
+        const scope = scopeKeyOf(agent.ctx)
+        if (t?.schemas === undefined || scope === undefined) return undefined
+        return t.schemas(scope).map(s => s.name)
+      } catch { return undefined }
+    },
     // Seat tokens for the market's MCP: the node key signs the exchange; the root is the origin this host publishes its card on.
     seatSigner: { root: () => originOf(ownCardUrl), host: () => ownCanvasFingerprint, sign: text => edSign(undefined, Buffer.from(text, 'utf8'), nodePrivateKey).toString('base64') },
     bootSettled: () => bootPrewarm.settled(),
@@ -2255,8 +2430,28 @@ export function apply(ctx: Context, config: Config): void {
     },
     // Decision cards C8: a proposer's files go on the file channel, granted to its team's canvas, as a2a_file_send stages them.
     stageFiles: (id, paths, canvas) => stageCardFiles({ blobStore, from: originOf(ownCardUrl), cwd: (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd, team: `${config.team}/canvas/${canvas}`, by: id }, paths),
+    // #952: an approved outbound card grants its held files to the other team's address (the file channel's own grant), and a declined one revokes them.
+    grantFiles: (id, files, canvas, to) => {
+      const held = `${config.team}/canvas/${canvas}`
+      const staged: string[] = []
+      for (const file of files) {
+        const grant = blobStore.list().find(row => row.sha256 === file.sha256 && row.by === id && row.to === held)
+        const bytes = grant === undefined ? undefined : blobStore.read(grant)
+        if (bytes === undefined) { for (const sha of staged) blobStore.revoke(sha, to, id); return { ok: false, error: `${file.name} is no longer held on the file channel (grants last 24h); ask again` } }
+        const out = blobStore.stage(bytes, { name: file.name, to, by: id })
+        if (!out.ok) { for (const sha of staged) blobStore.revoke(sha, to, id); return { ok: false, error: `${file.name}: ${out.error}` } }
+        staged.push(out.sha256)
+      }
+      return { ok: true }
+    },
+    revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
-    teamSend: args => teamCanvasSend(args),
+    teamSend: teamCanvasSend,
+    // #888 D3: a file input must still be on the file channel when the owner decides.
+    blobExists: sha256 => blobStore.list().some(grant => grant.sha256 === sha256),
+    // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
+    restrict: id => nodeTaint.markRestricted(id),
+    restricted: id => nodeTaint.isRestricted(id),
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
@@ -2278,11 +2473,17 @@ export function apply(ctx: Context, config: Config): void {
   // Staffing changes (S1a): the host's executor, through the canvas and team routes' own checks.
   // T5-B (dispatcher's PT-4 addition 1): whether a session holds an open a2a ticket, for dsh-prompt-templates' wrap-up
   // self-check. Read-only; undefined (unknown) when this host runs no superagent team.
+  ctx.provide('a2aDeliverables' as never, {
+    list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
+    forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
+    score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+  } as never)
   ctx.provide('a2aTickets' as never, {
     hasOpenTicket: (sessionId: string): boolean | undefined => holdsOpenTicket(superagentTeams?.all(), sessionId),
   } as never)
   if (superagentTeams !== undefined) staffing = createStaffing({ path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
-    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: id => canvasMemberForWrite(id),
+    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); teamMemberships.dropSession(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
+    sessionTitles: { read: id => { const agent = liveRoots.get(id); if (agent === undefined) return { live: false }; const title = ctx.get('sessionTitle')?.get(agent.session)?.title; return title !== undefined ? { live: true, title } : { live: true } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
     teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name), logger })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
@@ -2290,12 +2491,15 @@ export function apply(ctx: Context, config: Config): void {
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined && sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
+    haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
+    peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     logger,
   })
   function syncRoleTools(): void { for (const agent of liveRootAgents(ctx.get('agents'))) superagentRoleTools.sync(agent as unknown as RoleAgent) }
   let superagentHomeUrl: string | undefined
   if (superagentHost !== undefined) {
     whenWebServerSettled(webServer => { superagentHomeUrl = `http://127.0.0.1:${String((webServer as { port: number }).port)}` })
+    exportYglBin() // #900: the host's own ygl-trees runs (db init, --version) use this node directly on Windows
     ctx.effect(() => {
       void ensureTeamYglHome({ logger })
       // Design Y1d (#739 review R1): the engines start at boot, as before #739 (a late start's recovery restarted assignments
@@ -2307,10 +2511,16 @@ export function apply(ctx: Context, config: Config): void {
     }, 'a2a: superagent engine passes')
     registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
     // superagent-builder BS1: the team builder's inventory and rule templates (read-only).
-    registerBuilderTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, () => ({
+    const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
+    const builderInventory = (): InventoryInput => ({
       teams: superagentTeams!.all().map(team => ({ ref: (id => id === '' ? 'primary' : id ?? '?')(superagentTeams!.idOf(team)), settings: team.settings, revisions: team.ruleChanges.view().revisions, seatOf: (session: string) => team.named.seatIdOf(session), children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [] })),
       sessions: joinedSessions.list().filter(id => sessionNodes.has(id)), nameOf: id => { const agent = sessionNodes.get(id); return agent === undefined ? id : nodeMetadataOf(agent).name }, presetOf: sessionPresetOf, staffing: staffing?.list() ?? [],
-    }), { staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+    })
+    // #903 S1: the owner's user scope reads the same inventory and lists the builder sessions (read-only).
+    // #906 review B2: builders that are not loaded right now come from the host's own notes of what it saw loaded.
+    const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json'))
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } } }))
+    registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       teamRules: ref => { const team = superagentTeams!.get(ref === 'primary' ? '' : ref); return team === undefined || (ref === '' ) ? undefined : { ...(team.settings.canvas !== undefined ? { canvas: team.settings.canvas } : {}), rules: team.settings.rules, dispatch: team.settings.dispatch } } })
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
     registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
@@ -2321,7 +2531,7 @@ export function apply(ctx: Context, config: Config): void {
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1).
-    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') superagentTeams!.ofSession(String(payload.agent.id))?.memberIdle(String(payload.agent.id)) })
+    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); team?.memberIdle(id); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
     // A failed turn is retried or fails the ticket for a person (upstream); without this it read as still working.
     ctx.on('agent/error', ({ agent, error }) => { superagentTeams!.ofSession(String(agent.id))?.memberFailed(String(agent.id), error) })
     // PR-F: an Input counts as read once the member's session takes the message carrying it into its history.
@@ -2404,7 +2614,7 @@ export function apply(ctx: Context, config: Config): void {
     return seen !== undefined && seen.expiresAt > Date.now() && seen.capabilities[name] === true
   }
 
-  async function teamCanvasSend(args: readonly string[]): Promise<string | undefined> {
+  async function teamCanvasSend(args: readonly string[], mailbox?: string): Promise<string | undefined> {
     const verb = args[0]
     if (verb !== 'receipt' && verb !== 'route') return undefined
     const dash = args.indexOf('--')
@@ -2413,8 +2623,32 @@ export function apply(ctx: Context, config: Config): void {
     const fail = (code: number, error: string): never => { const e = new Error(error) as Error & { exitCode: number }; e.exitCode = code; throw e }
     if (verb === 'receipt') {
       const task = args[1] ?? '', to = flagOf('--to') ?? ''
-      const row = taskLedger.find(task)
-      if (row === undefined || teamMailboxOf(row.team) === undefined || to === '' || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)) return undefined
+      const pending = taskLedger.find(task)
+      const row = pending ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && entry.endedBy === 'receipt' && entry.auth?.carrier_key !== undefined)
+      const teamMailbox = row === undefined ? undefined : teamMailboxOf(row.team)
+      if (row === undefined || teamMailbox === undefined || to === '') return undefined
+      const remoteReturn = row.auth?.carrier_key !== undefined || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)
+      const auth = row.auth
+      let remoteHome: string | undefined
+      if (remoteReturn) {
+        // A claimed remote canvas return must never fall through to the uncorrelated CLI transport.
+        const home = auth?.carrier_url
+        const allowed = () => mailbox === teamMailbox && teamMailboxOf(row.team) === mailbox &&
+          auth !== undefined && auth.admission_rule === 'remote-ref-cli' && auth.ingress === 'wire' && auth.proof === 'origin-claim' &&
+          row.direction === 'inbound' && row.receiptExpected !== false && auth.target === row.team &&
+          auth.receipt_target === to && auth.caller === to && row.peer === 'local:' + to &&
+          CLI_HANDLE_RE.test(to) && home !== undefined && auth.claim?.origin === home && auth.carrier_key !== undefined &&
+          auth.caller_key !== undefined && cliDeposits.get(to) === undefined && canvasStore.cliHomeOf(to) === home &&
+          !config.isolated && recheckRemoteCliAuthorization(admissionRecords, auth).ok &&
+          resolutionPeers().some(url => originOf(url) === home)
+        if (!allowed() || home === undefined) return fail(1, 'original canvas receipt return is not authorized')
+        const [card, recipient] = await Promise.all([fetchPeerCard(home), client.fetchCard(home + '/a2a/cli/' + encodeURIComponent(to))])
+        if (card === undefined || card.publicKey !== auth?.carrier_key || recipient?.team !== to || recipient.publicKey !== auth.caller_key ||
+          !allowed() || taskLedger.find(task) !== pending) return fail(1, 'original canvas receipt return could not be verified')
+        cardCache.set(home, { at: Date.now(), card })
+        if (peerAdmissionLinkState(home).link !== 'linked') return fail(1, 'original canvas receipt return is no longer linked')
+        remoteHome = home
+      }
       // Review of #442: switches are read before `--` only — the text after it may be anything.
       const switches = dash >= 0 ? args.slice(0, dash) : args
       const acknowledged = switches.includes('--acknowledged'), attention = switches.includes('--attention')
@@ -2436,10 +2670,17 @@ export function apply(ctx: Context, config: Config): void {
       const receiptTask = receiptTaskId(task, fields.disposition, extras.fields.question, extras.fields.progress)
       if (receiptTask.length > 80) return fail(2, `receipt: its task id ${receiptTask} is longer than 80 characters`)
       try {
-        const out = await dispatchAnywhere(to, receipt, session, row.contextId, new AbortController().signal, true, receiptTask)
-        // This host's own inbound row (a requester on another host or a CLI here): the receipt it sent settles it.
-        // An acknowledgement or a question marks it instead (settleOwnInbound leaves such a row owed).
-        if (row.direction === 'inbound' && !acknowledged && !progress) settleOwnInbound(receipt, to, { caller: session, proof: 'in-process', ingress: 'local' })
+        const signal = new AbortController().signal
+        const out = remoteHome === undefined
+          ? await dispatchAnywhere(to, receipt, session, row.contextId, signal, true, receiptTask)
+          : await dispatchPeerCandidate(remoteHome, to, receipt, row.contextId, signal, session, true, receiptTask)
+        if (!out.ok) return fail(1, out.error)
+        if (remoteHome !== undefined && (out.settlementRefused === true || out[RECEIPT_CONFIRMED] !== true)) return fail(1, 'original canvas receipt settlement was not confirmed')
+        // An interim receipt marks the original task without ending it.
+        if (row.direction === 'inbound' && !acknowledged && !progress &&
+          !settleOwnInbound(receipt, to, { caller: session, proof: 'in-process', ingress: 'local' }) && remoteHome !== undefined) {
+          return fail(1, 'original canvas receipt local settlement could not be recorded')
+        }
         return JSON.stringify({ delivered: true, class: 'sent', task_id: receiptTask, team: to, ...(typeof (out as { context_id?: unknown }).context_id === 'string' ? { context_id: (out as { context_id: string }).context_id } : {}) })
       } catch (error) {
         const code = (error as { code?: unknown }).code
@@ -2829,11 +3070,8 @@ export function apply(ctx: Context, config: Config): void {
       return fail(result.code===-32002?'RECEIPT_PAYLOAD_CONFLICT':'RECEIPT_DELIVERY_REFUSED',false)
     },
     settle:record=>{
-      const row=taskLedger.find(record.taskId)
-      if(!row)return taskLedger.archive().some(r=>r.taskId===record.taskId&&r.endedBy==='receipt')
-      if(row.direction==='inbound')return settleOwnInbound(record.text,record.target,{caller:record.payer,proof:'in-process',ingress:'local'})&&taskLedger.find(record.taskId)===undefined
-      const judge=settlementJudgeFor({caller:record.payer,proof:'in-process',ingress:'local'},parseReceipt(record.text),true)
-      return taskLedger.resolveFromMessage(record.text,judge)!==undefined
+      // #881 v2 B2: a receipt returned into a local CLI mailbox was stored before this settlement; its row gets the verdict now.
+      return markReturnedReceipt(cliDeposits,record,settleOutboxReceipt(record),message=>{logger.warn(message)})
     },
     notify:record=>{logger.warn('a2a: receipt delivery blocked ref=%s; retained original return only',nudgeRef(record.taskId));requestReminderScan()},
     schedule:ms=>{
@@ -2843,6 +3081,26 @@ export function apply(ctx: Context, config: Config): void {
     warn:code=>logger.warn('a2a: receipt outbox %s',code),
   })
   ctx.effect(()=>{const timer=ctx.timer.interval(()=>{void receiptOutbox.scan()},REMINDER_SCAN_MS);queueMicrotask(()=>{void receiptOutbox.scan()});return ()=>{receiptOutbox.stop();timer();for(const stop of receiptTimers)stop();receiptTimers.clear();receiptValidationStamps.clear()}},'a2a: durable original receipt return')
+  /** The original-receipt return's settlement, with the verdict its local mailbox row carries (#881 v2 B2). */
+  function settleOutboxReceipt(record:ReceiptOutboxRecord):{ok:boolean;settlement:ReceiptSettlement} {
+    const parsed=parseReceipt(record.text),positive:ReceiptSettlement=holdsRow(parsed?.envelope)?{settlement:'held'}:{settlement:'settled'}
+    const row=taskLedger.find(record.taskId)
+    if(!row) {
+      const archived=taskLedger.archive().find(r=>r.taskId===record.taskId&&r.endedBy==='receipt')
+      if(archived===undefined)return {ok:false,settlement:{settlement:'none',reason:'not-owed'}}
+      return {ok:true,settlement:archivedBySameReceipt(archived,record.payer,parsed?.summary??'')?positive:{settlement:'none',reason:'already-settled'}}
+    }
+    if(row.direction==='inbound') {
+      const ok=settleOwnInbound(record.text,record.target,{caller:record.payer,proof:'in-process',ingress:'local'})&&taskLedger.find(record.taskId)===undefined
+      return {ok,settlement:ok?positive:{settlement:'none',reason:'not-resolved'}}
+    }
+    const judge=settlementJudgeFor({caller:record.payer,proof:'in-process',ingress:'local'},parsed,true)
+    // #884 review B1: an interim return is held only for a settler the judge accepts (an archived row cannot show it).
+    const check=judge?.check(row,false)
+    const ok=taskLedger.resolveFromMessage(record.text,judge)!==undefined
+    if(ok&&check!==undefined&&!check.ok)return {ok,settlement:{settlement:'none',reason:check.reason}}
+    return {ok,settlement:!ok?{settlement:'none',reason:'not-resolved'}:offChainSettled(record.taskId)?{settlement:'none',reason:'settler-off-chain'}:positive}
+  }
   async function deliverRetainedReceipt(record:ReceiptOutboxRecord):Promise<Record<string,JsonValue>> {
     try {
       const result=await receiptOutbox.send(record.taskId)
@@ -3108,6 +3366,25 @@ export function apply(ctx: Context, config: Config): void {
   }
   // #312: topology-only callbacks must never replace a full session/roster card cache entry.
   const signedDiscoveryPeers = new Map<string, { at: number; expiresAt: number; key: string; peers: readonly string[] }>()
+  // #838 H: the home-layer writer calls this after every successful a2a write. Tightening must bite at once: a removed
+  // peer, audience or per-peer claim URL loses the caches and derived state that would keep it alive; loosening needs none.
+  const stopHotNet = onHomeA2aWritten(home, overlay => {
+    const diff = liveNet.reload(overlay, message => logger.warn(message))
+    if (typeof overlay.teamScope === 'boolean') { ownerTeamScopeInfo = overlay.teamScope; ownerTeamScopeRouting = overlay.teamScope }
+    if (diff.changed.length === 0) return
+    if (diff.changed.includes('originClaimByPeer')) {
+      originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
+      for (const row of originClaimByPeer.ignored) logger.warn(originClaimByPeerWarning(row))
+    }
+    if (diff.changed.includes('peers')) {
+      peerStore.setSeeds(config.peers)
+      for (const url of diff.removedPeers) peerStore.drop(url)
+      forgetPeerEntries(diff.removedPeers, cardCache, signedDiscoveryPeers)
+    }
+    if (diff.changed.includes('originClaimUrl') && ownCardUrl !== '') ownCardUrl = config.originClaimUrl !== '' ? config.originClaimUrl : ownCardUrlDefault
+    logger.info(`a2a: network config hot-applied (${diff.changed.join(', ')})`)
+  })
+  ctx.effect(() => () => { stopHotNet() }, 'a2a: hot network config')
   async function verifyOriginClaim(req: IncomingMessage, options?: { readonly cli?: boolean; readonly rawBody?: Uint8Array }): Promise<OriginClaimVerdict> {
     const claim = await verifyOriginClaimOf(req, {
       cardCache,
@@ -3567,7 +3844,7 @@ export function apply(ctx: Context, config: Config): void {
     if (logPath === undefined) return { ok: false, error: 'no log artifact for this session' }
     const stat = statSync(logPath)
     if (stat.size > TRANSCRIPT_MAX_FILE_BYTES) return { ok: false, error: 'session log exceeds the size cap' }
-    const entries = extractTranscript(decodeSessionLog(readFileSync(logPath)), limit)
+    const entries = readTranscriptTail(readFileSync(logPath), { limit })
     return { ok: true, id, messages: entries.map(entry => ({ role: entry.role, text: entry.text, ...(entry.time !== undefined ? { time: entry.time } : {}) })) }
   }
 
@@ -3610,18 +3887,27 @@ export function apply(ctx: Context, config: Config): void {
       observeAuthorization,
       scanSessionLogList,
       readSessionLogTail,
+      // #881 v2: sessions that received an outbound result body are not served to peers.
+      restrictedSession: id => nodeTaint.isRestricted(id),
       taskLedger,
       receiptReplayAllowed:(message,caller,team,claim)=>{
-        const parsed=parseReceipt(message);if(!parsed||!claim.bound||claim.bodyBound!==true||!claimCovers(caller,claim.caller)||!isRootOriginUrl(claim.callerUrl))return false
-        const row=taskLedger.archive().find(r=>r.taskId===parsed.taskId)
-        if(!row||row.endedBy!=='receipt'||row.peerKey!==claim.card.publicKey)return false
-        const creditor=row.auth?.receipt_target??row.sender?.id
-        if(creditor!==team)return false
-        return judgeSettlement(row,{caller,proof:'origin-claim',claimKey:claim.card.publicKey,claimOrigin:originOf(claim.callerUrl),ingress:'wire'},{hostLabel:session,membersOf:()=>undefined,...(parsed.envelope?.onBehalfOf?{onBehalfOf:parsed.envelope.onBehalfOf}:{})}).ok
+        const parsed = parseReceipt(message)
+        if (!parsed || !claim.bound || claim.bodyBound !== true || !isRootOriginUrl(claim.callerUrl)) return false
+        const row = taskLedger.archive().find(entry => entry.taskId === parsed.taskId)
+        if (!row || row.endedBy !== 'receipt' || row.peerKey !== claim.card.publicKey) return false
+        const creditor = row.auth?.receipt_target ?? row.sender?.id
+        if (creditor !== team) return false
+        const onBehalfOf = parsed.envelope?.onBehalfOf
+        // A team canvas receipt carries the pinned process label rather than a zone-qualified session.
+        const forwardedCanvasHost = row.forwarded === true && row.sender?.kind === 'cli' && row.team.includes('/canvas/') &&
+          row.peerHost === caller && onBehalfOf === row.team && claim.cli !== true
+        if (!forwardedCanvasHost && !claimCovers(caller, claim.caller)) return false
+        return judgeSettlement(row, { caller, proof: 'origin-claim', claimKey: claim.card.publicKey, claimOrigin: originOf(claim.callerUrl), ingress: 'wire' },
+          { hostLabel: session, membersOf: () => undefined, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}) }).ok
       },
       refuseIfFlooded,
       refuseIfQueueFull,
-      settleAndAnnounce, waitForForwardBirth,
+      settleAndAnnounce, settleWithVerdict, waitForForwardBirth,
       touchWakeDemand: () => { lastWakeDemandAt = Date.now() },
       session,
       resolveAgentForTeam,
@@ -3767,6 +4053,14 @@ export function apply(ctx: Context, config: Config): void {
 
     // gh#77: the session-log faces (local transcript reader + remote-log proxy) live in src/faces/session-log.ts.
     registerSessionLogFaces(webServer, { ctx, config, controlRoute, scanSessionLogList, readSessionLogTail, peerStore, peerFetch, peerRequestHeaders, directoryPeerCandidates, memoizedCardFetch })
+    // #951 S1: owner operations on local sessions.
+    registerUserSessionFaces(webServer, { ctx, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: sessionNodes, joinedSessions, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
+    registerNetDoctorFaces(webServer, {
+      ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
+      boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
+      report: netDoctorReport, linkCheck: linkCheckPeer,
+    })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })
 
@@ -3852,6 +4146,9 @@ export function apply(ctx: Context, config: Config): void {
   // superagent's HTTP faces live in src/faces/superagent.ts (#570 line ratchet); registered after cardCache exists: whenWebServerSettled may run its callback at once.
   if (superagentHost !== undefined && superagentTeams !== undefined) whenWebServerSettled((webServer) => {
     registerSuperagentFaces(webServer, {
+      signPeerStatus: (team, member, query, status) => signPeerStatus(team, member, query, status, nodePrivateKey),
+      canvasLabel: name => canvasStore.labelOf(name),
+      ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json'),
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
       sessionNodes, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
@@ -3860,6 +4157,8 @@ export function apply(ctx: Context, config: Config): void {
     })
   })
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
+  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops') }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
+  whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every
   // record admission reads exists (the peer-org basis reads cardCache above).
@@ -4129,7 +4428,9 @@ export function apply(ctx: Context, config: Config): void {
 
 
   const infoTools = createInfoTools({
+    approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
+    peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
     ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, peerStore, taskLedger,
     inFlightRoutes, recentActivity, joinedSessions, sessionNodes, canvasStore,
     teamMemberships, exposureStore, idempotencyStore, cardCache,
@@ -4352,8 +4653,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
 
   actTools.registerRoute()
-  // #91 file channel F2: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
-  const fileTools = createFileTools({ ctx, config, blobStore, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders })
+  // #91 file channel F2 + #922 same-host local ref: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
+  const fileTools = createFileTools({ ctx, config, blobStore, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
   fileTools.registerFileSend()
   fileTools.registerFileFetch()
   fileTools.registerFileGrants()
@@ -4400,6 +4701,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     candidates: async (team, failures, caller) => { const fetch = memoizedCardFetch(); return { urls: await directoryPeerCandidates(fetch, team, failures, { id: caller, handle: caller }), card: fetch } },
     dispatch: (url, request, guard) => dispatchPeerCandidate(url, request.team, request.message, request.contextId, new AbortController().signal, request.caller, request.noWait, request.taskId, request.caller, guard),
     ledger: taskLedger, activity: (team, peer, ok) => recordActivity('fwd', team, peer, ok),
+    audit: (via, taskId, team, kind) => { logger.info(`a2a: allowed the ${kind} receipt of admitted task ${taskId.slice(0, 80)} to ${team} to skip team-scope (via=${via})`); recordActivity('fwd', team, `via=${via}:${kind}`, true) },
+    bypassRefused: (taskId, team, kind, reason) => { logger.warn(`a2a: the ${kind} receipt of admitted task ${taskId.slice(0, 80)} to ${team} is judged by team-scope: ${reason}`); recordActivity('fwd', team, `via=receipt-of-admitted:${kind}:over-limit`, false) },
+    receiptBypassLimits: () => receiptBypassLimitsFrom(config.receiptBypassProgressMax, config.receiptBypassProgressIntervalMs, config.receiptBypassAttentionMax),
   })
 
   /**
@@ -4533,7 +4837,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // the target correlates with the route's own result verbatim.
       const taskId = `direct-${Math.random().toString(16).slice(2, 10)}`
       const routedReceipt = parseReceipt(args.message) !== null
-      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:'receipt-protected capacity is full; nothing delivered',code:WIRE_ERROR_QUEUE_FULL})
+      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL})
       let retainDispatch=false
       if(!routedReceipt)try{taskLedger.reserveDispatch(taskId,peerPayloadFingerprint({caller:callerSession??session,message:JSON.stringify([args.message,args.context_id??'',callbackAddress??'']),noWait:args.async===true,team:args.team}))}catch{return localRoute({ok:false,error:'original dispatch could not reserve durable ledger capacity; nothing delivered',code:WIRE_ERROR_QUEUE_FULL})}
       try {
@@ -4674,7 +4978,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
     // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
     // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
-    const queueRefusal = parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?'receipt-protected capacity is full; nothing delivered':queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
+    const queueRefusal = parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
     if (queueRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
       return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
@@ -4704,13 +5008,15 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // #114 S4 (design §4.5): a receipt dropped into a local CLI mailbox is
       // exactly the settlement a CLI-originated task waits for — settle it,
       // as the wire face settles before ITS mailbox split.
-      settleAndAnnounce(message, localSettler)
+      // #881 v2 B2: the verdict rides on the row, so the team reading it can tell a settled answer from a refused one.
+      const verdict = settleWithVerdict(message, localSettler)
       const answered = parseReceipt(message)
       const disposition = answered?.envelope?.disposition
       // p1-mail-admission: the same-host admission this delivery passed (a joined face's rule, else local-exempt).
       const localAdmission = localCandidateAdmission(admissionRecords, callerSession, mailTeam)
       const evicted = cliDeposits.mail(mailTeam, callerSession ?? 'unknown', message, undefined, { taskId: taskIdFromCaller, contextId, proof: 'in-process', ...(answered !== null ? { receiptFor: answered.taskId } : {}), ...(disposition !== undefined ? { disposition } : {}),
-        ...(localAdmission.ok ? { admission: localAdmission.rule } : {}) })
+        ...(localAdmission.ok ? { admission: localAdmission.rule } : {}),
+        ...(answered !== null ? { settlement: verdict.settlement, ...(verdict.reason !== undefined ? { settlementReason: verdict.reason } : {}) } : {}) })
       // p1-mailbox-owes (D-5): a row the cap pushed out takes its owed inbound row with it.
       for (const gone of evicted) if (gone.task_id !== undefined) taskLedger.evictInbound(gone.task_id, taskLedger.find(gone.task_id)?.team ?? mailTeam)
       recordActivity('in', team, callerSession ?? 'peer', true)
@@ -4911,7 +5217,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     if (!result.ok && result.code === WIRE_ERROR_REPLAY_REJECTED && taskIdFromCaller !== undefined && taskIdFromCaller !== '' && parseReceipt(message) !== null) {
       const fingerprint = peerPayloadFingerprint({ caller: callerSession ?? session, message, noWait: asyncMode, team })
       const reading = readReceiptReplay(await client.queryOutcome(url, taskIdFromCaller, fingerprint, signal))
-      if (reading === 'delivered') return { ok: true, team, reply: 'receipt already delivered: the receiver answered an idempotency replay for this transport id', task_id: taskIdFromCaller, context_id: contextId ?? '', task_status: 'TASK_STATE_COMPLETED', receipt: 'none' }
+      if (reading === 'delivered') return { ok: true, team, reply: 'receipt already delivered: the receiver answered an idempotency replay for this transport id', task_id: taskIdFromCaller, context_id: contextId ?? '', task_status: 'TASK_STATE_COMPLETED', receipt: 'none', [RECEIPT_CONFIRMED]: true }
       if (reading === 'retry') return { ...result, [RECEIPT_RETRYABLE]: true }
       if (reading === 'unknown') return { ...result, acceptance:'unknown', error:'receipt replay is not delivery evidence; reconcile the original transport, do not resend the work' }
       return { ...result, error: `${result.error} (the receiver recorded the prior attempt of this receipt as failed)` }

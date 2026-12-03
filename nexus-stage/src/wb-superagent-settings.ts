@@ -18,6 +18,11 @@ export interface TeamFieldValues {
   /** Tools the owner granted beyond each role's list (design tool-requests). */
   readonly extraTools?: { readonly router?: readonly string[]; readonly member?: readonly string[] }
   readonly blockedTools?: readonly string[]
+  /** Minutes before an undecided credential-access card is closed as 「知道了」; absent 15, 0 off. */
+  readonly credentialAckMinutes?: number
+  readonly observerDecides?: { readonly maxLevel: 'P1' | 'P2' | 'P3'; readonly perHour: number }
+  /** #888 D5: the host takes an eligible card's recommendation after a wait; off unless the owner turns it on. */
+  readonly autoApprove?: { readonly enabled: boolean; readonly levels: readonly string[]; readonly sources: readonly string[]; readonly afterMinutes: number; readonly perHour: number; readonly armedAt?: string }
   readonly approvers?: readonly string[]
   readonly reviewer?: string
   readonly repos?: Readonly<Record<string, string>>
@@ -173,9 +178,36 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
   const toolsBox = section('工具', '成员和观察者默认可以用这台主机上的全部工具（包括你接入的 MCP 服务），只拦跨出团队的那几类：开会话和子代理、改插件、对外发 A2A、在界面里等人回答。想再收紧，就在「禁用的工具」里写上工具名。总工只用它自己的那组工具；它用到别的工具时会给你提一张 P0 决策卡，批准后出现在「总工额外放行的工具」里。这一块的修改需要在已登录的界面里保存。')
   const routerTools = area('总工额外放行的工具', (s.extraTools?.router ?? []).join('\n'), 2, '一行一个工具名')
   const blockedTools = area('成员和观察者禁用的工具', (s.blockedTools ?? []).join('\n'), 2, '一行一个工具名，例如 mcp__market__publish')
-  toolsBox.append(routerTools, blockedTools)
+  const credentialAck = input('凭据访问提醒：多少分钟没人处理就自动按「知道了」结卡（0 表示不自动）', String(s.credentialAckMinutes ?? 15), '15')
+  toolsBox.append(routerTools, blockedTools, credentialAck)
 
-  const approverBox = section('审批人', '团队想请别的团队做事时，会提一张「对外请求」P0 决策卡。除了你，这里列出的成员或观察者也能代为审批（必须写理由，不能批自己提的卡）。填会话 id，一行一个；总工不能当审批人。这一块的修改需要在已登录的界面里保存。')
+  // #888 D5: owner 2026-11-24 — off by default; when turned on, P3 only, 30 minutes, no sources until the owner adds them.
+  const aa = s.autoApprove ?? { enabled: false, levels: ['P3'], sources: [], afterMinutes: 30, perHour: 10 }
+  const autoBox = section('决策卡自动采纳', '打开后，总工、观察者或工单上的成员提的决策卡在下面选定的级别和来源里，等够时间仍没人处理，宿主会自动采纳推荐项，并告诉提卡方这不是你本人的决定；你仍可改判。P0、P1，有需要填写的选项的卡，以及工具、对外请求等宿主卡永远不自动采纳。打开或放宽时从那一刻重新计时，已积压的卡不会马上被批。这一块的修改需要在已登录的界面里保存。')
+  const check = (label: string, checked: boolean): HTMLInputElement => { const box = el('input', '') as HTMLInputElement; box.type = 'checkbox'; box.checked = checked; box.setAttribute('aria-label', label); box.addEventListener('change', mark); return box }
+  const row = (box: HTMLInputElement, label: string): HTMLElement => { const r = el('label', 'wb-sa-hint'); r.append(box, document.createTextNode(` ${label}`)); return r }
+  const autoOn = check('打开决策卡自动采纳', aa.enabled)
+  const autoP2 = check('包括 P2', aa.levels.includes('P2')), autoP3 = check('包括 P3', aa.levels.includes('P3'))
+  const autoRouter = check('总工提的卡', aa.sources.includes('router')), autoObserver = check('观察者提的卡', aa.sources.includes('observer')), autoTicket = check('工单提问的卡', aa.sources.includes('ticket'))
+  const autoMinutes = input('等多少分钟没人处理再自动采纳（15–1440）', String(aa.afterMinutes), '30')
+  const autoPerHour = input('每小时最多自动采纳几张（1–60）', String(aa.perHour), '10')
+  autoBox.append(row(autoOn, '打开自动采纳'), row(autoP3, 'P3'), row(autoP2, 'P2'), row(autoRouter, '总工提的卡'), row(autoObserver, '观察者提的卡'), row(autoTicket, '工单提问的卡（成员在工单上向你提的问题）'), autoMinutes, autoPerHour)
+
+  const observerBox = section('规则内代决（观察者与审批人）', 'observerDecides 默认关闭。开启后，观察者保留原有合规卡范围；审批人名单中的本机成员或观察者可代决其他观察者自提的新卡。禁止批自己的卡或同一已知席位的卡，共用本团队级别与小时配额；P0、敏感处置、无绑定和需填写的卡仍由属主处理。最高级别须明确选择。')
+  const observerOn = check('开启规则内代决', s.observerDecides !== undefined)
+  const observerLevel = el('select', 'wb-sa-select')
+  observerLevel.setAttribute('aria-label', '观察者代决最高级别')
+  for (const level of ['P1', 'P2', 'P3']) {
+    const option = el('option', '', level + ' 及以下')
+    option.value = level
+    observerLevel.append(option)
+  }
+  observerLevel.value = s.observerDecides?.maxLevel ?? 'P1'
+  observerLevel.addEventListener('change', mark)
+  const observerCap = input('每小时观察者代决上限（1–60）', String(s.observerDecides?.perHour ?? 10), '10')
+  observerBox.append(row(observerOn, '开启规则内代决'), observerLevel, observerCap)
+
+  const approverBox = section('审批人', '这里列出的本机成员或观察者可审批其他人发起的对外请求；开启 observerDecides 后，也可按该规则处理其他观察者自提的卡，不包含编制确认等属主专有卡。必须写理由，禁止自批；总工和远端成员不能当审批人。填完整 session-… id（一行一个），可从 a2a_whoami 的 node.id 复制并用 approval.approver 自查；名称和显示席位不是授权标识。修改须在已登录的属主界面保存。')
   const approvers = area('审批人', (s.approvers ?? []).join('\n'), 2, '一行一个会话 id，例如 session-0123abcd-…')
   approverBox.appendChild(approvers)
 
@@ -209,6 +241,9 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
     const cap = capBox.value.trim() === '' ? 0 : Number(capBox.value.trim())
     if (!Number.isInteger(cap) || cap < 0 || cap > 64) return { error: '同时进行的工单上限要是 0–64 的整数' }
     if (cap !== (s.maxConcurrent ?? 0)) out.maxConcurrent = cap
+    const ackMinutes = credentialAck.value.trim() === '' ? 15 : Number(credentialAck.value.trim())
+    if (!Number.isInteger(ackMinutes) || ackMinutes < 0 || ackMinutes > 1440) return { error: '凭据访问提醒的自动确认要是 0–1440 的整数分钟' }
+    if (ackMinutes !== (s.credentialAckMinutes ?? 15)) out.credentialAckMinutes = ackMinutes
 
     const botList = linesOf(bots.value)
     if (!same(botList, s.bots?.a2a ?? [])) out.bots = { a2a: botList }
@@ -245,7 +280,18 @@ export function buildTeamFields(s: TeamFieldValues, memberName: (id: string) => 
     if (!same(approverList, s.approvers ?? [])) out.approvers = approverList
     const address = reviewer.value.trim()
     if (address !== (s.reviewer ?? '')) out.reviewer = address === '' ? null : address
+    const afterMinutes = Number(autoMinutes.value.trim()), perHour = Number(autoPerHour.value.trim())
+    if (!Number.isInteger(afterMinutes) || afterMinutes < 15 || afterMinutes > 1440) return { error: '自动采纳的等待时间要是 15–1440 的整数分钟' }
+    if (!Number.isInteger(perHour) || perHour < 1 || perHour > 60) return { error: '每小时自动采纳上限要是 1–60 的整数' }
+    const nextAuto = { enabled: autoOn.checked, levels: [...(autoP2.checked ? ['P2'] : []), ...(autoP3.checked ? ['P3'] : [])], sources: [...(autoRouter.checked ? ['router'] : []), ...(autoObserver.checked ? ['observer'] : []), ...(autoTicket.checked ? ['ticket'] : [])], afterMinutes, perHour }
+    const { armedAt: _stamp, ...currentAuto } = aa
+    if (!same(nextAuto, { enabled: currentAuto.enabled, levels: [...currentAuto.levels], sources: [...currentAuto.sources], afterMinutes: currentAuto.afterMinutes, perHour: currentAuto.perHour })) out.autoApprove = nextAuto
+    if (observerOn.checked) {
+      const limit = Number(observerCap.value.trim())
+      if (!Number.isInteger(limit) || limit < 1 || limit > 60) return { error: '每小时观察者代决上限要是 1–60 的整数' }
+      if (s.observerDecides?.maxLevel !== observerLevel.value || s.observerDecides.perHour !== limit) out.observerDecides = { maxLevel: observerLevel.value, perHour: limit }
+    } else if (s.observerDecides !== undefined) out.observerDecides = null
     return { patch: out }
   }
-  return { nodes: [rulesBox, dispatchBox, profilesBox, execBox, botsBox, repoBox, githubBox, toolsBox, approverBox, reviewBox], patch }
+  return { nodes: [rulesBox, dispatchBox, profilesBox, execBox, botsBox, repoBox, githubBox, toolsBox, autoBox, observerBox, approverBox, reviewBox], patch }
 }
