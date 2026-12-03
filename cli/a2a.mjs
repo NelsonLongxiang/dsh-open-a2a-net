@@ -122,7 +122,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -858,7 +858,10 @@ const printOut = (out, line) => { if (has('--json') || line === undefined) { con
 async function cmdUserNode(words) {
   const [op, arg] = words
   const PATH = '/__dsh_a2a/node-ops'
-  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}`
+  // #936: preserve false; an older/malformed reply is unknown, never a clean declaration.
+  const shownBoolean = value => typeof value === 'boolean' ? String(value) : 'UNKNOWN'
+  const installSummary = out => op === 'install' ? `; declaration.updated=${shownBoolean(out.declaration?.updated)}` : ''
+  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
   const waitRestarted = async (pid) => {
     const until = Date.now() + Number(flag('--timeout') ?? '120') * 1000
     while (Date.now() < until) {
@@ -868,12 +871,12 @@ async function cmdUserNode(words) {
     return undefined
   }
   const finish = async (out, before) => {
-    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}; restart to load it`)); return }
+    if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`)); return }
     const answer = op === 'restart' ? out : out.restart
-    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
+    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
     const after = await waitRestarted(before.pid)
     if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
-    console.log(`[node] ${line(homeKey(), after)}`)
+    console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
   }
   if (op === 'status') {
     const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
@@ -938,9 +941,39 @@ async function userReadNode(path, base) {
 }
 
 async function cmdUserBuilder(words) {
-  const [op] = words
+  const [op, ...rest] = words
   const PATH = '/__dsh_a2a/superagent/builder'
-  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · user builder list [--all]   (read-only, #903 S1)')
+  if (op === 'request') {
+    const builder = flag('--builder'), scene = flag('--scene'), plan = flag('--plan')
+    const text = rest.join(' ').trim()
+    if (!builder || !scene || text === '') usage('usage: a2a user builder request --builder <session> --scene "<scene>" [--plan <id>] <text…>')
+    printOut(await userCall('POST', PATH, { action: 'request', builder, scene, text, ...(plan !== undefined ? { plan } : {}) }), out => {
+      console.log(`[user] builder request ${String(out.id)} → ${String(out.builder)} (${String(out.scene)})${out.plan ? ` [plan ${String(out.plan)}]` : ''}`)
+    })
+    return
+  }
+  if (op === 'thread') {
+    const id = rest[0]
+    if (!id) usage('usage: a2a user builder thread <id>')
+    printOut(await userCall('GET', `${PATH}?view=thread&id=${encodeURIComponent(id)}`), out => {
+      const th = out.thread ?? {}
+      console.log(`${String(th.id ?? id)}  builder ${String(th.builder ?? '')}  status ${String(th.status ?? '?')}  scene ${String(th.scene ?? '')}${th.plan ? `  plan ${String(th.plan)}` : ''}`)
+      for (const m of th.messages ?? []) console.log(`  [${String(m.kind)}] ${String(m.by?.name ?? '')}: ${String(m.text ?? '')}`)
+      for (const r of th.replies ?? []) console.log(`  [reply] ${String(r.text ?? '')}`)
+      for (const bp of th.blueprints ?? []) console.log(`  [blueprint] ${String(bp.id)}  ${String(bp.state)}  ${String(bp.summary ?? '')}`)
+    })
+    return
+  }
+  if (op === 'answer') {
+    const [id, ...msg] = rest
+    const text = msg.join(' ').trim()
+    if (!id || text === '') usage('usage: a2a user builder answer <id> <text…>')
+    printOut(await userCall('POST', PATH, { action: 'answer', id, text }), out => {
+      console.log(`[user] answered builder thread ${String(out.id)} → ${String(out.builder)}`)
+    })
+    return
+  }
+  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…>')
   const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
   if (bases.length === 0) die('[user] no owner delegate saved for any node')
   // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.
