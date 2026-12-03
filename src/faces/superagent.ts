@@ -470,6 +470,19 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     }
     ctx.effect(() => webServer.register({
       kind: 'exact',
+      path: '/__dsh_a2a/superagent/members',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        if (req.method !== 'GET') { send(405, { ok: false, error: 'method not allowed' }); return }
+        if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
+        const params = new URL(req.url ?? '/', 'http://x').searchParams
+        const asked = superagentTeams!.get(params.get('teamId') ?? undefined)
+        if (asked === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+        send(200, asked.membersView())
+      }),
+    }), 'a2a: superagent members face')
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
       path: '/__dsh_a2a/superagent/teams',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
@@ -477,7 +490,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           // ?session=<id>: also the requests that session's team tab sent to other instances, with their receipts.
           const asked = new URL(req.url ?? '/', 'http://localhost').searchParams.get('session') ?? ''
-          send(200, { teams: [...superagentTeams.rows().map(row => ({ ...row, ...(row.canvas !== undefined ? { address: `${config.team}/canvas/${row.canvas}`, ...(d.canvasLabel?.(row.canvas) !== undefined ? { label: d.canvasLabel(row.canvas) } : {}) } : {}) })), ...linkedTeams()],
+          send(200, { teams: [...superagentTeams.rows().map(row => ({ ...row, waiting: superagentTeams.get(row.id)?.personWaitingCount() ?? 0, ...(row.canvas !== undefined ? { address: `${config.team}/canvas/${row.canvas}`, ...(d.canvasLabel?.(row.canvas) !== undefined ? { label: d.canvasLabel(row.canvas) } : {}) } : {}) })), ...linkedTeams()],
             ...(asked !== '' && sidebarSends !== undefined ? { sent: sidebarSends.of(asked) } : {}) })
           return
         }
