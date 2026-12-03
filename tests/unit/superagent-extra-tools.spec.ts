@@ -21,14 +21,14 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
 })
 
-function makeHost(opts: { registered?: () => readonly string[] | undefined; sessionTools?: (id: string) => readonly string[] | undefined; loaded?: ReadonlySet<string> } = {}) {
+function makeHost(opts: { registered?: () => readonly string[] | undefined; sessionTools?: (id: string) => readonly string[] | undefined; loaded?: ReadonlySet<string>; local?: string[] } = {}) {
   const loaded = opts.loaded ?? new Set(['session-r', 'session-m1'])
   const h = new SuperagentHost({
     home: dir(),
     deliver: () => true,
     sessionLoaded: id => loaded.has(id),
     sessionName: id => id === 'session-r' ? '总工' : id === 'session-m1' ? '开发席' : id,
-    canvasTeam: name => name === 'ops' ? { local: ['session-r', 'session-m1', 'session-m2'], remote: [] } : undefined,
+    canvasTeam: name => name === 'ops' ? { local: opts.local ?? ['session-r', 'session-m1', 'session-m2'], remote: [] } : undefined,
     registeredTools: opts.registered,
     sessionTools: opts.sessionTools,
     now: () => '2026-11-30T10:00:00.000Z',
@@ -64,6 +64,21 @@ describe('#920 extraTools parsing and closest candidate matching', () => {
     expect(closestTools('mcp__workbench-market__dataset_query', registered)[0]).toBe('mcp__json-workbench-market__dataset_query')
     expect(closestTools('mcp__json-workbench-market__dataset_lst', registered)[0]).toBe('mcp__json-workbench-market__dataset_list')
     expect(closestTools('mcp__workbench-market__dataset_list', ['bash', 'read', 'mcp__ygl__trees'])).toEqual([])
+  })
+
+  it('keeps known-registry classifications separate from unknown-registry member policy diagnostics', () => {
+    const extraTools = { member: ['a2a_route', 'mcp__ygl__missing_tool', 'ordinary_tool'] }
+    const reasons = (registered: string[] | undefined) => resolveExtraTools(extraTools, registered).unresolved.map(({ name, reason }) => ({ name, reason }))
+    expect(reasons(undefined)).toEqual([
+      { name: 'a2a_route', reason: 'not-grantable' },
+      { name: 'mcp__ygl__missing_tool', reason: 'not-grantable' },
+      { name: 'ordinary_tool', reason: 'tool-registry-unavailable' },
+    ])
+    expect(reasons(['mcp__ygl__trees'])).toEqual([
+      { name: 'a2a_route', reason: 'tool-not-registered' },
+      { name: 'mcp__ygl__missing_tool', reason: 'tool-not-registered' },
+      { name: 'ordinary_tool', reason: 'tool-not-registered' },
+    ])
   })
 
   it('classifies missing host MCP server, missing team MCP server, and missing tool on a present server', () => {
@@ -272,14 +287,68 @@ describe('#920 settings write, state memberTools, and health warnings', () => {
     await h.stop()
   })
 
-  it('stays quiet when no tool registry dep is wired', async () => {
-    const { h, preset } = makeHost({ registered: undefined })
-    const saved = h.saveSettings({ extraTools: { member: ['mcp__ghost__op'] } }, () => true, preset)
-    expect(saved.ok).toBe(true)
-    if (saved.ok) expect(saved.unresolved).toBeUndefined()
-    expect(h.health().filter(p => p.code === 'extra-tool-unresolved')).toEqual([])
-    expect((h.state() as { memberTools: unknown[] }).memberTools).toEqual([])
-    await h.stop()
+  it.each([false, true])('reports unavailable registry at write, state and health without inferring missing configuration (reader wired=%s)', async wired => {
+    const name = 'mcp__ghost__op'
+    let registered: string[] | undefined
+    let visible: string[] = []
+    const { h, preset } = makeHost({ registered: wired ? () => registered : undefined, sessionTools: () => visible })
+    try {
+      const saved = h.saveSettings({ extraTools: { member: [name, 'a2a_route', 'blocked_tool'] }, blockedTools: ['blocked_tool'] }, () => true, preset)
+      expect(saved).toMatchObject({ ok: true, settings: { extraTools: { member: [name, 'a2a_route', 'blocked_tool'] } } })
+      if (!saved.ok) throw new Error(saved.error)
+      const diagnostic = { name, reason: 'tool-registry-unavailable', server: 'ghost' }
+      expect(saved.unresolved).toEqual(expect.arrayContaining([expect.objectContaining(diagnostic)]))
+      const row = h.memberTools().find(r => r.session === 'session-m1')!
+      expect(row).toMatchObject({ effective: [], unresolved: [
+        expect.objectContaining(diagnostic),
+        expect.objectContaining({ name: 'a2a_route', reason: 'not-grantable' }),
+        expect.objectContaining({ name: 'blocked_tool', reason: 'blocked-by-policy' }),
+      ] })
+      const problem = h.health().find(p => p.code === 'extra-tool-unresolved' && p.title === name)!
+      expect(problem).toMatchObject({ reason: diagnostic.reason })
+      expect(problemText(problem)).toContain('注册表不可用')
+      expect(row.unresolved[0]!.nextStep).not.toContain('is not configured')
+      expect(row.unresolved[0]!.suggestions).toBeUndefined()
+      visible = [name]
+      expect(h.memberTools().find(r => r.session === 'session-m1')!.effective).toEqual([name])
+      expect(h.health().filter(p => p.code === 'extra-tool-unresolved' && p.title === name)).toEqual([])
+      visible = []
+      if (wired) {
+        registered = []
+        expect(h.memberTools().find(r => r.session === 'session-m1')!.unresolved[0]).toMatchObject({ reason: 'mcp-server-unregistered' })
+        registered = [name]
+        visible = [name]
+        expect(h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)).toMatchObject({ ok: true, unresolved: [] })
+        expect(h.memberTools().find(r => r.session === 'session-m1')!.effective).toEqual([name])
+        expect(h.health().filter(p => p.code === 'extra-tool-unresolved')).toEqual([])
+      }
+    } finally { await h.stop() }
+  })
+
+  it('keeps an unresolved member diagnostic when another member has a confirmed binding', async () => {
+    const name = 'mcp__mixed__op'
+    const { h, preset } = makeHost({ sessionTools: id => id === 'session-m1' ? [name] : undefined })
+    try {
+      const saved = h.saveSettings({ extraTools: { member: [name] } }, () => true, preset)
+      expect(saved).toMatchObject({ ok: true, unresolved: [expect.objectContaining({ name, reason: 'tool-registry-unavailable' })] })
+      expect(h.memberTools().find(row => row.session === 'session-m1')).toMatchObject({ effective: [name], unresolved: [] })
+      expect(h.memberTools().find(row => row.session === 'session-m2')).toMatchObject({ effective: [], unresolved: [expect.objectContaining({ name, reason: 'tool-registry-unavailable' })] })
+      expect(h.health()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'extra-tool-unresolved', title: name, reason: 'tool-registry-unavailable' })]))
+    } finally { await h.stop() }
+  })
+
+  it('retains the role fallback when the team has no member sessions', async () => {
+    const name = 'mcp__future__op'
+    const { h, preset } = makeHost({ local: ['session-r'] })
+    try {
+      const saved = h.saveSettings({ extraTools: { member: [name, 'a2a_route'] } }, () => true, preset)
+      expect(saved).toMatchObject({ ok: true, unresolved: [
+        expect.objectContaining({ name, reason: 'tool-registry-unavailable' }),
+        expect.objectContaining({ name: 'a2a_route', reason: 'not-grantable' }),
+      ] })
+      expect(h.memberTools().every(row => row.role === 'router')).toBe(true)
+      expect(h.health()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'extra-tool-unresolved', title: name, reason: 'tool-registry-unavailable' })]))
+    } finally { await h.stop() }
   })
 
   it('unresolvedExtraToolHealth separates missing host MCP servers, missing team MCP servers, and missing tools', () => {
