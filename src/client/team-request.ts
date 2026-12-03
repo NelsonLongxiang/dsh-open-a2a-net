@@ -32,7 +32,7 @@ interface RightBarScope {
  */
 export function registerTeamRequest(ctx: ClientContext, namespace: string): void {
   const late = ctx as unknown as { inject?(services: string[], run: (scope: RightBarScope) => void): void }
-  void fetch('/__dsh_a2a/superagent', { cache: 'no-store' })
+  void fetch('/__dsh_a2a/superagent/members', { cache: 'no-store' })
     .then((response) => {
       // A 401 means the team exists and this page lacks the key: the view says so.
       if (response.status === 404) return
