@@ -2558,7 +2558,11 @@ export class SuperagentHost {
    * @returns what was filed, or why not.
    */
   decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
-    const card = this.decisionCards().find(row => row.id === id)
+    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner)
+  }
+
+  /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
+  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -2670,7 +2674,15 @@ export class SuperagentHost {
       } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
     }
     if (card.ticketId !== undefined) {
-      const out = this.attachAnswer(card.ticketId, answer)
+      const target = card.observerBinding?.target
+      const ticket = this.store.tickets.get(card.ticketId)
+      let version: string | undefined
+      if (target?.kind === 'ticket-answer') {
+        if (target.ticketId === card.ticketId) version = target.questionVersion
+      } else if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
+        version = ticket.attention.id
+      }
+      const out = this.attachAnswer(card.ticketId, answer, version)
       if (!out.ok) return out
       this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
@@ -2703,6 +2715,9 @@ export class SuperagentHost {
       where = 'the Owner decision is in progress or needs reconciliation'
     } else if (ticketId !== undefined) {
       const ticket = this.store.tickets.get(ticketId)
+      if (ticket?.attention !== undefined && ticket.ended === undefined && ticketCardId(ticket.id, ticket.attention.question) === id && this.questionGate.held(ticket.id)) {
+        return { ok: false, code: 'observer-held', error: 'that question is still open with the observer; answer the ticket explicitly to decide now', now: { ticket: { id: ticketId, stage: this.ticket(ticketId)?.stage ?? null } } }
+      }
       const stage = ticket === undefined ? { stage: 'gone' } : ticket.ended !== undefined ? { stage: 'ended', outcome: ticket.ended.outcome } : { stage: this.ticket(ticketId)?.stage ?? null }
       now = { ticket: { id: ticketId, ...stage } }
       where = ticket === undefined ? `its ticket ${ticketId} is no longer on this host` : ticket.ended !== undefined ? `its ticket ${ticketId} ended (${String(ticket.ended.outcome)})` : `its ticket ${ticketId} moved on: the question it asked is no longer open`
@@ -3063,20 +3078,28 @@ export class SuperagentHost {
   /** Recover old owner answers that reached their ticket but left that same question waiting. */
   private reconcileAnsweredQuestions(): void {
     if (!this.decisions.observerStorageReady) return
+    const answered = (ticket: Ticket): boolean => {
+      if (ticket.ended !== undefined || ticket.attention === undefined) return false
+      const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+      const decision = card?.decided, target = card?.observerBinding?.target
+      return decision?.triggerId !== undefined && decision.by === undefined && target?.kind === 'ticket-answer'
+        && target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
+        && this.store.triggers.get(decision.triggerId)?.human === true
+        && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)
+    }
+    // atomic() persists the whole state even without writes: keep idle passes outside it.
+    const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
+    if (ids.length === 0) return
     this.store.atomic(() => {
-      for (const ticket of this.store.tickets.list()) {
-        if (ticket.ended !== undefined || ticket.attention === undefined) continue
-        const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
-        const decision = card?.decided, target = card?.observerBinding?.target
-        if (decision?.triggerId === undefined || decision.by !== undefined || target?.kind !== 'ticket-answer'
-          || target.ticketId !== ticket.id || target.questionVersion !== ticket.attention.id
-          || this.store.triggers.get(decision.triggerId)?.human !== true
-          || !ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) continue
+      for (const id of ids) {
+        const ticket = this.store.tickets.get(id)
+        if (ticket === undefined || !answered(ticket)) continue
         delete ticket.attention
         ticket.updatedAt = this.now()
         this.store.tickets.save(ticket)
       }
     })
+    this.questionTick()
   }
 
   pass(): void {
@@ -3511,35 +3534,40 @@ export class SuperagentHost {
       return { ok: true, noted: true, ticketId }
     }
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
-    const open = card !== undefined && card.decided === undefined ? card : undefined
+    if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
+    const target = card?.observerBinding?.target
+    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined
+      && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
     if (option !== undefined && option !== '') {
       if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
-      return { ...this.decide(open.id, 'choose', option, body === '' ? undefined : body), card: open.id }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body), card: open.id }
     }
     // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
     if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
-    return open === undefined ? this.attachAnswer(ticketId, body) : this.decide(open.id, 'choose', undefined, body)
+    return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body)
   }
 
   /**
    * The owner's words as a message on a new workbench Thread, attached to the ticket in one step so the router never gets it
    * as a candidate. #929: deciding the ticket's question card calls this, not `answer`, which refuses an unfilled card.
    */
-  private attachAnswer(ticketId: string, body: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
+  private attachAnswer(ticketId: string, body: string, questionVersion?: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
     const trigger = this.workbenchTrigger(body)
-    const questionVersion = this.store.tickets.get(ticketId)?.attention?.id
+    let answered = false
     try {
       this.engine.receive(trigger)
       this.store.atomic(() => {
         this.engine.attach(ticketId, trigger.id)
         const ticket = this.store.tickets.get(ticketId)
         if (questionVersion !== undefined && ticket?.attention?.id === questionVersion) {
+          answered = true
           delete ticket.attention
           ticket.updatedAt = this.now()
           this.store.tickets.save(ticket)
         }
       })
     } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    if (answered) this.questionTick()
     this.pass()
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id }
   }

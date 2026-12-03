@@ -3,20 +3,24 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { AUTO_ACK_TEXT, ticketCardId, type DecisionSpec } from '../../src/superagent/host/decisions.ts'
 
 const spec = (level: DecisionSpec['level'] = 'P2'): DecisionSpec => ({ level, options: ['甲', '乙'], recommended: '甲' })
 
-async function team() {
+async function team(withObserver = false) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const sent: Array<[string, string]> = []
+  const home = mkdtempSync(join(tmpdir(), 'sa-cards-'))
+  const presetOf = (id: string) => id === 'session-o' ? 'superagent-observer' : id === 'session-r' ? 'superagent-router' : 'superagent-member'
   const h = new SuperagentHost({
-    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-cards-')), logger: { info: () => {}, warn: () => {} },
+    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', ...(withObserver ? ['session-o'] : [])], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
+    presetOf, sessionLoaded: () => true, bootSettled: () => true,
     deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
   } as never)
-  expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+  expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, presetOf)).toMatchObject({ ok: true })
   h.start()
   const openTicket = async (): Promise<string> => {
     const asked = h.request('做事') as { triggerId: string }
@@ -26,10 +30,99 @@ async function team() {
     return ticket
   }
   const candidates = () => sent.filter(([id, t]) => id === 'session-r' && t.startsWith('[superagent candidate]')).map(([, t]) => t)
-  return { h, sent, openTicket, candidates }
+  return { h, home, sent, openTicket, candidates }
 }
 
 describe('#934 a card no longer waiting', () => {
+  it.each(['option', 'text'] as const)('#1013 review: the owner can answer a held question with %s', async how => {
+    const m = await team(true)
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '观察者暂留？', decision: spec('P1') }, id)
+      const cardId = ticketCardId(id, '观察者暂留？')
+      expect(m.h.observerQuestions().pending).toContain(id)
+      expect(m.h.decisionCards()).toEqual([])
+      expect(m.h.answer(id, how === 'text' ? '用甲' : '', how === 'option' ? 'o1' : undefined)).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(id)!.attention).toBeUndefined()
+      expect(m.h.observerQuestions()).toEqual({ pending: [], handled: [] })
+      expect(m.h.decisions.get(cardId)?.decided?.triggerId).toEqual(expect.any(String))
+      expect(m.h.store.tickets.list()).toHaveLength(1)
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 review: a held card reports its live hold rather than pretending the question ended', async () => {
+    const m = await team(true)
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '暂留中的卡？', decision: spec('P1') }, id)
+      expect(m.h.decide(ticketCardId(id, '暂留中的卡？'), 'choose', 'o1')).toMatchObject({ ok: false, code: 'observer-held', now: { ticket: { id, stage: { stage: 'person', action: 'answer' } } } })
+      expect(m.h.store.tickets.get(id)!.attention).toBeDefined()
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 review: a held question still enforces the selected option inputs', async () => {
+    const m = await team(true)
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '需依据', question: '请填依据？', decision: { ...spec('P1'), inputs: { '甲': { kind: 'text', prompt: '依据' } } } }, id)
+      expect(m.h.observerQuestions().pending).toContain(id)
+      expect(m.h.answer(id, '文字但未选项')).toMatchObject({ ok: false, code: 'needs-input' })
+      expect(m.h.answer(id, '', 'o1')).toMatchObject({ ok: false })
+      expect(m.h.store.tickets.get(id)!.attention).toBeDefined()
+      expect(m.h.answer(id, '核过原件', 'o1')).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(id)!.attention).toBeUndefined()
+      expect(m.h.observerQuestions().pending).toEqual([])
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 review: an explicit answer cannot bypass an owner decision already in progress', async () => {
+    const m = await team(true)
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '已占用的决定？', decision: spec('P1') }, id)
+      const card = m.h.decisions.get(ticketCardId(id, '已占用的决定？'))!
+      expect(m.h.decisions.reserveOwnerDecision(card, new Date().toISOString(), 0)).toBe(true)
+      expect(m.h.answer(id, '不要绕开已有决定')).toMatchObject({ ok: false })
+      expect(m.h.answer(id, '', 'o1')).toMatchObject({ ok: false })
+      expect(m.h.store.tickets.get(id)!.attention).toBeDefined()
+      expect(m.h.decisions.get(card.id)?.decided).toBeUndefined()
+      expect(m.h.observerQuestions().pending).toContain(id)
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 review: correcting an old automatic card preserves the newer question', async () => {
+    const m = await team()
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '旧问题', question: '第一个问题？', decision: spec('P2') }, id)
+      const [first] = m.h.decisionCards()
+      expect(m.h.decisions.autoApproveRecord(first!.id, new Date().toISOString(), 1, 'auto-old-question')).toBe(true)
+      expect(m.h.decisions.autoApproveDecide(first!.id)).toBe(true)
+      m.h.pass()
+      expect(m.h.store.tickets.get(id)!.attention).toBeUndefined()
+      m.h.report('session-m', { state: 'waiting', summary: '新问题', question: '第二个新问题？', decision: spec('P1') }, id)
+      const current = m.h.store.tickets.get(id)!.attention
+      const second = ticketCardId(id, '第二个新问题？')
+      expect(m.h.decide(first!.id, 'choose', '乙')).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(id)!.attention).toEqual(current)
+      expect(m.h.decisionCards().map(card => card.id)).toContain(second)
+      expect(m.h.decisions.get(second)?.decided).toBeUndefined()
+    } finally { await m.h.stop() }
+  })
+
+  it.each([false, true])('#1013 review: idle passes do not rewrite the state store (pending=%s)', async pending => {
+    const m = await team()
+    try {
+      if (pending) { const id = await m.openTicket(); m.h.report('session-m', { state: 'waiting', summary: '未答', question: '仍待答？', decision: spec('P1') }, id) }
+      const state = join(m.home, 'superagent', 'state.json')
+      const inode = () => existsSync(state) ? statSync(state).ino : undefined
+      for (let round = 0; round < 3; round++) {
+        const before = inode()
+        m.h.pass()
+        expect(inode()).toBe(before)
+      }
+    } finally { await m.h.stop() }
+  })
   it.each(['option', 'text'] as const)('#1013 owner %s answers retire the matching attention in the same step', async how => {
     const m = await team()
     try {
