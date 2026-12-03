@@ -1500,6 +1500,40 @@ describe('design v5: the team is a canvas team', () => {
     canvases.other = ['session-m']
     expect(h.saveSettings({ canvas: 'ops', router: 'session-r', paused: false }, () => true, of)).toMatchObject({ ok: false, error: expect.stringContaining('also sits in canvas other') })
   })
+
+  it('personal-assistant seat sits on the team canvas for market assignment yet stays outside the ticket dispatch pool (#971)', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const canvases: Record<string, string[]> = { ops: ['session-r', 'session-m', 'session-pa'] }
+    const presets: Record<string, string> = {
+      'session-r': 'superagent-router',
+      'session-m': 'superagent-member',
+      'session-pa': 'personal-assistant',
+    }
+    const of = (id: string) => presets[id]
+    const h = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'sa-pa-')), logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+      canvasTeam: name => canvases[name] !== undefined ? { local: canvases[name]!, remote: [] } : undefined,
+      canvasesOf: id => Object.keys(canvases).filter(name => canvases[name]!.includes(id)),
+      presetOf: of,
+    })
+    try {
+      expect(h.saveSettings({ canvas: 'ops', router: 'session-r' }, () => true, of)).toMatchObject({ ok: true })
+      expect(h.canvasMemberRefusal('ops', 'session-pa', of)).toBeUndefined()
+      expect(h.toolRoleOf('session-pa')).toBe('assistant')
+      expect(h.isAssistant('session-pa')).toBe(true)
+      // Excluded from ticket dispatch pool: router cannot resolve or dispatch tickets to the personal assistant.
+      expect(h.resolveMember('session-pa')).toBeUndefined()
+      expect(h.resolveMember('session-m')).toBe('session-m')
+      // Still gets a stable seatId and appears in membersView so workbench-market can assign it to its person.
+      h.named.syncSeats()
+      expect(h.named.seatIdOf('session-pa')).toMatch(/^seat-/)
+      expect(h.membersView().members.some(m => m.sessionId === 'session-pa' && m.role === 'member')).toBe(true)
+      // Refused for remote serve (personal assistant is local-only, never served as an execution worker).
+      expect(h.serveTeam({ url: 'http://127.0.0.1:8', key: 'MCowBQYDK2VwAyEAabcdefghijklmnopqrstuvwxyz0123456789' }, ['session-pa'], () => true, of)).toMatchObject({ ok: false })
+    } finally {
+      await h.stop()
+    }
+  })
 })
 
 describe('router acceptance follow-up: what a settings change means to each open ticket (upstream PolicyEffect)', () => {

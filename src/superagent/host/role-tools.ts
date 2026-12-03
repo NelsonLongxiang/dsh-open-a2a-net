@@ -17,7 +17,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/role-tools
  */
 
-export type Role = 'router' | 'member' | 'observer' | 'builder'
+export type Role = 'router' | 'member' | 'observer' | 'builder' | 'assistant'
 
 /** The router's tools: upstream orchestrator_route / _read / _reply / _ticket_request_status. */
 /**
@@ -33,6 +33,8 @@ export const MEMBER_PRESETS: ReadonlySet<string> = new Set([MEMBER_PRESET, MEMBE
 export const OBSERVER_PRESET = 'superagent-observer'
 /** The team builder (组队顾问, docs/design/superagent-builder.md TB1): no team role; it reads and proposes, the owner decides. */
 export const BUILDER_PRESET = 'superagent-builder'
+/** Personal assistant (#971, workbench-market#1107): assigned seat excluded from team dispatch flow; acts via market MCP tools. */
+export const ASSISTANT_PRESET = 'personal-assistant'
 
 /**
  * DSH's schedule tools, for each role's own session (owner 2026-11-10): reminders and follow-ups it keeps for itself. A target
@@ -131,6 +133,13 @@ export const BUILDER_ISSUE_TOOLS: readonly string[] = ['superagent_issue_propose
  */
 export const BUILDER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...SELF_REFLECT_TOOLS, ...BUILDER_CHECK_TOOLS, 'read', 'glob', 'grep', 'skill', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
 
+/**
+ * #971: the personal assistant's built-in tools (read-only checks, its own schedules, follow-up checklist, presenting
+ * summaries, and self-reflection). On top of this list, non-ygl host MCP tools (such as the workbench market's personal
+ * MCP server) are allowed; shell, file writes, team execution/routing tools, ygl-trees, and cross-session tools are refused.
+ */
+export const ASSISTANT_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...SELF_REFLECT_TOOLS, ...ROUTER_READ_TOOLS, 'todo_write', 'present']
+
 /** The tools only a team's sessions have: a session with no role is not offered them. */
 const PEER_CHANNEL_TOOL = 'a2a_team_message'
 
@@ -157,7 +166,7 @@ export function memberBoundary(role: Role, name: string): boolean {
 const TRANSPORT = new Set(['run_code'])
 
 export function roleTools(role: Role): readonly string[] {
-  return role === 'router' ? ROUTER_TOOLS : role === 'builder' ? BUILDER_TOOLS : role === 'observer' ? OBSERVER_TOOLS : MEMBER_TOOLS
+  return role === 'router' ? ROUTER_TOOLS : role === 'builder' ? BUILDER_TOOLS : role === 'assistant' ? ASSISTANT_TOOLS : role === 'observer' ? OBSERVER_TOOLS : MEMBER_TOOLS
 }
 
 /** Why a schedule call would reach beyond the calling session, or undefined when it stays in it. */
@@ -196,6 +205,16 @@ export function blockableTool(role: Role, name: string): boolean {
 export function roleToolRefusal(role: Role, name: string, args?: unknown, granted: readonly string[] = [], blocked: readonly string[] = []): string | undefined {
   if (TRANSPORT.has(name)) return undefined
   if (role === 'builder') return roleTools(role).includes(name) ? scheduleTargetRefusal(name, args) : `[superagent-role-tools] the team builder only reads and proposes, through ${BUILDER_TOOLS.join(', ')}; ${name} is not one of them`
+  if (role === 'assistant') {
+    if (blocked.includes(name) && blockableTool(role, name)) return `[superagent-role-tools] the owner has blocked ${name} for this team's members`
+    if (MEMBER_DENY.includes(name) || BOUNDARY_NAME.test(name) || TEAM_TOOLS.includes(name) || name.startsWith('mcp__ygl__')) {
+      return `[superagent-role-tools] a personal assistant acts for its person via market MCP tools and read-only checks; ${name} is not allowed`
+    }
+    if (ASSISTANT_TOOLS.includes(name) || name.startsWith('mcp__') || (granted.includes(name) && grantableTool(role, name))) {
+      return scheduleTargetRefusal(name, args)
+    }
+    return `[superagent-role-tools] a personal assistant acts only through its read/follow-up tools and market MCP tools; ${name} is not one of them`
+  }
   if (role !== 'router') {
     // T6: a member or an observer has everything but the boundary and what the owner blocked.
     if (blocked.includes(name) && blockableTool(role, name)) return `[superagent-role-tools] the owner has blocked ${name} for this team's members`
@@ -321,6 +340,12 @@ export class RoleTools {
     const scope = scopeKeyOf(agent.ctx)
     if (scope === undefined) { this.d.logger.warn('superagent: no tool scope for %s; its tools are guarded, not hidden', id); return }
     const has = (name: string): boolean => { try { return tools.get(name, scope) !== undefined } catch { return false } }
+    if (role === 'assistant') {
+      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
+        .filter(name => roleToolRefusal('assistant', name, undefined, granted, blocked) !== undefined && has(name))
+      try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
+      return
+    }
     if (role === 'member' || role === 'observer') {
       // T6: a member or an observer sees everything its scope has but the boundary and the owner's blocks.
       const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))

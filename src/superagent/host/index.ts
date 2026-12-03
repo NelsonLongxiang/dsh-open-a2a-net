@@ -46,7 +46,7 @@ import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISIO
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
-import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
@@ -461,7 +461,7 @@ export class SuperagentHost {
       ...(d.mcpTransport !== undefined ? { transport: d.mcpTransport } : {}) })
     this.named = new NamedDispatch({
       path: join(dir, 'seats.json'), engine: this.engine, ticket: id => this.store.tickets.get(id), tickets: () => this.store.tickets.list(),
-      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), identityPool: () => [...this.pool(), ...this.settings.observers], router: () => this.settingsValue.router,
+      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), identityPool: () => [...this.pool(), ...this.settings.observers, ...this.assistants()], router: () => this.settingsValue.router,
       loaded: member => member.includes('@') || (d.sessionLoaded?.(member) ?? true),
       resolveMember: value => this.resolveMember(value), memberName: member => this.displayName(member),
       declares: (caller, capability) => d.callerDeclares?.(caller, capability) === true,
@@ -575,18 +575,26 @@ export class SuperagentHost {
   }
 
   /** Who may read this ticket's outbound results now (B1), or undefined: router; observer and bound local member while open. */
-  private resultRole(session: string, ticketId: string): Exclude<Role, 'builder'> | undefined {
+  private resultRole(session: string, ticketId: string): Exclude<Role, 'builder' | 'assistant'> | undefined {
     const role = this.toolRoleOf(session)
     const ticket = this.store.tickets.get(ticketId)
-    if (ticket === undefined || role === undefined) return undefined
+    if (ticket === undefined || role === undefined || role === 'assistant') return undefined
     const open = ticket.ended === undefined
     return role === 'router' || (open && (role === 'observer' || (this.settings.members.includes(session) && this.executor.bindingFor(session, ticketId) !== undefined))) ? role : undefined
   }
 
-  /** A session's tool list: its role, an observer being a member with one tool more. */
+  /** Whether a local session runs the personal-assistant preset (#971). */
+  isAssistant(sessionId: string): boolean { return this.d.presetOf?.(sessionId) === ASSISTANT_PRESET }
+  /** Local team seats running personal-assistant: addressable as seats on the market, excluded from ticket dispatch. */
+  private assistants(): string[] { return this.settings.members.filter(id => this.isAssistant(id)) }
+
+  /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */
   toolRoleOf(sessionId: string): Exclude<Role, 'builder'> | undefined {
     const role = this.roleOf(sessionId)
-    return role === 'member' && this.isObserver(sessionId) ? 'observer' : role
+    if (role !== 'member') return role
+    if (this.isObserver(sessionId)) return 'observer'
+    if (this.isAssistant(sessionId)) return 'assistant'
+    return role
   }
 
   /** How a member's turn ended, and whether it answered the owner in person. */
@@ -848,7 +856,7 @@ export class SuperagentHost {
    * never one that takes tickets. Nor is an observer (workbench-market 18 §八, design D19): it stands outside the execution
    * and takes no ticket; it stays a member of the team for the gate, its requests and its cards.
    */
-  private pool(): string[] { const now = this.settings; return [...now.members.filter(id => !now.observers.includes(id)), ...workerRemotes(now), ...this.childTeams().map(c => c.ref)] }
+  private pool(): string[] { const now = this.settings; return [...now.members.filter(id => !now.observers.includes(id) && !this.isAssistant(id)), ...workerRemotes(now), ...this.childTeams().map(c => c.ref)] }
   /** superagent-root-team: a root team's child teams, from its canvas (none for a plain team). */
   private childTeams(): ReadonlyArray<{ ref: string; slots: number }> {
     const canvas = this.settingsValue.canvas
@@ -1967,7 +1975,8 @@ export class SuperagentHost {
   async requestOutbound(session: string, ask: OutboundAsk): Promise<Record<string, unknown>> {
     const check = () => {
       const ticket = typeof ask.ticket_id === 'string' ? this.store.tickets.get(ask.ticket_id.trim()) : undefined
-      return this.outbound.check(session, ask, { role: this.toolRoleOf(session), a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers]),
+      const r = this.toolRoleOf(session)
+      return this.outbound.check(session, ask, { role: r === 'assistant' ? undefined : r, a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers, ...this.assistants()]),
         ticket: ticket === undefined ? undefined : { open: !ticket.ended, title: ticket.title, holder: this.executor.list().find(b => b.ticketId === ticket.id)?.member } })
     }
     let checked = check()

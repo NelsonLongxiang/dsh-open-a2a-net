@@ -253,9 +253,31 @@ describe('the team\'s agent presets: shipped in the bundle layer, required of a 
     expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
     presets['session-m'] = 'superagent-member-work'
     expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
+    presets['session-m'] = 'personal-assistant'
+    expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
+    expect(presetRefusal(undefined, ['session-m'], of, true)).toContain('superagent-member')
     expect(presetRefusal('session-s', ['session-m'], of)).toContain('superagent-router')
     expect(presetRefusal('session-r', ['session-s'], of)).toContain('superagent-member')
     expect(presetRefusal('session-r', ['session-cold'], of)).toBeUndefined()
+  })
+
+  it('personal-assistant role allows read/follow-up and non-ygl market MCP tools while refusing shell, writes, ygl, and team tools (#971)', async () => {
+    const { roleToolRefusal } = await import('../../src/superagent/host/role-tools.ts')
+    expect(roleToolRefusal('assistant', 'read')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'glob')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'grep')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'skill')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'todo_write')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'present')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'a2a_whoami')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'schedule_create', { target: 'this_session' })).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'schedule_create', { target: 'new_session' })).toContain('this_session')
+    expect(roleToolRefusal('assistant', 'mcp__market__arrange_work')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'mcp__workbench_market__decision_propose')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'mcp__market__arrange_work', undefined, [], ['mcp__market__arrange_work'])).toContain('blocked')
+    for (const denied of ['bash', 'pwsh', 'write', 'edit', 'subagent', 'send_message', 'a2a_route', 'superagent_route', 'a2a_ticket_report', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_outbound_request', 'mcp__ygl__trees', 'mcp__ygl__read']) {
+      expect(roleToolRefusal('assistant', denied), denied).toBeDefined()
+    }
   })
 
   it('the host refuses such settings', async () => {

@@ -27,8 +27,8 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 it('ships generated inline router text without changing preset ids or composition', () => {
   expect(patch).toBe(renderPresetPatch())
-  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], 'member-work': ['member', 'member-work', 'team-transport'], observer: ['observer', 'team-transport'] })
-  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder'])
+  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], 'member-work': ['member', 'member-work', 'team-transport'], observer: ['observer', 'team-transport'], 'personal-assistant': ['personal-assistant'] })
+  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant'])
   expect(prompt).toBe(presetPrompt('router'))
   const expectedComposition = {
     // #900: the Windows ygl MCP row runs this node on the resolved entry script (router, member, observer).
@@ -39,6 +39,8 @@ it('ships generated inline router text without changing preset ids or compositio
     'superagent-observer': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
     // #83: the builder gains the read-only search and skill rows, so its composition digest moves with them.
     'superagent-builder': '4e36bbf212a2b60b8f677618d92f2b3450d48a6e61f328d3d2d25d6f1c961775',
+    // #971: personal assistant uses read-only fs, search, skills, self-schedule, todo, present, compaction (no shell/ygl).
+    'personal-assistant': '9088963ac045494ceb5b5116e9ec528db2834c6d15c377def31397bb799c731a',
   }
   for (const row of presets) {
     expect(digest(JSON.stringify(row.config!.plugins.filter((p: Row) => p.id !== 'persona')))).toBe(expectedComposition[row.config!.id as keyof typeof expectedComposition])
@@ -94,6 +96,31 @@ it('retains upstream member initiative as a proposal, never a self-assignment or
   expect(member).toContain('including what you propose')
   expect(member).toContain('a2a_outbound_request')
   expect(member).toContain('not your permission to run a2a-net route')
+})
+
+it('ships personal-assistant preset outside team ticket dispatch with market-MCP and confirmation-card boundaries (#971)', () => {
+  const pa = presets.find(row => row.config?.id === 'personal-assistant')!
+  expect(pa).toBeDefined()
+  const pluginIds = pa.config!.plugins.map((p: Row) => p.id)
+  expect(pluginIds).not.toContain('shell')
+  expect(pluginIds).not.toContain('mcp-ygl')
+  expect(pluginIds).not.toContain('mcp-ygl-win')
+  const fsPlugin = pa.config!.plugins.find((p: Row) => p.id === 'tool-fs')
+  expect(fsPlugin?.config).toEqual({ write: false, edit: false })
+  const paPrompt = persona(pa).prefix as string
+  expect(paPrompt).toBe(presetPrompt('personal-assistant'))
+  for (const clause of [
+    'outside that team\'s ticket dispatch and execution flow',
+    'workbench market\'s personal MCP tools',
+    'confirmation card',
+    '等你拍板',
+    'never executed directly from chat',
+    're-checked against their current permissions',
+  ]) {
+    expect(paPrompt).toContain(clause)
+  }
+  const rendered = renderPrompt({ sections: [{ name: 'a2a:personal-assistant', text: paPrompt }], contexts: [], tools: [], variables: { model: 'test-model' } })
+  expect(rendered).not.toContain('{{')
 })
 
 describe.each(['router', 'member', 'observer'])('%s host-managed transport contract', role => {
