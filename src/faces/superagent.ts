@@ -26,8 +26,8 @@ import type { SuperagentHost } from '../superagent/host/index.ts'
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
-import { browserOwnerProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
-import { issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
+import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
+import { OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -304,6 +304,38 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
   }
 
   {
+    // Delivery ledger: the control gate reads; only a live request-bound owner capability scores.
+    ctx.effect(() => webServer.register({
+      kind: 'exact', path: '/__dsh_a2a/superagent/deliverables',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        if (req.method === 'GET') {
+          if ((req.headers[OWNER_DELEGATE_HEADER] !== undefined || needsTeamDelegateProof(req)) && !requireBrowserOwner(req, send)) return
+          const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('teamId') ?? ''
+          const team = superagentTeams.get(id)
+          if (!team) { send(404, { ok: false, code: 'team', error: 'no such team' }); return }
+          send(team.deliverables.ready ? 200 : 503, { ok: team.deliverables.ready, deliverables: team.deliverableRows(), conflicts: team.deliverables.conflicts() }); return
+        }
+        if (req.method !== 'POST') { send(405, { ok: false, code: 'method' }); return }
+        readJsonBody(req, res, body => {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) { send(400, { ok: false, code: 'body' }); return }
+          const f = body as Record<string, unknown>
+          if ((f.teamId !== undefined && typeof f.teamId !== 'string') || typeof f.id !== 'string' || f.id.length > 500
+            || !Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
+            || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))
+            || (f.feedback !== undefined && (typeof f.feedback !== 'string' || f.feedback.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
+          const teamId = typeof f.teamId === 'string' ? f.teamId : ''
+          let connection: unknown
+          try { connection = ctx.get('connection') } catch { /* refuse unavailable authentication */ }
+          const proof = deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, score: f.score as number, reason: f.reason as string ?? '', feedback: f.feedback as string ?? '' })
+          if (!proof.ok) { send(proof.status, proof); return }
+          const team = superagentTeams.get(teamId)
+          if (!team) { send(404, { ok: false, code: 'team', error: 'no such team' }); return }
+          send(200, team.scoreDeliverable(proof.capability, f.id, f.score, f.reason, f.feedback))
+        })
+      }),
+    }), 'a2a: delivery ledger face')
+
     // Decision cards: what waits for the owner, and their decision (C3, C5).
     ctx.effect(() => webServer.register({
       kind: 'exact',
@@ -438,6 +470,19 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     }
     ctx.effect(() => webServer.register({
       kind: 'exact',
+      path: '/__dsh_a2a/superagent/members',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        if (req.method !== 'GET') { send(405, { ok: false, error: 'method not allowed' }); return }
+        if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
+        const params = new URL(req.url ?? '/', 'http://x').searchParams
+        const asked = superagentTeams!.get(params.get('teamId') ?? undefined)
+        if (asked === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+        send(200, asked.membersView())
+      }),
+    }), 'a2a: superagent members face')
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
       path: '/__dsh_a2a/superagent/teams',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
@@ -445,7 +490,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           // ?session=<id>: also the requests that session's team tab sent to other instances, with their receipts.
           const asked = new URL(req.url ?? '/', 'http://localhost').searchParams.get('session') ?? ''
-          send(200, { teams: [...superagentTeams.rows().map(row => ({ ...row, ...(row.canvas !== undefined ? { address: `${config.team}/canvas/${row.canvas}`, ...(d.canvasLabel?.(row.canvas) !== undefined ? { label: d.canvasLabel(row.canvas) } : {}) } : {}) })), ...linkedTeams()],
+          send(200, { teams: [...superagentTeams.rows().map(row => ({ ...row, waiting: superagentTeams.get(row.id)?.personWaitingCount() ?? 0, ...(row.canvas !== undefined ? { address: `${config.team}/canvas/${row.canvas}`, ...(d.canvasLabel?.(row.canvas) !== undefined ? { label: d.canvasLabel(row.canvas) } : {}) } : {}) })), ...linkedTeams()],
             ...(asked !== '' && sidebarSends !== undefined ? { sent: sidebarSends.of(asked) } : {}) })
           return
         }

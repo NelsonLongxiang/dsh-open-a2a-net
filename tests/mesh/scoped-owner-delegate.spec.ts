@@ -61,6 +61,10 @@ describe('scoped owner delegate', () => {
       expect(f.audit()).toBe(accepted)
       expect((await f.send(read, { token: legacy.token, key: true })).status).toBe(200)
       expect((await f.send('/__dsh_a2a/superagent/teams', { token: f.issue(['team.read']).token })).status).toBe(200)
+      expect((await f.send('/__dsh_a2a/superagent/members', { token: f.issue(['team.read']).token })).status).toBe(200)
+      const membersDenied = await f.send('/__dsh_a2a/superagent/members', { token: reader.token, key: true })
+      expect(membersDenied.status).toBe(403)
+      expect(await membersDenied.json()).toMatchObject({ code: 'owner-delegate-scope' })
       f.revoke(reader.record.id)
       expect((await f.send(read, { token: reader.token })).status).toBe(401)
     } finally { await f.n.dispose() }

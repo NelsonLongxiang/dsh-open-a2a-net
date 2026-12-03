@@ -118,7 +118,11 @@ Do section 1 on both hosts first. Then the **owner**, on BOTH hosts:
 
 ## 3. Beyond direct peers (A cannot reach C)
 
-Home-host one-hop forwarding shipped in 0.6.34 and defaults **on from 0.6.38**. Explicit `forwardDirect: false` restores local-only CLI delivery. It only follows a local miss for a bound-signed, online CLI deposited on that home, inside the unchanged sender scope. A must directly link B's receiving member (all advertised potential receivers for a canvas), and B must link the CLI and pin A as home. The home must not be isolated and any inbound Guard prevents a second forward. The outbound hop budget remains DEFAULT-1. No links are auto-created or relaxed.
+Home-host one-hop forwarding shipped in 0.6.34 and defaults **on from 0.6.38**. Explicit `forwardDirect: false` restores local-only CLI delivery. It only follows a local miss for a bound-signed, online CLI deposited on that home, inside the unchanged sender scope. The home must not be isolated and any inbound Guard prevents a second forward. The outbound hop budget remains DEFAULT-1.
+
+For a canvas on B, A's operator links the canvas owner host; A does not need a separate direct link to every potential receiver. B's operator still links the original CLI handle into the target canvas and pins A as its home. The forward freezes the selected peer key and receiver facts at birth. A admits an unlinked member's return receipt only for that pending forward to the original local CLI, with the frozen receiver identity and a matching body-bound (Sig3) claim from the selected peer. A normal new message from an unlinked member gets no such exception. Session targets retain their existing operator-link requirement.
+
+The peer card's core is signed; its `sessionTeams` and `canvasOrg` fields are unsigned, serve-fresh claims. This model trusts the selected owner host to describe its canvas honestly; discovery alone grants no admission. Links and CLI home pins remain operator-established. See the [current receipt model](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/next/0.8/docs/design/cross-host-forward.md), §7.
 
 Long forwarded work should use async `route` plus `inbox --wait --renew`, not expect a 15s `--sync` transport window to cover an entire model turn. A late final still produces the original task's receipt, and the forwarded row keeps selected-peer receiver facts for enforced settlement.
 

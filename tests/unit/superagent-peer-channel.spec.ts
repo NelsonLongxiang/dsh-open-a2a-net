@@ -17,7 +17,7 @@ const start = Date.parse('2026-11-26T10:00:00Z')
 type RemoteDeps = Pick<SuperagentHostDeps, 'peerHostMatches' | 'signedPost'>
 const remotePeer = { ref: 'remote/01234567@abcdef12', url: 'https://peer.example.test', key: 'fixture-host-key' }
 
-async function fixture(remote?: RemoteDeps & { key?: string }) {
+async function fixture(remote?: RemoteDeps & { key?: string }, handles = false) {
   const home = mkdtempSync(join(tmpdir(), 'peer-channel-'))
   let members = [router, sender, peer, observer]
   const clock = { now: start }
@@ -27,6 +27,7 @@ async function fixture(remote?: RemoteDeps & { key?: string }) {
     canvasTeam: () => ({ local: members, remote: remote === undefined ? [] : [{ ...remotePeer, key: remote.key ?? remotePeer.key }] }),
     peerHostMatches: remote?.peerHostMatches, signedPost: remote?.signedPost,
     peerTeamAddress: () => 'fixture/canvas/team@abcdef12', deliverPeerMessage: deliver,
+    ...(handles ? { handleOf: (id: string) => id === peer ? 'fixture/aaaa1111' : 'fixture/bbbb2222', sessionName: (id: string) => id === peer ? 'Peer reviewer' : id } : {}),
     now: () => new Date(clock.now).toISOString(),
     presetOf: (id: string) => id === observer || id === peer ? 'superagent-observer' : id === router ? 'superagent-router' : 'superagent-member',
   } as unknown as SuperagentHostDeps
@@ -57,6 +58,28 @@ function generation(host: SuperagentHost, id: string): string {
 }
 
 describe('#931 B grant lifetime and decision boundaries', () => {
+  it('#921 peer proposals do not resolve a dispatch handle alias, even with a current peer binding', async () => {
+    const f = await fixture(undefined, true)
+    try {
+      expect(await f.host.proposePeerChannel(sender, f.ticket, 'fixture/aaaa1111', 'Alias')).toMatchObject({ ok: false, code: 'not-granted' })
+      expect(f.host.peerGrantViews(sender)).toEqual([])
+    } finally { await f.host.stop() }
+  })
+
+  it('#921 peer messages do not resolve a dispatch handle alias, even after a grant by name', async () => {
+    const f = await fixture(undefined, true)
+    try {
+      const id = cardId(await f.host.proposePeerChannel(sender, f.ticket, 'Peer reviewer', 'Existing name'))
+      expect(f.host.observerOrApproverDecide(observer, id, generation(f.host, id), 'o1', 'Approved fixture')).toMatchObject({ ok: true, state: 'applied' })
+      expect(await f.host.teamMessage(sender, { to: 'FIXTURE/AAAA1111', message_id: 'alias-refused', text: 'Alias' })).toMatchObject({ ok: false, code: 'not-granted' })
+      expect(f.deliver).not.toHaveBeenCalled()
+      expect(await f.host.teamMessage(sender, { to: peer, message_id: 'full-id-ok', text: 'Full id' })).toMatchObject({ ok: true, status: 'queued' })
+      expect(await f.host.teamMessage(sender, { to: 'Peer reviewer', message_id: 'name-ok', text: 'Name' })).toMatchObject({ ok: true, status: 'queued' })
+      expect(await f.host.teamMessage(sender, { to: 'peer', message_id: 'short-id-ok', text: 'Existing short id' })).toMatchObject({ ok: true, status: 'queued' })
+      expect(f.deliver).toHaveBeenCalledTimes(3)
+    } finally { await f.host.stop() }
+  })
+
   it('requires the actual observer generation and never applies an owner correction as a new grant', async () => {
     const f = await fixture()
     try {

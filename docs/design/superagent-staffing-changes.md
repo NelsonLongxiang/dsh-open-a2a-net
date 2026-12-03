@@ -4,6 +4,8 @@ Status: **approved by the owner, 2026-11-12** (「都交给你办吧，你都可
 
 Implementation check (2026-11-23, next/0.8 `856d085c`): S1a is built (#666, `src/superagent/host/staffing.ts`), and the builder blueprints use it (#670). From the `owner-local` source it carries out, each on `confirm`: `team.create`, `member.add`, `team.rules.set`; `member.retire` (owner ruling 2026-11-18, #741: never the router, a remote member, or a member that owns an open ticket — running, parked or named); `team.github.set` (PR #801, issue #800); and the #808 blueprint parts: `canvas.create`, `canvas.member.add`, `canvas.member.remove` (#809), `network.set`, `network.peer.add`, `network.peer.remove`, `network.originClaimByPeer.set` (#817), `team.approvers.set`, `session.join`, `session.seatName.set` (#820), and `team.settings.set` for the team's A2A settings only (#827). From `owner-local`, `team.retire` and `member.retemplate` are refused as `off`. Not built yet: S1b (the market entrance), S2 role templates and S3; the market's default policy has the #808 operations `off`, and `team.retire`, `member.retemplate` and `member.retire` from the market are refused as `not-yet`.
 
+Current approval boundary (#821): staffing confirmation is browser-owner only. The proposed approver confirmation in the original ruling below is not implemented by the approver tool path. See [named observer-card approval](../guides/superagent-observer-approvals.md).
+
 - **Rulings:** the five boundary points below are taken as proposed: the W2 defaults, rules proposed from the market and confirmed on the node, the node's approvers confirming, and a retired member's open ticket finishing.
 - **Next:** S1a is built; S1b, S2 and S3 remain. Each step is high tier and needs a non-self review PASS.
 - **2026-11-12, the team builder** ([superagent-builder](superagent-builder.md)): S1 is split into S1a (the core, with the source as a field) and S1b (the market's entry). The builder is a second source, `owner-local`, of the same changes. `team.rules.set` gains a `scope` and `member.add` a `profile`, for both sources (W2, W6).
@@ -140,7 +142,7 @@ It cannot read or move credentials, widen tools, or reach the owner's user.
    - creating or retiring a team, changing a template and changing rules need the owner's confirmation;
    - adding and retiring members within quota do not.
 3. **Team rules may be proposed from the market**, and confirmed on the node by default. This differs from the market document, which lets the team lead change rules directly.
-4. **Who confirms on the node.** The owner, plus approvers named on the node (the same list as outbound requests). A market-side role never confirms.
+4. **Who confirms on the node (current implementation, #821).** The browser owner confirms staffing cards. Named approvers do not confirm staffing: their existing outbound scope and the owner-enabled observer-card scope do not include these cards. A market-side role never confirms.
 5. **Retiring a member lets its open ticket finish** rather than stopping it. The alternative is stop-and-reassign, as removing a member from the canvas does today.
 
 ## Unknowns to check before S2/S3

@@ -37,6 +37,14 @@ describe('the deep link: only tab, view and a card id that fits the rule', () =>
 })
 
 describe('the observer decision board', () => {
+  it('#821 shows a named approver receipt as settled approval, retaining its actual role', async () => {
+    const observerResult = { generation: 'approver-v1', role: 'approver', name: 'Named reviewer', at: '2026-11-30T01:00:00Z', state: 'applied', option: '甲', reason: 'fixture', canCorrect: false }
+    const group = createDecisionsGroup({ list: async () => ({ observerDecisions: [row({ observerResult })] }), decide: vi.fn() })
+    document.body.replaceChildren(group.root); await group.refresh()
+    expect(group.root.textContent).toContain('审批人代决 · Named reviewer')
+    expect(group.waiting()).toBe(0)
+    expect(Array.from(group.root.querySelectorAll('button')).some(b => b.textContent?.startsWith('记录改判'))).toBe(false)
+  })
   it('excludes settled cards from waiting and posts correction and control separately', async () => {
     const decide = vi.fn(async () => ({ status: 200, body: { ok: true } }))
     const observerResult = { generation: 'v1', name: 'Observer', at: '2026-11-26T10:00:00Z', state: 'applied', option: '知道了', reason: 'fixture', canCorrect: true, controlOptions: ['停止'] }

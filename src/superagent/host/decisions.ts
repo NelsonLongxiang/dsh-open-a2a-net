@@ -7,7 +7,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/decisions
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { parseFileRef } from '../../blob-store.ts'
 import { validObserverCardState, type ObserverCardBinding, type ObserverDecision } from './observer-decisions.ts'
@@ -293,7 +293,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 1: record the automatic decision (durable) before the card is decided. */
   autoApproveRecord(id: string, at: string, minutes: number, deliveryId: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.autoApproved === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, autoApproved: { at, by: 'host', rule: 'auto-approve', minutes, deliveryId } } : c)
     this.save()
@@ -301,7 +301,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 2: decide it with the recommendation, at the recorded time. */
   autoApproveDecide(id: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.autoApproved !== undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at: card.autoApproved!.at, text: autoApprovedText(card.recommended), by: 'host', ...(card.options.indexOf(card.recommended) >= 0 ? { option: card.options.indexOf(card.recommended) } : {}) } } : c)
     this.save()
@@ -373,6 +373,21 @@ export class DecisionBook {
     const previous = this.cards
     this.cards = next
     try { this.save() } catch (error) { this.cards = previous; throw error }
+  }
+
+  /** One append-only validation intent per delegated attempt; final effects stay in the decision book.
+   * Written before commit. Refused attempts survive card pruning; no card text or reason is copied.
+   */
+  auditObserverAttempt(card: StoredCard | undefined, input: { id: string; session: string; role: string; at: string; generation: unknown; option: unknown; reason: unknown; verdict: string }): void {
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+    const text = (value: unknown) => typeof value === 'string' ? value : ''
+    const row = { at: input.at, session: input.session, role: input.role, verdict: input.verdict,
+      cardId: card?.id ?? null, requestedIdHash: hash(input.id), generation: card?.observerBinding?.generation ?? null,
+      generationHash: hash(text(input.generation)), optionHash: hash(text(input.option)), reasonHash: hash(text(input.reason)),
+      cardHash: card === undefined ? null : hash(JSON.stringify({ source: card.source, by: card.by, question: card.question, options: card.options, level: card.level, binding: card.observerBinding })),
+    }
+    mkdirSync(dirname(this.path), { recursive: true })
+    appendFileSync(this.path + '.observer-attempts.jsonl', JSON.stringify(row) + '\n', { mode: 0o600, flush: true })
   }
 
   observerHistory(): StoredCard[] { return this.cards.filter(card => card.observerDecision !== undefined) }

@@ -8,8 +8,11 @@ import { dirname } from 'node:path'
 
 export interface SplitRecord { readonly children: readonly string[]; readonly asked: string; readonly at: string; failed?: true }
 
+interface SplitCleanup { parent: string; children: string[]; triggers: string[]; error: string; released?: true }
+
 export class SplitBook {
   private parents: Record<string, SplitRecord>
+  private cleanups: Record<string, SplitCleanup> = {}
   private childOf = new Map<string, string>()
   /** Requests being split right now: their ticket must not launch on a member. */
   private readonly splitting = new Set<string>()
@@ -18,8 +21,9 @@ export class SplitBook {
     this.parents = {}
     try {
       if (existsSync(path)) {
-        const raw = JSON.parse(readFileSync(path, 'utf8')) as { parents?: Record<string, SplitRecord> }
+        const raw = JSON.parse(readFileSync(path, 'utf8')) as { parents?: Record<string, SplitRecord>; cleanups?: Record<string, SplitCleanup> }
         this.parents = raw.parents ?? {}
+        this.cleanups = raw.cleanups ?? {}
       }
     } catch { this.parents = {} }
     this.index()
@@ -28,12 +32,13 @@ export class SplitBook {
   private index(): void {
     this.childOf = new Map()
     for (const [parent, record] of Object.entries(this.parents)) for (const child of record.children) this.childOf.set(child, parent)
+    for (const record of Object.values(this.cleanups)) for (const child of record.children) this.childOf.set(child, record.parent)
   }
 
   private save(): void {
     mkdirSync(dirname(this.path), { recursive: true })
     const temporary = `${this.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ parents: this.parents }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ parents: this.parents, cleanups: this.cleanups }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   beginFor(triggerId: string): void { this.splitting.add(triggerId) }
@@ -51,6 +56,25 @@ export class SplitBook {
     this.parents[parent] = { ...record, failed: true }
     this.save()
   }
+
+  /** Failed attempts retain a journal, separate from successful splits; they never settle a parent as a partial result. */
+  cleanupFor(triggerId: string): Readonly<SplitCleanup> | undefined { return this.cleanups[triggerId] }
+  cleanup(parent: string, triggerId: string, children: readonly string[], triggers: readonly string[], error: string): void {
+    this.cleanups[triggerId] = { parent, children: [...children], triggers: [...triggers], error }
+    this.index()
+    this.save()
+  }
+  cleanupReleased(triggerId: string): void {
+    const entry = this.cleanups[triggerId]
+    if (entry === undefined) throw Error('unknown split cleanup')
+    this.cleanups[triggerId] = { ...entry, released: true }
+    try { this.save() } catch (error) { this.cleanups[triggerId] = entry; throw error }
+  }
+  cleanupHeld(ticketId: string, triggerId: string): boolean {
+    return Object.values(this.cleanups).some(row => !row.released &&
+      (row.parent === ticketId || row.children.includes(ticketId) || row.triggers.includes(triggerId)))
+  }
+  cleanupTrigger(triggerId: string): boolean { return Object.values(this.cleanups).some(row => row.triggers.includes(triggerId)) }
 
   isParent(ticketId: string): boolean { return this.parents[ticketId] !== undefined }
   parentOf(ticketId: string): string | undefined { return this.childOf.get(ticketId) }

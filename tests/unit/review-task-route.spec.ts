@@ -213,3 +213,17 @@ describe('#885 review: the CLI replay answer, the link rule and the host wiring'
     expect(a2a.askReviewAs).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('delivery rework event retention through real review persistence', () => {
+  it('retains a verified FAIL when a new head replaces the request and across restart', async () => {
+    const m = requests(async (_a, _x, task) => task)
+    await m.r.opened('o/net#7', head, URL, 'delivery-ticket')
+    const task = m.r.list()[0]!.task
+    m.r.received({ id: 'fail-receipt', actor: { id: reviewer }, text: 'verdict: FAIL head: ' + head, at: '2026-11-25T00:00:00Z', meta: { receiptFor: task, proof: 'origin-claim', settlement: 'settled' } } as never)
+    expect(m.r.list()[0]!.verdict).toMatchObject({ checked: 'verified', pass: false })
+    await m.r.opened('o/net#7', 'fedcba9876543210', URL, 'delivery-ticket')
+    expect(m.r.list()[0]!.deliveryFailures).toEqual([{ task, head, at: '2026-11-25T00:00:00Z' }])
+    const restored = requests(async (_a, _x, task) => task, m.path)
+    expect(restored.r.list()[0]!.deliveryFailures).toEqual([{ task, head, at: '2026-11-25T00:00:00Z' }])
+  })
+})
