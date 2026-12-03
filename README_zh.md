@@ -185,6 +185,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `receiptBypassProgressIntervalMs` | `60000` | 同一任务两条这类进度回执的最小间隔；更近的按 team-scope 判并记告警。`0` 有效，表示不限间隔（仍受条数约束）；只有非有限或负值才按默认。极大的有限值等于首条之后不再放行进度。 |
 | `receiptBypassAttentionMax` | `20` | 每个欠单任务最多有多少个不同的 attention 问题可作为「已准入任务的回执」免发送方 team-scope；已放行的问题重发是同一条回执。超出的按 team-scope 判并记告警。`0` 有效，表示 attention 回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
 | `superagent` | `true` | superagent（设计 v4，团队模型 v5）：在本主机运行 superagent 自己的领域引擎（原样引入的上游 `src/core`）。绑定团队前保持空闲；`false` 关闭。团队就是一支画布团队：属主在画布上组队（总工与成员，本机或其他主机），再在 `/__dsh_a2a/superagent` 绑定画布、指定总工和允许的发送者；团队的 A2A 地址就是画布地址 `<zone>/canvas/<名字>`。总工与成员分别使用插件自带的 `superagent-router` / `superagent-member` 智能体预设；见 [`superagent.md`](src/skill/references/superagent.md)。 |
+| `superagentTeamRoleInPrompt` | `false` | 可选开关（#961 S1）：开启后通过常驻系统提示词段 `a2a:team-role`（order 8900，`{{a2a_team_role}}`）提供团队角色与规则定义，并在工单消息中省略已常驻的重复角色/规则正文；预设人设保持静态，默认关闭。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |

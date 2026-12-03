@@ -33,6 +33,8 @@ export interface SuperagentHostDeps {
   readonly sessionLoaded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
   readonly bootSettled?: () => boolean
+  /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
+  readonly teamRoleInPrompt?: boolean
   /** A local session's workspace directory, where a ticket's prepare command runs (reliability R1). */
   readonly workspaceOf?: (sessionId: string) => string | undefined
   /** Runs a prepare command; tests replace it. */

@@ -1143,6 +1143,7 @@ export class SuperagentHost {
     const pool = this.pool()
     const dispatch = this.settingsValue.dispatch
     const children = this.childTeams()
+    const inPrompt = this.d.teamRoleInPrompt === true
     if (dispatch === '' && !this.membersProfiled() && children.length === 0) return []
     const lines = ['The team\'s members. When you accept, name the one the work fits as member, by the dispatch rules and each member\'s role and rules:']
     // superagent-root-team R1: a root's members are teams; the host sends each ticket to the team named, and the team's own router decides inside it.
@@ -1151,19 +1152,26 @@ export class SuperagentHost {
       const profile = this.settingsValue.profiles[id]
       const held = this.executor.bindingOf(id)
       const repo = this.settingsValue.repos[id]
-      lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
-      for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`  - takes (${rule.name}): ${clip(rule.text, 400)}`)
+      if (inPrompt) {
+        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}`)
+      } else {
+        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
+        for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`  - takes (${rule.name}): ${clip(rule.text, 400)}`)
+      }
     }
-    if (dispatch !== '') lines.push('Dispatch rules:', clip(dispatch, 2_000))
+    if (!inPrompt && dispatch !== '') lines.push('Dispatch rules:', clip(dispatch, 2_000))
     return lines
   }
 
   /** What a member is told along with a ticket (design D6). */
   private memberNotes(member: string, ticket: Ticket): string[] {
     const profile = this.settingsValue.profiles[member]
+    const inPrompt = this.d.teamRoleInPrompt === true
     const lines: string[] = []
-    if (profile?.role !== undefined) lines.push(`your role: ${profile.role}`)
-    for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`your rule ${rule.name}: ${clip(rule.text, 600)}`)
+    if (!inPrompt) {
+      if (profile?.role !== undefined) lines.push(`your role: ${profile.role}`)
+      for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`your rule ${rule.name}: ${clip(rule.text, 600)}`)
+    }
     if (profile !== undefined) lines.push('If this ticket does not fit your role and rules, report blocked and say why; the router will choose again.')
     // The team's memory, in the card the member acts on (owner 2026-11-10: a persona line alone was not followed).
     if (this.d.hasTool?.(member, YGL_WRITE) === true || this.d.hasTool?.(member, YGL_TREES) === true) { this.ensureYglProject(); lines.push(...yglCardLines(this.yglProject(), { scope: this.yglScope(), caps: this.yglCaps(), trees: this.d.hasTool?.(member, YGL_TREES) === true })) }

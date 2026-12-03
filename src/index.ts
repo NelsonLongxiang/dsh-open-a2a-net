@@ -159,6 +159,7 @@ import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
+import { registerTeamRolePrompt } from './superagent/host/team-role-prompt.ts'
 import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
 import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
@@ -2294,7 +2295,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
-    home: join(home, 'a2a'), logger,
+    home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
@@ -2512,6 +2513,26 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
     registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
+    // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
+    if (config.superagentTeamRoleInPrompt === true) {
+      registerTeamRolePrompt(ctx.systemPrompt, {
+        enabled: () => config.superagentTeamRoleInPrompt === true,
+        teamOfSession: id => {
+          const team = superagentTeams!.ofSession(id)
+          if (team === undefined) return undefined
+          const teamKey = superagentTeams!.idOf(team) ?? ''
+          return {
+            teamKey: teamKey === '' ? 'primary' : teamKey,
+            roleOf: sessionId => team.roleOf(sessionId),
+            displayName: sessionId => { const agent = sessionNodes.get(sessionId) ?? liveRoots.get(sessionId); return agent === undefined ? sessionId : nodeMetadataOf(agent).name },
+            settings: team.settings,
+            revisions: team.ruleChanges.view().revisions,
+            children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
+          }
+        },
+        warn: message => logger.warn(message),
+      })
+    }
     // superagent-builder BS1: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
     const builderInventory = (): InventoryInput => ({
