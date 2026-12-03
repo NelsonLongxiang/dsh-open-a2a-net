@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, linkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BlobStore, LOCAL_TICKET_BLOB_PREFIX } from '../../src/blob-store.ts'
@@ -33,6 +33,13 @@ describe('#983 scoped ticket artifact source', () => {
     const link = join(f.artifact, 'link.txt'); symlinkSync(outside, link)
     for (const p of [outside, hidden, link, join(f.project, 'tmp', 'another-ticket', 'x')]) expect(() => readTicketFileSources(f.project, f.context.ticketId, [p])).toThrow()
     expect(f.store.grantsBy('sender')).toHaveLength(0)
+  })
+  it('refuses a ticket-local hard link to bytes outside its namespace before granting anything', () => {
+    const f = fixture(), outside = join(f.root, 'outside.txt'), alias = join(f.artifact, 'hard.txt')
+    writeFileSync(outside, 'synthetic bytes outside this ticket'); linkSync(outside, alias)
+    expect(f.book.prepare(f.context, [alias], 'progress', 'hard-link refusal')).toMatchObject({ ok: false, code: 'source-path-denied' })
+    expect(f.store.grantsBy('sender')).toEqual([])
+    expect(existsSync(f.path)).toBe(false)
   })
   it('recognizes the declared ticket worktree below a container workspace without reading another task', () => {
     const f = fixture(), worktree = join(f.project, '.worktrees', f.context.ticketId), dir = join(worktree, 'tmp', f.context.ticketId)

@@ -54,6 +54,32 @@ async function team(remote = false, initialWorkspaceKnown = true) {
 }
 
 describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
+  it.each(['deliverable', 'file_to', 'delivery_key'])('a peer-channel proposal refuses the merged report-only field %s before proposing', async field => {
+    const f = await team()
+    try {
+      const proposal = vi.spyOn(f.h, 'proposePeerChannel')
+      expect(await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'exclusive peer request', peer_channel: { to: receiver }, [field]: field === 'deliverable' ? { result: 'artifact', to: 'owner' } : 'not-a-peer-field' })).toMatchObject({ ok: false, code: 'peer-channel-arguments' })
+      expect(proposal).not.toHaveBeenCalled()
+      expect(f.store.grantsBy(sender)).toEqual([])
+    } finally { await f.h.stop() }
+  })
+  it.each([false, true])('the public file face never admits the internal audience even when the presented identity matches (cli=%s)', cli => {
+    const internal = LOCAL_TICKET_BLOB_PREFIX + 'synthetic-delivery'
+    expect(grantAdmits(internal, internal, internal, 'fixture', () => [internal], cli)).toBe(false)
+  })
+  it('a changed current assignment after staging refuses the report despite unchanged member and workspace bindings', async () => {
+    const f = await team()
+    try {
+      await f.approve()
+      const assignment = vi.spyOn(f.h as unknown as { peerAssignment(member: string, ticket: string): string | undefined }, 'peerAssignment')
+      const report = vi.spyOn(f.h, 'report'), real = f.store.lease.bind(f.store)
+      vi.spyOn(f.store, 'lease').mockImplementation((bytes, meta) => { const staged = real(bytes, meta); assignment.mockReturnValue('replacement-assignment'); return staged })
+      expect(await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'assignment changed during staging', files: [f.path], file_to: receiver })).toMatchObject({ ok: false, code: 'file-delivery-binding-changed', delivery: { state: 'not-authorized' } })
+      expect(report).not.toHaveBeenCalled()
+      expect(f.store.grantsBy(sender)).toEqual([])
+      expect(f.sent.some(([, text]) => text.startsWith('[superagent ticket file references;'))).toBe(false)
+    } finally { await f.h.stop() }
+  })
   it('ordinary progress/ready needs no owner question; approved receiver fetches exact bytes and the identical reference reaches later dispatch', async () => {
     const f = await team()
     try {
