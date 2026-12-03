@@ -73,6 +73,47 @@ function makeTeam(opts: TeamFixtureOpts = {}) {
 }
 
 describe('#1019 workbench proposer reply delivery', () => {
+  it.each([false, true])('#1013 parallel: an owner answer withdraws an unsent question reply (card=%s)', async hasCard => {
+    const m = makeTeam()
+    try {
+      m.loaded.delete('session-o')
+      const filed = await m.callTool('a2a_ticket_request', 'session-a', { text: '待答问题回复' })
+      const accepted = m.route({ trigger_id: filed.trigger_id, kind: 'accept', title: '问题回复', scope: 's', reason: 'r', member: 'session-b' })
+      await vi.waitFor(() => { expect(m.h.executor.list().some(b => b.ticketId === accepted.ticket_id && b.member === 'session-b')).toBe(true) })
+      m.loaded.delete('session-a')
+      expect(m.h.report('session-b', { state: 'waiting', summary: '待确认', question: '撤回未发问题？', ...(hasCard ? { decision: { level: 'P1' as const, options: ['甲', '乙'], recommended: '甲' } } : {}) }, accepted.ticket_id)).toMatchObject({ ok: true })
+      const reply = await m.callTool('superagent_reply', 'session-r', { purpose: 'attention', ticket_id: accepted.ticket_id, question: '撤回未发问题？', text: '这条问题已不用再送' })
+      expect(reply).toMatchObject({ ok: true, reply: { status: 'pending' } })
+      const attach = vi.spyOn(m.h.engine, 'attach').mockImplementationOnce(() => { throw new Error('fixture attachment failure') })
+      expect(m.h.answer(accepted.ticket_id, '这次入单失败')).toMatchObject({ ok: false, code: 'refused' })
+      attach.mockRestore()
+      expect(m.h.store.messages.get(reply.reply.id)?.status).toBe('pending')
+      expect(m.h.store.tickets.get(accepted.ticket_id)!.attention).toBeDefined()
+      expect(m.h.answer(accepted.ticket_id, '属主已经明确答复')).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(accepted.ticket_id)!.attention).toBeUndefined()
+      expect(m.h.store.messages.get(reply.reply.id)).toMatchObject({ status: 'dropped', reason: 'withdrawn' })
+      m.loaded.add('session-a')
+      await m.flushAsync()
+      expect(m.repliesFor('session-a').some(text => text.includes('这条问题已不用再送'))).toBe(false)
+      expect(m.h.observerDecisionReceipts('session-b', accepted.ticket_id)).toMatchObject({ receipts: [] })
+    } finally { await m.h.stop() }
+  })
+  it('#1013 parallel: an already delivered question reply remains in the delivery audit', async () => {
+    const m = makeTeam()
+    try {
+      m.loaded.delete('session-o')
+      const filed = await m.callTool('a2a_ticket_request', 'session-a', { text: '已发问题回复保留' })
+      const accepted = m.route({ trigger_id: filed.trigger_id, kind: 'accept', title: '已发审计', scope: 's', reason: 'r', member: 'session-b' })
+      await vi.waitFor(() => { expect(m.h.executor.list().some(b => b.ticketId === accepted.ticket_id && b.member === 'session-b')).toBe(true) })
+      m.h.report('session-b', { state: 'waiting', summary: '待答', question: '已经送达？' }, accepted.ticket_id)
+      const reply = await m.callTool('superagent_reply', 'session-r', { purpose: 'attention', ticket_id: accepted.ticket_id, question: '已经送达？', text: '已经发出的问题' })
+      expect(reply).toMatchObject({ ok: true, reply: { status: 'sent' } })
+      const before = m.h.store.messages.get(reply.reply.id)
+      expect(m.h.answer(accepted.ticket_id, '已经答复')).toMatchObject({ ok: true })
+      expect(m.h.store.messages.get(reply.reply.id)).toEqual(before)
+    } finally { await m.h.stop() }
+  })
+
   it('acceptance 1: local member proposes -> ticket assigned to another member -> ready -> reply delivers to and wakes proposing member', async () => {
     const m = makeTeam()
     try {

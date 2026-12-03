@@ -194,15 +194,19 @@ export async function readDecisions(): Promise<DecisionsRead> {
 export function DecisionList({ t }: TeamDecisionsTabProps) {
   const [rows, setRows] = useState<readonly DecisionRow[]>([])
   const [problem, setProblem] = useState<'denied' | 'failed' | undefined>(undefined)
+  const reading = useRef({ next: 0, applied: 0 })
   const load = useCallback(async (): Promise<void> => {
+    const version = ++reading.current.next
     const read = await readDecisions()
+    if (version < reading.current.applied) return
+    reading.current.applied = version
     if (read.state === 'ready') { setRows(read.rows); setProblem(undefined); return }
     setProblem(read.state)
   }, [])
   useEffect(() => {
     void load()
     const timer = setInterval(() => { void load() }, POLL_MS)
-    return () => { clearInterval(timer) }
+    return () => { clearInterval(timer); reading.current.applied = ++reading.current.next }
   }, [load])
   if (rows.length === 0 && problem === undefined) return null
   // #894 review B3: cards the host already closed (timeout) or took (#888 D5) are shown but not waiting.
