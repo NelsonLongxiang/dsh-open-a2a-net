@@ -281,7 +281,12 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const question = str(args.question)
       const sent = args.purpose === 'attention' && question !== undefined ? attentionText(text, question) : text
       const request = { purpose: args.purpose as 'answer' | 'result' | 'attention', text: sent, ...(str(args.ticket_id) !== undefined ? { ticketId: str(args.ticket_id)! } : {}), ...(str(args.trigger_id) !== undefined ? { triggerId: str(args.trigger_id)! } : {}), ...(str(args.question) !== undefined ? { question: str(args.question)! } : {}) } as ReplyRequest
-      try { const reply = h.engine.reply(request); return { ok: true, reply: json(reply) } } catch (error) { return refusal(h, error, { ...(str(args.trigger_id) !== undefined ? { trigger: str(args.trigger_id)! } : {}), ...(str(args.ticket_id) !== undefined ? { ticket: str(args.ticket_id)! } : {}) }) }
+      try {
+        const reply = h.engine.reply(request)
+        h.pass()
+        const status = h.store.messages.get(reply.id)?.status ?? reply.status
+        return { ok: true, reply: json({ ...reply, status }) }
+      } catch (error) { return refusal(h, error, { ...(str(args.trigger_id) !== undefined ? { trigger: str(args.trigger_id)! } : {}), ...(str(args.ticket_id) !== undefined ? { ticket: str(args.ticket_id)! } : {}) }) }
     },
   }))
 
