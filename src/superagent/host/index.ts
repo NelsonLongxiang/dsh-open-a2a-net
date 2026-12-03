@@ -16,7 +16,7 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -179,6 +179,7 @@ interface ObserverCard { readonly name: string; readonly for: readonly string[] 
 export class SuperagentHost {
   readonly store: JsonRepositories
   readonly engine: Engine
+  private readonly outbox: Outbox
   private settingsValue: TeamSettings
   private readonly settingsPath: string
   /** Candidates waiting to reach the router, by evalId; delivered ones stay until the engine releases them. */
@@ -270,7 +271,7 @@ export class SuperagentHost {
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
-    const outbox: Outbox = {
+    const outbox: Outbox = this.outbox = {
       send: message => {
         if (this.store.messages.get(message.id) !== undefined) return
         // #1019: human/CLI workbench replies have no target session and are sent once stored; member/observer requests stay
@@ -3232,6 +3233,16 @@ export class SuperagentHost {
     void this.mcp.refreshAll().catch(error => { this.d.logger.warn('superagent: team MCP tool lists not read: %s', String(error)) }).finally(() => { this.mcpReading = false })
   }
 
+  /** Consume only the answered version, using the same unsent-reply withdrawal as the engine. Call inside a state transaction. */
+  private consumeAnsweredQuestion(ticket: Ticket, version: string): boolean {
+    this.outbox.withdraw(key('attention-reply', version))
+    if (ticket.attention?.id !== version) return false
+    delete ticket.attention
+    ticket.updatedAt = this.now()
+    this.store.tickets.save(ticket)
+    return true
+  }
+
   /** Recover old owner answers that reached their ticket but left that same question waiting. */
   private reconcileAnsweredQuestions(): void {
     if (!this.decisions.observerStorageReady) return
@@ -3250,10 +3261,8 @@ export class SuperagentHost {
     this.store.atomic(() => {
       for (const id of ids) {
         const ticket = this.store.tickets.get(id)
-        if (ticket === undefined || !answered(ticket)) continue
-        delete ticket.attention
-        ticket.updatedAt = this.now()
-        this.store.tickets.save(ticket)
+        if (ticket === undefined || ticket.attention === undefined || !answered(ticket)) continue
+        this.consumeAnsweredQuestion(ticket, ticket.attention.id)
       }
     })
     this.questionTick()
@@ -3713,16 +3722,11 @@ export class SuperagentHost {
     const trigger = this.workbenchTrigger(body)
     let answered = false
     try {
-      this.engine.receive(trigger)
       this.store.atomic(() => {
+        this.engine.receive(trigger)
         this.engine.attach(ticketId, trigger.id)
         const ticket = this.store.tickets.get(ticketId)
-        if (questionVersion !== undefined && ticket?.attention?.id === questionVersion) {
-          answered = true
-          delete ticket.attention
-          ticket.updatedAt = this.now()
-          this.store.tickets.save(ticket)
-        }
+        if (questionVersion !== undefined && ticket !== undefined) answered = this.consumeAnsweredQuestion(ticket, questionVersion)
       })
     } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
     if (answered) this.questionTick()

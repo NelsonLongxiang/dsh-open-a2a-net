@@ -3,13 +3,13 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { AUTO_ACK_TEXT, ticketCardId, type DecisionSpec } from '../../src/superagent/host/decisions.ts'
 
 const spec = (level: DecisionSpec['level'] = 'P2'): DecisionSpec => ({ level, options: ['甲', '乙'], recommended: '甲' })
 
-async function team(withObserver = false) {
+async function team(withObserver = false, now?: () => string) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const sent: Array<[string, string]> = []
@@ -17,7 +17,7 @@ async function team(withObserver = false) {
   const presetOf = (id: string) => id === 'session-o' ? 'superagent-observer' : id === 'session-r' ? 'superagent-router' : 'superagent-member'
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', ...(withObserver ? ['session-o'] : [])], remote: [] } : undefined, home, logger: { info: () => {}, warn: () => {} },
-    presetOf, sessionLoaded: () => true, bootSettled: () => true,
+    presetOf, sessionLoaded: () => true, bootSettled: () => true, ...(now === undefined ? {} : { now }),
     deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, presetOf)).toMatchObject({ ok: true })
@@ -34,6 +34,55 @@ async function team(withObserver = false) {
 }
 
 describe('#934 a card no longer waiting', () => {
+  it('#1013 parallel: a legacy text answer without a stored card consumes its question', async () => {
+    const m = await team()
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '老格式', question: '缺卡文本问题？' }, id)
+      expect(m.h.decisions.get(ticketCardId(id, '缺卡文本问题？'))).toBeUndefined()
+      expect(m.h.answer(id, '属主明确答复')).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(id)!.attention).toBeUndefined()
+      expect(m.h.ticket(id)!.stage).not.toEqual({ stage: 'person', action: 'answer' })
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 parallel: pruning an answered card cannot resurrect its question', async () => {
+    let time = Date.parse('2026-12-01T00:00:00Z')
+    const m = await team(false, () => new Date(time).toISOString())
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '已答后不重列？', decision: spec('P1') }, id)
+      const cardId = ticketCardId(id, '已答后不重列？')
+      expect(m.h.answer(id, '', 'o1')).toMatchObject({ ok: true })
+      expect(m.h.decisions.get(cardId)?.decided).toBeDefined()
+      time += 90 * 24 * 3_600_000
+      m.h.decisions.prune()
+      expect(m.h.decisions.get(cardId)).toBeUndefined()
+      expect(m.h.decisionCards().map(card => card.id)).not.toContain(cardId)
+      expect(m.h.store.tickets.get(id)!.attention).toBeUndefined()
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 parallel: failed answer attachment rolls back intake and keeps the question', async () => {
+    const m = await team()
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '入单失败仍未答？', decision: spec('P1') }, id)
+      const before = { threads: m.h.store.threads.active(), attention: m.h.store.tickets.get(id)!.attention, disk: readFileSync(join(m.home, 'superagent', 'state.json'), 'utf8') }
+      const receive = vi.spyOn(m.h.engine, 'receive')
+      const attach = vi.spyOn(m.h.engine, 'attach').mockImplementation(() => { throw new Error('fixture attachment failure') })
+      const result = m.h.answer(id, '这次不能提交')
+      const trigger = receive.mock.calls[0]?.[0]
+      attach.mockRestore(); receive.mockRestore()
+      expect(result).toMatchObject({ ok: false, code: 'refused' })
+      expect(trigger).toBeDefined()
+      expect(m.h.store.triggers.get(trigger!.id)).toBeUndefined()
+      expect(m.h.store.threads.active()).toEqual(before.threads)
+      expect(readFileSync(join(m.home, 'superagent', 'state.json'), 'utf8')).toBe(before.disk)
+      expect(m.h.store.tickets.get(id)!.attention).toEqual(before.attention)
+      expect(m.h.decisions.get(ticketCardId(id, '入单失败仍未答？'))?.decided).toBeUndefined()
+    } finally { await m.h.stop() }
+  })
   it.each(['option', 'text'] as const)('#1013 review: the owner can answer a held question with %s', async how => {
     const m = await team(true)
     try {
