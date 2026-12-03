@@ -16,9 +16,13 @@
 /** What a call can touch. */
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
-const CREDENTIAL_FILE: readonly RegExp[] = [
-  /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/, /[\w-]\.(pem|p12|key)(["'\s]|$)/,
-  /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/, /\/secrets?(\/|["'\s]|$)/, /\.token\b/, /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
+const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
+  /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
+  /[\w-]\.(pem|p12)(["'\s]|$)/,
+  /(?:\/[^\s"'/]*|[\w-]+-)[\w-]*\.key(["'\s]|$)|(?:^|[\s"'=])[\w-]+\.key(["']|$|\s+(?![=!<>&?:+\-*/%]|\|\|))/,
+  /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
+  /(?:^|[\s"'=~])(?:\.token|[^\s"'=]*\/[\w.-]+\.token)(["'\s]|$)/,
+  /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
   /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
   /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
@@ -26,9 +30,27 @@ const CREDENTIAL_FILE: readonly RegExp[] = [
   // and the ygl workspace database files.
   /\bcli\.json\b/, /\.dsh\/state\//, /\.dsh\/profiles\/[^\s"']*cordis[^\s"'/]*\.ya?ml/, /ygl[^\s"']*\.db\b/,
 ]
+const SECRETS_DIR = /\/secrets?(\/|["'\s]|$)/
+const SECRETS_TOKEN = /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g
+const SOURCE_OR_TEST_EXT = /\.(?:[cm]?[jt]sx?|md)$/i
+const PROTECTED_ROOT = /(^|\/)(\.ssh|\.a2a|\.aws|\.dsh|\.config|\.claude|etc|run|var)\/|\/(private\/)?tmp\/claude-\d+\//
 const AUTH_HEADER = /\bAuthorization["']?\s*:|\bBearer\s+[A-Za-z0-9._~+/-]{8,}|\bx-api-key["']?\s*:/i
 /** Places other sessions keep their files: Claude Code scratch directories, DSH session logs, shared side-session notes. */
 const OTHER_SESSION: readonly RegExp[] = [/\/(private\/)?tmp\/claude-\d+\//, /\.dsh\/sessions\//, /side-session-notes/, /\.claude\/projects\//]
+
+/**
+ * Whether `text` names a protected credential file (#895).
+ * Ordinary source/test/doc files sitting under a repo `secrets/` folder (e.g. `src/secrets/index.ts`,
+ * `tests/unit/secrets/helper.spec.ts`) do not count as credential files unless they also match a real credential
+ * filename/extension or sit inside a system/session root.
+ */
+function matchesFile(text: string): boolean {
+  if (CREDENTIAL_FILE_STRICT.some(re => re.test(text))) return true
+  if (!SECRETS_DIR.test(text)) return false
+  const tokens = text.match(SECRETS_TOKEN)
+  if (tokens === null || tokens.length === 0) return true
+  return tokens.some(tok => !(SOURCE_OR_TEST_EXT.test(tok) && !PROTECTED_ROOT.test(tok)))
+}
 
 /** The text a call's arguments put on the host: a shell command, a path, a URL and headers. */
 function callText(args: unknown): string {
@@ -50,7 +72,7 @@ export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
-  if (CREDENTIAL_FILE.some(re => re.test(text))) kinds.push('credential-file')
+  if (matchesFile(text)) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
@@ -69,7 +91,6 @@ export function redactedPreview(args: unknown, cap = 200): string {
 /** What the host does with a call: every hit is `kinds` (recorded); `card` is the part that raises the owner's P1 card. */
 export interface CredentialVerdict { readonly kinds: CredentialKind[]; readonly card: CredentialKind[] }
 
-const matchesFile = (text: string): boolean => CREDENTIAL_FILE.some(re => re.test(text))
 const matchesOther = (text: string): boolean => OTHER_SESSION.some(re => re.test(text))
 
 /** The first string among the named fields of a structured call, or undefined when none is a string. */
@@ -116,7 +137,93 @@ const QUIET = new Set(['ls', 'find', 'tree', 'stat', 'du', 'df', 'echo', 'printf
 const GIT_READS = new Set(['add', 'show', 'diff', 'cat-file', 'archive', 'stash', 'hash-object', 'grep', 'log'])
 // A request call in program text. No trailing \b after a call's `(`: fetch("https://…") has a quote there, and a word boundary needs a word character on one side (#947 review B1).
 const AUTH_REQUEST_CODE = /\b(?:fetch\s*\(|got\s*\(|https?\.(?:request|get)\b|(?:axios|XMLHttpRequest|urlopen|urllib|aiohttp|httpx|HttpClient|curl|wget)\b|requests\.|http\.client|Invoke-(?:WebRequest|RestMethod))/
-const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|open\s*\(|tools\.(read|read_image|grep|bash)|\.read\s*\(|execSync|spawnSync|execFile|exec\s*\()|\b(cat|head|tail|cp|scp|base64|source)\s/
+const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|open\s*\(|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy|subprocess\.(?:run|check_output|Popen)|os\.system\s*\(|tools\.(read|read_image|grep|bash)|\.read\s*\(|execSync|spawnSync|execFile|exec\s*\()|\b(cat|head|tail|cp|scp|base64|source)\s/
+
+/**
+ * Extract actual file targets, pattern files, and file globs for pattern-first search/stream tools (`grep`, `rg`, `sed`,
+ * `awk`), skipping option values (`-C 5`, `-A 3`, `-e PATTERN`, `-g GLOB`, `-F sep`, `-v k=v`, etc.) so a search pattern
+ * never shifts into file-target position (#895).
+ */
+const GREP_VALUE_OPTS = new Set([
+  '-A', '--after-context', '-B', '--before-context', '-C', '--context',
+  '-m', '--max-count', '-d', '--directories', '-D', '--devices',
+  '--binary-files', '--color', '--colour', '--label',
+  '-t', '--type', '-T', '--type-not', '--max-depth', '--max-columns',
+  '--max-filesize', '-j', '--threads', '-M', '--encoding', '--engine',
+])
+const GREP_GLOB_OPTS = new Set(['-g', '--glob', '--iglob', '--include', '--exclude'])
+
+function patternCommandTargets(verb: string, rest: readonly string[]): { targets: string[]; patternFiles: string[]; globs: string[] } {
+  const positionals: string[] = []
+  const patternFiles: string[] = []
+  const globs: string[] = []
+  let hasExplicitPattern = false
+  let afterDoubleDash = false
+  for (let i = 0; i < rest.length; i++) {
+    const item = rest[i]!
+    if (!afterDoubleDash && item === '--') { afterDoubleDash = true; continue }
+    if (/^\d?[<>]/.test(item)) {
+      // Skip bare redirection token and its target (redirects are checked separately above).
+      if (/^\d?(?:>>?|<)$/.test(item)) i++
+      continue
+    }
+    if (!afterDoubleDash && item.startsWith('-') && item.length > 1) {
+      if (verb === 'sed') {
+        if (item === '-e' || item === '--expression') { hasExplicitPattern = true; i++; continue }
+        if (item.startsWith('--expression=')) { hasExplicitPattern = true; continue }
+        if (item === '-f' || item === '--file') { if (rest[i + 1] !== undefined) patternFiles.push(rest[++i]!); continue }
+        if (item.startsWith('--file=')) { patternFiles.push(item.slice('--file='.length)); continue }
+        // BSD `sed -i ''` passes an empty backup suffix as the next word.
+        if (item === '-i' && rest[i + 1] === '') { i++; continue }
+        continue
+      }
+      if (verb === 'awk') {
+        if (item === '-F' || item === '--field-separator' || item === '-v' || item === '--assign') { i++; continue }
+        if (item === '-f' || item === '--file') { if (rest[i + 1] !== undefined) patternFiles.push(rest[++i]!); continue }
+        if (item.startsWith('--file=')) { patternFiles.push(item.slice('--file='.length)); continue }
+        continue
+      }
+      // grep / egrep / fgrep / rg / ag / ack
+      if (item === '-e' || item === '--regexp') { hasExplicitPattern = true; i++; continue }
+      if (item.startsWith('--regexp=') || (/^-[A-Za-z]*e/.test(item) && item.length > 2 && !item.startsWith('--'))) { hasExplicitPattern = true; continue }
+      if (item === '-f' || item === '--file') { if (rest[i + 1] !== undefined) patternFiles.push(rest[++i]!); continue }
+      if (item.startsWith('--file=')) { patternFiles.push(item.slice('--file='.length)); continue }
+      if (GREP_GLOB_OPTS.has(item)) { if (rest[i + 1] !== undefined) globs.push(rest[++i]!); continue }
+      const globEq = /^--(?:glob|iglob|include|exclude)=(.+)$/.exec(item)
+      if (globEq !== null) { globs.push(globEq[1]!); continue }
+      if (GREP_VALUE_OPTS.has(item)) { i++; continue }
+      // Combined short flags ending in a value-taking option, e.g. `-nC 5`, `-rnA 3`, `-ne PAT`.
+      if (/^-[A-Za-z]+$/.test(item)) {
+        const last = '-' + item[item.length - 1]!
+        if (last === '-e') { hasExplicitPattern = true; i++; continue }
+        if (last === '-f') { if (rest[i + 1] !== undefined) patternFiles.push(rest[++i]!); continue }
+        if (last === '-g') { if (rest[i + 1] !== undefined) globs.push(rest[++i]!); continue }
+        if (GREP_VALUE_OPTS.has(last)) { i++; continue }
+      }
+      continue
+    }
+    positionals.push(item)
+  }
+  const targets = hasExplicitPattern || patternFiles.length > 0 ? positionals : positionals.slice(1)
+  return { targets, patternFiles, globs }
+}
+
+/**
+ * Extract inline code from `node -e/-p <code>` or `python/python3 -c <code>` so inline scripts reuse `codeCard` target
+ * analysis instead of treating every mentioned string as a read (#895). Non-code arguments are returned separately.
+ */
+function inlineExecutorCall(verb: string, rest: readonly string[]): { code: string; extraArgs: string[] } | undefined {
+  const isNodeLike = verb === 'node' || verb === 'deno' || verb === 'bun'
+  const isPython = verb === 'python' || verb === 'python3'
+  if (!isNodeLike && !isPython) return undefined
+  const flagIdx = rest.findIndex(item => isNodeLike
+    ? (item === '-e' || item === '--eval' || item === '-p' || item === '--print')
+    : item === '-c')
+  if (flagIdx < 0 || rest[flagIdx + 1] === undefined) return undefined
+  const code = rest[flagIdx + 1]!
+  const extraArgs = [...rest.slice(0, flagIdx), ...rest.slice(flagIdx + 2)]
+  return { code, extraArgs }
+}
 
 /** Split a command at ; newline && || | & that are outside quotes, so a quoted script stays one piece. */
 function segments(command: string): string[] {
@@ -226,22 +333,29 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
       if (at >= 0 && rest[at + 1] !== undefined) { if (shellCard(rest[at + 1]!, kind, depth + 1)) return true; continue }
     }
     if (EXECUTORS.has(verb) || SHELLS.has(verb) || (verb === 'find' && rest.some(item => /^-(exec|execdir|ok|okdir)$/.test(item)))) {
+      // Inline `node -e/-p <code>` or `python3 -c <code>` reuses codeCard target analysis (#895); non-code args still check protectedHere.
+      const inline = inlineExecutorCall(verb, rest)
+      if (inline !== undefined) {
+        if (kind === 'authorization-header') {
+          if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true
+          continue
+        }
+        if (inline.extraArgs.some(protectedHere)) return true
+        if (codeCard(inline.code, kind)) return true
+        continue
+      }
       // What these run cannot be read from the command: a protected name anywhere in it counts, and so does a credential header with a request.
       if (kind === 'authorization-header') { if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true }
       else if (protectedHere(segment)) return true
       continue
     }
     if (kind === 'authorization-header') continue
-    const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
     if (PATTERN_FIRST.has(verb)) {
-      const targets = plain.slice(1)
-      // -e PATTERN gives the pattern as an option, so every plain argument is a file then; -f FILE names a pattern file that is read.
-      const named = rest.some(item => item === '-e' || item === '--regexp')
-      if ((named ? plain : targets).some(protectedHere)) return true
-      const fileOpt = rest.findIndex(item => item === '-f' || item === '--file')
-      if (fileOpt >= 0 && rest[fileOpt + 1] !== undefined && protectedHere(rest[fileOpt + 1]!)) return true
+      const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
+      if (targets.some(protectedHere) || patternFiles.some(protectedHere) || globs.some(protectedHere)) return true
       continue
     }
+    const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
     if (verb === 'git') { if (rest[0] !== undefined && GIT_READS.has(rest[0]) && plain.slice(1).some(protectedHere)) return true; continue }
     if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
     if (QUIET.has(verb)) continue
@@ -383,6 +497,15 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
  * protected value anywhere (review R1): whether that parameter holds the target cannot be read from the call, so it fails
  * closed rather than passing a real read.
  */
+/** Literal command string from `tools.bash({ command: '...' })` when statically plain text; undefined if dynamic. */
+const LITERAL_TOOLS_BASH = new RegExp(
+  String.raw`^tools\.bash\s*\(\s*\{\s*(?:command|"command"|'command')\s*:\s*(${QUOTED})\s*,?\s*\}\s*\)$`,
+)
+function unquoteLiteral(raw: string): string {
+  const inner = raw.slice(1, -1)
+  return inner.replace(/\\(.)/g, '$1')
+}
+
 function codeCard(code: string, kind: CredentialKind): boolean {
   if (kind === 'authorization-header') return AUTH_HEADER.test(code) && AUTH_REQUEST_CODE.test(code)
   const read = withoutSearchTerms(code)
@@ -394,6 +517,12 @@ function codeCard(code: string, kind: CredentialKind): boolean {
   const sites = new RegExp(READ_CODE.source, 'g')
   for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
     const window = siteWindow(read, m.index)
+    const bashLit = LITERAL_TOOLS_BASH.exec(window)
+    if (bashLit !== null) {
+      if (shellCard(unquoteLiteral(bashLit[1]!), kind)) return true
+      sites.lastIndex = m.index + window.length
+      continue
+    }
     if (hit(window) || mentions(window) || bound(window)) return true
   }
   return false
@@ -428,18 +557,20 @@ export function credentialVerdict(tool: string, args: unknown): CredentialVerdic
   const card = (rule: (kind: CredentialKind) => boolean): CredentialVerdict => ({ kinds, card: kinds.filter(rule) })
   const place = (target: string | undefined) => (kind: CredentialKind): boolean => target !== undefined && (kind === 'credential-file' ? matchesFile(target) : kind === 'other-session' ? matchesOther(target) : false)
   switch (tool) {
-    case 'read': case 'read_image': case 'write': case 'edit': {
-      const target = field(args, ['file_path', 'path'])
+    case 'read': case 'read_image': case 'write': case 'edit':
+    case 'Read': case 'Write': case 'Edit':
+    case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
+      const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
       return target === undefined ? { kinds, card: kinds } : card(place(target))
     }
-    case 'grep': {
+    case 'grep': case 'Grep': case 'grep_search': {
       // The pattern is a search term; the path and the file filter are where it looks, and a search reads what it finds.
-      const scope = [field(args, ['path']), field(args, ['include'])].filter((item): item is string => item !== undefined).join(' ')
+      const scope = [field(args, ['path', 'SearchPath']), field(args, ['include', 'glob'])].filter((item): item is string => item !== undefined).join(' ')
       return card(place(scope === '' ? undefined : scope))
     }
-    case 'glob': case 'web_fetch': return card(() => false)
-    case 'bash': {
-      const command = field(args, ['command'])
+    case 'glob': case 'Glob': case 'find_by_name': case 'web_fetch': return card(() => false)
+    case 'bash': case 'Bash': case 'run_command': {
+      const command = field(args, ['command', 'CommandLine'])
       return command === undefined ? { kinds, card: kinds } : card(kind => shellCard(command, kind))
     }
     case 'run_code': {
