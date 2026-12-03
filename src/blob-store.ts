@@ -26,7 +26,7 @@
  */
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 /** One file's ceiling, in bytes (64 MiB; design §8). */
 export const BLOB_FILE_MAX = 64 * 1024 * 1024
@@ -102,6 +102,36 @@ export function parseFileRef(text: string): { sha256: string; size: number; name
   // Only the origin is a pull target: a path, query or credentials on the URL are refused.
   if (from.username !== '' || from.password !== '' || (from.pathname !== '/' && from.pathname !== '') || from.search !== '' || from.hash !== '') return undefined
   return { sha256: m[1] as string, size, name: sanitizeBlobName(name), from: from.origin }
+}
+
+/** A same-host local file reference (#922): points directly at a local path with its sha256 (no byte copy, no grant). */
+export interface LocalFileRef {
+  readonly local: true
+  readonly sha256: string
+  readonly size: number
+  readonly name: string
+  readonly path: string
+}
+
+/** Format a same-host local reference line (#922). */
+export function formatLocalFileRef(ref: { sha256: string; size: number; name: string; path: string }): string {
+  return `[A2A file] v1 local sha256=${ref.sha256} size=${String(ref.size)} name=${encodeURIComponent(sanitizeBlobName(ref.name))} path=${encodeURIComponent(ref.path)}`
+}
+
+/** Parse a same-host local reference line (#922); undefined when malformed or non-absolute. */
+export function parseLocalFileRef(text: string): LocalFileRef | undefined {
+  const m = /\[A2A file\] v1 local sha256=([0-9a-f]{64}) size=(\d{1,12}) name=(\S{1,512}) path=(\S{1,4096})/.exec(text)
+  if (m === null) return undefined
+  const size = Number(m[2])
+  if (!Number.isSafeInteger(size) || size > BLOB_FILE_MAX) return undefined
+  let name: string
+  let filePath: string
+  try {
+    name = decodeURIComponent(m[3] as string)
+    filePath = decodeURIComponent(m[4] as string)
+  } catch { return undefined }
+  if (filePath === '' || /[\u0000\r\n]/.test(filePath) || !isAbsolute(filePath)) return undefined
+  return { local: true, sha256: m[1] as string, size, name: sanitizeBlobName(name), path: filePath }
 }
 
 export class BlobStore {
