@@ -7,6 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerSuperagentFaces, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
+import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { MockGuiConnection } from './harness.ts'
 
 const ORIGIN = 'https://dsh.example.test:18443'
@@ -86,6 +88,28 @@ describe('original-request browser-owner guarded HTTP faces', () => {
     const failure = await f.send(path)
     expect(failure).toMatchObject({ status: 503, data: { code: 'diagnostics-unavailable' } })
     expect(failure.text).not.toContain('/fixture-hidden/team/history')
+  })
+
+  it('refuses a valid owner delegate header on aggregate diagnostics without browser login', async () => {
+    const f = await fixture()
+    const audit = vi.fn(() => true)
+    configureOwnerDelegates({
+      check: token => token === 'fixture-owner-delegate'
+        ? { ok: true, id: 'd-fixture', name: 'fixture-delegate' }
+        : { ok: false, reason: 'unknown' },
+      audit,
+    })
+    try {
+      const delegated = await f.send('/__dsh_a2a/superagent/diagnostics', undefined, {
+        cookie: '',
+        [OWNER_DELEGATE_HEADER]: 'fixture-owner-delegate',
+      })
+      expect(delegated).toMatchObject({ status: 401, data: { ok: false, code: 'owner-proof' } })
+      expect(audit).not.toHaveBeenCalled()
+      for (const read of [f.collectHistory, f.collectCache, f.collectSessions]) expect(read).not.toHaveBeenCalled()
+    } finally {
+      configureOwnerDelegates(undefined)
+    }
   })
 
   it.each(operations)('accepts a domain + forwarded-port browser owner for $label without rewriting Host/Origin', async op => {

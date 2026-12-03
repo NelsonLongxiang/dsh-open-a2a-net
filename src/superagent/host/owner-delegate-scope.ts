@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide'] as const
+const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
 const routes = new Map<string, OwnerAction>([
@@ -9,9 +9,12 @@ const routes = new Map<string, OwnerAction>([
   ['POST /__dsh_a2a/user/session/prompt', 'session.prompt'],
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/superagent', 'team.read'],
+  ['GET /__dsh_a2a/superagent/members', 'team.read'],
   ['GET /__dsh_a2a/superagent/teams', 'team.read'],
   ['GET /__dsh_a2a/superagent/decisions', 'team.read'],
   ['POST /__dsh_a2a/superagent/decisions', 'decision.decide'],
+  ['GET /__dsh_a2a/superagent/deliverables', 'team.read'],
+  ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])
 
 /** Omission retains legacy authority. An invalid present scope must fail closed. */

@@ -33,7 +33,7 @@ export interface DecisionRow {
   /** #888 D1: derived by the host; never stored with the card. */
   readonly needsInput?: boolean
   readonly recommendedNeedsInput?: boolean
-  readonly observerResult?: { readonly generation: string; readonly name: string; readonly at: string; readonly state: string; readonly option: string; readonly reason: string; readonly canCorrect: boolean; readonly correction?: string; readonly controlOptions?: readonly string[] }
+  readonly observerResult?: { readonly generation: string; readonly name: string; readonly role?: 'observer' | 'approver'; readonly at: string; readonly state: string; readonly option: string; readonly reason: string; readonly canCorrect: boolean; readonly correction?: string; readonly controlOptions?: readonly string[] }
 }
 
 /** #888 D1: what choosing `option` requires, if anything. */
@@ -151,7 +151,7 @@ function ObserverResult({ row, t, done }: { readonly row: DecisionRow; readonly 
   }
   return <article className={styles.card}>
     <p className={styles.question}>{row.question}</p>
-    <p className={styles.hint}>{t('team.observerDecision', { name: result.name, at: result.at, option: result.option, state: t('team.observerState.' + result.state as Parameters<typeof t>[0]) })}</p>
+    <p className={styles.hint}>{t(result.role === 'approver' ? 'team.approverDecision' : 'team.observerDecision', { name: result.name, at: result.at, option: result.option, state: t('team.observerState.' + result.state as Parameters<typeof t>[0]) })}</p>
     <p className={styles.hint}>{result.reason}</p>
     {result.correction !== undefined && <p className={styles.hint}>{t('team.observerCorrection', { option: result.correction })}</p>}
     {result.canCorrect && <div className={styles.actions}>
