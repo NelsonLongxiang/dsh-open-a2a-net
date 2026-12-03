@@ -121,6 +121,15 @@ describe('the health banner', () => {
     expect(/[\u0007\u202e]/.test(all)).toBe(false)
     expect(/y{121}/.test(all)).toBe(false)
   })
+  it('shows undelivered request replies to local and remote proposers (#1019)', async () => {
+    serve([
+      { code: 'reply-undelivered', team: 'ops', session: 'session-a0000000aaaa', count: 2 },
+      { code: 'reply-undelivered', team: 'ops', session: 'far/abcd1234@0badf00d', count: 1 },
+    ])
+    render(<TeamHealthBanner t={t} />)
+    expect(await screen.findByText(/ops：2 request reply\(ies\) to a0000000 have not been delivered yet/)).toBeTruthy()
+    expect(screen.getByText(/ops：1 request reply\(ies\) to far\/abcd1234@0badf00d have not been delivered yet/)).toBeTruthy()
+  })
   it('shows nothing when the teams are healthy', async () => {
     serve([])
     render(<TeamHealthBanner t={t} />)

@@ -61,6 +61,7 @@ export type A2aNetKey =
   | 'team.healthExtraToolUnknownScope'
   | 'team.healthExtraToolPolicy'
   | 'team.healthMember'
+  | 'team.healthReplyUndelivered'
   | 'team.healthQuiet'
   | 'team.healthQueued'
   | 'team.healthQueuedBusy'
@@ -150,6 +151,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingTeamServer': 'extraTools 引用了未配置的团队 MCP 服务器 {server}（{detail}）；请在团队设置的 mcp 列表添加该服务器或改用已注册的工具名',
   'team.healthExtraToolNotRegistered': 'extraTools 中的工具 {tool} 未在宿主注册（{detail}）；请核对已注册的工具公开名',
   'team.healthMember': '成员会话 {session} 没有加载，工单派不给它，打开这个会话即可',
+  'team.healthReplyUndelivered': '给 {session} 的 {count} 条请求回复尚未送达，会话未加载或远端未接收，系统会继续重试',
   'team.healthQuiet': '工单「{title}」已经 {minutes} 分钟没有动静',
   'team.healthQueued': '{count} 张工单排队超过 {minutes} 分钟（最久的是「{title}」）：{why}',
   'team.healthQueuedBusy': '在等成员 {session}，它手上的工单没结束；可让总工改派给空闲成员',
@@ -252,6 +254,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthExtraToolMissingTeamServer': 'extraTools references unconfigured team MCP server {server} ({detail}); configure it in team settings -> mcp or use a registered public tool name',
   'team.healthExtraToolNotRegistered': 'extraTools entry {tool} is not registered on this host ({detail}); check the registered public tool name',
   'team.healthMember': 'Member session {session} is not loaded, so tickets cannot reach it. Open that session',
+  'team.healthReplyUndelivered': '{count} request reply(ies) to {session} have not been delivered yet; the session is not loaded or its host did not accept them, and the host will keep retrying',
   'team.healthQuiet': 'Ticket “{title}” has had no activity for {minutes} minutes',
   'team.healthQueued': '{count} ticket(s) queued for over {minutes} minutes (oldest: “{title}”): {why}',
   'team.healthQueuedBusy': 'waiting for member {session}, whose current ticket has not ended; the router can reassign to an idle member',
