@@ -2439,11 +2439,21 @@ export class SuperagentHost {
     return { ok: true, receipts }
   }
 
+  /** Retire ticket-bound cards from owner views, while keeping their durable decisions for audit and receipts. */
+  private decisionTicketOpen(card: StoredCard): boolean {
+    const target = card.observerDecision?.target ?? card.observerBinding?.target
+    const id = card.ticketId ?? (target?.kind === 'ticket-answer' ? target.ticketId : undefined)
+    if (id === undefined) return true
+    const ticket = this.store.tickets.get(id)
+    return ticket !== undefined && ticket.ended === undefined
+  }
+
   /** Separate owner history from pending cards, and omit stored internal command bindings. */
   observerDecisionBoard(): Array<Record<string, unknown>> {
     if (!this.decisions.observerStorageReady) return []
     const now = Date.parse(this.now())
     return this.decisions.observerHistory().flatMap(card => {
+      if (!this.decisionTicketOpen(card)) return []
       const d = card.observerDecision!
       const originalAt = Date.parse(d.at)
       const inWindow = Number.isFinite(now) && now >= originalAt && now - originalAt < OBSERVER_DECISION_WINDOW_MS
@@ -2536,7 +2546,7 @@ export class SuperagentHost {
     // M12: a waiting sender card says what listing its sender would do under the settings in force now.
     const open = this.decisions.open().filter(card => card.source !== 'ticket')
       .map(card => card.source === 'sender' ? { ...card, reason: `${senderListEffect(this.settingsValue)}\n${card.reason ?? ''}` } : card)
-    return [...open, ...autoAcked, ...autoApproved, ...onTickets]
+    return [...open, ...autoAcked, ...autoApproved, ...onTickets].filter(card => this.decisionTicketOpen(card))
   }
 
   /**
@@ -3050,8 +3060,28 @@ export class SuperagentHost {
     void this.mcp.refreshAll().catch(error => { this.d.logger.warn('superagent: team MCP tool lists not read: %s', String(error)) }).finally(() => { this.mcpReading = false })
   }
 
+  /** Recover old owner answers that reached their ticket but left that same question waiting. */
+  private reconcileAnsweredQuestions(): void {
+    if (!this.decisions.observerStorageReady) return
+    this.store.atomic(() => {
+      for (const ticket of this.store.tickets.list()) {
+        if (ticket.ended !== undefined || ticket.attention === undefined) continue
+        const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+        const decision = card?.decided, target = card?.observerBinding?.target
+        if (decision?.triggerId === undefined || decision.by !== undefined || target?.kind !== 'ticket-answer'
+          || target.ticketId !== ticket.id || target.questionVersion !== ticket.attention.id
+          || this.store.triggers.get(decision.triggerId)?.human !== true
+          || !ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) continue
+        delete ticket.attention
+        ticket.updatedAt = this.now()
+        this.store.tickets.save(ticket)
+      }
+    })
+  }
+
   pass(): void {
     if (this.store.loadError !== undefined) return
+    try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
     try{this.outbound.flushNarrowNotes()}catch{this.d.logger.warn('superagent: original recovery result note remains pending')}
     try { this.outbound.flushOutboundNotes() } catch (error) { this.d.logger.warn('superagent: outbound answer notes remain owed: %s', String(error)) }
@@ -3488,7 +3518,7 @@ export class SuperagentHost {
     }
     // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
     if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
-    return this.attachAnswer(ticketId, body)
+    return open === undefined ? this.attachAnswer(ticketId, body) : this.decide(open.id, 'choose', undefined, body)
   }
 
   /**
@@ -3497,7 +3527,19 @@ export class SuperagentHost {
    */
   private attachAnswer(ticketId: string, body: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
     const trigger = this.workbenchTrigger(body)
-    try { this.engine.receive(trigger); this.engine.attach(ticketId, trigger.id) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    const questionVersion = this.store.tickets.get(ticketId)?.attention?.id
+    try {
+      this.engine.receive(trigger)
+      this.store.atomic(() => {
+        this.engine.attach(ticketId, trigger.id)
+        const ticket = this.store.tickets.get(ticketId)
+        if (questionVersion !== undefined && ticket?.attention?.id === questionVersion) {
+          delete ticket.attention
+          ticket.updatedAt = this.now()
+          this.store.tickets.save(ticket)
+        }
+      })
+    } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
     this.pass()
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id }
   }

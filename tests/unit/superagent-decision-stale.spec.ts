@@ -30,6 +30,50 @@ async function team() {
 }
 
 describe('#934 a card no longer waiting', () => {
+  it.each(['option', 'text'] as const)('#1013 owner %s answers retire the matching attention in the same step', async how => {
+    const m = await team()
+    try {
+      const ticket = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '用哪个？', decision: spec('P1') }, ticket)
+      const [card] = m.h.decisionCards()
+      expect(m.h.answer(ticket, how === 'text' ? '用甲' : '', how === 'option' ? 'o1' : undefined)).toMatchObject({ ok: true })
+      expect(m.h.store.tickets.get(ticket)!.attention).toBeUndefined()
+      expect(m.h.ticket(ticket)!.stage).not.toEqual({ stage: 'person', action: 'answer' })
+      expect(m.h.decisionCards()).toHaveLength(0)
+      expect(m.h.decisions.get(card!.id)?.decided?.triggerId).toEqual(expect.any(String))
+    } finally { await m.h.stop() }
+  })
+  it.each([false, true])('#1013 repairs retained owner answers only for the same attention version (newer=%s)', async newer => {
+    const m = await team()
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '用哪个？', decision: spec('P1') }, id)
+      const attention = m.h.store.tickets.get(id)!.attention!
+      expect(m.h.answer(id, '', 'o1')).toMatchObject({ ok: true })
+      // A restart/older host can retain the attention after the owner's accepted trigger reached this ticket.
+      const current = m.h.store.tickets.get(id)!
+      const retained = { ...attention, ...(newer ? { id: 'a-new-question-with-the-same-words' } : {}) }
+      m.h.store.atomic(() => m.h.store.tickets.save({ ...current, attention: retained }))
+      m.h.pass()
+      expect(m.h.store.tickets.get(id)!.attention).toEqual(newer ? retained : undefined)
+    } finally { await m.h.stop() }
+  })
+
+  it('#1013 an automatic ticket card also retires when its ticket ends', async () => {
+    const m = await team()
+    try {
+      const id = await m.openTicket()
+      m.h.report('session-m', { state: 'waiting', summary: '要定', question: '用哪个？', decision: spec('P2') }, id)
+      const [card] = m.h.decisionCards()
+      expect(m.h.decisions.autoApproveRecord(card!.id, new Date().toISOString(), 1, 'auto-ended-ticket')).toBe(true)
+      expect(m.h.decisions.autoApproveDecide(card!.id)).toBe(true)
+      expect(m.h.decisionCards()).toHaveLength(1)
+      expect(m.h.report('session-m', { state: 'ready', summary: '完成' }, id)).toMatchObject({ ok: true, stage: { stage: 'ended' } })
+      expect(m.h.decisionCards()).toEqual([])
+      expect(m.h.decisions.get(card!.id)?.decided).toBeDefined()
+    } finally { await m.h.stop() }
+  })
+
   it('leaves the list when its question is replaced, and deciding it names the ticket', async () => {
     const m = await team()
     const ticket = await m.openTicket()
