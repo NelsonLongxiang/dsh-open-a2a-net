@@ -1963,7 +1963,8 @@ export class SuperagentHost {
   /** Tools the owner granted the team for this session's role (design tool-requests T1). */
   grantedTools(session: string): readonly string[] {
     const role = this.toolRoleOf(session)
-    return role === undefined ? [] : this.settingsValue.extraTools?.[grantClass(role)] ?? []
+    const cls = role === undefined ? undefined : grantClass(role)
+    return cls === undefined ? [] : this.settingsValue.extraTools?.[cls] ?? []
   }
 
   /**
@@ -2053,7 +2054,7 @@ export class SuperagentHost {
     const members = new Map<string, string>()
     const eligible = (id: string, remote: boolean) => presetRefusal(undefined, [id], this.d.presetOf ?? (() => undefined), remote) === undefined
     if (team !== undefined) {
-      for (const id of this.settings.members) if (id !== this.settingsValue.router && eligible(id, false)) members.set(id, team)
+      for (const id of this.settings.members) if (id !== this.settingsValue.router && !this.isAssistant(id) && eligible(id, false)) members.set(id, team)
       for (const remote of this.settings.remoteMembers) {
         if (remote.platform !== PI_PLATFORM && remote.url !== '') members.set(remote.ref, JSON.stringify([team, remote.key, remote.url]))
       }
@@ -2352,7 +2353,7 @@ export class SuperagentHost {
 
   /** Exact local member identities only; display names and remote handles never grant approval. */
   isDecisionApprover(session: string): boolean {
-    return this.settings.members.includes(session) && this.roleOf(session) === 'member' && (this.settingsValue.approvers ?? []).includes(session)
+    return this.settings.members.includes(session) && this.roleOf(session) === 'member' && !this.isAssistant(session) && (this.settingsValue.approvers ?? []).includes(session)
   }
 
   private observerCheck(card: StoredCard, session: string, now: number, recovering = false): string | undefined {
@@ -2536,7 +2537,9 @@ export class SuperagentHost {
   }
 
   requestTool(session: string, role: Role, name: string, why?: string): string {
-    const cls = grantClass(role), by = `${cls}:${name}`
+    const cls = grantClass(role)
+    if (cls === undefined) return `${role} sessions do not accept team extra tool grants.`
+    const by = `${cls}:${name}`
     if (this.decisions.open().some(card => card.source === 'tool' && card.by === by)) return `A request to use ${name} is already waiting for the owner as a P0 decision card; try again after it is approved.`
     const last = this.decisions.lastDecided('tool', by)
     if (last !== undefined && !last.decided!.text.includes('批准') && Date.parse(this.now()) - Date.parse(last.decided!.at) < TOOL_ASK_AGAIN_MS) return `The owner declined ${name} for this team at ${last.decided!.at}; it is not asked about again for a day.`
@@ -4104,7 +4107,7 @@ export class SuperagentHost {
   /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
   private unresolvedExtraTools(registered: readonly string[] | undefined): readonly UnresolvedExtraTool[] {
     const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
-    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id))
     const unique = new Map<string, UnresolvedExtraTool>()
     // A role with member rows has per-session evidence; the host fallback only covers roles without a session.
     const fallback = host.filter(item => !members.some(row => grantClass(row.role) === item.role))
@@ -4118,7 +4121,7 @@ export class SuperagentHost {
   /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
   memberTools(): MemberToolsView[] {
     const registered = this.d.registeredTools?.()
-    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)), id => this.isAssistant(id))
   }
 
   /** When a waiting Assignment began waiting: its createdAt, or undefined when the ticket or Assignment is gone. */

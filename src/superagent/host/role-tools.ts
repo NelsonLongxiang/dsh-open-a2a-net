@@ -135,10 +135,21 @@ export const BUILDER_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOL
 
 /**
  * #971: the personal assistant's built-in tools (read-only checks, its own schedules, follow-up checklist, presenting
- * summaries, and self-reflection). On top of this list, non-ygl host MCP tools (such as the workbench market's personal
- * MCP server) are allowed; shell, file writes, team execution/routing tools, ygl-trees, and cross-session tools are refused.
+ * summaries, and self-reflection). On top of this list, only host MCP tools from explicitly declared non-ygl market
+ * MCP server names (default: none, fail-closed) are allowed; arbitrary host MCP servers, member extraTools grants,
+ * shell, file writes, team execution/routing tools, ygl-trees, and cross-session tools are refused.
  */
 export const ASSISTANT_TOOLS: readonly string[] = [...SCHEDULE_TOOLS, ...SELF_TOOLS, ...SELF_REFLECT_TOOLS, ...ROUTER_READ_TOOLS, 'todo_write', 'present']
+
+/** Whether `name` is `mcp__<server>__<tool>` for an explicitly declared non-ygl MCP server (#971). */
+export function isAllowedAssistantMcpTool(name: string, allowedMcpServers: readonly string[]): boolean {
+  if (allowedMcpServers.length === 0 || !name.startsWith('mcp__')) return false
+  const rest = name.slice(5)
+  const sep = rest.indexOf('__')
+  if (sep <= 0 || sep + 2 >= rest.length) return false
+  const server = rest.slice(0, sep)
+  return server !== 'ygl' && allowedMcpServers.includes(server)
+}
 
 /** The tools only a team's sessions have: a session with no role is not offered them. */
 const PEER_CHANNEL_TOOL = 'a2a_team_message'
@@ -185,13 +196,18 @@ export function scheduleTargetRefusal(name: string, args: unknown): string | und
  * route out of the team, team membership, subagents or other sessions, nor the ygl-trees tools each role is narrowed to.
  */
 export function grantableTool(role: Role, name: string): boolean {
+  if (role === 'assistant' || role === 'builder') return false
   if (roleTools(role).includes(name) || TEAM_TOOLS.includes(name) || TRANSPORT.has(name)) return false
   if (['a2a_route', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave'].includes(name) || name.startsWith('mcp__ygl__') || name.startsWith('schedule_')) return false
   return !/subagent|^task$|^agent$|^session[_/]|^sessions?$/i.test(name) && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name)
 }
 
-/** The role class a granted tool is kept under: an observer shares the members' grants (design tool-requests T1). */
-export const grantClass = (role: Role): 'router' | 'member' => role === 'router' ? 'router' : 'member'
+/** The role class a granted tool is kept under: an observer shares the members' grants (design tool-requests T1); assistant and builder take no team extraTools. */
+export function grantClass(role: 'router' | 'member' | 'observer'): 'router' | 'member'
+export function grantClass(role: Role): 'router' | 'member' | undefined
+export function grantClass(role: Role): 'router' | 'member' | undefined {
+  return role === 'router' ? 'router' : role === 'member' || role === 'observer' ? 'member' : undefined
+}
 
 /**
  * #825 review: what the owner's blockedTools can take from a member or an observer: a tool beyond its role's list, or one of
@@ -202,18 +218,18 @@ export function blockableTool(role: Role, name: string): boolean {
   return !TRANSPORT.has(name) && (!roleTools(role).includes(name) || MEMBER_WORK_TOOLS.includes(name))
 }
 
-export function roleToolRefusal(role: Role, name: string, args?: unknown, granted: readonly string[] = [], blocked: readonly string[] = []): string | undefined {
+export function roleToolRefusal(role: Role, name: string, args?: unknown, granted: readonly string[] = [], blocked: readonly string[] = [], allowedMcpServers: readonly string[] = []): string | undefined {
   if (TRANSPORT.has(name)) return undefined
   if (role === 'builder') return roleTools(role).includes(name) ? scheduleTargetRefusal(name, args) : `[superagent-role-tools] the team builder only reads and proposes, through ${BUILDER_TOOLS.join(', ')}; ${name} is not one of them`
   if (role === 'assistant') {
     if (blocked.includes(name) && blockableTool(role, name)) return `[superagent-role-tools] the owner has blocked ${name} for this team's members`
     if (MEMBER_DENY.includes(name) || BOUNDARY_NAME.test(name) || TEAM_TOOLS.includes(name) || name.startsWith('mcp__ygl__')) {
-      return `[superagent-role-tools] a personal assistant acts for its person via market MCP tools and read-only checks; ${name} is not allowed`
+      return `[superagent-role-tools] a personal assistant acts for its person via recognized market MCP tools and read-only checks; ${name} is not allowed`
     }
-    if (ASSISTANT_TOOLS.includes(name) || name.startsWith('mcp__') || (granted.includes(name) && grantableTool(role, name))) {
+    if (ASSISTANT_TOOLS.includes(name) || isAllowedAssistantMcpTool(name, allowedMcpServers)) {
       return scheduleTargetRefusal(name, args)
     }
-    return `[superagent-role-tools] a personal assistant acts only through its read/follow-up tools and market MCP tools; ${name} is not one of them`
+    return `[superagent-role-tools] a personal assistant acts only through its read/follow-up tools and recognized market MCP tools; ${name} is not one of them`
   }
   if (role !== 'router') {
     // T6: a member or an observer has everything but the boundary and what the owner blocked.
@@ -258,6 +274,8 @@ export interface RoleToolsDeps {
   readonly grantedOf?: (sessionId: string) => readonly string[]
   /** The tools the owner blocked for this team's members and observers (T6). */
   readonly blockedOf?: (sessionId: string) => readonly string[]
+  /** Recognized non-ygl market MCP server names declared for a personal-assistant session (#971; empty = fail-closed). */
+  readonly assistantMcpServersOf?: (sessionId: string) => readonly string[]
   /** The ticket the owner stopped under this member's running turn, while that turn has not ended. */
   readonly haltedOf?: (sessionId: string) => string | undefined
   /** A grantable tool was refused: the host may raise a request and say so in the refusal (T3). */
@@ -305,7 +323,8 @@ export class RoleTools {
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
     if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
-    const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], this.d.blockedOf?.(held.session) ?? [])
+    const allowedMcp = held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : []
+    const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], this.d.blockedOf?.(held.session) ?? [], allowedMcp)
     // T6: a member's refusal is the boundary or the owner's block, which a card would only ask about again.
     if (refusal === undefined || held.role !== 'router' || !grantableTool(held.role, name)) return refusal
     const asked = this.d.onRefused?.(held.session, held.role, name)
@@ -322,7 +341,8 @@ export class RoleTools {
     const granted = role === undefined ? [] : (this.d.grantedOf?.(id) ?? []).filter(name => grantableTool(role, name))
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []
     const peerMessage = (role === 'member' || role === 'observer') && this.d.peerMessageOf?.(id) === true
-    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}`
+    const assistantMcp = role === 'assistant' ? (this.d.assistantMcpServersOf?.(id) ?? []) : []
+    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${assistantMcp.join(',')}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
@@ -342,7 +362,7 @@ export class RoleTools {
     const has = (name: string): boolean => { try { return tools.get(name, scope) !== undefined } catch { return false } }
     if (role === 'assistant') {
       const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
-        .filter(name => roleToolRefusal('assistant', name, undefined, granted, blocked) !== undefined && has(name))
+        .filter(name => roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined && has(name))
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }
