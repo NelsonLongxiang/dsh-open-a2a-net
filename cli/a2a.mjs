@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · user builder list [--all]   (the team builders, read-only)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
@@ -122,8 +122,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file'])
-const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file'])
+const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
 const HOOK_MODE = process.argv.includes('--hook')
@@ -1045,14 +1045,43 @@ async function cmdUser() {
   if (sub === 'ticket') {
     const [op, id, ...rest] = words
     const reason = flag('--reason')
-    if (op !== 'stop' || id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined || reason === undefined || reason.trim() === '') usage('usage: a2a user ticket stop --team ID <ticket id> --reason TEXT')
-    const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'stop', teamId: team, ticket_id: id, reason })
-    const confirmed = reply.ok === true && reply.ticket?.id === id && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
-    const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', ticket_id: id }
-    printOut(out, () => console.log(`[user] ${id}  human/stopped`))
-    return
+    if (op === 'stop') {
+      if (id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined || reason === undefined || reason.trim() === '') usage('usage: a2a user ticket stop --team ID <ticket id> --reason TEXT')
+      const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'stop', teamId: team, ticket_id: id, reason })
+      const confirmed = reply.ok === true && reply.ticket?.id === id && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', ticket_id: id }
+      printOut(out, () => console.log(`[user] ${id}  human/stopped`))
+      return
+    }
+    if (op === 'priority') {
+      const level = flag('--level')
+      const member = flag('--member')
+      const clearMember = has('--clear-member')
+      const approval = flag('--approval')
+      const priorityUsage = 'usage: a2a user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF]'
+      if (id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined || reason === undefined || reason.trim() === '') usage(priorityUsage)
+      if (clearMember && member !== undefined) usage(priorityUsage)
+      if (member !== undefined && member.trim() === '') usage(priorityUsage)
+      if (level !== undefined && level !== 'priority' && level !== 'normal') usage(priorityUsage)
+      const effectiveLevel = level === undefined && member === undefined && !clearMember ? 'priority' : level
+      const payload = {
+        action: 'priority',
+        teamId: team,
+        ticket_id: id,
+        ...(effectiveLevel !== undefined ? { priority: effectiveLevel } : {}),
+        ...(clearMember ? { member: null } : member !== undefined ? { member } : {}),
+        reason,
+        ...(approval !== undefined && approval.trim() !== '' ? { approval } : {}),
+      }
+      const reply = await userCall('POST', '/__dsh_a2a/superagent', payload)
+      const confirmed = reply.ok === true && reply.ticket_id === id && (reply.priority === 'priority' || reply.priority === 'normal')
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'priority-unconfirmed', error: 'The host did not confirm this ticket scheduling update; read its state before any retry.', ticket_id: id }
+      printOut(out, o => console.log(`[user] ${id}  priority=${String(o.priority)}${typeof o.member === 'string' && o.member !== '' ? `  member=${o.member}` : ''}${typeof o.queue?.reason === 'string' ? `  queue=${o.queue.reason}` : ''}${o.changed === false ? '  (unchanged)' : ''}`))
+      return
+    }
+    usage('usage: a2a user ticket (priority|stop) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', `/__dsh_a2a/superagent${team !== undefined ? `?teamId=${encodeURIComponent(team)}` : ''}`), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', `/__dsh_a2a/superagent${team !== undefined ? `?teamId=${encodeURIComponent(team)}` : ''}`), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
     const reason = rest.join(' '), score = Number(raw)

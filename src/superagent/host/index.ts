@@ -26,7 +26,7 @@ import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
 import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -1178,6 +1178,91 @@ export class SuperagentHost {
     this.named.assigned(ticketId)
     this.pass()
     return { ok: true, ticket_id: ticketId, member: this.displayName(member) }
+  }
+
+  /**
+   * #965 / #929: auditable pre-dispatch queue priority (`normal` | `priority`) and/or qualified seat designation.
+   * Only applies before dispatch (pending assignment, never preempts running or in-flight cards), preserves member pool,
+   * repository, credential-exclusion and capacity guards, persists state and audit entry atomically, and is idempotent.
+   */
+  scheduleTicket(input: {
+    readonly ticketId: string
+    readonly priority?: unknown
+    readonly member?: unknown
+    readonly reason: unknown
+    readonly actor: string
+    readonly approval?: unknown
+  }): Record<string, unknown> {
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'invalid-reason', error: 'a non-empty reason is required for a scheduling decision' }
+    if (input.priority === undefined && input.member === undefined) {
+      return { ok: false, code: 'invalid-arguments', error: 'specify priority (normal|priority) and/or member (seat id/name or null to clear)' }
+    }
+    let priority: TicketPriority | undefined
+    if (input.priority !== undefined) {
+      if (input.priority !== 'normal' && input.priority !== 'priority') {
+        return { ok: false, code: 'invalid-priority', error: 'priority must be normal or priority' }
+      }
+      priority = input.priority
+    }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'unknownTicket', error: this.wrongId('ticket', ticketId) }
+    if (this.splitHeld(ticketId)) return { ok: false, code: 'ticket-held', error: 'a split parent ticket is held coordinating its children and is not queued on a member' }
+    const latest = ticket.assignments.at(-1)
+    const bindings = this.executor.list().filter(b => b.ticketId === ticketId)
+    if (bindings.some(b => b.card === 'sending' || b.card === 'unknown')) {
+      return { ok: false, code: 'assignment-in-flight', error: 'the assignment card is already in flight or awaiting reconciliation; priority or seat changes cannot preempt it' }
+    }
+    if (latest === undefined || latest.state !== 'pending' || bindings.length > 0) {
+      return { ok: false, code: 'ticket-not-queued', error: 'only a waiting (pre-dispatch) ticket can have its queue priority or seat designation changed; running work is never preempted' }
+    }
+    let member: string | null | undefined
+    if (input.member !== undefined) {
+      if (input.member === null) {
+        member = null
+      } else if (typeof input.member === 'string' && input.member.trim() !== '') {
+        const resolved = this.resolveMember(input.member)
+        if (resolved === undefined) return { ok: false, code: 'member', error: `no such qualified member: ${input.member}. ${this.memberListLine()}` }
+        if (this.credentialExcluded(ticketId).includes(resolved)) {
+          return { ok: false, code: 'excluded', error: `${this.displayName(resolved)} is excluded from this ticket: the owner took this work off it on a credential-access card; choose another qualified seat` }
+        }
+        const ticketRepo = this.executor.repoOfTicket(ticketId)
+        if (ticketRepo !== undefined && this.settingsValue.repos[resolved] !== ticketRepo) {
+          return { ok: false, code: 'member-repo-mismatch', error: `${this.displayName(resolved)} is not qualified for repository ${ticketRepo}` }
+        }
+        member = resolved
+      } else {
+        return { ok: false, code: 'member', error: 'member must be a non-empty seat identifier/name or null to clear' }
+      }
+    }
+    const applied = this.executor.applyScheduling({
+      ticketId,
+      ...(priority !== undefined ? { priority } : {}),
+      ...(member !== undefined ? { member } : {}),
+      reason: clip(reason, 1_000),
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      at: this.now(),
+    })
+    if (applied.changed && typeof member === 'string') this.named.assigned(ticketId)
+    const queue = this.queueOf(ticketId)
+    const queueAhead = this.executor.queueAhead(ticketId)
+    return {
+      ok: true,
+      ticket_id: ticketId,
+      changed: applied.changed,
+      ...(applied.changed ? {} : { idempotent: true }),
+      priority: applied.after.priority,
+      member: applied.after.member !== undefined ? this.displayName(applied.after.member) : null,
+      member_id: applied.after.member ?? null,
+      before: applied.before,
+      after: applied.after,
+      queue: queue ?? null,
+      queue_ahead: queueAhead ?? null,
+      ...(applied.audit !== undefined ? { audit: applied.audit } : {}),
+    }
   }
 
   /** What a rule set holds now, in the shape a proposal for it takes. */
@@ -4090,12 +4175,12 @@ export class SuperagentHost {
    * What a queued ticket waits for, for the router's and observers' reads: the reason, the member or repository, since
    * when. Undefined when the ticket is not waiting for a member.
    */
-  queueOf(ticketId: string): { reason: QueueReason; member?: string; repo?: string; since?: string; refusedAt?: string } | undefined {
+  queueOf(ticketId: string): { priority: TicketPriority; reason: QueueReason; member?: string; repo?: string; since?: string; refusedAt?: string } | undefined {
     const q = this.executor.queued().find(entry => entry.ticketId === ticketId)
     if (q === undefined) return undefined
     const since = this.queuedSince(q)
     const minutes = since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)
-    return { reason: queueReason(q.reason, minutes), ...(q.member !== undefined ? { member: this.displayName(q.member) } : {}), ...(q.repo !== undefined ? { repo: q.repo } : {}), ...(since !== undefined ? { since } : {}), ...(q.refusedAt !== undefined ? { refusedAt: q.refusedAt } : {}) }
+    return { priority: q.priority, reason: queueReason(q.reason, minutes), ...(q.member !== undefined ? { member: this.displayName(q.member) } : {}), ...(q.repo !== undefined ? { repo: q.repo } : {}), ...(since !== undefined ? { since } : {}), ...(q.refusedAt !== undefined ? { refusedAt: q.refusedAt } : {}) }
   }
 
   state(): Record<string, unknown> {
@@ -4129,7 +4214,7 @@ export class SuperagentHost {
       deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
-      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
+      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
       ...(this.settingsValue.serves !== undefined ? { serves: this.settingsValue.serves } : {}),
       ...(this.store.loadError !== undefined ? { error: this.store.loadError } : {}),
       threads: this.store.threads.list().map(thread => ({
@@ -4143,7 +4228,7 @@ export class SuperagentHost {
         replies: thread.ref.source === 'workbench' ? repliesOf(thread.ref.id) : [],
       })),
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
-      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), stage: ticket.ended ? null : ticketStage(ticket) })),
+      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
   }
 

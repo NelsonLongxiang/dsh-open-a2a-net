@@ -215,6 +215,33 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const moved = sa.named.moveSeat(typeof fields.from === 'string' ? fields.from : '', typeof fields.to === 'string' ? fields.to : '')
               sa.pass()
               send(200, moved)
+            } else if (fields.action === 'priority') {
+              // #965 / #929: auditable pre-dispatch queue priority & qualified seat designation — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.priority', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '', priority: fields.priority, member: fields.member })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.scheduleTicket({
+                ticketId: typeof fields.ticket_id === 'string' ? fields.ticket_id : '',
+                ...(Object.hasOwn(fields, 'priority') ? { priority: fields.priority } : {}),
+                ...(Object.hasOwn(fields, 'member') ? { member: fields.member } : {}),
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+              })
+              if (out.ok === true && out.changed === true) sa.pass()
+              send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               const ticket = fields.action === 'stop'
@@ -222,7 +249,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 : sa.engine.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
-            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
+            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
           } catch (error) { send(200, { ok: false, error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
