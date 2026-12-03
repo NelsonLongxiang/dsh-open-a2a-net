@@ -59,7 +59,7 @@
 
 ## 0.8.4（正式版，已发布到 npm 的 `latest` 标签）
 
-- 状态（2026-11-27）：标签 `v0.8.4` 指向发布合并提交 `bf292ddeefa2ff3fddde4765f6c129da1d22dae3`（发版 PR #989）。npmjs 发布时间 `2026-11-27T22:03:19Z`，`dist-tags.latest=0.8.4`；`dist.shasum=65612ddde9a24077b9e530ec1a11859cb0dfa752`。GitHub 上只有标签，没有对应的 Release 条目。SHA-256、integrity 与字节数未在原发布回执中留存，发布 0.8.5 时未重新下载核对，留待补记。
+- 状态（2026-11-27）：标签 `v0.8.4` 指向发布合并提交 `bf292ddeefa2ff3fddde4765f6c129da1d22dae3`（发版 PR #989）。npmjs 发布时间 `2026-11-27T22:03:19Z`，`dist-tags.latest=0.8.4`；`dist.shasum=65612ddde9a24077b9e530ec1a11859cb0dfa752`。GitHub 上只有标签，没有对应的 Release 条目。原发布回执（KB 074431950c）记录：468 个文件，2,457,303 字节，SHA-256 `5a9f3a1c93c352c11bcc16768e535b56c8065105c7b076d9c91badde4d662732`，SRI `sha512-okLx7/ga3djvdoBWm6ga4iZJDSEoot+KWgwrvGQlHjc+0xcBi/b4QD0A3UK7sXTfPiD27rLbvSeyXzrFBW6//A==`，公网 tgz 与本地产物逐字节一致。准备 0.8.5 时未重新下载该制品。
 - 相对 0.8.3 截点 `1ace0a76` 的 13 个合入 PR：#958、#959、#957、#964、#966、#963、#962、#974、#975、#977、#979、#970、#982。发版整体验收检查冻结边界、实际合成树、完整 `pnpm verify` 和包入口。
 
 ### 能力与行为变化
