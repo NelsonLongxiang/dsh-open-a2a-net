@@ -72,13 +72,15 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(f.network).not.toHaveBeenCalled()
     } finally { await f.h.stop() }
   })
-  it('does not normalize a changed cwd through a link inside the captured workspace', async () => {
+  it.each([false, true])('does not normalize a changed cwd through a workspace link (root alias=%s)', async rootAlias => {
     const f = await team(false, true, true)
     try {
       await f.approve()
-      const alias = join(f.project, 'internal-alias'); symlinkSync(join(f.project, 'tmp', f.ticket), alias, 'dir')
+      const alias = rootAlias ? join(f.project, '..', 'root-alias') : join(f.project, 'internal-alias')
+      symlinkSync(rootAlias ? f.project : join(f.project, 'tmp', f.ticket), alias, 'dir')
       f.setWorkspace(alias)
-      expect(await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'Refuse internal alias', files: ['artifact.bin'], file_to: receiver })).toMatchObject({ ok: false, code: 'source-path-denied' })
+      const path = rootAlias ? join('tmp', f.ticket, 'artifact.bin') : 'artifact.bin'
+      expect(await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state: 'progress', summary: 'Refuse workspace link', files: [path], file_to: receiver })).toMatchObject({ ok: false, code: 'source-path-denied' })
       expect(f.store.grantsBy(sender)).toEqual([])
     } finally { await f.h.stop() }
   })
