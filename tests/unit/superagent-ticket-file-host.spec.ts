@@ -54,6 +54,23 @@ async function team(remote = false, initialWorkspaceKnown = true) {
 }
 
 describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
+  it.each(['progress', 'ready'])('ordinary files preserve the merged deliverable semantics for %s', async state => {
+    const f = await team()
+    try {
+      await f.approve()
+      const deliverable = { result: f.path, to: 'owner' }
+      const out = await f.call('a2a_ticket_report', sender, { ticket_id: f.ticket, state, summary: 'file with final-result declaration', files: [f.path], file_to: receiver, deliverable })
+      if (state === 'progress') {
+        expect(out).toMatchObject({ ok: false, code: 'deliverable' })
+        expect(f.store.grantsBy(sender)).toEqual([])
+        expect(f.h.deliverableRows()).toEqual([])
+      } else {
+        expect(out).toMatchObject({ ok: true, deliverable: { deliverableId: f.ticket }, delivery: { reportAccepted: true } })
+        expect(f.h.deliverableRows()).toMatchObject([{ deliverableId: f.ticket, result: f.path, to: 'owner' }])
+        expect(f.store.grantsBy(sender)).toHaveLength(1)
+      }
+    } finally { await f.h.stop() }
+  })
   it.each(['deliverable', 'file_to', 'delivery_key'])('a peer-channel proposal refuses the merged report-only field %s before proposing', async field => {
     const f = await team()
     try {
