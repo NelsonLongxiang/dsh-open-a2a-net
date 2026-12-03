@@ -7,7 +7,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/decisions
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { parseFileRef } from '../../blob-store.ts'
 import { validObserverCardState, type ObserverCardBinding, type ObserverDecision } from './observer-decisions.ts'
@@ -80,11 +80,11 @@ export interface StoredCard extends DecisionSpec {
   readonly id: string
   readonly question: string
   readonly reason?: string
-  readonly source: 'router' | 'observer' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender'
+  readonly source: 'router' | 'observer' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel'
   readonly by: string
   readonly ticketId?: string
   /** Server-owned immutable payload of an outbound approval, never supplied by the recovery caller. */
-  readonly outbound?: { readonly ticketId: string; readonly address: string; readonly text: string; readonly team: string; readonly title: string }
+  readonly outbound?: { readonly ticketId: string; readonly address: string; readonly text: string; readonly team: string; readonly title: string; readonly files?: readonly DecisionFile[] }
   readonly at: string
   /** Files the proposer put on the card (C8). */
   readonly files?: readonly DecisionFile[]
@@ -293,7 +293,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 1: record the automatic decision (durable) before the card is decided. */
   autoApproveRecord(id: string, at: string, minutes: number, deliveryId: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.autoApproved === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, autoApproved: { at, by: 'host', rule: 'auto-approve', minutes, deliveryId } } : c)
     this.save()
@@ -301,7 +301,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 2: decide it with the recommendation, at the recorded time. */
   autoApproveDecide(id: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.autoApproved !== undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at: card.autoApproved!.at, text: autoApprovedText(card.recommended), by: 'host', ...(card.options.indexOf(card.recommended) >= 0 ? { option: card.options.indexOf(card.recommended) } : {}) } } : c)
     this.save()
@@ -330,7 +330,7 @@ export class DecisionBook {
   }
 
   /** A card of the router's or an observer's own. An identical open question returns the existing card. */
-  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target'] }): { ok: true; id: string; reused?: true } | { ok: false; code: string; error: string } {
+  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target'] }): { ok: true; id: string; reused?: true } | { ok: false; code: string; error: string } {
     const question = input.question.trim()
     if (question === '' || question.length > QUESTION_MAX) return { ok: false, code: 'question', error: `question is required, at most ${String(QUESTION_MAX)} characters` }
     // #888 D2: only the router's and an observer's own cards may ask the owner to fill something in; host-fixed cards never.
@@ -342,7 +342,8 @@ export class DecisionBook {
     const decided = !final(input.source) ? undefined : this.cards.filter(card => card.decided !== undefined && !autoDecided(card) && final(card.source) && card.question === question).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))[0]
     if (decided !== undefined) return { ok: false, code: 'decided', error: `the owner already decided this (${decided.decided!.at.slice(0, 10)}): ${decided.decided!.text}. A decision is final: act on it, do not ask again.` }
     const mine = this.open().filter(card => card.source === input.source && card.by === input.by)
-    const repeated = mine.find(card => card.question === question)
+    const repeated = mine.find(card => card.question === question && (input.source !== 'peer-channel' ||
+      JSON.stringify(card.observerBinding?.target) === JSON.stringify(input.observerTarget)))
     if (repeated !== undefined) return { ok: true, id: repeated.id, reused: true }
     if (mine.length >= OPEN_CARDS_MAX) return { ok: false, code: 'too-many-open', error: `you already have ${String(mine.length)} decisions waiting for the owner` }
     const id = `d-${randomUUID()}`
@@ -372,6 +373,21 @@ export class DecisionBook {
     const previous = this.cards
     this.cards = next
     try { this.save() } catch (error) { this.cards = previous; throw error }
+  }
+
+  /** One append-only validation intent per delegated attempt; final effects stay in the decision book.
+   * Written before commit. Refused attempts survive card pruning; no card text or reason is copied.
+   */
+  auditObserverAttempt(card: StoredCard | undefined, input: { id: string; session: string; role: string; at: string; generation: unknown; option: unknown; reason: unknown; verdict: string }): void {
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+    const text = (value: unknown) => typeof value === 'string' ? value : ''
+    const row = { at: input.at, session: input.session, role: input.role, verdict: input.verdict,
+      cardId: card?.id ?? null, requestedIdHash: hash(input.id), generation: card?.observerBinding?.generation ?? null,
+      generationHash: hash(text(input.generation)), optionHash: hash(text(input.option)), reasonHash: hash(text(input.reason)),
+      cardHash: card === undefined ? null : hash(JSON.stringify({ source: card.source, by: card.by, question: card.question, options: card.options, level: card.level, binding: card.observerBinding })),
+    }
+    mkdirSync(dirname(this.path), { recursive: true })
+    appendFileSync(this.path + '.observer-attempts.jsonl', JSON.stringify(row) + '\n', { mode: 0o600, flush: true })
   }
 
   observerHistory(): StoredCard[] { return this.cards.filter(card => card.observerDecision !== undefined) }

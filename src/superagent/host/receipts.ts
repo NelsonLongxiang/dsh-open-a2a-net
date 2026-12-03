@@ -29,6 +29,8 @@ import type { SuperagentHostDeps, PersonMessage, WorkbenchVia } from './deps.ts'
 
 /** How long an ended ticket's request waits for the router's own result before the host sends the ending receipt. */
 export const END_RECEIPT_GRACE_MS = 5 * 60_000
+
+export const COMPLETED_WITHOUT_TICKET = 'completedWithoutTicket'
 /**
  * Tickets that ended longer ago than this get no ending receipt (the requester's acknowledged row is gone by then). Only a
  * fallback since 2026-11-18: when the task ledger has the request's row, the row decides (owner ruling, one book).
@@ -63,9 +65,10 @@ export interface A2aReceiptsDeps {
   /**
    * Design M12: a message refused only because its sender is not on the bot list may wait on the owner's `sender` card.
    * `hold` while it waits (the sender is told so once), `taken` once the owner took it (the engine judges it again),
-   * `declined` when the owner said no, undefined when it is not held (it is refused as before).
+   * `declined` when the owner said no; `listed`, `busy` or `full` when it gets no card for that reason (it is refused,
+   * saying which); undefined when it is not held (it is refused as before).
    */
-  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | undefined
+  readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined
   /** The task ledger's state of a request the team identity received; see {@link LedgerOwed}. */
   readonly ledger?: (task: string) => LedgerOwed
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
@@ -244,15 +247,26 @@ export class A2aReceipts {
       for (const decision of decisions) {
         if (decision.kind !== 'ignore') continue
         decision.triggerIds.forEach((triggerId, i) => {
-          const reason = decision.reason.find(r => r.triggerId === triggerId) ?? decision.reason[decision.reason.length === decision.triggerIds.length ? i : 0]
+          const reason = decision.reason.find(r => r.triggerId === triggerId)
+            ?? decision.reason.find(r => r.triggerId === undefined && r.code === COMPLETED_WITHOUT_TICKET)
+            ?? decision.reason[decision.reason.length === decision.triggerIds.length ? i : 0]
           // A message routed into a ticket is answered when its member has it (above); so is one fanned out into one and only
           // set aside by the router.
           if (reason?.code === 'routed' || (reason?.code === 'said' && intoTicket(triggerId))) return
+          if (reason?.code === COMPLETED_WITHOUT_TICKET && reason.values?.text) {
+            const explanation = reason.values.text
+            if (!intoTicket(triggerId)) consider(triggerId, () => ({ outcome: 'completed', text: clip(explanation, 1_000) }))
+            return
+          }
           if (reason?.code === 'botNotListed' && this.d.senderHold !== undefined) {
             const held = this.d.senderHold(triggerId)
             if (held === 'hold') { holding.push(triggerId); return }
             if (held === 'taken') return
             if (held === 'declined') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队主人没有接这一单。The team\'s owner declined this request.' })); return }
+            // No card for a reason the sender can act on: say it was refused, why, and when sending it again can work.
+            if (held === 'listed') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：它在发送方加进名单之前到达，已拒收；仍需要的话重新发。The team did not take this message: it arrived before the sender was put on the team\'s list; send it again if it is still needed.' })); return }
+            if (held === 'busy') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而且它已有一条需求在等团队主人决定，这条没有另出卡，已拒收；那一条决定后仍需要的话，重新发这一条。The team did not take this message: the sender is not on the team\'s list and already has a request waiting for the team\'s owner, so this one was refused and not put to the owner; once that one is decided, send this one again if it is still needed.' })); return }
+            if (held === 'full') { consider(triggerId, () => ({ outcome: 'rejected', text: '团队未接这条消息：发送方不在团队的名单上，而等团队主人决定的名单外需求已到上限，这条没有出卡，已拒收；稍后仍需要的话重新发。The team did not take this message: the sender is not on the team\'s list and too many such requests are already waiting for the team\'s owner, so this one was refused; send it again later if it is still needed.' })); return }
           }
           consider(triggerId, () => ({ outcome: 'rejected', text: clip(`团队未接这条消息：${notTakenText(reason)}。The team did not take this message: ${reason === undefined ? 'no reason recorded' : reasonText(reason)}.`, 1_000) }))
         })

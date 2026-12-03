@@ -71,6 +71,9 @@ export type DirectoryTeamRow = { memberRef?: string; team: string; session: stri
 
 /** Everything the information-plane tools capture from apply(). */
 export interface InfoToolsDeps {
+  /** Self-only team approval status, read live; no other session identities or settings. */
+  readonly approvalOf?: (sessionId: string) => { approver: boolean; observer: boolean; delegationEnabled: boolean } | undefined
+  readonly peerChannelsOf?: (sessionId: string) => Promise<readonly { id: string; ticketId: string; recipient: string; expiresAt: number }[]>
   readonly ctx: Context
   readonly config: Config
   readonly logger: ReturnType<Context['logger']>
@@ -251,6 +254,8 @@ export function createInfoTools(deps: InfoToolsDeps) {
             },
             teamScope: { type: 'boolean' },
             teamScopeRouting: { type: 'boolean' },
+            approval: { type: 'object', additionalProperties: true, description: 'This session only: current named local approver/observer status and whether observerDecides is enabled and unpaused.' },
+            peerChannels: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'This session’s active team message grants and expiry.' },
             note: { type: 'string', description: 'What join does and does not gate, in one sentence.' },
             lastRefusals: {
               type: 'array',
@@ -275,6 +280,8 @@ export function createInfoTools(deps: InfoToolsDeps) {
         allowlist?: Record<string, JsonValue>
         teamScope?: boolean
         teamScopeRouting?: boolean
+        approval?: Record<string, JsonValue>
+        peerChannels?: Array<Record<string, JsonValue>>
         lastRefusals?: Array<Record<string, JsonValue>>
         note?: string
       }> => {
@@ -297,7 +304,11 @@ export function createInfoTools(deps: InfoToolsDeps) {
           .reverse()
           .map(entry => ({ at: entry.at, action: entry.action, team: entry.team, reason: entry.reason ?? '' }))
         const patterns = [...deps.ownerAllowlist]
+        const grants = await deps.peerChannelsOf?.(agentId)
+        const approval = deps.approvalOf?.(agentId)
         return {
+          ...(approval === undefined ? {} : { approval }),
+          ...(grants?.length ? { peerChannels: grants.map(grant => ({ ...grant })) } : {}),
           ok: true,
           face: 'session',
           node: {

@@ -6,7 +6,7 @@
 
 **新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
 
-> **正式版说明：** 2026-11-27 核对 npm `latest` 为 **0.8.3**。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
+> **正式版说明：** 2026-12-03 核对 npm `latest` 为 **0.8.4**；0.8.5 为准备中的发版候选。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
 
@@ -40,7 +40,7 @@
 - **外部入口需主动开启。** A2A 团队接单按 bot 列表与接单模式控制；GitHub Issue 作为需求来源需属主启用并配置仓库、允许用户，默认关闭。没有启用就不承诺自动监听所有 Issue。
 - **团队不自行扩大权限。** 规则变更要人确认；成员不能擅自增加工单范围、创建会话或直接跨团队派活。跨团队请求需按团队配置审批。
 
-完整机制见 [0.8.3 随包发布的 Superagent 指南](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/1c96510912c4a87786d3fc2ee513cac0bb87904f/src/skill/references/superagent.md)。跨团队与根团队协调需按版本完成显式链接、准入与相应配置。
+完整机制见 [0.8.5 随包发布的 Superagent 指南](src/skill/references/superagent.md)。跨团队与根团队协调需按版本完成显式链接、准入与相应配置。
 
 ### 与普通画布组队有什么不同？
 
@@ -256,6 +256,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | 未配 `superagent: false` 时：本实例各团队等属主决定的决策卡；POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` 作出决定；`files` 是为该卡团队暂存好的 `[A2A file] v1` 引用行。主机有登录时需要界面登录。 |
 | `GET /__dsh_a2a/superagent/models` | 未配 `superagent: false` 时：团队设置用的 DSH 模型目录（读不到时页面允许手填） |
 | `GET /__dsh_a2a/superagent/decisions/file` | 未配 `superagent: false` 时：`?card=&sha256=&teamId=`：下载某张卡上的文件（发起方附的，或随决定附的），文件通道保留期内（24 小时）有效。主机有登录时需要界面登录。 |
+| `POST /__dsh_a2a/superagent/peer-channels` | 仅限浏览器属主。列出队内交流授权、查看指定工单的通信审计，或撤销指定授权。POST { teamId?, op: list / audit / revoke, id?, reason? }。 |
 | `GET`/`POST /__dsh_a2a/superagent/teams` | 未配 `superagent: false` 时：本实例的团队；POST `{ canvas, router }` 新增一个。列表也含已建链实例公布的团队，POST `{ action: 'send', address, session, text }` 以该会话的身份发需求（设计 M9）。`/__dsh_a2a/superagent` 的 POST 体 `teamId` 或 GET 的 `?teamId=` 按 id 选团队（设计 M3）。 |
 | `GET`/`POST /__dsh_a2a/owner-delegates` | 控制 API 的 user 范畴：属主代理凭证。GET 列出（不含令牌）。POST `{ action: 'issue', name, days }` 签发一个并只返回一次令牌（仅浏览器属主）；`{ action: 'revoke', id }` 吊销（浏览器属主或代理本身）。有效代理凭证放在 `X-DSH-Owner-Delegate` 头里、与控制密钥同发，可在决策卡、规则等只归属主的操作上代替浏览器属主；每次使用追加到 `a2a/owner-delegates-audit.jsonl`。#933：GET 另列出待处理的终端配对（不含密钥与令牌）；POST `{ action: 'pair-approve' | 'pair-deny', id }` 允许或拒绝一个配对（仅浏览器属主，属主代理不可代行），允许只作标记，代理凭证在终端凭密钥领取时才签发，令牌只交一次；允许后未领取（过期或节点重启）不留任何凭证。 |
 | `POST /__dsh_a2a/owner-delegates/pair` | #933 终端配对（`user pair`）：`{ action: 'start', name, days }` 返回短码、轮询密钥与 10 分钟有效期；`{ action: 'poll', id, secret }` 返回 waiting / approved（此时签发，只此一次带令牌）/ retry（签发失败，配对仍为已允许）/ denied / expired / not-found（未知 id 与错误密钥同答）。不经控制路由、不需凭证；限制为同时待处理至多 3 个、按来源地址限频、属主核对短码后在团队页允许。回复不缓存。 |
@@ -275,6 +276,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `/__dsh_a2a/fleet-canvas-op` | 把画布操作中继到某 peer 的 `/a2a/canvas-op`，盖上本节点的 OriginClaim；由对端的链接门裁决。 |
 | `/__dsh_a2a/cli-deposit` | `a2a-net` CLI 身份的寄存、列表、撤销、信箱读取与准入查询（`admission`，须由该身份自己签名）。 |
 | `GET /__dsh_a2a/nodes` · `POST` | 节点身份（docs/design/node-identity.md）：GET 读名册或单个节点（`?name=`）；POST 是身份写入，即使在 loopback 也要 `X-API-Key`；未配置 `apiKey` 的主机直接拒绝一切身份写入。 |
+| `GET /__dsh_a2a/net-doctor` | 网络体检（#838）：四个热键（`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer`）各自的生效值、来源层、home 文件值与运行值是否一致，加上不联网的检查；`?peer=<本机 peers 里已有的 URL>` 还会问该对端的 `POST /a2a/link-check`「你怎么看我」。只读。 |
 | `POST /__dsh_a2a/blob` | 为接收方暂存一个文件（`?to=&name=`）——文件通道的写入面；对端经 `GET /a2a/blob` 拉取。 |
 
 状态面的账本：`tasks`（pending，每行带 `settleable`）、`tasksStaleCount`、`tasksDead`（已知时带 `direction`），以及 `archived`——最新 64 条已结清行，最新在前，每行带 `outcome`、`endedBy`（`receipt` | `echo` | `abandoned` | `cancelled` | `evicted`）、回执在调用方结束之后才到时带 `late: true`、已知时带 `direction`——另有 `archivedCount` 与 `archivedSplit`（按结局计数）。

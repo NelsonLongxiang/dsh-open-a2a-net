@@ -24,7 +24,7 @@ describe('member names are shown cleaned everywhere, matched as before', () => {
   it('the member list shows cleaned names: controls dropped, line breaks a space, long names cut, nothing left falls back to the id', async () => {
     const h = await team({ 'session-a': RAW_A, 'session-b': LONG, 'session-c': INVISIBLE })
     const line = h.memberListLine()
-    expect(line).toBe("The team's members: dev lead; " + 'y'.repeat(119) + "…; session-c.")
+    expect(line).toContain("The team's members: dev lead (session-a); " + 'y'.repeat(119) + "… (session-b); session-c.")
     expect(line).not.toMatch(CONTROL)
     await h.stop()
   })
@@ -43,7 +43,7 @@ describe('member names are shown cleaned everywhere, matched as before', () => {
 
   it('two names that read the same once cleaned: neither is picked by that name, the list shows their ids, each is still found by id', async () => {
     const h = await team({ 'session-a': 'dev\u202e', 'session-b': 'dev', 'session-c': 'other' })
-    expect(h.memberListLine()).toBe("The team's members: dev (session-a); dev (session-b); other.")
+    expect(h.memberListLine()).toContain("The team's members: dev (session-a); dev (session-b); other (session-c).")
     expect(h.resolveMember('dev')).toBeUndefined()
     expect(h.resolveMember('session-a')).toBe('session-a')
     expect(h.resolveMember('session-b')).toBe('session-b')
@@ -57,7 +57,7 @@ describe('member names are shown cleaned everywhere, matched as before', () => {
     const ask = (): string => { const a = h.request('做事') as { triggerId: string }; h.pass(); return a.triggerId }
     const missing = routeItem(h, { trigger_id: ask(), kind: 'accept', title: '做事', scope: 's', reason: 'r', member: 'nobody' } as never) as { ok: boolean; error: string }
     expect(missing.ok).toBe(false)
-    expect(missing.error).toContain("The team's members: dev lead; plain.")
+    expect(missing.error).toContain("The team's members: dev lead (session-a); plain (session-b).")
     expect(missing.error).not.toMatch(CONTROL)
     const taken = routeItem(h, { trigger_id: ask(), kind: 'accept', title: '做事', scope: 's', reason: 'r', member: 'dev lead' } as never) as Record<string, unknown>
     expect(taken).toMatchObject({ ok: true, decision: 'accept' })
@@ -129,7 +129,7 @@ describe('every exit that shows a member\'s name shows it cleaned (#861 review)'
     o.start()
     const job = accept(o, '数据', 'session-m')
     await vi.waitFor(() => { expect(o.executor.list().find(b => b.ticketId === job)?.member).toBe('session-m') })
-    const raised = o.requestOutbound('session-m', { ticket_id: job, address: 'dsh/canvas/other', text: '请给我们接口数据', why: '工单要用' }) as { card_id: string }
+    const raised = await o.requestOutbound('session-m', { ticket_id: job, address: 'dsh/canvas/other', text: '请给我们接口数据', why: '工单要用' }) as { card_id: string }
     exits.push(['outbound card', o.decisionCards().find(c => c.id === raised.card_id)?.question, SHOWN])
     expect(o.approverDecide('session-o', raised.card_id, OUTBOUND_APPROVE, '对方是合作团队')).toMatchObject({ ok: true })
     exits.push(['approver note', strings((o as unknown as { decisions: { get(id: string): unknown } }).decisions.get(raised.card_id)).find(s => s.includes('审批人')), OPS])

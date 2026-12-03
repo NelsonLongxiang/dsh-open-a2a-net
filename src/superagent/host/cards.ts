@@ -78,6 +78,21 @@ export function notTakenText(reason: Reason | undefined): string {
   }
 }
 
+/**
+ * Design M12: what putting a `sender` card's sender on the bot list means under the team's settings, said on the card
+ * before the owner chooses; worked out when the card is read, so it follows a later change of mode or rules. A listed
+ * sender takes the bot path, where only `auto` plus a matching enabled rule makes a new ticket (the router may still
+ * attach the message to an open one or only confirm it), and no `sender` card is raised for it again.
+ */
+export function senderListEffect(settings: Pick<TeamSettings, 'acceptMode' | 'rules'>): string {
+  const aside = '（总工仍可能把它并入已有工单，或只回确认）'
+  const effect = settings.acceptMode === 'observe' ? `接单模式是 observe（观察）：这个发送方以后的需求不开新单，匹配启用规则的只记「本会接」，其余忽略${aside}`
+    : settings.acceptMode === 'off' ? '接单模式是 off：这个发送方以后的需求一律不接'
+      : settings.rules.some(rule => rule.enabled) ? `接单模式是 auto：这个发送方以后的需求匹配启用的接单规则才开新单，不匹配的不开新单${aside}`
+        : `接单模式是 auto 但没有启用的接单规则：这个发送方以后的需求开不了新单${aside}`
+  return `如果选「接这一单，并把发送方加进名单」——按当前设置，${effect}，也不再出这张卡。只想接下这一条，选「接这一单」。`
+}
+
 /** How many of the team's other open tickets a candidate card lists. */
 export const OTHER_TICKETS_SHOWN = 20
 

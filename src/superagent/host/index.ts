@@ -16,9 +16,10 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
+import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
 import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
@@ -29,7 +30,7 @@ import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRun
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
-import { approverCheck, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
+import { approverCheck, fileCardLines, OutboundRequests, ownAddresses, OUTBOUND_APPROVE, OUTBOUND_DECLINE, withFileRefs, writeTicketNoteOnce, type OutboundAsk, type OutboundRecord, type OutboundApproval } from './outbound.ts'
 import {legacyOutboundApproval} from './legacy-outbound-approval.ts'
 import { OutboundResults, RESULT_UNAVAILABLE } from './outbound-results.ts'
 import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from './outbound-disclosure.ts'
@@ -37,6 +38,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
+import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
@@ -46,13 +48,15 @@ import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { hostAutoDecisionNote } from './auto-decision.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
+import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
 import { searchTeam } from './search.ts'
 import { A2aReceipts, END_RECEIPT_GRACE_MS } from './receipts.ts'
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
 /** How long a declined tool request stays declined before the tool may be asked about again (design tool-requests T4). */
 export const TOOL_ASK_AGAIN_MS = 24 * 3_600_000
-import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
+import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
 import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
@@ -240,6 +244,7 @@ export class SuperagentHost {
 
   constructor(private readonly d: SuperagentHostDeps) {
     const dir = this.stateDir = d.stateDir ?? join(d.home, 'superagent')
+    this.peerChannels = new PeerChannelBook(join(dir, 'peer-channels.json'))
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
@@ -367,6 +372,8 @@ export class SuperagentHost {
     this.outboundResults = new OutboundResults({ indexPath: join(dir, 'outbound-results.json'), bodyPath: join(dir, 'outbound-bodies.json'), now: () => Date.parse(this.now()), logger: d.logger })
     this.outbound = new OutboundRequests({ path: join(dir, 'outbound.json'), result: credential => { this.outboundResults.register(credential) }, ask: (address, text, task, sender) => this.a2a.askApproved(address, text, task!, sender!),
       sender: create => create ? this.a2a.ensureIdentity() : Promise.resolve(this.a2a.address ?? ''), approval: record => this.outboundApproval(record),
+      grantFiles: record => this.d.grantFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')) ?? { ok: false, error: 'this host cannot grant files' },
+      revokeFiles: record => this.d.revokeFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')),
       narrowReceipt:(binding,caller,message)=>this.d.narrowRecovery?.receipt(binding,caller,message)===true,
       narrowNote:(ticketId,text)=>{try{const ticket=this.store.tickets.get(ticketId);if(!ticket||ticket.ended)return false;if(!ticket.inputs.some(input=>input.kind==='note'&&input.text===text))this.engine.note(ticketId,text);return true}catch{return false}},
       query: async (record, attempt) => d.outboundOutcome?.({ sender: attempt.sender, task: attempt.task, address: record.address, message: record.approval!.message }) ?? { delivery: 'unknown' }, logger: d.logger, now: () => this.now(),
@@ -416,7 +423,7 @@ export class SuperagentHost {
       ...(d.mcpTransport !== undefined ? { transport: d.mcpTransport } : {}) })
     this.named = new NamedDispatch({
       path: join(dir, 'seats.json'), engine: this.engine, ticket: id => this.store.tickets.get(id), tickets: () => this.store.tickets.list(),
-      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), router: () => this.settingsValue.router,
+      trigger: id => this.store.triggers.get(id), pool: () => this.pool(), identityPool: () => [...this.pool(), ...this.settings.observers], router: () => this.settingsValue.router,
       loaded: member => member.includes('@') || (d.sessionLoaded?.(member) ?? true),
       resolveMember: value => this.resolveMember(value), memberName: member => this.displayName(member),
       declares: (caller, capability) => d.callerDeclares?.(caller, capability) === true,
@@ -554,6 +561,8 @@ export class SuperagentHost {
 
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
   memberIdle(sessionId: string): void { this.memberEvent(sessionId, 'idle') }
+  /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
+  haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
   memberFailed(sessionId: string, error: unknown): void {
     if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error); return }
@@ -811,11 +820,54 @@ export class SuperagentHost {
   /** A member's name as it is shown anywhere (#851 review, non-blocking 3): the same cleaning as the health problems; the id when nothing is left. */
   private displayName(id: string): string { return cleanName(this.memberName(id)) ?? id }
 
+  /** Cleanup is a journaled hold, not an assumption that stop/ignore succeeded. A retry uses the same parent. */
+  private abandonParts(parent: string, trigger: string, children: readonly string[], triggers: readonly string[], error: string): { ok: false; code: string; error: string } {
+    try {
+      // A decide may commit then throw; derive any created tickets from the received part triggers as well.
+      const accepted = this.store.decisions.list().filter(d => d.kind === 'accept' && d.triggerIds.some(id => triggers.includes(id)))
+      const all = [...new Set([...children, ...accepted.flatMap(d => d.ticketId === undefined ? [] : [d.ticketId])])]
+      this.splits.cleanup(parent, trigger, all, triggers, error)
+      const reason = 'the split did not start: part preparation failed'
+      for (const id of all) {
+        const ticket = this.store.tickets.get(id)
+        if (ticket === undefined) throw Error('created part ticket is unavailable')
+        if (ticket.ended === undefined) this.engine.stopTicket(id, reason)
+        if (this.store.tickets.get(id)?.ended === undefined) throw Error('part stop was not confirmed')
+      }
+      for (const id of triggers) {
+        if (this.store.triggers.get(id) === undefined) continue
+        if (accepted.some(d => d.triggerIds.includes(id))) continue
+        const prior = this.store.decisions.list().find(d => d.kind === 'ignore' && d.triggerIds.includes(id))
+        if (prior === undefined) {
+          const settled = this.engine.decide(id, { kind: 'ignore', reason })
+          if (settled.kind !== 'ignore') throw Error('part trigger was not ignored')
+        }
+        const stillPending = this.store.threads.active().some(t => t.pending.includes(id) || t.evaluating?.triggerIds.includes(id))
+        if (stillPending) throw Error('part trigger still waits for evaluation')
+      }
+      this.splits.cleanupReleased(trigger)
+      return { ok: false, code: 'part', error }
+    } catch (fault) {
+      this.d.logger.warn('superagent: split cleanup held: %s', String(fault))
+      return { ok: false, code: 'split-cleanup', error: error + '; cleanup not confirmed: ' + String(fault) + '; parent and parts held; retry this split request after recovery' }
+    }
+  }
+
+  /** Explicit retry only; passes/restart never turn an unknown cleanup into permission to execute. */
+  retrySplitCleanup(triggerId: string): Record<string, unknown> | undefined {
+    const cleanup = this.splits.cleanupFor(triggerId)
+    if (cleanup === undefined) return undefined
+    const out = cleanup.released ? { ok: false as const, code: 'part', error: cleanup.error }
+      : this.abandonParts(cleanup.parent, triggerId, cleanup.children, cleanup.triggers, cleanup.error)
+    if (out.code === 'split-cleanup') return { ...out, ticket_id: cleanup.parent }
+    this.releaseSplit(cleanup.parent)
+    return { ...out, error: out.error + '; the request was accepted as one ticket (' + cleanup.parent + ') instead', ticket_id: cleanup.parent }
+  }
   /** A split that failed after its parent was accepted: the parent runs as an ordinary ticket after all. */
   releaseSplit(parentId: string): void {
     const ticket = this.store.tickets.get(parentId)
     const latest = ticket?.assignments.at(-1)
-    if (ticket !== undefined && !ticket.ended && latest !== undefined && latest.state === 'pending') this.executor.start(ticket, latest)
+    if (ticket !== undefined && !ticket.ended && !this.splitHeld(parentId) && latest !== undefined && latest.state === 'pending') this.executor.start(ticket, latest)
   }
 
   /** S3: the part of a split that an answer goes to: the one with an open question, else the first still open. */
@@ -828,7 +880,7 @@ export class SuperagentHost {
   private splitHeld(ticketId: string): boolean {
     if (this.splits.isParent(ticketId)) return true
     const ticket = this.store.tickets.get(ticketId)
-    return ticket !== undefined && this.splits.isSplitting(ticket.origin.triggerId)
+    return ticket !== undefined && (this.splits.isSplitting(ticket.origin.triggerId) || this.splits.cleanupHeld(ticketId, ticket.origin.triggerId))
   }
 
   /** S1: whether `asked` is the request's own words (whitespace aside), so a split happens only when the request asks for parts. */
@@ -849,7 +901,8 @@ export class SuperagentHost {
     const origin = parent === undefined ? undefined : this.store.triggers.get(parent.origin.triggerId)
     if (parent === undefined || origin === undefined || parent.ended) return { ok: false, code: 'ticket', error: 'no open ticket with that id' }
     const rules = parent.mandate.basis.rules ?? []
-    const children: string[] = []
+    const children: string[] = [], triggers: string[] = []
+    const failed = (error: string) => this.abandonParts(parentId, origin.id, children, triggers, error)
     const refused: Array<{ part: number; member: string }> = []
     const at = this.now()
     for (const [index, part] of parts.entries()) {
@@ -857,11 +910,12 @@ export class SuperagentHost {
       const child = { ...origin, id: `split-${parentId.slice(0, 8)}-${String(index + 1)}-${randomUUID().slice(0, 8)}`, at,
         threads: [{ source: thread.source, id: `${thread.id}#part${String(index + 1)}` }],
         text: `[part ${String(index + 1)}/${String(parts.length)} of «${parent.title}»] ${part.scope}`, meta: { ...origin.meta, splitOf: parentId } }
+      triggers.push(child.id)
       try {
         const received = this.engine.receive(child as Trigger)
-        if (received !== 'stored') return { ok: false, code: 'part', error: `part ${String(index + 1)} was not taken in (${received})` }
+        if (received !== 'stored') return failed(`part ${String(index + 1)} was not taken in (${received})`)
         const decision = this.engine.decide(child.id, { kind: 'accept', title: part.title, scope: part.scope, reason, ...(rules.length > 0 ? { rules: [...rules] } : {}) } as never)
-        if (decision.ticketId === undefined) return { ok: false, code: 'part', error: `part ${String(index + 1)} opened no ticket` }
+        if (decision.ticketId === undefined) return failed(`part ${String(index + 1)} opened no ticket`)
         children.push(decision.ticketId)
         const named = this.named.namedOf(parentId)
         // Ticket eabe1586 (#865 review): a part named to a member the owner took this work off is not recorded as that
@@ -871,7 +925,7 @@ export class SuperagentHost {
         if (excluded) refused.push({ part: index + 1, member: part.member! })
         else if (part.member !== undefined) this.executor.setMember(decision.ticketId, part.member)
         else if (named !== undefined) this.named.accepted(decision.ticketId, named)
-      } catch (error) { return { ok: false, code: 'part', error: `part ${String(index + 1)}: ${String(error)}` } }
+      } catch (error) { return failed(`part ${String(index + 1)}: ${String(error)}`) }
     }
     this.splits.record(parentId, children, asked, at)
     this.d.logger.info('superagent: ticket %s split into %s', parentId, children.join(', '))
@@ -986,17 +1040,34 @@ export class SuperagentHost {
   }
   /** The stable seat id a member's team MCP calls are made as (#690 F1): the member's own, from the roster. */
   mcpSeatOf(member: string): string | undefined { return this.named.seatIdOf(member) }
+  private localSeatHandle(member: string): string | undefined {
+    if (isChildTeam(member) || this.settings.remoteMembers.some(row => row.ref === member)) return undefined
+    const handle = this.d.handleOf?.(member), parts = handle?.split('/')
+    return parts?.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!) ? handle : undefined
+  }
+
   memberListLine(): string {
-    // Names that read the same once cleaned also show their id, so the router can still name the one it means.
-    const pool = this.pool(), shown = pool.map(id => this.displayName(id))
-    const twice = new Set(shown.filter((name, i) => shown.indexOf(name) !== i))
-    return `The team's members: ${pool.map((id, i) => twice.has(shown[i]!) ? `${shown[i]} (${id})` : shown[i]).join('; ') || '(none)'}.`
+    const rows = this.pool().map(id => {
+      const name = this.displayName(id), handle = this.localSeatHandle(id)
+      return `${name === id ? id : `${name} (${id})`}${handle === undefined ? '' : ` [${handle}]`}`
+    })
+    return `The team's members: ${rows.join('; ') || '(none)'}. Copy the intended full id into member (split: parts[].member), then retry and follow the returned reason.`
   }
 
   /** A member by its session id, the first eight of it, or its name; undefined when none matches, or more than one. */
   resolveMember(value: string): string | undefined {
+    const wanted = value.trim().toLowerCase(), parts = wanted.split('/')
+    // #921 handles are dispatch aliases, not aliases for the peer channel's shared selector.
+    if (parts.length === 2 && /^[0-9a-f]{8}$/i.test(parts[1]!)) {
+      const matches = this.pool().filter(id => this.localSeatHandle(id)?.toLowerCase() === wanted)
+      return matches.length === 1 ? matches[0] : undefined
+    }
+    return this.resolveSeat(value, this.pool())
+  }
+
+  private resolveSeat(value: string, members: readonly string[]): string | undefined {
     const wanted = value.trim().toLowerCase()
-    const matches = this.pool().filter(id => {
+    const matches = members.filter(id => {
       const short = id.replace(/^session-/, '')
       // The raw name still matches, and so does the name as shown (the router only ever sees that one); two members that
       // read the same either way match together, so neither is picked. A name cleaned to nothing is reached by its id.
@@ -1215,7 +1286,12 @@ export class SuperagentHost {
 
   /** Raise a card of the router's or an observer's own (decision cards C2, C8). */
   proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[]): Record<string, unknown> {
-    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(source === 'router' && by === this.settingsValue.router ? { observerTarget: { kind: 'router-receipt' as const, session: by } } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
+    if (source === 'observer') this.named.syncSeats()
+    const seatId = this.named.seatIdOf(by)
+    const observerTarget = source === 'observer' && this.isObserver(by) && seatId !== undefined
+      ? { kind: 'observer-receipt' as const, session: by, seatId }
+      : source === 'router' && by === this.settingsValue.router ? { kind: 'router-receipt' as const, session: by } : undefined
+    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(observerTarget !== undefined ? { observerTarget } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
     if (out.ok && source === 'observer') { const at = Date.parse(this.now()); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, at); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, at) }
     return out
@@ -1848,14 +1924,25 @@ export class SuperagentHost {
    * @returns what the refusal should add, for the session to read.
    */
   /** Design outbound-requests O1, O2: a team session asks for a message to another team on a ticket; a P0 card decides it. */
-  requestOutbound(session: string, ask: OutboundAsk): Record<string, unknown> {
-    const ticket = typeof ask.ticket_id === 'string' ? this.store.tickets.get(ask.ticket_id.trim()) : undefined
-    const checked = this.outbound.check(session, ask, { role: this.toolRoleOf(session), a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers]),
-      ticket: ticket === undefined ? undefined : { open: !ticket.ended, title: ticket.title, holder: this.executor.list().find(b => b.ticketId === ticket.id)?.member } })
+  async requestOutbound(session: string, ask: OutboundAsk): Promise<Record<string, unknown>> {
+    const check = () => {
+      const ticket = typeof ask.ticket_id === 'string' ? this.store.tickets.get(ask.ticket_id.trim()) : undefined
+      return this.outbound.check(session, ask, { role: this.toolRoleOf(session), a2aOn: this.settingsValue.sources.a2a, own: ownAddresses(this.d.handleOf, this.settingsValue.canvas, [this.settingsValue.router, ...this.pool(), ...this.settings.observers]),
+        ticket: ticket === undefined ? undefined : { open: !ticket.ended, title: ticket.title, holder: this.executor.list().find(b => b.ticketId === ticket.id)?.member } })
+    }
+    let checked = check()
     if (!checked.ok) return checked
-    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: ticket!.title } })
-    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session)
-    return out.ok ? { ok: true, card_id: out.id } : out
+    const staged = this.stageCardFiles(session, ask.files)
+    if (!staged.ok) return staged
+    if (CLI_HANDLE_RE.test(checked.address)) {
+      if (!await this.a2a.admitsOutboundCli(checked.address)) return { ok: false, code: 'address', error: 'the CLI handle must have a local canvas link and pass admission' }
+      // Ownership or capacity may have changed while admission was checked.
+      checked = check()
+      if (!checked.ok) return checked
+    }
+    const out = this.decisions.propose({ source: 'outbound', by: session, at: this.now(), question: `${this.displayName(session)} ${checked.question}${fileCardLines(staged.files)}`, ...(checked.reason !== undefined ? { reason: checked.reason } : {}), ...(staged.files.length > 0 ? { files: staged.files } : {}), spec: { level: 'P0', options: [OUTBOUND_APPROVE, OUTBOUND_DECLINE], recommended: OUTBOUND_APPROVE }, outbound: { ticketId: checked.ticketId, address: checked.address, text: checked.text, team: this.settingsValue.canvas ?? '', title: checked.title, ...(staged.files.length > 0 ? { files: staged.files } : {}) } })
+    if (out.ok && out.reused !== true) this.outbound.waiting(out.id, checked.ticketId, checked.address, checked.text, session, staged.files)
+    return out.ok ? { ok: true, card_id: out.id, ...(staged.files.length > 0 ? { files: staged.files.map(f => ({ name: f.name, size: f.size, sha256: f.sha256 })) } : {}) } : out
   }
 
   /** Validate retained server-owned approval, not recovery-call text or a member's assertion. */
@@ -1870,10 +1957,11 @@ export class SuperagentHost {
       || !Number.isFinite(Date.parse(card.decided.at)) || Date.parse(this.now()) < Date.parse(card.decided.at)
       || Date.parse(this.now()) - Date.parse(card.decided.at) > 30 * 86_400_000
       || payload.ticketId !== record.ticketId || payload.address !== record.address || payload.text !== record.text
+      || JSON.stringify(payload.files?.map(f => f.sha256) ?? []) !== JSON.stringify(record.files?.map(f => f.sha256) ?? [])
       || payload.team === '' || payload.team !== this.settingsValue.canvas) return deny('outbound-approval', '缺少相符且有效的原批准载荷，未恢复发送；旧记录需维护核账。')
     const title = payload.title.length > 80 ? payload.title.slice(0, 80) + '…' : payload.title
     return { ok: true, at: card.decided.at, team: payload.team,
-      message: '[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text }
+      message: withFileRefs('[来自 superagent 团队 ' + payload.team + ' 的请求 · 工单「' + title + '」]\n' + payload.text, payload.files) }
   }
 
   async prepareNarrowOutbound(card:string,task:string,receiver:{home:string;key:string;session:string},reconciliation:string):Promise<Record<string,unknown>> {try{return {ok:true,proposal:await this.narrowOutbound.prepare(card,task,receiver,reconciliation)}}catch{return {ok:false,code:'narrow-recovery-refused',error:'原批准、尝试链或精确接收身份无法可靠核验，未发送。'}}}
@@ -1894,8 +1982,316 @@ export class SuperagentHost {
     return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`) : checked
   }
 
+  private readonly peerChannels: PeerChannelBook
+  private readonly servedPeerGrants = new Map<string, { binding: string; grants: PeerGrantView[] }>()
+
+  private peerTeam(): string | undefined {
+    const canvas = this.settingsValue.canvas
+    return canvas === undefined ? undefined : this.d.peerTeamAddress?.(canvas)
+  }
+
+  private resolvePeer(value: string): string | undefined {
+    return this.resolveSeat(value, [...this.settings.members, ...this.settings.remoteMembers.map(row => row.ref)]
+      .filter(id => this.peerChannels.binding(id) !== undefined))
+  }
+
+  private peerRemote(member: string) {
+    return this.settings.remoteMembers.find(row => row.ref === member && row.platform !== PI_PLATFORM && row.url !== '')
+  }
+
+  private syncPeerBindings(): void {
+    const team = this.peerTeam(), served = this.settingsValue.serves
+    const members = new Map<string, string>()
+    const eligible = (id: string, remote: boolean) => presetRefusal(undefined, [id], this.d.presetOf ?? (() => undefined), remote) === undefined
+    if (team !== undefined) {
+      for (const id of this.settings.members) if (id !== this.settingsValue.router && eligible(id, false)) members.set(id, team)
+      for (const remote of this.settings.remoteMembers) {
+        if (remote.platform !== PI_PLATFORM && remote.url !== '') members.set(remote.ref, JSON.stringify([team, remote.key, remote.url]))
+      }
+    }
+    if (served?.team !== undefined) {
+      for (const id of served.members) if (eligible(id, true)) members.set('served:' + id, JSON.stringify([served.team, served.key, served.url]))
+    }
+    this.peerChannels.syncMembers(members)
+  }
+
+  private peerAssignment(sender: string, ticketId: string): string | undefined {
+    const ticket = this.store.tickets.get(ticketId)
+    if (!ticket || ticket.ended || this.store.loadError !== undefined) return undefined
+    const binding = this.executor.bindingFor(sender, ticketId)
+    return ticket.assignments.find(row => row.id === binding?.assignmentId && row.state === 'running')?.id
+  }
+
+  private peerTargetCurrent(target: PeerChannelTarget): boolean {
+    return !this.settingsValue.paused && this.peerChannels.ready && this.peerTeam() === target.team && this.peerAssignment(target.sender, target.ticketId) === target.assignment &&
+      this.peerChannels.binding(target.sender) === target.senderBinding && this.peerChannels.binding(target.recipient) === target.recipientBinding
+  }
+
+  async proposePeerChannel(sender: string, ticketId: string, to: string, reason: string): Promise<Record<string, unknown>> {
+    if (!reason.trim() || reason.length > 500) return { ok: false, code: 'reason' }
+    if (this.settingsValue.paused) return { ok: false, code: 'paused' }
+    const served = this.settingsValue.serves
+    if (served?.members.includes(sender)) return this.forwardPeerChannel(sender, 'peer-channel-propose', { ticket_id: ticketId, to, reason })
+    this.syncPeerBindings()
+    const recipient = this.resolvePeer(to), team = this.peerTeam(), assignment = this.peerAssignment(sender, ticketId)
+    const senderBinding = this.peerChannels.binding(sender)
+    const recipientBinding = recipient === undefined ? undefined : this.peerChannels.binding(recipient)
+    if (!recipient || recipient === sender || !team || !assignment || !senderBinding || !recipientBinding) return { ok: false, code: 'not-granted' }
+    const remote = this.peerRemote(recipient), remoteSender = this.peerRemote(sender)
+    let senderReceivingBinding: string | undefined
+    if (remoteSender !== undefined) {
+      if (await this.d.peerHostMatches?.(remoteSender.url, remoteSender.key) !== true) return { ok: false, code: 'unavailable' }
+      const answer = await this.postPeerMember(remoteSender, 'peer-channel-binding', team)
+      if (answer.ok !== true || typeof answer.binding !== 'string') return { ok: false, code: 'unavailable' }
+      senderReceivingBinding = answer.binding
+    }
+    let receivingBinding: string | undefined
+    if (remote !== undefined) {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
+      const answer = await this.postPeerMember(remote, 'peer-channel-binding', team)
+      if (answer.ok !== true || typeof answer.binding !== 'string') return { ok: false, code: 'unavailable' }
+      receivingBinding = answer.binding
+    }
+    const target: PeerChannelTarget = { kind: 'peer-channel', team, ticketId, assignment, sender, senderBinding, recipient, recipientBinding,
+      ...(receivingBinding !== undefined ? { receivingBinding } : {}), ...(senderReceivingBinding !== undefined ? { senderReceivingBinding } : {}) }
+    this.syncPeerBindings()
+    if (!this.decisions.observerStorageReady || !this.peerTargetCurrent(target)) return { ok: false, code: 'not-granted' }
+    try {
+      return this.decisions.propose({ source: 'peer-channel', by: sender, at: this.now(), question: this.displayName(sender) + ' 申请与 ' +
+        this.displayName(recipient) + ' 就工单 ' + ticketId + ' 交流七天。', reason: reason.trim(),
+        spec: { level: 'P1', options: [PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE], recommended: PEER_CHANNEL_APPROVE }, observerTarget: target })
+    } catch { return { ok: false, code: 'storage' } }
+  }
+
+  private async postPeerMember(remote: RemoteMember, op: string, team: string, message?: PeerMessage | PeerStatusQuery): Promise<Record<string, unknown>> {
+    try { return await this.d.signedPost?.(remote.url, '/a2a/superagent-member', { op, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), team, ...(message !== undefined ? { message } : {}) }) ?? { ok: false, code: 'unavailable' } }
+    catch { return { ok: false, code: 'unknown' } }
+  }
+
+  private async forwardPeerChannel(sender: string, op: string, report?: unknown): Promise<Record<string, unknown>> {
+    const served = this.settingsValue.serves
+    this.syncPeerBindings()
+    const memberBinding = this.peerChannels.binding('served:' + sender)
+    if (!memberBinding || !served?.members.includes(sender) || !this.d.signedPost || !this.d.handleOf) return { ok: false, code: 'not-granted' }
+    if (await this.d.peerHostMatches?.(served.url, served.key) !== true || this.settingsValue.serves !== served || this.peerChannels.binding('served:' + sender) !== memberBinding) return { ok: false, code: 'unavailable' }
+    try { return await this.d.signedPost(served.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sender), report: { ...peerObject(report), memberBinding } }) }
+    catch { return { ok: false, code: 'unknown' } }
+  }
+
+  private refreshPeerTool(sender: string): void {
+    const remote = this.peerRemote(sender), team = this.peerTeam()
+    if (remote && team) void this.postPeerMember(remote, 'peer-channel-refresh', team)
+    try { this.d.onRolesChanged?.() } catch { /* The next tool sync will read the committed grant. */ }
+  }
+
+  async checkPeerDecision(id: string, option: unknown): Promise<boolean> {
+    const card = this.decisions.get(id)
+    if (card !== undefined && resolveOption(card.options, option) === PEER_CHANNEL_DECLINE) return true
+    const target = this.decisions.get(id)?.observerBinding?.target
+    if (target?.kind !== 'peer-channel') return false
+    this.syncPeerBindings()
+    if (!this.peerTargetCurrent(target)) return false
+    const remoteSender = this.peerRemote(target.sender)
+    if (remoteSender !== undefined) {
+      if (await this.d.peerHostMatches?.(remoteSender.url, remoteSender.key) !== true) return false
+      const sender = await this.postPeerMember(remoteSender, 'peer-channel-binding', target.team)
+      if (sender.ok !== true || typeof sender.binding !== 'string' || sender.binding !== target.senderReceivingBinding) return false
+    }
+    const remote = this.peerRemote(target.recipient)
+    if (remote === undefined) return target.receivingBinding === undefined
+    if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return false
+    const answer = await this.postPeerMember(remote, 'peer-channel-binding', target.team)
+    return answer.ok === true && typeof answer.binding === 'string' && answer.binding === target.receivingBinding
+  }
+
+  private issuePeerGrant(target: PeerChannelTarget, card: StoredCard, by: string, at: string): boolean {
+    this.syncPeerBindings()
+    if (!card.observerBinding || !this.peerTargetCurrent(target)) return false
+    this.peerChannels.approve(target, card.observerBinding.generation, card.id, by, Date.parse(at))
+    this.refreshPeerTool(target.sender)
+    return this.eligiblePeerGrants(target.sender, Date.parse(this.now()), target.senderReceivingBinding).some(row => row.id === card.observerBinding?.generation)
+  }
+
+  private eligiblePeerGrants(sender: string, now: number, memberBinding?: string): PeerGrant[] {
+    this.syncPeerBindings()
+    if (!Number.isFinite(now) || this.settingsValue.paused) return []
+    return this.peerChannels.grants().filter(row => row.sender === sender && row.senderReceivingBinding === memberBinding && !row.revoked && now >= row.approvedAt &&
+      now < row.approvedAt + PEER_CHANNEL_LIFETIME && this.peerTargetCurrent(row))
+  }
+
+  peerGrantViews(sender: string): readonly PeerGrantView[] {
+    const now = Date.parse(this.now())
+    if (!this.settingsValue.serves?.members.includes(sender)) return this.eligiblePeerGrants(sender, now).map(peerGrantView)
+    this.syncPeerBindings()
+    const cached = this.servedPeerGrants.get(sender)
+    return cached !== undefined && cached.binding === this.peerChannels.binding('served:' + sender) ? cached.grants.filter(grant => grant.expiresAt > now) : []
+  }
+
+  async refreshPeerGrants(sender: string): Promise<readonly PeerGrantView[]> {
+    if (!this.settingsValue.serves?.members.includes(sender)) return this.peerGrantViews(sender)
+    this.syncPeerBindings()
+    const binding = this.peerChannels.binding('served:' + sender)
+    if (!binding) return []
+    const answer = await this.forwardPeerChannel(sender, 'peer-channel-list')
+    this.syncPeerBindings()
+    if (binding !== this.peerChannels.binding('served:' + sender)) return []
+    this.servedPeerGrants.set(sender, { binding, grants: answer.ok === true && Array.isArray(answer.grants) ? answer.grants.filter(validPeerGrantView).map(({ id, ticketId, recipient, expiresAt }) => ({ id, ticketId, recipient, expiresAt })) : [] })
+    this.d.onRolesChanged?.()
+    return this.peerGrantViews(sender)
+  }
+
+  peerChannelAdmin(by: string | undefined, op: unknown, id: unknown, reason?: unknown): Record<string, unknown> {
+    if (by !== undefined && !this.isObserver(by) && (by !== this.settingsValue.router || op !== 'audit')) return { ok: false, code: 'not-authorized' }
+    if (!this.peerChannels.ready) return { ok: false, code: 'storage' }
+    if (op === 'revoke' && typeof id === 'string') {
+      const grant = this.peerChannels.grants().find(row => row.id === id)
+      const explanation = typeof reason === 'string' ? reason.trim() : ''
+      if (explanation.length > 500) return { ok: false, code: 'reason' }
+      try {
+        if (!grant || !this.peerChannels.revoke(id, by ?? 'owner', Date.parse(this.now()), explanation)) return { ok: false, code: 'not-granted' }
+        this.refreshPeerTool(grant.sender)
+        return { ok: true }
+      } catch { return { ok: false, code: 'storage' } }
+    }
+    if (op === 'audit' && typeof id === 'string') {
+      if (!this.store.tickets.get(id)) return { ok: false, code: 'not-yours' }
+      return { ok: true, messages: this.peerChannels.audit(id).map(({ payload, status }) => ({ ...payload, status })) }
+    }
+    return op === 'list' ? { ok: true, grants: this.peerChannels.grants().map(row => ({ ...peerGrantView(row), sender: row.sender, revoked: row.revoked ?? null })) } : { ok: false, code: 'op' }
+  }
+
+  async teamMessage(sender: string, raw: unknown, reconcile = false, memberBinding?: string): Promise<Record<string, unknown>> {
+    if (this.settingsValue.serves?.members.includes(sender)) return this.forwardPeerChannel(sender, reconcile ? 'peer-channel-status' : 'peer-channel-message', raw)
+    const args = peerObject(raw)
+    if (typeof args?.to !== 'string' || !peerMessageId(args.message_id) || (args.ticket_id !== undefined && typeof args.ticket_id !== 'string')) return { ok: false, code: 'arguments' }
+    let now = Date.parse(this.now())
+    this.syncPeerBindings()
+    const owner = 'out:' + sender, id = args.message_id, to = this.resolvePeer(args.to)
+    const prior = this.peerChannels.find(owner, id)
+    if (prior !== undefined && (!this.peerAssignment(sender, prior.payload.ticketId) || prior.payload.recipient !== (to ?? args.to) ||
+      (args.ticket_id !== undefined && prior.payload.ticketId !== args.ticket_id))) return { ok: false, code: 'not-granted' }
+    const active = this.eligiblePeerGrants(sender, now, memberBinding)
+    if (reconcile) {
+      if (!prior) return { ok: false, code: 'not-granted' }
+      const grant = active.find(row => row.id === prior.payload.grantId)
+      if (prior.status === 'unknown' && grant !== undefined) {
+        const remote = this.peerRemote(grant.recipient)
+        if (remote !== undefined) await this.reconcileRemotePeer(grant, remote, owner, id, memberBinding)
+        else {
+          const status = this.d.peerDeliveryStatus?.(grant.recipient, prior.payload, grant.recipientBinding)
+          if (status === 'queued' || status === 'refused') try { this.peerChannels.finish(owner, id, status) } catch { /* unknown */ }
+        }
+      }
+      return { ok: true, status: this.peerChannels.find(owner, id)?.status ?? 'unknown', messageId: id }
+    }
+    const payload = peerPayload(args)
+    if (!payload) return { ok: false, code: 'payload' }
+    if (prior !== undefined) {
+      if (!active.some(row => row.id === prior.payload.grantId)) return { ok: false, code: 'not-granted' }
+      return JSON.stringify(peerPayload(prior.payload)) === JSON.stringify(payload)
+        ? { ok: true, status: prior.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
+    }
+    const matching = active.filter(row => row.recipient === to && (args.ticket_id === undefined || row.ticketId === args.ticket_id))
+    if (new Set(matching.map(row => row.ticketId)).size > 1) return { ok: false, code: 'ticket-required' }
+    const grant = matching.sort((a, b) => b.approvedAt - a.approvedAt)[0]
+    if (!grant) return { ok: false, code: 'not-granted' }
+    const remote = this.peerRemote(grant.recipient)
+    if (remote !== undefined) {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
+      now = Date.parse(this.now())
+      if (!this.eligiblePeerGrants(sender, now, memberBinding).some(row => row.id === grant.id)) return { ok: false, code: 'not-granted' }
+      // Another call may have reserved this id while the remote card was being checked.
+      const concurrent = this.peerChannels.find(owner, id)
+      if (concurrent !== undefined) return concurrent.payload.grantId === grant.id && JSON.stringify(peerPayload(concurrent.payload)) === JSON.stringify(payload)
+        ? { ok: true, status: concurrent.status, messageId: id, replayed: true } : { ok: false, code: 'conflict' }
+    }
+    if (payload.file !== undefined && (remote !== undefined || this.d.peerSharedFiles?.(sender, grant.recipient) !== true)) return { ok: false, code: 'shared-files-unverified' }
+    const message: PeerMessage = { id, grantId: grant.id, team: grant.team, ticketId: grant.ticketId, sender, recipient: grant.recipient,
+      ...(grant.receivingBinding !== undefined ? { receivingBinding: grant.receivingBinding } : {}), at: now, ...payload }
+    // Authorization and audit commit precede the first queue operation, without an async gap.
+    try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
+    try {
+      let status: PeerMessageStatus
+      if (remote === undefined) status = this.d.deliverPeerMessage?.(grant.recipient, message, grant.recipientBinding) ?? 'refused'
+      else {
+        const answer = await this.postPeerMember(remote, 'peer-channel-message', grant.team, message)
+        status = answer.ok === true && answer.status === 'queued' ? 'queued'
+          : answer.ok === true && answer.status === 'refused' || answer.ok === false &&
+            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage'].includes(String(answer.code)) ? 'refused' : 'unknown'
+      }
+      if (status !== 'unknown') this.peerChannels.finish(owner, id, status)
+    } catch { /* The persisted unknown is reconciled by message id, never resent. */ }
+    return { ok: true, status: this.peerChannels.find(owner, id)?.status ?? 'unknown', messageId: id }
+  }
+
+  private async reconcileRemotePeer(grant: PeerGrant, remote: RemoteMember, owner: string, id: string, memberBinding?: string): Promise<void> {
+    if (grant.receivingBinding === undefined) return
+    const current = (): boolean => this.eligiblePeerGrants(grant.sender, Date.parse(this.now()), memberBinding).some(row => row.id === grant.id) &&
+      this.peerChannels.find(owner, id)?.status === 'unknown'
+    try {
+      if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true || !current()) return
+      const query = { id, grantId: grant.id, receivingBinding: grant.receivingBinding, nonce: randomUUID() }
+      const answer = await this.postPeerMember(remote, 'peer-channel-status', grant.team, query)
+      const status = verifyPeerStatus(grant.team, remote.ref.replace(/@[0-9a-f]{8}$/, ''), query, answer, remote.key)
+      if (status !== undefined && current()) this.peerChannels.finish(owner, id, status)
+    } catch { /* An unavailable target or journal leaves the prior outcome unknown. */ }
+  }
+
+  async peerRemoteOperation(op: string, handle: string, key: string, raw: unknown): Promise<Record<string, unknown>> {
+    const member = this.settings.remoteMembers.find(row => row.platform !== PI_PLATFORM && row.key === key && row.ref.replace(/@[0-9a-f]{8}$/, '') === handle)
+    if (!member) return { ok: false, code: 'not-member' }
+    const binding = peerObject(raw)?.memberBinding
+    if (typeof binding !== 'string') return { ok: false, code: 'not-granted' }
+    if (op === 'peer-channel-list') return { ok: true, grants: this.eligiblePeerGrants(member.ref, Date.parse(this.now()), binding).map(peerGrantView) }
+    if (op === 'peer-channel-message' || op === 'peer-channel-status') return this.teamMessage(member.ref, raw, op === 'peer-channel-status', binding)
+    if (op === 'peer-channel-propose') {
+      const args = peerObject(raw)
+      if (typeof args?.ticket_id !== 'string' || typeof args.to !== 'string' || typeof args.reason !== 'string') return { ok: false, code: 'arguments' }
+      return this.proposePeerChannel(member.ref, args.ticket_id, args.to, args.reason)
+    }
+    return { ok: false, code: 'op' }
+  }
+
+  peerMemberDelivery(op: unknown, member: unknown, signerKey: string, team: unknown, raw: unknown): Record<string, unknown> {
+    const served = this.settingsValue.serves
+    if (!served || served.key !== signerKey || served.team === undefined || served.team !== team) return { ok: false, code: 'not-team' }
+    const local = typeof member === 'string' ? this.d.localSessionOf?.(member) : undefined
+    this.syncPeerBindings()
+    const binding = local === undefined ? undefined : this.peerChannels.binding('served:' + local)
+    if (!local || !binding || !served.members.includes(local)) return { ok: false, code: 'not-member' }
+    if (op === 'peer-channel-binding') return { ok: true, binding }
+    if (op === 'peer-channel-refresh') { void this.refreshPeerGrants(local); return { ok: true } }
+    if (op === 'peer-channel-status') {
+      const query = readPeerStatusQuery(raw)
+      if (query === undefined || query.receivingBinding !== binding) return { ok: false, code: 'not-granted' }
+      const owner = 'in:' + signerKey + ':' + local + ':' + query.grantId
+      const prior = this.peerChannels.find(owner, query.id)
+      if (prior !== undefined && (prior.payload.receivingBinding !== binding || prior.payload.team !== team)) return { ok: false, code: 'not-granted' }
+      if (prior?.status === 'unknown' && this.d.peerDeliveryStatus?.(local, prior.payload, binding) === 'queued') {
+        try { this.peerChannels.finish(owner, query.id, 'queued') } catch { /* unknown */ }
+      }
+      return { ok: true, status: this.peerChannels.find(owner, query.id)?.status ?? 'unknown' }
+    }
+    const message = readPeerMessage(raw)
+    if (!message || message.file !== undefined || message.team !== team || message.receivingBinding !== binding ||
+      message.recipient.replace(/@[0-9a-f]{8}$/, '') !== member) return { ok: false, code: 'not-granted' }
+    const owner = 'in:' + signerKey + ':' + local + ':' + message.grantId
+    const prior = this.peerChannels.find(owner, message.id)
+    if (prior && JSON.stringify(prior.payload) !== JSON.stringify(message)) return { ok: false, code: 'conflict' }
+    if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
+    if (prior) return { ok: true, status: prior.status, replayed: true }
+    try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
+    try {
+      const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'
+      if (status !== 'unknown') this.peerChannels.finish(owner, message.id, status)
+    } catch { /* accepted but unconfirmed remains unknown */ }
+    return { ok: true, status: this.peerChannels.find(owner, message.id)?.status ?? 'unknown' }
+  }
+
   private observerTargetAvailable(card: StoredCard): boolean {
     const target = card.observerBinding?.target
+    if (target?.kind === 'peer-channel') { this.syncPeerBindings(); return this.peerTargetCurrent(target) }
+    if (target?.kind === 'observer-receipt') return card.source === 'observer' && card.by === target.session && card.observerBinding?.proposer === target.session && this.isObserver(target.session) && this.named.seatIdOf(target.session) === target.seatId
     if (target?.kind === 'router-receipt') return card.source === 'router' && this.settingsValue.router === target.session
     if (target?.kind === 'credential-ack') return card.source === 'health' && card.by === 'credential:' + target.supervised && card.options[target.optionIndex] === '知道了'
     if (target?.kind !== 'ticket-answer' || card.source !== 'ticket' || card.ticketId !== target.ticketId) return false
@@ -1905,18 +2301,26 @@ export class SuperagentHost {
       && this.settings.members.includes(target.member)
   }
 
+  /** Exact local member identities only; display names and remote handles never grant approval. */
+  isDecisionApprover(session: string): boolean {
+    return this.settings.members.includes(session) && this.roleOf(session) === 'member' && (this.settingsValue.approvers ?? []).includes(session)
+  }
+
   private observerCheck(card: StoredCard, session: string, now: number, recovering = false): string | undefined {
     if (!this.decisions.observerStorageReady || this.store.loadError !== undefined) return 'storage'
     const stamps = this.decisions.observerHistory().map(row => Date.parse(row.observerDecision!.at))
     if (stamps.some(at => !Number.isFinite(at) || at > now)) return 'clock'
-    return observerRefusal(card, { observer: this.isObserver(session), session, paused: this.settingsValue.paused,
+    const target = card.observerBinding?.target
+    const seatId = this.named.seatIdOf(session)
+    return observerRefusal(card, { observer: this.isObserver(session), approver: this.isDecisionApprover(session), identityKnown: seatId !== undefined,
+      sameSeat: target?.kind === 'observer-receipt' && seatId === target.seatId, session, paused: this.settingsValue.paused,
       rule: this.settingsValue.observerDecides, now, used: stamps.filter(at => at > now - OBSERVER_QUOTA_WINDOW_MS).length,
       pending: true, targetAvailable: this.observerTargetAvailable(card),
     }, recovering)
   }
 
   observerDecisionCards(session: string): Record<string, unknown> {
-    if (!this.isObserver(session)) return { ok: false, code: 'not-observer' }
+    if (!this.isObserver(session) && !this.isDecisionApprover(session)) return { ok: false, code: 'not-observer', error: 'In Team settings, name a local member or observer in approvers; use the full a2a_whoami node.id (session-…). Eligible observer cards also require observerDecides.' }
     const now = Date.parse(this.now())
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
     return { ok: true, cards: this.decisions.open().map(card => observerCardView(card, this.observerCheck(card, session, now))) }
@@ -1924,25 +2328,40 @@ export class SuperagentHost {
 
   observerOrApproverDecide(session: string, id: string, generation: unknown, option: unknown, reason: unknown): Record<string, unknown> {
     const card = this.decisions.get(id)
-    if (!this.isObserver(session) || card?.source === 'outbound') return this.approverDecide(session, id, option, reason)
-    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
-    if (typeof generation !== 'string' || card?.observerBinding?.generation !== generation) return { ok: false, code: 'stale' }
+    if (card?.source !== 'observer' && (!this.isObserver(session) || card?.source === 'outbound')) return this.approverDecide(session, id, option, reason)
+    let audited = false
+    const audit = (verdict: string): boolean => {
+      if (audited) return true
+      try { this.decisions.auditObserverAttempt(card, { id, session, role: card?.source === 'observer' && this.isDecisionApprover(session) ? 'approver' : this.toolRoleOf(session) ?? 'unassigned', at: this.now(), generation, option, reason, verdict }); audited = true; return true }
+      catch { return false }
+    }
+    const refuse = (code: string): Record<string, unknown> => {
+      const result = audit(code) ? code : 'audit'
+      return { ok: false, code: result, ...(result === 'not-approver' ? { error: 'The browser owner must name this local member or observer in Team settings → approvers, using the full a2a_whoami node.id (session-…). Eligible observer cards also require observerDecides.' } : {}) }
+    }
+    if (!this.decisions.observerStorageReady) return refuse('storage')
+    if (typeof generation !== 'string' || card?.observerBinding?.generation !== generation) return refuse('stale')
     const choice = resolveOption(card.options, option)
     const index = choice === undefined ? -1 : card.options.indexOf(choice)
+    if (card.observerBinding.target.kind === 'observer-receipt') {
+      const access = this.observerCheck(card, session, Date.parse(this.now()), true)
+      if (access !== undefined) return refuse(access)
+    }
+    const words = typeof reason === 'string' ? reason.trim() : ''
+    if (words === '' || [...words].length > 500) return refuse('reason')
     const recorded = card.observerDecision
     if (recorded !== undefined) return recorded.session === session && recorded.option === index
-      ? { ok: true, decisionId: recorded.id, state: recorded.state, replayed: true } : { ok: false, code: 'stale' }
-    const words = typeof reason === 'string' ? reason.trim() : ''
-    if (words === '' || [...words].length > 500) return { ok: false, code: 'reason' }
-    if (!observerOptions(card).some(item => item.index === index)) return { ok: false, code: 'choice' }
+      ? (audit('replayed') ? { ok: true, decisionId: recorded.id, state: recorded.state, replayed: true } : { ok: false, code: 'audit' }) : refuse('stale')
+    if (!observerOptions(card).some(item => item.index === index)) return refuse('choice')
     const at = this.now()
     const why = this.observerCheck(card, session, Date.parse(at))
-    if (why !== undefined) return { ok: false, code: why }
-    const decision: ObserverDecision = { id: 'observer-' + generation, teamId: this.d.decisionTeamId ?? '', cardId: card.id, generation, human: false, session, name: this.displayName(session),
+    if (why !== undefined) return refuse(why)
+    const decision: ObserverDecision = { id: 'observer-' + generation, teamId: this.d.decisionTeamId ?? '', cardId: card.id, generation, human: false, role: card.observerBinding.target.kind === 'observer-receipt' ? 'approver' : 'observer', session, name: this.displayName(session),
       at, option: index, reason: words, level: card.level, target: card.observerBinding.target, state: 'pending' }
+    if (!audit('eligible-intent')) return { ok: false, code: 'audit' }
     try {
-      if (!this.decisions.commitObserverDecision(card, decision)) return { ok: false, code: 'stale' }
-    } catch { return { ok: false, code: 'storage' } }
+      if (!this.decisions.commitObserverDecision(card, decision)) return refuse('stale')
+    } catch { return refuse('storage') }
     this.advanceObserverDecision(this.decisions.get(id)!)
     return { ok: true, decisionId: decision.id, state: this.decisions.get(id)?.observerDecision?.state ?? 'unknown' }
   }
@@ -1957,7 +2376,8 @@ export class SuperagentHost {
     if (decision === undefined || (decision.state !== 'pending' && decision.state !== 'attempting')) return
     try {
       if (decision.state === 'attempting') {
-        this.decisions.updateObserverDecision(card, { ...decision, state: this.ticketObserverReceipt(decision) ? 'applied' : 'unknown' })
+        const peerApplied = decision.target.kind === 'peer-channel' && this.peerChannels.grants().some(row => row.id === decision.generation && row.cardId === card.id && row.by === decision.session)
+        this.decisions.updateObserverDecision(card, { ...decision, state: this.ticketObserverReceipt(decision) || peerApplied ? 'applied' : 'unknown' })
         return
       }
       if (decision.teamId !== (this.d.decisionTeamId ?? '') || decision.correction !== undefined || this.observerCheck(card, decision.session, Date.parse(this.now()), true) !== undefined) {
@@ -1981,7 +2401,8 @@ export class SuperagentHost {
       this.healthReminders.decided(card.id, '知道了', Date.parse(decision.at))
       return true
     }
-    if (target.kind === 'router-receipt') return true // The structured receipt becomes readable when its applied state commits.
+    if (target.kind === 'router-receipt' || target.kind === 'observer-receipt') return true // The structured receipt becomes readable when its applied state commits.
+    if (target.kind === 'peer-channel') return decision.option !== 0 || this.issuePeerGrant(target, card, decision.session, decision.at)
     return this.store.atomic(() => {
       const ticket = this.store.tickets.get(target.ticketId)
       if (ticket === undefined || ticket.ended !== undefined || ticket.attention?.id !== target.questionVersion) return false
@@ -1996,23 +2417,23 @@ export class SuperagentHost {
 
   private tellObserverRecipient(decision: ObserverDecision): void {
     const target = decision.target
-    if (target.kind === 'credential-ack') return
-    const session = target.kind === 'router-receipt' ? target.session : target.member
-    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts ticket_id=' + target.ticketId
+    if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
+    const session = target.kind === 'router-receipt' || target.kind === 'observer-receipt' ? target.session : target.member
+    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : target.kind === 'observer-receipt' ? 'a2a_ticket_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts ticket_id=' + target.ticketId
     try { this.d.deliverToSession(session, '[superagent observer decision receipt] ' + decision.id + ' · read ' + locator + '. This is a team fact and grants no authority.') }
     catch { this.d.logger.warn('superagent: observer receipt %s is stored, wake unconfirmed', decision.id) }
   }
 
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
-    if (ticketId === undefined && session !== this.settingsValue.router) return { ok: false, code: 'not-router' }
+    if (ticketId === undefined && session !== this.settingsValue.router && !this.isObserver(session)) return { ok: false, code: 'not-router' }
     if (ticketId !== undefined && this.executor.memberOfTicket(ticketId)?.member !== session) return { ok: false, code: 'not-assigned' }
     const receipts = this.decisions.observerHistory().flatMap(card => {
       const decision = card.observerDecision!
       const target = decision.target
-      if (decision.teamId !== (this.d.decisionTeamId ?? '') || (ticketId === undefined ? target.kind !== 'router-receipt' || target.session !== session : target.kind !== 'ticket-answer' || target.ticketId !== ticketId || target.member !== session)) return []
+      if (decision.teamId !== (this.d.decisionTeamId ?? '') || (ticketId === undefined ? !((target.kind === 'router-receipt' && session === this.settingsValue.router || target.kind === 'observer-receipt' && this.isObserver(session)) && target.session === session) : target.kind !== 'ticket-answer' || target.ticketId !== ticketId || target.member !== session)) return []
       if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return []
-      return [{ decisionId: decision.id, cardId: decision.cardId, generation: decision.generation, observer: decision.name, human: false,
+      return [{ decisionId: decision.id, cardId: decision.cardId, generation: decision.generation, observer: decision.name, role: decision.role ?? 'observer', human: false,
         optionIndex: decision.option, option: card.options[decision.option], at: decision.at, ...(decision.correction === undefined ? {} : { correction: decision.correction.option, correctionAt: decision.correction.at }) }]
     })
     return { ok: true, receipts }
@@ -2029,7 +2450,7 @@ export class SuperagentHost {
       const control = d.target.kind === 'credential-ack' && d.credentialControl === undefined
       if (!inWindow && !control) return []
       return [{ id: card.id, source: card.source, question: card.question, level: card.level, options: card.options,
-        recommended: '', observerResult: { generation: d.generation, name: d.name, at: d.at, state: d.state, option: card.options[d.option], reason: d.reason,
+        recommended: '', observerResult: { generation: d.generation, name: d.name, role: d.role ?? 'observer', at: d.at, state: d.state, option: card.options[d.option], reason: d.reason,
           canCorrect: inWindow && d.correction === undefined && d.state !== 'attempting',
           ...(d.correction === undefined ? {} : { correction: card.options[d.correction.option] }),
           ...(control ? { controlOptions: card.options.filter(option => option === CREDENTIAL_STOP || option === CREDENTIAL_BLOCK) } : {}),
@@ -2089,6 +2510,8 @@ export class SuperagentHost {
   }
 
   /** A file on one of the cards, for the owner to download (C8). */
+  isPeerChannelCard(id: string): boolean { return this.decisions.get(id)?.source === 'peer-channel' }
+
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
   /** The cards waiting for the owner: those raised on their own, and every open question on a ticket. */
@@ -2110,7 +2533,10 @@ export class SuperagentHost {
     const autoAcked = this.decisions.autoAcked(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
     // #888 D5 I3: cards the host took automatically stay a day too, so the owner sees them and may decide again.
     const autoApproved = this.decisions.autoApprovedSince(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
-    return [...this.decisions.open().filter(card => card.source !== 'ticket'), ...autoAcked, ...autoApproved, ...onTickets]
+    // M12: a waiting sender card says what listing its sender would do under the settings in force now.
+    const open = this.decisions.open().filter(card => card.source !== 'ticket')
+      .map(card => card.source === 'sender' ? { ...card, reason: `${senderListEffect(this.settingsValue)}\n${card.reason ?? ''}` } : card)
+    return [...open, ...autoAcked, ...autoApproved, ...onTickets]
   }
 
   /**
@@ -2121,8 +2547,17 @@ export class SuperagentHost {
    * @param note - the owner's words, added to the decision or standing as it.
    * @returns what was filed, or why not.
    */
-  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown): Record<string, unknown> {
+  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
     const card = this.decisionCards().find(row => row.id === id)
+    if (card === undefined && peerOwner && how === 'choose') {
+      const known = this.decisions.get(id), target = known?.observerBinding?.target
+      if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
+        resolveOption(known.options, option) === PEER_CHANNEL_APPROVE) {
+        // Reconcile an interrupted grant write using its original decision and clock.
+        try { return { ok: true, granted: this.issuePeerGrant(target, known, 'owner', known.decided.at), replayed: true } }
+        catch { return { ok: false, code: 'storage' } }
+      }
+    }
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
     if (card === undefined) return this.staleDecision(id)
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
@@ -2161,6 +2596,16 @@ export class SuperagentHost {
     const choice = optionAt >= 0 ? { option: optionAt } : {}
     const at = this.now()
     const { title: _title, ...stored } = card
+    if (card.source === 'peer-channel') {
+      if (!peerOwner) return { ok: false, code: 'not-owner' }
+      const target = card.observerBinding?.target
+      if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return { ok: false, code: 'not-granted' }
+      if (optionAt < 0 || attached.length > 0) return { ok: false, code: 'choice' }
+      try {
+        this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
+        return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
+      } catch { return { ok: false, code: 'storage' } }
+    }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
@@ -2209,7 +2654,7 @@ export class SuperagentHost {
       if (error !== undefined) return { ok: false, code: 'refused', error }
     }
     // Owner and Observer both claim the same generation before doing anything outside the book.
-    if (card.observerBinding !== undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
+    if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
         if (!this.decisions.reserveOwnerDecision(card, at, choice.option)) return this.staleDecision(card.id)
       } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
@@ -2352,6 +2797,7 @@ export class SuperagentHost {
    * ticket gets a new one on another member (owner ruling Q2: stop and requeue), and the member is told to stop.
    */
   poolChanged(): void {
+    this.syncPeerBindings()
     // v5 acceptance F3: with no canvas bound (or the bound one gone) the pool reads empty; that is not the owner taking
     // members away — running work stays where it is until a canvas is bound again.
     if (!this.teamBound()) {
@@ -2403,6 +2849,7 @@ export class SuperagentHost {
     const stored: TeamSettings = { ...next, members: [], remoteMembers: [] }
     try { writeFileSync(temporary, JSON.stringify(stored), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.settingsPath) } finally { rmSync(temporary, { force: true }) }
     this.settingsValue = stored
+    this.syncPeerBindings()
     try { this.d.onRolesChanged?.() } catch (error) { this.d.logger.warn('superagent: role change not applied: %s', String(error)) }
   }
 
@@ -2485,14 +2932,42 @@ export class SuperagentHost {
       const github = row.message.channel.source === GITHUB_SOURCE
       // Design github-issues G5: a reply on an issue's thread goes back as a comment while the source is on.
       if (this.settingsValue.paused || (github ? this.settingsValue.sources.github !== true : !this.a2a.allowed(row.message as never))) continue
+      // #918: a failed A2A reply stays pending, but not eligible on every five-second pass.
+      if (!github && row.retry !== undefined) {
+        const nowMs = Date.parse(this.now())
+        if (!validReplyRetry(row.retry) || !Number.isFinite(nowMs)) continue
+        if (nowMs < Date.parse(row.retry.nextAt)) continue
+      }
+      // Persist the next eligible time BEFORE side effects: a restart in the send/catch window cannot bypass cooldown.
+      if (!github) this.store.atomic(() => {
+        const current = this.store.messages.get(row.message.id)
+        if (current?.status === 'pending') this.store.messages.save({ ...current, retry: failedReplyRetry(current.retry, Date.parse(this.now())) })
+      })
       this.sending.add(row.message.id)
       void (github ? this.issues.send(row.message.channel.address, row.message.text) : this.a2a.send(row.message as never)).then(result => {
         this.store.atomic(() => {
           const now = this.store.messages.get(row.message.id)
           if (now === undefined || now.status !== 'pending') return
-          this.store.messages.save(result === 'sent' ? { ...now, status: 'sent', sentAt: this.now() } : { ...now, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
+          this.store.messages.save(result === 'sent' ? { ...now, retry: undefined, status: 'sent', sentAt: this.now() } : { ...now, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'gone' })
         })
-      }, (error: unknown) => { this.d.logger.warn('superagent: a2a reply %s not sent yet: %s', row.message.id, String(error)) })
+      }, (_error: unknown) => {
+        // Extend from failure completion too: a slow failed attempt must not consume its own cooldown.
+        if (!github) this.store.atomic(() => {
+          const current = this.store.messages.get(row.message.id)
+          if (current?.status !== 'pending' || current.retry === undefined || !validReplyRetry(current.retry)) return
+          const failedAt = monotonicRetryTime(current.retry, Date.parse(this.now()))
+          // Preserve Source semantics: even at the age limit, a recovered send succeeds first.
+          // Only another failed attempt can end a reply that remained unsent for 24 hours.
+          if (failedAt - Date.parse(current.retry.firstFailedAt) >= REPLY_RETRY_MAX_AGE_MS) {
+            this.store.messages.save({ ...current, retry: undefined, status: 'dropped', droppedAt: this.now(), reason: 'reply-unsent-24h' })
+            return
+          }
+          this.store.messages.save({ ...current, retry: extendReplyRetry(current.retry, failedAt) })
+        })
+        // The Source health owns the safe refusal reason. Command errors can contain private reply text.
+        this.d.logger.warn(this.store.messages.get(row.message.id)?.status === 'dropped' ? 'superagent: reply %s remained unsent for 24 hours after another failed attempt' : 'superagent: reply %s remains pending; retry is delayed', row.message.id)
+      })
+        .catch(() => { this.d.logger.warn('superagent: reply status could not be persisted; original checkpoint retained') })
         .finally(() => { this.sending.delete(row.message.id) })
     }
   }
@@ -2525,16 +3000,21 @@ export class SuperagentHost {
   /**
    * Design M12: a message the gate refused only for its sender not being on the bot list waits on a `sender` card for the
    * owner, within limits: one waiting card per sender, {@link SENDER_CARDS_MAX} at a time, a message at most a day old.
-   * @returns the message's state, or undefined when it is not held (refused as before).
+   * @returns the message's state; `listed` (its sender has been put on the list since it was refused), `busy` (its sender
+   * already has a card waiting) or `full` (too many wait) when it gets no card for that, so its refusal can say so;
+   * undefined when it is not held for another reason (refused as before).
    */
-  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | undefined {
+  senderHold(triggerId: string): 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined {
     const known = this.senderChoice(triggerId)
     if (known !== undefined) return known
     const trigger = this.store.triggers.get(triggerId)
     if (trigger === undefined || trigger.source !== 'a2a' || trigger.human === true || trigger.channel?.address.task === undefined) return undefined
     if (Date.parse(this.now()) - Date.parse(trigger.at) > SENDER_HOLD_MAX_AGE_MS || this.a2a.answered(trigger.channel.address.task)) return undefined
+    // A card would call a listed sender unlisted: the message was judged before the listing, and a new one is judged anew.
+    if (this.settingsValue.bots.a2a.includes(trigger.actor.id)) return 'listed'
     const open = this.decisions.open().filter(card => card.source === 'sender')
-    if (open.length >= SENDER_CARDS_MAX || open.some(card => this.store.triggers.get(card.by)?.actor.id === trigger.actor.id)) return undefined
+    if (open.some(card => this.store.triggers.get(card.by)?.actor.id === trigger.actor.id)) return 'busy'
+    if (open.length >= SENDER_CARDS_MAX) return 'full'
     const who = trigger.actor.id
     const out = this.decisions.propose({ source: 'sender', by: triggerId, at: this.now(),
       question: clip(`${who} 发来一条需求，发送方不在团队名单上：接不接？`, 400),
@@ -2614,7 +3094,7 @@ export class SuperagentHost {
     // #739 review R1: a candidate card names the team's kb scope, which waits on the ygl-trees version read.
     if (router === undefined || this.settingsValue.paused || !this.yglReady()) return
     for (const [evalId, entry] of this.candidates) {
-      if (entry.delivered) continue
+      if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.list().filter(t => !t.ended)
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
       if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
@@ -2787,7 +3267,15 @@ export class SuperagentHost {
       // Levels are only ever P2 or P3 (parseSettings), so P0 and P1 never pass; a card already recorded is refused by the record.
       if (!(rule.sources as readonly string[]).includes(card.source) || !(rule.levels as readonly string[]).includes(card.level)) continue
       if (card.recommended === '' || !card.options.includes(card.recommended) || needsInput(card)) continue
-      if (nowMs - Math.max(Date.parse(card.at), armedMs) < rule.afterMinutes * 60_000) continue
+      // A ticket card waits from the moment its question reached the person (the gate's clock) or when it was raised, whichever
+      // is later, and only while the ticket still waits on exactly this question and not on a person (blocked or failed).
+      let since = Date.parse(card.at)
+      if (card.source === 'ticket') {
+        const live = this.autoTicketTarget(card)
+        if (live === undefined) continue
+        since = Math.max(since, live.reachedMs)
+      }
+      if (nowMs - Math.max(since, armedMs) < rule.afterMinutes * 60_000) continue
       if (!this.decisions.autoApproveRecord(card.id, at, rule.afterMinutes, `auto-${randomUUID()}`)) continue
       this.decisions.autoApproveDecide(card.id)
       const done = this.decisions.get(card.id)
@@ -2799,8 +3287,42 @@ export class SuperagentHost {
     return taken
   }
 
+  /** #888 D5 phase two: the open ticket a ticket card still belongs to, when its question is the one the card asks and no person is waited on. */
+  private autoTicketTarget(card: StoredCard): { ticket: Ticket; reachedMs: number } | undefined {
+    if (card.source !== 'ticket' || card.ticketId === undefined) return undefined
+    const ticket = this.store.tickets.get(card.ticketId)
+    if (ticket === undefined || ticket.ended !== undefined || ticket.attention === undefined || waitsForPerson(ticket)) return undefined
+    if (ticketCardId(ticket.id, ticket.attention.question) !== card.id || this.questionGate.held(ticket.id)) return undefined
+    return { ticket, reachedMs: this.questionGate.reachedAt(ticket.id) ?? 0 }
+  }
+
+  /**
+   * #888 D5 phase two: the decision reaches the ticket as a host note, written together with clearing its question, and only
+   * then is the delivery marked done. The note carries the delivery id, so a restart in between finds it and does not write a
+   * second one; a ticket that no longer waits on this question gets nothing.
+   */
+  private applyAutoTicket(card: StoredCard): void {
+    const auto = card.autoApproved
+    if (auto === undefined || auto.deliveredAt !== undefined || card.ticketId === undefined) return
+    try {
+      this.store.atomic(() => {
+        const ticket = this.store.tickets.get(card.ticketId!)
+        if (ticket === undefined || ticket.inputs.some(input => input.id === auto.deliveryId)) return
+        if (ticket.ended !== undefined || ticket.attention === undefined || ticketCardId(ticket.id, ticket.attention.question) !== card.id) return
+        const at = this.now()
+        ticket.inputs.push(hostAutoDecisionNote(auto.deliveryId, card.id, card.recommended, auto.minutes, at))
+        delete ticket.attention
+        ticket.updatedAt = at
+        this.store.tickets.save(ticket)
+      })
+    } catch (error) { this.d.logger.warn('superagent: automatic decision %s not written to its ticket yet: %s', card.id, String(error)); return }
+    this.decisions.autoApproveDelivered(card.id, this.now())
+    this.pass()
+  }
+
   /** #888 D5: the host note to the proposer; marked delivered only once it reached the session. */
   private tellAutoApproved(card: StoredCard): void {
+    if (card.source === 'ticket') { this.applyAutoTicket(card); return }
     const auto = card.autoApproved
     if (auto === undefined || auto.deliveredAt !== undefined) return
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
@@ -2873,7 +3395,7 @@ export class SuperagentHost {
     }
   }
 
-  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean } } | { ok: false; error: string } {
+  saveSettings(raw: unknown, sessionValid: (id: string) => boolean, presetOf: (id: string) => string | undefined = () => undefined, by = 'owner'): { ok: true; settings: TeamSettings; castOff?: { withdrawn: number; notWithdrawn: string[]; releasesWithdrawn: number; releasesSaved: boolean }; unresolved?: readonly UnresolvedExtraTool[] } | { ok: false; error: string } {
     // Repositories are checked against the pool this write leads to: the canvas and router it names, or the current ones.
     const fields = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
     const pick = <K extends 'canvas' | 'router'>(key: K): string | undefined => key in fields ? (typeof fields[key] === 'string' && fields[key] !== '' ? fields[key] as string : undefined) : this.settingsValue[key]
@@ -2929,7 +3451,10 @@ export class SuperagentHost {
     const castOff = turnedOff.length > 0 ? this.withdrawCastsFor(turnedOff) : undefined
     this.executor.launch()
     this.pass()
-    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}) }
+    const registered = this.d.registeredTools?.()
+    const unresolved = registered !== undefined ? this.unresolvedExtraTools(registered) : undefined
+    const reportUnresolved = unresolved !== undefined && ('extraTools' in fields || unresolved.length > 0)
+    return { ok: true, settings: this.settings, ...(castOff !== undefined ? { castOff } : {}), ...(reportUnresolved ? { unresolved } : {}) }
   }
 
   /**
@@ -3043,6 +3568,8 @@ export class SuperagentHost {
       for (const member of members) if (!loaded(member)) out.push({ code: 'member-not-loaded', session: member })
     }
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
+    const registered = this.d.registeredTools?.()
+    if (registered !== undefined) out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
@@ -3109,6 +3636,25 @@ export class SuperagentHost {
     return out
   }
 
+  /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
+  private unresolvedExtraTools(registered: readonly string[]): readonly UnresolvedExtraTool[] {
+    const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
+    const members = buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+    const unique = new Map<string, UnresolvedExtraTool>()
+    for (const item of [...host, ...members.flatMap(row => row.unresolved)]) {
+      const key = JSON.stringify([item.role, item.name, item.reason, item.session])
+      unique.set(key, item)
+    }
+    return [...unique.values()]
+  }
+
+  /** #920: per-member effective and unresolved extraTools against the host registry and loaded session scopes. */
+  memberTools(): MemberToolsView[] {
+    const registered = this.d.registeredTools?.()
+    if (registered === undefined) return []
+    return buildMemberToolsView(this.settings, registered, this.d.sessionTools, this.d.sessionLoaded, id => cleanName(this.memberName(id)))
+  }
+
   /** When a waiting Assignment began waiting: its createdAt, or undefined when the ticket or Assignment is gone. */
   private queuedSince(q: QueuedAssignment): string | undefined {
     const ticket = this.store.tickets.get(q.ticketId)
@@ -3144,11 +3690,15 @@ export class SuperagentHost {
       refusals: { counts: Object.fromEntries(this.refusalCounts), recent: [...this.refusalRecent] },
       credentialAudit: [...this.credentialHits],
       mcp: { servers: this.mcp.status(), calls: this.mcp.calls().slice(-50) },
+      memberTools: this.memberTools(),
       settingsHistory: this.settingsHistory.list(),
       casts: this.castsView(),
       modelResults: Object.fromEntries(this.modelResults),
       ...(this.prs.problem !== undefined ? { pullRequestProblem: this.prs.problem } : {}),
       ...(this.issues.problem !== undefined ? { githubIssuesProblem: this.issues.problem } : {}),
+      // #918: metadata only; neither the reply body nor command errors belong in this retry view.
+      replyRetries: this.store.messages.list().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
+        .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
       executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },

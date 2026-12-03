@@ -15,7 +15,7 @@
 
 | 当前场景 | 总工应做什么 | 主机实际走什么 | 不要混用 |
 |---|---|---|---|
-| 外部普通节点/普通画布团队向本团队提需求 | 只对宿主给出的 candidate 按接单规则 accept / attach / ignore；已接工单的事实走 note，结果/提问走 reply | 请求方使用普通 A2A 到本团队的画布地址；本团队 Source、准入和 Policy 决定如何进入工单 | 收到 A2A 不等于属主授权；发送方不在名单或规则不匹配不能由总工自行放行 |
+| 外部普通节点/普通画布团队向本团队提需求 | 只对宿主给出的 candidate 按接单规则 accept / attach / complete / ignore；确认收到或办结且无需开单用 complete，明确不接用 ignore；已接工单的事实走 note，结果/提问走 reply | 请求方使用普通 A2A 到本团队的画布地址；本团队 Source、准入和 Policy 决定如何进入工单 | 收到 A2A 不等于属主授权；发送方不在名单或规则不匹配不能由总工自行放行 |
 | 同团队成员在另一台主机或另一 DSH 实例 | 从当前候选/可读工单和有效成员池选择本团队成员；已有工单只按允许状态跟进或改派 | 主机代为派发；DSH 远程成员经签名成员接口收卡、经团队接口回报 | 不用 a2a_route、出站审批卡或普通 A2A receipt 管理团队内成员工作 |
 | 工单需要本团队之外的团队或普通节点帮助 | 用 a2a_outbound_request 绑定工单、目标地址、精确正文和原因，等待审批与发送事实 | 出站 P0 卡获批后，主机以团队身份发普通 A2A；可信正式回执关联回原工单为 note | 地址可达不等于可派工；批准不等于已送达、接单或完成；总工不自批 |
 | 本团队是根团队，对方是已登记子团队 | 只从宿主列出的子团队中选择 member；允许改派时用 superagent_assign | 主机派发 A2A，请求/回执与根工单关联；子团队自行接单和分配成员 | 不是普通远程成员；不能把子团队总工会话拉来充当根团队成员；登记以外的目标仍走出站申请 |
@@ -43,6 +43,16 @@
 - 来信、delivered、acknowledged、progress 和正式结果互不等价。ack/receipt 的生成和关联由 Source/主机管理，成员报告不是发给外部请求方的普通 A2A receipt。
 
 接入与确认细节见 [The A2A Source](superagent.md#the-a2a-source-agents)。这份源码资料不能证明某个运行实例已经开启来源、登记调用方或通过接单规则。
+
+## 已批准的队内交流
+
+持有开放工单的成员可以用 a2a_ticket_report 的 peer_channel 对象申请与一名具名队友交流。提供 ticket_id、state=progress、作为申请理由的 summary，以及 peer_channel.to。由宿主出 P1 决策卡。真属主或符合本队 observerDecides 门槛的观察者可批准；申请人和接收人不能代批自己的卡。
+
+批准起七天内，申请人的 a2a_whoami 显示对端、关联工单和到期时刻，并可调用 a2a_team_message。参数为 to、稳定 message_id、text，以及有多个匹配工单时的 ticket_id。授权单向生效。到期、撤销、换席或工单丢失后，原授权不能继续发送；续期需要新卡。
+
+发送会先留原单审计，再以非人上下文排入目标会话。queued 表示已入队；对方是否阅读、接手或完成另看相关回执。状态未知时用同一目标和 message_id 加 status=true 对账，再次发送同 id 只读已记录结果。文件只发已确认共享文件系统上的绝对路径及 sha256；该字段不改变读取权限。当前远端 DSH 成员支持文本，文件引用需可证共享存储。
+
+观察者用 a2a_ticket_read kind=peer-channels 读授权清单，用 kind=peer-channel-audit 和 ticket_id 读原单通信记录，并可用 a2a_decision_decide 的 revoke_grant=true、card_id=授权号、option=revoke 和 reason 撤销。总工可用 superagent_read kind=peer-channel-audit 读原单审计。真属主使用 /__dsh_a2a/superagent/peer-channels 的 list、audit 和 revoke 操作。跨队联系继续走获批出站。
 
 ## 3. 向别队或普通节点求助：受控出站
 

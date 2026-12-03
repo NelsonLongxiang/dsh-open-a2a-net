@@ -40,6 +40,63 @@ const run = (...args: string[]): Promise<{ code: number | null; out: string; err
   child.on('close', code => { clearTimeout(timer); resolve({ code, out, err }) })
 })
 
+describe('#929 user ticket stop', () => {
+  const id = 'ticket-929'
+  const stopped = { id, ended: { by: 'human', outcome: 'stopped', reason: 'not needed', at: '2026-01-01T00:00:00.000Z' } }
+  it('uses the existing team stop API and owner credentials, and reports the host-confirmed result', async () => {
+    answer.body = { ok: true, ticket: stopped }
+    const r = await run('user', 'ticket', 'stop', id, '--team', 'ops team', '--reason', 'not needed')
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/superagent' })
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'stop', teamId: 'ops team', ticket_id: id, reason: 'not needed' })
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(seen[0]!.headers['x-api-key']).toBe('fixture-control-key')
+    expect(r.out).toContain('human/stopped')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('returns the actual persisted human stop record as JSON, including an already-stopped ticket', async () => {
+    answer.body = { ok: true, ticket: stopped }
+    const r = await run('user', 'ticket', 'stop', id, '--team', 'ops', '--reason', 'a later reason', '--json')
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.out)).toEqual(answer.body)
+  })
+  it.each([
+    ['missing ticket', ['--team', 'ops', '--reason', 'why']],
+    ['missing team', [id, '--reason', 'why']],
+    ['missing reason', [id, '--team', 'ops']],
+    ['empty reason', [id, '--team', 'ops', '--reason', '  ']],
+    ['extra positional', [id, 'another', '--team', 'ops', '--reason', 'why']],
+  ])('%s is a usage error before any request', async (_label, args) => {
+    const r = await run('user', 'ticket', 'stop', ...args)
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it('can explicitly select the primary team with an empty team id', async () => {
+    answer.body = { ok: true, ticket: stopped }
+    expect((await run('user', 'ticket', 'stop', id, '--team', '', '--reason', 'why')).code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toMatchObject({ teamId: '', ticket_id: id })
+  })
+  it('preserves host refusals without retrying or reporting success', async () => {
+    answer = { status: 403, body: { ok: false, code: 'owner-delegate-scope', error: 'outside the owner scope' } }
+    const r = await run('user', 'ticket', 'stop', id, '--team', 'ops', '--reason', 'why', '--json')
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject(answer.body)
+    expect(seen).toHaveLength(1)
+  })
+  it.each([
+    { ok: true },
+    { ok: true, ticket: { ...stopped, id: 'different-ticket' } },
+    { ok: true, ticket: { id, ended: { by: 'executor', outcome: 'completed' } } },
+  ])('does not accept an unconfirmed stop, including in JSON mode', async body => {
+    answer.body = body
+    const r = await run('user', 'ticket', 'stop', id, '--team', 'ops', '--reason', 'why', '--json')
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: 'stop-unconfirmed' })
+    expect(seen).toHaveLength(1)
+  })
+})
+
 describe('user sessions', () => {
   it('lists with the team filter, sends the delegate and the key, and prints one line per session', async () => {
     answer.body = { ok: true, count: 2, truncated: false, sessions: [{ id: 'session-0123456789abcdef', name: '席位一', joined: true, live: true, archived: false, role: 'member', status: 'idle', queued: 2 }, { id: 'session-aaaaaaaaaaaaaaaa', name: 'x', joined: false, live: false, archived: true, role: null }] }
@@ -106,5 +163,6 @@ describe('user session prompt', () => {
   it('the help names the three commands', async () => {
     const r = await run('help')
     expect(r.out + r.err).toContain('user session prompt <id> (--steer|--queue)')
+    expect(r.out + r.err).toContain('user ticket stop --team ID <ticket id> --reason TEXT')
   })
 })

@@ -55,6 +55,8 @@ export interface NamedDeps {
   readonly tickets: () => readonly Ticket[]
   readonly trigger: (id: string) => Trigger | undefined
   readonly pool: () => readonly string[]
+  /** Identity seats include observers; work dispatch still uses pool only. */
+  readonly identityPool?: () => readonly string[]
   /** The team's router: it has a seat too (the roster names it), but a dispatch never makes it the worker. */
   readonly router?: () => string | undefined
   /** Whether a member can take work now: a local session that is loaded, or a member on another host. */
@@ -96,7 +98,7 @@ export class NamedDispatch {
   /** Every member in the pool has a seat; a seat whose member left is marked, and forgotten after SEAT_LEFT_KEEP_MS. */
   syncSeats(): void {
     const router = this.d.router?.()
-    const pool = new Set([...this.d.pool(), ...(router !== undefined && router !== '' ? [router] : [])])
+    const pool = new Set([...(this.d.identityPool?.() ?? this.d.pool()), ...(router !== undefined && router !== '' ? [router] : [])])
     const now = this.d.now()
     let changed = false
     const held = new Set<string>()

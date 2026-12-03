@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Stable release:** npm `latest` is **0.8.3** as checked on 2026-11-27. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
+> **Stable release:** npm `latest` is **0.8.4** as checked on 2026-12-03; 0.8.5 is the release candidate in preparation. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -40,7 +40,7 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [Superagent guide shipped with 0.8.3](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/1c96510912c4a87786d3fc2ee513cac0bb87904f/src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
+See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
 
 ### How is this different from an ordinary canvas team?
 
@@ -323,6 +323,7 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | Unless `superagent: false`: the decision cards waiting for the owner across this instance's teams; POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` decides one; `files` are `[A2A file] v1` reference lines staged for the card's team. Needs the GUI login on a host that has one. |
 | `GET /__dsh_a2a/superagent/models` | Unless `superagent: false`: the DSH model catalog for the team's settings (the page falls back to free text) |
 | `GET /__dsh_a2a/superagent/decisions/file` | Unless `superagent: false`: `?card=&sha256=&teamId=` downloads a file a card names (its proposer's, or one sent with the decision) while the file channel still holds it (24 h). Needs the GUI login on a host that has one. |
+| `POST /__dsh_a2a/superagent/peer-channels` | Browser owner only. Lists team-message grants, reads the audit of a named ticket, or revokes a named grant. POST { teamId?, op: list / audit / revoke, id?, reason? }. |
 | `GET`/`POST /__dsh_a2a/superagent/teams` | Unless `superagent: false`: this instance's teams; POST `{ canvas, router }` adds one. The list also has the teams linked instances advertise; POST `{ action: 'send', address, session, text }` sends one a request as that session (design M9). `teamId` in a POST body or `?teamId=` on a GET of `/__dsh_a2a/superagent` picks a team by id (design M3). |
 | `GET`/`POST /__dsh_a2a/owner-delegates` | The control API's user scope: owner delegates. GET lists them (never the token). POST `{ action: 'issue', name, days }` issues one and returns its token once (browser owner only); `{ action: 'revoke', id }` revokes one (browser owner or a delegate). A live delegate sent as `X-DSH-Owner-Delegate` next to the control key stands in for the browser owner on decision cards, rules and the other owner-only operations; each use is appended to `a2a/owner-delegates-audit.jsonl`. #933: GET also lists terminal pairings waiting for the owner (no secret, no token); POST `{ action: 'pair-approve' | 'pair-deny', id }` allows or refuses one (the browser owner only; an owner delegate cannot), marking it allowed — the delegate is issued only when the terminal holding the pairing's secret collects it, its token answered once, so a pairing allowed but never collected (expired, or the node restarted) leaves no credential. |
 | `POST /__dsh_a2a/owner-delegates/pair` | #933 terminal pairing (`user pair`): `{ action: 'start', name, days }` answers a short code, a poll secret and a 10-minute expiry; `{ action: 'poll', id, secret }` answers waiting / approved (issued then, with the token, once) / retry (issuing failed; the pairing stays allowed) / denied / expired / not-found (an unknown id and a wrong secret answer alike). Outside the control route and credential-free by design; limited to 3 pairings waiting at once and a per-address start budget, and gated by the owner checking the code before allowing it on the team page. Answers are not cached. |
@@ -342,6 +343,7 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | `/__dsh_a2a/fleet-canvas-op` | Relay a canvas operation (`create`, `add-member`, `remove-member`, `remove`) to a peer's `/a2a/canvas-op`, stamped with this node's OriginClaim; the peer's link gate decides. |
 | `/__dsh_a2a/cli-deposit` | Deposit, list, revoke, mailbox reads and admission queries (`admission`, which must be signed by the identity itself) for `a2a-net` CLI identities. |
 | `GET /__dsh_a2a/nodes` · `POST` | Node identities (docs/design/node-identity.md): GET reads the roster or one node (`?name=`); POST is an identity write and needs the `X-API-Key` even on loopback; a host with no `apiKey` refuses every identity write. |
+| `GET /__dsh_a2a/net-doctor` | The network doctor (#838): per hot key (`peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer`) the effective value, its layer and whether the home file and the running value agree, plus offline checks. `?peer=<one of our peers>` also asks that peer's `POST /a2a/link-check` how it sees this host. Read-only. |
 | `POST /__dsh_a2a/blob` | Stage a file for a recipient (`?to=&name=`) — the file channel's write side; peers pull through `GET /a2a/blob`. |
 
 The state face's ledger: `tasks` (pending, each with `settleable`), `tasksStaleCount`, `tasksDead` (with

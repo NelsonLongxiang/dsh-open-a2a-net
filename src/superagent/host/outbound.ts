@@ -10,12 +10,14 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { TRUSTED_PROOFS } from '../a2a-watch.ts'
+import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import {recoveryDigest,verifyRecoveryProposal,type RecoveryProposal,type RecoveryBinding} from '../../request-recovery.ts'
 import {holdsRow,parseReceipt} from '../../receipt.ts'
 import {writeTaskLedger} from '../../task-ledger-persistence.ts'
 import {keepUnsettled,receiptStanding,type UnsettledReceipt} from './receipt-settlement.ts'
 import type { ResultCredential } from './outbound-results.ts'
 import type { Trigger } from '../upstream/dsh-superagent/src/core/index.ts'
+import type { DecisionFile } from './decisions.ts'
 
 /** Another team's address: a session handle `<zone>/<id8>` or a canvas team `<zone>/canvas/<name>`, either with `@<fp8>`. */
 export const OUTBOUND_ADDRESS = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}\/(?:[0-9a-f]{8}|canvas\/[^\s/@]{1,64})(?:@[0-9a-f]{8})?$/
@@ -28,6 +30,8 @@ export interface OutboundRecord {
   readonly ticketId: string
   readonly address: string
   readonly text: string
+  /** #952: files staged for the card; granted to the target only when the card is approved. */
+  readonly files?: readonly DecisionFile[]
   readonly by: string
   readonly at: string
   state: 'waiting' | 'sending' | 'unknown' | 'sent' | 'failed' | 'declined' | 'answered'
@@ -90,7 +94,13 @@ export type OutboundApproval = { readonly ok: true; readonly at: string; readonl
   | { readonly ok: false; readonly code: string; readonly error: string }
 export interface OutboundRecovery { readonly ok: boolean; readonly state?: OutboundRecord['state']; readonly task?: string; readonly code?: string; readonly error?: string }
 
-export interface OutboundAsk { readonly ticket_id?: unknown; readonly address?: unknown; readonly text?: unknown; readonly why?: unknown }
+export interface OutboundAsk { readonly ticket_id?: unknown; readonly address?: unknown; readonly text?: unknown; readonly why?: unknown; readonly files?: unknown }
+
+/** The approved message: the text, then one reference line per attached file (#952). */
+export const withFileRefs = (message: string, files: readonly DecisionFile[] | undefined): string => files === undefined || files.length === 0 ? message : `${message}\n${files.map(file => file.ref).join('\n')}`
+
+/** The card lines naming each attached file by name, size and sha256 (#952). */
+export const fileCardLines = (files: readonly DecisionFile[]): string => files.length === 0 ? '' : `\n附件（批准后才授权给对方团队）：\n${files.map(file => `- ${file.name}（${String(file.size)} 字节，sha256 ${file.sha256}）`).join('\n')}`
 
 export interface OutboundDeps {
   readonly path: string
@@ -105,6 +115,10 @@ export interface OutboundDeps {
   readonly narrowReceipt?: (binding:RecoveryBinding,caller:string,message:string)=>boolean
   readonly narrowNote?: (ticketId:string,text:string)=>boolean
   /** Idempotent ticket note for answers (see writeTicketNoteOnce); without it, `note` is used and a throw counts as failed. */
+  /** #952: grant the held files to the address when the card is approved; a refusal means nothing is sent. */
+  readonly grantFiles?: (record: Readonly<OutboundRecord>) => { readonly ok: true } | { readonly ok: false; readonly error: string }
+  /** #952: revoke the held files (and, when asked, the target's grants) when the card is declined or fails. */
+  readonly revokeFiles?: (record: Readonly<OutboundRecord>) => void
   readonly noteOnce?: (ticketId: string, text: string) => NoteResult
   readonly note: (ticketId: string, text: string) => void
   /** #881 v2: record a verified final result (never throws; its failure never touches settlement, notes or retries). */
@@ -138,8 +152,8 @@ export function ownAddresses(handleOf: ((id: string) => string) | undefined, can
  * @returns the reason to record, or the refusal.
  */
 export function approverCheck(input: { readonly approvers: readonly string[]; readonly role: string | undefined; readonly card: { readonly source: string; readonly by: string } | undefined; readonly session: string; readonly reason: unknown }): { ok: true; reason: string } | { ok: false; code: string; error: string } {
-  if (!input.approvers.includes(input.session) || (input.role !== 'member' && input.role !== 'observer')) return { ok: false, code: 'not-approver', error: 'only a member or observer the owner named as an approver decides outbound cards' }
-  if (input.card === undefined || input.card.source !== 'outbound') return { ok: false, code: 'card', error: 'an approver decides only waiting outbound cards' }
+  if (!input.approvers.includes(input.session) || (input.role !== 'member' && input.role !== 'observer')) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id) to decide outbound cards' }
+  if (input.card === undefined || input.card.source !== 'outbound') return { ok: false, code: 'card', error: 'this outbound approval path decides only waiting outbound cards; observer-proposed cards use kind cards plus owner-enabled observerDecides' }
   if (input.card.by === input.session) return { ok: false, code: 'own', error: 'an approver does not decide a card it raised' }
   const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
   return reason === '' ? { ok: false, code: 'reason', error: 'give the reason for the decision' } : { ok: true, reason: reason.slice(0, 500) }
@@ -207,7 +221,7 @@ export class OutboundRequests {
    * Check a request (O1, O2) and shape its card, or say why not.
    * @returns the card's question and reason, or a refusal.
    */
-  check(session: string, ask: OutboundAsk, ctx: OutboundContext): { ok: true; ticketId: string; address: string; text: string; question: string; reason?: string } | { ok: false; code: string; error: string } {
+  check(session: string, ask: OutboundAsk, ctx: OutboundContext): { ok: true; ticketId: string; address: string; text: string; title: string; question: string; reason?: string } | { ok: false; code: string; error: string } {
     const ticketId = typeof ask.ticket_id === 'string' ? ask.ticket_id.trim() : ''
     const address = typeof ask.address === 'string' ? ask.address.trim() : ''
     const text = typeof ask.text === 'string' ? ask.text.trim() : ''
@@ -216,19 +230,19 @@ export class OutboundRequests {
     if (!ctx.a2aOn) return { ok: false, code: 'a2a-off', error: 'the team\'s A2A Source is off, so the team has no identity to send from; the owner turns it on in the team settings' }
     if (ctx.ticket === undefined || !ctx.ticket.open) return { ok: false, code: 'ticket', error: 'name an open ticket of this team' }
     if (ctx.role !== 'router' && ctx.ticket.holder !== session) return { ok: false, code: 'not-yours', error: 'a member asks only on a ticket it holds' }
-    if (!OUTBOUND_ADDRESS.test(address)) return { ok: false, code: 'address', error: 'address is another team\'s: <zone>/<id8> or <zone>/canvas/<name>, optionally @<fp8>' }
+    if (!OUTBOUND_ADDRESS.test(address) && !CLI_HANDLE_RE.test(address)) return { ok: false, code: 'address', error: 'use <zone>/<id8> or <zone>/canvas/<name> (optionally @<fp8>), or a linked CLI handle <zone>/<16 hex>' }
     if (ctx.own.some(own => address === own || address.split('@')[0] === own.split('@')[0])) return { ok: false, code: 'own', error: 'that is this team or one of its sessions; ask your team through its ticket instead' }
     if(this.list().some(r=>r.narrowRecovery&&r.ticketId===ticketId&&r.address===address&&r.text===text))return {ok:false,code:'outbound-recovery-fenced',error:'该原业务已有窄恢复链，不能另建外发卡或重派；请按原恢复 task 对账。'}
     if (text === '' || text.length > OUTBOUND_TEXT_MAX) return { ok: false, code: 'text', error: `text is required, at most ${String(OUTBOUND_TEXT_MAX)} characters` }
     if (this.list().filter(r => r.ticketId === ticketId && (r.state === 'waiting' || r.state === 'sending' || r.state === 'unknown' || r.state === 'sent')).length >= OUTBOUND_PER_TICKET) return { ok: false, code: 'too-many', error: `a ticket has at most ${String(OUTBOUND_PER_TICKET)} outbound requests waiting or unanswered` }
     const question = `以本团队名义向 ${address} 发出请求吗？（工单「${clip(ctx.ticket.title, 80)}」）\n发出的原文：\n${text}`
-    return { ok: true, ticketId, address, text, question, ...(why !== '' ? { reason: clip(why, 1000) } : {}) }
+    return { ok: true, ticketId, address, text, title: ctx.ticket.title, question, ...(why !== '' ? { reason: clip(why, 1000) } : {}) }
   }
 
   /** A card was raised for a checked request. */
-  waiting(card: string, ticketId: string, address: string, text: string, by: string): void {
+  waiting(card: string, ticketId: string, address: string, text: string, by: string, files?: readonly DecisionFile[]): void {
     if (this.records[card] !== undefined) return
-    this.put({ card, ticketId, address, text, by, at: this.d.now(), state: 'waiting' })
+    this.put({ card, ticketId, address, text, by, at: this.d.now(), state: 'waiting', ...(files !== undefined && files.length > 0 ? { files } : {}) })
   }
 
   /**
@@ -242,6 +256,7 @@ export class OutboundRequests {
     this.busy.add(card)
     try {
       if (!approved) {
+        try { this.d.revokeFiles?.(record) } catch { /* the grants expire in 24h */ }
         this.put({ ...record, state: 'declined' })
         this.d.note(record.ticketId, `对外请求（发往 ${record.address}）未获批准，没有发出。`)
         return undefined
@@ -249,7 +264,15 @@ export class OutboundRequests {
       const header = `[来自 superagent 团队 ${team} 的请求 · 工单「${clip(titleOf(record.ticketId) ?? '', 80)}」]`
       const current = this.d.approval?.(record)
       if (current?.ok === false) return undefined
-      const approval = current?.ok === true ? { at: current.at, team: current.team, message: current.message } : { at: this.d.now(), team, message: `${header}\n${record.text}` }
+      const approval = current?.ok === true ? { at: current.at, team: current.team, message: current.message } : { at: this.d.now(), team, message: withFileRefs(`${header}\n${record.text}`, record.files) }
+      if (record.files !== undefined && record.files.length > 0) {
+        const granted = this.d.grantFiles?.(record) ?? { ok: false as const, error: '这台宿主不能授权文件' }
+        if (!granted.ok) {
+          this.put({ ...record, state: 'failed', error: `附件未能授权，请求没有发出：${granted.error}` })
+          this.d.note(record.ticketId, `对外请求（发往 ${record.address}）已获批准，但附件未能授权，没有发出：${granted.error}`)
+          return undefined
+        }
+      }
       return await this.sendAttempt({ ...record, approval })
     } finally { this.busy.delete(card) }
   }
