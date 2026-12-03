@@ -92,7 +92,15 @@ export function healthText(problem: SaHealth, sessionName: (id: string) => strin
   return problem.code
 }
 
+export interface SaDeliverable {
+  readonly deliverableId: string; readonly displayId: string; readonly ticketIds: readonly string[]
+  readonly result: string; readonly to: string; readonly rework: number; readonly window: { start: string; end: string }
+  readonly ownerScore?: number; readonly ownerReason?: string; readonly scoredAt?: string
+}
 export interface SaState {
+  readonly deliverables?: readonly SaDeliverable[]
+  readonly deliverablesReady?: boolean
+  readonly deliverableConflicts?: readonly { deliverableId: string; code: string }[]
   readonly health?: readonly SaHealth[]
   readonly settings: SaSettings; readonly policyVersion: string
   /** This instance's teams, and which one this state is, added by the poll. */
@@ -161,6 +169,8 @@ export interface SaSession { readonly id: string; readonly name?: string; readon
 export interface SuperagentPaneDeps {
   /** POST /__dsh_a2a/superagent. */
   act(body: Json): Promise<Json>
+  /** Same-origin owner POST to the delivery ledger route. */
+  scoreDeliverable?(body: Json): Promise<Json>
   /** Re-read the state after a write (the next poll otherwise). */
   refresh(): void
   /** The team page's 搜索: GET the current team's records for a query (empty query: no results). */
@@ -390,7 +400,17 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   let teamOptions = ''
   /** The team just asked for: until its state arrives the old one's view is gone, so nothing can be written from it. */
   let pendingTeam: string | undefined
+  let scoreTeamGeneration = 0, scoreRenderGeneration = 0
+  const scorePending = new Map<string, object>()
+  const scoreKey = (team: string, id: string): string => JSON.stringify([team, id])
+  const syncScoreLocks = (): void => {
+    for (const group of Array.from(body.querySelectorAll<HTMLElement>('[data-score-key]'))) {
+      const busy = scorePending.has(group.dataset.scoreKey!)
+      for (const control of Array.from(group.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input,button'))) control.disabled = busy
+    }
+  }
   function switchTeam(id: string): void {
+    scoreTeamGeneration++
     for (const form of recoveryForms.values()) form.invalidate()
     recoveryForms.clear()
     pendingTeam = id
@@ -528,6 +548,41 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (ticket.delivery !== undefined) kv(card, '投递', ticket.delivery.error)
     const report = latestReport(ticket)
     if (report !== undefined) kv(card, '报告', `${REPORT[report.state] ?? report.state} · ${report.summary}`)
+    for (const conflict of last?.deliverableConflicts ?? []) if (conflict.deliverableId === ticket.id) kv(card, '交付冲突', '多份声明不一致，等待最终整合声明；未公开交付或评分')
+    for (const row of last?.deliverables ?? []) if (row.ticketIds.includes(ticket.id)) {
+      kv(card, '交付', row.displayId + ' · ' + row.result + ' → ' + row.to)
+      kv(card, '属主评分', row.ownerScore === undefined ? '未评分' : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
+      if (deps.scoreDeliverable && last?.deliverablesReady !== false) {
+        const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-input'), note = el('span', 'wb-sa-hint')
+        const teamId = last?.selectedTeam ?? '', key = scoreKey(teamId, row.deliverableId), generation = scoreRenderGeneration, teamGeneration = scoreTeamGeneration
+        controls.dataset.scoreKey = key
+        reason.disabled = scorePending.has(key)
+        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = row.ownerReason ?? ''
+        reason.setAttribute('aria-label', '交付评分理由 ' + row.displayId)
+        for (let score = 1; score <= 5; score++) {
+          const button = el('button', 'wb-btn' + (row.ownerScore === score ? ' is-active' : ''), String(score))
+          button.disabled = scorePending.has(key)
+          button.type = 'button'; button.setAttribute('aria-label', row.displayId + ' 评分 ' + score); button.setAttribute('aria-pressed', String(row.ownerScore === score))
+          button.addEventListener('click', () => {
+            if (pendingTeam !== undefined || (last?.selectedTeam ?? '') !== teamId || !card.isConnected || scorePending.has(key)) return
+            const request = {}
+            scorePending.set(key, request); syncScoreLocks()
+            const currentTeam = (): boolean => teamGeneration === scoreTeamGeneration && pendingTeam === undefined && (last?.selectedTeam ?? '') === teamId
+            const currentDOM = (): boolean => currentTeam() && generation === scoreRenderGeneration && card.isConnected
+            void deps.scoreDeliverable!({ teamId, id: row.deliverableId, score, reason: reason.value }).then(out => {
+              if (currentDOM()) note.textContent = out.ok === true ? '已评分' : String(out.error ?? out.code ?? '评分未确认')
+              if (out.ok === true && currentTeam()) deps.refresh()
+            }).catch(() => { if (currentDOM()) note.textContent = '评分未确认，请刷新核对后再试' }).finally(() => {
+              if (scorePending.get(key) !== request) return
+              scorePending.delete(key)
+              syncScoreLocks() // new DOM and all same-delivery cards read the pane-owned lock
+            })
+          })
+          controls.appendChild(button)
+        }
+        controls.append(reason, note); card.appendChild(controls)
+      }
+    }
     if (ticket.ended?.reason !== undefined) kv(card, '结束', ticket.ended.reason)
     for (const outbound of last?.outbound?.filter(row => row.ticketId === ticket.id) ?? []) {
       const detail = el('div', 'wb-sa-hint')
@@ -973,6 +1028,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   }
 
   function render(): void {
+    scoreRenderGeneration++
     for (const [key, b] of navButtons) { const on = key === view; b.classList.toggle('is-active', on); b.setAttribute('aria-selected', String(on)) }
     body.replaceChildren()
     builtFrom = viewKey()
@@ -1037,7 +1093,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       if (state !== null && state.selectedTeam !== pendingTeam) return { badge: '' }
       pendingTeam = undefined
     }
-    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
+    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
     last = state
     sessions = rows
     now = at

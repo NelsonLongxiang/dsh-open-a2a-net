@@ -172,7 +172,7 @@ export class A2aReceipts {
         const ended = split?.outcome ?? ticket.ended!.outcome
         const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
         try {
-          const result = await this.d.a2a.send({ id: `a2a-end:${key}`, channel, text, kind: 'notice', ticketId: ticket.id }, split !== undefined ? { ...(split.outcome !== undefined ? { outcome: split.outcome } : {}), tickets: split.tickets } : {})
+          const result = await this.d.a2a.send({ id: `a2a-end:${key}`, channel, text, kind: 'notice', ticketId: ticket.id }, { ...(split !== undefined ? { ...(split.outcome !== undefined ? { outcome: split.outcome } : {}), tickets: split.tickets } : {}) })
           this.endReceipted.add(key)
           this.d.logger.info('superagent: ticket %s ended; its A2A request %s got the ending receipt (%s)', ticket.id, channel.address.task ?? '?', result)
         } catch (error) { this.d.logger.warn('superagent: ending receipt for ticket %s failed (retried later): %s', ticket.id, String(error)) }

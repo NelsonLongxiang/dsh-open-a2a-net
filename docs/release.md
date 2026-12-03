@@ -467,6 +467,23 @@
 - 0.8.1-preview.25 一节列出的限制仍然适用。
 - #703 的非作者评审是静态代码评审（精确头 PASS）；测试证据来自作者侧 gate。真实两宿主上的提示与一键加入还没验收。
 
+## 0.8.6（待发布）
+
+基于固定切点 [next/0.8@13450701](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/13450701b007d351ad2143cac52e490169d228a2)，树 40c887b00da16aff3b1a1fa71d3c12d1d50da128。以下是该切点的变更范围；此条目不代表已发布或部署。
+
+### 新增
+
+- [#1012](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1012)：按团队记录显式声明的最终交付与返工，支持台账查询和属主评分。评分须由浏览器属主或显式授权的代理发起，写分前记录审计意图。多成员拆分归属仍有限制；不把代码纳入当作节点或页面验收。
+
+### 修复
+
+- [#1007](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1007)：减少凭据审计中无关同名文本造成的误报，保持原有审计边界。
+- [#1010](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1010)：统一额外工具注册表不可用时的诊断，区分注册表不可用与确实缺少工具。
+- [#1026](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1026)：配置控制密钥的宿主对被拒的跨站浏览器控制请求恢复返回 HTTP 403；影响控制路由，不只评分入口。
+- [#1020](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1020)（切点既有祖先，非另行加项）：工作台回复送回提出请求的成员或观察席会话。
+
+#1016、#1017 不在本切点。完整门与最终发版候选待核收。
+
 ## 0.8.1-preview.25（预览版，已发布到 npm 的 preview 标签）
 
 - 状态（2026-11-14）：标签 `v0.8.1-preview.25` 指向发布合并提交 `6ca847560f9bc90c17be64e9558f830a4abf5113`（发版 PR #702）；干净双构建候选 `0b3ffbb4560927d6150fd138b4412810d8ac316c` 与最终文件树相同。npmjs 发布时间 `2026-11-14T12:58:55.681Z`，`dist-tags.preview=0.8.1-preview.25`，`latest` 仍是 0.7.0。包为 375 文件／1,390,758 字节；shasum `251057c09af331db663ae54d16ba7a4eb9bd86b3`，SHA256 `caff9b4e8412a7307e1b4e1081745490e09fda8fa7cd6226f9751e7f6bd68768`，integrity `sha512-0Of8Ydd8uEZShdJIGl+3ABoyrmNmp7xs5ZPWPpL63+8Z0RBlJ6JSySTgCgKD47m4tlH2rWtp4JqQjHbfTGArtQ==`。公共 npm 下载回读与审计原始 tgz 逐字节一致；GitHub prerelease 附同一原包且服务端摘要相同。发布后元数据和 tgz 曾短暂返回 404，已等待至可见，未重复 publish。未发布到 Gitea，未安装或激活任何节点。
