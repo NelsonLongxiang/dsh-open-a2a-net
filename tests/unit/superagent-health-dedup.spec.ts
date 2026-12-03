@@ -35,6 +35,41 @@ const unsettled = (overrides: Partial<HealthProblem> = {}): HealthProblem => ({
 })
 
 describe('#1022: receipt-unsettled health alert deduplication', () => {
+  it.each(['receipt-unsettled', 'ticket-quiet'])('the first %s notice matches the unhandled behavior beyond an hour', code => {
+    const told: string[] = [], raised: string[] = [], duplicates: ReceiptUnsettledDedupRow[] = []
+    const r = new HealthReminders(
+      question => { raised.push(question); return 'owner-card' }, () => {}, () => [],
+      () => new Date(T0).toISOString(),
+      { pick: () => 'session-o', tell: (_id, text) => { told.push(text); return true } },
+      { onDuplicate: row => duplicates.push(row) },
+    )
+    const p = unsettled({ code })
+    r.tick([p], T0)
+    expect(told).toHaveLength(1)
+    expect(told[0]).toContain(healthToken(problemKey(p)))
+    // The observer does not act: include the exact one-hour boundary and the following look.
+    for (let i = 1; i <= 5; i++) r.tick([p], T0 + i * HEALTH_TICK_MS)
+    if (code === 'receipt-unsettled') {
+      expect(told[0]).not.toContain('一小时内没有处理就直接交属主')
+      expect(told[0]).toContain('相同告警后续仅记录')
+      expect(told[0]).toContain('状态或内容变化后再通知')
+      expect(raised).toEqual([])
+      expect(duplicates).toHaveLength(5)
+      const changed = unsettled({ detail: '对外请求 task direct-out000001：refused（not-payer）' })
+      r.tick([changed], T0 + 6 * HEALTH_TICK_MS)
+      expect(told).toHaveLength(2)
+      expect(told[1]).toContain('refused（not-payer）')
+      expect(told.filter(text => text.includes('none（settler-off-chain）'))).toHaveLength(1)
+      expect(raised).toEqual([])
+    } else {
+      expect(told[0]).toContain('一小时内没有处理就直接交属主')
+      expect(told[0]).not.toContain('相同告警后续仅记录')
+      expect(raised).toHaveLength(1)
+      expect(raised[0]).toContain('观察者一小时内没有处理')
+      expect(duplicates).toEqual([])
+    }
+  })
+
   it('builds distinct dedup keys for ticket, outbound task, alert code, and content digest', () => {
     const base = unsettled()
     expect(receiptUnsettledDedupKey(base)).toBe(receiptUnsettledDedupKey(unsettled()))

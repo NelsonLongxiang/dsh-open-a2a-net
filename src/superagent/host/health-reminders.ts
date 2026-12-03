@@ -4,6 +4,7 @@
  * The host looks at its health every 15 minutes. A problem that is new raises one decision card (P2: 去处理 or 先忽略
  * 24 小时); the same problem while it lasts raises nothing more, a problem that goes away takes its undecided card back,
  * and a decision holds the reminder off (24 h for 忽略, an hour otherwise). The boot grace period raises nothing.
+ * receipt-unsettled is the exception: after one successful delivery, unchanged repeats are only recorded.
  * Each team's host keeps its own reminders. The card carries its problem's key in `reason`, so a restart rebuilds the
  * pairing from the open cards and a problem that went away while the host was down still takes its card back.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/health-reminders
@@ -65,7 +66,7 @@ export const healthToken = (key: string): string => `[健康 ${key}]`
 
 /** What the observer is told about a problem it sees first. */
 export const observerNotice = (problem: HealthProblem, key: string): string =>
-  `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），一小时内没有处理就直接交属主。处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
+  `[superagent health] 健康自检：${problemText(problem)}。宿主先交给你（观察者），${problem.code === 'receipt-unsettled' ? '相同告警后续仅记录，不再重复通知或自动升级属主；状态或内容变化后再通知。' : '一小时内没有处理就直接交属主。'}处理指：针对它开一张单（a2a_ticket_request），或提一张决策卡（a2a_decision_propose），正文里写上 ${healthToken(key)}；只读或只在会话里说过都不算。`
 
 /** Outbound/review task id of a `receipt-unsettled` problem (#1022). */
 export const receiptUnsettledTask = (problem: HealthProblem): string =>
