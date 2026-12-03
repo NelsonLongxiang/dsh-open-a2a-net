@@ -467,6 +467,25 @@
 - 0.8.1-preview.25 一节列出的限制仍然适用。
 - #703 的非作者评审是静态代码评审（精确头 PASS）；测试证据来自作者侧 gate。真实两宿主上的提示与一键加入还没验收。
 
+## 0.8.7（发版候选，尚未发布）
+
+相对已发布的 `v0.8.6`（`bf91ffecad68452548fac7f0caa4a9a6615f24f3`），取固定切点 [next/0.8@770319e6](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/770319e677fe41090a571878d66a0dd5a560a6f0)（树 `7c53431a2e90ebbbacf06d86016282633ee354ab`）。
+
+### 新增
+
+- [#1032](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1032)：增加轻量成员读取接口，成员标记不必再读取整个团队状态。
+- [#1021](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1021)：同一宿主的文件可通过路径与 SHA-256 引用，不重复复制字节，也不新增访问授权。
+
+### 修复与文档
+
+- [#1011](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1011)：节点 CLI 保留声明更新与漂移状态，未知值不再误报为布尔结论。
+- [#1023](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1023)：相同的未结回执健康告警不再周期性重复占用总工队列。
+- [#1017](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1017)：将宿主转发配置说明与现行准入、回执规则对齐。
+- [#1028](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1028)：收窄凭据文件审计对测试、源码读取及选项参数的误报，保留敏感目标保护。
+- [#1025](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1025)：会话读取按请求范围解码较长的日志尾部，避免整段缓冲区超限。
+
+固定切点另含 [#1029](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1029) 的 Nexus 评分测试清理修正；这是测试维护，不是用户功能变更。
+
 ## 0.8.6（待发布）
 
 基于固定切点 [next/0.8@13450701](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/13450701b007d351ad2143cac52e490169d228a2)，树 40c887b00da16aff3b1a1fa71d3c12d1d50da128。以下是该切点的变更范围；此条目不代表已发布或部署。

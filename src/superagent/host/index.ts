@@ -38,7 +38,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
-import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem } from './health-reminders.ts'
+import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
@@ -57,6 +57,34 @@ import { A2aReceipts, END_RECEIPT_GRACE_MS, END_RECEIPT_HORIZON_MS } from './rec
 export { END_RECEIPT_GRACE_MS } from './receipts.ts'
 /** How long a declined tool request stays declined before the tool may be asked about again (design tool-requests T4). */
 export const TOOL_ASK_AGAIN_MS = 24 * 3_600_000
+
+/** Lightweight member entry returned by `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SuperagentMemberRow {
+  /** Session id for local members/router, or remote reference for remote members. */
+  readonly sessionId: string
+  /** Seat display name (cleaned session title or id fallback). */
+  readonly name: string
+  /** Stable seat id when assigned. */
+  readonly seatId?: string
+  /** Team role for this member. */
+  readonly role: 'router' | 'observer' | 'member'
+  /** Whether the session is currently loaded in this host (remote members are reported as true). */
+  readonly loaded: boolean
+  /** True when the member lives on another host. */
+  readonly remote?: boolean
+  /** Repository assigned to this member (`owner/name`), when configured. */
+  readonly repo?: string
+  /** Tooltip summary of the member's profile role and enabled rules, when configured. */
+  readonly tip?: string
+}
+
+/** Lightweight team member snapshot returned by `GET /__dsh_a2a/superagent/members` (#1031). */
+export interface SuperagentMembersView {
+  readonly teamId: string
+  readonly canvas: string | null
+  readonly router: string | null
+  readonly members: readonly SuperagentMemberRow[]
+}
 import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
 import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
@@ -365,6 +393,10 @@ export class SuperagentHost {
         // #754 review: the observer's hour survives a restart (written whole, then renamed into place).
         persist: { load: () => { const path = join(dir, 'observer-health.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as Array<{ key: string; observer: string; since: number }> : [] },
           save: rows => { const path = join(dir, 'observer-health.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } } },
+      // #1022: deduplicate unchanged `receipt-unsettled` alerts across timer ticks and restarts; record duplicates without re-delivering.
+      { persist: { load: () => { const path = join(dir, 'health-dedup.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as ReceiptUnsettledDedupRow[] : [] },
+          save: rows => { const path = join(dir, 'health-dedup.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } },
+        onDuplicate: row => { d.logger.info('superagent: duplicate health alert suppressed (%s, duplicates=%d)', row.dedupKey, row.duplicates) } },
     )
     // R7b (workbench-market 18, #880): a member's question goes to the team's loaded observer first.
     this.questionGate = new QuestionGate({
@@ -3954,7 +3986,7 @@ export class SuperagentHost {
   // #722: default to the host's clock, the one routerFailure.at and the engine's updatedAt are stamped with (as #721 did for the
   // decision book); the real clock here misreported a ticket quiet for days whenever the host's clock was injected.
   health(now = Date.parse(this.now())): Array<{ code: string; session?: string; name?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> {
-    const out: Array<{ code: string; session?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> = []
+    const out: Array<{ code: string; session?: string; ticketId?: string; task?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> = []
     const loaded = this.d.sessionLoaded
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
@@ -3975,8 +4007,8 @@ export class SuperagentHost {
     // A queued ticket has no binding, so the quiet check above never sees it: say what it has waited for, and for how long.
     out.push(...queuedProblems(this.executor.queued(), q => this.queuedSince(q), id => this.store.tickets.get(id)?.title ?? id, now))
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.
-    for (const p of this.outbound.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
-    for (const p of this.reviews.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.outbound.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.reviews.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
     // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
     const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
@@ -4145,6 +4177,79 @@ export class SuperagentHost {
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
       tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
+  }
+
+  /**
+   * Lightweight member snapshot (`GET /__dsh_a2a/superagent/members`, #1031):
+   * returns only this team's own member roster (router, local members/observers, and remote members —
+   * session id, seat name, role, loaded state, plus optional seatId/remote/repo/tip)
+   * with no tickets, threads, deliverables, reports, or activity.
+   * Local sessions in `settings.serves.members` (serving another host's team) are intentionally excluded
+   * so callers checking membership of this team never conflate served sessions with local team members.
+   */
+  membersView(): SuperagentMembersView {
+    const s = this.settings
+    const observers = new Set(s.observers)
+    const seen = new Set<string>()
+    const members: SuperagentMemberRow[] = []
+    const profileTip = (id: string): string | undefined => {
+      const profile = s.profiles[id]
+      if (profile === undefined) return undefined
+      const lines = [
+        ...(profile.role !== undefined ? [`角色：${profile.role}`] : []),
+        ...profile.rules.filter(r => r.enabled).map(r => `规则 ${r.name}：${r.text}`),
+      ]
+      return lines.length > 0 ? lines.join('\n') : undefined
+    }
+    const pushLocal = (id: string, role: 'router' | 'observer' | 'member'): void => {
+      if (seen.has(id)) return
+      seen.add(id)
+      const seatId = this.named.seatIdOf(id)
+      const repo = s.repos[id]
+      const tip = profileTip(id)
+      members.push({
+        sessionId: id,
+        name: this.displayName(id),
+        ...(seatId !== undefined ? { seatId } : {}),
+        role,
+        loaded: this.d.sessionLoaded ? this.d.sessionLoaded(id) : true,
+        ...(repo !== undefined ? { repo } : {}),
+        ...(tip !== undefined ? { tip } : {}),
+      })
+    }
+    if (s.router !== undefined) pushLocal(s.router, 'router')
+    for (const id of s.members) {
+      if (id.includes('@')) continue
+      pushLocal(id, observers.has(id) ? 'observer' : 'member')
+    }
+    for (const remote of s.remoteMembers) {
+      if (seen.has(remote.ref)) continue
+      seen.add(remote.ref)
+      const seatId = this.named.seatIdOf(remote.ref)
+      const repo = s.repos[remote.ref]
+      const tip = profileTip(remote.ref)
+      members.push({
+        sessionId: remote.ref,
+        name: this.displayName(remote.ref),
+        ...(seatId !== undefined ? { seatId } : {}),
+        role: 'member',
+        loaded: true,
+        remote: true,
+        ...(repo !== undefined ? { repo } : {}),
+        ...(tip !== undefined ? { tip } : {}),
+      })
+    }
+    return {
+      teamId: this.d.decisionTeamId ?? '',
+      canvas: s.canvas ?? null,
+      router: s.router ?? null,
+      members,
+    }
+  }
+
+  /** Number of open tickets currently waiting on a person (matches workbench `personTickets()`, zero-clone). */
+  personWaitingCount(): number {
+    return this.store.tickets.countWhere(ticket => ticket.ended === undefined && ticketStage(ticket).stage === 'person')
   }
 
   /** A ticket as the router reads it. */
