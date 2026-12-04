@@ -83,7 +83,7 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     canvasMembers: name => w.canvasStore.membersOf(name),
     canvasCliHome: member => w.canvasStore.cliHomeOf(member),
     // #856: external requesters on a superagent team canvas through the shared linkCanvasRequester gate.
-    canvasAddRequester: (name, handle, home) => linkCanvasRequester({ store: w.canvasStore, deposited: w.cliDeposited ?? (() => false), pinHome: w.cliHomeForAdd }, name, handle, home),
+    canvasAddRequester: (name, handle, home, beforeWrite) => linkCanvasRequester({ store: w.canvasStore, deposited: w.cliDeposited ?? (() => false), pinHome: w.cliHomeForAdd }, name, handle, home, beforeWrite),
     canvasRemoveRequester: (name, handle) => w.canvasStore.removeRequester(name, handle),
     canvasRequesters: name => w.canvasStore.requestersOf(name),
     ...(w.a2aHome !== undefined && w.a2aConfig !== undefined ? networkDeps(w.a2aHome, w.a2aConfig) : {}),

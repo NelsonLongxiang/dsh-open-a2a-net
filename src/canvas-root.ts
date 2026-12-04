@@ -129,11 +129,15 @@ export interface RequesterLinkDeps {
 async function pinAndAddRequester(
   d: Pick<RequesterLinkDeps, 'store' | 'pinHome'>,
   canvas: string, handle: string, home: unknown, label: string,
+  beforeWrite?: () => string | undefined,
 ): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
   if (!CLI_HANDLE_RE.test(handle)) return { ok: false, error: `${handle} is not a CLI handle (<name>/<16 hex>)` }
   const pin = await d.pinHome(handle, home)
   if (!pin.ok) return pin
   if (pin.home === undefined) return { ok: false, error: `no single linked host lists this ${label}: pass home (the host it is deposited on)` }
+  // Nothing asynchronous may separate this approval check from the actual store write.
+  const refusal = beforeWrite?.()
+  if (refusal !== undefined) return { ok: false, error: refusal }
   return d.store.addRequester(canvas, handle, pin.home)
     ? { ok: true, home: pin.home }
     : { ok: false, error: `the ${label} cannot be linked to ${canvas}: it is a member there, pinned to another home, or the requester cap is reached` }
@@ -160,7 +164,9 @@ export async function linkRootRequester(
 export async function linkCanvasRequester(
   d: RequesterLinkDeps,
   canvas: string, handle: string, home: unknown,
+  beforeWrite: () => string | undefined,
 ): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
+  if (typeof beforeWrite !== 'function') return { ok: false, error: 'the approved requester target check is required' }
   if (d.deposited(handle)) return { ok: false, error: `${handle} is deposited on this host: external canvas requesters are remote CLI identities on another host` }
-  return pinAndAddRequester(d, canvas, handle, home, 'requester identity')
+  return pinAndAddRequester(d, canvas, handle, home, 'requester identity', beforeWrite)
 }
