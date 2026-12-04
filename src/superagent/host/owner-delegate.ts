@@ -17,6 +17,66 @@ import { validOwnerScope, type OwnerAction } from './owner-delegate-scope.ts'
 
 /** The request header that carries a delegate token. */
 export const OWNER_DELEGATE_HEADER = 'x-dsh-owner-delegate'
+/** Optional caller attribution header (#951 S3, e.g. `user-serve:<instance>` or CLI label); never grants authority. */
+export const OWNER_DELEGATE_CALLER_HEADER = 'x-dsh-owner-caller'
+
+const CALLER_MAX = 80
+/** Maximum audit rows returned by {@link readOwnerDelegateAudit}. */
+export const OWNER_DELEGATE_AUDIT_LIMIT_MAX = 200
+/** Default audit rows returned by {@link readOwnerDelegateAudit}. */
+export const OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT = 50
+
+/** Sanitize an optional caller header (#951 S3). Invalid or empty values are omitted without affecting authorization. */
+export function readOwnerDelegateCaller(raw: string | string[] | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]]/gu, '').trim()
+  return cleaned !== '' && [...cleaned].length <= CALLER_MAX ? cleaned : undefined
+}
+
+/** One parsed row from `owner-delegates-audit.jsonl` (#951 S3). */
+export interface OwnerDelegateAuditEntry {
+  readonly at: string
+  readonly id: string | null
+  readonly name: string
+  readonly method: string
+  readonly path: string
+  readonly action?: string
+  readonly target?: string
+  readonly caller?: string
+  readonly [key: string]: unknown
+}
+
+/**
+ * Read recent owner-delegate audit lines, optionally filtered to one delegate (#951 S3).
+ * Returns newest entries first; absent files or malformed lines fail safe as skipped/empty.
+ */
+export function readOwnerDelegateAudit(
+  auditPath: string,
+  options: { readonly delegateId?: string; readonly limit?: number } = {},
+): OwnerDelegateAuditEntry[] {
+  let text: string
+  try { text = readFileSync(auditPath, 'utf8') } catch { return [] }
+  const rawLimit = options.limit ?? OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
+  const limit = Number.isInteger(rawLimit) ? Math.min(OWNER_DELEGATE_AUDIT_LIMIT_MAX, Math.max(1, rawLimit)) : OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
+  const filterId = typeof options.delegateId === 'string' && options.delegateId.trim() !== '' ? options.delegateId.trim() : undefined
+  const lines = text.split('\n')
+  const matched: OwnerDelegateAuditEntry[] = []
+  for (let i = lines.length - 1; i >= 0 && matched.length < limit; i -= 1) {
+    const raw = lines[i]?.trim()
+    if (!raw) continue
+    let parsed: unknown
+    try { parsed = JSON.parse(raw) } catch { continue }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+    const row = parsed as Record<string, unknown>
+    if (typeof row.at !== 'string' || (row.id !== null && typeof row.id !== 'string') || typeof row.name !== 'string' || typeof row.method !== 'string' || typeof row.path !== 'string') continue
+    if (filterId !== undefined) {
+      const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
+      if (!hit) continue
+    }
+    matched.push(row as OwnerDelegateAuditEntry)
+  }
+  return matched
+}
 
 /** One issued delegate, as stored (never the token itself). */
 export interface OwnerDelegateRecord {
