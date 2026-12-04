@@ -16,6 +16,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+import { cliEnv } from './harness.ts'
+import { DecisionBook } from '../../src/superagent/host/decisions.ts'
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
   return {
@@ -162,11 +164,9 @@ async function mountHost() {
 
   const runCli = (args: string[], homeOverride = cliHome): Promise<{ status: number; stdout: string; stderr: string }> =>
     new Promise((resolveRun, rejectRun) => {
-      const env = { ...process.env, A2A_CLI_HOME: homeOverride }
-      delete env.A2A_KEY
       const child = spawn(process.execPath, [CLI_BIN, ...args, '--home', baseUrl], {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env,
+        env: cliEnv(homeOverride),
       })
       let stdout = '', stderr = ''
       child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -416,6 +416,78 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(retryWithdraw.body).toMatchObject({ ok: false, code: 'stale', now: { state: 'withdrawn' } })
       await new Promise(resolveWait => setTimeout(resolveWait, 100))
       expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${tCard.id}`)).length).toBe(countBeforeRetry)
+
+      // Formal CLI withdraw retry with --question-version: when a card is no longer waiting, omitting --question-version
+      // refuses and prompts verification instead of blindly retargeting.
+      const missingNoQv = await m.runCli(['user', 'withdraw', tCard.id, '--team', '', '--reason', 'blind retry'])
+      expect(missingNoQv.status).not.toBe(0)
+      expect(missingNoQv.stderr).toContain('--question-version')
+
+      // Interrupted ticket withdrawal followed by SAME-QUESTION-TEXT new generation (qv2):
+      // formal CLI `user withdraw --question-version <qv1>` and `user decide --withdraw --question-version <qv1>`
+      // recover exact original v1 withdrawal fact WITHOUT touching qv2 and WITHOUT duplicating holder notice!
+      const sameText = 'Should we ship beta notes?'
+      expect(await m.tool('a2a_ticket_report', m.M, {
+        state: 'blocked',
+        ticket_id: ticketId,
+        summary: 'Beta notes v1',
+        question: sameText,
+        options: ['Ship', 'Hold'],
+        recommended: 'Hold',
+      })).toMatchObject({ ok: true })
+      const v1Card = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)!
+      const qv1 = v1Card.questionVersion!
+      expect(qv1).toBeTruthy()
+
+      // First CLI withdraw attempt hits simulated decisions.ownerWithdraw storage failure AFTER ticket commit!
+      const wdFailSpy = vi.spyOn(DecisionBook.prototype, 'ownerWithdraw').mockImplementationOnce(() => { throw new Error('simulated decisions save error') })
+      const firstCliFail = await m.runCli(['user', 'withdraw', v1Card.id, '--reason', 'original-cli-v1-reason', '--json'])
+      wdFailSpy.mockRestore()
+      expect(firstCliFail.status).not.toBe(0)
+      await vi.waitFor(() => {
+        expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}@${qv1}]`))).toHaveLength(1)
+      }, { timeout: 8_000 })
+
+      // Member re-asks the EXACT SAME question text -> opens generation qv2 sharing the SAME card ID!
+      expect(await m.tool('a2a_ticket_report', m.M, {
+        state: 'blocked',
+        ticket_id: ticketId,
+        summary: 'Beta notes v2',
+        question: sameText,
+        options: ['Ship', 'Hold'],
+        recommended: 'Hold',
+      })).toMatchObject({ ok: true })
+      const v2Card = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)!
+      expect(v2Card.id).toBe(v1Card.id)
+      expect(v2Card.questionVersion).not.toBe(qv1)
+
+      // Both formal CLI withdraw entrypoints pinned to --question-version <qv1> recover v1 without touching v2 or duplicating notice!
+      const cliRetry1 = await m.runCli(['user', 'withdraw', v1Card.id, '--team', '', '--question-version', qv1, '--reason', 'retry-reason', '--json'])
+      expect(cliRetry1.status, `${cliRetry1.stdout}\n${cliRetry1.stderr}`).toBe(0)
+      expect(JSON.parse(cliRetry1.stdout)).toMatchObject({
+        ok: true,
+        id: v1Card.id,
+        state: 'withdrawn',
+        questionVersion: qv1,
+        recovered: true,
+        reason: 'original-cli-v1-reason',
+      })
+      const cliRetry2 = await m.runCli(['user', 'decide', v1Card.id, '--withdraw', '--team', '', '--question-version', qv1, '--reason', 'retry-reason-2', '--json'])
+      expect(cliRetry2.status, `${cliRetry2.stdout}\n${cliRetry2.stderr}`).toBe(0)
+      expect(JSON.parse(cliRetry2.stdout)).toMatchObject({
+        ok: true,
+        id: v1Card.id,
+        state: 'withdrawn',
+        questionVersion: qv1,
+        recovered: true,
+        reason: 'original-cli-v1-reason',
+      })
+
+      // v2 card is STILL open and untouched; holder M received EXACTLY 1 withdrawal notice for v1Card!
+      const liveAfterCliRetry = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)
+      expect(liveAfterCliRetry).toMatchObject({ id: v2Card.id, questionVersion: v2Card.questionVersion })
+      await new Promise(resolveWait => setTimeout(resolveWait, 100))
+      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}`))).toHaveLength(1)
     } finally {
       await m.dispose()
     }

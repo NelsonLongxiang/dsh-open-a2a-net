@@ -530,4 +530,126 @@ describe('#929 / #951 S1b withdrawal failure recovery & special-card boundaries'
       await m.h.stop()
     }
   })
+
+  it('pins committed attachment grant target across config changes and completes cleanly on restart without widening visibility', async () => {
+    const blobDir = mkdtempSync(join(tmpdir(), 'sa-blob-cfg-'))
+    const blobStore = new BlobStore(blobDir)
+    const ownOrigin = 'http://127.0.0.1:43211'
+    let failGrantOnce = false
+
+    const makeDeps = (home: string) => ({
+      canvasTeam: (name: string) => (name === 'team' || name === 'other-team') ? { local: ['session-r', 'session-m1'], remote: [] } : undefined,
+      home,
+      decisionTeamId: '',
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      verifyDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }: { files: readonly { ref: string; name: string; sha256: string; size: number }[]; teamId: string; cardId: string; questionVersion?: string; canvas: string }) => {
+        if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'no canvas' }
+        const targetTo = `dsh/canvas/${canvas}`
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        const grants = blobStore.list()
+        for (const f of files) {
+          const parsed = parseFileRef(f.ref)
+          if (parsed === undefined || parsed.sha256 !== f.sha256 || parsed.from !== ownOrigin) return { ok: false, code: 'file-not-granted', error: 'bad ref' }
+          const live = grants.find(g => g.sha256 === f.sha256 && g.to === targetTo && g.size === f.size)
+          if (live !== undefined && blobStore.read(live) !== undefined) continue
+          const pending = grants.find(g => g.sha256 === f.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === f.size)
+          if (pending === undefined || blobStore.read(pending) === undefined) return { ok: false, code: 'file-not-granted', error: 'not staged' }
+        }
+        return { ok: true }
+      },
+      grantDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }: { files: readonly { ref: string; name: string; sha256: string; size: number }[]; teamId: string; cardId: string; questionVersion?: string; canvas: string }) => {
+        if (failGrantOnce) { failGrantOnce = false; return { ok: false, code: 'file-stage-failed', error: 'simulated post-commit grant error' } }
+        if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'no canvas' }
+        const targetTo = `dsh/canvas/${canvas}`
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        const grants = blobStore.list()
+        for (const f of files) {
+          const live = grants.find(g => g.sha256 === f.sha256 && g.to === targetTo && g.size === f.size)
+          if (live !== undefined && blobStore.read(live) !== undefined) continue
+          const pending = grants.find(g => g.sha256 === f.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === f.size)
+          const bytes = pending === undefined ? undefined : blobStore.read(pending)
+          if (bytes === undefined) return { ok: false, code: 'file-not-granted', error: 'missing pending' }
+          const staged = blobStore.stage(bytes, { name: f.name, to: targetTo, by: 'control' })
+          if (!staged.ok) return { ok: false, code: 'file-stage-failed', error: staged.error }
+        }
+        for (const f of files) blobStore.revoke(f.sha256, pendingTo, DECISION_PENDING_BY)
+        return { ok: true }
+      },
+      discardPendingDecisionFiles: ({ files, teamId, cardId, questionVersion }: { files: readonly { sha256: string }[]; teamId: string; cardId: string; questionVersion?: string }) => {
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        for (const f of files) blobStore.revoke(f.sha256, pendingTo, DECISION_PENDING_BY)
+      },
+    })
+
+    const home = mkdtempSync(join(tmpdir(), 'sa-cfg-restart-'))
+    const h1 = new SuperagentHost(makeDeps(home) as never)
+    expect(h1.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
+    h1.start()
+    const trigId = (h1.request('Config-drift attachment recovery') as { triggerId: string }).triggerId
+    h1.pass()
+    const ticketId = (routeItem(h1, { trigger_id: trigId, kind: 'accept', title: 'Cfg task', scope: 's', reason: 'r', member: 'session-m1' } as never) as { ticket_id: string }).ticket_id
+    await vi.waitFor(() => { expect(h1.executor.bindingOf('session-m1')?.ticketId).toBe(ticketId) })
+
+    expect(h1.report('session-m1', {
+      state: 'blocked',
+      summary: 'Need secret file',
+      question: 'Attach scoped config file?',
+      decision: { level: 'P1', options: ['Skip', 'Attach'], recommended: 'Skip', inputs: { Attach: { kind: 'file', prompt: 'Attach' } } },
+    }, ticketId)).toMatchObject({ ok: true })
+    const card = h1.decisionCards().find(c => c.ticketId === ticketId)!
+    const qv = h1.questionVersionOfCard(card)!
+    const staged = blobStore.stage(Buffer.from('team-only-secret-bytes', 'utf8'), { name: 'cfg.txt', to: decisionPendingAudience('', card.id, qv), by: DECISION_PENDING_BY })
+    expect(staged.ok).toBe(true)
+    if (!staged.ok) throw new Error('stage failed')
+    const fileRef = formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from: ownOrigin })
+
+    // Commit ticket answer on canvas 'team', but post-commit grant fails once.
+    failGrantOnce = true
+    expect(h1.answer(ticketId, '', 'Attach', [fileRef], qv)).toMatchObject({ ok: false, code: 'storage', retryable: true })
+    expect(blobStore.grantFor(staged.sha256, ['dsh/canvas/team'])).toBeUndefined()
+    expect(blobStore.grantFor(staged.sha256, ['dsh/canvas/other-team'])).toBeUndefined()
+
+    // Change team canvas setting to 'other-team' BEFORE recovery!
+    expect(h1.saveSettings({ canvas: 'other-team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
+
+    // Retry MUST refuse to grant to 'other-team' and keep explicit reconcile-pending state!
+    const blockedRetry = h1.decide(card.id, 'choose', 'Attach', undefined, [fileRef], false, qv)
+    expect(blockedRetry).toMatchObject({ ok: false, code: 'reconcile-pending', reconcileRequired: true, originalCanvas: 'team', currentCanvas: 'other-team' })
+    expect(blobStore.grantFor(staged.sha256, ['dsh/canvas/other-team'])).toBeUndefined()
+    expect(h1.pendingAttachmentReconcilesView()).toEqual([
+      expect.objectContaining({ ticketId, cardId: card.id, questionVersion: qv, originalCanvas: 'team', currentCanvas: 'other-team' }),
+    ])
+    await h1.stop()
+
+    // Restart with changed canvas 'other-team' -> boot recovery MUST ALSO refuse widening visibility!
+    const h2 = new SuperagentHost(makeDeps(home) as never)
+    h2.start()
+    expect(blobStore.grantFor(staged.sha256, ['dsh/canvas/other-team'])).toBeUndefined()
+    expect(h2.pendingAttachmentReconcilesView()).toEqual([
+      expect.objectContaining({ ticketId, cardId: card.id, originalCanvas: 'team', currentCanvas: 'other-team' }),
+    ])
+
+    // Restore original canvas 'team' and restart -> boot recovery automatically promotes ONLY to 'dsh/canvas/team' and finalizes decision book with zero duplicate triggers!
+    expect(h2.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
+    const trigCountBeforeRestart = h2.store.tickets.get(ticketId)!.inputs.filter(i => i.kind === 'trigger').length
+    await h2.stop()
+
+    const h3 = new SuperagentHost(makeDeps(home) as never)
+    try {
+      h3.start()
+      const finalGrant = blobStore.grantFor(staged.sha256, ['dsh/canvas/team'])
+      expect(finalGrant).toBeDefined()
+      expect(Buffer.from(blobStore.read(finalGrant!)!).toString('utf8')).toBe('team-only-secret-bytes')
+      expect(blobStore.grantFor(staged.sha256, ['dsh/canvas/other-team'])).toBeUndefined()
+      expect(h3.decisions.get(card.id)?.decided).toBeDefined()
+      expect(h3.pendingAttachmentReconcilesView()).toEqual([])
+      expect(h3.store.tickets.get(ticketId)!.inputs.filter(i => i.kind === 'trigger')).toHaveLength(trigCountBeforeRestart)
+    } finally {
+      await h3.stop()
+    }
+  })
 })

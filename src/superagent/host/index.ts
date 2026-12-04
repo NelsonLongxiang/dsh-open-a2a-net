@@ -2770,6 +2770,13 @@ export class SuperagentHost {
     return { at: note.at, reason, ...(questionVersion !== undefined ? { questionVersion } : {}) }
   }
 
+  /** #929 / #951 S1b: committed ticket answers whose attachment grant reconciliation is blocked pending target verification. */
+  private readonly pendingAttachmentReconciles = new Map<string, { readonly ticketId: string; readonly cardId: string; readonly questionVersion?: string; readonly originalCanvas?: string; readonly currentCanvas: string; readonly reason: string }>()
+
+  pendingAttachmentReconcilesView(): ReadonlyArray<{ readonly ticketId: string; readonly cardId: string; readonly questionVersion?: string; readonly originalCanvas?: string; readonly currentCanvas: string; readonly reason: string }> {
+    return [...this.pendingAttachmentReconciles.values()]
+  }
+
   /** #929 / #951 S1b: locate a durably committed ticket answer trigger bound to one exact `(cardId, questionVersion)`. */
   private findCommittedTicketAnswer(ticketId: string, cardId: string, questionVersion?: string): {
     readonly trigger: Trigger
@@ -2778,6 +2785,8 @@ export class SuperagentHost {
     readonly at: string
     readonly option?: number
     readonly files?: readonly DecisionFile[]
+    readonly canvas?: string
+    readonly teamId?: string
   } | undefined {
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined) return undefined
@@ -2787,7 +2796,7 @@ export class SuperagentHost {
       const trigger = this.store.triggers.get(input.triggerId)
       const raw = trigger?.meta?.decisionAnswer
       if (trigger === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
-      const meta = raw as { cardId?: unknown; questionVersion?: unknown; at?: unknown; option?: unknown; files?: unknown }
+      const meta = raw as { cardId?: unknown; questionVersion?: unknown; at?: unknown; option?: unknown; files?: unknown; canvas?: unknown; teamId?: unknown }
       if (meta.cardId !== cardId) continue
       const metaQv = typeof meta.questionVersion === 'string' && meta.questionVersion !== '' ? meta.questionVersion : undefined
       if (questionVersion !== undefined && metaQv !== questionVersion) continue
@@ -2798,6 +2807,8 @@ export class SuperagentHost {
           && typeof (f as { name?: unknown }).name === 'string'
           && typeof (f as { ref?: unknown }).ref === 'string')
         : undefined
+      const canvas = typeof meta.canvas === 'string' && meta.canvas.trim() !== '' ? meta.canvas.trim() : undefined
+      const teamId = typeof meta.teamId === 'string' ? meta.teamId : undefined
       return {
         trigger,
         cardId,
@@ -2805,29 +2816,44 @@ export class SuperagentHost {
         at: typeof meta.at === 'string' && meta.at !== '' ? meta.at : trigger.at,
         ...(typeof meta.option === 'number' && Number.isInteger(meta.option) ? { option: meta.option } : {}),
         ...(files !== undefined && files.length > 0 ? { files } : {}),
+        ...(canvas !== undefined ? { canvas } : {}),
+        ...(teamId !== undefined ? { teamId } : {}),
       }
     }
     return undefined
   }
 
-  /** #929 / #951 S1b: idempotently complete post-commit canvas grants & decision-book persistence for a committed ticket answer. */
+  /** #929 / #951 S1b: idempotently complete post-commit canvas grants & decision-book persistence for a committed ticket answer, strictly pinned to the original commit-time grant target. */
   private reconcileCommittedTicketAnswer(ticketId: string, cardId: string, questionVersion: string | undefined, knownCard?: StoredCard): Record<string, unknown> | undefined {
     const committed = this.findCommittedTicketAnswer(ticketId, cardId, questionVersion)
     if (committed === undefined) return undefined
+    const reconcileKey = `${ticketId}:${committed.cardId}:${committed.questionVersion ?? ''}`
     if (committed.files !== undefined && committed.files.length > 0 && this.d.grantDecisionFiles !== undefined) {
+      const liveCanvas = this.settingsValue.canvas ?? ''
+      if (committed.canvas === undefined || committed.canvas === '') {
+        const reason = 'committed ticket answer has no persisted original grant target; reconciliation required before granting attachments'
+        this.pendingAttachmentReconciles.set(reconcileKey, { ticketId, cardId: committed.cardId, ...(committed.questionVersion !== undefined ? { questionVersion: committed.questionVersion } : {}), currentCanvas: liveCanvas, reason })
+        return { ok: false, code: 'reconcile-pending', reconcileRequired: true, retryable: false, currentCanvas: liveCanvas, error: reason }
+      }
+      if (liveCanvas !== committed.canvas) {
+        const reason = `team canvas changed after ticket answer committed (original: ${committed.canvas}, current: ${liveCanvas || 'none'}); attachments held pending reconciliation without widening visibility`
+        this.pendingAttachmentReconciles.set(reconcileKey, { ticketId, cardId: committed.cardId, ...(committed.questionVersion !== undefined ? { questionVersion: committed.questionVersion } : {}), originalCanvas: committed.canvas, currentCanvas: liveCanvas, reason })
+        return { ok: false, code: 'reconcile-pending', reconcileRequired: true, originalCanvas: committed.canvas, currentCanvas: liveCanvas, error: reason }
+      }
       let granted: { readonly ok: true } | { readonly ok: false; readonly code: string; readonly error: string }
       try {
         granted = this.d.grantDecisionFiles({
           files: committed.files,
-          teamId: this.d.decisionTeamId ?? '',
+          teamId: committed.teamId ?? (this.d.decisionTeamId ?? ''),
           cardId: committed.cardId,
           questionVersion: committed.questionVersion,
-          canvas: this.settingsValue.canvas ?? '',
+          canvas: committed.canvas,
         })
       } catch (error) {
         return { ok: false, code: 'storage', retryable: true, error: `answer committed on ticket but attachment grant could not be persisted: ${error instanceof Error ? error.message : String(error)}` }
       }
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `answer committed on ticket but attachment grant could not be persisted: ${granted.error}` }
+      this.pendingAttachmentReconciles.delete(reconcileKey)
     }
     if (knownCard !== undefined && knownCard.decided === undefined && knownCard.withdrawn === undefined) {
       if (!this.decisions.observerStorageReady) {
@@ -3135,6 +3161,8 @@ export class SuperagentHost {
       } catch { return reject({ ok: false, code: 'storage', error: 'owner decision could not be reserved' }) }
     }
     if (card.ticketId !== undefined) {
+      const committedCanvas = this.settingsValue.canvas ?? ''
+      const committedTeamId = this.d.decisionTeamId ?? ''
       const out = this.attachAnswer(card.ticketId, answer, liveVersion, {
         meta: {
           decisionAnswer: {
@@ -3142,7 +3170,7 @@ export class SuperagentHost {
             ...(liveVersion !== undefined ? { questionVersion: liveVersion } : {}),
             at,
             ...(choice.option !== undefined ? { option: choice.option } : {}),
-            ...(attached.length > 0 ? { files: attached } : {}),
+            ...(attached.length > 0 ? { files: attached, canvas: committedCanvas, teamId: committedTeamId } : {}),
           },
         },
         deferPass: true,
@@ -3249,7 +3277,7 @@ export class SuperagentHost {
         } catch (error) {
           releaseReservation()
           this.d.logger.warn('superagent: withdrawn ticket card %s ticket update failed: %s', card.id, String(error))
-          return { ok: false, code: 'storage', error: 'ticket withdrawal state could not be saved; retry to complete' }
+          return { ok: false, code: 'storage', ...(version !== undefined ? { questionVersion: version, retry_hint: `--question-version ${version}` } : {}), error: 'ticket withdrawal state could not be saved; retry to complete' }
         }
       }
       const deliverNotice = (): void => {
@@ -3265,7 +3293,7 @@ export class SuperagentHost {
         deliverNotice()
         if (cleared) this.questionTick()
         this.pass()
-        return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
+        return { ok: false, code: 'storage', ...(version !== undefined ? { questionVersion: version, retry_hint: `--question-version ${version}` } : {}), error: 'decision withdrawal could not be saved; retry to complete' }
       }
       deliverNotice()
       if (cleared) this.questionTick()
@@ -4602,9 +4630,11 @@ export class SuperagentHost {
       }
     }
     const at = this.now()
+    const committedCanvas = this.settingsValue.canvas ?? ''
+    const committedTeamId = this.d.decisionTeamId ?? ''
     const fullBody = [...(body !== '' ? [body] : []), ...parsed.files.map(f => f.ref)].join('\n')
     const out = this.attachAnswer(ticketId, fullBody, ticket.attention.id, {
-      meta: { decisionAnswer: { cardId, questionVersion: ticket.attention.id, at, files: parsed.files } },
+      meta: { decisionAnswer: { cardId, questionVersion: ticket.attention.id, at, files: parsed.files, canvas: committedCanvas, teamId: committedTeamId } },
       deferPass: true,
     })
     if (!out.ok) {
