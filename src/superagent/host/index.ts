@@ -39,6 +39,7 @@ import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
@@ -4415,20 +4416,8 @@ export class SuperagentHost {
       let rows: ReadonlyArray<{ kind: string; conclusion: string | null; deadline: string | null; at: string }> | undefined
       try { rows = this.d.selfChecksOf(member) } catch { continue }
       if (rows === undefined) return out
-      const ref = { session: member, ticketId: ticket.id, title: ticket.title }
-      const current = rows.filter(row => Date.parse(row.at) >= since)
-      if (current.length === 0) {
-        const minutes = Math.floor((now - since) / 60_000)
-        if (minutes >= QUIET_MINUTES) out.push({ code: 'session-no-selfcheck', ...ref, minutes })
-        continue
-      }
-      const last = current.filter(row => row.kind === 'orphan' || row.kind === 'concluded').at(-1)
-      if (last === undefined) continue
-      if (last.kind === 'orphan' || last.conclusion === 'orphan') { out.push({ code: 'session-orphan-stop', ...ref }); continue }
-      if (last.conclusion === 'waiting' && last.deadline !== null) {
-        const due = Date.parse(last.deadline)
-        if (Number.isFinite(due) && now > due) out.push({ code: 'session-wait-overdue', ...ref, minutes: Math.floor((now - due) / 60_000), detail: last.deadline })
-      }
+      const problem = selfCheckIdle(rows, since, now, QUIET_MINUTES)
+      if (problem !== undefined) out.push({ ...problem, session: member, ticketId: ticket.id, title: ticket.title })
     }
     return out
   }
