@@ -2660,6 +2660,8 @@ describe('a2a plugin module surface', () => {
       exposureExcerpt: 'full',
       stateColdRowsTtlMs: 5_000,
       superagent: true,
+      // #967 G2/G3: content-hash-bound structured owner consent gate is opt-in.
+      superagentStructuredConsent: false,
       cardCacheTtlMs: 60_000,
       cardCacheNegativeTtlMs: 30_000,
       remoteRowsTtlMs: 15_000,
