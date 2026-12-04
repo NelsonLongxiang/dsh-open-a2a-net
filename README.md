@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Version boundary:** npm `latest` is 0.8.2 in the [published release record](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5e550134ecf1dc55075bc905355e45440ee1219b/docs/release.md#082正式版已发布到-npm-的-latest-标签). Team features still depend on the host configuration. The checkout’s CLI can describe commands that are awaiting release, including device-code pairing and the profile dependency updates in #937.
+> **Stable release:** npm `latest` is **0.8.4** as checked on 2026-12-03; 0.8.5 is the release candidate in preparation. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -40,7 +40,7 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [Superagent guide shipped with 0.8.2](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5465acecb8312f5c38c2bf80fd82a9110df0879e/src/skill/references/superagent.md). Root teams are still marked in progress and are not represented here as a mature capability.
+See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
 
 ### How is this different from an ordinary canvas team?
 
@@ -186,7 +186,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Delegate lifecycle | `user issue`, `import`, `list`, `revoke`, `nodes` |
 | Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
 | Node operations | `user node status`, `install`, `rollback`, `restart` |
-| Builder (read only) | `user builder inventory`, `list` |
+| Builder | `user builder inventory`, `list`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
 
 Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 
@@ -321,6 +321,7 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | `POST /__dsh_a2a/receipt-capacity/void` | Browser-owner-only void of orphan task deliveries that hold the receipt-protected gate (`{task_ids, reason}`, ids from the state route's `receiptCapacity.holders`). Voids only deliveries that are orphans at that moment; every void is an audit record. That gate (owed receipts + retained deliveries vs TASK_CAP 64) is not `deliveryCapacity`. See [route bookkeeping](docs/protocol/route-bookkeeping-observation.md). |
 | `GET`/`POST /__dsh_a2a/superagent` | Unless `superagent: false`: the engine state (threads, decisions, replies, tickets with stage, the bound canvas and any binding problem), and the owner's actions `settings` (bind `canvas` and `router`; `sources.github` and `github: { repos, intake }` take GitHub issues as requests, owner login required) · `sync-github-allowed` (add the repositories' push collaborators to `allowed.github`, owner login required) · `request` (the workbench Source) · `serve` (serve another host's team by its canvas id) · `stop` · `retry`. |
 | `GET /__dsh_a2a/superagent/members` | Unless `superagent: false`: lightweight member roster (`?teamId=` optional) returning `{ teamId, canvas, router, members }` for this team's own roster (each member's `sessionId`, `name`, `role`, `loaded`, plus optional `seatId`, `remote`, `repo`, `tip`) without tickets, reports, threads, activity, or `serves.members` sessions serving another host's team. Uses the same control and `team.read` delegate authorization as `GET /__dsh_a2a/superagent`. |
+| `GET /__dsh_a2a/superagent/diagnostics` | Browser owner only. Reports the count of live host sessions, the UTF-8 byte estimate for text retained in the plugin’s parsed transcript cache, and the sum of committed team history file sizes. Query leases are marked `未采集`. The byte estimate excludes host caches and does not measure heap usage. |
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | Unless `superagent: false`: the decision cards waiting for the owner across this instance's teams; POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` decides one; `files` are `[A2A file] v1` reference lines staged for the card's team. Needs the GUI login on a host that has one. |
 | `GET`/`POST /__dsh_a2a/superagent/deliverables` | Candidate step 1: GET `?teamId=` reads that team’s final-delivery ledger and unresolved declaration conflicts. Reads need control authorization; any presented owner delegate is validated (explicit scope: `team.read`), without falling back from an invalid delegate to browser authorization. POST `{ teamId?, id, score, reason?, feedback? }` records an integer owner score 1–5 using browser-owner or live owner-delegate proof (requires the explicit scope `deliverable.score`; an unscoped legacy delegate cannot score), with a pre-write audit intent; a control key alone cannot score. Full final-ticket ids are authoritative; a current unambiguous display alias is accepted. Unknown teams/ids and ambiguous aliases refuse. For conflicting declarations on a successful split, only the current router can submit a bounded integration through `superagent_reply` with `purpose=result` and `deliverable`. A single-member integrated row is readable and scoreable only after its formal result is delivered; a multi-member integration remains pending while the R5 attribution contract is undecided. This describes the candidate, not a deployment. |
 | `GET /__dsh_a2a/superagent/models` | Unless `superagent: false`: the DSH model catalog for the team's settings (the page falls back to free text) |

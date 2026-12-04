@@ -6,7 +6,7 @@
 
 **新版重点：Superagent 把需求变成团队工单——总工受理、成员分工、进展可追踪，需要你拍板的事以决策卡呈现。**
 
-> **版本说明：** [发布记录](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5e550134ecf1dc55075bc905355e45440ee1219b/docs/release.md#082正式版已发布到-npm-的-latest-标签)中的 npm `latest` 为 0.8.2。团队能力仍取决于宿主配置。当前检出的 CLI 帮助也含待发布改动，包括终端配对和 #937 的 profile 依赖声明同步。
+> **正式版说明：** 2026-12-03 核对 npm `latest` 为 **0.8.4**；0.8.5 为准备中的发版候选。稳定包已提供 Superagent；使用前在宿主绑定团队、配置成员、规则与接单来源，具体能力以所装版本随包文档为准。
 
 面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的开源插件。A2A 底座负责会话和主机之间的发现、寻址、路由与回执；新版 **Superagent** 在这层网络之上组织需求、工单、固定成员和人的决策，而不只是让多个对话互发消息。
 
@@ -40,7 +40,7 @@
 - **外部入口需主动开启。** A2A 团队接单按 bot 列表与接单模式控制；GitHub Issue 作为需求来源需属主启用并配置仓库、允许用户，默认关闭。没有启用就不承诺自动监听所有 Issue。
 - **团队不自行扩大权限。** 规则变更要人确认；成员不能擅自增加工单范围、创建会话或直接跨团队派活。跨团队请求需按团队配置审批。
 
-完整机制见 [0.8.2 随包发布的 Superagent 指南](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5465acecb8312f5c38c2bf80fd82a9110df0879e/src/skill/references/superagent.md)。仍标为进行中的 Root teams 不作为本页成熟能力承诺。
+完整机制见 [0.8.5 随包发布的 Superagent 指南](src/skill/references/superagent.md)。跨团队与根团队协调需按版本完成显式链接、准入与相应配置。
 
 ### 与普通画布组队有什么不同？
 
@@ -133,7 +133,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 代理凭证 | `user issue`、`import`、`list`、`revoke`、`nodes` |
 | 团队控制 | `user teams`、`state`、`decisions`、`decide`、`request`、`answer`、`api` |
 | 节点运维 | `user node status`、`install`、`rollback`、`restart` |
-| 组队顾问（只读） | `user builder inventory`、`list` |
+| 组队顾问 | `user builder inventory`、`list`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
 
 终端配对 `user pair`（#939）和安装/回滚时的 profile 声明同步（#937）已在当前检出，待下一版发布。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
 
@@ -254,6 +254,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `POST /__dsh_a2a/receipt-capacity/void` | 仅登录的浏览器属主可作废占着回执保护名额的孤儿任务投递（`{task_ids, reason}`，taskId 取自状态面 `receiptCapacity.holders`）；只作废此刻仍是孤儿的投递，每条作废留审计。这一关（欠回执 + 保留投递，上限 TASK_CAP 64）不是 `deliveryCapacity`。见[路由记账](docs/protocol/route-bookkeeping-observation.md)。 |
 | `GET`/`POST /__dsh_a2a/superagent` | 未配 `superagent: false` 时：引擎状态（线程、决定、回复、带阶段的工单、绑定的画布及绑定问题），以及属主操作 `settings`（绑定 `canvas` 与 `router`） · `sync-github-allowed`（把仓库有推送权限的协作者加入 `allowed.github`，需要界面登录；`settings` 里的 `sources.github` 与 `github: { repos, intake }` 让 GitHub Issue 成为需求来源，同样需要界面登录）· `request`（工作台 Source）· `serve`（按画布 id 为其他主机的团队服务）· `stop` · `retry`。 |
 | `GET /__dsh_a2a/superagent/members` | 未配 `superagent: false` 时：轻量成员读口（可选 `?teamId=`），只返回本队成员 `{ teamId, canvas, router, members }`（每条含 `sessionId`、`name`、`role`、`loaded`，以及可选 `seatId`、`remote`、`repo`、`tip`），不带工单、报告、线程或活动，也不混入仅在 `serves.members` 中为其他宿主团队服务的本地会话；鉴权与 `GET /__dsh_a2a/superagent` 一致（控制授权及 `team.read` 属主委托）。 |
+| `GET /__dsh_a2a/superagent/diagnostics` | 仅浏览器属主可读。返回宿主活会话数、插件解析转录缓存保留文本的 UTF-8 字节估算和已提交团队历史文件大小之和。查询租约标为 `未采集`。字节估算不含宿主缓存或实际堆大小。 |
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | 未配 `superagent: false` 时：本实例各团队等属主决定的决策卡；POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` 作出决定；`files` 是为该卡团队暂存好的 `[A2A file] v1` 引用行。主机有登录时需要界面登录。 |
 | `GET`/`POST /__dsh_a2a/superagent/deliverables` | 第1步候选：GET `?teamId=` 读本队最终交付台账及未决声明冲突，需控制授权；已呈现的属主代理凭证必须验证（显式 scope 为 `team.read`），无效凭证不回落浏览器授权。POST `{ teamId?, id, score, reason?, feedback? }` 以浏览器属主或有效属主代理证明写入整数 1–5 分（需要显式 scope `deliverable.score`；未限定 scope 的旧代理凭证不能评分，以免智能体给自己的团队打分），写前留审计意图；仅控制密钥不能评分。完整最终工单号是真实编号，也接受当前唯一的显示简称；未知队伍、编号或歧义简称拒绝。成功拆分出现交付声明冲突时，仅当前路由员可通过带 `purpose=result` 和 `deliverable` 的 `superagent_reply` 提交有限整合。单成员整合须等正式结果送达后才可读取与评分；多成员整合在 R5 归属合同裁定前仍待处理。本说明仅描述候选，不代表功能已部署。 |
 | `GET /__dsh_a2a/superagent/models` | 未配 `superagent: false` 时：团队设置用的 DSH 模型目录（读不到时页面允许手填） |

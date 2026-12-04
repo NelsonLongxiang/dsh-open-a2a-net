@@ -97,6 +97,63 @@ describe('#929 user ticket stop', () => {
   })
 })
 
+describe('#929 / #965 user ticket priority', () => {
+  const id = 'ticket-965'
+  const confirmed = { ok: true, ticket_id: id, changed: true, priority: 'priority', member: 'seat-2', member_id: 'session-2222222222222222', queue: { priority: 'priority', reason: 'member-busy', member: 'seat-2' } }
+  it('defaults to priority level, sends owner delegate + control key, and prints host-confirmed result', async () => {
+    answer.body = confirmed
+    const r = await run('user', 'ticket', 'priority', id, '--team', 'ops team', '--reason', 'fast-track')
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/superagent' })
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'priority', teamId: 'ops team', ticket_id: id, priority: 'priority', reason: 'fast-track' })
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(seen[0]!.headers['x-api-key']).toBe('fixture-control-key')
+    expect(r.out).toContain('priority=priority')
+    expect(r.out).toContain('member=seat-2')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('supports --level normal, --member, --clear-member, --approval and --json', async () => {
+    answer.body = { ok: true, ticket_id: id, changed: true, priority: 'normal', member: null, member_id: null }
+    const r1 = await run('user', 'ticket', 'priority', id, '--team', 'ops', '--level', 'normal', '--clear-member', '--reason', 'demote', '--approval', 'card-42', '--json')
+    expect(r1.code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'priority', teamId: 'ops', ticket_id: id, priority: 'normal', member: null, reason: 'demote', approval: 'card-42' })
+    expect(JSON.parse(r1.out)).toEqual(answer.body)
+
+    seen = []
+    answer.body = confirmed
+    const r2 = await run('user', 'ticket', 'priority', id, '--team', '', '--member', 'seat-2', '--reason', 'take idle seat')
+    expect(r2.code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'priority', teamId: '', ticket_id: id, member: 'seat-2', reason: 'take idle seat' })
+  })
+  it.each([
+    ['missing ticket', ['--team', 'ops', '--reason', 'why']],
+    ['missing team', [id, '--reason', 'why']],
+    ['missing reason', [id, '--team', 'ops']],
+    ['empty reason', [id, '--team', 'ops', '--reason', '  ']],
+    ['invalid level', [id, '--team', 'ops', '--level', 'urgent', '--reason', 'why']],
+    ['member and clear-member', [id, '--team', 'ops', '--member', 's1', '--clear-member', '--reason', 'why']],
+    ['blank member', [id, '--team', 'ops', '--member', ' ', '--reason', 'why']],
+    ['extra positional', [id, 'extra', '--team', 'ops', '--reason', 'why']],
+  ])('%s is a usage error before any request', async (_label, args) => {
+    const r = await run('user', 'ticket', 'priority', ...args)
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it('preserves host refusals and rejects unconfirmed responses', async () => {
+    answer = { status: 403, body: { ok: false, code: 'owner-delegate-scope', error: 'outside owner scope' } }
+    const refused = await run('user', 'ticket', 'priority', id, '--team', 'ops', '--reason', 'why', '--json')
+    expect(refused.code).toBe(1)
+    expect(JSON.parse(refused.out)).toMatchObject(answer.body)
+
+    seen = []
+    answer = { status: 200, body: { ok: true, ticket_id: 'other-ticket', priority: 'priority' } }
+    const unconfirmed = await run('user', 'ticket', 'priority', id, '--team', 'ops', '--reason', 'why', '--json')
+    expect(unconfirmed.code).toBe(1)
+    expect(JSON.parse(unconfirmed.out)).toMatchObject({ ok: false, code: 'priority-unconfirmed' })
+  })
+})
+
 describe('user sessions', () => {
   it('lists with the team filter, sends the delegate and the key, and prints one line per session', async () => {
     answer.body = { ok: true, count: 2, truncated: false, sessions: [{ id: 'session-0123456789abcdef', name: '席位一', joined: true, live: true, archived: false, role: 'member', status: 'idle', queued: 2 }, { id: 'session-aaaaaaaaaaaaaaaa', name: 'x', joined: false, live: false, archived: true, role: null }] }
@@ -163,6 +220,7 @@ describe('user session prompt', () => {
   it('the help names the three commands', async () => {
     const r = await run('help')
     expect(r.out + r.err).toContain('user session prompt <id> (--steer|--queue)')
+    expect(r.out + r.err).toContain('user ticket priority --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket stop --team ID <ticket id> --reason TEXT')
   })
 })

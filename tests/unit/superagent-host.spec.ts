@@ -6,7 +6,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 // #782-era ledger (2026-11-22, contended Windows host): full-suite load exceeded the 5s default in these specs; raised ceiling only, assertions unchanged.
 vi.setConfig({ testTimeout: 25_000 })
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Engine, MemoryRepositories, ticketStage, type Candidate, type EngineOptions, type Repositories, type Trigger } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
@@ -57,12 +57,26 @@ describe('JsonRepositories', () => {
   })
   it('persists every committed unit of work and reloads it', () => {
     const path = tmp()
-    const first = scenario(new JsonRepositories(path))
+    const repo = new JsonRepositories(path)
+    expect(repo.historyFileBytes()).toBe(0)
+    const first = scenario(repo)
+    expect(repo.historyFileBytes()).toBe(statSync(path).size)
     const again = new JsonRepositories(path)
     expect(again.loadError).toBeUndefined()
     expect({ tickets: again.tickets.list(), threads: again.threads.list(), t1: again.decisions.byThread('workbench:t1') })
       .toEqual({ tickets: (first as any).tickets, threads: (first as any).threads, t1: (first as any).t1 })
     expect((JSON.parse(readFileSync(path, 'utf8')) as { v: number }).v).toBe(1)
+  })
+  it('historyFileBytes refuses directories and symlinks instead of reporting their size', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-host-bytes-'))
+    const dirRepo = new JsonRepositories(dir)
+    expect(() => dirRepo.historyFileBytes()).toThrow('team history path is not a regular file')
+    const target = join(dir, 'target.json')
+    writeFileSync(target, '{"v":1}')
+    const link = join(dir, 'link.json')
+    symlinkSync(target, link)
+    const linkRepo = new JsonRepositories(link)
+    expect(() => linkRepo.historyFileBytes()).toThrow('team history path is not a regular file')
   })
   it('rolls back a failed unit of work in memory and on disk, and only the outermost one writes', () => {
     const path = tmp()

@@ -132,10 +132,19 @@ export class TeamMcpTools {
         // still offering this exact tool. Any change refuses the call with nothing sent.
         const binding = h.executor.bindingOf(me)
         const seat = h.mcpSeatOf(me)
+        const pilot = h.settings.mcp?.find(s => s.name === server)?.marketYgl
+        const pilotRead = pilot !== undefined && tool.name === pilot.prefix + '__read'
+        const router = pilotRead && h.roleOf(me) === 'router'
         const check = (): { code: string; error: string } | undefined => {
-          // An observer is a member in every other way (design D15): roleOf answers member for both.
-          if (h.roleOf(me) !== 'member') return { code: 'not-member', error: 'team MCP tools serve only the team\'s members (the router gets none in this version)' }
+          if (this.teamOf(me) !== h) return { code: 'not-team', error: 'your session no longer belongs to this team' }
+          if (h.roleOf(me) !== (router ? 'router' : 'member')) return { code: 'not-member', error: 'this tool needs a local team member or an authorized pilot router' }
           if (h.settings.serves?.members.includes(me) === true) return { code: 'remote-member', error: 'a member serving another team host cannot call that team\'s MCP servers yet' }
+          if (router && !h.grantedTools(me).includes(name)) return { code: 'not-allowed', error: 'the router needs the owner’s grant for this market read tool' }
+          if (pilot !== undefined && !router && h.settings.blockedTools?.includes(name)) return { code: 'not-allowed', error: 'the owner blocked this market tool for members' }
+          if (pilot !== undefined && !pilotRead && h.toolRoleOf(me) !== 'member') return { code: 'not-allowed', error: 'only a running member may write through the market pilot' }
+          if (h.mcpSeatOf(me) !== seat) return { code: 'seat-changed', error: 'your seat id changed while this call waited; nothing was sent' }
+          if (!h.mcp.offered(server).some(t => mcpToolFingerprint(server, t) === fingerprint)) return { code: 'not-offered', error: `your team's ${server} server does not offer this tool as registered; its tool list may have changed` }
+          if (router) return undefined
           const now = h.executor.bindingOf(me)
           if (binding === undefined || now === undefined) return { code: 'no-ticket', error: 'you have no running ticket: a member calls the team\'s MCP servers only for the ticket it works on' }
           if (now.ticketId !== binding.ticketId || now.assignmentId !== binding.assignmentId || now.at !== binding.at) return { code: 'ticket-changed', error: 'the ticket you were running when you called this tool is no longer the one you run; nothing was sent' }
@@ -143,19 +152,15 @@ export class TeamMcpTools {
           // member is named for, nor the one a ticket's receipts show.
           const named = h.executor.memberOfTicket(binding.ticketId)?.member
           if (named !== undefined && named !== me) return { code: 'not-your-ticket', error: 'the ticket you run is now named for another member: the team MCP is not called for it' }
-          if (h.mcpSeatOf(me) !== seat) return { code: 'seat-changed', error: 'your seat id changed while this call waited; nothing was sent' }
-          // F2: the caller's own team must offer this exact tool (same server, raw name, description, parameters).
-          if (!h.mcp.offered(server).some(t => mcpToolFingerprint(server, t) === fingerprint)) return { code: 'not-offered', error: `your team's ${server} server does not offer this tool as registered; its tool list may have changed` }
           return undefined
         }
         const refused = check()
         if (refused !== undefined) return { ok: false, ...refused }
-        const ticketId = binding!.ticketId
-        const own = h.mcp.offered(server).find(t => mcpToolFingerprint(server, t) === fingerprint)!
+        const ticketId = router ? undefined : binding?.ticketId
         const toolArgs = args !== null && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : {}
         const authority = (): McpError | undefined => { const r = check(); return r === undefined ? undefined : new McpError('authority', `${r.code}: ${r.error}`) }
         try {
-          const out = await h.mcp.callTool(server, own.name, toolArgs, { by: me, ticketId, ...(seat !== undefined ? { seat } : {}), authority })
+          const out = await h.mcp.callTool(server, tool.name, toolArgs, { by: me, ...(ticketId !== undefined ? { ticketId } : {}), ...(seat !== undefined ? { seat } : {}), authority })
           return { ok: true, isError: out.isError, size: out.size, ...(out.clipped ? { clipped: true } : {}), result: out.text }
         } catch (error) {
           return error instanceof McpError ? { ok: false, code: error.code, error: error.message } : { ok: false, code: 'server', error: String(error instanceof Error ? error.message : error).slice(0, 300) }
