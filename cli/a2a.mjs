@@ -122,7 +122,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1103,6 +1103,35 @@ async function cmdUser() {
     for (const [url, row] of Object.entries(book.homes)) console.log(`${url}  ${String(row.name ?? '')}  ${row.expiresAt === null ? 'no end' : String(row.expiresAt ?? '?')}`)
     return
   }
+  if (sub === 'serve') {
+    const { listRegisteredNodes, startUserServe, USER_SERVE_USAGE } = await import('./user-serve.mjs')
+    if (words.length !== 0) usage(USER_SERVE_USAGE)
+    const rawPort = flag('--port')
+    const port = rawPort === undefined ? 0 : (/^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN)
+    if (!Number.isInteger(port) || port < 0 || port > 65535) usage(USER_SERVE_USAGE)
+    const tokenFile = flag('--token-file') ?? join(IDENTITY_DIR, 'user-serve.token')
+    const daemon = await startUserServe({
+      port,
+      tokenFile,
+      readBook: readDelegates,
+      log: line => console.error(line),
+    })
+    const count = listRegisteredNodes(readDelegates()).length
+    if (has('--json')) {
+      console.log(JSON.stringify({ ok: true, url: daemon.url, host: daemon.host, port: daemon.port, instance: daemon.instance, tokenFile: daemon.tokenFile, nodes: count }))
+    } else {
+      console.log(`[user-serve] listening on ${daemon.url} · instance ${daemon.instance} · bearer file ${daemon.tokenFile} (0600) · nodes ${String(count)}`)
+    }
+    let stopping = false
+    const shutdown = () => {
+      if (stopping) return
+      stopping = true
+      void daemon.close().then(() => process.exit(0), () => process.exit(1))
+    }
+    process.on('SIGINT', shutdown)
+    process.on('SIGTERM', shutdown)
+    await new Promise(() => {})
+  }
   if (sub === 'list') { printOut(await userCall('GET', '/__dsh_a2a/owner-delegates'), out => { for (const r of out.delegates ?? []) console.log(`${String(r.id)}  ${String(r.name)}  ${r.revokedAt !== null ? `revoked ${String(r.revokedAt)}` : r.expiresAt === null ? 'no end' : `until ${String(r.expiresAt)}`}`) }); return }
   if (sub === 'revoke') { const [id] = words; if (id === undefined) usage('usage: a2a user revoke <id>'); printOut(await userCall('POST', '/__dsh_a2a/owner-delegates', { action: 'revoke', id }), out => console.log(out.ok ? `[user] ${id} revoked` : `[user] no live delegate ${id}`)); return }
   if (sub === 'node') { await cmdUserNode(words); return }
@@ -1228,7 +1257,7 @@ async function cmdUser() {
     printOut(await userCall(method.toUpperCase(), path, body))
     return
   }
-  usage('usage: a2a user issue|import|pair|nodes|node|builder|list|revoke|teams|state|decisions|decide|request|answer|api … (see a2a help)')
+  usage('usage: a2a user issue|import|pair|nodes|serve|node|builder|list|revoke|teams|state|decisions|decide|request|answer|api … (see a2a help)')
 }
 
 async function cmdSuperagent() {
