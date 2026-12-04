@@ -467,7 +467,8 @@ export async function startUserServe(options) {
 
   const addr = server.address()
   const boundPort = typeof addr === 'object' && addr !== null ? addr.port : port
-  const url = `http://127.0.0.1:${String(boundPort)}`
+  const boundHost = typeof addr === 'object' && addr !== null ? addr.address : '127.0.0.1'
+  const url = `http://${boundHost}:${String(boundPort)}`
 
   const close = async () => {
     await new Promise((resolve) => server.close(() => resolve()))
@@ -476,5 +477,5 @@ export async function startUserServe(options) {
     } catch { /* already gone */ }
   }
 
-  return { url, port: boundPort, host: '127.0.0.1', instance, tokenFile: options.tokenFile, close }
+  return { url, port: boundPort, host: boundHost, instance, tokenFile: options.tokenFile, server, close }
 }
