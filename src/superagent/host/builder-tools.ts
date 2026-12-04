@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto'
 import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
 import { consentPayloadHash, type StructuredConsentGate } from './consent-gate.ts'
+import { ASSISTANT_PRESET } from './role-tools.ts'
 import type { StaffingChange, StaffingEntry, StaffingExecutor } from './staffing.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -61,7 +62,7 @@ export function orgInventory(input: InventoryInput): { [key: string]: JsonValue 
       const seat = t.seatOf(session)
       return {
         ...(seat !== undefined ? { seatId: seat } : {}), session, name: nameOf(session), preset: input.presetOf(session) ?? null,
-        kind: s.observers.includes(session) ? 'observer' : 'member',
+        kind: s.observers.includes(session) ? 'observer' : input.presetOf(session) === ASSISTANT_PRESET ? 'assistant' : 'member',
         ...(typeof profile?.role === 'string' ? { role: profile.role } : {}),
         rules: rulesOf(profile?.rules), revision: t.revisions[`member:${session}`] ?? 0,
         ...(typeof s.repos[session] === 'string' ? { repo: s.repos[session]! } : {}),

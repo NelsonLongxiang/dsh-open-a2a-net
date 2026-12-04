@@ -16,6 +16,7 @@ export const PRESET_PROMPT_PARTS = Object.freeze({
   member: ['member', 'team-transport'],
   'member-work': ['member', 'member-work', 'team-transport'],
   observer: ['observer', 'team-transport'],
+  'personal-assistant': ['personal-assistant'],
 })
 
 /** Render one role's model-facing text without deployment paths or runtime file reads. */

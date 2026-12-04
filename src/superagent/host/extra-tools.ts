@@ -218,6 +218,7 @@ export function buildMemberToolsView(
   sessionToolsOf: ((sessionId: string) => readonly string[] | undefined) | undefined,
   sessionLoadedOf: ((sessionId: string) => boolean) | undefined,
   memberNameOf: (sessionId: string) => string | undefined,
+  isAssistant?: (sessionId: string) => boolean,
 ): MemberToolsView[] {
   const regSet = new Set(registered)
   const teamMcpServers = (settings.mcp ?? []).map(s => s.name)
@@ -230,12 +231,12 @@ export function buildMemberToolsView(
     entries.push({ session: settings.router, role: 'router' })
   }
   for (const id of settings.members) {
-    if (id.includes('@') || seenSessions.has(id)) continue
+    if (id.includes('@') || seenSessions.has(id) || isAssistant?.(id) === true) continue
     seenSessions.add(id)
     entries.push({ session: id, role: settings.observers.includes(id) ? 'observer' : 'member' })
   }
   return entries.map(({ session, role }) => {
-    const cls = grantClass(role as Role)
+    const cls = grantClass(role)
     const configured = settings.extraTools?.[cls] ?? []
     const visible = sessionToolsOf?.(session)
     const loaded = visible !== undefined || sessionLoadedOf?.(session) === true
