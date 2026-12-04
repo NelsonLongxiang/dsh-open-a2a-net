@@ -287,8 +287,8 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const out = sa.releaseDeliveredSlot({
                 operationId: fields.operation_id,
                 ticketId: fields.ticket_id,
-                ...(Object.hasOwn(fields, 'assignment_id') ? { assignmentId: fields.assignment_id } : {}),
-                ...(Object.hasOwn(fields, 'run') ? { run: fields.run } : {}),
+                assignmentId: fields.assignment_id,
+                run: fields.run,
                 reason: fields.reason,
                 actor,
                 ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
@@ -316,7 +316,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const out = sa.supersedeTicket({
                 operationId: fields.operation_id,
                 oldTicketId: fields.old_ticket_id,
-                ...(Object.hasOwn(fields, 'old_run') ? { oldRun: fields.old_run } : {}),
+                oldRun: fields.old_run,
                 newTicketId: fields.new_ticket_id,
                 sharedRef: fields.shared_ref,
                 reason: fields.reason,
@@ -325,7 +325,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 ...(Object.hasOwn(fields, 'member') ? { member: fields.member } : {}),
                 ...(Object.hasOwn(fields, 'priority') ? { priority: fields.priority } : {}),
               })
-              if (out.ok === true && out.superseded === true) sa.pass()
+              if (out.ok === true && out.reconciled === true) sa.pass()
               send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
@@ -383,7 +383,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       return refused
     }
     signedFace('/a2a/superagent-member', (body, claim) => {
-      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text))
+      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run))
       const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)

@@ -151,11 +151,14 @@ export interface SlotReleaseRecord {
   readonly id: string
   readonly operationId: string
   readonly kind: 'delivery-release' | 'supersede'
+  readonly status: 'committed-pending-reconcile' | 'completed'
   readonly ticketId: string
   readonly assignmentId: string
   readonly run: string
   readonly member: string
   readonly at: string
+  readonly reconciledAt?: string
+  readonly reconcileError?: string
   readonly actor: string
   readonly reason: string
   readonly approval?: string
@@ -166,6 +169,23 @@ export interface SlotReleaseRecord {
     readonly member?: string
     readonly priority?: TicketPriority
   }
+}
+
+/** #965 T08 Rule A: host-persisted formal report/PR delivery witness bound to a specific (ticket, assignment, run). */
+export interface RunDeliveryWitness {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly run: string
+  readonly member: string
+  readonly reportAt: string
+  readonly reportState: string
+  readonly summary: string
+  readonly pullId?: string
+  readonly head?: string
+  readonly base?: string
+  readonly tree?: string
+  readonly verdict?: string
+  readonly cleanup?: boolean
 }
 
 /** #965 T08: run generation consumed by delivery release or supersede; late callbacks for it are reconciled-only. */
@@ -192,20 +212,13 @@ export interface MemberSlotProjection {
 export interface ReleaseDeliveredSlotInput {
   readonly operationId: string
   readonly ticketId: string
-  readonly assignmentId?: string
-  readonly run?: string
+  readonly assignmentId: string
+  readonly run: string
   readonly reason: string
   readonly actor: string
   readonly approval?: string
   readonly at: string
-  readonly evidence: Partial<{
-    readonly pr: unknown
-    readonly head: unknown
-    readonly base: unknown
-    readonly tree: unknown
-    readonly verdict: unknown
-    readonly cleanup: unknown
-  }>
+  readonly evidence: DeliveryEvidence
 }
 
 /** #965 T08 Rule A: result of an atomic delivery-release attempt. */
@@ -217,7 +230,7 @@ export type ReleaseDeliveredSlotResult =
 export interface SupersedeBindingInput {
   readonly operationId: string
   readonly oldTicketId: string
-  readonly oldRun?: string
+  readonly oldRun: string
   readonly newTicketId: string
   readonly sharedRef: string
   readonly reason: string
@@ -228,18 +241,7 @@ export interface SupersedeBindingInput {
   readonly at: string
 }
 
-/** #965 T08 Rule B: opaque rollback snapshot if the host-side store commit fails after executor persistence. */
-export interface SupersedeRollbackSnapshot {
-  readonly bindings: Binding[]
-  readonly parked: Binding[]
-  readonly consumedRuns: Record<string, ConsumedRun>
-  readonly slotReleases: SlotReleaseRecord[]
-  readonly ticketPriorities: Record<string, TicketPriorityState>
-  readonly ticketMembers: Record<string, { member: string; named: boolean }>
-  readonly schedulingAudit: SchedulingAuditEntry[]
-}
-
-/** #965 T08 Rule B: result of an atomic executor-side supersede commit. */
+/** #965 T08 Rule B: result of the single authoritative durable supersede commit (`committed-pending-reconcile`). */
 export type SupersedeBindingResult =
   | {
     readonly ok: true
@@ -247,7 +249,6 @@ export type SupersedeBindingResult =
     readonly idempotent: boolean
     readonly releasedSlot: boolean
     readonly record: SlotReleaseRecord
-    readonly snapshot?: SupersedeRollbackSnapshot
     readonly audit?: SchedulingAuditEntry
   }
   | { readonly ok: false; readonly code: string; readonly error: string }
@@ -326,6 +327,8 @@ export class MemberExecutor implements Executor {
   private slotReleases: SlotReleaseRecord[]
   /** #965 T08: consumed run generations (delivery-released or superseded) for stale-callback & replay isolation. */
   private consumedRuns: Record<string, ConsumedRun>
+  /** #965 T08: host-persisted formal report/PR delivery witnesses keyed by run id. */
+  private runDeliveries: Record<string, RunDeliveryWitness>
   /** #965: consecutive `priority` launches while a `normal` ticket was waiting; bounds priority burst to PRIORITY_QUOTA. */
   private priorityStreak: number
   /**
@@ -384,6 +387,7 @@ export class MemberExecutor implements Executor {
     this.schedulingAudit = stored.schedulingAudit ?? []
     this.slotReleases = stored.slotReleases ?? []
     this.consumedRuns = stored.consumedRuns ?? {}
+    this.runDeliveries = stored.runDeliveries ?? {}
     for (const rec of this.slotReleases) {
       this.consumedRuns[rec.run] ??= { kind: rec.kind, ticketId: rec.ticketId, assignmentId: rec.assignmentId, member: rec.member, operationId: rec.operationId, at: rec.at }
     }
@@ -425,10 +429,10 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; consumedRuns?: Record<string, ConsumedRun>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; consumedRuns?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -445,15 +449,20 @@ export class MemberExecutor implements Executor {
         })
         : []
       const slotReleases = Array.isArray(raw.slotReleases)
-        ? raw.slotReleases.filter((row): row is SlotReleaseRecord => {
-          const v = row as Partial<SlotReleaseRecord> | null | undefined
-          return v !== null && typeof v === 'object'
-            && typeof v.id === 'string' && typeof v.operationId === 'string'
-            && (v.kind === 'delivery-release' || v.kind === 'supersede')
-            && typeof v.ticketId === 'string' && typeof v.assignmentId === 'string'
-            && typeof v.run === 'string' && typeof v.member === 'string'
-            && typeof v.at === 'string' && typeof v.actor === 'string' && typeof v.reason === 'string'
-        })
+        ? raw.slotReleases
+          .filter((row): row is SlotReleaseRecord => {
+            const v = row as Partial<SlotReleaseRecord> | null | undefined
+            return v !== null && typeof v === 'object'
+              && typeof v.id === 'string' && typeof v.operationId === 'string'
+              && (v.kind === 'delivery-release' || v.kind === 'supersede')
+              && typeof v.ticketId === 'string' && typeof v.assignmentId === 'string'
+              && typeof v.run === 'string' && typeof v.member === 'string'
+              && typeof v.at === 'string' && typeof v.actor === 'string' && typeof v.reason === 'string'
+          })
+          .map(row => ({
+            ...row,
+            status: row.status === 'committed-pending-reconcile' ? 'committed-pending-reconcile' as const : 'completed' as const,
+          }))
         : []
       const consumedRuns = Object.fromEntries(
         Object.entries(raw.consumedRuns && typeof raw.consumedRuns === 'object' && !Array.isArray(raw.consumedRuns) ? raw.consumedRuns : {}).filter((entry): entry is [string, ConsumedRun] => {
@@ -464,11 +473,20 @@ export class MemberExecutor implements Executor {
             && typeof v.member === 'string' && typeof v.operationId === 'string' && typeof v.at === 'string'
         }),
       )
+      const runDeliveries = Object.fromEntries(
+        Object.entries(raw.runDeliveries && typeof raw.runDeliveries === 'object' && !Array.isArray(raw.runDeliveries) ? raw.runDeliveries : {}).filter((entry): entry is [string, RunDeliveryWitness] => {
+          const v = entry[1] as Partial<RunDeliveryWitness> | null | undefined
+          return v !== null && typeof v === 'object'
+            && typeof v.ticketId === 'string' && typeof v.assignmentId === 'string'
+            && typeof v.run === 'string' && typeof v.member === 'string'
+            && typeof v.reportAt === 'string' && typeof v.reportState === 'string' && typeof v.summary === 'string'
+        }),
+      )
       const priorityStreak = typeof raw.priorityStreak === 'number' && Number.isInteger(raw.priorityStreak) && raw.priorityStreak >= 0 ? raw.priorityStreak : 0
       return {
         workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos,
         ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}),
-        ticketPriorities, schedulingAudit, slotReleases, consumedRuns, priorityStreak, lastMembers,
+        ticketPriorities, schedulingAudit, slotReleases, consumedRuns, runDeliveries, priorityStreak, lastMembers,
         ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}),
         ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}),
       }
@@ -487,12 +505,16 @@ export class MemberExecutor implements Executor {
     if (consumedEntries.length > CONSUMED_RUNS_CAP) {
       this.consumedRuns = Object.fromEntries(consumedEntries.slice(-CONSUMED_RUNS_CAP))
     }
+    const deliveryEntries = Object.entries(this.runDeliveries)
+    if (deliveryEntries.length > CONSUMED_RUNS_CAP) {
+      this.runDeliveries = Object.fromEntries(deliveryEntries.slice(-CONSUMED_RUNS_CAP))
+    }
     this.prepared = Object.fromEntries(Object.entries(this.prepared).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended })) as Record<string, true>
     this.lastMembers = Object.fromEntries(Object.entries(this.lastMembers).filter(([id]) => this.d.ticket(id) !== undefined).slice(-LAST_MEMBERS_CAP))
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, consumedRuns: this.consumedRuns, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -663,6 +685,39 @@ export class MemberExecutor implements Executor {
     return this.slotReleases.find(r => r.operationId === operationId)
   }
 
+  /** #965 T08 Rule A: persist host-verified formal report/PR delivery witness for a specific run generation. */
+  recordRunDeliveryWitness(witness: RunDeliveryWitness): void {
+    this.runDeliveries[witness.run] = { ...witness }
+    try { this.save() } catch (error) { this.d.logger.warn('superagent: delivery witness for %s not saved: %s', witness.run, String(error)) }
+  }
+
+  /** #965 T08 Rule A: look up host-persisted formal delivery witness for a run generation. */
+  runDeliveryWitnessOf(run: string): RunDeliveryWitness | undefined {
+    return this.runDeliveries[run]
+  }
+
+  /** #965 T08 Rule B: all committed supersede records awaiting ticket-store alignment. */
+  pendingSupersedes(): readonly SlotReleaseRecord[] {
+    return this.slotReleases.filter(r => r.kind === 'supersede' && r.status === 'committed-pending-reconcile')
+  }
+
+  /** #965 T08 Rule B: true while any authoritative supersede commit has not finished converging to `completed`. */
+  hasPendingReconcile(): boolean {
+    return this.pendingSupersedes().length > 0
+  }
+
+  /**
+   * #965 T08 Rule A/B: once a member or ticket has had a run generation consumed by T08, un-attributed (`run === undefined`)
+   * reports or turn callbacks cannot safely disambiguate old vs. new generation and must reconcile-only.
+   */
+  requiresRunAttribution(member: string, ticketId?: string): boolean {
+    for (const c of Object.values(this.consumedRuns)) {
+      if (c.member === member) return true
+      if (ticketId !== undefined && c.ticketId === ticketId) return true
+    }
+    return false
+  }
+
   /**
    * #965 T08: separate projection of active execution-slot occupancy vs. open parked business tickets for one member,
    * preserving backward-compatible `loadOf()` semantics for roster reporting.
@@ -712,60 +767,48 @@ export class MemberExecutor implements Executor {
   /**
    * #965 T08 Rule A: atomically release an active execution slot after verifiable formal technical delivery,
    * parking the assignment so business/PR/approval state stays open while the freed slot dispatches the next queued ticket.
+   * Caller MUST name exact `assignmentId` and `run`.
    */
   releaseDeliveredSlot(input: ReleaseDeliveredSlotInput): ReleaseDeliveredSlotResult {
     const opId = input.operationId.trim()
     if (opId === '') return { ok: false, code: 'operation-id', error: 'operationId is required for idempotent delivery slot release' }
+    if (input.assignmentId.trim() === '') return { ok: false, code: 'assignment-required', error: 'assignmentId is required to bind delivery release to the exact assignment' }
+    if (input.run.trim() === '') return { ok: false, code: 'run-required', error: 'run is required to bind delivery release to the exact execution generation' }
     const existing = this.slotReleaseByOperation(opId)
     if (existing !== undefined) {
-      if (existing.kind === 'delivery-release' && existing.ticketId === input.ticketId && (input.run === undefined || existing.run === input.run) && (input.assignmentId === undefined || existing.assignmentId === input.assignmentId)) {
+      if (existing.kind === 'delivery-release' && existing.ticketId === input.ticketId && existing.run === input.run && existing.assignmentId === input.assignmentId) {
         return { ok: true, released: false, idempotent: true, record: existing }
       }
       return { ok: false, code: 'operation-conflict', error: `operationId ${opId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
     }
-    const missing: string[] = []
-    const pr = typeof input.evidence?.pr === 'string' ? input.evidence.pr.trim() : ''
-    const head = typeof input.evidence?.head === 'string' ? input.evidence.head.trim() : ''
-    const base = typeof input.evidence?.base === 'string' ? input.evidence.base.trim() : ''
-    const tree = typeof input.evidence?.tree === 'string' ? input.evidence.tree.trim() : ''
-    const verdict = typeof input.evidence?.verdict === 'string' ? input.evidence.verdict.trim() : ''
-    const cleanup = input.evidence?.cleanup === true
-    if (pr === '') missing.push('pr')
-    if (head === '') missing.push('head')
-    if (base === '') missing.push('base')
-    if (tree === '') missing.push('tree')
-    if (verdict === '') missing.push('verdict')
-    if (!cleanup) missing.push('cleanup')
-    if (missing.length > 0) {
-      return { ok: false, code: 'incomplete-evidence', missing, error: `verifiable delivery evidence is incomplete (missing: ${missing.join(', ')}); execution slot not released` }
-    }
-    if (input.run !== undefined && this.consumedRuns[input.run] !== undefined) {
+    if (this.consumedRuns[input.run] !== undefined) {
       return { ok: false, code: 'run-already-consumed', error: `run ${input.run} was already consumed (${this.consumedRuns[input.run]!.kind}); cannot release slot twice` }
     }
     const ticket = this.d.ticket(input.ticketId)
     if (ticket === undefined || ticket.ended !== undefined) {
       return { ok: false, code: 'ticket-not-open', error: `ticket ${input.ticketId} is unknown or already ended` }
     }
-    const binding = this.bindings.find(b => b.ticketId === input.ticketId && (input.assignmentId === undefined || b.assignmentId === input.assignmentId))
+    const binding = this.bindings.find(b => b.ticketId === input.ticketId && b.assignmentId === input.assignmentId)
     if (binding === undefined) {
-      const parked = this.parked.find(b => b.ticketId === input.ticketId && (input.assignmentId === undefined || b.assignmentId === input.assignmentId))
+      const parked = this.parked.find(b => b.ticketId === input.ticketId && b.assignmentId === input.assignmentId)
       if (parked !== undefined && this.consumedRuns[runOf(parked)] !== undefined) {
         return { ok: false, code: 'run-already-consumed', error: `run ${runOf(parked)} of ticket ${input.ticketId} was already consumed` }
       }
-      return { ok: false, code: 'not-running', error: `ticket ${input.ticketId} does not hold an active execution slot` }
+      return { ok: false, code: 'not-running', error: `ticket ${input.ticketId} assignment ${input.assignmentId} does not hold an active execution slot` }
     }
     const liveRun = runOf(binding)
     if (this.consumedRuns[liveRun] !== undefined) {
       return { ok: false, code: 'run-already-consumed', error: `run ${liveRun} of ticket ${input.ticketId} was already consumed` }
     }
-    if (input.run !== undefined && input.run !== liveRun) {
+    if (input.run !== liveRun) {
       return { ok: false, code: 'stale-run', error: `expected run ${input.run} does not match active run ${liveRun} of ticket ${input.ticketId}` }
     }
     if (binding.card !== undefined) {
       return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight or awaiting reconciliation; slot cannot be released' }
     }
-    if (this.delivering.has(binding.assignmentId) || ticket.undelivered.length > 0) {
-      return { ok: false, code: 'inputs-in-flight', error: 'undelivered or in-flight inputs exist for this ticket; slot cannot be released' }
+    const unreadTriggers = ticket.inputs.some(i => i.kind === 'trigger' && !i.readAt && i.deliveredTo === binding.assignmentId)
+    if (this.delivering.has(binding.assignmentId) || ticket.undelivered.length > 0 || unreadTriggers) {
+      return { ok: false, code: 'inputs-in-flight', error: 'undelivered, unread, or in-flight inputs exist for this ticket; slot cannot be released' }
     }
     if (this.background.has(binding.member)) {
       return { ok: false, code: 'background-jobs-active', error: `member ${binding.member} still has background jobs running; slot cannot be released` }
@@ -777,15 +820,17 @@ export class MemberExecutor implements Executor {
       id: `rel-${randomBytes(6).toString('hex')}`,
       operationId: opId,
       kind: 'delivery-release',
+      status: 'completed',
       ticketId: binding.ticketId,
       assignmentId: binding.assignmentId,
       run: liveRun,
       member: binding.member,
       at: input.at,
+      reconciledAt: input.at,
       actor: input.actor,
       reason: input.reason,
       ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
-      evidence: { pr, head, base, tree, verdict, cleanup: true },
+      evidence: input.evidence,
     }
     const prevBindings = [...this.bindings]
     const prevParked = [...this.parked]
@@ -813,13 +858,15 @@ export class MemberExecutor implements Executor {
   }
 
   /**
-   * #965 T08 Rule B: atomically retire an old ticket's live binding (consuming its run generation once) and apply
-   * replacement scheduling metadata for the new ticket in a single durable `executor.json` write.
-   * Caller must invoke `launch()` after committing host-side ticket state, or `rollbackSupersede(snapshot)` on failure.
+   * #965 T08 Rule B: single authoritative durable commit point for authorized supersede.
+   * Pre-commit failures leave all state untouched; once `save()` succeeds, the record persists with
+   * `status: 'committed-pending-reconcile'`, blocking all scheduling until host-side ticket alignment converges via
+   * `markSupersedeCompleted()`.
    */
   applySupersede(input: SupersedeBindingInput): SupersedeBindingResult {
     const opId = input.operationId.trim()
     if (opId === '') return { ok: false, code: 'operation-id', error: 'operationId is required for idempotent supersede' }
+    if (input.oldRun.trim() === '') return { ok: false, code: 'old-run-required', error: 'oldRun is required to bind supersede to the exact execution generation' }
     const existing = this.slotReleaseByOperation(opId)
     if (existing !== undefined) {
       if (
@@ -827,13 +874,13 @@ export class MemberExecutor implements Executor {
         && existing.ticketId === input.oldTicketId
         && existing.supersededBy?.ticketId === input.newTicketId
         && existing.supersededBy?.sharedRef === input.sharedRef
-        && (input.oldRun === undefined || existing.run === input.oldRun)
+        && existing.run === input.oldRun
       ) {
         return { ok: true, superseded: false, idempotent: true, releasedSlot: false, record: existing }
       }
       return { ok: false, code: 'operation-conflict', error: `operationId ${opId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
     }
-    if (input.oldRun !== undefined && this.consumedRuns[input.oldRun]?.kind === 'supersede') {
+    if (this.consumedRuns[input.oldRun]?.kind === 'supersede') {
       return { ok: false, code: 'run-already-consumed', error: `run ${input.oldRun} was already consumed (supersede)` }
     }
     const oldTicket = this.d.ticket(input.oldTicketId)
@@ -847,10 +894,10 @@ export class MemberExecutor implements Executor {
       return { ok: false, code: 'old-ticket-not-bound', error: `old ticket ${input.oldTicketId} has no active or parked binding to supersede` }
     }
     const liveRun = runOf(oldBinding)
-    if (this.consumedRuns[liveRun] !== undefined && this.consumedRuns[liveRun]!.kind === 'supersede') {
+    if (this.consumedRuns[liveRun]?.kind === 'supersede') {
       return { ok: false, code: 'run-already-consumed', error: `run ${liveRun} of old ticket ${input.oldTicketId} was already superseded` }
     }
-    if (input.oldRun !== undefined && input.oldRun !== liveRun) {
+    if (input.oldRun !== liveRun) {
       return { ok: false, code: 'stale-run', error: `expected oldRun ${input.oldRun} does not match live run ${liveRun} of old ticket ${input.oldTicketId}` }
     }
     if (oldBinding.card !== undefined) {
@@ -867,15 +914,14 @@ export class MemberExecutor implements Executor {
         return { ok: false, code: 'turn-resuming', error: `old ticket ${input.oldTicketId} is resuming after a transient failure` }
       }
     }
-    const snapshot: SupersedeRollbackSnapshot = {
-      bindings: [...this.bindings],
-      parked: [...this.parked],
-      consumedRuns: { ...this.consumedRuns },
-      slotReleases: [...this.slotReleases],
-      ticketPriorities: Object.fromEntries(Object.entries(this.ticketPriorities).map(([k, v]) => [k, { ...v }])),
-      ticketMembers: Object.fromEntries(Object.entries(this.ticketMembers).map(([k, v]) => [k, { ...v }])),
-      schedulingAudit: [...this.schedulingAudit],
-    }
+    const prevBindings = [...this.bindings]
+    const prevParked = [...this.parked]
+    const prevConsumed = { ...this.consumedRuns }
+    const prevReleases = [...this.slotReleases]
+    const prevPriorities = Object.fromEntries(Object.entries(this.ticketPriorities).map(([k, v]) => [k, { ...v }]))
+    const prevMembers = Object.fromEntries(Object.entries(this.ticketMembers).map(([k, v]) => [k, { ...v }]))
+    const prevAudit = [...this.schedulingAudit]
+
     const wasActive = activeBinding !== undefined
     if (wasActive) this.bindings = this.bindings.filter(b => b !== activeBinding)
     else this.parked = this.parked.filter(b => b !== parkedBinding)
@@ -891,6 +937,7 @@ export class MemberExecutor implements Executor {
       id: `sup-${randomBytes(6).toString('hex')}`,
       operationId: opId,
       kind: 'supersede',
+      status: 'committed-pending-reconcile',
       ticketId: oldBinding.ticketId,
       assignmentId: oldBinding.assignmentId,
       run: liveRun,
@@ -945,28 +992,51 @@ export class MemberExecutor implements Executor {
     try {
       this.save()
     } catch (error) {
-      this.restoreSupersedeSnapshot(snapshot)
+      this.bindings = prevBindings
+      this.parked = prevParked
+      this.consumedRuns = prevConsumed
+      this.slotReleases = prevReleases
+      this.ticketPriorities = prevPriorities
+      this.ticketMembers = prevMembers
+      this.schedulingAudit = prevAudit
       return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
     }
     this.deferredIdle.delete(oldBinding.assignmentId)
     this.retries.delete(oldBinding.assignmentId)
-    return { ok: true, superseded: true, idempotent: false, releasedSlot: wasActive, record, snapshot, ...(audit !== undefined ? { audit } : {}) }
+    return { ok: true, superseded: true, idempotent: false, releasedSlot: wasActive, record, ...(audit !== undefined ? { audit } : {}) }
   }
 
-  /** #965 T08 Rule B: restore executor state if host-side store commit fails after `applySupersede`. */
-  rollbackSupersede(snapshot: SupersedeRollbackSnapshot): void {
-    this.restoreSupersedeSnapshot(snapshot)
-    try { this.save() } catch (error) { this.d.logger.warn('superagent: supersede rollback save failed: %s', String(error)) }
+  /**
+   * #965 T08 Rule B: transition a committed supersede record from `committed-pending-reconcile` to `completed` once
+   * ticket-store alignment has persisted. Fails closed on save error so scheduling remains blocked until durable.
+   */
+  markSupersedeCompleted(operationId: string, at: string): { readonly ok: true; readonly record: SlotReleaseRecord } | { readonly ok: false; readonly error: string } {
+    const idx = this.slotReleases.findIndex(r => r.operationId === operationId && r.kind === 'supersede')
+    if (idx < 0) return { ok: false, error: `no supersede record for operationId ${operationId}` }
+    const prev = this.slotReleases[idx]!
+    if (prev.status === 'completed') return { ok: true, record: prev }
+    const { reconcileError: _dropped, ...rest } = prev
+    const next: SlotReleaseRecord = { ...rest, status: 'completed', reconciledAt: at }
+    this.slotReleases[idx] = next
+    try {
+      this.save()
+    } catch (error) {
+      this.slotReleases[idx] = prev
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+    return { ok: true, record: next }
   }
 
-  private restoreSupersedeSnapshot(snapshot: SupersedeRollbackSnapshot): void {
-    this.bindings = snapshot.bindings
-    this.parked = snapshot.parked
-    this.consumedRuns = snapshot.consumedRuns
-    this.slotReleases = snapshot.slotReleases
-    this.ticketPriorities = snapshot.ticketPriorities
-    this.ticketMembers = snapshot.ticketMembers
-    this.schedulingAudit = snapshot.schedulingAudit
+  /** #965 T08 Rule B: record latest alignment failure while keeping `status: 'committed-pending-reconcile'` and scheduling blocked. */
+  recordSupersedeReconcileError(operationId: string, error: string): SlotReleaseRecord | undefined {
+    const idx = this.slotReleases.findIndex(r => r.operationId === operationId && r.kind === 'supersede')
+    if (idx < 0) return undefined
+    const prev = this.slotReleases[idx]!
+    if (prev.status === 'completed') return prev
+    const next: SlotReleaseRecord = { ...prev, reconcileError: error }
+    this.slotReleases[idx] = next
+    try { this.save() } catch { /* in-memory diagnostic still blocks scheduling; persisted record remains committed-pending-reconcile */ }
+    return next
   }
 
   /**
@@ -1009,7 +1079,8 @@ export class MemberExecutor implements Executor {
         const refused = this.refused.get(assignmentId)
         return refused === undefined ? q : { ...base, reason: 'delivery-refused', member: refused.member, refusedAt: refused.at, ...(q.repo !== undefined ? { repo: q.repo } : {}) }
       }
-      // Paused, nothing launches: the team page says so already, and it is no stalled launch.
+      // Paused or awaiting supersede reconciliation, nothing launches.
+      if (this.hasPendingReconcile()) return { ...base, reason: 'reconcile-blocked' }
       if (this.d.paused?.() === true) return { ...base, reason: 'paused' }
       if (cap > 0 && this.bindings.length >= cap) return { ...base, reason: 'at-cap' }
       // Ticket 877ca64f: the same exclusion free() applies, so a ticket nobody may take says so instead of "launching".
@@ -1088,7 +1159,7 @@ export class MemberExecutor implements Executor {
 
   /** Launch waiting Assignments on free members, oldest first, while both exist. */
   launch(): void {
-    if (this.closed || this.d.paused?.() === true || this.d.ready?.() === false) return
+    if (this.closed || this.d.paused?.() === true || this.d.ready?.() === false || this.hasPendingReconcile()) return
     if (this.launching) { this.launchAgain = true; return }
     this.launching = true
     void this.launchLoop().catch(error => { this.d.logger.warn('superagent: launch failed: %s', String(error)) }).finally(() => {
@@ -1105,7 +1176,7 @@ export class MemberExecutor implements Executor {
     if (now - this.lastRetry < RETRY_MS) return
     this.lastRetry = now
     // A member whose background work ran past the limit is settled as upstream does; what it says next still counts.
-    for (const [member, since] of [...this.background]) if (now - since >= BACKGROUND_LIMIT_MS) { this.background.delete(member); this.memberIdle(member, { quiet: true, text: 'Background jobs still ran 30 minutes after the turn ended.' }) }
+    for (const [member, since] of [...this.background]) if (now - since >= BACKGROUND_LIMIT_MS) { this.background.delete(member); const b = this.bindingOf(member); this.memberIdle(member, { quiet: true, text: 'Background jobs still ran 30 minutes after the turn ended.' }, b !== undefined ? runOf(b) : undefined) }
     this.launch()
   }
 
@@ -1386,9 +1457,11 @@ export class MemberExecutor implements Executor {
   /** The member's session took a message into its history: the Inputs delivered to its assignment so far count as read. */
   memberRead(member: string, expectedRun?: string): void {
     if (this.closed) return
+    const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
-      const active = this.bindingOf(member)
       if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+    } else if (this.requiresRunAttribution(member, active?.ticketId)) {
+      return
     }
     // A new claim means a new turn: an idle set aside before it no longer describes the member's state (#742).
     this.dropDeferredIdle(member)
@@ -1417,9 +1490,11 @@ export class MemberExecutor implements Executor {
   /** The member's turn ended: Inputs delivered to it before now count as read, and the engine hears the turn end. */
   memberIdle(member: string, turn: MemberTurn = { quiet: true, text: '' }, expectedRun?: string): void {
     if (this.closed) return
+    const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
-      const active = this.bindingOf(member)
       if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+    } else if (this.requiresRunAttribution(member, active?.ticketId)) {
+      return
     }
     this.stoppedOn.delete(member)
     if (this.stopping.delete(member)) queueMicrotask(() => this.launch())
@@ -1474,11 +1549,13 @@ export class MemberExecutor implements Executor {
   /** The member's turn failed: a passing failure goes on after a backoff (upstream, three times); any other fails the ticket for a person. */
   memberError(member: string, error: unknown, expectedRun?: string): void {
     if (this.closed) return
+    const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
-      const active = this.bindingOf(member)
       if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+    } else if (this.requiresRunAttribution(member, active?.ticketId)) {
+      return
     }
-    const binding = this.bindingOf(member)
+    const binding = active
     if (binding === undefined) return
     if (binding.card !== undefined) { this.holdUnknownCard(binding); return }
     const { ticketId, assignmentId } = binding
@@ -1496,7 +1573,7 @@ export class MemberExecutor implements Executor {
     }
     this.retries.delete(assignmentId)
     try { this.d.reportFor(ticketId, member, 'failed', `The member's turn failed: ${String(error).slice(0, 500)}`) } catch (failure) { this.d.logger.warn('superagent: failure of %s not recorded: %s', ticketId, String(failure)); return }
-    this.memberIdle(member, { quiet: true, text: '' })
+    this.memberIdle(member, { quiet: true, text: '' }, runOf(binding))
   }
 
   /** Stop this instance's pending card completions from mutating state after the host has stopped. */
@@ -1541,7 +1618,7 @@ export class MemberExecutor implements Executor {
       if (after === undefined || after.ended || current === undefined || current.state === 'ended') this.bindings = this.bindings.filter(b => b !== binding)
     }
     this.save()
-    queueMicrotask(() => this.launch())
+    if (!this.hasPendingReconcile()) queueMicrotask(() => this.launch())
   }
 }
 
@@ -1560,7 +1637,7 @@ export interface QueuedAssignment {
   readonly priorityAt?: string
   readonly priorityApproval?: string
   /** `all-excluded` (ticket 877ca64f): every member who could take it is one the owner took this work off; `member` names one. */
-  readonly reason: 'launching' | 'paused' | 'delivery-refused' | 'member-busy' | 'member-absent' | 'no-repo-member' | 'repo-busy' | 'all-busy' | 'at-cap' | 'all-excluded'
+  readonly reason: 'launching' | 'paused' | 'reconcile-blocked' | 'delivery-refused' | 'member-busy' | 'member-absent' | 'no-repo-member' | 'repo-busy' | 'all-busy' | 'at-cap' | 'all-excluded'
   readonly member?: string
   readonly repo?: string
   /** For `delivery-refused`: when the last delivery was refused. */

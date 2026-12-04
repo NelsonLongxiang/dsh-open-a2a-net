@@ -515,26 +515,13 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
-    // #965 T08 Rule B recovery: finish stopping any old ticket whose supersede record durably committed before a crash.
-    for (const rec of this.executor.slotReleaseRecords()) {
-      if (rec.kind !== 'supersede' || rec.supersededBy === undefined) continue
-      const oldTicket = this.store.tickets.get(rec.ticketId)
-      if (oldTicket !== undefined && oldTicket.ended === undefined) {
-        try {
-          this.store.atomic(() => {
-            const live = this.store.tickets.get(rec.ticketId)
-            if (live === undefined || live.ended !== undefined) return
-            this.noteAs(rec.ticketId, `Superseded by ticket ${rec.supersededBy!.ticketId} (${rec.supersededBy!.sharedRef}): ${rec.reason}`, 'host')
-            this.engine.stopTicket(rec.ticketId, `superseded by ${rec.supersededBy!.ticketId} (${rec.supersededBy!.sharedRef}): ${rec.reason}`)
-          })
-        } catch (error) {
-          this.d.logger.warn('superagent: supersede recovery for %s failed: %s', rec.ticketId, String(error))
-        }
+    // #965 T08 Rule B recovery: align any committed supersede records before allowing any ticket scheduling.
+    this.reconcilePendingSupersedes()
+    if (!this.executor.hasPendingReconcile()) {
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
       }
-    }
-    for (const ticket of this.store.tickets.open()) {
-      const latest = ticket.assignments.at(-1)
-      if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
@@ -639,13 +626,16 @@ export class SuperagentHost {
     return { ...turn, text, person: this.d.personMessage?.(sessionId) !== undefined }
   }
 
+  /** #965 T08: latest run id received for each local session serving a remote team host. */
+  private readonly servedRuns = new Map<string, string>()
+
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
-  memberIdle(sessionId: string): void { this.memberEvent(sessionId, 'idle') }
+  memberIdle(sessionId: string, run?: string): void { this.memberEvent(sessionId, 'idle', run) }
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
-  memberFailed(sessionId: string, error: unknown): void {
-    if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error); return }
+  memberFailed(sessionId: string, error: unknown, run?: string): void {
+    if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error, run); return }
     // The router's failed turn judged nothing: requests wait for it, and only the team's health says why.
     if (sessionId === this.settingsValue.router) {
       this.routerFailure = { at: this.now(), error: clip(String((error as { message?: unknown } | undefined)?.message ?? error), 300) }
@@ -654,7 +644,8 @@ export class SuperagentHost {
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error) } })
+      const runId = run ?? this.servedRuns.get(sessionId)
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error), ...(runId !== undefined ? { run_id: runId } : {}) } })
         .catch(failure => { this.d.logger.warn('superagent: failed turn not told to the team host: %s', String(failure)) })
     }
   }
@@ -664,17 +655,18 @@ export class SuperagentHost {
    * from then on — as upstream's executor marks them when the message enters the session — not only once the turn ends:
    * a member that answers and reports in the same turn has read the person's message before its report.
    */
-  memberClaimed(sessionId: string): void { this.memberEvent(sessionId, 'read') }
+  memberClaimed(sessionId: string, run?: string): void { this.memberEvent(sessionId, 'read', run) }
 
-  private memberEvent(sessionId: string, op: 'idle' | 'read'): void {
+  private memberEvent(sessionId: string, op: 'idle' | 'read', run?: string): void {
     if (this.settings.members.includes(sessionId)) {
-      if (op === 'idle') this.executor.memberIdle(sessionId, this.turnOf(sessionId))
-      else this.executor.memberRead(sessionId)
+      if (op === 'idle') this.executor.memberIdle(sessionId, this.turnOf(sessionId), run)
+      else this.executor.memberRead(sessionId, run)
       return
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: this.turnOf(sessionId) ?? { quiet: true, text: '' } } : {}) })
+      const runId = run ?? this.servedRuns.get(sessionId)
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: { ...(this.turnOf(sessionId) ?? { quiet: true, text: '' }), ...(runId !== undefined ? { run_id: runId } : {}) } } : runId !== undefined ? { report: { run_id: runId } } : {}) })
         .catch(error => { this.d.logger.warn('superagent: %s not told to the team host: %s', op, String(error)) })
     }
   }
@@ -712,7 +704,7 @@ export class SuperagentHost {
       return delivered
     }
     if (this.d.signedPost === undefined || remote.url === '') return false
-    const out = await this.d.signedPost(remote.url, '/a2a/superagent-member', { op: kind, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), ticket: ticketId, text })
+    const out = await this.d.signedPost(remote.url, '/a2a/superagent-member', { op: kind, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), ticket: ticketId, text, ...(run !== undefined ? { run } : {}) })
     return out.ok === true
   }
 
@@ -797,14 +789,15 @@ export class SuperagentHost {
 
   /** A Pi seat's turn fact for its current run (#688): the executor hears it. */
   private piFact(ref: string, op: 'idle' | 'read' | 'error', fact: Record<string, unknown>): Record<string, unknown> {
-    if (op === 'idle') this.executor.memberIdle(ref, { quiet: fact.quiet !== false, text: typeof fact.text === 'string' ? clip(fact.text, 2_000) : '' })
-    else if (op === 'error') this.executor.memberError(ref, Object.assign(new Error(typeof fact.error === 'string' ? fact.error : 'failed'), fact.transient === true ? {} : { status: 400 }))
-    else this.executor.memberRead(ref)
+    const runId = typeof fact.run_id === 'string' && fact.run_id.trim() !== '' ? fact.run_id.trim() : undefined
+    if (op === 'idle') this.executor.memberIdle(ref, { quiet: fact.quiet !== false, text: typeof fact.text === 'string' ? clip(fact.text, 2_000) : '' }, runId)
+    else if (op === 'error') this.executor.memberError(ref, Object.assign(new Error(typeof fact.error === 'string' ? fact.error : 'failed'), fact.transient === true ? {} : { status: 400 }), runId)
+    else this.executor.memberRead(ref, runId)
     return { ok: true }
   }
 
   /** PR-C2, member host side: work the served team host sends one of this host's member sessions, signed by its pinned key. */
-  assignedWork(op: unknown, memberHandle: unknown, signerKey: string, text: unknown): Record<string, unknown> {
+  assignedWork(op: unknown, memberHandle: unknown, signerKey: string, text: unknown, run?: unknown): Record<string, unknown> {
     const serves = this.settingsValue.serves
     if (serves === undefined || serves.key !== signerKey) return { ok: false, code: 'not-team', error: 'this host serves no team under that key' }
     const local = typeof memberHandle === 'string' ? this.d.localSessionOf?.(memberHandle) : undefined
@@ -815,15 +808,22 @@ export class SuperagentHost {
     const wrongPreset = op === 'stop' ? undefined : presetRefusal(undefined, [local], this.d.presetOf ?? (() => undefined), true)
     if (wrongPreset !== undefined) { this.noteRefusal('superagent-member-preset', { target: local }); return { ok: false, code: 'preset', error: wrongPreset } }
     if (typeof text !== 'string' || text === '') return { ok: false, code: 'text', error: 'text is required' }
-    if (op === 'stop') this.d.cancelTurn?.(local)
+    const runId = typeof run === 'string' && run.trim() !== '' ? run.trim() : undefined
+    if (op === 'stop') {
+      this.d.cancelTurn?.(local)
+      if (runId === undefined || this.servedRuns.get(local) === runId) this.servedRuns.delete(local)
+    } else if (runId !== undefined) {
+      this.servedRuns.set(local, runId)
+    }
     return { ok: this.d.deliverToSession(local, text) }
   }
 
   /** PR-C2, member host side: a served member's report goes to the team host (it answers whether it took it). */
-  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; ticket_id?: string; pull_request?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
+  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; ticket_id?: string; pull_request?: string; run_id?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
     const serves = this.settingsValue.serves
     if (serves === undefined || !serves.members.includes(member) || this.d.signedPost === undefined || this.d.handleOf === undefined) return { ok: false, code: 'not-member', error: 'this session serves no team' }
-    try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
+    const runId = report.run_id ?? this.servedRuns.get(member)
+    try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report: { ...report, ...(runId !== undefined ? { run_id: runId } : {}) } }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
   }
 
   /** PR-F: a served member's acknowledgement or handback goes to the team host as a report does, signed. */
@@ -1361,14 +1361,15 @@ export class SuperagentHost {
   }
 
   /**
-   * #965 T08 Rule A: release an active execution slot after verifiable formal technical delivery (PR review/merge turn),
-   * keeping business ticket / PR follow / approvals open while dispatching the next queued eligible ticket on the freed slot.
+   * #965 T08 Rule A: release an active execution slot after host-verifiable formal technical delivery (PR review/merge turn),
+   * requiring exact `(ticketId, assignmentId, run)` binding, persisted same-run ready report + PR follow witness, and
+   * fail-closed quietness (unknown turn state is refused). Keeps business ticket / PR follow / approvals open.
    */
   releaseDeliveredSlot(input: {
     readonly operationId: unknown
     readonly ticketId: unknown
-    readonly assignmentId?: unknown
-    readonly run?: unknown
+    readonly assignmentId: unknown
+    readonly run: unknown
     readonly reason: unknown
     readonly actor: string
     readonly approval?: unknown
@@ -1378,45 +1379,111 @@ export class SuperagentHost {
     if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent delivery slot release' }
     const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
     if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const assignmentId = typeof input.assignmentId === 'string' ? input.assignmentId.trim() : ''
+    if (assignmentId === '') return { ok: false, code: 'assignment-required', error: 'assignment_id is required to bind delivery release to the exact assignment' }
+    const run = typeof input.run === 'string' ? input.run.trim() : ''
+    if (run === '') return { ok: false, code: 'run-required', error: 'run is required to bind delivery release to the exact execution generation' }
     const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
     if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable delivery slot release' }
-    const assignmentId = typeof input.assignmentId === 'string' && input.assignmentId.trim() !== '' ? input.assignmentId.trim() : undefined
-    const run = typeof input.run === 'string' && input.run.trim() !== '' ? input.run.trim() : undefined
     const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
-    if (input.evidence === null || typeof input.evidence !== 'object' || Array.isArray(input.evidence)) {
-      return { ok: false, code: 'incomplete-evidence', missing: ['pr', 'head', 'base', 'tree', 'verdict', 'cleanup'], error: 'evidence object with pr, head, base, tree, verdict and cleanup=true is required' }
-    }
     const existing = this.executor.slotReleaseByOperation(operationId)
     if (existing !== undefined) {
-      if (existing.kind === 'delivery-release' && existing.ticketId === ticketId && (run === undefined || existing.run === run) && (assignmentId === undefined || existing.assignmentId === assignmentId)) {
+      if (existing.kind === 'delivery-release' && existing.ticketId === ticketId && existing.run === run && existing.assignmentId === assignmentId) {
         return { ok: true, ticket_id: ticketId, released: false, idempotent: true, record: existing, slot: this.executor.slotStateOf(existing.member) }
       }
       return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (input.evidence === null || typeof input.evidence !== 'object' || Array.isArray(input.evidence)) {
+      return { ok: false, code: 'incomplete-evidence', missing: ['pr', 'head', 'base', 'tree', 'verdict', 'cleanup'], error: 'evidence object with pr, head, base, tree, verdict and cleanup=true is required' }
+    }
+    const ev = input.evidence as Record<string, unknown>
+    const SHA_RE = /^[0-9a-f]{7,40}$/i
+    const prRaw = typeof ev.pr === 'string' ? ev.pr.trim() : ''
+    const pull = prRaw !== '' ? parsePullRequest(prRaw) : undefined
+    const head = typeof ev.head === 'string' ? ev.head.trim() : ''
+    const base = typeof ev.base === 'string' ? ev.base.trim() : ''
+    const tree = typeof ev.tree === 'string' ? ev.tree.trim() : ''
+    const verdict = typeof ev.verdict === 'string' ? ev.verdict.trim() : ''
+    const cleanup = ev.cleanup === true
+    const missing: string[] = []
+    if (pull === undefined) missing.push('pr')
+    if (!SHA_RE.test(head)) missing.push('head')
+    if (base === '') missing.push('base')
+    if (!SHA_RE.test(tree)) missing.push('tree')
+    if (verdict === '') missing.push('verdict')
+    if (!cleanup) missing.push('cleanup')
+    if (missing.length > 0) {
+      return { ok: false, code: 'incomplete-evidence', missing, error: `verifiable delivery evidence is incomplete or malformed (missing/invalid: ${missing.join(', ')}); execution slot not released` }
+    }
+    if (this.executor.isRunConsumed(run) !== undefined) {
+      return { ok: false, code: 'run-already-consumed', error: `run ${run} was already consumed (${this.executor.isRunConsumed(run)!.kind}); cannot release slot twice` }
     }
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) {
       return { ok: false, code: 'ticket-not-open', error: `ticket ${ticketId} is unknown or already ended` }
     }
+    const active = this.executor.list().find(b => b.ticketId === ticketId && b.assignmentId === assignmentId && this.executor.bindingOf(b.member) === b)
+    if (active === undefined) {
+      return { ok: false, code: 'not-running', error: `ticket ${ticketId} assignment ${assignmentId} does not hold an active execution slot` }
+    }
+    if (runOf(active) !== run) {
+      return { ok: false, code: 'stale-run', error: `expected run ${run} does not match active run ${runOf(active)} of ticket ${ticketId}` }
+    }
+    const assignment = ticket.assignments.find(a => a.id === assignmentId && a.state === 'running')
+    if (assignment === undefined) {
+      return { ok: false, code: 'not-running', error: `assignment ${assignmentId} is not running on ticket ${ticketId}` }
+    }
+    // Host-verifiable formal delivery record bound to this exact (ticket, assignment, run) and followed PR.
+    const report = assignment.report
+    if (report === undefined || report.state !== 'ready') {
+      return { ok: false, code: 'unverified-delivery', error: `assignment ${assignmentId} has no persisted formal ready report; slot cannot be released` }
+    }
+    if (assignment.deliveredAt !== undefined && assignment.deliveredAt > report.at) {
+      return { ok: false, code: 'inputs-in-flight', error: 'newer inputs were delivered after the last ready report; slot cannot be released' }
+    }
+    const witness = this.executor.runDeliveryWitnessOf(run)
+    if (witness === undefined || witness.ticketId !== ticketId || witness.assignmentId !== assignmentId || witness.run !== run || witness.reportState !== 'ready') {
+      return { ok: false, code: 'unverified-delivery', error: `no host-persisted formal delivery witness matches run ${run} of assignment ${assignmentId}` }
+    }
+    const expectedThread = `${GITHUB_SOURCE}:${pull!.id}`
+    const followedPr = (ticket.follows ?? []).some(f => !f.closed && f.own === true && f.thread === expectedThread)
+    if (!followedPr || (witness.pullId !== undefined && witness.pullId !== pull!.id)) {
+      return { ok: false, code: 'unverified-delivery', error: `PR ${pull!.id} is not bound to this ticket/run's persisted PR follow record` }
+    }
+    const ticketRepo = this.executor.repoOfTicket(ticketId)
+    if (ticketRepo !== undefined && ticketRepo.toLowerCase() !== pull!.repo.toLowerCase()) {
+      return { ok: false, code: 'unverified-delivery', error: `PR repository ${pull!.repo} does not match ticket repository ${ticketRepo}` }
+    }
+    if (
+      (witness.head !== undefined && witness.head.toLowerCase() !== head.toLowerCase())
+      || (witness.base !== undefined && witness.base !== base)
+      || (witness.tree !== undefined && witness.tree.toLowerCase() !== tree.toLowerCase())
+      || (witness.verdict !== undefined && witness.verdict !== verdict)
+      || (witness.cleanup === false)
+    ) {
+      return { ok: false, code: 'evidence-mismatch', error: 'submitted delivery evidence does not match host-persisted same-run delivery record' }
+    }
     if (this.deliverables.hasPendingTicket(ticketId)) {
       return { ok: false, code: 'delivery-unconfirmed', error: 'unconfirmed deliverable intent exists for this ticket; execution slot cannot be released yet' }
     }
-    const active = this.executor.list().find(b => b.ticketId === ticketId && this.executor.bindingOf(b.member) === b && (assignmentId === undefined || b.assignmentId === assignmentId))
-    if (active !== undefined) {
-      const turn = this.turnOf(active.member)
-      if (turn !== undefined && !turn.quiet) {
-        return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(active.member)} still has background jobs running; execution slot cannot be released` }
-      }
+    // Fail-closed quietness check: unknown turn state is NEVER treated as quiet.
+    const turn = this.turnOf(active.member)
+    if (turn === undefined) {
+      return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(active.member)} turn state is unknown; execution slot cannot be released` }
+    }
+    if (!turn.quiet) {
+      return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(active.member)} still has background jobs running; execution slot cannot be released` }
     }
     const result = this.executor.releaseDeliveredSlot({
       operationId,
       ticketId,
-      ...(assignmentId !== undefined ? { assignmentId } : {}),
-      ...(run !== undefined ? { run } : {}),
+      assignmentId,
+      run,
       reason: clip(reason, 1_000),
       actor: input.actor,
       ...(approval !== undefined ? { approval } : {}),
       at: this.now(),
-      evidence: input.evidence as Partial<DeliveryEvidence>,
+      evidence: { pr: prRaw, head, base, tree, verdict, cleanup: true },
     })
     if (!result.ok) return result
     return {
@@ -1431,14 +1498,63 @@ export class SuperagentHost {
   }
 
   /**
-   * #965 T08 Rule B: owner-authorized atomic supersede — retires an old ticket's live run generation (releasing its slot
-   * at most once), commits durable supersede + scheduling audit, preserves old ticket history, and promotes/dispatches
-   * the replacement ticket with zero half-commits.
+   * #965 T08 Rule B: idempotently align every committed supersede record (`committed-pending-reconcile`) with the ticket
+   * store before allowing scheduling to proceed. Returns `{ reconciled, pending }`.
+   */
+  reconcilePendingSupersedes(): { readonly reconciled: number; readonly pending: number } {
+    let reconciled = 0
+    for (const rec of this.executor.pendingSupersedes()) {
+      if (rec.supersededBy === undefined) continue
+      const noticeId = `supersede-notice:${rec.operationId}`
+      const noticeText = `Superseded by ticket ${rec.supersededBy.ticketId} (${rec.supersededBy.sharedRef}) by ${rec.actor}: ${rec.reason}`
+      const stopReason = `superseded by ${rec.supersededBy.ticketId} (${rec.supersededBy.sharedRef}): ${rec.reason}`
+      try {
+        const oldTicket = this.store.tickets.get(rec.ticketId)
+        if (oldTicket !== undefined && oldTicket.ended === undefined) {
+          this.store.atomic(() => {
+            const live = this.store.tickets.get(rec.ticketId)
+            if (live === undefined || live.ended !== undefined) return
+            if (!live.inputs.some(i => i.id === noticeId)) {
+              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at: rec.at }, 'host'))
+              this.store.tickets.save(live)
+            }
+            this.engine.stopTicket(rec.ticketId, stopReason)
+          })
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        this.executor.recordSupersedeReconcileError(rec.operationId, msg)
+        this.d.logger.warn('superagent: supersede alignment for %s pending: %s', rec.operationId, msg)
+        continue
+      }
+      const done = this.executor.markSupersedeCompleted(rec.operationId, this.now())
+      if (!done.ok) {
+        this.d.logger.warn('superagent: supersede completion mark for %s failed: %s', rec.operationId, done.error)
+        continue
+      }
+      if (rec.supersededBy.member !== undefined) this.named.assigned(rec.supersededBy.ticketId)
+      reconciled += 1
+    }
+    const pending = this.executor.pendingSupersedes().length
+    if (pending === 0 && reconciled > 0) {
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+      }
+      this.executor.launch()
+    }
+    return { reconciled, pending }
+  }
+
+  /**
+   * #965 T08 Rule B: owner-authorized supersede with a single authoritative commit point (`executor.json` record written
+   * as `committed-pending-reconcile`) followed by idempotent forward alignment (`reconcilePendingSupersedes`). Pre-commit
+   * failures preserve original state; post-commit alignment blocks all scheduling until converged to `completed`.
    */
   supersedeTicket(input: {
     readonly operationId: unknown
     readonly oldTicketId: unknown
-    readonly oldRun?: unknown
+    readonly oldRun: unknown
     readonly newTicketId: unknown
     readonly sharedRef: unknown
     readonly reason: unknown
@@ -1453,11 +1569,12 @@ export class SuperagentHost {
     const newTicketId = typeof input.newTicketId === 'string' ? input.newTicketId.trim() : ''
     if (oldTicketId === '' || newTicketId === '') return { ok: false, code: 'ticket', error: 'old_ticket_id and new_ticket_id are required' }
     if (oldTicketId === newTicketId) return { ok: false, code: 'same-ticket', error: 'old_ticket_id and new_ticket_id must be distinct tickets' }
+    const oldRun = typeof input.oldRun === 'string' ? input.oldRun.trim() : ''
+    if (oldRun === '') return { ok: false, code: 'old-run-required', error: 'old_run is required to bind supersede to the exact execution generation' }
     const sharedRef = typeof input.sharedRef === 'string' ? input.sharedRef.trim() : ''
     if (sharedRef === '') return { ok: false, code: 'shared-ref', error: 'shared_ref (shared PR/issue/branch reference) is required' }
     const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
     if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable supersede' }
-    const oldRun = typeof input.oldRun === 'string' && input.oldRun.trim() !== '' ? input.oldRun.trim() : undefined
     const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
     let priority: TicketPriority | undefined
     if (input.priority !== undefined) {
@@ -1473,11 +1590,30 @@ export class SuperagentHost {
         && existing.ticketId === oldTicketId
         && existing.supersededBy?.ticketId === newTicketId
         && existing.supersededBy?.sharedRef === sharedRef
-        && (oldRun === undefined || existing.run === oldRun)
+        && existing.run === oldRun
       ) {
-        return { ok: true, idempotent: true, superseded: false, released_slot: false, old_ticket_id: oldTicketId, new_ticket_id: newTicketId, record: existing, slot: this.executor.slotStateOf(existing.member) }
+        if (existing.status === 'committed-pending-reconcile') {
+          this.reconcilePendingSupersedes()
+        }
+        const refreshed = this.executor.slotReleaseByOperation(operationId) ?? existing
+        return {
+          ok: true,
+          idempotent: true,
+          committed: true,
+          status: refreshed.status,
+          reconciled: refreshed.status === 'completed',
+          superseded: false,
+          released_slot: false,
+          old_ticket_id: oldTicketId,
+          new_ticket_id: newTicketId,
+          record: refreshed,
+          slot: this.executor.slotStateOf(refreshed.member),
+        }
       }
       return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (this.executor.hasPendingReconcile()) {
+      return { ok: false, code: 'reconcile-blocked', error: 'an earlier committed supersede is still awaiting reconciliation; align it before starting another' }
     }
     const oldTicket = this.store.tickets.get(oldTicketId)
     if (oldTicket === undefined || oldTicket.ended !== undefined) {
@@ -1501,7 +1637,10 @@ export class SuperagentHost {
     const activeOld = this.executor.list().find(b => b.ticketId === oldTicketId && this.executor.bindingOf(b.member) === b)
     if (activeOld !== undefined) {
       const turn = this.turnOf(activeOld.member)
-      if (turn !== undefined && !turn.quiet) {
+      if (turn === undefined) {
+        return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(activeOld.member)} turn state is unknown on old ticket ${oldTicketId}` }
+      }
+      if (!turn.quiet) {
         return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(activeOld.member)} still has background jobs running on old ticket ${oldTicketId}` }
       }
     }
@@ -1538,7 +1677,7 @@ export class SuperagentHost {
     const applied = this.executor.applySupersede({
       operationId,
       oldTicketId,
-      ...(oldRun !== undefined ? { oldRun } : {}),
+      oldRun,
       newTicketId,
       sharedRef: clip(sharedRef, 300),
       reason: clippedReason,
@@ -1549,32 +1688,28 @@ export class SuperagentHost {
       at: this.now(),
     })
     if (!applied.ok) return applied
-    if (applied.idempotent) {
-      return { ok: true, idempotent: true, superseded: false, released_slot: false, old_ticket_id: oldTicketId, new_ticket_id: newTicketId, record: applied.record, slot: this.executor.slotStateOf(applied.record.member) }
+    // Forward idempotent alignment: until status reaches 'completed', scheduling stays strictly blocked.
+    this.reconcilePendingSupersedes()
+    const finalRecord = this.executor.slotReleaseByOperation(operationId) ?? applied.record
+    const aligned = finalRecord.status === 'completed'
+    if (aligned) {
+      if (member !== undefined) this.named.assigned(newTicketId)
+      this.executor.launch()
     }
-    try {
-      this.store.atomic(() => {
-        const liveOld = this.store.tickets.get(oldTicketId)
-        if (liveOld === undefined || liveOld.ended !== undefined) throw new Error('old ticket ended during supersede commit')
-        this.noteAs(oldTicketId, `Superseded by ticket ${newTicketId} (${sharedRef}) by ${input.actor}: ${clippedReason}`, 'host')
-        this.engine.stopTicket(oldTicketId, `superseded by ${newTicketId} (${sharedRef}): ${clippedReason}`)
-      })
-    } catch (error) {
-      if (applied.snapshot !== undefined) this.executor.rollbackSupersede(applied.snapshot)
-      return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
-    }
-    if (member !== undefined) this.named.assigned(newTicketId)
-    this.executor.launch()
     return {
       ok: true,
+      committed: true,
+      status: finalRecord.status,
+      reconciled: aligned,
+      ...(aligned ? {} : { retry_reconcile: true }),
       superseded: true,
       idempotent: false,
       released_slot: applied.releasedSlot,
       old_ticket_id: oldTicketId,
       new_ticket_id: newTicketId,
-      record: applied.record,
+      record: finalRecord,
       ...(applied.audit !== undefined ? { audit: applied.audit } : {}),
-      slot: this.executor.slotStateOf(applied.record.member),
+      slot: this.executor.slotStateOf(finalRecord.member),
       queue: this.queueOf(newTicketId) ?? null,
       queue_ahead: this.executor.queueAhead(newTicketId) ?? null,
     }
@@ -3325,7 +3460,7 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, deliverable, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string; readonly cleanup?: boolean }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
     let binding
@@ -3338,7 +3473,7 @@ export class SuperagentHost {
     } else {
       binding = ticketId === undefined ? this.executor.bindingOf(member) : this.executor.bindingFor(member, ticketId)
       if (binding === undefined) return ticketId === undefined ? { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' } : this.notYours(member, ticketId)
-      if (this.executor.isRunConsumed(runOf(binding)) !== undefined) {
+      if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
         return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
       }
     }
@@ -3346,6 +3481,7 @@ export class SuperagentHost {
     if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
       return { ok: false, code: 'agent-cannot-end', error: 'an agent\'s message cannot end this ticket: only a person (or the owner\'s stop) can. Keep working within the scope, or report blocked with a question for the person.' }
     }
+    const parsedPull = pullRequest !== undefined ? parsePullRequest(pullRequest) : undefined
     if (pullRequest !== undefined) {
       const refused = this.followPullRequest(binding.ticketId, pullRequest)
       if (refused !== undefined) return refused
@@ -3371,6 +3507,27 @@ export class SuperagentHost {
     } catch (error) {
       if (intent !== undefined) { try { this.deliverables.discard(intent) } catch { /* unmatched intent is never a row */ } }
       return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
+    }
+    if (report.state === 'ready' || parsedPull !== undefined || deliveryEvidence !== undefined) {
+      const assigned = ticket.assignments.find(a => a.id === binding.assignmentId)
+      const ghPrefix = `${GITHUB_SOURCE}:`
+      const ownedFollow = (ticket.follows ?? []).find(f => !f.closed && f.own === true && f.thread.startsWith(ghPrefix))
+      const activePullId = parsedPull?.id ?? (ownedFollow !== undefined ? ownedFollow.thread.slice(ghPrefix.length) : undefined)
+      this.executor.recordRunDeliveryWitness({
+        ticketId: binding.ticketId,
+        assignmentId: binding.assignmentId,
+        run: runOf(binding),
+        member,
+        reportAt: assigned?.report?.at ?? this.now(),
+        reportState: report.state,
+        summary: report.summary,
+        ...(activePullId !== undefined ? { pullId: activePullId } : {}),
+        ...(typeof deliveryEvidence?.head === 'string' && deliveryEvidence.head.trim() !== '' ? { head: deliveryEvidence.head.trim() } : {}),
+        ...(typeof deliveryEvidence?.base === 'string' && deliveryEvidence.base.trim() !== '' ? { base: deliveryEvidence.base.trim() } : {}),
+        ...(typeof deliveryEvidence?.tree === 'string' && deliveryEvidence.tree.trim() !== '' ? { tree: deliveryEvidence.tree.trim() } : {}),
+        ...(typeof deliveryEvidence?.verdict === 'string' && deliveryEvidence.verdict.trim() !== '' ? { verdict: deliveryEvidence.verdict.trim() } : {}),
+        ...(typeof deliveryEvidence?.cleanup === 'boolean' ? { cleanup: deliveryEvidence.cleanup } : {}),
+      })
     }
     let delivery: DeliverableRow | undefined, deliveryUnconfirmed = false, deliveryPending = false
     if (intent !== undefined) {
@@ -4634,7 +4791,7 @@ export class SuperagentHost {
       deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
-      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
+      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
       ...(this.settingsValue.serves !== undefined ? { serves: this.settingsValue.serves } : {}),
       ...(this.store.loadError !== undefined ? { error: this.store.loadError } : {}),
       threads: this.store.threads.list().map(thread => ({

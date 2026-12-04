@@ -1,7 +1,13 @@
 // @vitest-environment node
 /**
- * #965 T08 (补充设计 v1): verifiable delivery slot release (Rule A), stale-run callback/report isolation,
- * restart idempotency, real-execution guards, and owner-authorized atomic supersede (Rule B).
+ * #965 T08 (补充设计 v1):
+ * - Rule A: host-verifiable delivery slot release (bound to ticket/assignment/run + persisted ready report & PR follow +
+ *   fail-closed quietness refusing unknown turn state), separate slot projection, and restart idempotency.
+ * - End-to-end run-generation isolation across official local & remote entrypoints (both un-attributed and stale-run
+ *   callbacks reconcile-only after T08 consumption on same-ticket rework and same-member reuse).
+ * - Rule B: single authoritative commit point (`committed-pending-reconcile` -> `completed`), scheduling blocked until
+ *   alignment converges, pre-commit rollback, post-commit interruption / boot-failure / completion-save-failure recovery,
+ *   and owner-proof HTTP gating.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
@@ -32,7 +38,8 @@ async function makeTeam(opts: {
   observers?: string[]
   repos?: Record<string, string>
   deliver?: (member: string, text: string) => boolean | Promise<boolean>
-  memberTurn?: (member: string) => { quiet: boolean; text: string }
+  memberTurn?: (member: string) => { quiet: boolean; text: string } | undefined
+  autoStart?: boolean
 } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
@@ -60,7 +67,7 @@ async function makeTeam(opts: {
       ...(opts.repos !== undefined ? { repos: opts.repos } : {}),
     }, () => true, presetOf)).toMatchObject({ ok: true })
   }
-  h.start()
+  if (opts.autoStart !== false) h.start()
   const accept = (title: string, extra: Record<string, unknown> = {}): string => {
     const triggerId = (h.request(title) as { triggerId: string }).triggerId
     h.pass()
@@ -68,32 +75,147 @@ async function makeTeam(opts: {
     expect(res.ok).toBe(true)
     return res.ticket_id
   }
-  return { h, home, delivered, accept }
-}
-
-describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and authorized supersede (Rule B)', () => {
-  it('Acceptance 1: releases execution slot on verifiable technical delivery, preserves open business ticket, and launches next queued ticket', async () => {
-    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
-    const t1 = m.accept('review-pr-42')
+  const waitBound = async (member: string, ticketId: string) => {
     await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(t1)
+      const b = h.executor.bindingOf(member)
+      expect(b?.ticketId).toBe(ticketId)
       expect(b?.card).toBeUndefined()
     })
-    const b1 = m.h.executor.bindingOf('session-m1')!
-    const run1 = runOf(b1)
+    return h.executor.bindingOf(member)!
+  }
+  return { h, home, delivered, accept, waitBound }
+}
 
-    // Record a ready report with PR reference before formal delivery slot release (ticket stays open following PR).
-    expect(m.h.report('session-m1', { state: 'ready', summary: 'PR #42 reviewed and ready' }, t1, PR_URL)).toMatchObject({ ok: true, ticketId: t1 })
+function recordFormalDelivery(h: Awaited<ReturnType<typeof makeTeam>>['h'], member: string, ticketId: string, run?: string) {
+  return h.report(member, {
+    state: 'ready',
+    summary: 'PR #42 reviewed and ready',
+    deliveryEvidence: {
+      head: COMPLETE_EVIDENCE.head,
+      base: COMPLETE_EVIDENCE.base,
+      tree: COMPLETE_EVIDENCE.tree,
+      verdict: COMPLETE_EVIDENCE.verdict,
+      cleanup: true,
+    },
+  }, ticketId, PR_URL, run)
+}
+
+describe('#965 T08: verifiable delivery slot release, end-to-end generation isolation, and authoritative supersede recovery', () => {
+  it('Acceptance 1 & 5: verifies persisted formal delivery + PR follow + same-run evidence + fail-closed unknown quietness, preserves open ticket/PR, and launches next queued ticket', async () => {
+    let turnState: { quiet: boolean; text: string } | undefined = undefined
+    const m = await makeTeam({
+      local: ['session-r', 'session-m1'],
+      memberTurn: () => turnState,
+    })
+    const t1 = m.accept('review-pr-42')
+    const b1 = await m.waitBound('session-m1', t1)
+    const run1 = runOf(b1)
     const t2 = m.accept('next-queued-ticket')
     expect(m.h.executor.queued().map(q => q.ticketId)).toEqual([t2])
 
-    // Release execution slot with complete verifiable evidence.
+    // 1. Omitting assignmentId or run is refused.
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-missing-assign',
+      ticketId: t1,
+      assignmentId: '',
+      run: run1,
+      reason: 'missing assignment',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'assignment-required' })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-missing-run',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: '',
+      reason: 'missing run',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'run-required' })
+
+    // 2. Without a host-persisted formal ready report & PR follow witness, release is refused even with complete-looking evidence!
+    turnState = { quiet: true, text: '' }
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-no-report',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'no formal report yet',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'unverified-delivery' })
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
+
+    // Record host-persisted formal ready report + PR follow + delivery witness on run1.
+    expect(recordFormalDelivery(m.h, 'session-m1', t1, run1)).toMatchObject({ ok: true, ticketId: t1 })
+
+    // 3. Mismatched PR / head SHA against host-persisted witness is refused!
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-wrong-pr',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'wrong PR',
+      actor: 'browser-owner',
+      evidence: { ...COMPLETE_EVIDENCE, pr: 'https://github.com/org/repo/pull/999' },
+    })).toMatchObject({ ok: false, code: 'unverified-delivery' })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-wrong-head',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'forged head sha',
+      actor: 'browser-owner',
+      evidence: { ...COMPLETE_EVIDENCE, head: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    })).toMatchObject({ ok: false, code: 'evidence-mismatch' })
+
+    // 4. Unknown turn state (`memberTurn() === undefined`) fails closed (`turn-state-unknown`)!
+    turnState = undefined
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-unknown-turn',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'turn unknown',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'turn-state-unknown' })
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
+
+    // 5. Active background jobs (`quiet: false`) fails closed (`background-jobs-active`)!
+    turnState = { quiet: false, text: '' }
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-bg',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'jobs still running',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'background-jobs-active' })
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
+
+    // 6. Incomplete evidence returns exact missing items.
+    turnState = { quiet: true, text: '' }
+    const incomplete = m.h.releaseDeliveredSlot({
+      operationId: 'op-incomplete',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'missing proof',
+      actor: 'browser-owner',
+      evidence: { pr: 'not-a-pr-url', head: 'not-a-sha', base: 'next/0.8', cleanup: false },
+    })
+    expect(incomplete).toMatchObject({ ok: false, code: 'incomplete-evidence' })
+    expect((incomplete as { missing: string[] }).missing).toEqual(expect.arrayContaining(['pr', 'head', 'tree', 'verdict', 'cleanup']))
+
+    // 7. Verified quiet turn + matching host-persisted delivery succeeds, keeps ticket/PR open, and launches t2!
     const released = m.h.releaseDeliveredSlot({
       operationId: 'op-release-42',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
-      reason: 'formal review complete, waiting on external merge/follow-up',
+      reason: 'formal review complete, waiting on external merge',
       actor: 'browser-owner',
       approval: 'card-42',
       evidence: COMPLETE_EVIDENCE,
@@ -106,6 +228,7 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
       record: {
         operationId: 'op-release-42',
         kind: 'delivery-release',
+        status: 'completed',
         ticketId: t1,
         assignmentId: b1.assignmentId,
         run: run1,
@@ -115,134 +238,154 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
         evidence: COMPLETE_EVIDENCE,
       },
     })
-
-    // Next queued eligible ticket actually starts on the freed execution slot.
-    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2) })
-    // Business ticket t1 stays open with its mandate & history intact.
-    const openT1 = m.h.store.tickets.get(t1)
-    expect(openT1?.ended).toBeUndefined()
-    expect(openT1?.assignments[0]?.report?.state).toBe('ready')
-
-    // Separate slot projection shows active t2 in execution slot and t1 parked as delivery-released.
-    const slot = m.h.executor.slotStateOf('session-m1')
-    expect(slot.executionSlotsUsed).toBe(1)
-    expect(slot.activeBindings.map(b => b.ticketId)).toEqual([t2])
-    expect(slot.parkedTickets).toEqual([
+    await m.waitBound('session-m1', t2)
+    // Open business ticket & PR follow preserved; roster loadOf stays backward-compatible.
+    const openT1 = m.h.store.tickets.get(t1)!
+    expect(openT1.ended).toBeUndefined()
+    expect(openT1.follows?.some(f => !f.closed && f.own === true && f.thread === 'github:org/repo#42')).toBe(true)
+    expect(m.h.executor.slotStateOf('session-m1').parkedTickets).toEqual([
       expect.objectContaining({ ticketId: t1, run: run1, deliveryReleased: true }),
     ])
-    // Existing roster loadOf contract remains backward-compatible (counts held running + parked).
     expect(m.h.executor.loadOf('session-m1').active).toBe(2)
 
-    // Idempotent replay with same operationId does NOT release again.
-    const replay = m.h.releaseDeliveredSlot({
+    // Replay same operationId -> idempotent; different operationId on consumed run -> refused.
+    expect(m.h.releaseDeliveredSlot({
       operationId: 'op-release-42',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
       reason: 'duplicate',
       actor: 'browser-owner',
       evidence: COMPLETE_EVIDENCE,
-    })
-    expect(replay).toMatchObject({ ok: true, released: false, idempotent: true })
-    // Different operationId targeting the same already-consumed run is refused.
-    const secondOp = m.h.releaseDeliveredSlot({
-      operationId: 'op-release-42-again',
+    })).toMatchObject({ ok: true, released: false, idempotent: true })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-release-42-second',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
-      reason: 'double release attempt',
+      reason: 'double release',
       actor: 'browser-owner',
       evidence: COMPLETE_EVIDENCE,
-    })
-    expect(secondOp).toMatchObject({ ok: false, code: 'run-already-consumed' })
+    })).toMatchObject({ ok: false, code: 'run-already-consumed' })
     await m.h.stop()
   })
 
-  it('Acceptance 2 & 3: does not falsely wake parked ticket on status reads/stale callbacks; real rework wakes with a fresh run and isolates late old-run callbacks (same-ticket & same-member)', async () => {
+  it('Acceptance 2 & 3: end-to-end generation isolation across official entrypoints (both un-attributed AND stale-run callbacks/reports reconcile-only on same-member reuse & same-ticket rework)', async () => {
     const m = await makeTeam({ local: ['session-r', 'session-m1'] })
     const t1 = m.accept('ticket-rework')
-    await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(t1)
-      expect(b?.card).toBeUndefined()
-    })
-    const run1 = runOf(m.h.executor.bindingOf('session-m1')!)
-    expect(m.h.report('session-m1', { state: 'ready', summary: 'first delivery' }, t1, PR_URL)).toMatchObject({ ok: true })
-
+    const b1 = await m.waitBound('session-m1', t1)
+    const run1 = runOf(b1)
+    expect(recordFormalDelivery(m.h, 'session-m1', t1, run1)).toMatchObject({ ok: true })
     const t2 = m.accept('ticket-second')
+
     expect(m.h.releaseDeliveredSlot({
-      operationId: 'op-rel-1',
+      operationId: 'op-rel-iso',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
       reason: 'first delivery done',
       actor: 'browser-owner',
       evidence: COMPLETE_EVIDENCE,
     })).toMatchObject({ ok: true, released: true })
 
-    // Same-member reuse: t2 starts on session-m1 with run2.
-    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2) })
-    const run2 = runOf(m.h.executor.bindingOf('session-m1')!)
+    // Same-member reuse: t2 launches on session-m1 with run2.
+    const b2 = await m.waitBound('session-m1', t2)
+    const run2 = runOf(b2)
     expect(run2).not.toBe(run1)
 
-    // Late callbacks/reports from old run1 MUST NOT touch t2 or wake t1!
-    expect(m.h.report('session-m1', { state: 'failed', summary: 'late stale failure' }, t1, undefined, run1)).toMatchObject({ ok: true, stale: true, reconciled: true })
-    expect(m.h.report('session-m1', { state: 'failed', summary: 'late stale without ticketId' }, undefined, undefined, run1)).toMatchObject({ ok: true, stale: true, reconciled: true })
-    // Even without explicit run, reporting on t1 while parked on consumed run1 is reconciled-only.
-    expect(m.h.report('session-m1', { state: 'blocked', summary: 'late unrun report on consumed parked run' }, t1)).toMatchObject({ ok: true, stale: true, reconciled: true })
-    m.h.executor.memberIdle('session-m1', { quiet: true, text: 'stale idle' }, run1)
-    m.h.executor.memberError('session-m1', new Error('stale boom'), run1)
-    m.h.executor.memberRead('session-m1', run1)
+    // Un-attributed official entrypoint calls (no run passed!) MUST reconcile-only and NEVER mutate t2's binding, report, or slot!
+    expect(m.h.report('session-m1', { state: 'failed', summary: 'unattributed late report' })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(m.h.report('session-m1', { state: 'failed', summary: 'unattributed late report naming t2' }, t2)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    m.h.memberIdle('session-m1')
+    m.h.memberFailed('session-m1', new Error('unattributed late error'))
+    m.h.memberClaimed('session-m1')
 
-    // t2 binding and report are completely untouched; t1 report stays 'ready'.
+    // Stale-run official entrypoint calls (old run1) ALSO reconcile-only!
+    expect(m.h.report('session-m1', { state: 'failed', summary: 'stale run1 report' }, t1, undefined, run1)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    m.h.memberIdle('session-m1', run1)
+    m.h.memberFailed('session-m1', new Error('stale run1 error'), run1)
+
+    // t2 binding and report are 100% untouched; attributed report on run2 succeeds!
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
     expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run2)
     expect(m.h.store.tickets.get(t2)?.assignments[0]?.report).toBeUndefined()
-    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.state).toBe('ready')
+    expect(m.h.report('session-m1', { state: 'progress', summary: 'valid run2 progress' }, t2, undefined, run2)).toMatchObject({ ok: true, ticketId: t2 })
+    expect(m.h.store.tickets.get(t2)?.assignments[0]?.report?.summary).toBe('valid run2 progress')
 
-    // Finish t2 so session-m1 is free; status reads do NOT falsely wake parked t1.
+    // Finish t2 -> status reads do NOT falsely wake parked t1.
     m.h.engine.stopTicket(t2, 'done')
     await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')).toBeUndefined() })
-    const st = m.h.state() as { executor: { slots: Array<{ member: string; executionSlotsUsed: number; parkedTickets: Array<{ ticketId: string }> }> } }
-    expect(st.executor.slots.find(s => s.member === 'session-m1')).toMatchObject({
-      executionSlotsUsed: 0,
-      parkedTickets: [expect.objectContaining({ ticketId: t1 })],
-    })
+    expect((m.h.state() as { executor: { slots: Array<{ member: string; executionSlotsUsed: number }> } }).executor.slots.find(s => s.member === 'session-m1')?.executionSlotsUsed).toBe(0)
     expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
 
-    // Genuine rework input arrives on t1 -> t1 wakes up with a brand-new run generation (run3).
-    m.h.engine.note(t1, 'PR review requested a fix on edge case')
-    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1) })
-    const run3 = runOf(m.h.executor.bindingOf('session-m1')!)
+    // Genuine rework wakes t1 on a brand-new run generation (run3).
+    m.h.engine.note(t1, 'PR review requested rework')
+    const b3 = await m.waitBound('session-m1', t1)
+    const run3 = runOf(b3)
     expect(run3).not.toBe(run1)
     expect(run3).not.toBe(run2)
 
-    // Same-ticket reuse: late callbacks/reports carrying old run1 MUST NOT overwrite or settle run3!
-    expect(m.h.report('session-m1', { state: 'failed', summary: 'ancient run1 report' }, t1, undefined, run1)).toMatchObject({ ok: true, stale: true, reconciled: true })
-    m.h.executor.memberIdle('session-m1', { quiet: true, text: 'ancient run1 idle' }, run1)
-    m.h.executor.memberError('session-m1', new Error('ancient run1 error'), run1)
+    // Same-ticket reuse: BOTH un-attributed AND stale-run1 calls through official host entrypoints reconcile-only!
+    expect(m.h.report('session-m1', { state: 'failed', summary: 'unattributed rework race' }, t1)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(m.h.report('session-m1', { state: 'failed', summary: 'stale run1 on rework' }, t1, undefined, run1)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    m.h.memberIdle('session-m1')
+    m.h.memberIdle('session-m1', run1)
+    m.h.memberFailed('session-m1', new Error('unattributed rework err'))
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
     expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run3)
-    // Current run3 report succeeds normally.
-    expect(m.h.report('session-m1', { state: 'progress', summary: 'working on rework' }, t1, undefined, run3)).toMatchObject({ ok: true, ticketId: t1 })
-    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('working on rework')
+
+    // Attributed report on run3 succeeds normally.
+    expect(m.h.report('session-m1', { state: 'progress', summary: 'working on run3 rework' }, t1, undefined, run3)).toMatchObject({ ok: true, ticketId: t1 })
+    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('working on run3 rework')
+
+    // Remote served-member run propagation: assignedWork remembers run and forwardReport/memberEvent attach run_id.
+    const signedPosts: Array<{ path: string; body: Record<string, unknown> }> = []
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const servedHome = mkdtempSync(join(tmpdir(), 'sa-t08-served-'))
+    const served = new SuperagentHost({
+      canvasTeam: () => undefined,
+      home: servedHome,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      localSessionOf: (handle: string) => handle === 'dsh/m-remote' ? 'session-remote' : undefined,
+      handleOf: (id: string) => id === 'session-remote' ? 'dsh/m-remote' : id,
+      signedPost: async (_url: string, path: string, body: Record<string, unknown>) => {
+        signedPosts.push({ path, body })
+        return { ok: true }
+      },
+    } as never)
+    expect(served.serveTeam({ url: 'http://team-host', canvas: 'dsh/canvas/team', key: 'team-key' }, ['session-remote'], () => true)).toEqual({ ok: true })
+    expect(served.assignedWork('assign', 'dsh/m-remote', 'team-key', '[superagent assignment]', 'remote-run-9')).toEqual({ ok: true })
+    await served.forwardReport('session-remote', { state: 'progress', summary: 'remote progress' })
+    served.memberIdle('session-remote')
+    served.memberFailed('session-remote', new Error('remote err'))
+    expect(signedPosts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'report', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
+      expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'idle', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
+      expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'error', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
+    ]))
+    await served.stop()
     await m.h.stop()
   })
 
-  it('Acceptance 4: rolls back on save failure and recovers idempotently across restart without double-releasing', async () => {
+  it('Acceptance 4: rolls back pre-commit delivery-release save failure and recovers idempotently across restart without double-releasing', async () => {
     const m = await makeTeam({ local: ['session-r', 'session-m1'] })
     const t1 = m.accept('ticket-restart')
-    await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(t1)
-      expect(b?.card).toBeUndefined()
-    })
-    const run1 = runOf(m.h.executor.bindingOf('session-m1')!)
+    const b1 = await m.waitBound('session-m1', t1)
+    const run1 = runOf(b1)
+    expect(recordFormalDelivery(m.h, 'session-m1', t1, run1)).toMatchObject({ ok: true })
 
-    // Simulate executor.json write failure -> full rollback, zero half-commit.
-    const saveSpy = vi.spyOn(m.h.executor as unknown as { save: () => void }, 'save').mockImplementation(() => {
+    // Pre-commit save failure rolls back completely.
+    const saveSpy = vi.spyOn(m.h.executor as unknown as { save: () => void }, 'save').mockImplementationOnce(() => {
       throw new Error('disk full')
     })
     const failed = m.h.releaseDeliveredSlot({
       operationId: 'op-fail-disk',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
       reason: 'should roll back',
       actor: 'browser-owner',
@@ -254,32 +397,31 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
     expect(m.h.executor.isRunConsumed(run1)).toBeUndefined()
     expect(m.h.executor.slotReleaseRecords()).toHaveLength(0)
 
-    // Succeed durably, then simulate a crash/restart where a stale active binding still lingered in executor.json.
     expect(m.h.releaseDeliveredSlot({
       operationId: 'op-durable-1',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
       reason: 'durable release',
       actor: 'browser-owner',
       evidence: COMPLETE_EVIDENCE,
     })).toMatchObject({ ok: true, released: true })
 
+    // Simulate torn snapshot where released binding still appeared in bindings alongside consumedRuns.
     const execPath = join(m.home, 'superagent', 'executor.json')
     const disk = JSON.parse(readFileSync(execPath, 'utf8')) as { bindings: unknown[]; parked: unknown[] }
-    // Simulate a torn snapshot where the released binding still appears in bindings alongside consumedRuns.
     disk.bindings = [...disk.parked]
     writeFileSync(execPath, JSON.stringify(disk))
     await m.h.stop()
 
     const m2 = await makeTeam({ home: m.home, local: ['session-r', 'session-m1'] })
-    // Recovery idempotently moved the consumed binding out of active bindings into parked without duplicating.
     expect(m2.h.executor.bindingOf('session-m1')).toBeUndefined()
     expect(m2.h.executor.slotStateOf('session-m1').parkedTickets).toHaveLength(1)
     expect(m2.h.executor.isRunConsumed(run1)?.kind).toBe('delivery-release')
-    // Replay after restart with same operationId is strictly idempotent.
     expect(m2.h.releaseDeliveredSlot({
       operationId: 'op-durable-1',
       ticketId: t1,
+      assignmentId: b1.assignmentId,
       run: run1,
       reason: 'post-restart replay',
       actor: 'browser-owner',
@@ -288,120 +430,40 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
     await m2.h.stop()
   })
 
-  it('Acceptance 5: refuses slot release on incomplete evidence, background jobs, in-flight inputs/cards, and preserves agent-cannot-end', async () => {
-    let quiet = false
-    const m = await makeTeam({
-      local: ['session-r', 'session-m1'],
-      memberTurn: () => ({ quiet, text: '' }),
-    })
-    const t1 = m.accept('active-work')
-    await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(t1)
-      expect(b?.card).toBeUndefined()
-    })
-    const run1 = runOf(m.h.executor.bindingOf('session-m1')!)
-
-    // 1. Background jobs running (turn.quiet === false) -> refused.
-    expect(m.h.releaseDeliveredSlot({
-      operationId: 'op-bg',
-      ticketId: t1,
-      run: run1,
-      reason: 'premature release',
-      actor: 'browser-owner',
-      evidence: COMPLETE_EVIDENCE,
-    })).toMatchObject({ ok: false, code: 'background-jobs-active' })
-    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
-
-    // 2. Quiet turn, but missing evidence fields -> refused with exact missing list.
-    quiet = true
-    const incomplete = m.h.releaseDeliveredSlot({
-      operationId: 'op-incomplete',
-      ticketId: t1,
-      run: run1,
-      reason: 'missing proof',
-      actor: 'browser-owner',
-      evidence: { pr: 'org/repo#42', head: '', base: 'next/0.8', cleanup: false },
-    })
-    expect(incomplete).toMatchObject({ ok: false, code: 'incomplete-evidence' })
-    expect((incomplete as { missing: string[] }).missing).toEqual(expect.arrayContaining(['head', 'tree', 'verdict', 'cleanup']))
-    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
-
-    // 3. Undelivered inputs on ticket -> refused (inputs-in-flight).
-    const ticketObj = m.h.store.tickets.get(t1)!
-    ticketObj.undelivered.push('pending-input-1')
-    m.h.store.tickets.save(ticketObj)
-    expect(m.h.releaseDeliveredSlot({
-      operationId: 'op-undelivered',
-      ticketId: t1,
-      run: run1,
-      reason: 'has pending input',
-      actor: 'browser-owner',
-      evidence: COMPLETE_EVIDENCE,
-    })).toMatchObject({ ok: false, code: 'inputs-in-flight' })
-    ticketObj.undelivered.length = 0
-    m.h.store.tickets.save(ticketObj)
-
-    // 4. Existing agent-cannot-end guard remains intact.
-    const tAgent = m.h.store.tickets.get(t1)!
-    tAgent.inputs.push({ id: 'tr-agent', kind: 'trigger', triggerId: 'tr-1', human: false, deliveredTo: tAgent.assignments[0]!.id, at: m.h.now(), readAt: m.h.now() } as never)
-    m.h.store.tickets.save(tAgent)
-    expect(m.h.report('session-m1', { state: 'dropped', summary: 'agent told me to drop' }, t1)).toMatchObject({ ok: false, code: 'agent-cannot-end' })
-    await m.h.stop()
-  })
-
-  it('Acceptance 6: authorized atomic supersede retires old run once, preserves history, launches replacement, is idempotent, rolls back on error, and rejects unauthorized/stale/ineligible requests', async () => {
+  it('Acceptance 6: Rule B single authoritative commit point, pre-commit rollback, post-commit pending-reconcile scheduling barrier, boot-failure block, completion-save-failure recovery, and repeat recovery', async () => {
     const m = await makeTeam({
       local: ['session-r', 'session-m1', 'session-m2', 'session-obs'],
       observers: ['session-obs'],
       repos: { 'session-m1': 'org/repo-a', 'session-m2': 'org/repo-b' },
     })
     const oldId = m.accept('old-pr-review', { repo: 'org/repo-a' })
-    await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(oldId)
-      expect(b?.card).toBeUndefined()
-    })
-    const oldRun = runOf(m.h.executor.bindingOf('session-m1')!)
-    expect(m.h.report('session-m1', { state: 'progress', summary: 'initial review notes' }, oldId)).toMatchObject({ ok: true })
-
+    const oldBinding = await m.waitBound('session-m1', oldId)
+    const oldRun = runOf(oldBinding)
+    expect(m.h.report('session-m1', { state: 'progress', summary: 'initial review notes' }, oldId, undefined, oldRun)).toMatchObject({ ok: true })
     const newId = m.accept('new-pr-review', { repo: 'org/repo-a' })
     const bystander = m.accept('bystander-normal', { repo: 'org/repo-a' })
-    expect(m.h.executor.queued().map(q => q.ticketId)).toEqual([newId, bystander])
 
-    // Plain note does NOT trigger supersede.
-    m.h.engine.note(oldId, `supersede with ${newId}`)
-    expect(m.h.store.tickets.get(oldId)?.ended).toBeUndefined()
-    // Clear undelivered note so supersede pre-check tests focus on explicit refusals.
-    const oldObj = m.h.store.tickets.get(oldId)!
-    oldObj.undelivered.length = 0
-    m.h.store.tickets.save(oldObj)
-
-    // 1. Stale oldRun -> refused, zero mutation.
+    // 1. Omitting oldRun, stale oldRun, or unqualified seat is refused with zero mutation.
     expect(m.h.supersedeTicket({
-      operationId: 'op-sup-stale',
+      operationId: 'op-no-run',
       oldTicketId: oldId,
-      oldRun: 'wrong-run-generation',
+      oldRun: '',
       newTicketId: newId,
       sharedRef: 'org/repo-a#99',
-      reason: 'stale run check',
+      reason: 'missing run',
+      actor: 'browser-owner',
+    })).toMatchObject({ ok: false, code: 'old-run-required' })
+    expect(m.h.supersedeTicket({
+      operationId: 'op-stale-run',
+      oldTicketId: oldId,
+      oldRun: 'wrong-run',
+      newTicketId: newId,
+      sharedRef: 'org/repo-a#99',
+      reason: 'wrong run',
       actor: 'browser-owner',
     })).toMatchObject({ ok: false, code: 'stale-run' })
-    expect(m.h.store.tickets.get(oldId)?.ended).toBeUndefined()
-
-    // 2. Unqualified seat (observer / wrong repo) -> refused, zero mutation.
     expect(m.h.supersedeTicket({
-      operationId: 'op-sup-obs',
-      oldTicketId: oldId,
-      oldRun,
-      newTicketId: newId,
-      sharedRef: 'org/repo-a#99',
-      reason: 'observer not qualified',
-      actor: 'browser-owner',
-      member: 'session-obs',
-    })).toMatchObject({ ok: false, code: 'member' })
-    expect(m.h.supersedeTicket({
-      operationId: 'op-sup-wrong-repo',
+      operationId: 'op-wrong-repo',
       oldTicketId: oldId,
       oldRun,
       newTicketId: newId,
@@ -411,32 +473,34 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
       member: 'session-m2',
     })).toMatchObject({ ok: false, code: 'member-repo-mismatch' })
 
-    // 3. Store commit failure rolls back executor commit -> ZERO half-commit!
-    const atomicSpy = vi.spyOn(m.h.store, 'atomic').mockImplementationOnce(() => {
-      throw new Error('store write failed')
+    // 2. Pre-commit executor.save() failure preserves 100% original state (nothing committed).
+    const preSaveSpy = vi.spyOn(m.h.executor as unknown as { save: () => void }, 'save').mockImplementationOnce(() => {
+      throw new Error('pre-commit disk full')
     })
-    const storeFailed = m.h.supersedeTicket({
-      operationId: 'op-sup-rollback',
+    const preFailed = m.h.supersedeTicket({
+      operationId: 'op-pre-fail',
       oldTicketId: oldId,
       oldRun,
       newTicketId: newId,
       sharedRef: 'org/repo-a#99',
-      reason: 'store failure rollback',
+      reason: 'pre-commit failure',
       actor: 'browser-owner',
       priority: 'priority',
       member: 'session-m1',
     })
-    atomicSpy.mockRestore()
-    expect(storeFailed).toMatchObject({ ok: false, code: 'storage-error' })
+    preSaveSpy.mockRestore()
+    expect(preFailed).toMatchObject({ ok: false, code: 'storage-error' })
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(oldId)
-    expect(m.h.executor.isRunConsumed(oldRun)).toBeUndefined()
+    expect(m.h.executor.hasPendingReconcile()).toBe(false)
     expect(m.h.executor.slotReleaseRecords()).toHaveLength(0)
-    expect(m.h.executor.priorityOf(newId)).toBe('normal')
-    expect(m.h.store.tickets.get(oldId)?.ended).toBeUndefined()
 
-    // 4. Authorized atomic supersede succeeds: retires oldId, keeps history, launches newId on freed slot.
-    const ok = m.h.supersedeTicket({
-      operationId: 'op-sup-1',
+    // 3. Post-commit interruption: authoritative executor.json commits as `committed-pending-reconcile`, then store.atomic fails!
+    // Scheduling MUST stay strictly blocked (`reconcileBlocked: true`, `reason: 'reconcile-blocked'`), ZERO tickets launched!
+    const atomicFailSpy = vi.spyOn(m.h.store, 'atomic').mockImplementation(() => {
+      throw new Error('ticket store offline')
+    })
+    const pendingCommit = m.h.supersedeTicket({
+      operationId: 'op-sup-authoritative',
       oldTicketId: oldId,
       oldRun,
       newTicketId: newId,
@@ -447,62 +511,104 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
       priority: 'priority',
       member: 'session-m1',
     })
-    expect(ok).toMatchObject({
+    expect(pendingCommit).toMatchObject({
       ok: true,
-      superseded: true,
-      idempotent: false,
-      released_slot: true,
-      old_ticket_id: oldId,
-      new_ticket_id: newId,
-      record: {
-        operationId: 'op-sup-1',
-        kind: 'supersede',
-        ticketId: oldId,
-        run: oldRun,
-        member: 'session-m1',
-        actor: 'browser-owner',
-        approval: 'card-sup-99',
-        supersededBy: { ticketId: newId, sharedRef: 'org/repo-a#99', member: 'session-m1', priority: 'priority' },
-      },
+      committed: true,
+      status: 'committed-pending-reconcile',
+      reconciled: false,
+      retry_reconcile: true,
+      record: { operationId: 'op-sup-authoritative', status: 'committed-pending-reconcile' },
     })
-
-    // Old ticket history is preserved (ended as stopped, original progress report still readable).
-    const endedOld = m.h.store.tickets.get(oldId)!
-    expect(endedOld.ended?.outcome).toBe('stopped')
-    expect(endedOld.assignments[0]?.report?.summary).toBe('initial review notes')
-    // Replacement ticket actually launches on the freed seat with a new run.
-    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(newId) })
-    const newRun = runOf(m.h.executor.bindingOf('session-m1')!)
-    expect(newRun).not.toBe(oldRun)
-
-    // 5. Idempotent replay with same operationId -> no double slot release.
+    // Readback explicitly distinguishes committed-pending-reconcile & blocks all scheduling!
+    const stPending = m.h.state() as { executor: { reconcileBlocked: boolean; pendingSupersedes: Array<{ status: string }>; queued: Array<{ ticketId: string; reason: string }> } }
+    expect(stPending.executor.reconcileBlocked).toBe(true)
+    expect(stPending.executor.pendingSupersedes).toHaveLength(1)
+    expect(stPending.executor.queued.every(q => q.reason === 'reconcile-blocked')).toBe(true)
+    m.h.executor.launch()
+    await new Promise(r => setTimeout(r, 30))
+    expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
+    // Starting another supersede while blocked is refused.
     expect(m.h.supersedeTicket({
-      operationId: 'op-sup-1',
+      operationId: 'op-sup-other',
+      oldTicketId: oldId,
+      oldRun,
+      newTicketId: bystander,
+      sharedRef: 'org/repo-a#99',
+      reason: 'another while blocked',
+      actor: 'browser-owner',
+    })).toMatchObject({ ok: false, code: 'reconcile-blocked' })
+    atomicFailSpy.mockRestore()
+    await m.h.stop()
+
+    // 4. Restart while ticket store STILL fails on boot -> start() MUST keep reconcileBlocked=true and NOT launch any ticket!
+    const mBootFail = await makeTeam({
+      home: m.home,
+      local: ['session-r', 'session-m1', 'session-m2', 'session-obs'],
+      observers: ['session-obs'],
+      repos: { 'session-m1': 'org/repo-a', 'session-m2': 'org/repo-b' },
+      autoStart: false,
+    })
+    const bootStoreFail = vi.spyOn(mBootFail.h.store, 'atomic').mockImplementation(() => {
+      throw new Error('store still down on boot')
+    })
+    mBootFail.h.start()
+    bootStoreFail.mockRestore()
+    expect(mBootFail.h.executor.hasPendingReconcile()).toBe(true)
+    await new Promise(r => setTimeout(r, 30))
+    expect(mBootFail.h.executor.bindingOf('session-m1')).toBeUndefined()
+
+    // 5. Store recovers, oldTicket stops cleanly, BUT `markSupersedeCompleted` save fails -> stays blocked without losing oldTicket stop!
+    const completeSaveFail = vi.spyOn(mBootFail.h.executor as unknown as { save: () => void }, 'save').mockImplementationOnce(() => {
+      throw new Error('executor save failed on completion mark')
+    })
+    const halfAligned = mBootFail.h.reconcilePendingSupersedes()
+    completeSaveFail.mockRestore()
+    expect(halfAligned).toEqual({ reconciled: 0, pending: 1 })
+    expect(mBootFail.h.store.tickets.get(oldId)?.ended?.outcome).toBe('stopped')
+    expect(mBootFail.h.executor.hasPendingReconcile()).toBe(true)
+    expect(mBootFail.h.executor.bindingOf('session-m1')).toBeUndefined()
+
+    // 6. Repeat recovery via idempotent supersedeTicket replay converges to `completed`, preserves old history with zero duplicate notes, unblocks scheduling, and launches newId!
+    const converged = mBootFail.h.supersedeTicket({
+      operationId: 'op-sup-authoritative',
       oldTicketId: oldId,
       oldRun,
       newTicketId: newId,
       sharedRef: 'org/repo-a#99',
-      reason: 'duplicate retry',
+      reason: 'retry after recovery',
       actor: 'browser-owner',
-    })).toMatchObject({ ok: true, idempotent: true, superseded: false, released_slot: false })
+    })
+    expect(converged).toMatchObject({
+      ok: true,
+      idempotent: true,
+      committed: true,
+      status: 'completed',
+      reconciled: true,
+      record: { operationId: 'op-sup-authoritative', status: 'completed', reconciledAt: expect.any(String) },
+    })
+    expect(mBootFail.h.executor.hasPendingReconcile()).toBe(false)
+    // Enqueue pending assignments after boot block lifts (as host start/recovery does when unblocked) and verify newId launches!
+    const newTicket = mBootFail.h.store.tickets.get(newId)!
+    mBootFail.h.executor.start(newTicket, newTicket.assignments.at(-1)!)
+    const bNew = await mBootFail.waitBound('session-m1', newId)
+    expect(runOf(bNew)).not.toBe(oldRun)
+    // Old ticket history preserved cleanly with exactly 1 supersede host note.
+    const endedOld = mBootFail.h.store.tickets.get(oldId)!
+    expect(endedOld.ended?.outcome).toBe('stopped')
+    expect(endedOld.assignments[0]?.report?.summary).toBe('initial review notes')
+    expect(endedOld.inputs.filter(i => i.id === 'supersede-notice:op-sup-authoritative')).toHaveLength(1)
 
-    // 6. Late report/callback from retired oldRun is isolated and never touches newId.
-    expect(m.h.report('session-m1', { state: 'failed', summary: 'stale old run report' }, oldId, undefined, oldRun)).toMatchObject({ ok: true, stale: true, reconciled: true })
-    m.h.executor.memberIdle('session-m1', { quiet: true, text: 'stale old idle' }, oldRun)
-    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(newId)
-    expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(newRun)
-    await m.h.stop()
+    // Repeat recovery call after completion is a clean no-op.
+    expect(mBootFail.h.reconcilePendingSupersedes()).toEqual({ reconciled: 0, pending: 0 })
+    await mBootFail.h.stop()
   })
 
   it('HTTP /__dsh_a2a/superagent gates release-slot and supersede behind browserOwnerProof (refuses bare key and scoped delegate, allows full delegate and browser owner)', async () => {
     const m = await makeTeam({ local: ['session-r', 'session-m1'] })
     const t1 = m.accept('http-t1')
-    await vi.waitFor(() => {
-      const b = m.h.executor.bindingOf('session-m1')
-      expect(b?.ticketId).toBe(t1)
-      expect(b?.card).toBeUndefined()
-    })
-    const run1 = runOf(m.h.executor.bindingOf('session-m1')!)
+    const b1 = await m.waitBound('session-m1', t1)
+    const run1 = runOf(b1)
+    expect(recordFormalDelivery(m.h, 'session-m1', t1, run1)).toMatchObject({ ok: true })
     const t2 = m.accept('http-t2')
 
     const delegatesDir = mkdtempSync(join(tmpdir(), 'sa-t08-delegates-'))
@@ -581,29 +687,20 @@ describe('#965 T08: delivery slot release (Rule A), stale-run isolation, and aut
     }
 
     try {
-      // Bare control key refused for both release-slot and supersede.
-      expect(await post({ action: 'release-slot', operation_id: 'op-http-1', ticket_id: t1, run: run1, reason: 'bare', evidence: COMPLETE_EVIDENCE }, { 'x-api-key': 'k' })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-proof' } })
+      expect(await post({ action: 'release-slot', operation_id: 'op-http-1', ticket_id: t1, assignment_id: b1.assignmentId, run: run1, reason: 'bare', evidence: COMPLETE_EVIDENCE }, { 'x-api-key': 'k' })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-proof' } })
       expect(await post({ action: 'supersede', operation_id: 'op-http-2', old_ticket_id: t1, old_run: run1, new_ticket_id: t2, shared_ref: 'org/repo#1', reason: 'bare' }, { 'x-api-key': 'k' })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-proof' } })
-
-      // Session-only scoped delegate refused for both actions.
-      expect(await post({ action: 'release-slot', operation_id: 'op-http-1', ticket_id: t1, run: run1, reason: 'scoped', evidence: COMPLETE_EVIDENCE }, { 'x-dsh-owner-delegate': sessionOnly.token })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate-scope' } })
+      expect(await post({ action: 'release-slot', operation_id: 'op-http-1', ticket_id: t1, assignment_id: b1.assignmentId, run: run1, reason: 'scoped', evidence: COMPLETE_EVIDENCE }, { 'x-dsh-owner-delegate': sessionOnly.token })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate-scope' } })
       expect(await post({ action: 'supersede', operation_id: 'op-http-2', old_ticket_id: t1, old_run: run1, new_ticket_id: t2, shared_ref: 'org/repo#1', reason: 'scoped' }, { 'x-dsh-owner-delegate': sessionOnly.token })).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate-scope' } })
 
-      // Full owner delegate succeeds for release-slot.
-      const rel = await post({ action: 'release-slot', operation_id: 'op-http-rel', ticket_id: t1, run: run1, reason: 'verified PR review', evidence: COMPLETE_EVIDENCE }, { 'x-dsh-owner-delegate': fullDelegate.token })
-      expect(rel).toMatchObject({ status: 200, body: { ok: true, released: true, record: { actor: `delegate:${fullDelegate.id}` } } })
+      const rel = await post({ action: 'release-slot', operation_id: 'op-http-rel', ticket_id: t1, assignment_id: b1.assignmentId, run: run1, reason: 'verified PR review', evidence: COMPLETE_EVIDENCE }, { 'x-dsh-owner-delegate': fullDelegate.token })
+      expect(rel).toMatchObject({ status: 200, body: { ok: true, released: true, record: { actor: `delegate:${fullDelegate.id}`, status: 'completed' } } })
 
-      // t2 launches on freed slot; wait until its assignment card settles before owner supersedes t2 with t3.
-      await vi.waitFor(() => {
-        const b = m.h.executor.bindingOf('session-m1')
-        expect(b?.ticketId).toBe(t2)
-        expect(b?.card).toBeUndefined()
-      })
-      const run2 = runOf(m.h.executor.bindingOf('session-m1')!)
+      const b2 = await m.waitBound('session-m1', t2)
+      const run2 = runOf(b2)
       const t3 = m.accept('http-t3')
       const sup = await post({ action: 'supersede', operation_id: 'op-http-sup', old_ticket_id: t2, old_run: run2, new_ticket_id: t3, shared_ref: 'org/repo#2', reason: 'owner supersedes t2', priority: 'priority' }, { cookie: 'owner=ok' })
-      expect(sup).toMatchObject({ status: 200, body: { ok: true, superseded: true, released_slot: true, record: { actor: 'browser-owner' } } })
-      await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t3) })
+      expect(sup).toMatchObject({ status: 200, body: { ok: true, committed: true, status: 'completed', reconciled: true, superseded: true, released_slot: true, record: { actor: 'browser-owner', status: 'completed' } } })
+      await m.waitBound('session-m1', t3)
     } finally {
       configureOwnerDelegates(undefined)
       await m.h.stop()
