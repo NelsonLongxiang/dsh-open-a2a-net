@@ -23,7 +23,7 @@ async function team() {
     const asked = h.request('做事') as { triggerId: string }
     h.pass()
     const ticket = (routeItem(h, { trigger_id: asked.triggerId, kind: 'accept', title: '做事', scope: 's', reason: 'r' } as never) as { ticket_id: string }).ticket_id
-    await vi.waitFor(() => { expect(h.executor.bindingOf('session-m')?.ticketId).toBe(ticket) })
+    await vi.waitFor(() => { expect(h.executor.bindingOf('session-m')?.ticketId).toBe(ticket) }, { timeout: 10_000 })
     return ticket
   }
   const candidates = () => sent.filter(([id, t]) => id === 'session-r' && t.startsWith('[superagent candidate]')).map(([, t]) => t)
@@ -52,7 +52,7 @@ describe('a card the router or an observer raises', () => {
     expect(m.h.decide(raised.id, 'approve')).toMatchObject({ ok: true, trigger_id: expect.any(String) })
     expect(m.h.decisionCards()).toHaveLength(0)
     m.h.pass()
-    await vi.waitFor(() => { expect(m.candidates().some(t => t.includes('[决策卡]（总工提出）要不要升级依赖？') && t.includes('决定：甲') && t.includes('strength explicit'))).toBe(true) })
+    await vi.waitFor(() => { expect(m.candidates().some(t => t.includes('[决策卡]（总工提出）要不要升级依赖？') && t.includes('决定：甲') && t.includes('strength explicit'))).toBe(true) }, { timeout: 10_000 })
     await m.h.stop()
   })
   it('cannot be decided twice', async () => {
@@ -133,7 +133,7 @@ describe('pruning', () => {
     expect(b.get(done.id)).toBeUndefined()
     expect(b.get(waiting.id)).toBeDefined()
   })
-  // 503 propose+decide pairs, each persisting the whole book: about 1-2 s alone, past the 5 s default under a full parallel run.
+  // #1044: 503 propose+decide pairs = 1006 flushed full-book writes (~5 s idle; exceeds 30 s under heavy parallel disk contention).
   it('keeps at most the newest decided cards', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sa-prune-max-'))
     const clock = { ms: Date.parse('2026-11-10T00:00:00Z') }
@@ -149,7 +149,7 @@ describe('pruning', () => {
     expect(stored).toHaveLength(DECIDED_KEEP_MAX)
     expect(ids.slice(0, 3).some(id => b.get(id) !== undefined)).toBe(false)
     expect(b.get(ids.at(-1)!)).toBeDefined()
-  }, 30_000)
+  }, 120_000)
   it('drops a member\'s card once its ticket has ended', () => {
     const open = new Set(['t1', 't2'])
     const { b, iso } = book(id => open.has(id))

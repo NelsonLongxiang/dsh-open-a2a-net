@@ -53,10 +53,13 @@ describe('browserOwnerProof deferAudit', () => {
     const none = browserOwnerProof(login, req({ cookie: 'ok' }), { deferAudit: true })
     if (!none.ok) throw new Error('refused'); expect(none.commit({})).toBe(false)
   })
-  it('without the option nothing changes: the delegate line is written at proof time with exactly the old five fields, the answer is { ok: true }', () => {
+  it('without deferAudit, proof-time audit includes the S3 route action and keeps the legacy result', () => {
     const { lines } = book()
     expect(browserOwnerProof(login, req({ [OWNER_DELEGATE_HEADER]: 'tok' }))).toEqual({ ok: true })
-    expect(Object.keys(lines()[0]!)).toEqual(['at', 'id', 'name', 'method', 'path'])
+    expect(lines()).toEqual([{
+      at: expect.any(String), id: 'd-1', name: '带教', method: 'POST',
+      path: '/__dsh_a2a/user/session/prompt', action: 'session.prompt',
+    }])
     expect(browserOwnerProof(login, req({ cookie: 'ok' }))).toEqual({ ok: true }); expect(lines()).toHaveLength(1)
   })
 })
