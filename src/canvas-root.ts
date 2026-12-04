@@ -124,16 +124,26 @@ export interface RequesterLinkDeps {
   readonly store: Pick<CanvasStore, 'addRequester'>
   readonly deposited: (handle: string) => boolean
   readonly pinHome: (handle: string, requested?: unknown) => Promise<{ ok: true; home?: string } | { ok: false; error: string }>
+  /** #856: synchronous target ownership check re-verified AFTER async `pinHome` immediately before `store.addRequester`. */
+  readonly verifyTarget?: () => { ok: true } | { ok: false; error: string }
 }
 
 async function pinAndAddRequester(
-  d: Pick<RequesterLinkDeps, 'store' | 'pinHome'>,
+  d: Pick<RequesterLinkDeps, 'store' | 'pinHome' | 'verifyTarget'>,
   canvas: string, handle: string, home: unknown, label: string,
 ): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
   if (!CLI_HANDLE_RE.test(handle)) return { ok: false, error: `${handle} is not a CLI handle (<name>/<16 hex>)` }
+  if (d.verifyTarget !== undefined) {
+    const before = d.verifyTarget()
+    if (!before.ok) return before
+  }
   const pin = await d.pinHome(handle, home)
   if (!pin.ok) return pin
   if (pin.home === undefined) return { ok: false, error: `no single linked host lists this ${label}: pass home (the host it is deposited on)` }
+  if (d.verifyTarget !== undefined) {
+    const atCommit = d.verifyTarget()
+    if (!atCommit.ok) return atCommit
+  }
   return d.store.addRequester(canvas, handle, pin.home)
     ? { ok: true, home: pin.home }
     : { ok: false, error: `the ${label} cannot be linked to ${canvas}: it is a member there, pinned to another home, or the requester cap is reached` }

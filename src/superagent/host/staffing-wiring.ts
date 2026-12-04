@@ -82,9 +82,22 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     canvasRemoveMember: (name, member) => isRemoteMemberRef(member) ? !w.canvasStore.isSuspended(name, member) && w.canvasStore.removeMember(name, member) : w.revokeCanvasMember(member, 'remove', name),
     canvasMembers: name => w.canvasStore.membersOf(name),
     canvasCliHome: member => w.canvasStore.cliHomeOf(member),
-    // #856: external requesters on a superagent team canvas through the shared linkCanvasRequester gate.
-    canvasAddRequester: (name, handle, home) => linkCanvasRequester({ store: w.canvasStore, deposited: w.cliDeposited ?? (() => false), pinHome: w.cliHomeForAdd }, name, handle, home),
-    canvasRemoveRequester: (name, handle) => w.canvasStore.removeRequester(name, handle),
+    // #856: external requesters on a superagent team canvas through the shared linkCanvasRequester gate with commit-point ownership re-check.
+    canvasAddRequester: (name, handle, home, verifyTarget) => linkCanvasRequester({
+      store: w.canvasStore,
+      deposited: w.cliDeposited ?? (() => false),
+      pinHome: w.cliHomeForAdd,
+      verifyTarget: () => {
+        if (!w.canvasStore.hasTeam(name)) return { ok: false, error: `canvas ${name} no longer exists` }
+        if (w.teams.ofCanvas(name) === undefined) return { ok: false, error: `canvas ${name} is not a superagent team's canvas` }
+        return verifyTarget !== undefined ? verifyTarget() : { ok: true }
+      },
+    }, name, handle, home),
+    canvasRemoveRequester: (name, handle, verifyTarget) => {
+      if (!w.canvasStore.hasTeam(name) || w.teams.ofCanvas(name) === undefined) return false
+      if (verifyTarget !== undefined && !verifyTarget().ok) return false
+      return w.canvasStore.removeRequester(name, handle)
+    },
     canvasRequesters: name => w.canvasStore.requestersOf(name),
     ...(w.a2aHome !== undefined && w.a2aConfig !== undefined ? networkDeps(w.a2aHome, w.a2aConfig) : {}),
     ...(w.sessionOps !== undefined ? { sessionJoin: w.sessionOps.join, sessionLeave: w.sessionOps.leave, sessionJoined: w.sessionOps.joined } : {}),

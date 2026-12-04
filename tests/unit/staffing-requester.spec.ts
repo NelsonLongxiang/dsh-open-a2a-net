@@ -429,4 +429,161 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(String(depApplied.reason)).toContain('deposited on this host')
     expect(new CanvasStore(canvasPath).requestersOf('ops-team')).toEqual([CLI_A])
   })
+
+  it('re-verifies exact approved target ownership synchronously at the commit point after async home pinning and during undo recovery', async () => {
+    const { linkCanvasRequester } = await import('../../src/canvas-root.ts')
+    // 1. Direct commit-point check in linkCanvasRequester: target drifts while pinHome is suspended -> refused with zero store write.
+    const dirDirect = mkdtempSync(join(tmpdir(), 'staffing-req-commit-'))
+    const storeDirect = new CanvasStore(join(dirDirect, 'canvas.json'))
+    storeDirect.create('ops-team')
+    let stillOwned = true
+    const directRes = await linkCanvasRequester({
+      store: storeDirect,
+      deposited: () => false,
+      pinHome: async () => {
+        stillOwned = false
+        return { ok: true, home: HOME_A }
+      },
+      verifyTarget: () => stillOwned ? { ok: true } : { ok: false, error: 'canvas ops-team ownership drifted during pinHome' },
+    }, 'ops-team', CLI_A, HOME_A)
+    expect(directRes).toEqual({ ok: false, error: 'canvas ops-team ownership drifted during pinHome' })
+    expect(storeDirect.requestersOf('ops-team')).toEqual([])
+
+    // Helper building an isolated createStaffing harness where canvas ownership can drift dynamically mid-flight.
+    const makeHarness = (opts: {
+      initialOwner?: 'primary' | 'team-b' | undefined
+      pinHook?: (phase: { call: number; handle: string }) => void
+      failStep2?: boolean
+    } = {}) => {
+      const dir = mkdtempSync(join(tmpdir(), 'staffing-req-toctou-'))
+      const canvasPath = join(dir, 'canvas.json')
+      const store = new CanvasStore(canvasPath)
+      store.create('ops-team')
+      let owner: 'primary' | 'team-b' | undefined = opts.initialOwner ?? 'primary'
+      const teamPrimary = { settings: { canvas: 'ops-team', router: ROUTER, members: [ROUTER], rules: [], dispatch: '', profiles: {} } }
+      const teamB = { settings: { canvas: 'ops-team', router: ROUTER, members: [ROUTER], rules: [], dispatch: '', profiles: {} } }
+      const teams = {
+        get: (id: string) => id === '' ? teamPrimary : id === 'team-b' ? teamB : undefined,
+        ofCanvas: (c: string) => c !== 'ops-team' ? undefined : owner === 'primary' ? teamPrimary : owner === 'team-b' ? teamB : undefined,
+        idOf: (t: unknown) => t === teamPrimary ? '' : t === teamB ? 'team-b' : undefined,
+        add: () => ({ ok: false as const, error: 'not used' }),
+      }
+      let pinCalls = 0
+      const executor = createStaffing({
+        path: join(dir, 'staffing.json'),
+        teams: teams as never,
+        canvasStore: store,
+        canvasNameReserved: () => false,
+        sessionValid: () => false,
+        presetOf: () => undefined,
+        memberForWrite: async ref => ({ ok: true, member: ref }),
+        cliHomeForAdd: async (handle, req) => {
+          pinCalls += 1
+          opts.pinHook?.({ call: pinCalls, handle })
+          return { ok: true, home: typeof req === 'string' ? req : HOME_A }
+        },
+        cliDeposited: () => false,
+        teamCanvasRefusal: () => undefined,
+        revokeCanvasMember: () => false,
+        logger: { info: () => {}, warn: () => {} },
+      })
+      return {
+        dir,
+        canvasPath,
+        store,
+        executor,
+        setOwner: (next: 'primary' | 'team-b' | undefined) => { owner = next },
+      }
+    }
+
+    // 2. canvas.requester.add: canvas unbound mid-pinHome -> commit-point refuses with zero store write.
+    const hUnbind = makeHarness({
+      pinHook: () => { hUnbind.setOwner(undefined) },
+    })
+    const subUnbind = await hUnbind.executor.submit({
+      id: 'chg-unbind-mid-pin',
+      source: 'owner-local',
+      by: { session: 's-builder' },
+      ops: [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } }],
+    })
+    expect(subUnbind).toMatchObject({ ok: true })
+    const resUnbind = await hUnbind.executor.agree('chg-unbind-mid-pin', 'owner')
+    expect(resUnbind).toMatchObject({ ok: true, entry: { state: 'failed' } })
+    expect(resUnbind.ok && resUnbind.entry.reason).toContain('not a superagent team')
+    expect(new CanvasStore(hUnbind.canvasPath).requestersOf('ops-team')).toEqual([])
+
+    // 3. canvas.requester.add: canvas ownership reassigned primary -> team-b mid-pinHome -> commit-point refuses with zero store write!
+    const hRebound = makeHarness({
+      pinHook: () => { hRebound.setOwner('team-b') },
+    })
+    const subRebound = await hRebound.executor.submit({
+      id: 'chg-rebind-mid-pin',
+      source: 'owner-local',
+      by: { session: 's-builder' },
+      ops: [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } }],
+    })
+    expect(subRebound).toMatchObject({ ok: true })
+    const resRebound = await hRebound.executor.agree('chg-rebind-mid-pin', 'owner')
+    expect(resRebound).toMatchObject({ ok: true, entry: { state: 'failed' } })
+    expect(resRebound.ok && resRebound.entry.reason).toContain('ownership changed from approved team primary to team-b')
+    expect(new CanvasStore(hRebound.canvasPath).requestersOf('ops-team')).toEqual([])
+
+    // 4. canvas.requester.remove undo recovery: step 1 removes CLI_A, step 2 fails, and during undo's async pinHome
+    //    canvas ownership moves from primary -> team-b -> undo refuses restoration, leaves store untouched, and honestly records undo-failed + partial!
+    const hUndoRestore = makeHarness({
+      pinHook: ({ call }) => {
+        // call 1 is the failing step 2 or undo restore of CLI_A; shift ownership during undo restore!
+        if (call === 1) hUndoRestore.setOwner('team-b')
+      },
+    })
+    expect(hUndoRestore.store.addRequester('ops-team', CLI_A, HOME_A)).toBe(true)
+    const subUndoRestore = await hUndoRestore.executor.submit({
+      id: 'chg-undo-restore-drift',
+      source: 'owner-local',
+      by: { session: 's-builder' },
+      ops: [
+        { op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } },
+        // Step 2 fails synchronously (CLI_B is not a requester on ops-team), triggering undo of step 1!
+        { op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_B } },
+      ],
+    })
+    expect(subUndoRestore).toMatchObject({ ok: true })
+    const resUndoRestore = await hUndoRestore.executor.agree('chg-undo-restore-drift', 'owner')
+    expect(resUndoRestore).toMatchObject({ ok: true, entry: { state: 'partial' } })
+    if (resUndoRestore.ok) {
+      expect(resUndoRestore.entry.steps[0]).toMatchObject({ op: 'canvas.requester.remove', state: 'undo-failed' })
+      expect(resUndoRestore.entry.steps[0]?.error).toContain('ownership changed from approved team primary to team-b')
+      expect(resUndoRestore.entry.steps[1]).toMatchObject({ op: 'canvas.requester.remove', state: 'failed' })
+    }
+    // Original requester was NOT restored onto team-b's rebound canvas!
+    expect(new CanvasStore(hUndoRestore.canvasPath).requestersOf('ops-team')).toEqual([])
+
+    // 5. canvas.requester.add undo: step 1 adds CLI_A to primary, then ownership drifts to team-b before step 2 fails ->
+    //    undo refuses removing from team-b's canvas and honestly records undo-failed + partial!
+    const hUndoAdd = makeHarness({
+      pinHook: ({ call }) => {
+        // call 1 succeeds for CLI_A; call 2 (for CLI_B) shifts ownership to team-b so step 2 fails and step 1 undo sees team-b!
+        if (call === 2) hUndoAdd.setOwner('team-b')
+      },
+    })
+    const subUndoAdd = await hUndoAdd.executor.submit({
+      id: 'chg-undo-add-drift',
+      source: 'owner-local',
+      by: { session: 's-builder' },
+      ops: [
+        { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } },
+        { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_B, home: HOME_B } },
+      ],
+    })
+    expect(subUndoAdd).toMatchObject({ ok: true })
+    const resUndoAdd = await hUndoAdd.executor.agree('chg-undo-add-drift', 'owner')
+    expect(resUndoAdd).toMatchObject({ ok: true, entry: { state: 'partial' } })
+    if (resUndoAdd.ok) {
+      expect(resUndoAdd.entry.steps[0]).toMatchObject({ op: 'canvas.requester.add', state: 'undo-failed' })
+      expect(resUndoAdd.entry.steps[0]?.error).toContain('ownership changed from approved team primary to team-b')
+      expect(resUndoAdd.entry.steps[1]).toMatchObject({ op: 'canvas.requester.add', state: 'failed' })
+    }
+    // Step 1's undo did NOT silently mutate team-b's canvas; CLI_A stays intact and CLI_B was never written.
+    expect(new CanvasStore(hUndoAdd.canvasPath).requestersOf('ops-team')).toEqual([CLI_A])
+  })
 })
