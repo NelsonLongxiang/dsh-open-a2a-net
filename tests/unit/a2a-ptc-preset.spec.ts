@@ -26,7 +26,7 @@ const persona = plugins.find(row => row.id === 'persona')!.config
 const all = (entries: Entry[]): Entry[] => entries.flatMap(row => [row, ...(row.group ? all(row.config) : [])])
 
 it('ships the sixth preset as a general preset with its own stable id and display name', () => {
-  expect(declarations.map(row => row.config.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'a2a-net-ptc'])
+  expect(declarations.map(row => row.config.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc'])
   expect(declaration.id).toBe('preset-a2a-net-ptc')
   expect(declaration.config.name).toBe('A2A 协作（PTC）')
   expect(A2A_PTC_ID).toBe('a2a-net-ptc')

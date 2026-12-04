@@ -25,7 +25,7 @@ const { load } = requireLoader('js-yaml')
 const { entryListSchema, applyEntryPatches } = requireLoader('@deepseek-ai/cordis-plugin-include')
 const rows = applyEntryPatches([], load(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'), { schema: entryListSchema }), message => { throw Error(message) })
 const presets = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
-assert.deepEqual(presets.map(row => row.config.id), ['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'a2a-net-ptc'])
+assert.deepEqual(presets.map(row => row.config.id), ['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant', 'a2a-net-ptc'])
 
 const presetPlugins = id => presets.find(row => row.config.id === id).config.plugins
 const toolsOf = id => presetPlugins(id).filter(plugin => plugin.id !== 'persona')

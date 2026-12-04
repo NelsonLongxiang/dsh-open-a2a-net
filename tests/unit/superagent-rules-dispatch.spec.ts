@@ -218,7 +218,7 @@ describe('the owner asks in the session', () => {
 describe('the owner\'s proof for a page edit', () => {
   // Original-request browser-owner proof is exercised in superagent-owner-proof.spec.ts.
   it('asks only for writes that touch a rule', () => {
-    for (const settings of [{ rules: [] }, { dispatch: '' }, { profiles: {} }]) expect(touchesRules(settings)).toBe(true)
+    for (const settings of [{ rules: [] }, { dispatch: '' }, { profiles: {} }, { assistantMcpServers: { 'session-pa': ['market'] } }, { assistantMcpServers: null }]) expect(touchesRules(settings)).toBe(true)
     expect(touchesRules({ acceptMode: 'auto', bots: { a2a: [] } })).toBe(false)
   })
 })
