@@ -515,6 +515,9 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
+    // #1051: reconcile persisted open `running` assignments that lost their executor binding across restart
+    // (either rebind to the known eligible member, or mark deliveryFailed + note so retry can immediately recover).
+    this.reconcileOrphanedRunningAssignments()
     for (const ticket of this.store.tickets.open()) {
       const latest = ticket.assignments.at(-1)
       if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
@@ -1241,6 +1244,88 @@ export class SuperagentHost {
     return [head + ':', clip(text, PROMPT_MAX)]
   }
 
+  /**
+   * #1051: reconcile open tickets whose persisted latest assignment is `running` yet has no active or parked binding in
+   * `executor.json` after a host restart.
+   * - When the prior holder (`ticketMembers` / `lastMembers`) is still an eligible member of the pool, rebind it using
+   *   the exact same `settled` predicate as upstream `Assignments.interrupted` (`report.state` in
+   *   `waiting|ready|blocked|failed` with no delivery at or after `report.at`): settled assignments rebind as `parked`
+   *   so their next report/ack succeeds; unsettled assignments rebind as `active` and feed upstream's
+   *   `assignmentInterrupted` so restart recovery matches the kept-binding path.
+   * - Otherwise (holder unknown, left the team, or excluded), record `deliveryFailed` and a host note so `ticketStage`
+   *   and `retry` immediately reflect that the assignment has no live holder and can be retried.
+   */
+  private reconcileOrphanedRunningAssignments(): void {
+    let pool: readonly string[] = []
+    try { pool = this.pool() } catch { pool = [] }
+    for (const ticket of this.store.tickets.open()) {
+      const latest = ticket.assignments.at(-1)
+      if (latest === undefined || latest.state !== 'running') continue
+      if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
+      const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
+      if (eligible) {
+        const report = latest.report
+        const busy = !!latest.deliveredAt && !!report && latest.deliveredAt >= report.at
+        const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+        if (settled) {
+          this.executor.rebindRunning(ticket, latest, candidate, 'parked')
+          this.d.logger.info('superagent: #1051 rebound orphaned parked running assignment %s of %s to %s', latest.id, ticket.id, candidate)
+          if (ticket.undelivered.length > 0) this.executor.deliver(ticket, latest)
+          continue
+        }
+        const binding = this.executor.rebindRunning(ticket, latest, candidate, 'active')
+        this.d.logger.info('superagent: #1051 rebound orphaned active running assignment %s of %s to %s; running restart recovery', latest.id, ticket.id, candidate)
+        if (!isChildTeam(candidate)) {
+          try { this.engine.assignmentInterrupted(ticket.id, latest.id) } catch (error) { this.d.logger.warn('superagent: interrupted %s not recorded: %s', latest.id, String(error)) }
+          const after = this.store.tickets.get(ticket.id)
+          const current = after?.assignments.find(a => a.id === latest.id)
+          if (after === undefined || after.ended !== undefined || current === undefined || current.state === 'ended') {
+            this.executor.dropBinding(binding.assignmentId)
+          }
+        }
+        continue
+      }
+      if (candidate !== undefined && !pool.includes(candidate) && this.executor.memberOfTicket(ticket.id)?.named === false) {
+        this.executor.clearMember(ticket.id)
+      }
+      if (ticket.delivery === undefined) {
+        const reason = 'Host restarted without an executor binding for this running assignment; retry to re-dispatch.'
+        try {
+          this.engine.deliveryFailed(ticket.id, latest.id, reason)
+          this.noteAs(ticket.id, `${reason} (assignment ${latest.id} had no active or parked seat binding after restart.)`, 'host')
+          this.d.logger.warn('superagent: #1051 orphaned running assignment %s of %s marked retryable (%s)', latest.id, ticket.id, candidate ?? 'unknown-member')
+        } catch (error) {
+          this.d.logger.warn('superagent: orphaned running assignment %s of %s not marked retryable: %s', latest.id, ticket.id, String(error))
+        }
+      }
+    }
+  }
+
+  /**
+   * Retry a stalled open ticket. Besides upstream's failed/blocked/delivery-failed tickets, #1051 also transitions an
+   * open ticket whose latest assignment is `running` yet has no active or parked binding in the executor into a retryable
+   * state with a host note so `retry` never deadlocks on an unbound running assignment. A healthy `running` assignment
+   * still bound to a seat keeps upstream's `notRetryable` refusal.
+   */
+  retryTicket(ticketId: string): Ticket {
+    const ticket = this.store.tickets.get(ticketId)
+    const latest = ticket?.assignments.at(-1)
+    if (
+      ticket !== undefined
+      && ticket.ended === undefined
+      && latest !== undefined
+      && latest.state === 'running'
+      && !this.executor.list().some(b => b.assignmentId === latest.id)
+      && ticket.delivery === undefined
+    ) {
+      const reason = 'Running assignment has no active or parked seat binding; marked retryable.'
+      this.engine.deliveryFailed(ticket.id, latest.id, reason)
+      this.noteAs(ticket.id, `${reason} (assignment ${latest.id} was unbound when retry was requested.)`, 'host')
+    }
+    return this.engine.retryTicket(ticketId)
+  }
+
   /** Give a ticket to another member: one still waiting for its first, or one whose member reported it cannot go on (design D6, D7a). */
   assignTicket(ticketId: string, value: string): Record<string, unknown> {
     const ticket = this.store.tickets.get(ticketId)
@@ -1257,7 +1342,7 @@ export class SuperagentHost {
     // A refused reassignment leaves nothing changed (#690 F1): the running member keeps the ticket, its name and its hold.
     const before = this.executor.memberOfTicket(ticketId)
     this.executor.setMember(ticketId, member)
-    try { this.engine.retryTicket(ticketId) } catch (error) {
+    try { this.retryTicket(ticketId) } catch (error) {
       this.executor.restoreMember(ticketId, before)
       return { ok: false, code: error instanceof UserError ? error.code : 'refused', error: `the ticket is running and its member has not reported it cannot go on: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -3108,7 +3193,9 @@ export class SuperagentHost {
   report(member: string, { decision, deliverable, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true } | { ok: false; code: string; error: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
-    const binding = ticketId === undefined ? this.executor.bindingOf(member) : this.executor.bindingFor(member, ticketId)
+    const binding = ticketId === undefined
+      ? (this.executor.bindingOf(member) ?? this.executor.soleParkedOf(member))
+      : this.executor.bindingFor(member, ticketId)
     if (binding === undefined) return ticketId === undefined ? { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' } : this.notYours(member, ticketId)
     const current = this.store.tickets.get(binding.ticketId)
     if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
