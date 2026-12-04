@@ -1,4 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
+// #1044: multi-node mesh boots, CanvasStore fsyncs and same-port restarts exceed default 5s timeout under parallel load.
+vi.setConfig({ testTimeout: 25_000 })
 import { bootNode, reservePort, tmpHome, runContext } from './harness.ts'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -8,8 +10,8 @@ import { encodePublicKey, signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { qualifiedSessionMember } from '../../src/canvas-member.ts'
 const id='session-aaaaaaaa11112222',bare='dsh/aaaaaaaa'
-const post=async(base:string,body:unknown)=>fetch(base+'/__dsh_a2a/canvas',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json())
-const state=async(base:string)=>fetch(base+'/__dsh_a2a/state').then(r=>r.json())
+const post=async(base:string,body:unknown)=>fetch(base+'/__dsh_a2a/canvas',{method:'POST',headers:{'Content-Type':'application/json',Connection:'close'},body:JSON.stringify(body)}).then(r=>r.json())
+const state=async(base:string)=>fetch(base+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json())
 describe('#334 actual source confirmation',()=>{
  it('R1 cross-zone: a different beta host validly signing the pinned beta member is refused, its real key holder is admitted',async()=>{
   const pa=await reservePort(),pb=await reservePort(),px=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb,xu='http://127.0.0.1:'+px

@@ -64,6 +64,20 @@ function makeAgent(id: string, name: string): TestAgent {
 const R_ID = 'session-a0000000aaaa1111', M_ID = 'session-b1111111bbbb2222', O_ID = 'session-c2222222cccc3333', X_ID = 'session-d3333333dddd4444'
 const execAs = (agent: Agent) => ({ signal: new AbortController().signal, agent }) as never
 
+const STALE_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'])
+function isStaleSocketError(error: unknown): boolean {
+  const e = error as { code?: unknown; cause?: { code?: unknown } } | null | undefined
+  const code = typeof e?.cause?.code === 'string' ? e.cause.code : typeof e?.code === 'string' ? e.code : undefined
+  return code !== undefined && STALE_SOCKET_CODES.has(code)
+}
+async function retryOnStaleSocket<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try { return await fn() } catch (error) {
+      if (i >= attempts || !isStaleSocketError(error)) throw error
+    }
+  }
+}
+
 async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(TimerService)
@@ -80,14 +94,15 @@ async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) 
   // Restart fixtures reuse this listener; never let a prior generation's pooled control socket cross the remount.
   const post = async (path: string, body: unknown): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...login }, body: JSON.stringify(body) })).json() as Record<string, any>
   const sa = async (body: unknown): Promise<Record<string, any>> => await post('/__dsh_a2a/superagent', body)
-  const state = async (): Promise<Record<string, any>> => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/superagent`)).json() as Record<string, any>
+  const state = async (): Promise<Record<string, any>> => await retryOnStaleSocket(async () => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/superagent`, { headers: { Connection: 'close' } })).json() as Record<string, any>)
   const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> => await ctx.tools.get(name)!.execute(args, execAs(from)) as Record<string, any>
-  for (const a of [R!, M!, O!, X!]) await post('/__dsh_a2a/join', { id: String(a.id) })
+  // Same-port restarts may hit a stale keep-alive socket left in undici's pool by a peer's background discovery probe.
+  for (const a of [R!, M!, O!, X!]) await retryOnStaleSocket(() => post('/__dsh_a2a/join', { id: String(a.id) }))
   // Design v5: the team is the canvas team `team`. Take off the canvas whoever is no longer in it, add the router and the
   // members, then bind it — as the owner does in the planning view and the 团队 tab.
   const team = async (router: string | null, members: string[] = [], extra: Record<string, unknown> = {}): Promise<Record<string, any>> => {
     const want = [...(router !== null ? [router] : []), ...members]
-    const a2aState = await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/state`)).json() as any
+    const a2aState = await retryOnStaleSocket(async () => await (await globalThis.fetch(`http://127.0.0.1:${port}/__dsh_a2a/state`, { headers: { Connection: 'close' } })).json() as any)
     const now: string[] = a2aState.canvas?.teams?.find((t: any) => t.name === 'team')?.members?.map((x: any) => x.id) ?? []
     for (const id of now) if (!want.includes(id)) await post('/__dsh_a2a/canvas', { action: 'remove-member', name: 'team', id })
     for (const id of want) if (!now.includes(id)) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
@@ -212,16 +227,16 @@ describe('superagent engine in the a2a host', () => {
     try{
       expect(await postJson(b.baseUrl,'/__dsh_a2a/join',{id:receiverId}).then(r=>r.json())).toMatchObject({id:receiverId,team:receiver})
       expect(await m.team(R_ID,[M_ID],{sources:{a2a:true}})).toMatchObject({ok:true})
-      await vi.waitFor(async()=>{const s=await m.state();expect(s.a2a.address).toBeTruthy();const card=await fetch(au+'/a2a/cli/'+encodeURIComponent(s.a2a.address)+'/.well-known/agent-card.json');expect(card.status).toBe(200)},{timeout:8000})
+      await vi.waitFor(async()=>{const s=await m.state();expect(s.a2a.address).toBeTruthy();const card=await retryOnStaleSocket(()=>fetch(au+'/a2a/cli/'+encodeURIComponent(s.a2a.address)+'/.well-known/agent-card.json',{headers:{Connection:'close'}}));expect(card.status).toBe(200)},{timeout:15_000})
       const request=await m.sa({action:'request',text:'one retained original business request'})
-      await vi.waitFor(()=>expect(m.R.steered.some(x=>x.includes(request.triggerId))).toBe(true),{timeout:8000})
+      await vi.waitFor(()=>expect(m.R.steered.some(x=>x.includes(request.triggerId))).toBe(true),{timeout:15_000})
       const accepted=await m.tool('superagent_route',m.R,{items:[{trigger_id:request.triggerId,kind:'accept',title:'retained original ticket',scope:'fixture original only',reason:'owner fixture',member:M_ID}]})
       const ticket=accepted.results[0].ticket_id
-      await vi.waitFor(async()=>expect((await m.state()).executor.bindings.some((r:any)=>r.ticketId===ticket)).toBe(true),{timeout:8000})
+      await vi.waitFor(async()=>expect((await m.state()).executor.bindings.some((r:any)=>r.ticketId===ticket)).toBe(true),{timeout:15_000})
       const raised=await m.tool('a2a_outbound_request',m.M,{ticket_id:ticket,address:receiver,text:'one exact original request body',why:'fixture'})
       expect(raised.ok).toBe(true)
       expect(await m.post('/__dsh_a2a/superagent/decisions',{id:raised.card_id,how:'choose',option:'批准：以团队名义发出'})).toMatchObject({ok:true,approved:true})
-      await vi.waitFor(async()=>expect((await m.state()).outbound.find((r:any)=>r.card===raised.card_id)?.state).toBe('failed'),{timeout:8000})
+      await vi.waitFor(async()=>expect((await m.state()).outbound.find((r:any)=>r.card===raised.card_id)?.state).toBe('failed'),{timeout:15_000})
       const stateDir=join(home,'a2a','superagent'),outFile=join(stateDir,'outbound.json'),decisionFile=join(stateDir,'decisions.json')
       await m.dispose()
       const original=JSON.parse(readFileSync(outFile,'utf8'))[raised.card_id];delete original.approval;delete original.attempts
@@ -230,12 +245,12 @@ describe('superagent engine in the a2a host', () => {
       const decisions=JSON.parse(readFileSync(decisionFile,'utf8')),first=decisions.find((r:any)=>r.id===raised.card_id);delete first.outbound;decisions.push({...first,id:second.card})
       writeFileSync(decisionFile,JSON.stringify(decisions))
       m=await mount(home,{teamScopeRouting:true,forwardDirect:false,peers:[bu],originClaimUrl:au,asyncNudgeDelayMs:86400000},pa)
-      await vi.waitFor(async()=>{const s=await m.state();expect(s.a2a.address).toBeTruthy();const card=await fetch(au+'/a2a/cli/'+encodeURIComponent(s.a2a.address)+'/.well-known/agent-card.json');expect(card.status).toBe(200)},{timeout:8000})
-      const key=await fetch(bu+'/.well-known/agent-card.json').then(r=>r.json()) as any
+      await vi.waitFor(async()=>{const s=await m.state();expect(s.a2a.address).toBeTruthy();const card=await retryOnStaleSocket(()=>fetch(au+'/a2a/cli/'+encodeURIComponent(s.a2a.address)+'/.well-known/agent-card.json',{headers:{Connection:'close'}}));expect(card.status).toBe(200)},{timeout:15_000})
+      const key=await retryOnStaleSocket(()=>fetch(bu+'/.well-known/agent-card.json',{headers:{Connection:'close'}}).then(r=>r.json())) as any
       const prepare={action:'outbound-narrow-prepare',card_id:original.card,task_id:original.task,reconciliation:'sender owner verified original failures, unchanged identity and no other active dispatch',checked_original_chain:true,receiver:{home:bu,key:key.publicKey,session:receiverId}}
-      const noOwner=await fetch(au+'/__dsh_a2a/superagent',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(prepare)});expect(noOwner.status).toBe(401)
+      const noOwner=await retryOnStaleSocket(()=>fetch(au+'/__dsh_a2a/superagent',{method:'POST',headers:{'Content-Type':'application/json',Connection:'close'},body:JSON.stringify(prepare)}));expect(noOwner.status).toBe(401)
       const prepared=await m.sa(prepare);expect(prepared,JSON.stringify(prepared)).toMatchObject({ok:true})
-      const grant=await fetch(bu+'/__dsh_a2a/request-recovery',{method:'POST',headers:{'Content-Type':'application/json',...mockGuiLogin()},body:JSON.stringify({action:'grant',proposal:prepared.proposal,reconciliation:'Receiver owner checked both original failures and stopped their old dispatch chain.',checked_not_admitted:true})}).then(r=>r.json()) as any
+      const grant=await fetch(bu+'/__dsh_a2a/request-recovery',{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...mockGuiLogin()},body:JSON.stringify({action:'grant',proposal:prepared.proposal,reconciliation:'Receiver owner checked both original failures and stopped their old dispatch chain.',checked_not_admitted:true})}).then(r=>r.json()) as any
       expect(grant,JSON.stringify(grant)).toMatchObject({ok:true})
       let posts=0;const native=globalThis.fetch.bind(globalThis)
       spy=vi.spyOn(globalThis,'fetch').mockImplementation(async(url,init)=>{const isRequest=String(url)===bu+'/a2a/direct'&&init?.method==='POST'&&String(init.body).includes('request_recovery');if(isRequest)posts++;const r=await native(url,init);if(lost&&isRequest&&r.ok)throw new TypeError('lost response after receiver accepted');return r})
@@ -243,18 +258,18 @@ describe('superagent engine in the a2a host', () => {
       const sent=await m.sa(send);expect(sent).toMatchObject({ok:!lost,state:lost?'unknown':'accepted',task:prepared.proposal.binding.taskId})
       const reconciled=await m.sa({...send,action:'outbound-narrow-reconcile'});expect(reconciled).toMatchObject({ok:true,state:'accepted',task:sent.task})
       expect(await m.sa({...send,card_id:second.card,task_id:second.task})).toMatchObject({ok:true,state:'accepted',task:sent.task});expect(posts).toBe(1)
-      await vi.waitFor(()=>expect(b.steered).toHaveLength(1))
+      await vi.waitFor(()=>expect(b.steered).toHaveLength(1),{timeout:15_000})
       const sa=await m.state(),sender=sa.a2a.address
       const replied=await b.ctx.tools.get('a2a_route')!.execute({team:sender,message:'[A2A receipt] task '+sent.task+' exact original outcome\n'+JSON.stringify({outcome:'completed',disposition:'result'}),async:true},{agent:b.agents.agent,signal:new AbortController().signal} as never) as any
       expect(replied.ok,JSON.stringify(replied)).toBe(true)
       expect(source).toBeDefined()
       // Exercise the real mailbox read once, rather than waiting on the production 15-second watch cadence.
       await pollMailbox(source!.context,new AbortController().signal)
-      await vi.waitFor(async()=>{const data=await m.state();expect(data.outbound.filter((r:any)=>r.ticketId===ticket).every((r:any)=>r.narrowRecovery?.phase==='answered'&&r.narrowRecovery.noted===true)).toBe(true);expect(data.tickets.find((t:any)=>t.id===ticket).inputs.filter((x:any)=>x.kind==='note'&&x.text.includes('原外发窄恢复')).length).toBe(1)},{timeout:8000})
+      await vi.waitFor(async()=>{const data=await m.state();expect(data.outbound.filter((r:any)=>r.ticketId===ticket).every((r:any)=>r.narrowRecovery?.phase==='answered'&&r.narrowRecovery.noted===true)).toBe(true);expect(data.tickets.find((t:any)=>t.id===ticket).inputs.filter((x:any)=>x.kind==='note'&&x.text.includes('原外发窄恢复')).length).toBe(1)},{timeout:15_000})
       const final=await m.state();for(const r of final.outbound.filter((r:any)=>r.ticketId===ticket))expect(r).toMatchObject({state:'failed',task:r.card===original.card?original.task:second.task})
       expect(posts).toBe(1);expect(b.steered).toHaveLength(1)
     }finally{spy?.mockRestore();sourceSpy.mockRestore();await m.dispose();await b.dispose()}
-  },25000)
+  },45_000)
 
 
   it.each(['source-off', 'paused'] as const)('R1: %s refuses before consuming the outbound decision; the same card survives restart and sends once', async blocked => {
