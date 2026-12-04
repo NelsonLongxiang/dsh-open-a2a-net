@@ -54,7 +54,7 @@ function fixture() {
 const request = (x: StaffingExecutor, ops: readonly StaffingOpInput[]) =>
   x.submit({ id: 'approved', source: 'owner-local', by: { session: 'session-builder' }, ops })
 const op = (operation: 'add' | 'remove', handle = A): StaffingOpInput => ({ op: operation === 'add' ? 'canvas.requester.add' : 'canvas.requester.remove', params: { canvas: CANVAS, handle } })
-const message = (mode: string) => mode === 'missing' ? 'no longer exists' : 'approved superagent'
+const message = (mode: string) => mode === 'missing' ? 'no longer exists' : mode === 'reassigned' ? 'approved team' : 'superagent'
 
 describe('#856 final requester write approval', () => {
   it.each(['add', 'remove'] as const)('retains the approved team across reload and refuses reassignment before %s', async operation => {
@@ -65,7 +65,7 @@ describe('#856 final requester write approval', () => {
     const restored = w.build()
     w.mutate('reassigned')
     await restored.agree('approved', 'owner')
-    expect(restored.get('approved')).toMatchObject({ state: 'failed', steps: [{ state: 'failed', error: expect.stringContaining('approved superagent') }] })
+    expect(restored.get('approved')).toMatchObject({ state: 'failed', steps: [{ state: 'failed', error: expect.stringContaining('approved team') }] })
     expect(w.pin).not.toHaveBeenCalled()
     expect(w.store.requestersOf(CANVAS)).toEqual(operation === 'remove' ? [A] : [])
   })
@@ -136,14 +136,14 @@ describe('#856 final requester write approval', () => {
     await request(w.executor, [op('add'), op('add', B)])
     const remove = vi.spyOn(w.store, 'removeRequester')
     await w.executor.agree('approved', 'owner')
-    expect(w.build().get('approved')).toMatchObject({ state: 'partial', steps: [{ state: 'undo-failed', error: expect.stringContaining('approved superagent') }, { state: 'failed' }] })
+    expect(w.build().get('approved')).toMatchObject({ state: 'partial', steps: [{ state: 'undo-failed', error: expect.stringContaining('approved team') }, { state: 'failed' }] })
     expect(remove).not.toHaveBeenCalled()
     expect(w.store.requestersOf(CANVAS)).toEqual([A])
   })
 
   it('a missing commit guard fails closed even for an untyped caller', async () => {
     const w = fixture()
-    const out = await linkCanvasRequester({ store: w.store, deposited: () => false, pinHome: w.pin }, CANVAS, A, HOME, undefined as never)
+    const out = await linkCanvasRequester({ store: w.store, deposited: () => false, pinHome: w.pin }, CANVAS, A, HOME)
     expect(out).toMatchObject({ ok: false, error: expect.stringContaining('target check is required') })
     expect(w.pin).not.toHaveBeenCalled()
     expect(w.store.requestersOf(CANVAS)).toEqual([])

@@ -14,7 +14,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
-import { builderSessions, orgInventory, type BlueprintDiffContext, type InventoryInput } from '../superagent/host/builder-tools.ts'
+import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
   buildBlueprintView,
   buildBuilderDelegateMessage,
@@ -40,8 +40,9 @@ export interface BuilderRequestFaceDeps {
 
 export interface BuilderBlueprintFaceDeps {
   readonly getEntry: (id: string) => StaffingEntry | undefined
-  readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
-  readonly diffContext?: () => BlueprintDiffContext
+  readonly teamRules: (team: string) => DiffTeamState | undefined
+  /** #968 I2: the host's current canvases and session state, so the page shows the same "现在" lines as the builder's tool. */
+  readonly diffContext?: () => DiffContext
   readonly ruleRevision: (teamId: string, scope: string) => number | undefined
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
   readonly now?: () => number

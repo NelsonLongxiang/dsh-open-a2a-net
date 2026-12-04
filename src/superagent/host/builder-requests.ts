@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from 'node:path'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { NEUTRAL_SOURCES } from '../../node-self.ts'
-import { blueprintDiff, type BlueprintDiffContext } from './builder-tools.ts'
+import { blueprintDiff, type DiffContext, type DiffTeamState } from './builder-tools.ts'
 import type { StaffingEntry } from './staffing.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -244,8 +244,8 @@ export function evaluateBlueprintValidity(
 export function buildBlueprintView(
   entry: StaffingEntry,
   deps: {
-    readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
-    readonly diffContext?: BlueprintDiffContext
+    readonly teamRules: (team: string) => DiffTeamState | undefined
+    readonly diffContext?: DiffContext
     readonly ruleRevision: (teamId: string, scope: string) => number | undefined
     readonly review: BlueprintReviewRecord | undefined
     readonly thread: BuilderRequestThread | undefined

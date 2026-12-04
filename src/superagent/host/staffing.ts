@@ -725,6 +725,7 @@ export class StaffingExecutor {
       // and re-verify it synchronously right before every write (including after async home-pinning and during undo recovery).
       const approvedTeam = created.get(canvas) ?? entry.requesterTargets?.[canvas]
       const verifyTarget = (): { ok: true } | { ok: false; error: string } => {
+        if (typeof approvedTeam !== 'string') return { ok: false, error: `canvas ${canvas} has no recorded approved team: propose afresh` }
         if (!this.d.canvasExists(canvas)) {
           return { ok: false, error: `canvas ${canvas} no longer exists` }
         }

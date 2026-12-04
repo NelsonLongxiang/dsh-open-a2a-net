@@ -14,6 +14,9 @@ function fixture(){
  const deps={ledger,validate,deliver,settle,notify,schedule,warn,now:()=>now}
  return {file,ledger,make,deliver,validate,notify,schedule,warn,settle,deps,worker:new ReceiptOutbox(deps),advance:(ms:number)=>{now+=ms}}
 }
+// TaskLedger persists with file+dir fsync on every mutation; capacity loops perform 126–150 fsyncs and can exceed Vitest's 5s default under disk I/O contention.
+const FSYNC_LOOP_TIMEOUT_MS=20_000
+const SINGLEFLIGHT_TIMEOUT_MS=15_000
 describe('authored receipt return outbox',()=>{
  it('F2 caller dispatch reservation survives restart and cannot be reused to authorize a new POST',()=>{
   const f=fixture();f.ledger.reserveDispatch('outgoing','a'.repeat(64));const raw=JSON.parse(readFileSync(f.file,'utf8'));expect(raw.dispatchReservations).toEqual([{taskId:'outgoing',fingerprint:'a'.repeat(64),createdAt:1_000_000}])
@@ -32,12 +35,12 @@ describe('authored receipt return outbox',()=>{
   expect(JSON.parse(readFileSync(f.file,'utf8')).receiptOutbox[0].text).toBe(receipt.text)
   const restored=new TaskLedger(f.file,{now:()=>1_000_000+25*60*60_000});expect(restored.find('job')?.status).toBe('dead');expect(restored.receiptObservation('job')).toMatchObject({receiptRecovery:{state:'retained'}})
   restored.cancel('job');expect(restored.receipts()).toEqual([])
- })
+ },FSYNC_LOOP_TIMEOUT_MS)
  it('F2 refuses new work when all slots protect undelivered results without changing disk or counters',()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make())
   for(let i=1;i<64;i++){const id='protected-'+i;f.ledger.track(id,'beta/aaaaaaaa','local','ctx','work',{kind:'session',id:'alpha/bbbbbbbb'},{receiverSessionId:'session-author'});const text='[A2A receipt] task '+id+' original full result',record={...f.make(),taskId:id,text,birth:receiptBirth(f.ledger.find(id)!),transportId:receiptTransportId(id,'alpha/bbbbbbbb',text)};f.ledger.prepareReceipt({...record,payloadHash:receiptPayloadHash(record)})}
   const before=readFileSync(f.file,'utf8');expect(()=>f.ledger.track('overflow','beta/aaaaaaaa','peer')).toThrow('receipt-protected');expect(readFileSync(f.file,'utf8')).toBe(before);expect(f.ledger.list()).toHaveLength(64);expect(f.ledger.receipts()).toHaveLength(64)
- })
+ },FSYNC_LOOP_TIMEOUT_MS)
  it('F3a rejects lane-only URL, key or full-session changes with unchanged payload digest',()=>{
   const f=fixture(),original=f.make()
   for(const lane of [{kind:'local-session',sessionId:'different'},{kind:'local-cli',key:'different'},{kind:'peer',url:'https://other.example',key:'different'}])expect(parseReceiptOutbox({...original,lane})).toBeUndefined()
@@ -84,10 +87,11 @@ describe('authored receipt return outbox',()=>{
   const f=fixture();f.ledger.markAnswered('job','beta/aaaaaaaa');await f.worker.scan();expect(f.deliver).not.toHaveBeenCalled();expect(f.ledger.receiptFor('job')).toBeUndefined();expect(f.ledger.list()).toHaveLength(1)
  })
  it('singleflight starts before first async validation and returns exactly one delivery',async()=>{
-  const f=fixture();f.ledger.prepareReceipt(f.make());let release!:()=>void
-  f.validate.mockImplementationOnce(async()=>{await new Promise<void>(r=>{release=r});return {ok:true}})
-  const a=f.worker.send('job'),b=f.worker.send('job');await vi.waitFor(()=>expect(release).toBeTypeOf('function'));release();expect(await a).toEqual({confirmed:true});expect(await b).toEqual({confirmed:true});expect(f.deliver).toHaveBeenCalledTimes(1);expect(f.ledger.archive()).toHaveLength(1)
- })
+  const f=fixture();f.ledger.prepareReceipt(f.make());let release!:()=>void,markEntered!:()=>void
+  const entered=new Promise<void>(r=>{markEntered=r})
+  f.validate.mockImplementationOnce(async()=>{const done=new Promise<void>(r=>{release=r});markEntered();await done;return {ok:true}})
+  const a=f.worker.send('job'),b=f.worker.send('job');await entered;release();expect(await a).toEqual({confirmed:true});expect(await b).toEqual({confirmed:true});expect(f.deliver).toHaveBeenCalledTimes(1);expect(f.ledger.archive()).toHaveLength(1)
+ },SINGLEFLIGHT_TIMEOUT_MS)
  it('marks sending before effects and a restart reconciles the same transport without rerunning work',async()=>{
   const f=fixture();f.ledger.prepareReceipt(f.make());f.deliver.mockImplementationOnce(async record=>{const saved=JSON.parse(readFileSync(f.file,'utf8'));expect(saved.receiptOutbox[0]).toMatchObject({phase:'sending',transportId:record.transportId});return {confirmed:false,code:'RECEIPT_ACCEPTANCE_UNKNOWN',retry:true,unknown:true} as never})
   await f.worker.send('job');f.advance(1000)

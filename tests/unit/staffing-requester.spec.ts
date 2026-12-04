@@ -68,7 +68,7 @@ function world(options: {
       return true
     },
     ...(options.omitRequesterDeps ? {} : {
-      canvasAddRequester: (name, handle, home, beforeWrite) => linkCanvasRequester({ store, deposited, pinHome }, name, handle, home, beforeWrite),
+      canvasAddRequester: (name, handle, home, verifyTarget) => linkCanvasRequester({ store, deposited, pinHome, verifyTarget }, name, handle, home),
       canvasRemoveRequester: (name, handle) => store.removeRequester(name, handle),
       canvasRequesters: name => store.requestersOf(name),
     }),

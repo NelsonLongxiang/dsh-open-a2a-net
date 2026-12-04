@@ -5,7 +5,8 @@
  * rather than falling through to remote home pinning.
  */
 import { generateKeyPairSync } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
@@ -28,6 +29,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { signCard } from '../../src/card.ts'
+import { issueOwnerDelegate, OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import { BUILDER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
 import { MockGuiConnection, tmpHome } from './harness.ts'
 
@@ -73,6 +75,13 @@ const LOCAL_CLI = 'local-cli/a1b2c3d4e5f60718'
 describe('#856 host wiring: local CLI deposit guard through src/index.ts and staffing-wiring.ts', () => {
   it('refuses canvas.requester.add for a handle deposited locally on the booted host (kills Q12/Q13)', async () => {
     const home = tmpHome()
+    mkdirSync(join(home, 'a2a'), { recursive: true })
+    const previewDelegate = issueOwnerDelegate(join(home, 'a2a', 'owner-delegates.json'), 'synthetic-preview-reader', 1, {
+      read: path => { try { return readFileSync(path, 'utf8') } catch { return undefined } },
+      write: (path, value) => writeFileSync(path, value),
+      random: () => ({ id: 'synthetic-preview', token: 'dshod_synthetic_' + 'p'.repeat(36) }),
+      now: () => new Date(),
+    })
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -146,6 +155,25 @@ describe('#856 host wiring: local CLI deposit guard through src/index.ts and sta
       expect(created, JSON.stringify(created)).toMatchObject({ ok: true, state: 'awaiting' })
       builder.events.push({ type: 'user/message', time: Date.now() + 1_000, data: { id: 'owner-1', source: { kind: 'user' }, content: [{ type: 'text', text: '同意' }] } })
       expect(await tool('superagent_blueprint_apply', { id: created.id })).toMatchObject({ ok: true, state: 'done' })
+
+      // The merged host context must feed BOTH the #1040 current-state diff and #856 requester preview to tool/page.
+      const combined = await tool('superagent_blueprint_propose', {
+        summary: 'Read both current session and requester context',
+        ops: [{ op: 'session.join', params: { session: ROUTER_ID } }, { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: LOCAL_CLI } }],
+      })
+      expect(combined).toMatchObject({ ok: true })
+      const combinedText = String(combined.diff)
+      expect(combinedText).toContain('现在：已入网')
+      expect(combinedText).toContain('主机 ')
+      expect(combinedText).toContain('团队画布 ops-team（团队 ')
+      const preview = await fetch(
+        baseUrl + '/__dsh_a2a/superagent/builder?view=blueprint&id=' + String(combined.id),
+        { headers: { 'x-api-key': CONTROL_KEY, [OWNER_DELEGATE_HEADER]: previewDelegate.token, Connection: 'close' } },
+      )
+      expect(preview.status).toBe(200)
+      const previewBody = await preview.json() as { blueprint: { diff: string[] } }
+      expect(previewBody.blueprint.diff.join('\n')).toContain('现在：已入网')
+      expect(previewBody.blueprint.diff.join('\n')).toContain('团队画布 ops-team（团队 ')
 
       // Propose & apply canvas.requester.add for the locally deposited CLI handle -> MUST fail with local-deposit refusal.
       const proposed = await tool('superagent_blueprint_propose', {

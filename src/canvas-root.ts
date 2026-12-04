@@ -171,6 +171,7 @@ export async function linkCanvasRequester(
   d: RequesterLinkDeps,
   canvas: string, handle: string, home: unknown,
 ): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
+  if (typeof d.verifyTarget !== 'function') return { ok: false, error: 'the approved requester target check is required' }
   if (d.deposited(handle)) return { ok: false, error: `${handle} is deposited on this host: external canvas requesters are remote CLI identities on another host` }
   return pinAndAddRequester(d, canvas, handle, home, 'requester identity')
 }
