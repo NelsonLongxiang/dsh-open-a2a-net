@@ -101,7 +101,7 @@ export interface StaffingEntry {
   steps: Array<{ op: StaffingOp; state: StepState; error?: string; result?: Record<string, string> }>
   /** BS2: each existing team's rule set this change touches, at its revision when it was recorded (`<team>|<scope>`). */
   bases?: Record<string, number>
-  /** #856: the existing teams whose requester canvases the owner was shown at proposal time. */
+  /** #856: exact approved superagent team owning each existing requester target canvas at submission time (`<canvas> -> <teamRef>`). */
   requesterTargets?: Record<string, string>
   reason?: string
   finished?: string
@@ -150,10 +150,11 @@ export interface StaffingDeps {
   readonly canvasMembers?: (name: string) => readonly string[]
   /**
    * #856: register or remove a remote CLI identity as an external requester on a superagent team's canvas (same home-pinning
-   * and store gate as admitting a remote root; never a member, never touches bots or team rules). Absent: requester ops fail.
+   * and store gate as admitting a remote root; never a member, never touches bots or team rules). Optional `verifyTarget`
+   * re-checks exact approved team ownership synchronously at the commit point after any async home-pinning. Absent: requester ops fail.
    */
-  readonly canvasAddRequester?: (name: string, handle: string, home: string | undefined, beforeWrite: () => string | undefined) => Promise<{ ok: true; home: string } | { ok: false; error: string }>
-  readonly canvasRemoveRequester?: (name: string, handle: string) => boolean
+  readonly canvasAddRequester?: (name: string, handle: string, home?: string, verifyTarget?: () => { ok: true } | { ok: false; error: string }) => Promise<{ ok: true; home: string } | { ok: false; error: string }>
+  readonly canvasRemoveRequester?: (name: string, handle: string, verifyTarget?: () => { ok: true } | { ok: false; error: string }) => boolean
   readonly canvasRequesters?: (name: string) => readonly string[]
   /**
    * #808 P2: this host's a2a network settings as they will be after a restart (the running config, overlaid with what was
@@ -473,12 +474,16 @@ export class StaffingExecutor {
       if (team?.ruleRevision !== undefined && scope !== undefined) bases[`${input.params.team as string}|${scope}`] = team.ruleRevision(scope)
     }
     if (Object.keys(bases).length > 0) entry.bases = bases
-    // A canvas name alone is not the approved target: retain its team across waits/restarts.
-    const requesterTargets = Object.fromEntries(change.ops.flatMap(input => {
-      if (input.op !== 'canvas.requester.add' && input.op !== 'canvas.requester.remove') return []
-      const canvas = input.params.canvas as string, team = this.d.teamOfCanvas(canvas)
-      return team === undefined ? [] : [[canvas, team]]
-    }))
+    // #856: pin the exact superagent team owning each existing requester canvas at submission/approval time.
+    const requesterTargets: Record<string, string> = {}
+    const createdInDraft = new Set<string>()
+    for (const input of change.ops) {
+      if (input.op === 'team.create' && typeof input.params.canvas === 'string') createdInDraft.add(input.params.canvas)
+      if ((input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') && typeof input.params.canvas === 'string' && !createdInDraft.has(input.params.canvas)) {
+        const ownerTeam = this.d.teamOfCanvas(input.params.canvas)
+        if (ownerTeam !== undefined) requesterTargets[input.params.canvas] = ownerTeam
+      }
+    }
     if (Object.keys(requesterTargets).length > 0) entry.requesterTargets = requesterTargets
     this.entries.push(entry)
     if (!allAuto) {
@@ -591,8 +596,10 @@ export class StaffingExecutor {
         let clean = true
         for (const { index: done, fn } of undo.reverse()) {
           let ok = false
-          try { ok = await fn() } catch (error) { entry.steps[done]!.error = `undo failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) }
+          let undoError: string | undefined
+          try { ok = await fn() } catch (err) { ok = false; undoError = String(err instanceof Error ? err.message : err).slice(0, 300) }
           entry.steps[done]!.state = ok ? 'undone' : 'undo-failed'
+          if (!ok && undoError !== undefined) entry.steps[done]!.error = undoError
           clean &&= ok
         }
         entry.state = clean ? 'failed' : 'partial'
@@ -714,36 +721,48 @@ export class StaffingExecutor {
     }
     if (input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') {
       const canvas = p.canvas as string, handle = p.handle as string
-      const target = created.get(canvas) ?? entry.requesterTargets?.[canvas]
-      const beforeWrite = (): string | undefined => {
-        if (target === undefined) return `canvas ${canvas} has no recorded approved team: propose afresh`
-        if (!this.d.canvasExists(canvas)) return `approved canvas ${canvas} no longer exists`
-        return this.d.teamOfCanvas(canvas) === target ? undefined : `canvas ${canvas} is no longer the approved superagent team's canvas (${target})`
+      // #856: pin the exact approved superagent team owning this canvas (from submit time or an earlier team.create in this change)
+      // and re-verify it synchronously right before every write (including after async home-pinning and during undo recovery).
+      const approvedTeam = created.get(canvas) ?? entry.requesterTargets?.[canvas]
+      const verifyTarget = (): { ok: true } | { ok: false; error: string } => {
+        if (!this.d.canvasExists(canvas)) {
+          return { ok: false, error: `canvas ${canvas} no longer exists` }
+        }
+        const liveTeam = this.d.teamOfCanvas(canvas)
+        if (liveTeam === undefined) {
+          return { ok: false, error: `canvas ${canvas} is not a superagent team's canvas` }
+        }
+        if (approvedTeam !== undefined && liveTeam !== approvedTeam) {
+          return { ok: false, error: `canvas ${canvas} ownership changed from approved team ${approvedTeam} to ${liveTeam}` }
+        }
+        return { ok: true }
       }
-      const refusal = beforeWrite()
-      if (refusal !== undefined) return { ok: false, error: refusal }
+      const targetCheck = verifyTarget()
+      if (!targetCheck.ok) return targetCheck
       if (this.d.canvasAddRequester === undefined || this.d.canvasRemoveRequester === undefined) {
         return { ok: false, error: 'this host does not carry canvas requester writes' }
       }
       const before = new Set(this.d.canvasRequesters?.(canvas) ?? [])
       if (input.op === 'canvas.requester.add') {
-        const added = await this.d.canvasAddRequester(canvas, handle, typeof p.home === 'string' ? p.home : undefined, beforeWrite)
+        const added = await this.d.canvasAddRequester(canvas, handle, typeof p.home === 'string' ? p.home : undefined, verifyTarget)
         if (!added.ok) return added
-        if (!before.has(handle)) onUndo(() => {
-          const refusal = beforeWrite()
-          if (refusal !== undefined) throw new Error(refusal)
-          return this.d.canvasRemoveRequester!(canvas, handle)
-        })
+        if (!before.has(handle)) {
+          onUndo(() => {
+            const check = verifyTarget()
+            if (!check.ok) throw new Error(check.error)
+            return this.d.canvasRemoveRequester!(canvas, handle, verifyTarget)
+          })
+        }
         return { ok: true, result: { canvas, handle, home: added.home, by: `builder-blueprint ${entry.id}` } }
       }
       if (!before.has(handle)) return { ok: false, error: `${handle} is not a requester of canvas ${canvas}` }
       // Removing a requester from its last link forgets its pinned home; capture it so undo puts the same home back.
       const home = this.d.canvasCliHome?.(handle)
-      if (!this.d.canvasRemoveRequester(canvas, handle)) return { ok: false, error: `${handle} could not be removed from canvas ${canvas}` }
+      if (!this.d.canvasRemoveRequester(canvas, handle, verifyTarget)) return { ok: false, error: `${handle} could not be removed from canvas ${canvas}` }
       onUndo(async () => {
-        const refusal = beforeWrite()
-        if (refusal !== undefined) throw new Error(refusal)
-        const restored = await this.d.canvasAddRequester!(canvas, handle, home, beforeWrite)
+        const check = verifyTarget()
+        if (!check.ok) throw new Error(check.error)
+        const restored = await this.d.canvasAddRequester!(canvas, handle, home, verifyTarget)
         if (!restored.ok) throw new Error(restored.error)
         return true
       })
