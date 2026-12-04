@@ -23,8 +23,8 @@ const plugins: Entry[] = declaration.config.plugins
 const persona = plugins.find(row => row.id === 'persona')!.config
 const all = (entries: Entry[]): Entry[] => entries.flatMap(row => [row, ...(row.group ? all(row.config) : [])])
 
-it('ships the fifth, general preset with its own stable id and display name', () => {
-  expect(declarations.map(row => row.config.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-observer', 'superagent-builder', 'a2a-net-ptc'])
+it('ships the sixth preset as a general preset with its own stable id and display name', () => {
+  expect(declarations.map(row => row.config.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'a2a-net-ptc'])
   expect(declaration.id).toBe('preset-a2a-net-ptc')
   expect(declaration.config.name).toBe('A2A 协作（PTC）')
   expect(A2A_PTC_ID).toBe('a2a-net-ptc')
@@ -83,7 +83,15 @@ it('refuses missing, duplicate or unknown PTC markers before generating output',
 })
 
 it('adds no changes to any existing superagent declaration', () => {
-  const baseline = parsed(roleTemplate).filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
+  // Parse a baseline from the role template, not from the generator under test.
+  const aliasMarker = '          @a2a-member-work-plugins\n'
+  const emptyPlugins = '          []\n'
+  expect(roleTemplate.split(aliasMarker)).toHaveLength(2)
+  const baseline = parsed(roleTemplate.replace(aliasMarker, emptyPlugins)).filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
+  const member = baseline.find(row => row.config.id === 'superagent-member')!
+  const memberWork = baseline.find(row => row.config.id === 'superagent-member-work')!
+  expect(memberWork.config.plugins).toEqual([])
+  memberWork.config.plugins = structuredClone(member.config.plugins)
   for (const row of baseline) {
     const role = row.config.id.replace('superagent-', '')
     if (Object.hasOwn(PRESET_PROMPT_PARTS, role)) row.config.plugins.find((entry: Entry) => entry.id === 'persona').config.prefix = presetPrompt(role)
