@@ -809,7 +809,14 @@ export class SuperagentHost {
    */
   takeUp(member: string, op: 'ack' | 'handback', triggerId: unknown, text: unknown): Record<string, unknown> {
     const bindings = this.executor.list().filter(b => b.member === member)
-    const stored = typeof triggerId === 'string' ? bindings.find(b => this.store.tickets.get(b.ticketId)?.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId)) : undefined
+    // #1051: the trigger is looked up on every ticket this member holds, parked ones included, by a later message (an Input) or by the
+    // ticket's own origin; only a trigger found nowhere falls back to the ticket it is working on now. Without the origin match, a member
+    // idle between turns (its Assignment parked, still running) was told nothing was assigned to it, or its acknowledgement landed on another ticket.
+    const onTicket = (ticketId: string): boolean => {
+      const ticket = this.store.tickets.get(ticketId)
+      return ticket !== undefined && typeof triggerId === 'string' && (ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
+    }
+    const stored = typeof triggerId === 'string' ? bindings.find(b => onTicket(b.ticketId)) : undefined
     const binding = stored ?? this.executor.bindingOf(member)
     if (binding === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
     if (typeof triggerId !== 'string' || triggerId === '') return { ok: false, code: 'missing', error: 'trigger_id is required' }
