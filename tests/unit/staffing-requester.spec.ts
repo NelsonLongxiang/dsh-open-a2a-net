@@ -228,7 +228,7 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(w.store.cliHomeOf(CLI_B)).toBeUndefined()
   })
 
-  it('T4 immediate revocation: removing a requester immediately refuses new admission and in-flight settlement recheck', async () => {
+  it('T4 revocation: removing the last link immediately revokes admission and settlement recheck, while another valid canvas link stays intact and keeps its basis/home', async () => {
     const w = world()
     const records = (): AdmissionRecords => ({
       zone: 'dsh', teamScopeRouting: true, id8: id => id.slice(0, 8), canvasTeamOf: name => `dsh/canvas/${name}`,
@@ -239,39 +239,62 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     })
     const proof = { origin: HOME_A, viaUrl: HOME_A, bound: true, online: true }
 
-    // Before add: refused.
+    // Case A: sole/last link on ops-team.
     expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: false })
     expect(recheckCallerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', false)).toMatchObject({ ok: false })
 
-    // After blueprint add: admitted on wire and settlement recheck.
     await sub(w.x, 't4-add', [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } }])
     await w.x.agree('t4-add', 'owner-reply')
     expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: true, rule: 'remote-ref-cli', basis: ['dsh/canvas/ops-team'] })
     expect(recheckCallerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', false)).toMatchObject({ ok: true, rule: 'remote-ref-cli' })
-    expect(recheckRemoteCliAuthorization(records(), { caller: CLI_A, carrier_url: HOME_A } as never)).toMatchObject({ ok: true })
+    expect(recheckRemoteCliAuthorization(records(), { caller: CLI_A, carrier_url: HOME_A } as never)).toMatchObject({ ok: true, basis: ['dsh/canvas/ops-team'] })
 
-    // After blueprint remove: immediately refused everywhere (zero stale cache).
-    await sub(w.x, 't4-rem', [{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } }])
-    await w.x.agree('t4-rem', 'owner-reply')
-    expect(w.x.get('t4-rem')!.state).toBe('done')
+    await sub(w.x, 't4-rem-last', [{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } }])
+    await w.x.agree('t4-rem-last', 'owner-reply')
+    expect(w.x.get('t4-rem-last')!.state).toBe('done')
+    expect(w.store.cliHomeOf(CLI_A)).toBeUndefined()
     expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: false })
     expect(recheckCallerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', false)).toMatchObject({ ok: false })
     expect(recheckRemoteCliAuthorization(records(), { caller: CLI_A, carrier_url: HOME_A } as never)).toMatchObject({ ok: false })
+
+    // Case B: CLI_A also has another valid link on plain-link (remote member). Removing ops-team's link drops ONLY ops-team's basis;
+    // plain-link's link and pinned home remain intact and continue authorizing admission/settlement until plain-link is removed too.
+    expect(w.store.addMember('plain-link', CLI_A, HOME_A)).toBe(true)
+    await sub(w.x, 't4-add-multi', [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } }])
+    await w.x.agree('t4-add-multi', 'owner-reply')
+    expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: true, rule: 'remote-ref-cli', basis: ['dsh/canvas/ops-team', 'dsh/canvas/plain-link'] })
+
+    await sub(w.x, 't4-rem-one', [{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } }])
+    await w.x.agree('t4-rem-one', 'owner-reply')
+    expect(w.x.get('t4-rem-one')!.state).toBe('done')
+    expect(w.store.requestersOf('ops-team')).toEqual([])
+    expect(w.store.remoteMembersOf('plain-link')).toEqual([CLI_A])
+    expect(w.store.cliHomeOf(CLI_A)).toBe(HOME_A)
+    expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: true, rule: 'remote-ref-cli', basis: ['dsh/canvas/plain-link'] })
+    expect(recheckCallerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', false)).toMatchObject({ ok: true, rule: 'remote-ref-cli', basis: ['dsh/canvas/plain-link'] })
+    expect(recheckRemoteCliAuthorization(records(), { caller: CLI_A, carrier_url: HOME_A } as never)).toMatchObject({ ok: true, basis: ['dsh/canvas/plain-link'] })
+
+    // Removing the remaining link on plain-link now clears pinned home and revokes admission/settlement immediately.
+    expect(w.store.removeMember('plain-link', CLI_A)).toBe(true)
+    expect(w.store.cliHomeOf(CLI_A)).toBeUndefined()
+    expect(callerAdmission(records(), CLI_A, 'dsh/canvas/ops-team', proof)).toMatchObject({ ok: false })
+    expect(recheckRemoteCliAuthorization(records(), { caller: CLI_A, carrier_url: HOME_A } as never)).toMatchObject({ ok: false })
   })
 
-  it('blueprintDiff shows host id, canvas/team, +/- requester, home, other canvases (F3), before/after, and unchanged bots/rules', () => {
+  it('blueprintDiff shows host id, canvas/team, +/- requester, home, other canvases (F3), single-link vs last-link removal notice, before/after, and unchanged bots/rules', () => {
     const lines = blueprintDiff(
       [
         { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } },
         { op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_B } },
+        { op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } },
       ],
       () => undefined,
       {
         hostId: 'dsh@a1b2c3d4',
         teamOfCanvas: c => c === 'ops-team' ? 'primary' : undefined,
         canvasRequesters: c => c === 'ops-team' ? [CLI_B] : [],
-        canvasesOfHandle: h => h === CLI_A ? ['plain-link'] : ['ops-team'],
-        cliHomeOf: h => h === CLI_B ? HOME_B : undefined,
+        canvasesOfHandle: h => h === CLI_A ? ['ops-team', 'plain-link'] : ['ops-team'],
+        cliHomeOf: h => h === CLI_B ? HOME_B : HOME_A,
       },
     )
     expect(lines[0]).toContain('主机 dsh@a1b2c3d4')
@@ -283,11 +306,22 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(lines[0]).toContain('该 handle 已登记在其他画布：plain-link')
     expect(lines[0]).toContain('bot 名单与规则不变（仅线上准入，不是团队成员）')
 
+    // Last-link removal for CLI_B (no other canvas link).
     expect(lines[1]).toContain(`- requester ${CLI_B}`)
     expect(lines[1]).toContain(`原 home：${HOME_B}`)
     expect(lines[1]).toContain(`之前：${CLI_B}、${CLI_A}`)
     expect(lines[1]).toContain(`之后：${CLI_A}`)
+    expect(lines[1]).toContain('仅移除 ops-team 的这一条链接（当前无其他已登记画布链接，移除后将清理 home 且线上准入/结算重检即刻失效）')
     expect(lines[1]).toContain('bot 名单与规则不变（仅线上准入，不是团队成员）')
+
+    // Multi-link removal for CLI_A (still linked on plain-link).
+    expect(lines[2]).toContain(`- requester ${CLI_A}`)
+    expect(lines[2]).toContain('该 handle 仍登记在其他画布：plain-link（本次仅移除 ops-team 的这一条链接；其他画布的有效链接与 home 会继续保留，仍可能提供线上准入/结算资格）')
+    expect(lines[2]).toContain('bot 名单与规则不变（仅线上准入，不是团队成员）')
+
+    // Without canvasesOfHandle context: qualified notice without overclaiming global revocation.
+    const noCtx = blueprintDiff([{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } }], () => undefined)
+    expect(noCtx[0]).toContain('若其他画布无剩余有效链接，线上准入/结算重检即刻失效；否则其他有效链接继续保留其资格')
   })
 
   it('end-to-end via createStaffing and registerBuilderTools: propose returns rich diff and apply requires owner message after proposal', async () => {

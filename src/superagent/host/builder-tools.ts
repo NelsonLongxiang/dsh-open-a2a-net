@@ -166,7 +166,13 @@ export function blueprintDiff(
       const after = input.op === 'canvas.requester.add' ? (before.includes(handle) ? before : [...before, handle]) : before.filter(h => h !== handle)
       requesters.set(canvas, after)
       const other = (context?.canvasesOfHandle?.(handle) ?? []).filter(c => c !== canvas)
-      const otherText = other.length > 0 ? `\n   该 handle 已登记在其他画布：${other.join('、')}` : ''
+      const otherText = input.op === 'canvas.requester.add'
+        ? (other.length > 0 ? `\n   该 handle 已登记在其他画布：${other.join('、')}` : '')
+        : other.length > 0
+          ? `\n   该 handle 仍登记在其他画布：${other.join('、')}（本次仅移除 ${canvas} 的这一条链接；其他画布的有效链接与 home 会继续保留，仍可能提供线上准入/结算资格）`
+          : context?.canvasesOfHandle !== undefined
+            ? `\n   撤销范围：仅移除 ${canvas} 的这一条链接（当前无其他已登记画布链接，移除后将清理 home 且线上准入/结算重检即刻失效）`
+            : `\n   撤销范围：仅移除 ${canvas} 的这一条链接（若其他画布无剩余有效链接，线上准入/结算重检即刻失效；否则其他有效链接继续保留其资格）`
       const pinned = context?.cliHomeOf?.(handle)
       const homeText = input.op === 'canvas.requester.add'
         ? `（home：${typeof p.home === 'string' ? p.home : pinned ?? '由唯一已建联对等方自动绑定'}）`
