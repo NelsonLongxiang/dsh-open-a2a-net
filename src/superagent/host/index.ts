@@ -36,6 +36,7 @@ import { OutboundResults, RESULT_UNAVAILABLE } from './outbound-results.ts'
 import { DENY_ALL, RESTRICTED_TURN_TEXT, ResultAudit, renderResultBody } from './outbound-disclosure.ts'
 import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
+import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
@@ -1329,27 +1330,59 @@ export class SuperagentHost {
     return { profiles: { ...Object.fromEntries(Object.entries(this.settingsValue.profiles).filter(([id]) => pool.has(id))), [member]: value } }
   }
 
+  /** #967 G2/G3: whether structured consent is enabled for rules apply on this host. */
+  get structuredConsentEnabled(): boolean {
+    return this.d.structuredConsent === true && this.d.consentGate !== undefined
+  }
+
   /** File a proposal: checked as a write would be, and nothing changes (design D8). */
   proposeRules(scope: RuleScope, by: string, value: unknown, reason: string): Record<string, unknown> {
     const checked = parseSettings(this.rulePatch(scope, value), this.settings)
     if (!checked.ok) return { ok: false, code: 'invalid', error: checked.error }
     const proposal = this.ruleChanges.propose(scope, by, value, clip(reason.trim(), 1_000), Date.parse(this.now()))
-    return { ok: true, scope, proposal_id: proposal.id, revision: proposal.base, next: 'Show the owner the text and wait. It applies only after the owner has replied to you, with the apply tool.' }
+    let consentHash: string | undefined
+    if (this.d.structuredConsent === true && this.d.consentGate !== undefined) {
+      const kind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
+      consentHash = consentPayloadHash(kind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
+      this.d.consentGate.register({ kind, proposalId: proposal.id, contentHash: consentHash, session: by })
+    }
+    return {
+      ok: true,
+      scope,
+      proposal_id: proposal.id,
+      revision: proposal.base,
+      ...(consentHash !== undefined ? { consentHash } : {}),
+      next: consentHash !== undefined
+        ? 'Structured consent registered (bound to content hash). Wait for the owner to confirm in the UI before calling the apply tool.'
+        : 'Show the owner the text and wait. It applies only after the owner has replied to you, with the apply tool.',
+    }
   }
 
-  /** Apply a proposal once the person has spoken after it (design D9). */
+  /** Apply a proposal once the person has spoken after it (design D9), or via structured consent (#967 G2/G3). */
   applyRules(scope: RuleScope, by: string, person: PersonMessage | undefined): Record<string, unknown> {
-    if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
+    const useStructured = this.d.structuredConsent === true && this.d.consentGate !== undefined
+    if (!useStructured && person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
     const proposal = this.ruleChanges.pending(scope)
     if (proposal === undefined || proposal.by !== by) return { ok: false, code: 'no-proposal', error: 'there is no proposal of yours for this rule set' }
-    if (person.atMs <= proposal.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this proposal: show it to them and wait' }
+    let auditMessage: string
+    const consentKind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
+    if (useStructured) {
+      const currentHash = consentPayloadHash(consentKind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
+      const verified = this.d.consentGate!.verify(consentKind, proposal.id, currentHash)
+      if (!verified.ok) return { ok: false, code: verified.code, error: verified.error }
+      auditMessage = `owner UI confirmation (${verified.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
+    } else {
+      if (person!.atMs <= proposal.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this proposal: show it to them and wait' }
+      auditMessage = clip(person!.text, 1_000)
+    }
     if (this.ruleChanges.revision(scope) !== proposal.base) return { ok: false, code: 'stale', error: 'this rule set changed after the proposal: read it again and propose afresh', revision: this.ruleChanges.revision(scope) }
     const parsed = parseSettings(this.rulePatch(scope, proposal.value), this.settings)
     if (!parsed.ok) return { ok: false, code: 'invalid', error: parsed.error }
     const before = policyVersion(this.settingsValue)
     const previous = this.settings
     this.writeSettings(parsed.settings)
-    this.ruleChanges.applied(scope, { at: this.now(), by, reason: proposal.reason, message: clip(person.text, 1_000) })
+    this.ruleChanges.applied(scope, { at: this.now(), by, reason: proposal.reason, message: auditMessage })
+    if (useStructured) this.d.consentGate!.consume(consentKind, proposal.id)
     const after = policyVersion(parsed.settings)
     if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
     this.pass()

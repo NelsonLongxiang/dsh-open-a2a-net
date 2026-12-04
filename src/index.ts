@@ -155,6 +155,8 @@ import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint }
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
+import { registerConsentFace } from './faces/consent.ts'
+import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
@@ -2296,8 +2298,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let staffing: StaffingExecutor | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
+  const structuredConsent = config.superagentStructuredConsent === true
+  const consentGate = new StructuredConsentGate()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    structuredConsent, consentGate,
     deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
@@ -2548,7 +2553,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json'))
     const builderTeamRules = (ref: string) => { const team = superagentTeams!.get(ref === 'primary' ? '' : ref); return team === undefined || ref === '' ? undefined : { ...(team.settings.canvas !== undefined ? { canvas: team.settings.canvas } : {}), rules: team.settings.rules, dispatch: team.settings.dispatch } }
     whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), teamRules: builderTeamRules, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+      structuredConsent, consentGate,
       teamRules: builderTeamRules,
       onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
@@ -2556,6 +2563,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       gh: defaultGh,
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+      structuredConsent, consentGate,
     })
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)

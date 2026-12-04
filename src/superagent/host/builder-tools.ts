@@ -13,6 +13,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { randomBytes } from 'node:crypto'
 import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
+import { consentPayloadHash, type StructuredConsentGate } from './consent-gate.ts'
 import type { StaffingChange, StaffingEntry, StaffingExecutor } from './staffing.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -156,6 +157,9 @@ export interface BlueprintDeps {
   readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
   /** Host-side hook invoked immediately after a blueprint is recorded so the host can immutably bind it to the active request thread. */
   readonly onProposed?: (blueprintId: string, builderSession: string) => void
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: StructuredConsentGate
 }
 
 const entryView = (entry: StaffingEntry): Record<string, JsonValue> => JSON.parse(JSON.stringify({ id: entry.id, state: entry.state, cards: entry.cards, steps: entry.steps, ...(entry.reason !== undefined ? { reason: entry.reason } : {}) })) as Record<string, JsonValue>
@@ -215,8 +219,15 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
-      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
-        next: cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
+      let consentHash: string | undefined
+      if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
+        consentHash = consentPayloadHash('blueprint', out.entry.id, { summary: out.entry.summary ?? '', ops: out.entry.ops })
+        blueprints.consentGate.register({ kind: 'blueprint', proposalId: out.entry.id, contentHash: consentHash, session })
+      }
+      return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
+        next: consentHash !== undefined
+          ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_blueprint_apply。'
+          : cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
     },
   } as never))
   ctx.tools.register(defineTool({
@@ -231,11 +242,24 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       const entry = staffing.get(String(args.id ?? ''))
       if (entry === undefined || entry.by.session !== session) return { ok: false, code: 'no-blueprint', error: 'there is no blueprint of yours with that id' }
       if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}`, ...entryView(entry) }
-      // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
-      const person = blueprints.personMessage(session)
-      if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
-      if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
-      const out = await staffing.agree(entry.id, `owner message ${person.id} in builder session ${session}`)
+      let agreedVia: string
+      if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
+        const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops })
+        const verified = blueprints.consentGate.verify('blueprint', entry.id, currentHash)
+        if (!verified.ok) {
+          if (verified.code === 'rejected') staffing.withdraw(entry.id, session)
+          return { ok: false, code: verified.code, error: verified.error }
+        }
+        agreedVia = `owner UI confirmation (${verified.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
+        blueprints.consentGate.consume('blueprint', entry.id)
+      } else {
+        // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
+        const person = blueprints.personMessage(session)
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
+        if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
+        agreedVia = `owner message ${person.id} in builder session ${session}`
+      }
+      const out = await staffing.agree(entry.id, agreedVia)
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       const waiting = Object.entries(out.entry.cards).filter(([, card]) => card.state === 'open').map(([team]) => team)
       return { ok: true, ...entryView(out.entry), ...(out.entry.state === 'awaiting' && waiting.length > 0 ? { next: `已提交到团队 ${waiting.join('、')}，等主人在团队页确认卡片。` } : {}) }
@@ -266,10 +290,13 @@ export interface IssueDeps {
   readonly repos: () => readonly string[]
   readonly personMessage: (sessionId: string) => { id: string; atMs: number; text: string } | undefined
   readonly now?: () => number
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: StructuredConsentGate
 }
 
 /** A builder's issue draft, kept in memory until filed (a restart drops pending drafts; nothing was sent). */
-interface IssueDraft { readonly id: string; readonly session: string; readonly repo: string; readonly title: string; readonly body: string; readonly atMs: number; filed?: { url: string; number: number } }
+interface IssueDraft { readonly id: string; readonly session: string; readonly repo: string; readonly title: string; readonly body: string; readonly atMs: number; filed?: { url: string; number: number }; rejected?: boolean }
 
 const ISSUE_DRAFT_CAP = 20, ISSUE_TITLE_MAX = 200, ISSUE_BODY_MAX = 8000
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -307,7 +334,12 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       if (pending.length >= ISSUE_DRAFT_CAP) return { ok: false, code: 'full', error: `you have ${String(ISSUE_DRAFT_CAP)} unfiled drafts; file or drop some first` }
       const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now() }
       drafts.set(draft.id, draft)
-      return { ok: true, ...view(draft), next: '把草稿给主人看；主人在本会话里亲口同意后，调用 superagent_issue_file。' }
+      let consentHash: string | undefined
+      if (deps.structuredConsent === true && deps.consentGate !== undefined) {
+        consentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
+        deps.consentGate.register({ kind: 'issue', proposalId: draft.id, contentHash: consentHash, session })
+      }
+      return { ok: true, ...view(draft), ...(consentHash !== undefined ? { consentHash } : {}), next: consentHash !== undefined ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_issue_file。' : '把草稿给主人看；主人在本会话里亲口同意后，调用 superagent_issue_file。' }
     },
   } as never))
   ctx.tools.register(defineTool({
@@ -321,16 +353,27 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       const draft = drafts.get(String(args.id ?? ''))
       if (draft === undefined || draft.session !== session) return { ok: false, code: 'no-draft', error: 'there is no issue draft of yours with that id' }
       if (draft.filed !== undefined) return { ok: true, already: true, ...view(draft) }
-      // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
-      const person = deps.personMessage(session)
-      if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
-      if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
+      if (draft.rejected === true) return { ok: false, code: 'rejected', error: 'this issue draft was rejected by the owner' }
+      if (deps.structuredConsent === true && deps.consentGate !== undefined) {
+        const currentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
+        const verified = deps.consentGate.verify('issue', draft.id, currentHash)
+        if (!verified.ok) {
+          if (verified.code === 'rejected') draft.rejected = true
+          return { ok: false, code: verified.code, error: verified.error }
+        }
+      } else {
+        // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
+        const person = deps.personMessage(session)
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
+        if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
+      }
       if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team` }
       const body = `${draft.body}\n\n---\n由 superagent 组队顾问起草，主人在会话中同意后由宿主提交。`
       let out: { html_url?: unknown; number?: unknown }
       try { out = JSON.parse(await deps.gh(['api', '-X', 'POST', `repos/${draft.repo}/issues`, '-f', `title=${draft.title}`, '-f', `body=${body}`])) as typeof out }
       catch (error) { return { ok: false, code: 'gh', error: `the host could not file it (gh: ${String((error as Error)?.message ?? error).split('\n')[0]!.slice(0, 200)}); the draft is kept` } }
       if (typeof out.html_url !== 'string' || typeof out.number !== 'number') return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
+      if (deps.structuredConsent === true && deps.consentGate !== undefined) deps.consentGate.consume('issue', draft.id)
       draft.filed = { url: out.html_url, number: out.number }
       return { ok: true, ...view(draft) }
     },
