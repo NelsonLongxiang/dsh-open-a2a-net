@@ -123,15 +123,50 @@ export class JsonRepositories implements Repositories {
     get: (key: string): Thread | undefined => clone(this.threadRows.get(key)),
     save: (thread: Thread): void => { this.threadRows.set(thread.key, clone(thread)) },
     list: (): Thread[] => [...this.threadRows.values()].map(clone),
-    active: (): Thread[] => this.threads.list().filter(thread => thread.pending.length > 0 || thread.evaluating !== undefined),
+    /** Filter before cloning so hot callers never deep-clone idle historical threads (#990). */
+    where: (predicate: (thread: Readonly<Thread>) => boolean): Thread[] => {
+      const out: Thread[] = []
+      for (const thread of this.threadRows.values()) if (predicate(thread)) out.push(clone(thread))
+      return out
+    },
+    active: (): Thread[] => this.threads.where(thread => thread.pending.length > 0 || thread.evaluating !== undefined),
   }
   readonly tickets = {
     get: (id: string): Ticket | undefined => clone(this.ticketRows.get(id)),
     save: (ticket: Ticket): void => { this.ticketRows.set(ticket.id, clone(ticket)) },
     /** Newest first, as upstream's stores order them. */
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
-    open: (): Ticket[] => this.tickets.list().filter(ticket => !ticket.ended),
-    active: (): Ticket[] => this.tickets.list().filter(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Newest-first filtered clones, optionally capped at `limit`, filtering before `structuredClone` (#990). */
+    where: (predicate: (ticket: Readonly<Ticket>) => boolean, limit = Number.POSITIVE_INFINITY): Ticket[] => {
+      if (limit <= 0) return []
+      const rows = [...this.ticketRows.values()]
+      const out: Ticket[] = []
+      for (let i = rows.length - 1; i >= 0 && out.length < limit; i -= 1) {
+        const ticket = rows[i]!
+        if (predicate(ticket)) out.push(clone(ticket))
+      }
+      return out
+    },
+    /** Newest-first bounded slice: clones at most `limit` newest tickets without cloning older history (#990). */
+    recent: (limit: number): Ticket[] => {
+      const cap = Math.max(0, Math.floor(limit))
+      if (cap === 0) return []
+      const rows = [...this.ticketRows.values()]
+      const out: Ticket[] = []
+      for (let i = rows.length - 1; i >= 0 && out.length < cap; i -= 1) out.push(clone(rows[i]!))
+      return out
+    },
+    open: (): Ticket[] => this.tickets.where(ticket => !ticket.ended),
+    active: (): Ticket[] => this.tickets.where(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Read-only newest-first id lookup without cloning stored ticket payloads (#990). */
+    findNewestId: (predicate: (ticket: Readonly<Ticket>) => boolean): string | undefined => {
+      const rows = [...this.ticketRows.values()]
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const ticket = rows[i]!
+        if (predicate(ticket)) return ticket.id
+      }
+      return undefined
+    },
     /** Read-only count without cloning every stored ticket payload. */
     countWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): number => {
       let count = 0
@@ -150,5 +185,17 @@ export class JsonRepositories implements Repositories {
     get: (id: string): StoredMessage | undefined => clone(this.outboxRows.get(id)),
     save: (row: StoredMessage): void => { this.outboxRows.set(row.message.id, clone(row)) },
     list: (): StoredMessage[] => [...this.outboxRows.values()].map(clone),
+    /** Filter before cloning so outbox flushes never deep-clone historical sent/dropped rows (#990). */
+    where: (predicate: (row: Readonly<StoredMessage>) => boolean): StoredMessage[] => {
+      const out: StoredMessage[] = []
+      for (const row of this.outboxRows.values()) if (predicate(row)) out.push(clone(row))
+      return out
+    },
+    pending: (): StoredMessage[] => this.messages.where(row => row.status === 'pending'),
+    /** Read-only existence check without cloning stored outbox rows (#990). */
+    some: (predicate: (row: Readonly<StoredMessage>) => boolean): boolean => {
+      for (const row of this.outboxRows.values()) if (predicate(row)) return true
+      return false
+    },
   }
 }
