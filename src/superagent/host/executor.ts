@@ -1494,13 +1494,11 @@ export class MemberExecutor implements Executor {
     if (now === undefined || now.ended || bound === undefined) return
     if (!result.ok) { fail(`prepare command failed: ${result.output}`); return }
     this.prepared[ticketId] = true
-    // #965 T08 Rule B: re-check supersede reconcile barrier before delivering a prepared assignment card.
-    if (this.hasPendingReconcile()) {
-      bound.deferredAssign = true
-      this.save()
-      return
-    }
+    // #965 T08 Rule B: ALWAYS persist `deferredAssign: true` (confirmed not-sent) BEFORE attempting delivery,
+    // so a crash between preparation completion and `deliverPreparedAssignment()` is unmistakably recognized as not-sent on recovery.
+    bound.deferredAssign = true
     this.save()
+    if (this.hasPendingReconcile()) return
     await this.deliverPreparedAssignment(bound, now)
   }
 

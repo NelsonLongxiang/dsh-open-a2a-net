@@ -629,8 +629,20 @@ export class SuperagentHost {
 
   /** #965 T08: host-issued local message ids bound to the exact `{ ticketId, run }` delivered by the host (consumed once on inbox claim). */
   private readonly deliveredMessageRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
-  /** #965 T08: execution run bound to each session's currently active turn (set ONLY by host-recognized inbox claim; cleared on turn end or non-superagent claim). */
-  private readonly activeTurnRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
+  /** #965 T08: per-turn execution runs bound strictly by `(sessionId, turn)` from host-recognized inbox claims (never crosses turns). */
+  private readonly turnRuns = new Map<string, Map<number, { readonly ticketId: string; readonly run: string }>>()
+  /** #965 T08: latest claimed runtime turn number per session (cleared only when that exact turn settles). */
+  private readonly openTurns = new Map<string, number>()
+  /** #965 T08: turns announced by `agent/turn-stopping` awaiting their paired `agent/status(idle)`. */
+  private readonly stoppingTurns = new Map<string, number[]>()
+  /** Legacy unnumbered fallback ONLY when a caller never supplies runtime turn numbers. */
+  private readonly unnumberedTurnRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
+
+  private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string }> {
+    let map = this.turnRuns.get(sessionId)
+    if (map === undefined) { map = new Map(); this.turnRuns.set(sessionId, map) }
+    return map
+  }
 
   private recordDeliveredSessionMessage(sessionId: string, messageId: string, ticketId: string, run: string): void {
     const key = `${sessionId}\u0000${messageId}`
@@ -640,31 +652,97 @@ export class SuperagentHost {
     }
   }
 
-  /** #965 T08: read the host-recognized execution run bound to `sessionId`'s active turn (never guesses from session history). */
-  activeTurnRunOf(sessionId: string, ticketId?: string): string | undefined {
-    const entry = this.activeTurnRuns.get(sessionId)
+  /** #965 T08: record the exact runtime turn number announced by `agent/turn-stopping` before `agent/status(idle)`. */
+  memberTurnStopping(sessionId: string, turn: number): void {
+    if (!Number.isInteger(turn) || turn < 0) return
+    const q = this.stoppingTurns.get(sessionId) ?? []
+    q.push(turn)
+    if (q.length > 64) q.shift()
+    this.stoppingTurns.set(sessionId, q)
+  }
+
+  /** #965 T08: read the host-recognized execution run bound to `sessionId`'s turn (never guesses from session history or crosses turns). */
+  activeTurnRunOf(sessionId: string, ticketId?: string, turn?: number): string | undefined {
+    let entry: { readonly ticketId: string; readonly run: string } | undefined
+    if (typeof turn === 'number' && Number.isInteger(turn) && turn >= 0) {
+      entry = this.turnRuns.get(sessionId)?.get(turn)
+    } else if (this.openTurns.has(sessionId)) {
+      entry = this.turnRuns.get(sessionId)?.get(this.openTurns.get(sessionId)!)
+    } else if (this.turnRuns.has(sessionId)) {
+      entry = undefined
+    } else {
+      entry = this.unnumberedTurnRuns.get(sessionId)
+    }
     if (entry === undefined) return undefined
     if (ticketId !== undefined && entry.ticketId !== '' && entry.ticketId !== ticketId) return undefined
     return entry.run
   }
 
-  /** #965 T08: consume and clear the host-recognized execution run for a session whose turn just ended. */
-  private consumeActiveTurnRun(sessionId: string): string | undefined {
-    const entry = this.activeTurnRuns.get(sessionId)
-    this.activeTurnRuns.delete(sessionId)
-    return entry?.run
+  /**
+   * #965 T08: resolve and consume ONLY the exact lifecycle event's own turn identity.
+   * Returns `{ kind: 'run', run }` when bound to a host-recognized execution run,
+   * `{ kind: 'unattributed' }` when no verifiable turn/run binding exists (reconcile-only: MUST NOT consume any newer active turn),
+   * or `{ kind: 'legacy' }` ONLY for callers that never used turn-numbered claims.
+   */
+  private consumeLifecycleTurnRun(sessionId: string, explicitRun?: string, explicitTurn?: number): { readonly kind: 'run'; readonly run: string } | { readonly kind: 'unattributed' } | { readonly kind: 'legacy' } {
+    let turn = typeof explicitTurn === 'number' && Number.isInteger(explicitTurn) && explicitTurn >= 0 ? explicitTurn : undefined
+    const stoppingQueue = this.stoppingTurns.get(sessionId)
+    if (turn !== undefined && stoppingQueue !== undefined) {
+      const idx = stoppingQueue.indexOf(turn)
+      if (idx !== -1) stoppingQueue.splice(idx, 1)
+      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+    } else if (turn === undefined && stoppingQueue !== undefined && stoppingQueue.length > 0) {
+      turn = stoppingQueue.shift()
+      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+    }
+    if (explicitRun !== undefined) {
+      if (turn !== undefined) {
+        this.turnRuns.get(sessionId)?.delete(turn)
+        if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      }
+      return { kind: 'run', run: explicitRun }
+    }
+    if (turn !== undefined) {
+      const map = this.turnRuns.get(sessionId)
+      const entry = map?.get(turn)
+      map?.delete(turn)
+      if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'unattributed' }
+    }
+    // No explicit turn or stopping turn: after any slot release/supersede (`requiresRunAttribution`) an unattributed
+    // lifecycle event MUST reconcile-only and NEVER consume or fail an active newer turn.
+    if (this.executor.requiresRunAttribution(sessionId)) {
+      return { kind: 'unattributed' }
+    }
+    const open = this.openTurns.get(sessionId)
+    if (open !== undefined) {
+      const map = this.turnRuns.get(sessionId)
+      const entry = map?.get(open)
+      map?.delete(open)
+      this.openTurns.delete(sessionId)
+      return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'legacy' }
+    }
+    if (this.turnRuns.has(sessionId)) {
+      return { kind: 'unattributed' }
+    }
+    const legacy = this.unnumberedTurnRuns.get(sessionId)
+    this.unnumberedTurnRuns.delete(sessionId)
+    return legacy !== undefined ? { kind: 'run', run: legacy.run } : { kind: 'legacy' }
   }
 
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
-  memberIdle(sessionId: string, run?: string): void {
-    const turnRun = run ?? this.consumeActiveTurnRun(sessionId)
-    this.memberEvent(sessionId, 'idle', turnRun)
+  memberIdle(sessionId: string, run?: string, turn?: number): void {
+    const resolved = this.consumeLifecycleTurnRun(sessionId, run, turn)
+    if (resolved.kind === 'unattributed') return
+    this.memberEvent(sessionId, 'idle', resolved.kind === 'run' ? resolved.run : undefined)
   }
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
-  memberFailed(sessionId: string, error: unknown, run?: string): void {
-    const turnRun = run ?? this.consumeActiveTurnRun(sessionId)
+  memberFailed(sessionId: string, error: unknown, run?: string, turn?: number): void {
+    const resolved = this.consumeLifecycleTurnRun(sessionId, run, turn)
+    if (resolved.kind === 'unattributed') return
+    const turnRun = resolved.kind === 'run' ? resolved.run : undefined
     if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error, turnRun); return }
     // The router's failed turn judged nothing: requests wait for it, and only the team's health says why.
     if (sessionId === this.settingsValue.router) {
@@ -674,27 +752,52 @@ export class SuperagentHost {
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      // #965 T08: NEVER backfill run_id from "last received assignment" or session history; transmit ONLY the host-bound active turn run.
+      // #965 T08: NEVER backfill run_id from "last received assignment" or session history; transmit ONLY the host-bound turn run.
       void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error), ...(turnRun !== undefined ? { run_id: turnRun } : {}) } })
         .catch(failure => { this.d.logger.warn('superagent: failed turn not told to the team host: %s', String(failure)) })
     }
   }
 
   /**
-   * #965 T08: a local member session claimed `messageId` from its inbox into its active turn.
-   * Only a host-issued `messageId` recorded at delivery time binds `activeTurnRuns`; any unrecognized or non-superagent
-   * message clears `activeTurnRuns` so an unattributed turn can never inherit an earlier superagent run.
+   * #965 T08: a local member session claimed `messageId` from its inbox into runtime `turn`.
+   * Only a host-issued `messageId` recorded at delivery time binds `(sessionId, turn)`; any unrecognized or non-superagent
+   * message leaves that turn unbound without disturbing other turns, so an unattributed turn can never inherit an earlier run.
    */
-  memberInboxClaimed(sessionId: string, messageId?: string): void {
+  memberInboxClaimed(sessionId: string, messageId?: string, turn?: number): void {
     const key = typeof messageId === 'string' && messageId !== '' ? `${sessionId}\u0000${messageId}` : undefined
     const delivered = key !== undefined ? this.deliveredMessageRuns.get(key) : undefined
+    const numbered = typeof turn === 'number' && Number.isInteger(turn) && turn >= 0 ? turn : undefined
+    if (numbered !== undefined) {
+      this.unnumberedTurnRuns.delete(sessionId)
+      const map = this.turnMapOf(sessionId)
+      this.openTurns.set(sessionId, numbered)
+      if (key !== undefined && delivered !== undefined) {
+        this.deliveredMessageRuns.delete(key)
+        map.set(numbered, delivered)
+        if (map.size > 64) map.delete(map.keys().next().value!)
+        this.memberEvent(sessionId, 'read', delivered.run)
+        return
+      }
+      map.delete(numbered)
+      this.memberEvent(sessionId, 'read', undefined)
+      return
+    }
+    if (this.turnRuns.has(sessionId) || this.openTurns.has(sessionId)) {
+      if (key !== undefined && delivered !== undefined) {
+        this.deliveredMessageRuns.delete(key)
+        this.memberEvent(sessionId, 'read', delivered.run)
+        return
+      }
+      this.memberEvent(sessionId, 'read', undefined)
+      return
+    }
     if (key !== undefined && delivered !== undefined) {
       this.deliveredMessageRuns.delete(key)
-      this.activeTurnRuns.set(sessionId, delivered)
+      this.unnumberedTurnRuns.set(sessionId, delivered)
       this.memberEvent(sessionId, 'read', delivered.run)
       return
     }
-    this.activeTurnRuns.delete(sessionId)
+    this.unnumberedTurnRuns.delete(sessionId)
     this.memberEvent(sessionId, 'read', undefined)
   }
 
@@ -1463,7 +1566,7 @@ export class SuperagentHost {
       return { ok: false, code: 'incomplete-evidence', missing: ['pr', 'head', 'base', 'tree', 'verdict', 'cleanup'], error: 'evidence object with pr, head, base, tree, verdict and cleanup=true is required' }
     }
     const ev = input.evidence as Record<string, unknown>
-    const SHA_RE = /^[0-9a-f]{7,40}$/i
+    const SHA_RE = /^[0-9a-f]{40}$/i
     const prRaw = typeof ev.pr === 'string' ? ev.pr.trim() : ''
     const pull = prRaw !== '' ? parsePullRequest(prRaw) : undefined
     const head = typeof ev.head === 'string' ? ev.head.trim() : ''
@@ -1474,7 +1577,7 @@ export class SuperagentHost {
     const missing: string[] = []
     if (pull === undefined) missing.push('pr')
     if (!SHA_RE.test(head)) missing.push('head')
-    if (base === '') missing.push('base')
+    if (!SHA_RE.test(base)) missing.push('base')
     if (!SHA_RE.test(tree)) missing.push('tree')
     if (verdict === '') missing.push('verdict')
     if (!cleanup) missing.push('cleanup')
@@ -1528,7 +1631,7 @@ export class SuperagentHost {
     // Mandatory complete same-run commit coordinates in the persisted report witness — missing any field fails closed!
     const missingWitness: string[] = []
     if (witness.head === undefined || !SHA_RE.test(witness.head)) missingWitness.push('head')
-    if (witness.base === undefined || witness.base === '') missingWitness.push('base')
+    if (witness.base === undefined || !SHA_RE.test(witness.base)) missingWitness.push('base')
     if (witness.tree === undefined || !SHA_RE.test(witness.tree)) missingWitness.push('tree')
     if (witness.verdict === undefined || witness.verdict === '') missingWitness.push('verdict')
     if (missingWitness.length > 0) {
@@ -1536,16 +1639,37 @@ export class SuperagentHost {
     }
     if (
       witness.head!.toLowerCase() !== head.toLowerCase()
-      || witness.base !== base
+      || witness.base!.toLowerCase() !== base.toLowerCase()
       || witness.tree!.toLowerCase() !== tree.toLowerCase()
       || witness.verdict!.trim().toUpperCase() !== verdict.trim().toUpperCase()
     ) {
       return { ok: false, code: 'evidence-mismatch', error: 'submitted delivery evidence does not match host-persisted same-run delivery record' }
     }
+    // #965 T08 Rule A: UNCONDITIONAL host-observed PR coordinates (full head, base, AND tree) MUST exist and match.
+    // Missing or mismatched host observation ALWAYS refuses and keeps the old binding.
+    const prObs = this.executor.hostPrObservationOf(ticketId, expectedThread)
+    if (prObs === undefined) {
+      return { ok: false, code: 'unverified-delivery', missing: ['head', 'base', 'tree'], error: 'no host-observed PR head/base/tree record exists for this ticket/PR; execution slot not released' }
+    }
+    const missingObs: string[] = []
+    if (!SHA_RE.test(prObs.head)) missingObs.push('head')
+    if (prObs.base === undefined || !SHA_RE.test(prObs.base)) missingObs.push('base')
+    if (prObs.tree === undefined || !SHA_RE.test(prObs.tree)) missingObs.push('tree')
+    if (missingObs.length > 0) {
+      return { ok: false, code: 'unverified-delivery', missing: missingObs, error: `host-observed PR record is incomplete (missing: ${missingObs.join(', ')}); execution slot not released` }
+    }
+    if (prObs.head.toLowerCase() !== head.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR head ${prObs.head} does not match submitted head ${head}` }
+    }
+    if (prObs.base!.toLowerCase() !== base.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR base ${prObs.base} does not match submitted base ${base}` }
+    }
+    if (prObs.tree!.toLowerCase() !== tree.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR tree ${prObs.tree} does not match submitted tree ${tree}` }
+    }
     // #965 T08 Rule A: UNCONDITIONAL host-verified formal review/merge result gate (NEVER trusted from member self-report).
     // Distinguishes a host-verified FAIL verdict (valid formal delivery when verdict === 'FAIL') from missing/unverified results (refused).
     const reviewRecord = this.reviews.list().find(rev => rev.ticketId === ticketId && rev.thread === expectedThread)
-    const prObs = this.executor.hostPrObservationOf(ticketId, expectedThread)
     const normalizedVerdict = verdict.trim().toUpperCase()
     let verifiedRoundKind: 'review' | 'merge' | undefined
     let verifiedReviewTask: string | undefined
@@ -1561,26 +1685,9 @@ export class SuperagentHost {
       if (normalizedVerdict !== hostVerdict) {
         return { ok: false, code: 'evidence-mismatch', error: `host-verified review verdict is ${hostVerdict}, which does not match submitted verdict ${verdict}` }
       }
-      if (prObs !== undefined && prObs.head.toLowerCase() === head.toLowerCase()) {
-        if ((prObs.base !== undefined || prObs.baseRef !== undefined) && base !== prObs.base && base !== prObs.baseRef) {
-          return { ok: false, code: 'evidence-mismatch', error: `submitted base ${base} does not match host-observed PR base` }
-        }
-        if (prObs.tree !== undefined && prObs.tree.toLowerCase() !== tree.toLowerCase()) {
-          return { ok: false, code: 'evidence-mismatch', error: `submitted tree ${tree} does not match host-observed PR tree` }
-        }
-      }
       verifiedRoundKind = 'review'
       verifiedReviewTask = reviewRecord.task
-    } else if (prObs !== undefined && prObs.merged === true) {
-      if (prObs.head.toLowerCase() !== head.toLowerCase()) {
-        return { ok: false, code: 'evidence-mismatch', error: `host-observed merged PR head ${prObs.head} does not match submitted head ${head}` }
-      }
-      if ((prObs.base !== undefined || prObs.baseRef !== undefined) && base !== prObs.base && base !== prObs.baseRef) {
-        return { ok: false, code: 'evidence-mismatch', error: `submitted base ${base} does not match host-observed PR base` }
-      }
-      if (prObs.tree !== undefined && prObs.tree.toLowerCase() !== tree.toLowerCase()) {
-        return { ok: false, code: 'evidence-mismatch', error: `submitted tree ${tree} does not match host-observed PR tree` }
-      }
+    } else if (prObs.merged === true) {
       if (normalizedVerdict !== 'MERGED') {
         return { ok: false, code: 'evidence-mismatch', error: `host-observed PR merge requires verdict MERGED, got ${verdict}` }
       }

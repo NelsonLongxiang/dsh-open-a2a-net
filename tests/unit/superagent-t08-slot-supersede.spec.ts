@@ -27,11 +27,12 @@ import { registerSuperagentFaces } from '../../src/faces/superagent.ts'
 const PR_URL = 'https://github.com/org/repo/pull/42'
 const PR_THREAD = 'github:org/repo#42'
 const HEAD_SHA = '1111111111111111111111111111111111111111'
+const BASE_SHA = '4444444444444444444444444444444444444444'
 const TREE_SHA = '2222222222222222222222222222222222222222'
 const COMPLETE_EVIDENCE = {
   pr: PR_URL,
   head: HEAD_SHA,
-  base: 'next/0.8',
+  base: BASE_SHA,
   tree: TREE_SHA,
   verdict: 'PASS',
   cleanup: true,
@@ -129,14 +130,17 @@ function recordReportCoordinates(
   }, ticketId, PR_URL, run)
 }
 
-/** Seed a host-persisted ReviewRecord in `h.reviews` (the host's own reviews.json book, never written by member report). */
+/** Seed a host-persisted ReviewRecord in `h.reviews` (and matching host PR head/base/tree observation unless omitted). */
 function seedHostReview(
   h: Awaited<ReturnType<typeof makeTeam>>['h'],
   opts: {
     ticketId: string
     thread?: string
     head?: string
+    base?: string
+    tree?: string
     task?: string
+    seedPrObs?: boolean
     verdict?: { pass: boolean; checked: 'verified' | 'reference' | 'unverified'; text?: string; at?: string }
   },
 ) {
@@ -159,6 +163,17 @@ function seedHostReview(
     } : {}),
   }
   reviews.save()
+  if (opts.seedPrObs !== false) {
+    h.executor.recordHostPrObservation({
+      ticketId: opts.ticketId,
+      thread,
+      head: opts.head ?? HEAD_SHA,
+      base: opts.base ?? BASE_SHA,
+      tree: opts.tree ?? TREE_SHA,
+      merged: false,
+      observedAt: '2026-12-04T00:04:00.000Z',
+    })
+  }
 }
 
 describe('#965 T08: host-verified delivery slot release, host-bound active-turn run isolation, and durable supersede recovery', () => {
@@ -211,17 +226,66 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       evidence: COMPLETE_EVIDENCE,
     })).toMatchObject({ ok: false, code: 'unverified-delivery' })
 
-    // 3. Member self-report alone (NO host review record and NO host merge observation) MUST fail closed (`unverified-result`)!
+    // 3. Member self-report alone (NO host PR observation, NO host review record) MUST fail closed (`unverified-delivery`)!
     expect(recordReportCoordinates(m.h, 'session-m1', t1, 'PASS', run1)).toMatchObject({ ok: true })
     expect(m.h.releaseDeliveredSlot({
-      operationId: 'op-self-report-only',
+      operationId: 'op-no-pr-obs',
       ticketId: t1,
       assignmentId: b1.assignmentId,
       run: run1,
-      reason: 'member claimed PASS without host review record',
+      reason: 'no host PR head/base/tree observation yet',
       actor: 'browser-owner',
       evidence: COMPLETE_EVIDENCE,
-    })).toMatchObject({ ok: false, code: 'unverified-result', missing: ['verdict'] })
+    })).toMatchObject({ ok: false, code: 'unverified-delivery', missing: ['head', 'base', 'tree'] })
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
+
+    // 3b. Verified review verdict WITHOUT host PR head/base/tree observation (or missing tree/base) MUST fail closed and keep old binding!
+    seedHostReview(m.h, { ticketId: t1, seedPrObs: false, verdict: { pass: true, checked: 'verified' } })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-review-without-obs',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'review verdict without PR head/base/tree observation',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'unverified-delivery', missing: ['head', 'base', 'tree'] })
+    m.h.executor.recordHostPrObservation({
+      ticketId: t1,
+      thread: PR_THREAD,
+      head: HEAD_SHA,
+      base: BASE_SHA,
+      merged: false,
+      observedAt: '2026-12-04T00:03:00.000Z',
+    })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-obs-missing-tree',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'PR observation missing tree',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'unverified-delivery', missing: ['tree'] })
+    // Mismatched tree in PR observation MUST also refuse (`evidence-mismatch`) and keep old binding!
+    m.h.executor.recordHostPrObservation({
+      ticketId: t1,
+      thread: PR_THREAD,
+      head: HEAD_SHA,
+      base: BASE_SHA,
+      tree: '9999999999999999999999999999999999999999',
+      merged: false,
+      observedAt: '2026-12-04T00:03:30.000Z',
+    })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-obs-wrong-tree',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'PR observation tree mismatch',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'evidence-mismatch' })
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
 
     // 4. Host review record WITHOUT verified verdict (`checked: 'reference'` or `'unverified'`) MUST also fail closed (`unverified-result`)!
@@ -433,7 +497,7 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       ticketId: tm,
       thread: PR_THREAD,
       head: HEAD_SHA,
-      base: 'next/0.8',
+      base: BASE_SHA,
       tree: TREE_SHA,
       merged: true,
       mergeCommitSha: '3333333333333333333333333333333333333333',
@@ -449,6 +513,85 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       evidence: { ...COMPLETE_EVIDENCE, verdict: 'MERGED' },
     })).toMatchObject({ ok: false, code: 'cleanup-unverified', missing: ['cleanup'] })
     await mNoWs.h.stop()
+
+    // 12. Real PrFollower GitHub API path populates head + base + tree into hostPrObservations and unlocks verified slot release!
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const pfHome = mkdtempSync(join(tmpdir(), 'sa-t08-pf-'))
+    const pfWs = mkdtempSync(join(tmpdir(), 'sa-t08-pf-ws-'))
+    const MERGE_SHA = '5555555555555555555555555555555555555555'
+    const pfHost = new SuperagentHost({
+      canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m1'], remote: [] } : undefined,
+      home: pfHome,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => ({ ok: true, messageId: 'pf-msg-1' }),
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      workspaceOf: () => pfWs,
+      gh: async (args: string[]) => {
+        const path = args[1] ?? ''
+        if (path === 'repos/org/repo/pulls/42') {
+          return JSON.stringify({
+            state: 'open',
+            merged: false,
+            merge_commit_sha: MERGE_SHA,
+            head: { sha: HEAD_SHA },
+            base: { sha: BASE_SHA, ref: 'next/0.8' },
+            html_url: PR_URL,
+          })
+        }
+        if (path === `repos/org/repo/git/commits/${MERGE_SHA}`) {
+          return JSON.stringify({ sha: MERGE_SHA, tree: { sha: TREE_SHA } })
+        }
+        return '[]'
+      },
+    } as never)
+    expect(pfHost.saveSettings({ canvas: 'team', router: 'session-r', repos: { 'session-m1': 'org/repo' } }, () => true)).toMatchObject({ ok: true })
+    pfHost.start()
+    try {
+      const trig = (pfHost.request('pr-follow-tree') as { triggerId: string }).triggerId
+      pfHost.pass()
+      const tPf = (routeItem(pfHost, { trigger_id: trig, kind: 'accept', title: 'pf-tree', scope: 's', reason: 'r', repo: 'org/repo' }) as { ticket_id: string }).ticket_id
+      await vi.waitFor(() => { expect(pfHost.executor.bindingOf('session-m1')?.ticketId).toBe(tPf) })
+      const bPf = pfHost.executor.bindingOf('session-m1')!
+      const runPf = runOf(bPf)
+      expect(recordReportCoordinates(pfHost, 'session-m1', tPf, 'PASS', runPf)).toMatchObject({ ok: true })
+      seedHostReview(pfHost, { ticketId: tPf, seedPrObs: false, verdict: { pass: true, checked: 'verified' } })
+      // Before PrFollower polls GitHub, PR head/base/tree observation is absent -> refused!
+      expect(pfHost.releaseDeliveredSlot({
+        operationId: 'op-pf-before-poll',
+        ticketId: tPf,
+        assignmentId: bPf.assignmentId,
+        run: runPf,
+        reason: 'before pr-follow poll',
+        actor: 'browser-owner',
+        evidence: COMPLETE_EVIDENCE,
+      })).toMatchObject({ ok: false, code: 'unverified-delivery', missing: ['head', 'base', 'tree'] })
+      // Trigger PrFollower poll -> observes head + base + tree from GitHub API!
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000)
+      pfHost.pass()
+      nowSpy.mockRestore()
+      await vi.waitFor(() => {
+        expect(pfHost.executor.hostPrObservationOf(tPf, PR_THREAD)).toMatchObject({
+          head: HEAD_SHA,
+          base: BASE_SHA,
+          tree: TREE_SHA,
+        })
+      })
+      // Now slot release succeeds cleanly using the real PrFollower observation!
+      expect(pfHost.releaseDeliveredSlot({
+        operationId: 'op-pf-after-poll',
+        ticketId: tPf,
+        assignmentId: bPf.assignmentId,
+        run: runPf,
+        reason: 'after real pr-follow head/base/tree observation',
+        actor: 'browser-owner',
+        evidence: COMPLETE_EVIDENCE,
+      })).toMatchObject({ ok: true, released: true })
+    } finally {
+      await pfHost.stop()
+    }
   })
 
   it('Acceptance 2 & 3: host-owned active-turn run attribution (no session-history guessing, no manual run_id in tests) isolates late callbacks/reports from legitimate new runs across same-member reuse, same-ticket rework, and served-remote members', async () => {
@@ -465,19 +608,19 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
     expect(del1.messageId).toBeTruthy()
     expect(del1.text).toContain(`run: ${run1}`)
 
-    // Session claims host-issued messageId for run1 -> host binds activeTurnRun = run1.
-    const agent = { id: 'session-m1', session: { snapshotEvents: () => [] } }
-    m.h.memberInboxClaimed('session-m1', del1.messageId)
-    expect(m.h.activeTurnRunOf('session-m1', t1)).toBe(run1)
+    // Session claims host-issued messageId for run1 in runtime turn 1 -> host binds (session-m1, turn 1) = run1.
+    const agent = { id: 'session-m1', session: { events: [{ type: 'turn/start', data: { turn: 1 } }], snapshotEvents: () => [] } }
+    m.h.memberInboxClaimed('session-m1', del1.messageId, 1)
+    expect(m.h.activeTurnRunOf('session-m1', t1, 1)).toBe(run1)
 
-    // Formal a2a_ticket_report WITHOUT passing run_id binds run1 via host's activeTurnRun!
+    // Formal a2a_ticket_report WITHOUT passing run_id binds run1 via host's runtime turn 1 binding!
     expect(await ticketReport.execute({
       ticket_id: t1,
       state: 'ready',
       summary: 'formal tool ready',
       pull_request: PR_URL,
       delivery_evidence: { head: HEAD_SHA, base: COMPLETE_EVIDENCE.base, tree: TREE_SHA, verdict: 'PASS' },
-    }, { agent })).toMatchObject({ ok: true, ticketId: t1 })
+    }, { agent, turn: 1 })).toMatchObject({ ok: true, ticketId: t1 })
     seedHostReview(m.h, { ticketId: t1, verdict: { pass: true, checked: 'verified' } })
 
     const t2 = m.accept('tool-t2')
@@ -491,40 +634,47 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       evidence: COMPLETE_EVIDENCE,
     })).toMatchObject({ ok: true, released: true })
 
-    // Same-member reuse: t2 launches on session-m1 with run2 (delivered to inbox, NOT YET claimed!).
+    // Same-member reuse: t2 launches on session-m1 with run2.
     const b2 = await m.waitBound('session-m1', t2)
     const run2 = runOf(b2)
     expect(run2).not.toBe(run1)
     const del2 = m.delivered.find(d => d.member === 'session-m1' && d.ticketId === t2 && d.run === run2)!
     expect(del2.messageId).toBeTruthy()
 
-    // Case A: BEFORE del2 is claimed, run1's turn is STILL the active turn!
-    // Even without passing run_id (and even if caller tries to forge args.run_id=run2!), late report & idle reconcile-only and NEVER touch t2/run2!
-    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'late run1 report' }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
-    expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'forged run2 during run1 turn', run_id: run2 }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
-    m.h.memberIdle('session-m1') // consumes run1 -> stale -> reconciles-only!
+    // Case A (post-claim race!): Turn 2 ALREADY claims del2.messageId FIRST (binding (session-m1, turn 2) = run2),
+    // and THEN late Turn 1 callbacks (report, idle, error) AND unattributed lifecycle events arrive!
+    // NONE of them may touch, consume, or fail Turn 2's active run2 binding!
+    agent.session.events = [{ type: 'turn/start', data: { turn: 2 } }]
+    m.h.memberInboxClaimed('session-m1', del2.messageId, 2)
+    expect(m.h.activeTurnRunOf('session-m1', t2, 2)).toBe(run2)
+    expect(m.h.activeTurnRunOf('session-m1', t1, 1)).toBe(run1)
+
+    // Late Turn 1 report (even forging args.run_id=run2!) reconciles-only and leaves t2/run2 untouched.
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'late turn 1 report after turn 2 claim' }, { agent, turn: 1 })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'forged run2 inside turn 1', run_id: run2 }, { agent, turn: 1 })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    // Late Turn 1 idle & error arriving AFTER Turn 2 claimed MUST consume only turn 1 (stale) and NEVER consume or fail Turn 2!
+    m.h.memberIdle('session-m1', undefined, 1)
+    m.h.memberFailed('session-m1', new Error('late turn 1 error after turn 2 claim'), undefined, 1)
+    // Unattributed idle & error (missing turn identity while numbered turn 2 is active) MUST reconcile-only and NEVER consume Turn 2!
+    m.h.memberIdle('session-m1')
+    m.h.memberFailed('session-m1', new Error('unattributed stray error'))
+    expect(m.h.activeTurnRunOf('session-m1', t2, 2)).toBe(run2)
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
     expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run2)
     expect(m.h.store.tickets.get(t2)?.assignments[0]?.report).toBeUndefined()
 
-    // Case B: After run1's idle cleared activeTurnRun (and BEFORE del2 is claimed), stray/unattributed callbacks & forged run_id ALSO reconcile-only!
-    expect(m.h.activeTurnRunOf('session-m1')).toBeUndefined()
-    expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'stray unattributed report', run_id: run2 }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
-    m.h.memberIdle('session-m1')
-    m.h.memberFailed('session-m1', new Error('stray unattributed error'))
-    // Claiming an unrecognized/non-superagent message keeps activeTurnRun empty -> still reconciles-only!
-    m.h.memberInboxClaimed('session-m1', 'unrecognized-person-msg')
-    expect(m.h.activeTurnRunOf('session-m1')).toBeUndefined()
-    expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'non-superagent turn report' }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    // Case B: Non-superagent turn 3 claiming an unrecognized message leaves turn 3 unbound (reconciles-only) without losing turn 2 isolation!
+    m.h.memberInboxClaimed('session-m1', 'unrecognized-person-msg', 3)
+    expect(m.h.activeTurnRunOf('session-m1', t2, 3)).toBeUndefined()
+    expect(await ticketReport.execute({ ticket_id: t2, state: 'failed', summary: 'non-superagent turn 3 report' }, { agent, turn: 3 })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    m.h.memberTurnStopping('session-m1', 3)
+    m.h.memberIdle('session-m1') // consumes stopping turn 3 (unattributed) -> MUST NOT touch t2/run2!
     expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
     expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run2)
 
-    // Case C: Legitimate new turn! Session claims del2.messageId -> host binds activeTurnRun = run2!
-    // Tool report WITHOUT manual run_id succeeds cleanly on t2/run2!
-    m.h.memberInboxClaimed('session-m1', del2.messageId)
-    expect(m.h.activeTurnRunOf('session-m1', t2)).toBe(run2)
-    expect(await ticketReport.execute({ ticket_id: t2, state: 'progress', summary: 't2 run2 progress via host turn binding' }, { agent })).toMatchObject({ ok: true, ticketId: t2 })
-    expect(m.h.store.tickets.get(t2)?.assignments[0]?.report?.summary).toBe('t2 run2 progress via host turn binding')
+    // Case C: Legitimate Turn 2 report WITHOUT manual run_id succeeds cleanly on t2/run2, and Turn 2's own stopping+idle settles it!
+    expect(await ticketReport.execute({ ticket_id: t2, state: 'progress', summary: 't2 run2 progress via host turn 2 binding' }, { agent, turn: 2 })).toMatchObject({ ok: true, ticketId: t2 })
+    expect(m.h.store.tickets.get(t2)?.assignments[0]?.report?.summary).toBe('t2 run2 progress via host turn 2 binding')
 
     // Finish t2; status reads do NOT wake parked t1.
     m.h.engine.stopTicket(t2, 'done')
@@ -541,13 +691,14 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
     const del3 = m.delivered.find(d => d.member === 'session-m1' && d.ticketId === t1 && d.run === run3)!
     expect(del3.messageId).toBeTruthy()
 
-    // Before del3 is claimed, t1 report still reconciles-only (no manual run_id passed).
-    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'pre-claim rework report' }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
-    // Claim del3.messageId -> host binds activeTurnRun = run3 -> report WITHOUT manual run_id succeeds on t1/run3!
-    m.h.memberInboxClaimed('session-m1', del3.messageId)
-    expect(m.h.activeTurnRunOf('session-m1', t1)).toBe(run3)
-    expect(await ticketReport.execute({ ticket_id: t1, state: 'progress', summary: 't1 run3 rework via host turn binding' }, { agent })).toMatchObject({ ok: true, ticketId: t1 })
-    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('t1 run3 rework via host turn binding')
+    // Before del3 is claimed into turn 4, unattributed report still reconciles-only (no manual run_id passed).
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'pre-claim rework report' }, { agent, turn: 4 })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    // Claim del3.messageId into turn 4 -> host binds (session-m1, turn 4) = run3 -> report WITHOUT manual run_id succeeds on t1/run3!
+    agent.session.events = [{ type: 'turn/start', data: { turn: 4 } }]
+    m.h.memberInboxClaimed('session-m1', del3.messageId, 4)
+    expect(m.h.activeTurnRunOf('session-m1', t1, 4)).toBe(run3)
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'progress', summary: 't1 run3 rework via host turn 4 binding' }, { agent, turn: 4 })).toMatchObject({ ok: true, ticketId: t1 })
+    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('t1 run3 rework via host turn 4 binding')
 
     // Served remote member host: binds messageId -> run ONLY on inbox claim, NEVER backfills from last received assignment!
     const signedPosts: Array<{ path: string; body: Record<string, unknown> }> = []
@@ -1194,6 +1345,56 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       }
     } finally {
       await mD.h.stop()
+    }
+
+    // Part E: direct preparation-complete path (NO pending reconcile barrier!) persists `deferredAssign: true` BEFORE
+    // entering `deliverPreparedAssignment()`, so a crash right between preparation save and delivery is unmistakably
+    // recognized by `recover()` as `not-sent` (never interrupted, never unknown) and delivered cleanly ONCE on restart!
+    let finishPrepareE: ((res: { ok: boolean; output: string }) => void) | undefined
+    const wsE = mkdtempSync(join(tmpdir(), 'sa-t08-prep-e-'))
+    const mE = await makeTeam({
+      local: ['session-r', 'session-m1'],
+      workspaceOf: () => wsE,
+      prepare: { command: 'true', timeoutMs: 60_000 },
+      runPrepare: () => new Promise(resolve => { finishPrepareE = resolve }),
+      deliver: () => true,
+    })
+    try {
+      const tPrepE = mE.accept('prep-direct-crash-before-send', { member: 'session-m1' })
+      await vi.waitFor(() => { expect(finishPrepareE).toBeDefined() })
+      // Intercept right as `deliverPreparedAssignment` is entered (after `prepareThenAssign`'s `this.save()`!) to simulate crash before sending.
+      let sawNotSentOnDisk = false
+      const deliverSpy = vi.spyOn(mE.h.executor as unknown as { deliverPreparedAssignment: () => Promise<string> }, 'deliverPreparedAssignment').mockImplementationOnce(async () => {
+        const persisted = JSON.parse(readFileSync(join(mE.home, 'superagent', 'executor.json'), 'utf8')) as { bindings?: Array<{ ticketId: string; deferredAssign?: boolean; card?: string }> }
+        const row = persisted.bindings?.find(b => b.ticketId === tPrepE)
+        sawNotSentOnDisk = row?.deferredAssign === true && row?.card === undefined
+        return 'refused'
+      })
+      finishPrepareE!({ ok: true, output: 'ok' })
+      await vi.waitFor(() => { expect(deliverSpy).toHaveBeenCalledTimes(1) })
+      deliverSpy.mockRestore()
+      expect(sawNotSentOnDisk).toBe(true)
+      expect(mE.h.executor.slotStateOf('session-m1').activeBindings[0]?.cardDelivery).toBe('not-sent')
+      expect(mE.delivered.filter(d => d.member === 'session-m1' && d.text.includes('«prep-direct-crash-before-send»'))).toHaveLength(0)
+      await mE.h.stop()
+
+      // Restart on same home -> recover() recognizes `not-sent` (not interrupted / not unknown) and delivers ONCE!
+      const mE2 = await makeTeam({
+        home: mE.home,
+        local: ['session-r', 'session-m1'],
+        workspaceOf: () => wsE,
+        prepare: { command: 'true', timeoutMs: 60_000 },
+        deliver: () => true,
+      })
+      try {
+        await mE2.waitBound('session-m1', tPrepE)
+        expect(mE2.h.executor.slotStateOf('session-m1').activeBindings[0]?.cardDelivery).toBe('confirmed')
+        expect(mE2.delivered.filter(d => d.member === 'session-m1' && d.text.includes('«prep-direct-crash-before-send»'))).toHaveLength(1)
+      } finally {
+        await mE2.h.stop()
+      }
+    } finally {
+      await mE.h.stop()
     }
   })
 })

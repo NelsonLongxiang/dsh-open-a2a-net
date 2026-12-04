@@ -365,8 +365,20 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (ticketId === undefined) return { ok: false, code: 'missing', error: 'ticket_id is required: the id on the ticket\'s assignment card' }
       const said = str(args.summary)
       if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
-      // #965 T08: bind strictly to the host-recognized active turn run (NEVER scan session history or let caller forge run_id).
-      const hostTurnRun = h.activeTurnRunOf(me, ticketId)
+      // #965 T08: bind strictly to the host-recognized runtime turn run (NEVER scan prompt text or let caller forge run_id).
+      const execTurn = (() => {
+        const direct = (exec as { turn?: unknown }).turn
+        if (typeof direct === 'number' && Number.isInteger(direct) && direct >= 0) return direct
+        const events = (exec.agent as { session?: { events?: readonly { type?: unknown; data?: { turn?: unknown } }[] } } | undefined)?.session?.events
+        if (!Array.isArray(events)) return undefined
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          const e = events[i]
+          if (e?.type === 'turn/start' && typeof e.data?.turn === 'number') return e.data.turn
+          if (e?.type === 'turn/end') return undefined
+        }
+        return undefined
+      })()
+      const hostTurnRun = h.activeTurnRunOf(me, ticketId, execTurn)
       const explicitRun = str(args.run_id)
       if (explicitRun !== undefined && hostTurnRun !== undefined && explicitRun !== hostTurnRun) {
         return { ok: true, stale: true, reconciled: true, ticketId, stage: null }

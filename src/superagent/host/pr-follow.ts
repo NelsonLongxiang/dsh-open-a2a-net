@@ -48,8 +48,8 @@ export interface PrFollowDeps {
   readonly paused: () => boolean
   /** An open pull request was read: the review channel looks at its head. */
   readonly onOpen?: (thread: string, head: string, url: string, ticketId: string) => Promise<void>
-  /** #965 T08 Rule A: host-observed PR head/base/merge snapshot from GitHub API (never member self-report). */
-  readonly onPullObserved?: (obs: { readonly thread: string; readonly ticketId: string; readonly head: string; readonly base?: string; readonly baseRef?: string; readonly merged: boolean; readonly mergeCommitSha?: string; readonly at: string }) => void
+  /** #965 T08 Rule A: host-observed PR head/base/tree/merge snapshot from GitHub API (never member self-report). */
+  readonly onPullObserved?: (obs: { readonly thread: string; readonly ticketId: string; readonly head: string; readonly base?: string; readonly baseRef?: string; readonly tree?: string; readonly merged: boolean; readonly mergeCommitSha?: string; readonly at: string }) => void
   readonly logger: { warn(format: string, ...args: unknown[]): void }
 }
 
@@ -132,12 +132,26 @@ export class PrFollower {
     }
     const owner = this.d.tickets().find(t => !t.ended && (t.follows ?? []).some(f => f.own && !f.closed && f.thread === `${GITHUB_SOURCE}:${id}`))
     if (owner !== undefined && typeof pull.head?.sha === 'string') {
+      const shaRe = /^[0-9a-f]{40}$/i
+      const treeCommitSha = typeof pull.merge_commit_sha === 'string' && shaRe.test(pull.merge_commit_sha)
+        ? pull.merge_commit_sha
+        : shaRe.test(pull.head.sha) ? pull.head.sha : undefined
+      let tree: string | undefined
+      if (treeCommitSha !== undefined) {
+        try {
+          const commit = await this.api<{ tree?: { sha?: string } }>(`repos/${repo}/git/commits/${treeCommitSha}`)
+          if (typeof commit.tree?.sha === 'string' && shaRe.test(commit.tree.sha)) tree = commit.tree.sha.toLowerCase()
+        } catch {
+          // If GitHub tree observation fails, leave tree undefined so T08 slot release fails closed.
+        }
+      }
       this.d.onPullObserved?.({
         thread: `${GITHUB_SOURCE}:${id}`,
         ticketId: owner.id,
         head: pull.head.sha,
         ...(typeof pull.base?.sha === 'string' && pull.base.sha !== '' ? { base: pull.base.sha } : {}),
         ...(typeof pull.base?.ref === 'string' && pull.base.ref !== '' ? { baseRef: pull.base.ref } : {}),
+        ...(tree !== undefined ? { tree } : {}),
         merged: pull.merged === true,
         ...(typeof pull.merge_commit_sha === 'string' && pull.merge_commit_sha !== '' ? { mergeCommitSha: pull.merge_commit_sha } : {}),
         at: pull.merged_at ?? new Date().toISOString(),
