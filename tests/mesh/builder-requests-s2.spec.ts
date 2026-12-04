@@ -56,6 +56,13 @@ class MockPresets extends Service {
   }
 }
 
+/** The session-title service the host reads a session's title and who pinned it from (#1040 review). */
+class MockTitles extends Service {
+  entries = new Map<string, { title: string; source: { kind: string } }>()
+  constructor(ctx: Context) { super(ctx, 'sessionTitle') }
+  get(session: { id: unknown }): { title: string; source: { kind: string } } | undefined { return this.entries.get(String(session.id)) }
+}
+
 interface TestAgent extends Agent {
   received: Array<{ id?: string; source?: Record<string, unknown>; content?: Array<{ type?: string; text?: string }> }>
   events: unknown[]
@@ -109,10 +116,12 @@ async function bootBuilderFixture() {
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   await ctx.plugin(ManyAgents)
   await ctx.plugin(MockPresets)
+  await ctx.plugin(MockTitles)
   await ctx.plugin(MockGuiConnection)
 
   const agents = ctx.get('agents') as unknown as ManyAgents
   const presets = ctx.get('agentPresets') as unknown as MockPresets
+  const titles = ctx.get('sessionTitle') as unknown as MockTitles
 
   const builder = makeAgent(BUILDER_ID, 'Team Builder')
   const router = makeAgent(ROUTER_ID, 'Router One')
@@ -186,6 +195,7 @@ async function bootBuilderFixture() {
     baseUrl,
     builder,
     member,
+    titles,
     // A loaded session that has not joined (#1040 review: the host's current state behind the diff).
     addAgent: (id: string, name: string) => { const agent = makeAgent(id, name); agents.map.set(id, agent); ctx.emit('agent/created', { agent: agent as unknown as Agent }); return agent },
     api,
@@ -206,20 +216,34 @@ describe('#968 I2 (#1040 review): the host feeds its current state to the builde
     try {
       const FREE = 'session-f0000000ffff0001'
       f.addAgent(FREE, 'Loaded but not joined')
+      f.titles.entries.set(FREE, { title: '旧标题', source: { kind: 'user' } })
+      for (const body of [{ action: 'create', name: 'plain-s2' }, { action: 'add-member', name: 'plain-s2', id: MEMBER_ID }]) {
+        const made = await f.api('POST', '/__dsh_a2a/canvas', body)
+        expect(made.status, await made.clone().text()).toBe(200)
+        expect(((await made.json()) as { ok?: boolean }).ok, JSON.stringify(body)).not.toBe(false)
+      }
       const proposed = await f.tool('superagent_blueprint_propose', f.builder, {
         summary: 'join a loaded session',
-        ops: [{ op: 'session.join', params: { session: FREE } }, { op: 'session.join', params: { session: MEMBER_ID } }],
+        ops: [
+          { op: 'session.join', params: { session: FREE } }, { op: 'session.join', params: { session: MEMBER_ID } },
+          { op: 'session.title.set', params: { session: FREE, title: '新标题' } },
+          { op: 'canvas.member.remove', params: { canvas: 'plain-s2', member: MEMBER_ID } },
+        ],
       })
       expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
       const toolDiff = String(proposed.diff)
       // Only a diff given the host's state has these lines; without it each op is its head alone.
       expect(toolDiff).toContain('\u73b0\u5728\uff1a\u672a\u5165\u7f51')
       expect(toolDiff).toContain('\u73b0\u5728\uff1a\u5df2\u5165\u7f51')
+      expect(toolDiff).toContain('现在：「旧标题」（已固定）')
+      expect(toolDiff).toContain(`现在：${MEMBER_ID}\n   改为：（无）`)
       const page = await f.api('GET', `/__dsh_a2a/superagent/builder?view=blueprint&id=${String(proposed.id)}`)
       expect(page.status).toBe(200)
       const pageDiff = ((await page.json()) as { blueprint: { diff: string[] } }).blueprint.diff.join('\n')
       expect(pageDiff).toContain('\u73b0\u5728\uff1a\u672a\u5165\u7f51')
       expect(pageDiff).toContain('\u73b0\u5728\uff1a\u5df2\u5165\u7f51')
+      expect(pageDiff).toContain('现在：「旧标题」（已固定）')
+      expect(pageDiff).toContain(`现在：${MEMBER_ID}\n   改为：（无）`)
     } finally {
       await f.dispose()
     }
