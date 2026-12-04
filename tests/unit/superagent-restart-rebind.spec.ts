@@ -5,17 +5,23 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-async function boot() {
+async function boot(options: { members?: () => string[] } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
+  const home = mkdtempSync(join(tmpdir(), 'sa-rebind-'))
   const sent: Array<[string, string]> = []
   const deps = {
-    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-rebind-')), logger: { info: () => {}, warn: () => {} },
-    deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true }, interval: () => () => {},
-    memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
+    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', ...(options.members?.() ?? ['session-m'])], remote: [] } : undefined,
+    home,
+    logger: { info: () => {}, warn: () => {} },
+    deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true },
+    interval: () => () => {},
+    memberTurn: () => ({ quiet: true, text: '' }),
+    sessionName: (id: string) => id,
   }
   const h = new SuperagentHost(deps as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
@@ -30,7 +36,7 @@ async function boot() {
   }
   const idle = async (host: typeof h) => { host.memberIdle('session-m'); await vi.waitFor(() => { expect(host.executor.bindingOf('session-m')).toBeUndefined() }) }
   const restart = async (host: typeof h) => { await host.stop(); const next = new SuperagentHost(deps as never); next.start(); return next }
-  return { h, accept, idle, restart }
+  return { h, home, sent, accept, idle, restart }
 }
 
 describe('#1051 a member that was idle between turns, before and after a host restart', () => {
@@ -75,5 +81,140 @@ describe('#1051 a member that was idle between turns, before and after a host re
     await m.idle(m.h)
     expect(m.h.takeUp('session-m', 'ack', 'not-a-trigger-of-this-team', 'x')).toMatchObject({ ok: false, code: 'not-assigned' })
     await m.h.stop()
+  })
+
+  it('reports without ticket_id when holding a sole parked running assignment after restart, and refuses when ambiguous', async () => {
+    const m = await boot()
+    const first = await m.accept('唯一停泊单')
+    await m.idle(m.h)
+    const h2 = await m.restart(m.h)
+    // Sole parked running assignment: omitting ticket_id resolves that unique parked ticket instead of returning not-assigned.
+    expect(h2.report('session-m', { state: 'progress', summary: 'continuing without ticket id' })).toMatchObject({ ok: true, ticketId: first.ticket })
+    // Healthy bound running assignment still refuses retry (notRetryable).
+    expect(() => h2.retryTicket(first.ticket)).toThrow(/notRetryable|Only an open ticket can be retried/)
+    await h2.stop()
+
+    // When the member holds two parked tickets, omitting ticket_id must stay refused so reports never land on the wrong ticket.
+    const m2 = await boot()
+    const a = await m2.accept('停泊甲')
+    await m2.idle(m2.h)
+    const b = await m2.accept('停泊乙')
+    await m2.idle(m2.h)
+    const h3 = await m2.restart(m2.h)
+    expect(h3.report('session-m', { state: 'progress', summary: 'ambiguous' })).toMatchObject({ ok: false, code: 'not-assigned' })
+    expect(h3.report('session-m', { state: 'progress', summary: 'explicit a' }, a.ticket)).toMatchObject({ ok: true, ticketId: a.ticket })
+    expect(h3.report('session-m', { state: 'progress', summary: 'explicit b' }, b.ticket)).toMatchObject({ ok: true, ticketId: b.ticket })
+    await h3.stop()
+  })
+
+  it('rebinds an orphaned idle running assignment to its known eligible member on restart so report and ack succeed', async () => {
+    const m = await boot()
+    const { ticket, trigger } = await m.accept('丢失 parked 绑定')
+    await m.idle(m.h)
+    await m.h.stop()
+
+    // Simulate restart where executor.json lost the parked entry while ticketMembers/lastMembers still remember session-m.
+    const execPath = join(m.home, 'superagent', 'executor.json')
+    const raw = JSON.parse(readFileSync(execPath, 'utf8')) as Record<string, unknown>
+    raw.bindings = []
+    raw.parked = []
+    writeFileSync(execPath, JSON.stringify(raw))
+
+    const h2 = await m.restart(m.h)
+    expect(h2.store.tickets.get(ticket)!.assignments.at(-1)!.state).toBe('running')
+    expect(h2.executor.bindingFor('session-m', ticket)).toBeDefined()
+    expect(h2.report('session-m', { state: 'progress', summary: 'rebound report accepted' }, ticket)).toMatchObject({ ok: true, ticketId: ticket })
+    expect(h2.takeUp('session-m', 'ack', trigger, 'rebound ack accepted')).toMatchObject({ ok: true, ticketId: ticket, trigger_id: trigger })
+    await h2.stop()
+  })
+
+  it('rebinds and restarts an orphaned mid-turn running assignment on its known eligible member after restart', async () => {
+    const m = await boot()
+    const { ticket } = await m.accept('回合中途丢失绑定')
+    await m.h.stop()
+
+    // Simulate crash mid-turn (no idleAt yet) with bindings lost from executor.json but lastMembers intact.
+    const execPath = join(m.home, 'superagent', 'executor.json')
+    const raw = JSON.parse(readFileSync(execPath, 'utf8')) as Record<string, unknown>
+    raw.bindings = []
+    raw.parked = []
+    writeFileSync(execPath, JSON.stringify(raw))
+
+    const beforeAssigns = m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length
+    const h2 = await m.restart(m.h)
+    await vi.waitFor(() => {
+      expect(m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length).toBeGreaterThan(beforeAssigns)
+    })
+    const recovered = h2.store.tickets.get(ticket)!
+    expect(recovered.assignments).toHaveLength(2)
+    expect(recovered.assignments[0]!.state).toBe('ended')
+    expect(recovered.assignments[1]!.state).toBe('running')
+    expect(h2.report('session-m', { state: 'ready', summary: 'finished after restart recovery' }, ticket)).toMatchObject({ ok: true, ticketId: ticket })
+    await h2.stop()
+  })
+
+  it('marks an orphaned running assignment with unknown holder retryable on restart (with host note) so retry succeeds', async () => {
+    const m = await boot()
+    const { ticket } = await m.accept('executor 文件丢失')
+    await m.idle(m.h)
+    await m.h.stop()
+
+    // Wipe executor.json completely so the host cannot know which seat held the running assignment.
+    rmSync(join(m.home, 'superagent', 'executor.json'), { force: true })
+
+    const h2 = await m.restart(m.h)
+    const afterRestart = h2.store.tickets.get(ticket)!
+    expect(afterRestart.assignments.at(-1)!.state).toBe('running')
+    expect(afterRestart.delivery?.error).toContain('without an executor binding')
+    const hostNotes = afterRestart.inputs.filter(i => i.kind === 'note' && i.text.includes('without an executor binding'))
+    expect(hostNotes).toHaveLength(1)
+
+    // Repeated restart before retry is idempotent (no duplicate host note).
+    const h3 = await m.restart(h2)
+    expect(h3.store.tickets.get(ticket)!.inputs.filter(i => i.kind === 'note' && i.text.includes('without an executor binding'))).toHaveLength(1)
+
+    // Seat without binding is still refused, while retry immediately accepts and dispatches a fresh assignment.
+    expect(h3.report('session-m', { state: 'progress', summary: 'unowned' }, ticket)).toMatchObject({ ok: false, code: 'not-yours' })
+    const beforeAssigns = m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length
+    const retried = h3.retryTicket(ticket)
+    expect(retried.assignments).toHaveLength(2)
+    expect(retried.assignments[0]!.state).toBe('ended')
+    await vi.waitFor(() => {
+      expect(m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length).toBeGreaterThan(beforeAssigns)
+    })
+    expect(h3.report('session-m', { state: 'ready', summary: 'completed after retry' }, ticket)).toMatchObject({ ok: true, ticketId: ticket })
+    await h3.stop()
+  })
+
+  it('allows retryTicket on a runtime-unbound running assignment while keeping bound running assignments non-retryable', async () => {
+    let pool = ['session-m', 'session-n']
+    const m = await boot({ members: () => pool })
+    const { ticket } = await m.accept('离队成员遗留 running')
+    await m.idle(m.h)
+    await m.h.stop()
+
+    // Prior holder session-m left the team pool and executor.json lost its binding.
+    pool = ['session-n']
+    const execPath = join(m.home, 'superagent', 'executor.json')
+    const raw = JSON.parse(readFileSync(execPath, 'utf8')) as Record<string, unknown>
+    raw.bindings = []
+    raw.parked = []
+    writeFileSync(execPath, JSON.stringify(raw))
+
+    const h2 = await m.restart(m.h)
+    expect(h2.store.tickets.get(ticket)!.delivery?.error).toContain('without an executor binding')
+    // Clear delivery to verify runtime retryTicket itself also handles an unbound running assignment without deadlocking.
+    const t = h2.store.tickets.get(ticket)!
+    delete t.delivery
+    h2.store.tickets.save(t)
+    const retried = h2.retryTicket(ticket)
+    expect(retried.assignments).toHaveLength(2)
+    expect(retried.assignments[0]!.state).toBe('ended')
+    await vi.waitFor(() => {
+      expect(h2.executor.bindingFor('session-n', ticket)).toBeDefined()
+    })
+    // Once session-n holds the new running assignment, retryTicket refuses again (healthy running ticket).
+    expect(() => h2.retryTicket(ticket)).toThrow(/notRetryable|Only an open ticket can be retried/)
+    await h2.stop()
   })
 })

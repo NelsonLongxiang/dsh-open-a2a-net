@@ -345,8 +345,37 @@ export class MemberExecutor implements Executor {
   removing(member: string): void { this.leaving.add(member) }
   /** The ticket bound to a member, if any. */
   bindingOf(member: string): Binding | undefined { return this.bindings.find(b => b.member === member) }
+  /** #1051: a member's sole parked binding, or undefined when it holds zero or more than one parked ticket. */
+  soleParkedOf(member: string): Binding | undefined {
+    const held = this.parked.filter(b => b.member === member)
+    return held.length === 1 ? held[0] : undefined
+  }
   /** A member's hold on one ticket, running or parked: a report names its ticket, so a late turn cannot report on the next one. */
   bindingFor(member: string, ticketId: string): Binding | undefined { return [...this.bindings, ...this.parked].find(b => b.member === member && b.ticketId === ticketId) }
+  /**
+   * #1051: restore a missing executor binding for a persisted open `running` assignment during restart recovery.
+   * Idempotent: if a binding already exists for `assignment.id` in `bindings` or `parked`, it is returned unchanged.
+   */
+  rebindRunning(ticket: Ticket, assignment: Assignment, member: string, mode: 'parked' | 'active'): Binding {
+    const existing = [...this.bindings, ...this.parked].find(b => b.assignmentId === assignment.id)
+    if (existing !== undefined) return existing
+    const binding: Binding = { member, ticketId: ticket.id, assignmentId: assignment.id, at: assignment.startedAt ?? new Date().toISOString(), run: newRun() }
+    this.captureWorkspace(assignment.id, member)
+    if (mode === 'parked') this.parked.push(binding)
+    else this.bindings.push(binding)
+    if (this.ticketMembers[ticket.id] === undefined) this.ticketMembers[ticket.id] = { member, named: false }
+    delete this.lastMembers[ticket.id]
+    this.lastMembers[ticket.id] = member
+    this.save()
+    return binding
+  }
+  /** #1051: drop any active or parked binding for an assignment that restart interruption just ended. */
+  dropBinding(assignmentId: string): void {
+    const before = this.bindings.length + this.parked.length
+    this.bindings = this.bindings.filter(b => b.assignmentId !== assignmentId)
+    this.parked = this.parked.filter(b => b.assignmentId !== assignmentId)
+    if (this.bindings.length + this.parked.length !== before) this.save()
+  }
   /** The original dispatched workspace; old bindings never acquire a scope from a later cwd. */
   workspaceFor(member: string, ticketId: string): string | undefined { const b = this.bindingFor(member, ticketId); return b ? this.assignmentWorkspaces[b.assignmentId + ':' + b.member] : undefined }
   private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }
