@@ -2430,6 +2430,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined
       return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined
     },
+    ticketFileChannel: { store: blobStore, origin: () => originOf(ownCardUrl) },
     // Decision cards C8: a proposer's files go on the file channel, granted to its team's canvas, as a2a_file_send stages them.
     stageFiles: (id, paths, canvas) => stageCardFiles({ blobStore, from: originOf(ownCardUrl), cwd: (sessionNodes.get(id)?.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd, team: `${config.team}/canvas/${canvas}`, by: id }, paths),
     // #952: an approved outbound card grants its held files to the other team's address (the file channel's own grant), and a declined one revokes them.
@@ -4659,7 +4660,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
 
   actTools.registerRoute()
   // #91 file channel F2 + #922 same-host local ref: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
-  const fileTools = createFileTools({ ctx, config, blobStore, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
+  const fileTools = createFileTools({ ctx, config, blobStore, localTicketGrantAdmits: (grant, agent) => superagentTeams?.all().some(host => host.ticketFileHost.admits(String(agent.id), grant)) === true, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
   fileTools.registerFileSend()
   fileTools.registerFileFetch()
   fileTools.registerFileGrants()
