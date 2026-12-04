@@ -16,7 +16,7 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -26,7 +26,7 @@ import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
 import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -208,6 +208,7 @@ interface ObserverCard { readonly name: string; readonly for: readonly string[] 
 export class SuperagentHost {
   readonly store: JsonRepositories
   readonly engine: Engine
+  private readonly outbox: Outbox
   private settingsValue: TeamSettings
   private readonly settingsPath: string
   /** Candidates waiting to reach the router, by evalId; delivered ones stay until the engine releases them. */
@@ -301,7 +302,7 @@ export class SuperagentHost {
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
-    const outbox: Outbox = {
+    const outbox: Outbox = this.outbox = {
       send: message => {
         if (this.store.messages.get(message.id) !== undefined) return
         // #1019: human/CLI workbench replies have no target session and are sent once stored; member/observer requests stay
@@ -1210,6 +1211,91 @@ export class SuperagentHost {
     this.named.assigned(ticketId)
     this.pass()
     return { ok: true, ticket_id: ticketId, member: this.displayName(member) }
+  }
+
+  /**
+   * #965 / #929: auditable pre-dispatch queue priority (`normal` | `priority`) and/or qualified seat designation.
+   * Only applies before dispatch (pending assignment, never preempts running or in-flight cards), preserves member pool,
+   * repository, credential-exclusion and capacity guards, persists state and audit entry atomically, and is idempotent.
+   */
+  scheduleTicket(input: {
+    readonly ticketId: string
+    readonly priority?: unknown
+    readonly member?: unknown
+    readonly reason: unknown
+    readonly actor: string
+    readonly approval?: unknown
+  }): Record<string, unknown> {
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'invalid-reason', error: 'a non-empty reason is required for a scheduling decision' }
+    if (input.priority === undefined && input.member === undefined) {
+      return { ok: false, code: 'invalid-arguments', error: 'specify priority (normal|priority) and/or member (seat id/name or null to clear)' }
+    }
+    let priority: TicketPriority | undefined
+    if (input.priority !== undefined) {
+      if (input.priority !== 'normal' && input.priority !== 'priority') {
+        return { ok: false, code: 'invalid-priority', error: 'priority must be normal or priority' }
+      }
+      priority = input.priority
+    }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'unknownTicket', error: this.wrongId('ticket', ticketId) }
+    if (this.splitHeld(ticketId)) return { ok: false, code: 'ticket-held', error: 'a split parent ticket is held coordinating its children and is not queued on a member' }
+    const latest = ticket.assignments.at(-1)
+    const bindings = this.executor.list().filter(b => b.ticketId === ticketId)
+    if (bindings.some(b => b.card === 'sending' || b.card === 'unknown')) {
+      return { ok: false, code: 'assignment-in-flight', error: 'the assignment card is already in flight or awaiting reconciliation; priority or seat changes cannot preempt it' }
+    }
+    if (latest === undefined || latest.state !== 'pending' || bindings.length > 0) {
+      return { ok: false, code: 'ticket-not-queued', error: 'only a waiting (pre-dispatch) ticket can have its queue priority or seat designation changed; running work is never preempted' }
+    }
+    let member: string | null | undefined
+    if (input.member !== undefined) {
+      if (input.member === null) {
+        member = null
+      } else if (typeof input.member === 'string' && input.member.trim() !== '') {
+        const resolved = this.resolveMember(input.member)
+        if (resolved === undefined) return { ok: false, code: 'member', error: `no such qualified member: ${input.member}. ${this.memberListLine()}` }
+        if (this.credentialExcluded(ticketId).includes(resolved)) {
+          return { ok: false, code: 'excluded', error: `${this.displayName(resolved)} is excluded from this ticket: the owner took this work off it on a credential-access card; choose another qualified seat` }
+        }
+        const ticketRepo = this.executor.repoOfTicket(ticketId)
+        if (ticketRepo !== undefined && this.settingsValue.repos[resolved] !== ticketRepo) {
+          return { ok: false, code: 'member-repo-mismatch', error: `${this.displayName(resolved)} is not qualified for repository ${ticketRepo}` }
+        }
+        member = resolved
+      } else {
+        return { ok: false, code: 'member', error: 'member must be a non-empty seat identifier/name or null to clear' }
+      }
+    }
+    const applied = this.executor.applyScheduling({
+      ticketId,
+      ...(priority !== undefined ? { priority } : {}),
+      ...(member !== undefined ? { member } : {}),
+      reason: clip(reason, 1_000),
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      at: this.now(),
+    })
+    if (applied.changed && typeof member === 'string') this.named.assigned(ticketId)
+    const queue = this.queueOf(ticketId)
+    const queueAhead = this.executor.queueAhead(ticketId)
+    return {
+      ok: true,
+      ticket_id: ticketId,
+      changed: applied.changed,
+      ...(applied.changed ? {} : { idempotent: true }),
+      priority: applied.after.priority,
+      member: applied.after.member !== undefined ? this.displayName(applied.after.member) : null,
+      member_id: applied.after.member ?? null,
+      before: applied.before,
+      after: applied.after,
+      queue: queue ?? null,
+      queue_ahead: queueAhead ?? null,
+      ...(applied.audit !== undefined ? { audit: applied.audit } : {}),
+    }
   }
 
   /** What a rule set holds now, in the shape a proposal for it takes. */
@@ -2479,11 +2565,21 @@ export class SuperagentHost {
     return { ok: true, receipts }
   }
 
+  /** Retire ticket-bound cards from owner views, while keeping their durable decisions for audit and receipts. */
+  private decisionTicketOpen(card: StoredCard): boolean {
+    const target = card.observerDecision?.target ?? card.observerBinding?.target
+    const id = card.ticketId ?? (target?.kind === 'ticket-answer' ? target.ticketId : undefined)
+    if (id === undefined) return true
+    const ticket = this.store.tickets.get(id)
+    return ticket !== undefined && ticket.ended === undefined
+  }
+
   /** Separate owner history from pending cards, and omit stored internal command bindings. */
   observerDecisionBoard(): Array<Record<string, unknown>> {
     if (!this.decisions.observerStorageReady) return []
     const now = Date.parse(this.now())
     return this.decisions.observerHistory().flatMap(card => {
+      if (!this.decisionTicketOpen(card)) return []
       const d = card.observerDecision!
       const originalAt = Date.parse(d.at)
       const inWindow = Number.isFinite(now) && now >= originalAt && now - originalAt < OBSERVER_DECISION_WINDOW_MS
@@ -2576,7 +2672,7 @@ export class SuperagentHost {
     // M12: a waiting sender card says what listing its sender would do under the settings in force now.
     const open = this.decisions.open().filter(card => card.source !== 'ticket')
       .map(card => card.source === 'sender' ? { ...card, reason: `${senderListEffect(this.settingsValue)}\n${card.reason ?? ''}` } : card)
-    return [...open, ...autoAcked, ...autoApproved, ...onTickets]
+    return [...open, ...autoAcked, ...autoApproved, ...onTickets].filter(card => this.decisionTicketOpen(card))
   }
 
   /**
@@ -2588,7 +2684,11 @@ export class SuperagentHost {
    * @returns what was filed, or why not.
    */
   decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
-    const card = this.decisionCards().find(row => row.id === id)
+    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner)
+  }
+
+  /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
+  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -2700,7 +2800,15 @@ export class SuperagentHost {
       } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
     }
     if (card.ticketId !== undefined) {
-      const out = this.attachAnswer(card.ticketId, answer)
+      const target = card.observerBinding?.target
+      const ticket = this.store.tickets.get(card.ticketId)
+      let version: string | undefined
+      if (target?.kind === 'ticket-answer') {
+        if (target.ticketId === card.ticketId) version = target.questionVersion
+      } else if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
+        version = ticket.attention.id
+      }
+      const out = this.attachAnswer(card.ticketId, answer, version)
       if (!out.ok) return out
       this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
@@ -2733,6 +2841,9 @@ export class SuperagentHost {
       where = 'the Owner decision is in progress or needs reconciliation'
     } else if (ticketId !== undefined) {
       const ticket = this.store.tickets.get(ticketId)
+      if (ticket?.attention !== undefined && ticket.ended === undefined && ticketCardId(ticket.id, ticket.attention.question) === id && this.questionGate.held(ticket.id)) {
+        return { ok: false, code: 'observer-held', error: 'that question is still open with the observer; answer the ticket explicitly to decide now', now: { ticket: { id: ticketId, stage: this.ticket(ticketId)?.stage ?? null } } }
+      }
       const stage = ticket === undefined ? { stage: 'gone' } : ticket.ended !== undefined ? { stage: 'ended', outcome: ticket.ended.outcome } : { stage: this.ticket(ticketId)?.stage ?? null }
       now = { ticket: { id: ticketId, ...stage } }
       where = ticket === undefined ? `its ticket ${ticketId} is no longer on this host` : ticket.ended !== undefined ? `its ticket ${ticketId} ended (${String(ticket.ended.outcome)})` : `its ticket ${ticketId} moved on: the question it asked is no longer open`
@@ -3475,8 +3586,44 @@ export class SuperagentHost {
     void this.mcp.refreshAll().catch(error => { this.d.logger.warn('superagent: team MCP tool lists not read: %s', String(error)) }).finally(() => { this.mcpReading = false })
   }
 
+  /** Consume only the answered version, using the same unsent-reply withdrawal as the engine. Call inside a state transaction. */
+  private consumeAnsweredQuestion(ticket: Ticket, version: string): boolean {
+    this.outbox.withdraw(key('attention-reply', version))
+    if (ticket.attention?.id !== version) return false
+    delete ticket.attention
+    ticket.updatedAt = this.now()
+    this.store.tickets.save(ticket)
+    return true
+  }
+
+  /** Recover old owner answers that reached their ticket but left that same question waiting. */
+  private reconcileAnsweredQuestions(): void {
+    if (!this.decisions.observerStorageReady) return
+    const answered = (ticket: Ticket): boolean => {
+      if (ticket.ended !== undefined || ticket.attention === undefined) return false
+      const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+      const decision = card?.decided, target = card?.observerBinding?.target
+      return decision?.triggerId !== undefined && decision.by === undefined && target?.kind === 'ticket-answer'
+        && target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
+        && this.store.triggers.get(decision.triggerId)?.human === true
+        && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)
+    }
+    // atomic() persists the whole state even without writes: keep idle passes outside it.
+    const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
+    if (ids.length === 0) return
+    this.store.atomic(() => {
+      for (const id of ids) {
+        const ticket = this.store.tickets.get(id)
+        if (ticket === undefined || ticket.attention === undefined || !answered(ticket)) continue
+        this.consumeAnsweredQuestion(ticket, ticket.attention.id)
+      }
+    })
+    this.questionTick()
+  }
+
   pass(): void {
     if (this.store.loadError !== undefined) return
+    try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
     try{this.outbound.flushNarrowNotes()}catch{this.d.logger.warn('superagent: original recovery result note remains pending')}
     try { this.outbound.flushOutboundNotes() } catch (error) { this.d.logger.warn('superagent: outbound answer notes remain owed: %s', String(error)) }
@@ -3908,23 +4055,35 @@ export class SuperagentHost {
       return { ok: true, noted: true, ticketId }
     }
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
-    const open = card !== undefined && card.decided === undefined ? card : undefined
+    if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
+    const target = card?.observerBinding?.target
+    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined
+      && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
     if (option !== undefined && option !== '') {
       if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
-      return { ...this.decide(open.id, 'choose', option, body === '' ? undefined : body), card: open.id }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body), card: open.id }
     }
     // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
     if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
-    return this.attachAnswer(ticketId, body)
+    return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body)
   }
 
   /**
    * The owner's words as a message on a new workbench Thread, attached to the ticket in one step so the router never gets it
    * as a candidate. #929: deciding the ticket's question card calls this, not `answer`, which refuses an unfilled card.
    */
-  private attachAnswer(ticketId: string, body: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
+  private attachAnswer(ticketId: string, body: string, questionVersion?: string): { ok: true; triggerId: string; thread: string } | { ok: false; code: string; error: string } {
     const trigger = this.workbenchTrigger(body)
-    try { this.engine.receive(trigger); this.engine.attach(ticketId, trigger.id) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    let answered = false
+    try {
+      this.store.atomic(() => {
+        this.engine.receive(trigger)
+        this.engine.attach(ticketId, trigger.id)
+        const ticket = this.store.tickets.get(ticketId)
+        if (questionVersion !== undefined && ticket !== undefined) answered = this.consumeAnsweredQuestion(ticket, questionVersion)
+      })
+    } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    if (answered) this.questionTick()
     this.pass()
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id }
   }
@@ -4122,12 +4281,12 @@ export class SuperagentHost {
    * What a queued ticket waits for, for the router's and observers' reads: the reason, the member or repository, since
    * when. Undefined when the ticket is not waiting for a member.
    */
-  queueOf(ticketId: string): { reason: QueueReason; member?: string; repo?: string; since?: string; refusedAt?: string } | undefined {
+  queueOf(ticketId: string): { priority: TicketPriority; reason: QueueReason; member?: string; repo?: string; since?: string; refusedAt?: string } | undefined {
     const q = this.executor.queued().find(entry => entry.ticketId === ticketId)
     if (q === undefined) return undefined
     const since = this.queuedSince(q)
     const minutes = since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)
-    return { reason: queueReason(q.reason, minutes), ...(q.member !== undefined ? { member: this.displayName(q.member) } : {}), ...(q.repo !== undefined ? { repo: q.repo } : {}), ...(since !== undefined ? { since } : {}), ...(q.refusedAt !== undefined ? { refusedAt: q.refusedAt } : {}) }
+    return { priority: q.priority, reason: queueReason(q.reason, minutes), ...(q.member !== undefined ? { member: this.displayName(q.member) } : {}), ...(q.repo !== undefined ? { repo: q.repo } : {}), ...(since !== undefined ? { since } : {}), ...(q.refusedAt !== undefined ? { refusedAt: q.refusedAt } : {}) }
   }
 
   state(): Record<string, unknown> {
@@ -4161,7 +4320,7 @@ export class SuperagentHost {
       deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
-      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
+      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
       ...(this.settingsValue.serves !== undefined ? { serves: this.settingsValue.serves } : {}),
       ...(this.store.loadError !== undefined ? { error: this.store.loadError } : {}),
       threads: this.store.threads.list().map(thread => ({
@@ -4175,7 +4334,7 @@ export class SuperagentHost {
         replies: thread.ref.source === 'workbench' ? repliesOf(thread.ref.id) : [],
       })),
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
-      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), stage: ticket.ended ? null : ticketStage(ticket) })),
+      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
   }
 
