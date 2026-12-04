@@ -26,6 +26,11 @@ export interface InventoryTeam {
     readonly router?: string
     readonly members: readonly string[]
     readonly observers: readonly string[]
+    readonly approvers?: readonly string[]
+    readonly sources?: { readonly a2a?: boolean }
+    readonly progressOff?: boolean
+    readonly decisionPush?: boolean
+    readonly reviewer?: string
     readonly rules: ReadonlyArray<{ readonly name: string; readonly text: string; readonly enabled: boolean }>
     readonly dispatch: string
     readonly profiles: Readonly<Record<string, { readonly role?: string; readonly rules?: ReadonlyArray<{ readonly name: string; readonly text: string; readonly enabled?: boolean }> }>>
@@ -37,24 +42,43 @@ export interface InventoryTeam {
   readonly children: ReadonlyArray<{ readonly ref: string; readonly slots: number }>
 }
 
+/** One plain (non-team) canvas on this host (#968 I1). */
+export interface InventoryCanvas {
+  readonly name: string
+  readonly label?: string
+  readonly members: ReadonlyArray<{ readonly ref: string; readonly kind: 'local' | 'remote' | 'cli'; readonly name?: string }>
+}
+
 export interface InventoryInput {
   readonly teams: readonly InventoryTeam[]
+  /** Plain local canvases (non-team canvases) and their members (#968 I1). */
+  readonly canvases?: readonly InventoryCanvas[]
   /** Joined local sessions (the builder picks members among those on no team). */
   readonly sessions: readonly string[]
+  /** Unjoined live local sessions available for `session.join` (#968 I1). */
+  readonly unjoinedSessions?: readonly string[]
   readonly nameOf: (session: string) => string
   readonly presetOf: (session: string) => string | undefined
+  readonly seatNameOf?: (session: string) => string | undefined
+  readonly titlePinnedOf?: (session: string) => boolean
   readonly staffing: ReadonlyArray<{ readonly id: string; readonly state: string; readonly source: string; readonly summary?: string; readonly at: string; readonly ops: ReadonlyArray<{ readonly op: string }> }>
 }
 
 const rulesOf = (rules: ReadonlyArray<{ name: string; text: string; enabled?: boolean }> | undefined): JsonValue => (rules ?? []).map(r => ({ name: r.name, text: r.text, enabled: r.enabled !== false }))
 
-/** The builder's inventory (TB2): named fields only, nothing from W3. */
+/** The builder's inventory (TB2, #968 I1): named fields only, nothing from W3. */
 export function orgInventory(input: InventoryInput): { [key: string]: JsonValue } {
   // #861 review: names are shown to the builder; cleaned like every other shown member name, the session id when nothing is left.
   const nameOf = (session: string): string => cleanName(input.nameOf(session)) ?? session
+  const sessionFlags = (session: string): Record<string, JsonValue> => ({
+    ...(input.seatNameOf !== undefined ? { seatNameSet: typeof input.seatNameOf(session) === 'string' && input.seatNameOf(session) !== '' } : {}),
+    ...(input.titlePinnedOf !== undefined ? { titlePinned: input.titlePinnedOf(session) === true } : {}),
+  })
   const placed = new Set<string>()
+  const teamCanvases = new Set<string>()
   const teams = input.teams.filter(t => t.settings.canvas !== undefined).map(t => {
     const s = t.settings
+    teamCanvases.add(s.canvas!)
     const member = (session: string): JsonValue => {
       placed.add(session)
       const profile = s.profiles[session]
@@ -62,6 +86,7 @@ export function orgInventory(input: InventoryInput): { [key: string]: JsonValue 
       return {
         ...(seat !== undefined ? { seatId: seat } : {}), session, name: nameOf(session), preset: input.presetOf(session) ?? null,
         kind: s.observers.includes(session) ? 'observer' : input.presetOf(session) === ASSISTANT_PRESET ? 'assistant' : 'member',
+        ...sessionFlags(session),
         ...(typeof profile?.role === 'string' ? { role: profile.role } : {}),
         rules: rulesOf(profile?.rules), revision: t.revisions[`member:${session}`] ?? 0,
         ...(typeof s.repos[session] === 'string' ? { repo: s.repos[session]! } : {}),
@@ -70,16 +95,35 @@ export function orgInventory(input: InventoryInput): { [key: string]: JsonValue 
     if (s.router !== undefined) placed.add(s.router)
     return {
       team: t.ref, canvas: s.canvas!,
-      router: s.router === undefined ? null : { session: s.router, name: nameOf(s.router), preset: input.presetOf(s.router) ?? null },
+      router: s.router === undefined ? null : { session: s.router, name: nameOf(s.router), preset: input.presetOf(s.router) ?? null, ...sessionFlags(s.router) },
       members: s.members.map(member),
+      approvers: (s.approvers ?? []).map(session => ({ session, name: nameOf(session) })),
+      a2aSettings: {
+        sources: { a2a: s.sources?.a2a === true },
+        progressOff: s.progressOff === true,
+        decisionPush: s.decisionPush === true,
+        reviewer: typeof s.reviewer === 'string' && s.reviewer !== '' ? s.reviewer : null,
+      },
       rules: { team: rulesOf(s.rules), teamRevision: t.revisions.team ?? 0, dispatch: s.dispatch, dispatchRevision: t.revisions.dispatch ?? 0 },
       acceptMode: s.acceptMode,
       ...(t.children.length > 0 ? { root: { children: t.children.map(c => ({ ref: c.ref, slots: c.slots })) } } : {}),
     } satisfies JsonValue
   })
-  const candidates = input.sessions.filter(id => !placed.has(id)).map(id => ({ session: id, name: nameOf(id), preset: input.presetOf(id) ?? null }))
+  const canvases = (input.canvases ?? []).filter(c => !teamCanvases.has(c.name)).map(c => ({
+    canvas: c.name,
+    ...(typeof c.label === 'string' && c.label !== '' ? { label: cleanName(c.label) ?? c.label } : {}),
+    members: c.members.map(m => ({
+      member: m.ref,
+      kind: m.kind,
+      ...(m.kind === 'local' ? { name: cleanName(m.name ?? input.nameOf(m.ref)) ?? m.ref } : {}),
+    })),
+  }))
+  const joinedSet = new Set(input.sessions)
+  const joinedCandidates = input.sessions.filter(id => !placed.has(id)).map(id => ({ session: id, name: nameOf(id), preset: input.presetOf(id) ?? null, joined: true, ...sessionFlags(id) }))
+  const unjoinedCandidates = (input.unjoinedSessions ?? []).filter(id => !placed.has(id) && !joinedSet.has(id)).map(id => ({ session: id, name: nameOf(id), preset: input.presetOf(id) ?? null, joined: false, ...sessionFlags(id) }))
+  const candidates = [...joinedCandidates, ...unjoinedCandidates]
   const staffing = input.staffing.slice(-20).map(e => ({ id: e.id, state: e.state, source: e.source, at: e.at, ...(e.summary !== undefined ? { summary: e.summary } : {}), ops: e.ops.map(o => o.op) }))
-  return { teams, candidates, staffing, note: 'Teams by id (primary for the primary team); members by seatId. Credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings and file paths are never shown.' }
+  return { teams, canvases, candidates, staffing, note: 'Teams by id (primary for the primary team); members by seatId. Plain canvases and unjoined local live sessions (joined: false) are included for reading. Credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings and file paths are never shown.' }
 }
 
 /** One team builder session as the owner's user scope lists it (#903 S1). */
@@ -112,37 +156,158 @@ const githubLine = (g: { enabled?: unknown; allowed?: unknown; repos?: unknown; 
   return parts.join('；')
 }
 
-/** What a blueprint changes, in lines the owner reads before agreeing (TB3: the diff). */
-export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined): string[] {
+/** Current team state supplied to `blueprintDiff` so the owner reads both current and proposed values (#968 I2). */
+export interface DiffTeamState {
+  readonly canvas?: string
+  readonly rules: ReadonlyArray<{ readonly name: string; readonly text: string }>
+  readonly dispatch: string
+  readonly approvers?: readonly string[]
+  readonly settings?: {
+    readonly sources?: { readonly a2a?: boolean }
+    readonly progressOff?: boolean
+    readonly decisionPush?: boolean
+    readonly reviewer?: string | null
+  }
+  /** Actual rules per member (keyed by seatId or session id) for `member:<seatId>` diff (#968 I2). */
+  readonly memberRules?: Readonly<Record<string, ReadonlyArray<{ readonly name: string; readonly text: string }>>>
+}
+
+/** Optional current host state for canvas and session operations in `blueprintDiff` (#968 I2). */
+export interface DiffContext {
+  readonly canvases?: Readonly<Record<string, readonly string[]>>
+  readonly sessions?: Readonly<Record<string, { readonly joined?: boolean; readonly title?: string; readonly titlePinned?: boolean; readonly seatName?: string }>>
+  readonly nameOf?: (session: string) => string
+}
+
+const formatSettingValue = (key: string, s: NonNullable<DiffTeamState['settings']>): string => {
+  if (key === 'sources') return JSON.stringify({ a2a: s.sources?.a2a === true })
+  if (key === 'progressOff') return JSON.stringify(s.progressOff === true)
+  if (key === 'decisionPush') return JSON.stringify(s.decisionPush === true)
+  if (key === 'reviewer') return JSON.stringify(typeof s.reviewer === 'string' && s.reviewer !== '' ? s.reviewer : null)
+  return '（未知）'
+}
+
+/** What a blueprint changes, in lines the owner reads before agreeing (TB3, #968 I2: current and proposed values). */
+export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string) => DiffTeamState | undefined, context?: DiffContext): string[] {
   const rules = (value: unknown): string => Array.isArray(value) ? value.map(r => `「${String((r as { name?: unknown }).name)}」${String((r as { text?: unknown }).text)}`).join('；') : String(value)
+  const labelSession = (id: string): string => {
+    const raw = context?.nameOf?.(id)
+    const cleaned = raw === undefined ? undefined : cleanName(raw)
+    return cleaned !== undefined && cleaned !== id ? `${id}（${cleaned}）` : id
+  }
   return ops.map((input, index) => {
     const p = input.params as Record<string, unknown>
     const n = `${String(index + 1)}.`
     if (input.op === 'team.create') return `${n} 新建团队，画布 ${String(p.canvas)}，总工会话 ${String(p.router)}`
     if (input.op === 'member.add') return `${n} 团队 ${String(p.team)} 加成员 ${String(p.session)}${p.profile !== undefined ? `，档案：${JSON.stringify(p.profile)}` : ''}`
     if (input.op === 'member.retire') return `${n} 团队 ${String(p.team)} 请席位 ${String(p.seatId)} 离开`
-    // #808 P2: the change only; this host's network settings stay out of what the builder sees. All take effect on restart.
-    if (input.op === 'team.settings.set') return `${n} 团队 ${String(p.team)} 的设置改为：${Object.entries(p).filter(([k]) => k !== 'team').map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('；')}`
-    // #808 P3
-    if (input.op === 'team.approvers.set') return Array.isArray(p.approvers) && p.approvers.length > 0 ? `${n} 把团队 ${String(p.team)} 的出站审批权交给：${(p.approvers as string[]).join('、')}（他们可代你批准对外请求卡，不能批自己提的）` : `${n} 收回团队 ${String(p.team)} 的全部出站审批人`
-    if (input.op === 'session.join') return `${n} 让本机会话 ${String(p.session)} 入网`
-    if (input.op === 'session.title.set') return `${n} 把会话 ${String(p.session)} 的标题改为「${String(p.title)}」（工作台会话列表里的标题；改后固定，不再自动生成）`
-    if (input.op === 'session.seatName.set') return p.name === '' ? `${n} 清除会话 ${String(p.session)} 的席位名` : `${n} 把会话 ${String(p.session)} 的席位名设为「${String(p.name)}」（只是展示名）`
+    // #808 P4 / #968 I2: team A2A settings with current values when supplied.
+    if (input.op === 'team.settings.set') {
+      const entries = Object.entries(p).filter(([k]) => k !== 'team')
+      const after = entries.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('；')
+      const now = current(String(p.team))?.settings
+      if (now !== undefined) {
+        const before = entries.map(([k]) => `${k} = ${formatSettingValue(k, now)}`).join('；')
+        return `${n} 团队 ${String(p.team)} 的设置\n   现在：${before}\n   改为：${after}`
+      }
+      return `${n} 团队 ${String(p.team)} 的设置改为：${after}`
+    }
+    // #808 P3 / #968 I2
+    if (input.op === 'team.approvers.set') {
+      const next = Array.isArray(p.approvers) ? (p.approvers as string[]) : []
+      const now = current(String(p.team))?.approvers
+      const head = next.length > 0 ? `${n} 把团队 ${String(p.team)} 的出站审批权交给：${next.join('、')}（他们可代你批准对外请求卡，不能批自己提的）` : `${n} 收回团队 ${String(p.team)} 的全部出站审批人`
+      if (now !== undefined) {
+        const before = now.length > 0 ? now.map(labelSession).join('、') : '（无）'
+        const after = next.length > 0 ? next.map(labelSession).join('、') : '（无）'
+        return `${head}\n   现在：${before}\n   改为：${after}`
+      }
+      return head
+    }
+    if (input.op === 'session.join') {
+      const session = String(p.session)
+      const head = `${n} 让本机会话 ${session} 入网`
+      if (context?.sessions !== undefined) {
+        const s = context.sessions[session]
+        return `${head}\n   现在：${s?.joined === true ? '已入网' : '未入网'}\n   改为：已入网`
+      }
+      return head
+    }
+    if (input.op === 'session.title.set') {
+      const session = String(p.session), title = String(p.title)
+      const head = `${n} 把会话 ${session} 的标题改为「${title}」（工作台会话列表里的标题；改后固定，不再自动生成）`
+      if (context?.sessions !== undefined) {
+        const s = context.sessions[session]
+        const before = s?.title !== undefined && s.title !== '' ? `「${s.title}」（${s.titlePinned === true ? '已固定' : '自动生成'}）` : '（未设）'
+        return `${head}\n   现在：${before}\n   改为：「${title}」（已固定）`
+      }
+      return head
+    }
+    if (input.op === 'session.seatName.set') {
+      const session = String(p.session), name = String(p.name)
+      const head = name === '' ? `${n} 清除会话 ${session} 的席位名` : `${n} 把会话 ${session} 的席位名设为「${name}」（只是展示名）`
+      if (context?.sessions !== undefined) {
+        const s = context.sessions[session]
+        const before = s?.seatName !== undefined && s.seatName !== '' ? `「${s.seatName}」` : '（未设）'
+        return `${head}\n   现在：${before}\n   改为：${name === '' ? '（清除）' : `「${name}」`}`
+      }
+      return head
+    }
     if (input.op === 'network.set') return `${n} 本机网络设置改为：${Object.entries(p).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('；')}（重启后生效，重启由你做）`
     if (input.op === 'network.peer.add') return `${n} 本机对等方加 ${String(p.url)}（重启后生效）`
     if (input.op === 'network.peer.remove') return `${n} 本机对等方去掉 ${String(p.url)}（重启后生效）`
     if (input.op === 'network.originClaimByPeer.set') return p.url === '' ? `${n} 去掉对 ${String(p.peer)} 的单独回拨地址（重启后生效）` : `${n} 对 ${String(p.peer)} 单独声明回拨地址 ${String(p.url)}（重启后生效；键须与 peers 写法一致）`
-    if (input.op === 'canvas.create') return `${n} 新建普通画布 ${String(p.canvas)}`
-    if (input.op === 'canvas.member.add') return `${n} 画布 ${String(p.canvas)} 加成员 ${String(p.member)}${String(p.member).includes('/') ? '（远端：此后它可经这个画布跨主机进门）' : ''}`
-    if (input.op === 'canvas.member.remove') return `${n} 画布 ${String(p.canvas)} 去掉成员 ${String(p.member)}`
+    if (input.op === 'canvas.create') {
+      const canvas = String(p.canvas)
+      const head = `${n} 新建普通画布 ${canvas}`
+      if (context?.canvases !== undefined) {
+        const existing = context.canvases[canvas]
+        return `${head}\n   现在：${existing === undefined ? '（不存在）' : `已存在（成员：${existing.length > 0 ? existing.join('、') : '（无）'}）`}\n   改为：普通画布 ${canvas}`
+      }
+      return head
+    }
+    if (input.op === 'canvas.member.add') {
+      const canvas = String(p.canvas), member = String(p.member)
+      const head = `${n} 画布 ${canvas} 加成员 ${member}${member.includes('/') ? '（远端：此后它可经这个画布跨主机进门）' : ''}`
+      if (context?.canvases !== undefined) {
+        const existing = context.canvases[canvas]
+        const before = existing === undefined ? '（新建或未登记画布）' : existing.length > 0 ? existing.join('、') : '（无）'
+        const after = existing === undefined ? member : [...new Set([...existing, member])].join('、')
+        return `${head}\n   现在：${before}\n   改为：${after}`
+      }
+      return head
+    }
+    if (input.op === 'canvas.member.remove') {
+      const canvas = String(p.canvas), member = String(p.member)
+      const head = `${n} 画布 ${canvas} 去掉成员 ${member}`
+      if (context?.canvases !== undefined) {
+        const existing = context.canvases[canvas]
+        const before = existing === undefined ? '（未登记画布）' : existing.length > 0 ? existing.join('、') : '（无）'
+        const afterList = existing === undefined ? [] : existing.filter(m => m !== member)
+        return `${head}\n   现在：${before}\n   改为：${afterList.length > 0 ? afterList.join('、') : '（无）'}`
+      }
+      return head
+    }
     if (input.op === 'team.github.set') {
       // The builder's inventory leaves GitHub settings out (allow-lists are the owner's): the diff names the change only.
       return `${n} 团队 ${String(p.team)} 的 GitHub 来源改为：${githubLine(p)}（未提到的不变；现在的设置请在团队页查看）`
     }
     if (input.op === 'team.rules.set') {
       const now = current(String(p.team))
-      const before = now === undefined ? '（新团队）' : p.scope === 'team' ? rules(now.rules) || '（空）' : p.scope === 'dispatch' ? now.dispatch || '（空）' : '（该席位当前规则）'
-      return `${n} 团队 ${String(p.team)} 的 ${String(p.scope)} 规则\n   现在：${before}\n   改为：${p.scope === 'dispatch' ? String(p.value) : rules(p.value)}`
+      const scope = String(p.scope)
+      let before: string
+      if (now === undefined) {
+        before = '（新团队）'
+      } else if (scope === 'team') {
+        before = rules(now.rules) || '（空）'
+      } else if (scope === 'dispatch') {
+        before = now.dispatch || '（空）'
+      } else if (scope.startsWith('member:') && now.memberRules !== undefined && Object.hasOwn(now.memberRules, scope.slice(7))) {
+        before = rules(now.memberRules[scope.slice(7)]) || '（空）'
+      } else {
+        before = '（该席位当前规则）'
+      }
+      return `${n} 团队 ${String(p.team)} 的 ${scope} 规则\n   现在：${before}\n   改为：${scope === 'dispatch' ? String(p.value) : rules(p.value)}`
     }
     return `${n} ${input.op} ${JSON.stringify(p)}`
   })
@@ -154,7 +319,9 @@ export interface BlueprintDeps {
   readonly netDoctor?: (peer?: string) => Promise<Record<string, unknown>>
   readonly staffing: () => StaffingExecutor | undefined
   readonly personMessage: (sessionId: string) => { id: string; atMs: number; text: string } | undefined
-  readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
+  readonly teamRules: (team: string) => DiffTeamState | undefined
+  /** #968 I2: optional current plain canvases & session metadata so diff shows current vs proposed values. */
+  readonly diffContext?: () => DiffContext
   /** Host-side hook invoked immediately after a blueprint is recorded so the host can immutably bind it to the active request thread. */
   readonly onProposed?: (blueprintId: string, builderSession: string) => void
 }
@@ -216,7 +383,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
-      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
+      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules, blueprints.diffContext?.()).join('\n'),
         next: cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
     },
   } as never))
