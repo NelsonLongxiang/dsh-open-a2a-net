@@ -48,11 +48,12 @@ export interface ObserverDecision {
 
 /** Host-owned structured metadata on the upstream engine's existing non-authorizing note. */
 interface ObserverAnswerNote extends Extract<TicketInput, { kind: 'note' }> {
+  readonly author: 'observer'
   readonly observerDecision: Pick<ObserverDecision, 'teamId' | 'cardId' | 'generation' | 'session' | 'human' | 'option' | 'level'> & { readonly questionVersion: string }
 }
 
 export function observerAnswerNote(decision: ObserverDecision, questionVersion: string): ObserverAnswerNote {
-  return { id: decision.id, kind: 'note', at: decision.at, text: '[观察者代决答复] ' + decision.id,
+  return { id: decision.id, kind: 'note', at: decision.at, text: '[观察者代决答复] ' + decision.id, author: 'observer',
     observerDecision: { teamId: decision.teamId, cardId: decision.cardId, generation: decision.generation,
       session: decision.session, human: false, option: decision.option, level: decision.level, questionVersion },
   }
