@@ -39,7 +39,6 @@ import { CanvasStore, canvasNameReserved, isRemoteMemberRef, legacyBareMember } 
 import { childRegistration, linkRootRequester } from './canvas-root.ts'
 import { inactiveContextError } from './context-live.ts'
 import { splitQualifiedMember, memberProvenance, qualifiedSessionMember, pinnedCallerDeclares } from './canvas-member.ts'
-import { readTranscriptTail, TRANSCRIPT_MAX_FILE_BYTES } from './session-transcript.ts'
 import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
@@ -172,7 +171,7 @@ import { registerTaskRead } from './tools/task-read.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
-import { TranscriptCache } from './session-log-page.ts'
+import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
@@ -3879,28 +3878,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
 
   function readSessionLogTail(id: string, limit: number): { ok: true; id: string; messages: Array<{ role: string; text: string; time?: number }> } | { ok: false; error: string } {
-    let logPath: string | undefined
-    search: for (const sessionsRoot of sessionLogRoots()) {
-      for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        const candidate = join(sessionsRoot, entry.name, id)
-        if (!existsSync(candidate)) continue
-        const files = readdirSync(candidate).filter(name => name.startsWith('session.') && (name.endsWith('.jsonl.zstd') || name.endsWith('.jsonl')))
-        // Generation artifacts: session.v{N}.jsonl[.zstd] is the newest
-        // format generation — read the highest N, preferring zstd at the
-        // same generation.
-        const generation = (name: string): number => Number(name.match(/\.v(\d+)\./)?.[1] ?? 0)
-        const rank = (name: string): number => generation(name) * 2 + (name.endsWith('.zstd') ? 1 : 0)
-        files.sort((a, b) => rank(b) - rank(a))
-        logPath = files[0] !== undefined ? join(candidate, files[0]) : undefined
-        break search
-      }
-    }
-    if (logPath === undefined) return { ok: false, error: 'no log artifact for this session' }
-    const stat = statSync(logPath)
-    if (stat.size > TRANSCRIPT_MAX_FILE_BYTES) return { ok: false, error: 'session log exceeds the size cap' }
-    const entries = readTranscriptTail(readFileSync(logPath), { limit })
-    return { ok: true, id, messages: entries.map(entry => ({ role: entry.role, text: entry.text, ...(entry.time !== undefined ? { time: entry.time } : {}) })) }
+    return readSessionLogTailBounded(sessionLogRoots(), id, limit)
   }
 
   whenWebServerSettled((webServer) => {
