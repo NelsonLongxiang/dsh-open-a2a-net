@@ -60,7 +60,7 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
-          · user builder inventory [--all] · user builder list [--all]   (the team builders, read-only)
+          · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
 pi 席位:  publish --pi-seat · publish --renew (keeps the last publish's declarations) · ticket read|idle [--text T] [--ticket ID --event ID] · ticket ack|handback --trigger ID -- <text> · ticket report --ticket ID --state S [--question Q --options A|B --recommended A [--level P1]] -- <summary>
           · ticket error [--transient] -- <what failed> · pi install [--dir DIR] [--force]   (docs/design/superagent-pi-platform.md)
@@ -973,7 +973,41 @@ async function cmdUserBuilder(words) {
     })
     return
   }
-  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…>')
+  if (op === 'show') {
+    const id = rest[0]
+    if (!id) usage('usage: a2a user builder show <blueprint>')
+    printOut(await userCall('GET', `${PATH}?view=blueprint&id=${encodeURIComponent(id)}`), out => {
+      const bp = out.blueprint ?? {}
+      console.log(`${String(bp.id ?? id)}  state ${String(bp.state ?? '?')}  sha256 ${String(bp.sha256 ?? '')}${bp.plan ? `  plan ${String(bp.plan)}` : ''}`)
+      if (bp.summary) console.log(`  summary: ${String(bp.summary)}`)
+      if (bp.review) console.log(`  review: ${String(bp.review.verdict)} by ${String(bp.review.reviewer?.name ?? '')} @ ${String(bp.review.at ?? '')}${bp.reviewStale ? ' (STALE)' : ''}${bp.review.notes ? ` — ${String(bp.review.notes)}` : ''}`)
+      if (bp.validity && bp.validity.valid === false) console.log(`  invalid: ${(bp.validity.reasons ?? []).join('; ')}`)
+      for (const line of bp.diff ?? []) console.log(`  ${String(line)}`)
+    })
+    return
+  }
+  if (op === 'review') {
+    const blueprint = rest[0]
+    const sha256 = flag('--sha')
+    const notes = flag('--notes')
+    const chosen = [has('--pass') ? 'pass' : null, has('--changes') ? 'changes' : null, has('--reject') ? 'reject' : null].filter(Boolean)
+    if (!blueprint || !sha256 || chosen.length !== 1) usage('usage: a2a user builder review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT]')
+    const verdict = chosen[0]
+    printOut(await userCall('POST', PATH, { action: 'review', blueprint, sha256, verdict, ...(notes !== undefined ? { notes } : {}) }), out => {
+      console.log(`[user] reviewed blueprint ${String(out.review?.blueprint ?? blueprint)}: ${String(out.review?.verdict ?? verdict)} (sha256 ${String(out.review?.sha256 ?? sha256).slice(0, 12)})`)
+    })
+    return
+  }
+  if (op === 'withdraw') {
+    const blueprint = rest[0]
+    const reason = flag('--reason')
+    if (!blueprint) usage('usage: a2a user builder withdraw <blueprint> [--reason TEXT]')
+    printOut(await userCall('POST', PATH, { action: 'withdraw', blueprint, ...(reason !== undefined ? { reason } : {}) }), out => {
+      console.log(`[user] withdrew blueprint ${String(out.id ?? blueprint)} (${String(out.state ?? 'withdrawn')})`)
+    })
+    return
+  }
+  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…> · show <blueprint> · review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT] · withdraw <blueprint> [--reason TEXT]')
   const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
   if (bases.length === 0) die('[user] no owner delegate saved for any node')
   // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.

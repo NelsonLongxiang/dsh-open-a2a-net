@@ -10,6 +10,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { blueprintDiff } from './builder-tools.ts'
+import type { StaffingEntry } from './staffing.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -32,8 +34,51 @@ declare module '@deepseek-ai/dsh-llm' {
 export const BUILDER_SCENE_MAX = 200
 export const BUILDER_TEXT_MAX = 8000
 export const BUILDER_THREADS_MAX = 200
+export const BUILDER_REVIEWS_MAX = 400
+export const BUILDER_REVIEW_NOTES_MAX = 2000
+export const BUILDER_WITHDRAW_REASON_MAX = 500
+/** #903 B3: default blueprint validity window (72 hours). */
+export const BLUEPRINT_REVIEW_TTL_MS = 72 * 3600 * 1000
 const PLAN_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/
+const SHA256_RE = /^[a-f0-9]{64}$/
 const BLUEPRINT_ID_RE = /\bbp-[0-9a-f]{4,16}\b/g
+
+export type BlueprintReviewVerdict = 'pass' | 'changes' | 'reject'
+
+export interface BlueprintReviewRecord {
+  readonly blueprint: string
+  readonly sha256: string
+  readonly verdict: BlueprintReviewVerdict
+  readonly notes: string
+  readonly reviewer: BuilderRequester
+  readonly at: string
+}
+
+export interface BlueprintValidity {
+  readonly valid: boolean
+  readonly expired: boolean
+  readonly staleRules: readonly string[]
+  readonly reasons: readonly string[]
+}
+
+export interface BuilderBlueprintView {
+  readonly id: string
+  readonly state: string
+  readonly source: string
+  readonly summary: string
+  readonly sha256: string
+  readonly at: string
+  readonly expiresAt: string | null
+  readonly ops: StaffingEntry['ops']
+  readonly diff: readonly string[]
+  readonly by: StaffingEntry['by']
+  readonly review: BlueprintReviewRecord | null
+  readonly reviewStale: boolean
+  readonly validity: BlueprintValidity
+  readonly threadId: string | null
+  readonly plan: string | null
+  readonly reason?: string
+}
 
 export interface BuilderRequester {
   readonly id: string | null
@@ -128,6 +173,105 @@ export function validateBuilderAnswerInput(raw: {
   const text = typeof raw.text === 'string' ? raw.text.trim() : ''
   if (text === '' || [...text].length > BUILDER_TEXT_MAX) return { ok: false, code: 'text', error: `text is required (1..${String(BUILDER_TEXT_MAX)} characters)` }
   return { ok: true, id, text }
+}
+
+export function validateBlueprintReviewInput(raw: {
+  readonly blueprint?: unknown
+  readonly sha256?: unknown
+  readonly verdict?: unknown
+  readonly notes?: unknown
+}): { ok: true; blueprint: string; sha256: string; verdict: BlueprintReviewVerdict; notes: string } | { ok: false; code: string; error: string } {
+  const blueprint = typeof raw.blueprint === 'string' ? raw.blueprint.trim() : ''
+  if (blueprint === '') return { ok: false, code: 'blueprint', error: 'blueprint id is required' }
+  const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim().toLowerCase() : ''
+  if (!SHA256_RE.test(sha256)) return { ok: false, code: 'sha256', error: 'sha256 must be a 64-character lowercase hex digest' }
+  const verdict = raw.verdict
+  if (verdict !== 'pass' && verdict !== 'changes' && verdict !== 'reject') {
+    return { ok: false, code: 'verdict', error: 'verdict must be pass, changes, or reject' }
+  }
+  const notes = raw.notes === undefined || raw.notes === null ? '' : typeof raw.notes === 'string' ? raw.notes.trim() : null
+  if (notes === null || [...notes].length > BUILDER_REVIEW_NOTES_MAX) {
+    return { ok: false, code: 'notes', error: `notes must be a string up to ${String(BUILDER_REVIEW_NOTES_MAX)} characters` }
+  }
+  return { ok: true, blueprint, sha256, verdict, notes }
+}
+
+export function validateBlueprintWithdrawInput(raw: {
+  readonly blueprint?: unknown
+  readonly reason?: unknown
+}): { ok: true; blueprint: string; reason?: string } | { ok: false; code: string; error: string } {
+  const blueprint = typeof raw.blueprint === 'string' ? raw.blueprint.trim() : ''
+  if (blueprint === '') return { ok: false, code: 'blueprint', error: 'blueprint id is required' }
+  if (raw.reason === undefined || raw.reason === null || raw.reason === '') return { ok: true, blueprint }
+  if (typeof raw.reason !== 'string' || [...raw.reason.trim()].length > BUILDER_WITHDRAW_REASON_MAX) {
+    return { ok: false, code: 'reason', error: `reason must be a string up to ${String(BUILDER_WITHDRAW_REASON_MAX)} characters` }
+  }
+  return { ok: true, blueprint, reason: raw.reason.trim() }
+}
+
+/**
+ * Evaluate `#903 B3` invalidation rules for a blueprint: 72-hour expiry window and rule-set revision drift.
+ */
+export function evaluateBlueprintValidity(
+  entry: Pick<StaffingEntry, 'at' | 'bases'>,
+  ruleRevision: (teamId: string, scope: string) => number | undefined,
+  nowMs: number,
+  ttlMs: number = BLUEPRINT_REVIEW_TTL_MS,
+): BlueprintValidity {
+  const reasons: string[] = []
+  const atMs = Date.parse(entry.at)
+  const expired = Number.isFinite(atMs) && nowMs - atMs > ttlMs
+  if (expired) reasons.push(`blueprint expired after ${String(Math.round(ttlMs / 3600000))}h`)
+  const staleRules: string[] = []
+  for (const [key, base] of Object.entries(entry.bases ?? {})) {
+    const sep = key.indexOf('|')
+    if (sep <= 0) continue
+    const teamId = key.slice(0, sep)
+    const scope = key.slice(sep + 1)
+    const current = ruleRevision(teamId, scope)
+    if (current !== undefined && current !== base) {
+      const label = `${teamId}|${scope} (r${String(base)} -> r${String(current)})`
+      staleRules.push(label)
+      reasons.push(`rule set changed: ${label}`)
+    }
+  }
+  return { valid: !expired && staleRules.length === 0, expired, staleRules, reasons }
+}
+
+/** Build the read-only `#903 B1/B3` blueprint view with diff, hash, review binding, and validity status. */
+export function buildBlueprintView(
+  entry: StaffingEntry,
+  deps: {
+    readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
+    readonly ruleRevision: (teamId: string, scope: string) => number | undefined
+    readonly review: BlueprintReviewRecord | undefined
+    readonly thread: BuilderRequestThread | undefined
+    readonly nowMs: number
+  },
+): BuilderBlueprintView {
+  const atMs = Date.parse(entry.at)
+  const expiresAt = Number.isFinite(atMs) ? new Date(atMs + BLUEPRINT_REVIEW_TTL_MS).toISOString() : null
+  const review = deps.review ?? null
+  const reviewStale = review !== null && review.sha256 !== entry.hash
+  const validity = evaluateBlueprintValidity(entry, deps.ruleRevision, deps.nowMs)
+  return {
+    id: entry.id,
+    state: entry.state,
+    source: entry.source,
+    summary: typeof entry.summary === 'string' ? entry.summary : '',
+    sha256: entry.hash,
+    at: entry.at,
+    expiresAt,
+    ops: entry.ops,
+    diff: blueprintDiff(entry.ops, deps.teamRules),
+    by: entry.by,
+    review,
+    reviewStale,
+    validity,
+    threadId: deps.thread?.id ?? null,
+    plan: deps.thread?.plan ?? null,
+    ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
+  }
 }
 
 /**
@@ -243,9 +387,10 @@ export function buildThreadView(
   }
 }
 
-/** Persistent store for `#903 S2` builder request threads. */
+/** Persistent store for `#903 S2 + S3` builder request threads and hash-bound blueprint reviews. */
 export class BuilderRequestStore {
   private readonly threads = new Map<string, BuilderRequestThread>()
+  private readonly reviews = new Map<string, BlueprintReviewRecord>()
 
   constructor(private readonly path: string, private readonly now: () => Date = () => new Date()) {
     this.load()
@@ -254,12 +399,34 @@ export class BuilderRequestStore {
   private load(): void {
     if (this.path === '' || !existsSync(this.path)) return
     try {
-      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as { threads?: unknown }
-      if (!Array.isArray(parsed?.threads)) return
-      for (const item of parsed.threads) {
-        const row = item as Partial<BuilderRequestThread> | null
-        if (typeof row?.id === 'string' && typeof row.builder === 'string' && typeof row.scene === 'string' && Array.isArray(row.messages)) {
-          this.threads.set(row.id, row as BuilderRequestThread)
+      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as { threads?: unknown; reviews?: unknown }
+      if (Array.isArray(parsed?.threads)) {
+        for (const item of parsed.threads) {
+          const row = item as Partial<BuilderRequestThread> | null
+          if (typeof row?.id === 'string' && typeof row.builder === 'string' && typeof row.scene === 'string' && Array.isArray(row.messages)) {
+            this.threads.set(row.id, row as BuilderRequestThread)
+          }
+        }
+      }
+      if (Array.isArray(parsed?.reviews)) {
+        for (const item of parsed.reviews) {
+          const row = item as Partial<BlueprintReviewRecord> | null
+          if (
+            typeof row?.blueprint === 'string'
+            && typeof row.sha256 === 'string' && SHA256_RE.test(row.sha256)
+            && (row.verdict === 'pass' || row.verdict === 'changes' || row.verdict === 'reject')
+            && typeof row.at === 'string'
+            && row.reviewer !== undefined && typeof row.reviewer.name === 'string'
+          ) {
+            this.reviews.set(row.blueprint, {
+              blueprint: row.blueprint,
+              sha256: row.sha256,
+              verdict: row.verdict,
+              notes: typeof row.notes === 'string' ? row.notes : '',
+              reviewer: row.reviewer,
+              at: row.at,
+            })
+          }
         }
       }
     } catch { /* unreadable store starts empty; next valid write repairs */ }
@@ -269,9 +436,10 @@ export class BuilderRequestStore {
     if (this.path === '') return
     mkdirSync(dirname(this.path), { recursive: true })
     const all = [...this.threads.values()].slice(-BUILDER_THREADS_MAX)
+    const reviews = [...this.reviews.values()].slice(-BUILDER_REVIEWS_MAX)
     const tmp = `${this.path}.tmp-${randomUUID()}`
     try {
-      writeFileSync(tmp, `${JSON.stringify({ v: 1, threads: all }, null, 2)}\n`, { mode: 0o600, flag: 'wx', flush: true })
+      writeFileSync(tmp, `${JSON.stringify({ v: 1, threads: all, reviews }, null, 2)}\n`, { mode: 0o600, flag: 'wx', flush: true })
       renameSync(tmp, this.path)
     } catch (error) {
       try { rmSync(tmp, { force: true }) } catch { /* preserve original error */ }
@@ -282,6 +450,49 @@ export class BuilderRequestStore {
   get(id: string): BuilderRequestThread | undefined { return this.threads.get(id) }
 
   list(): BuilderRequestThread[] { return [...this.threads.values()].reverse() }
+
+  reviewOf(blueprintId: string): BlueprintReviewRecord | undefined { return this.reviews.get(blueprintId) }
+
+  recordReview(input: {
+    readonly blueprint: string
+    readonly sha256: string
+    readonly verdict: BlueprintReviewVerdict
+    readonly notes: string
+    readonly reviewer: BuilderRequester
+  }): BlueprintReviewRecord {
+    const record: BlueprintReviewRecord = {
+      blueprint: input.blueprint,
+      sha256: input.sha256,
+      verdict: input.verdict,
+      notes: input.notes,
+      reviewer: input.reviewer,
+      at: this.now().toISOString(),
+    }
+    this.reviews.delete(record.blueprint)
+    this.reviews.set(record.blueprint, record)
+    while (this.reviews.size > BUILDER_REVIEWS_MAX) {
+      const oldest = this.reviews.keys().next().value
+      if (oldest === undefined) break
+      this.reviews.delete(oldest)
+    }
+    this.persist()
+    return record
+  }
+
+  /** Locate the most recent delegate request thread on the builder session that preceded this blueprint. */
+  threadForBlueprint(entry: Pick<StaffingEntry, 'at' | 'by'>): BuilderRequestThread | undefined {
+    const session = entry.by?.session
+    if (typeof session !== 'string' || session === '') return undefined
+    const entryMs = Date.parse(entry.at)
+    let matched: BuilderRequestThread | undefined
+    for (const thread of this.threads.values()) {
+      if (thread.builder !== session) continue
+      const createdMs = Date.parse(thread.createdAt)
+      if (Number.isFinite(entryMs) && Number.isFinite(createdMs) && createdMs > entryMs) continue
+      matched = thread
+    }
+    return matched
+  }
 
   /** Prepare a new thread and initial message without persisting yet (commit after delivery succeeds). */
   prepareRequest(input: {
