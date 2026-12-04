@@ -368,6 +368,7 @@ const TOOL_CATALOG = [
   ['a2a_teams', '列/搜可达队：本机行+远端 peer 行（teamScopeInfo 开时跟随协作圈）'],
   ['a2a_route', '向远端队发消息并等回复（长任务用 async；context_id 续谈）'],
   ['a2a_status', '网络健康：peers 质量分、在途路由、近期活动环、幂等窗占用'],
+  ['a2a_host_quiet', '面向团队成员的只读三空核验：仅返回 {at, sessions, running, queued, inFlight}，不含令牌/配置/他队内容'],
   ['a2a_tasks', '账本三层对账：pending（欠回执）/dead（超期）/archived（已结算）'],
   ['a2a_task_read', '按任务号读回投递给本会话的任务原文（只限接收会话；CLI 的原文本就在 inbox 里）'],
   ['a2a_probe', '探活整个 tracked fleet 或单 peer：可达性+往返延迟+失败原因'],
