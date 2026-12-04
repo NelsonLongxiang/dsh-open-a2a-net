@@ -114,6 +114,15 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user sessions route')
 
+  const warnedLargeLogs = new Set<string>()
+  const onLargeLog = (notice: { readonly id: string; readonly sizeBytes: number; readonly thresholdBytes: number; readonly mode: string }): void => {
+    const key = `${notice.id}|${notice.mode}`
+    if (warnedLargeLogs.has(key)) return
+    if (warnedLargeLogs.size >= 128) warnedLargeLogs.clear()
+    warnedLargeLogs.add(key)
+    d.warn?.(`superagent: session log ${notice.id} is ${String(notice.sizeBytes)} bytes (> ${String(notice.thresholdBytes)} threshold); served via ${notice.mode}`)
+  }
+
   d.ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/user/session',
@@ -128,7 +137,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
       const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : undefined
       if (wrong !== undefined) { sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }); return }
-      const page = readSessionPage({ roots: d.sessionLogRoots, cache }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
+      const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
       if (!page.ok) { sendJson(res, page.code === 'no-log' ? 404 : page.code === 'too-large' ? 413 : 500, page); return }
       if (!proof.commit({ action: 'read', target: id })) { auditRefused(res); return }
       sendJson(res, 200, page)
