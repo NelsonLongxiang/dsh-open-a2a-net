@@ -66,3 +66,47 @@ describe('role tool visibility reads the agent\'s own scope', () => {
     expect(warned.join()).toContain('guarded, not hidden')
   })
 })
+
+describe('assistant MCP catalogue visibility', () => {
+  async function assistant(declared: () => readonly string[]) {
+    const h = await host()
+    for (const name of ['mcp__market__action', 'mcp__other__action']) h.ctx.tools.register(tool(name))
+    const roles = new RoleTools({ roleOf: () => 'assistant', assistantMcpServersOf: declared, agentOf: () => undefined, logger: { warn: () => {} } })
+    return { ...h, roles }
+  }
+
+  it('sync keeps explicitly declared server tools visible while hiding undeclared tools', async () => {
+    const { ctx, agent, key, roles } = await assistant(() => ['market'])
+    // Own-scope answer machinery must not make the inherited-MCP mask fail as a scope-local name.
+    agent.ctx.tools.register(tool('structured_result'))
+    roles.sync(agent)
+    expect(ctx.tools.get('mcp__market__action', key)).toBeDefined()
+    expect(ctx.tools.get('mcp__other__action', key)).toBeUndefined()
+    expect(ctx.tools.get('bash', key)).toBeUndefined()
+    expect(roles.guard('mcp__market__action', agent)).toBeUndefined()
+  })
+
+  it('sync hides undeclared servers and restores/revokes visibility as the declaration changes', async () => {
+    let declared: readonly string[] = []
+    const { ctx, agent, key, roles } = await assistant(() => declared)
+    roles.sync(agent)
+    expect(ctx.tools.get('mcp__market__action', key)).toBeUndefined()
+    expect(ctx.tools.get('mcp__other__action', key)).toBeUndefined()
+    declared = ['market']
+    roles.sync(agent)
+    expect(ctx.tools.get('mcp__market__action', key)).toBeDefined()
+    declared = []
+    roles.sync(agent)
+    expect(ctx.tools.get('mcp__market__action', key)).toBeUndefined()
+    expect(roles.guard('mcp__market__action', agent)).toBeDefined()
+  })
+
+  it('sync also hides newly registered undeclared tools without a role or settings change', async () => {
+    const { ctx, agent, key, roles } = await assistant(() => ['market'])
+    roles.sync(agent)
+    ctx.tools.register(tool('mcp__late__action'))
+    roles.sync(agent)
+    expect(ctx.tools.get('mcp__late__action', key)).toBeUndefined()
+    expect(ctx.tools.get('mcp__market__action', key)).toBeDefined()
+  })
+})

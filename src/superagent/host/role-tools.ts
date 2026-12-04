@@ -246,7 +246,7 @@ export function roleToolRefusal(role: Role, name: string, args?: unknown, grante
 export interface RoleAgent {
   readonly id: unknown
   readonly session?: { readonly header?: { readonly parentSession?: unknown } }
-  readonly ctx?: { readonly tools?: { get(name: string, scope?: object): unknown; restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void } }
+  readonly ctx?: { readonly tools?: { get(name: string, scope?: object): unknown; schemas?(scope?: object): readonly { name: string }[]; restrict(filter: { allow?: readonly string[]; deny?: readonly string[] }): () => void } }
 }
 
 /**
@@ -347,7 +347,7 @@ export class RoleTools {
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
     // after a restart, 2026-11-11). Such a restriction is made again on the next sync, which every turn start asks for.
-    if (current !== undefined && current.role === role && current.key === key && !this.short(role, current.allow)) return
+    if (current !== undefined && current.role === role && current.key === key && role !== 'assistant' && !this.short(role, current.allow)) return
     if (current !== undefined) { this.applied.delete(id); try { current.dispose() } catch { /* the scope is gone */ } }
     // Runs for every session now, in `agent/created`: a context that has not injected the tools service throws on the read.
     let tools: NonNullable<RoleAgent['ctx']>['tools']
@@ -361,7 +361,11 @@ export class RoleTools {
     if (scope === undefined) { this.d.logger.warn('superagent: no tool scope for %s; its tools are guarded, not hidden', id); return }
     const has = (name: string): boolean => { try { return tools.get(name, scope) !== undefined } catch { return false } }
     if (role === 'assistant') {
-      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
+      // Lift and refresh the scoped catalogue on each assistant sync, including declaration revocation
+      // and MCP tools registered since the previous turn. The global guard remains authoritative.
+      let names: readonly string[] = []
+      try { names = tools.schemas?.(scope).map(tool => tool.name).filter(name => name.startsWith('mcp__') || name.startsWith('team__')) ?? [] } catch { /* guard still fails closed */ }
+      const deny = [...new Set([...names, ...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
         .filter(name => roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined && has(name))
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return

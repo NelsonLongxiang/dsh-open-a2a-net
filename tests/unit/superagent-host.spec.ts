@@ -1505,6 +1505,7 @@ describe('design v5: the team is a canvas team', () => {
     const { mkdirSync, writeFileSync } = await import('node:fs')
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const { RoleTools } = await import('../../src/superagent/host/role-tools.ts')
+    const { assistantMcpServersOf } = await import('../../src/superagent/host/assistant-mcp.ts')
     const { routeItem } = await import('../../src/superagent/host/tools.ts')
     const { RESULT_UNAVAILABLE } = await import('../../src/superagent/host/outbound-results.ts')
     const canvases: Record<string, string[]> = { ops: ['session-r', 'session-m', 'session-pa'] }
@@ -1531,7 +1532,7 @@ describe('design v5: the team is a canvas team', () => {
         router: 'session-r',
         sources: { a2a: true },
         extraTools: { member: ['bash', 'write', 'edit', 'web_fetch', 'gitbash'] },
-        mcp: [{ name: 'market', url: 'https://market.example.invalid/mcp' }],
+        mcp: [{ name: 'market', url: 'https://market.example.invalid/mcp' }, { name: 'filesystem', url: 'https://files.example.invalid/mcp' }],
         approvers: ['session-m', 'session-pa'],
       }, () => true, of)).toMatchObject({ ok: true })
       expect(h.canvasMemberRefusal('ops', 'session-pa', of)).toBeUndefined()
@@ -1546,20 +1547,33 @@ describe('design v5: the team is a canvas team', () => {
       expect(h.memberTools().some(row => row.session === 'session-pa')).toBe(false)
       expect(h.isDecisionApprover('session-m')).toBe(true)
       expect(h.isDecisionApprover('session-pa')).toBe(false)
-      // Wired through RoleTools exactly as src/index.ts: declared team MCP server allowed, arbitrary host MCP and member extraTools refused.
+      // Exercise the imported production wiring: team/member server names do not grant host MCP access.
+      const teams = { ofSession: () => h }
       const rt = new RoleTools({
         roleOf: id => h.toolRoleOf(id),
         grantedOf: id => h.grantedTools(id),
         blockedOf: () => h.settings.blockedTools ?? [],
-        assistantMcpServersOf: () => (h.settings.mcp ?? []).map(s => s.name),
+        assistantMcpServersOf: id => assistantMcpServersOf(teams, id),
         agentOf: () => undefined,
         logger: { warn: () => {} },
       })
+      expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeDefined()
+      expect(rt.guard('mcp__filesystem__write_file', { id: 'session-pa' })).toBeDefined()
+      expect(assistantMcpServersOf(undefined, 'session-pa')).toEqual([])
+      expect(h.saveSettings({ assistantMcpServers: { 'session-pa': ['market', 'market'] } }, () => true, of)).toMatchObject({ ok: true })
+      expect(assistantMcpServersOf(teams, 'session-pa')).toEqual(['market'])
+      expect(assistantMcpServersOf(teams, 'session-m')).toEqual([])
       expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeUndefined()
+      expect(rt.guard('team__market__arrange_work', { id: 'session-pa' })).toBeDefined()
+      expect(h.saveSettings({ assistantMcpServers: { 'session-pa': ['ygl'] } }, () => true, of)).toMatchObject({ ok: false })
+      expect(h.saveSettings({ paused: false }, () => true, of)).toMatchObject({ ok: true })
+      expect(assistantMcpServersOf(teams, 'session-pa')).toEqual(['market'])
       expect(rt.guard('mcp__filesystem__write_file', { id: 'session-pa' })).toContain('[superagent-role-tools]')
       expect(rt.guard('bash', { id: 'session-pa' })).toContain('[superagent-role-tools]')
       expect(rt.guard('write', { id: 'session-pa' })).toContain('[superagent-role-tools]')
       expect(rt.guard('web_fetch', { id: 'session-pa' })).toContain('[superagent-role-tools]')
+      expect(h.saveSettings({ assistantMcpServers: null }, () => true, of)).toMatchObject({ ok: true })
+      expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeDefined()
       // Still gets a stable seatId and appears in membersView so workbench-market can assign it to its person.
       h.named.syncSeats()
       expect(h.named.seatIdOf('session-pa')).toMatch(/^seat-/)
