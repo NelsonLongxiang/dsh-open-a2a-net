@@ -153,6 +153,7 @@ import { NodeTasks, settledReminder } from './node-tasks.ts'
 import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
+import { builderDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
@@ -2561,46 +2562,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #903 S1: the owner's user scope reads the same inventory and lists the builder sessions (read-only).
     // #906 review B2: builders that are not loaded right now come from the host's own notes of what it saw loaded.
     const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json'))
-    const builderTeamRules = (ref: string) => { const team = superagentTeams!.get(ref === 'primary' ? '' : ref); return team === undefined || ref === '' ? undefined : { ...(team.settings.canvas !== undefined ? { canvas: team.settings.canvas } : {}), rules: team.settings.rules, dispatch: team.settings.dispatch } }
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), teamRules: builderTeamRules, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
+    // #968 I2 (#1040 review): one reader of the host's real current state for the builder's tools and the owner's blueprint page.
+    const builderDiff = builderDiffWiring({
+      teamOf: teamId => superagentTeams!.get(teamId),
+      teamCanvasNames: () => superagentTeams!.all().map(team => team.settings.canvas).filter((c): c is string => c !== undefined),
+      canvasNames: () => canvasStore.list(),
+      canvasMembers: name => canvasStore.membersOf(name),
+      sessionIds: () => [...liveRoots.keys(), ...joinedSessions.list()],
+      joined: id => joinedSessions.has(id),
+      titleOf: id => { const agent = liveRoots.get(id); const entry = agent === undefined ? undefined : ctx.get('sessionTitle')?.get(agent.session); return { ...(entry?.title !== undefined ? { title: entry.title } : {}), pinned: entry?.source.kind === 'user' } },
+      seatNameOf: id => ownerSeatNames[id],
+      nameOf: builderSessionNameOf,
+    })
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), ...builderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
-      teamRules: ref => {
-        const base = builderTeamRules(ref)
-        const team = base === undefined ? undefined : superagentTeams!.get(ref === 'primary' ? '' : ref)
-        if (base === undefined || team === undefined) return undefined
-        const memberRules: Record<string, ReadonlyArray<{ name: string; text: string }>> = {}
-        for (const session of team.settings.members) {
-          const r = team.settings.profiles[session]?.rules ?? []
-          memberRules[session] = r
-          const seat = team.named.seatIdOf(session)
-          if (seat !== undefined) memberRules[seat] = r
-        }
-        return {
-          ...base,
-          approvers: team.settings.approvers ?? [],
-          settings: { sources: { a2a: team.settings.sources.a2a }, progressOff: team.settings.progressOff === true, decisionPush: team.settings.decisionPush === true, reviewer: team.settings.reviewer ?? null },
-          memberRules,
-        }
-      },
-      diffContext: () => {
-        const teamCanvasNames = new Set(superagentTeams!.all().map(team => team.settings.canvas).filter((c): c is string => c !== undefined))
-        const canvases: Record<string, readonly string[]> = {}
-        for (const name of canvasStore.list()) {
-          if (!teamCanvasNames.has(name)) canvases[name] = canvasStore.membersOf(name)
-        }
-        const sessions: Record<string, { joined: boolean; title?: string; titlePinned: boolean; seatName?: string }> = {}
-        for (const id of new Set([...liveRoots.keys(), ...joinedSessions.list()])) {
-          const agent = liveRoots.get(id)
-          const titleEntry = agent === undefined ? undefined : ctx.get('sessionTitle')?.get(agent.session)
-          sessions[id] = {
-            joined: joinedSessions.has(id),
-            ...(titleEntry?.title !== undefined ? { title: titleEntry.title } : {}),
-            titlePinned: titleEntry?.source.kind === 'user',
-            ...(ownerSeatNames[id] !== undefined ? { seatName: ownerSeatNames[id] } : {}),
-          }
-        }
-        return { canvases, sessions, nameOf: builderSessionNameOf }
-      },
+      ...builderDiff,
       onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
     registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {

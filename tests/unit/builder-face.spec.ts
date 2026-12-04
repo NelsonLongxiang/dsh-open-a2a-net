@@ -312,6 +312,8 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
       blueprints: {
         getEntry: id => entries.get(id),
         teamRules: ref => (ref === 't1' ? { canvas: 'ops', rules: [{ name: 'intake', text: 'take ops tickets', enabled: true }], dispatch: 'by skill' } : undefined),
+        // #968 I2 (#1040 review): the page gets the host's current canvases and sessions too, like the builder's own tool.
+        diffContext: () => ({ canvases: { plain: ['member-a', 'member-b'] }, sessions: { 'joined-s': { joined: true, titlePinned: false } } }),
         ruleRevision: (teamId, scope) => (teamId === 't1' && scope === 'team' ? ruleRev : undefined),
         withdraw: (id, reason) => {
           const entry = entries.get(id)
@@ -335,6 +337,16 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
         end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown>, text }) },
       })
     })
+
+  it('the owner\'s blueprint page shows the current canvas and session state in the diff (#968 I2)', async () => {
+    entries.set('bp-ctx', makeEntry({ id: 'bp-ctx', ops: [{ op: 'session.join', params: { session: 'joined-s' } }, { op: 'canvas.member.remove', params: { canvas: 'plain', member: 'member-a' } }] }))
+    const shown = await call('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=bp-ctx', { [OWNER_DELEGATE_HEADER]: tokenA })
+    expect(shown.status).toBe(200)
+    const diff = (shown.body.blueprint as { diff: string[] }).diff
+    expect(diff[0]).toContain('现在：已入网')
+    expect(diff[1]).toContain('现在：member-a、member-b')
+    expect(diff[1]!.split('\n')[2]).toBe('   改为：member-b')
+  })
 
   it('reads blueprint diff, hash, thread link, records hash-bound review without executing, and persists across reload', async () => {
     const authA = { [OWNER_DELEGATE_HEADER]: tokenA }

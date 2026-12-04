@@ -9,7 +9,7 @@ import { blueprintDiff, orgInventory, registerBuilderIssueTools, type DiffContex
 import { BUILDER_PRESET, BUILDER_TOOLS, memberBoundary, roleToolRefusal } from '../../src/superagent/host/role-tools.ts'
 import { RULE_TEMPLATES } from '../../src/superagent/host/rule-templates.ts'
 
-const R = 'session-r0000000', M = 'session-m0000000', O = 'session-o0000000', FREE = 'session-f0000000'
+const R = 'session-r0000000', M = 'session-m0000000', O = 'session-o0000000', FREE = 'session-f0000000', JOINED = 'session-j0000000'
 
 describe('the builder\'s guard', () => {
   it('reads and proposes only: its list, nothing that writes or leaves', () => {
@@ -166,6 +166,29 @@ describe('the inventory', () => {
   })
 })
 
+describe('the inventory edge cases (#1040 review R1, R4, R9, R12)', () => {
+  const base: InventoryTeam = {
+    ref: 't-1',
+    settings: { canvas: 'docs', router: R, members: [M], observers: [], approvers: [M], reviewer: '', rules: [], dispatch: '', profiles: {}, repos: {}, acceptMode: 'auto' },
+    revisions: {}, seatOf: () => undefined, children: [],
+  }
+  const out = orgInventory({
+    teams: [base], sessions: [R, M, FREE], unjoinedSessions: [FREE, 'session-u0000000'],
+    nameOf: id => id === M ? 'dirty\nname\u0007' : id, presetOf: () => undefined,
+    seatNameOf: id => id === M ? '' : undefined, titlePinnedOf: () => false, staffing: [],
+  })
+  it('lists a joined session once, as joined, even when it is also named unjoined', () => {
+    expect((out.candidates as Array<{ session: string; joined: boolean }>).filter(c => c.session === FREE)).toEqual([expect.objectContaining({ session: FREE, joined: true })])
+  })
+  it('an empty reviewer reads as none, and an empty seat name is not a set seat name', () => {
+    expect((out.teams as Array<{ a2aSettings: { reviewer: unknown } }>)[0]!.a2aSettings.reviewer).toBeNull()
+    expect((out.teams as Array<{ members: Array<{ seatNameSet: boolean }> }>)[0]!.members[0]!.seatNameSet).toBe(false)
+  })
+  it('an approver\'s name is cleaned like every other shown name', () => {
+    expect((out.teams as Array<{ approvers: Array<{ name: string }> }>)[0]!.approvers).toEqual([{ session: M, name: 'dirty name' }])
+  })
+})
+
 describe('#968 I2: blueprintDiff shows current and proposed values including real member rules', () => {
   const teamState: DiffTeamState = {
     canvas: 'ops',
@@ -179,6 +202,7 @@ describe('#968 I2: blueprintDiff shows current and proposed values including rea
     canvases: { 'plain-a': [FREE, 'dsh/446ce672'] },
     sessions: {
       [FREE]: { joined: false, title: '旧标题', titlePinned: false, seatName: '旧席名' },
+      [JOINED]: { joined: true, titlePinned: false },
     },
     nameOf: id => id === M ? '文档席' : id === O ? '观察席' : id,
   }
@@ -194,6 +218,8 @@ describe('#968 I2: blueprintDiff shows current and proposed values including rea
       { op: 'session.title.set', params: { session: FREE, title: '新标题' } },
       { op: 'session.seatName.set', params: { session: FREE, name: '新席名' } },
       { op: 'team.rules.set', params: { team: 't-ops', scope: 'member:seat-0000abcd', value: [{ name: 'own-repo', text: '接全部仓库' }] } },
+      { op: 'session.join', params: { session: JOINED } },
+      { op: 'canvas.member.remove', params: { canvas: 'nowhere', member: FREE } },
     ], team => team === 't-ops' ? teamState : undefined, diffCtx)
 
     expect(lines[0]).toContain('现在：sources = {"a2a":false}；decisionPush = false；reviewer = "dsh/11111111"')
@@ -205,7 +231,8 @@ describe('#968 I2: blueprintDiff shows current and proposed values including rea
     expect(lines[3]).toContain(`现在：${FREE}、dsh/446ce672`)
     expect(lines[3]).toContain(`改为：${FREE}、dsh/446ce672、superagent-team/d6bf8b860fee4867`)
     expect(lines[4]).toContain(`现在：${FREE}、dsh/446ce672`)
-    expect(lines[4]).toContain(`改为：${FREE}`)
+    // Exact: the removed member is gone from the proposed list, not merely listed after the right prefix.
+    expect(lines[4]!.split('\n')[2]).toBe(`   改为：${FREE}`)
     expect(lines[5]).toContain('现在：未入网')
     expect(lines[5]).toContain('改为：已入网')
     expect(lines[6]).toContain('现在：「旧标题」（自动生成）')
@@ -215,6 +242,11 @@ describe('#968 I2: blueprintDiff shows current and proposed values including rea
     expect(lines[8]).toContain('现在：「own-repo」只接 acme/docs')
     expect(lines[8]).not.toContain('（该席位当前规则）')
     expect(lines[8]).toContain('改为：「own-repo」接全部仓库')
+    // An already joined session is said to be joined now; an unregistered canvas has nothing to remove from.
+    expect(lines[9]).toContain('现在：已入网')
+    expect(lines[9]).toContain('改为：已入网')
+    expect(lines[10]).toContain('现在：（未登记画布）')
+    expect(lines[10]).toContain('改为：（无）')
   })
 })
 
