@@ -20,6 +20,7 @@
  * reasoning and tool-call segments are skipped; only human-visible text is a
  * transcript entry.
  */
+import { closeSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 
 /** One human-readable transcript entry. */
@@ -31,6 +32,12 @@ export interface TranscriptEntry {
 
 /** Hard caps so a pathological log cannot balloon memory or the response. */
 export const TRANSCRIPT_MAX_FILE_BYTES = 64 * 1024 * 1024
+/** Hard ceiling for fd-based streaming zstd tail reads, which never allocate a full-file Buffer (#990). */
+export const TRANSCRIPT_MAX_STREAMING_TAIL_BYTES = 256 * 1024 * 1024
+/** Maximum newest zstd frame ranges retained in memory during fd-based tail scanning (#990). */
+export const TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES = 4096
+/** Maximum zstd frame headers scanned on a single streaming tail read (#990). */
+export const TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES = 200_000
 export const TRANSCRIPT_MAX_DECOMPRESSED_BYTES = 160 * 1024 * 1024
 export const TRANSCRIPT_ENTRY_TEXT_CAP = 500
 export const TRANSCRIPT_DEFAULT_LIMIT = 20
@@ -39,7 +46,110 @@ export const TRANSCRIPT_MAX_LIMIT = 100
 const ZSTD_MAGIC = 0xfd2fb528
 
 /** Byte range of one structurally complete zstd frame. */
-interface FrameRange { start: number; end: number }
+export interface FrameRange { start: number; end: number }
+
+/** Structural result of walking concatenated zstd frames directly on an open fd (#990). */
+export interface ZstdFdScanResult {
+  readonly frames: readonly FrameRange[]
+  readonly framesScanned: number
+  readonly droppedFrames: number
+  readonly hitScanLimit: boolean
+  readonly headerBytesRead: number
+}
+
+/** Bounded result of reading the newest transcript entries from a `.jsonl.zstd` file via fd (#990). */
+export interface ZstdFileTailResult {
+  readonly isZstd: boolean
+  readonly entries: readonly TranscriptEntry[]
+  readonly framesScanned: number
+  readonly framesDecoded: number
+  readonly droppedFrames: number
+  readonly headerBytesRead: number
+  readonly payloadBytesRead: number
+  readonly truncated: boolean
+}
+
+function readExactFromFd(fd: number, target: Buffer, length: number, position: number): number {
+  let got = 0
+  while (got < length) {
+    const n = readSync(fd, target, got, length - got, position + got)
+    if (n <= 0) break
+    got += n
+  }
+  return got
+}
+
+/**
+ * Walk concatenated zstd frame headers directly over an open fd without loading block payloads into RAM (#990).
+ * Retains at most the newest `maxRetained` complete frame ranges in a bounded ring buffer.
+ */
+export function scanZstdFramesFromFd(
+  fd: number,
+  fileSize: number,
+  maxRetained = TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES,
+  maxScan = TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES,
+): ZstdFdScanResult {
+  const retainedCap = Math.max(1, Math.floor(maxRetained))
+  const scanCap = Math.max(1, Math.floor(maxScan))
+  const scratch = Buffer.allocUnsafe(16)
+  const ring: FrameRange[] = []
+  let ringHead = 0
+  let framesScanned = 0
+  let droppedFrames = 0
+  let headerBytesRead = 0
+  let offset = 0
+  const readHeader = (pos: number, len: number): boolean => {
+    if (pos + len > fileSize) return false
+    const got = readExactFromFd(fd, scratch, len, pos)
+    headerBytesRead += got
+    return got === len
+  }
+  while (offset + 4 <= fileSize && framesScanned < scanCap) {
+    if (!readHeader(offset, 4)) break
+    if (scratch.readUInt32LE(0) !== ZSTD_MAGIC) break
+    const start = offset
+    offset += 4
+    if (!readHeader(offset, 1)) break
+    const descriptor = scratch.readUInt8(0)
+    offset += 1
+    const contentSizeFlag = descriptor >>> 6
+    const singleSegment = (descriptor & 0x20) !== 0
+    const checksum = (descriptor & 0x04) !== 0
+    const dictionaryFlag = descriptor & 0x03
+    const dictionaryBytes = dictionaryFlag === 3 ? 4 : dictionaryFlag
+    const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : 1 << contentSizeFlag
+    offset += (singleSegment ? 0 : 1) + dictionaryBytes + contentSizeBytes
+    let complete = false
+    let reserved = false
+    while (offset + 3 <= fileSize) {
+      if (!readHeader(offset, 3)) break
+      const blockHeader = scratch.readUIntLE(0, 3)
+      offset += 3
+      const lastBlock = (blockHeader & 1) !== 0
+      const blockType = (blockHeader >>> 1) & 0x03
+      const blockSize = blockHeader >>> 3
+      if (blockType === 0x03) { reserved = true; break }
+      const payloadBytes = blockType === 0x01 ? 1 : blockSize
+      if (offset + payloadBytes > fileSize) break
+      offset += payloadBytes
+      if (lastBlock) { complete = true; break }
+    }
+    if (reserved || !complete) break
+    if (checksum) offset += 4
+    if (offset > fileSize) break
+    framesScanned += 1
+    if (ring.length < retainedCap) {
+      ring.push({ start, end: offset })
+    } else {
+      ring[ringHead] = { start, end: offset }
+      ringHead = (ringHead + 1) % retainedCap
+      droppedFrames += 1
+    }
+  }
+  const frames = droppedFrames === 0 ? ring : [...ring.slice(ringHead), ...ring.slice(0, ringHead)]
+  const hitScanLimit = framesScanned >= scanCap && offset + 4 <= fileSize
+  return { frames, framesScanned, droppedFrames, hitScanLimit, headerBytesRead }
+}
 
 /**
  * Walk concatenated zstd frames structurally (no block decoding) and return
@@ -245,6 +355,123 @@ export function createSessionLogTailReader(
 }
 
 export const readTranscriptTail = createSessionLogTailReader()
+
+/**
+ * Bounded fd-based tail reader for concatenated `.jsonl.zstd` logs (#990):
+ * scans frame headers directly on disk without calling `readFileSync`, then reads and decompresses
+ * only the newest trailing frames backwards until `limit` visible entries are collected.
+ */
+export function createSessionLogZstdFileTailReader(
+  decoder: BoundedZstdDecoder | undefined = zstdDecompressSync,
+  outputCap = TRANSCRIPT_MAX_DECOMPRESSED_BYTES,
+  limits: {
+    readonly maxFileBytes?: number
+    readonly maxRetainedFrames?: number
+    readonly maxScanFrames?: number
+    readonly maxSingleFrameBytes?: number
+  } = {},
+): (path: string, fileSize: number, options?: { limit?: number; entryCap?: number }) => ZstdFileTailResult {
+  if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
+  const maxFileBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, Math.floor(limits.maxFileBytes ?? TRANSCRIPT_MAX_STREAMING_TAIL_BYTES)))
+  const maxRetainedFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES, Math.floor(limits.maxRetainedFrames ?? TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES)))
+  const maxScanFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES, Math.floor(limits.maxScanFrames ?? TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES)))
+  const maxSingleFrameBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(limits.maxSingleFrameBytes ?? TRANSCRIPT_MAX_FILE_BYTES)))
+  let limitSupported: boolean | undefined
+  function requireOutputLimit(): void {
+    if (limitSupported === undefined) {
+      limitSupported = false
+      if (typeof decoder === 'function') {
+        try { decoder(OUTPUT_LIMIT_PROBE, { maxOutputLength: 1 }) }
+        catch (error) { limitSupported = (error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE' }
+      }
+    }
+    if (!limitSupported) throw Error('zstd decoder does not enforce maxOutputLength; refusing compressed log')
+  }
+  return (path, fileSize, options = {}) => {
+    if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
+    const limit = Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(options.limit ?? TRANSCRIPT_DEFAULT_LIMIT)))
+    const cap = Math.max(1, Math.min(TRANSCRIPT_PAGE_CHARS_MAX, Math.floor(options.entryCap ?? TRANSCRIPT_ENTRY_TEXT_CAP)))
+    const shape = (text: string): string => clampEntry(text, cap)
+    const fd = openSync(path, 'r')
+    try {
+      const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
+      if (scan.hitScanLimit) throw Error('session log exceeds the frame-scan cap')
+      if (scan.frames.length === 0) {
+        return {
+          isZstd: false,
+          entries: [],
+          framesScanned: 0,
+          framesDecoded: 0,
+          droppedFrames: 0,
+          headerBytesRead: scan.headerBytesRead,
+          payloadBytesRead: 0,
+          truncated: false,
+        }
+      }
+      requireOutputLimit()
+      const collectedNewestFirst: TranscriptEntry[] = []
+      let totalDecompressed = 0
+      let framesDecoded = 0
+      let payloadBytesRead = 0
+      let reachedStart = true
+      for (let idx = scan.frames.length - 1; idx >= 0; idx--) {
+        if (collectedNewestFirst.length >= limit) {
+          reachedStart = false
+          break
+        }
+        const frame = scan.frames[idx]!
+        const frameLen = frame.end - frame.start
+        if (frameLen <= 0 || frameLen > maxSingleFrameBytes) {
+          if (collectedNewestFirst.length > 0) { reachedStart = false; break }
+          throw Error('single session log frame exceeds the compressed-size cap')
+        }
+        const remaining = outputCap - totalDecompressed
+        if (remaining <= 0) {
+          if (collectedNewestFirst.length > 0) { reachedStart = false; break }
+          throw Error('session log exceeds the decompressed-size cap')
+        }
+        const frameBuf = Buffer.allocUnsafe(frameLen)
+        const got = readExactFromFd(fd, frameBuf, frameLen, frame.start)
+        payloadBytesRead += got
+        if (got < frameLen) break
+        let chunk: Buffer
+        try {
+          chunk = decoder!(frameBuf, { maxOutputLength: remaining })
+        } catch (error) {
+          if (isTranscriptBufferCapError(error)) {
+            if (collectedNewestFirst.length > 0) { reachedStart = false; break }
+            throw Error(`single session log frame exceeds the decompressed-size cap (${error instanceof Error ? error.message : String(error)})`)
+          }
+          throw error
+        }
+        framesDecoded += 1
+        totalDecompressed += chunk.length
+        const frameEntries = collectEntries(chunk.toString('utf8'), shape)
+        for (let k = frameEntries.length - 1; k >= 0; k--) {
+          if (collectedNewestFirst.length >= limit) {
+            reachedStart = false
+            break
+          }
+          collectedNewestFirst.push(frameEntries[k]!)
+        }
+      }
+      return {
+        isZstd: true,
+        entries: collectedNewestFirst.reverse(),
+        framesScanned: scan.framesScanned,
+        framesDecoded,
+        droppedFrames: scan.droppedFrames,
+        headerBytesRead: scan.headerBytesRead,
+        payloadBytesRead,
+        truncated: scan.droppedFrames > 0 || !reachedStart,
+      }
+    } finally {
+      closeSync(fd)
+    }
+  }
+}
+
+export const readTranscriptZstdTailFromFile = createSessionLogZstdFileTailReader()
 
 const flatten = (text: string): string => text.replace(/\s+/g, ' ').trim()
 

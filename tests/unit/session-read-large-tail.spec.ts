@@ -4,7 +4,7 @@
  * when a long-lived session log exceeds the full-decode budget or ends with a very long trailing entry.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
@@ -12,12 +12,25 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createSessionLogDecoder,
   createSessionLogTailReader,
+  createSessionLogZstdFileTailReader,
   pageTranscript,
   parseTranscriptEntries,
   readTranscriptTail,
+  readTranscriptZstdTailFromFile,
+  scanZstdFrames,
+  scanZstdFramesFromFd,
+  TRANSCRIPT_MAX_FILE_BYTES,
   TRANSCRIPT_PAGE_CHARS_MAX,
 } from '../../src/session-transcript.ts'
-import { readPlainJsonlTailSlice, readPlainJsonlTailWindow, readSessionPage, TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES, TranscriptCache, type LargeSessionLogNotice } from '../../src/session-log-page.ts'
+import {
+  readPlainJsonlTailSlice,
+  readPlainJsonlTailWindow,
+  readSessionLogTailBounded,
+  readSessionPage,
+  TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES,
+  TranscriptCache,
+  type LargeSessionLogNotice,
+} from '../../src/session-log-page.ts'
 import { memberTurnFrom, personMessageFrom } from '../../src/superagent/session-reads.ts'
 
 const ID = 'session-1014abcdef012345'
@@ -326,5 +339,143 @@ describe('#990: avoid full-history memory amplification on large session logs an
     )
     expect(page).toMatchObject({ ok: true, id: ID, total: 0, entries: [] })
     expect('tailOnly' in page && page.tailOnly).toBeFalsy()
+  })
+})
+
+function deterministicIncompressibleText(bytes: number): string {
+  // Deterministic LCG base64 payload: incompressible by zstd so each frame stays ~64 KiB on disk.
+  const raw = Buffer.allocUnsafe(bytes)
+  let state = 0x12345678
+  for (let i = 0; i < bytes; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    raw[i] = (state >>> 24) & 0xff
+  }
+  return raw.toString('base64')
+}
+
+describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer allocation on 50–100+ MiB session.v4.jsonl.zstd', () => {
+  it('reads a >70 MiB concatenated session.v4.jsonl.zstd without full-file readFileSync and decodes only the newest frame', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-990-zstd-'))
+    const dir = join(root, 'b1', ID)
+    mkdirSync(dir, { recursive: true })
+    const logPath = join(dir, 'session.v4.jsonl.zstd')
+
+    // Build one valid ~64 KiB incompressible zstd frame and repeat it to exceed both 50 MiB and the 64 MiB full-file cap.
+    const fillerFrame = zstdCompressSync(assistantLine('old-history-' + deterministicIncompressibleText(48 * 1024), 1) + '\n')
+    expect(fillerFrame.length).toBeGreaterThan(45 * 1024)
+    const repeatCount = Math.ceil((TRANSCRIPT_MAX_FILE_BYTES + 6 * 1024 * 1024) / fillerFrame.length)
+    const latestFrame = zstdCompressSync(assistantLine('LATEST_V4_990_TAIL_MARKER_' + 'z'.repeat(300), 999) + '\n')
+
+    const fd = openSync(logPath, 'w')
+    try {
+      for (let i = 0; i < repeatCount; i++) writeSync(fd, fillerFrame)
+      writeSync(fd, latestFrame)
+    } finally {
+      closeSync(fd)
+    }
+
+    const sizeBytes = statSync(logPath).size
+    expect(sizeBytes).toBeGreaterThan(TRANSCRIPT_MAX_FILE_BYTES)
+
+    // Direct fd tail reader scans headers only and decompresses strictly the 1 newest frame.
+    const direct = readTranscriptZstdTailFromFile(logPath, sizeBytes, { limit: 1, entryCap: 120 })
+    expect(direct.isZstd).toBe(true)
+    expect(direct.framesScanned).toBe(repeatCount + 1)
+    expect(direct.framesDecoded).toBe(1)
+    expect(direct.truncated).toBe(true)
+    expect(direct.payloadBytesRead).toBe(latestFrame.length)
+    expect(direct.headerBytesRead).toBeLessThan(64 * 1024)
+    expect(direct.entries).toHaveLength(1)
+    expect(direct.entries[0]!.text.startsWith('LATEST_V4_990_TAIL_MARKER_')).toBe(true)
+    expect(direct.entries[0]!.text.length).toBe(121)
+
+    // readSessionPage default path serves latest page on >64 MiB session.v4.jsonl.zstd without full-file decode.
+    const decodeFull = vi.fn()
+    const notices: LargeSessionLogNotice[] = []
+    const page = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), decodeFull, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 1, entryCap: 120 },
+    )
+    expect(page.ok).toBe(true)
+    if (!page.ok) throw Error('expected ok on streaming >64 MiB zstd tail')
+    expect(page.tailOnly).toBe(true)
+    expect(page.entries).toHaveLength(1)
+    expect(page.entries[0]!.text.startsWith('LATEST_V4_990_TAIL_MARKER_')).toBe(true)
+    expect(decodeFull).not.toHaveBeenCalled()
+    expect(notices).toEqual([{ id: ID, sizeBytes, thresholdBytes: 4 * 1024 * 1024, mode: 'zstd-tail' }])
+
+    // Explicit --before cursor paging into >64 MiB history still fails closed with too-large.
+    const paged = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: 10, limit: 2 })
+    expect(paged).toMatchObject({ ok: false, code: 'too-large' })
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // /__dsh_a2a/session-log & /a2a/log bounded tail path also serves the >64 MiB session.v4.jsonl.zstd without readFileSync.
+    const tailRoute = readSessionLogTailBounded([root], ID, 1)
+    expect(tailRoute.ok).toBe(true)
+    if (!tailRoute.ok) throw Error('expected ok on readSessionLogTailBounded')
+    expect(tailRoute.messages).toHaveLength(1)
+    expect(tailRoute.messages[0]!.text.startsWith('LATEST_V4_990_TAIL_MARKER_')).toBe(true)
+  }, 20_000)
+
+  it('matches scanZstdFrames byte ranges on fd (including torn trailing frame) and fails closed on scan cap or dropped-frame tool-only tail', () => {
+    const f0 = zstdCompressSync(assistantLine('OLD_VISIBLE_ENTRY', 1) + '\n')
+    const f1 = zstdCompressSync(toolOnlyLine(2) + '\n')
+    const f2 = zstdCompressSync(toolOnlyLine(3) + '\n')
+    const f3 = zstdCompressSync(toolOnlyLine(4) + '\n')
+    const torn = f0.subarray(0, Math.floor(f0.length / 2))
+    const combined = Buffer.concat([f0, f1, f2, f3, torn])
+    const root = writeSessionLog('session.v4.jsonl.zstd', combined)
+    const logPath = join(root, 'b1', ID, 'session.v4.jsonl.zstd')
+
+    const fd = openSync(logPath, 'r')
+    try {
+      const fdScan = scanZstdFramesFromFd(fd, combined.length)
+      expect(fdScan.frames).toEqual(scanZstdFrames(combined))
+      expect(fdScan.framesScanned).toBe(4)
+      expect(fdScan.droppedFrames).toBe(0)
+      expect(fdScan.hitScanLimit).toBe(false)
+    } finally {
+      closeSync(fd)
+    }
+
+    // Ring buffer retains only newest 2 tool-only frames (dropping f0): must fail closed with too-large, not empty ok:true.
+    const tightRetain = createSessionLogZstdFileTailReader(zstdDecompressSync, 1024 * 1024, { maxRetainedFrames: 2 })
+    const notices: LargeSessionLogNotice[] = []
+    const dropped = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 64, readZstdFileTail: tightRetain, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 1 },
+    )
+    expect(dropped).toMatchObject({ ok: false, code: 'too-large' })
+    expect(notices).toEqual([{ id: ID, sizeBytes: combined.length, thresholdBytes: 64, mode: 'rejected' }])
+
+    // Hitting maxScanFrames before EOF must fail closed with too-large instead of returning stale middle frames.
+    const tightScan = createSessionLogZstdFileTailReader(zstdDecompressSync, 1024 * 1024, { maxScanFrames: 2 })
+    const capped = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 64, readZstdFileTail: tightScan },
+      ID,
+      { limit: 1 },
+    )
+    expect(capped).toMatchObject({ ok: false, code: 'too-large' })
+  })
+
+  it('readSessionLogTailBounded uses bounded plain-window tail on large plain .jsonl and fails closed when ceiling has no visible entries', () => {
+    const lines = [
+      assistantLine('ANCIENT_LINE_' + 'a'.repeat(500), 1),
+      ...Array.from({ length: 12 }, (_, i) => toolOnlyLine(i + 2)),
+      assistantLine('LATEST_PLAIN_TAIL', 99),
+    ].join('\n') + '\n'
+    const root = writeSessionLog('session.jsonl', Buffer.from(lines, 'utf8'))
+    const ok = readSessionLogTailBounded([root], ID, 1, { tailDirectBytes: 256, plainTailWindowBytes: 512, plainTailMaxWindowBytes: 4096 })
+    expect(ok).toEqual({ ok: true, id: ID, messages: [{ role: 'assistant', text: 'LATEST_PLAIN_TAIL', time: 99 }] })
+
+    const toolBurst = [
+      assistantLine('OLD_VISIBLE', 1),
+      ...Array.from({ length: 16 }, (_, i) => JSON.stringify({ type: 'tool/result', time: i + 2, data: { output: 'k'.repeat(250) } })),
+    ].join('\n') + '\n'
+    const root2 = writeSessionLog('session.jsonl', Buffer.from(toolBurst, 'utf8'))
+    const rejected = readSessionLogTailBounded([root2], ID, 1, { tailDirectBytes: 256, plainTailWindowBytes: 512, plainTailMaxWindowBytes: 1024 })
+    expect(rejected.ok).toBe(false)
   })
 })
