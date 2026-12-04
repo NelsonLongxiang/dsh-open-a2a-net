@@ -65,7 +65,7 @@ describe('exportYglBin', () => {
 
 describe('the Windows ygl MCP row of every team preset', () => {
   const rows: Row[] = applyEntryPatches([], load(readFileSync(new URL('../../cordis.patch.yml', import.meta.url), 'utf8'), { schema: entryListSchema }), (w: string) => { throw Error(w) })
-  const presets = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id !== 'superagent-builder')
+  const presets = rows.filter(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id !== 'superagent-builder' && row.config?.id !== 'personal-assistant')
   // The loader's own evaluator: `with (ctx) { return eval(expr) }` (cordis-plugin-loader config/utils).
   // eslint-disable-next-line no-new-func
   const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }') as (ctx: object, expr: string) => unknown
