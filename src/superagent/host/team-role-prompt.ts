@@ -5,7 +5,8 @@
  * - Opt-in (`superagentTeamRoleInPrompt: false` by default).
  * - Always returns a string (never throws, never returns undefined) so a broken
  *   team read or non-team/builder/assistant session never breaks model requests.
- * - Router receives static team/dispatch/member role+rule definitions only — NEVER
+ * - Router receives static team/dispatch/member role+rule definitions only (local non-observer members and remote workers, the
+ *   same candidates its ticket card lists) — NEVER
  *   live ticket or free/working state (so the system prompt stays cache-friendly).
  * - Member and observer receive their own role + rules plus the team's intake rules.
  * - Cached per session keyed by team id, role, rule revisions, and rendered inputs.
@@ -45,6 +46,11 @@ export interface TeamRolePromptSource {
     readonly repos: Readonly<Record<string, string | undefined>>
   }
   readonly revisions: Readonly<Record<string, number>>
+  /**
+   * Remote workers that take tickets (the host's `workerRemotes`): refs of other hosts' members. Their profiles and repos
+   * live in `settings.profiles` / `settings.repos` under the ref, and they are as much the router's candidates as local members.
+   */
+  readonly remoteWorkers?: readonly string[]
   readonly children?: ReadonlyArray<{ readonly ref: string; readonly slots: number }>
 }
 
@@ -60,19 +66,28 @@ export interface TeamRolePromptResolver {
   readonly stats: () => { readonly hits: number; readonly misses: number }
 }
 
+/**
+ * Who the router can name as `member`: the same candidates its ticket card lists (the host's pool), local sessions that are
+ * not observers and remote workers. The card drops their role and rules when this section is on, so every one of them must
+ * appear here with them; an observer takes no tickets and is not a candidate.
+ */
+function routerCandidates(team: TeamRolePromptSource): string[] {
+  const s = team.settings
+  return [...s.members.filter(id => !s.observers.includes(id)), ...(team.remoteWorkers ?? [])]
+}
+
 function renderRouterBody(team: TeamRolePromptSource): string {
   const s = team.settings
   const enabledTeamRules = s.rules.filter(r => r.enabled)
   const dispatch = s.dispatch.trim()
   const children = team.children ?? []
   const memberLines: string[] = []
-  for (const id of s.members) {
+  for (const id of routerCandidates(team)) {
     const profile = s.profiles[id]
     const repo = s.repos[id]
     const enabledRules = (profile?.rules ?? []).filter(r => r.enabled)
-    const kind = s.observers.includes(id) ? 'observer' : 'member'
     const name = cleanName(team.displayName(id)) ?? id
-    const meta = [kind]
+    const meta = ['member']
     if (typeof repo === 'string' && repo !== '') meta.push(`repository ${repo}`)
     if (typeof profile?.role === 'string' && profile.role.trim() !== '') meta.push(`role: ${clip(profile.role, 200)}`)
     memberLines.push(`- ${name} · ${meta.join(' · ')}`)
@@ -122,10 +137,9 @@ function cacheFingerprint(team: TeamRolePromptSource, sessionId: string, role: '
       rules: s.rules,
       dispatch: s.dispatch,
       children: team.children ?? [],
-      members: s.members.map(id => ({
+      members: routerCandidates(team).map(id => ({
         id,
         name: cleanName(team.displayName(id)) ?? id,
-        obs: s.observers.includes(id),
         repo: s.repos[id] ?? null,
         profile: s.profiles[id] ?? null,
       })),

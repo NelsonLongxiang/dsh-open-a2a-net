@@ -60,7 +60,7 @@ import { resolveStageMount } from './stage-mount.ts'
 import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedBy, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
-import { SuperagentHost } from './superagent/host/index.ts'
+import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
@@ -1074,6 +1074,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Live top-level agents: the join surface's candidates and the cold-row
   // complement (apply scope — the direct-route wake below reads it too).
   const liveRoots = new Map<string, Agent>()
+  /** A live session's name as the team shows it: `name (id8)`, so two members of one name can be told apart; undefined when it is not live. */
+  const sessionLabel = (id: string): string | undefined => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : `${nodeMetadataOf(agent).name} (${id.replace(/^session-/, '').slice(0, 8)})` }
   /**
    * The agent preset a live session runs (the preset registry's inspection of its exact revision); undefined when the
    * session is not loaded or the host has no preset registry.
@@ -2391,7 +2393,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // Design D11: the latest message in the session that is not host context, when a person typed it. `source` is set by
     // the host on arrival; a nudge the plugin itself sends through the same RPC is marked by its rpcId.
     personMessage: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
-    sessionName: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : `${nodeMetadataOf(agent).name} (${id.replace(/^session-/, '').slice(0, 8)})` },
+    sessionName: sessionLabel,
     sessionLoaded: id => sessionNodes.has(id),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).
@@ -2525,9 +2527,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
           return {
             teamKey: teamKey === '' ? 'primary' : teamKey,
             roleOf: sessionId => team.roleOf(sessionId),
-            displayName: sessionId => { const agent = sessionNodes.get(sessionId) ?? liveRoots.get(sessionId); return agent === undefined ? sessionId : nodeMetadataOf(agent).name },
+            displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
             settings: team.settings,
             revisions: team.ruleChanges.view().revisions,
+            remoteWorkers: workerRemotes(team.settings),
             children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
           }
         },
