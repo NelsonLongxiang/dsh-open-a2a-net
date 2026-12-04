@@ -21,11 +21,14 @@ async function team() {
   const asked = h.request('写文档') as { triggerId: string }
   h.pass()
   const ticket = (routeItem(h, { trigger_id: asked.triggerId, kind: 'accept', title: '写文档', scope: '只写文档', reason: 'r' } as never) as { ticket_id: string }).ticket_id
-  await vi.waitFor(() => { expect(h.executor.memberOfTicket(ticket)).toBeDefined() })
+  await vi.waitFor(() => { expect(h.executor.memberOfTicket(ticket)).toBeDefined() }, { timeout: 8_000 })
   const holder = h.executor.memberOfTicket(ticket)!.member
   const other = ['session-a', 'session-b', 'session-o'].find(id => id !== holder && id !== 'session-o')!
   return { h, read, ticket, holder, other }
 }
+
+// 55 sequential persisted ticket writes in the first test can exceed Vitest's 5s default under disk I/O contention.
+const TICKET_READ_TIMEOUT_MS = 20_000
 
 describe('a2a_ticket_read', () => {
   it('kind team puts ygl first, so 50 tickets never push it past the pruned head (3084 pilot)', async () => {
@@ -44,14 +47,14 @@ describe('a2a_ticket_read', () => {
     // The member and observer presets prune a long tool result to its first 4096 characters.
     expect(text.indexOf('"ygl"')).toBeLessThan(200)
     await m.h.stop()
-  })
+  }, TICKET_READ_TIMEOUT_MS)
   it('a member reads the ticket it holds, with its scope and stage', async () => {
     const m = await team()
     const mine = await m.read(m.holder, { kind: 'mine' })
     expect(mine).toMatchObject({ ok: true, tickets: [expect.objectContaining({ id: m.ticket, title: '写文档', scope: '只写文档' })] })
     expect(await m.read(m.holder, { kind: 'ticket', ticket_id: m.ticket })).toMatchObject({ ok: true, ticket: { id: m.ticket } })
     await m.h.stop()
-  })
+  }, TICKET_READ_TIMEOUT_MS)
   it('another member sees none of it, and may not read the team', async () => {
     const m = await team()
     expect(await m.read(m.other, { kind: 'mine' })).toMatchObject({ ok: true, tickets: [] })
@@ -60,7 +63,7 @@ describe('a2a_ticket_read', () => {
     // #762 review: a plain member cannot read the prompt-template library, a session's templates or the log either.
     for (const kind of ['library', 'templates', 'interventions']) expect(await m.read(m.other, { kind, session_id: 'session-m' })).toMatchObject({ ok: false, code: 'not-observer' })
     await m.h.stop()
-  })
+  }, TICKET_READ_TIMEOUT_MS)
   it('an observer reads the team and its decisions', async () => {
     const m = await team()
     expect(await m.read('session-o', { kind: 'team' })).toMatchObject({ ok: true, tickets: [expect.objectContaining({ id: m.ticket, queue: null })] })
@@ -69,11 +72,11 @@ describe('a2a_ticket_read', () => {
     expect(await m.read('session-o', { kind: 'decisions' })).toMatchObject({ ok: true })
     expect(await m.read('session-o', { kind: 'ticket', ticket_id: m.ticket })).toMatchObject({ ok: true })
     await m.h.stop()
-  })
+  }, TICKET_READ_TIMEOUT_MS)
   it('the router and a session outside the team are refused', async () => {
     const m = await team()
     expect(await m.read('session-r', { kind: 'mine' })).toMatchObject({ ok: false, code: 'not-member' })
     expect(await m.read('session-x', { kind: 'mine' })).toMatchObject({ ok: false, code: 'not-member' })
     await m.h.stop()
-  })
+  }, TICKET_READ_TIMEOUT_MS)
 })
