@@ -57,7 +57,7 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
-          · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT) · user withdraw <card id> --reason TEXT
+          · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
@@ -123,7 +123,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--builder', '--scene', '--plan'])
-const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
+const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
 const HOOK_MODE = process.argv.includes('--hook')
@@ -859,7 +859,18 @@ async function userCall(method, path, body, base = homeKey()) {
   return out
 }
 
-const printOut = (out, line) => { if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return } if (out.ok === false || (out.error !== undefined && out.ok !== true)) die(`[user] ${String(out.error ?? out.code ?? 'refused')}`); line(out) }
+const printOut = (out, line) => {
+  if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return }
+  if (out.ok === false || (out.error !== undefined && out.ok !== true)) {
+    const hint = typeof out.retry_hint === 'string' && out.retry_hint.trim() !== ''
+      ? ` (retry with ${out.retry_hint.trim()})`
+      : typeof out.questionVersion === 'string' && out.questionVersion.trim() !== ''
+        ? ` (questionVersion: ${out.questionVersion.trim()})`
+        : ''
+    die(`[user] ${String(out.error ?? out.code ?? 'refused')}${hint}`)
+  }
+  line(out)
+}
 
 // Node operations (/__dsh_a2a/node-ops): update this plugin on a node, roll it back, restart it. One node per call
 // (status --all reads every saved node); a restart is waited for until the node answers with a new process.
@@ -1201,8 +1212,12 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   const matchCard = (cards, id, teamFilter) => cards.find(c => c.id === id && (teamFilter === undefined || (c.teamId ?? '') === teamFilter))
   const runUserWithdraw = async (id, reason) => {
     const explicitQv = (flag('--question-version') ?? flag('--qv') ?? '').trim() || undefined
+    const confirmCurrent = has('--confirm-current')
+    if (explicitQv !== undefined && confirmCurrent) {
+      usage('usage: pass either --question-version <qv> (pinned generation retry/withdraw) OR --confirm-current (confirm new withdrawal of current live card), not both')
+    }
     if (explicitQv !== undefined) {
-      // Idempotent retry pinned to the exact original card + question generation: never overwrite with a newer live generation.
+      // Idempotent retry (or explicit generation withdrawal) pinned strictly to the specified questionVersion: never retargets a newer live card.
       let targetTeamId = team
       if (targetTeamId === undefined) {
         const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
@@ -1217,7 +1232,16 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
     const matches = cards.filter(c => c.id === id && (team === undefined || (c.teamId ?? '') === team))
     if (matches.length === 0) {
-      die(`[user] no waiting decision ${id}${team !== undefined ? ` on team ${team || 'primary'}` : ''}; cannot confirm original generation — verify the card and pass --question-version <qv> to retry an interrupted withdrawal`)
+      const out = {
+        ok: false,
+        code: 'confirmation-required',
+        id,
+        ...(team !== undefined ? { teamId: team } : {}),
+        retry_hint: `--question-version <original-qv>`,
+        error: `no waiting decision ${id}${team !== undefined ? ` on team ${team || 'primary'}` : ''}; cannot confirm original generation — verify the card and pass --question-version <original-qv> to retry an interrupted withdrawal`,
+      }
+      printOut(out, () => {})
+      return
     }
     if (matches.length > 1) {
       die(`[user] multiple teams have waiting decision ${id}; pass --team ID to target one`)
@@ -1225,15 +1249,34 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const card = matches[0]
     const targetTeamId = card.teamId ?? ''
     const qv = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
-    if (card.ticketId !== undefined && qv === undefined) {
-      die(`[user] ticket card ${id} is missing questionVersion; verify the generation and pass --question-version <qv>`)
+    if (card.ticketId !== undefined) {
+      if (!confirmCurrent) {
+        const retryCmd = `--team ${JSON.stringify(targetTeamId)} --question-version <original-qv>`
+        const confirmCmd = qv !== undefined ? `--question-version ${qv} (or --confirm-current)` : '--confirm-current'
+        const out = {
+          ok: false,
+          code: 'confirmation-required',
+          id,
+          teamId: targetTeamId,
+          ticketId: card.ticketId,
+          ...(qv !== undefined ? { currentQuestionVersion: qv } : {}),
+          retry_hint: retryCmd,
+          confirm_hint: confirmCmd,
+          error: `refusing to auto-select current generation${qv !== undefined ? ` (${qv})` : ''} for ticket card ${id}: if retrying an interrupted earlier withdrawal, pass ${retryCmd}; to confirm a NEW withdrawal of the currently waiting question, re-run with ${confirmCmd}`,
+        }
+        printOut(out, () => {})
+        return
+      }
+      if (qv === undefined) {
+        die(`[user] ticket card ${id} is missing questionVersion; verify the generation and pass --question-version <qv>`)
+      }
     }
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason, ...(qv !== undefined ? { questionVersion: qv } : {}) }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
   }
   if (sub === 'withdraw') {
     const [id] = words
     const reason = (flag('--reason') ?? flag('--note') ?? '').trim()
-    if (id === undefined || reason === '') usage('usage: a2a user withdraw <card id> --reason TEXT [--team ID] [--question-version QV]')
+    if (id === undefined || reason === '') usage('usage: a2a user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]')
     await runUserWithdraw(id, reason)
     return
   }
@@ -1244,7 +1287,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (has('--withdraw')) {
       const reason = (flag('--reason') ?? flag('--note') ?? '').trim()
       if (id === undefined || reason === '' || has('--approve') || flag('--option') !== undefined || filePaths.length > 0 || fileRefs.length > 0) {
-        usage('usage: a2a user decide <card id> --withdraw --reason TEXT [--team ID] [--question-version QV]')
+        usage('usage: a2a user decide <card id> --withdraw --reason TEXT [--team ID] [--question-version QV | --confirm-current]')
       }
       await runUserWithdraw(id, reason)
       return

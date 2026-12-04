@@ -397,7 +397,19 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(tCard).toBeDefined()
       expect(typeof tCard.questionVersion).toBe('string')
 
-      const withdrawn = await m.runCli(['user', 'withdraw', tCard.id, '--reason', 'Requirement dropped by owner', '--json'])
+      // Omitting both --question-version and --confirm-current on a ticket card refuses without mutating the live card.
+      const unconfirmedNew = await m.runCli(['user', 'withdraw', tCard.id, '--reason', 'Requirement dropped by owner'])
+      expect(unconfirmedNew.status).not.toBe(0)
+      expect(unconfirmedNew.stderr).toContain('--question-version')
+      expect(unconfirmedNew.stderr).toContain('--confirm-current')
+      // Combining --question-version and --confirm-current is mutually exclusive and refused.
+      const bothFlags = await m.runCli(['user', 'withdraw', tCard.id, '--question-version', tCard.questionVersion!, '--confirm-current', '--reason', 'bad combo'])
+      expect(bothFlags.status).not.toBe(0)
+      // Live card is still waiting and untouched!
+      expect(((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string }>).some(c => c.id === tCard.id)).toBe(true)
+
+      // Explicitly confirming the new withdrawal via --confirm-current succeeds!
+      const withdrawn = await m.runCli(['user', 'withdraw', tCard.id, '--confirm-current', '--reason', 'Requirement dropped by owner', '--json'])
       expect(withdrawn.status, `${withdrawn.stdout}\n${withdrawn.stderr}`).toBe(0)
       expect(JSON.parse(withdrawn.stdout)).toMatchObject({ ok: true, id: tCard.id, state: 'withdrawn', ticket_id: ticketId, reason: 'Requirement dropped by owner' })
 
@@ -424,8 +436,11 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(missingNoQv.stderr).toContain('--question-version')
 
       // Interrupted ticket withdrawal followed by SAME-QUESTION-TEXT new generation (qv2):
-      // formal CLI `user withdraw --question-version <qv1>` and `user decide --withdraw --question-version <qv1>`
-      // recover exact original v1 withdrawal fact WITHOUT touching qv2 and WITHOUT duplicating holder notice!
+      // 1) Plain-text first CLI failure surfaces server's exact `--question-version <qv1>` retry hint in stderr;
+      // 2) While qv1 outcome is unconfirmed and same-text new card qv2 is ALREADY on the waiting list, running BOTH
+      //    formal CLI entrypoints WITHOUT --question-version refuses for confirmation and leaves qv2 UNTOUCHED;
+      // 3) Pinned `--question-version <qv1>` recovers v1 without touching qv2 or duplicating holder notice;
+      // 4) Explicit `--confirm-current` later withdraws qv2 cleanly as a confirmed new operation!
       const sameText = 'Should we ship beta notes?'
       expect(await m.tool('a2a_ticket_report', m.M, {
         state: 'blocked',
@@ -439,11 +454,12 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const qv1 = v1Card.questionVersion!
       expect(qv1).toBeTruthy()
 
-      // First CLI withdraw attempt hits simulated decisions.ownerWithdraw storage failure AFTER ticket commit!
+      // First CLI withdraw attempt (PLAIN TEXT, no --json!) hits simulated decisions.ownerWithdraw storage failure AFTER ticket commit!
       const wdFailSpy = vi.spyOn(DecisionBook.prototype, 'ownerWithdraw').mockImplementationOnce(() => { throw new Error('simulated decisions save error') })
-      const firstCliFail = await m.runCli(['user', 'withdraw', v1Card.id, '--reason', 'original-cli-v1-reason', '--json'])
+      const firstCliFail = await m.runCli(['user', 'withdraw', v1Card.id, '--confirm-current', '--reason', 'original-cli-v1-reason'])
       wdFailSpy.mockRestore()
       expect(firstCliFail.status).not.toBe(0)
+      expect(firstCliFail.stderr).toContain(`--question-version ${qv1}`)
       await vi.waitFor(() => {
         expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}@${qv1}]`))).toHaveLength(1)
       }, { timeout: 8_000 })
@@ -460,6 +476,28 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const v2Card = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)!
       expect(v2Card.id).toBe(v1Card.id)
       expect(v2Card.questionVersion).not.toBe(qv1)
+
+      // CRITICAL REGRESSION: old withdrawal outcome unconfirmed AND new card qv2 is ALREADY on the waiting list!
+      // Calling BOTH formal CLI entrypoints WITHOUT --question-version MUST refuse (never auto-select qv2!) and leave qv2 untouched!
+      const noQvWithdrawPlain = await m.runCli(['user', 'withdraw', v1Card.id, '--reason', 'retry-without-qv'])
+      expect(noQvWithdrawPlain.status).not.toBe(0)
+      expect(noQvWithdrawPlain.stderr).toContain('--question-version')
+      expect(noQvWithdrawPlain.stderr).toContain('--confirm-current')
+      const noQvWithdrawJson = await m.runCli(['user', 'withdraw', v1Card.id, '--reason', 'retry-without-qv', '--json'])
+      expect(noQvWithdrawJson.status).not.toBe(0)
+      expect(JSON.parse(noQvWithdrawJson.stdout)).toMatchObject({
+        ok: false,
+        code: 'confirmation-required',
+        id: v1Card.id,
+        currentQuestionVersion: v2Card.questionVersion,
+      })
+      const noQvDecideWithdraw = await m.runCli(['user', 'decide', v1Card.id, '--withdraw', '--reason', 'retry-without-qv'])
+      expect(noQvDecideWithdraw.status).not.toBe(0)
+      expect(noQvDecideWithdraw.stderr).toContain('--question-version')
+      // Verify qv2 is 100% UNCHANGED on the waiting board and holder M received ZERO notice for qv2!
+      const stillLiveV2 = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)
+      expect(stillLiveV2).toMatchObject({ id: v2Card.id, questionVersion: v2Card.questionVersion })
+      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}`))).toHaveLength(1)
 
       // Both formal CLI withdraw entrypoints pinned to --question-version <qv1> recover v1 without touching v2 or duplicating notice!
       const cliRetry1 = await m.runCli(['user', 'withdraw', v1Card.id, '--team', '', '--question-version', qv1, '--reason', 'retry-reason', '--json'])
@@ -488,6 +526,18 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(liveAfterCliRetry).toMatchObject({ id: v2Card.id, questionVersion: v2Card.questionVersion })
       await new Promise(resolveWait => setTimeout(resolveWait, 100))
       expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}`))).toHaveLength(1)
+
+      // Explicitly confirming a NEW withdrawal of live qv2 via --confirm-current succeeds cleanly!
+      const confirmNewV2 = await m.runCli(['user', 'withdraw', v2Card.id, '--confirm-current', '--reason', 'withdraw-live-v2', '--json'])
+      expect(confirmNewV2.status, `${confirmNewV2.stdout}\n${confirmNewV2.stderr}`).toBe(0)
+      expect(JSON.parse(confirmNewV2.stdout)).toMatchObject({
+        ok: true,
+        id: v2Card.id,
+        state: 'withdrawn',
+        questionVersion: v2Card.questionVersion,
+        reason: 'withdraw-live-v2',
+      })
+      expect(((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string }>).some(c => c.id === v2Card.id)).toBe(false)
     } finally {
       await m.dispose()
     }
