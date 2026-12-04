@@ -16,12 +16,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { builderSessions, orgInventory, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
+  buildBlueprintView,
   buildBuilderDelegateMessage,
   buildThreadView,
+  evaluateBlueprintValidity,
+  validateBlueprintReviewInput,
+  validateBlueprintWithdrawInput,
   validateBuilderAnswerInput,
   validateBuilderRequestInput,
   type BuilderRequestStore,
 } from '../superagent/host/builder-requests.ts'
+import type { StaffingEntry } from '../superagent/host/staffing.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
 
@@ -31,6 +36,14 @@ export interface BuilderRequestFaceDeps {
   readonly deliver: (sessionId: string, message: UserMessage) => { ok: true } | { ok: false; status: number; code: string; error: string }
   readonly eventsOf: (sessionId: string) => readonly unknown[]
   readonly statusOf: (sessionId: string) => 'running' | 'idle' | 'offline'
+}
+
+export interface BuilderBlueprintFaceDeps {
+  readonly getEntry: (id: string) => StaffingEntry | undefined
+  readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
+  readonly ruleRevision: (teamId: string, scope: string) => number | undefined
+  readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
+  readonly now?: () => number
 }
 
 interface BuilderFaceDeps {
@@ -44,6 +57,7 @@ interface BuilderFaceDeps {
    */
   readonly roster: () => ReadonlyArray<{ readonly id: string; readonly live: boolean; readonly joined: boolean; readonly seenAt?: string }>
   readonly requests?: BuilderRequestFaceDeps
+  readonly blueprints?: BuilderBlueprintFaceDeps
 }
 
 /**
@@ -92,7 +106,26 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           })
           return
         }
-        send(400, { ok: false, code: 'view', error: 'view must be inventory, builders, or thread' })
+        if (view === 'blueprint') {
+          if (d.blueprints === undefined) { send(404, { ok: false, code: 'unavailable', error: 'blueprint review view is not enabled on this host' }); return }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { send(400, { ok: false, code: 'id', error: 'id is required' }); return }
+          const entry = d.blueprints.getEntry(id)
+          if (entry === undefined) { send(404, { ok: false, code: 'no-blueprint', error: `no blueprint ${id}` }); return }
+          const nowMs = d.blueprints.now?.() ?? Date.now()
+          send(200, {
+            ok: true,
+            blueprint: buildBlueprintView(entry, {
+              teamRules: d.blueprints.teamRules,
+              ruleRevision: d.blueprints.ruleRevision,
+              review: d.requests?.store.reviewOf(entry.id),
+              thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
+              nowMs,
+            }),
+          })
+          return
+        }
+        send(400, { ok: false, code: 'view', error: 'view must be inventory, builders, thread, or blueprint' })
         return
       }
 
@@ -163,7 +196,65 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           })
           return
         }
-        send(400, { ok: false, code: 'action', error: 'action must be request or answer' })
+        if (fields.action === 'review') {
+          if (d.blueprints === undefined) { send(404, { ok: false, code: 'unavailable', error: 'blueprint review is not enabled on this host' }); return }
+          const checked = validateBlueprintReviewInput({ blueprint: fields.blueprint, sha256: fields.sha256, verdict: fields.verdict, notes: fields.notes })
+          if (!checked.ok) { send(400, checked); return }
+          const entry = d.blueprints.getEntry(checked.blueprint)
+          if (entry === undefined) { send(404, { ok: false, code: 'no-blueprint', error: `no blueprint ${checked.blueprint}` }); return }
+          if (entry.state !== 'awaiting') { send(409, { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}` }); return }
+          if (checked.sha256 !== entry.hash) {
+            send(409, { ok: false, code: 'hash-mismatch', error: `blueprint ${entry.id} hash mismatch (current ${entry.hash})`, currentSha256: entry.hash })
+            return
+          }
+          const validity = evaluateBlueprintValidity(entry, d.blueprints.ruleRevision, d.blueprints.now?.() ?? Date.now())
+          if (!validity.valid) {
+            send(409, {
+              ok: false,
+              code: validity.expired ? 'expired' : 'stale-rules',
+              error: validity.reasons.join('; '),
+              validity,
+            })
+            return
+          }
+          if (!proof.commit({ action: 'builder.review', target: entry.id, verdict: checked.verdict, sha256: checked.sha256 })) {
+            send(503, { ok: false, code: 'audit-unavailable', error: 'could not write delegate audit record; review not recorded' })
+            return
+          }
+          const review = requests.store.recordReview({
+            blueprint: entry.id,
+            sha256: checked.sha256,
+            verdict: checked.verdict,
+            notes: checked.notes,
+            reviewer: requester,
+          })
+          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash } })
+          return
+        }
+        if (fields.action === 'withdraw') {
+          if (d.blueprints === undefined) { send(404, { ok: false, code: 'unavailable', error: 'blueprint withdraw is not enabled on this host' }); return }
+          const checked = validateBlueprintWithdrawInput({ blueprint: fields.blueprint, reason: fields.reason })
+          if (!checked.ok) { send(400, checked); return }
+          const entry = d.blueprints.getEntry(checked.blueprint)
+          if (entry === undefined) { send(404, { ok: false, code: 'no-blueprint', error: `no blueprint ${checked.blueprint}` }); return }
+          if (entry.state !== 'awaiting') { send(409, { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}` }); return }
+          if (proof.delegate !== undefined) {
+            const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
+            if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
+              send(403, { ok: false, code: 'not-requester', error: `delegate ${proof.delegate.name} did not request blueprint ${entry.id}` })
+              return
+            }
+          }
+          if (!proof.commit({ action: 'builder.withdraw', target: entry.id, ...(checked.reason !== undefined ? { reason: checked.reason } : {}) })) {
+            send(503, { ok: false, code: 'audit-unavailable', error: 'could not write delegate audit record; blueprint not withdrawn' })
+            return
+          }
+          const withdrawn = d.blueprints.withdraw(entry.id, checked.reason)
+          if (!withdrawn.ok) { send(409, withdrawn); return }
+          send(200, { ok: true, id: entry.id, state: withdrawn.entry.state, ...(withdrawn.entry.reason !== undefined ? { reason: withdrawn.entry.reason } : {}) })
+          return
+        }
+        send(400, { ok: false, code: 'action', error: 'action must be request, answer, review, or withdraw' })
       }, BUILDER_BODY_MAX_BYTES)
     }),
   }), 'a2a: owner user scope — team builders')

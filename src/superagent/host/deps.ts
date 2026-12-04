@@ -3,6 +3,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/deps
  */
 import type { SuperagentHost } from './index.ts'
+import type { TicketFileChannel } from './ticket-files.ts'
 import type {RecoveryBinding,RecoveryPermit,RecoveryProposal} from '../../request-recovery.ts'
 import type {NarrowIdentity} from './narrow-outbound.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -70,6 +71,8 @@ export interface SuperagentHostDeps {
   readonly yglReady?: () => boolean
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
+  /** #983 local ticket file channel; missing is a closed capability, never a fallback to card staging. */
+  readonly ticketFileChannel?: TicketFileChannel
   readonly stageFiles?: (sessionId: string, paths: readonly string[], canvas: string) => { ok: true; files: DecisionFile[] } | { ok: false; code: string; error: string }
   /** #952: grant files an approved outbound card holds to the other team's address; the held bytes must still be on the file channel. */
   readonly grantFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => { ok: true } | { ok: false; error: string }

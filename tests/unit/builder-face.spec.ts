@@ -5,8 +5,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { registerBuilderFace } from '../../src/faces/builder.ts'
-import { BuilderRequestStore } from '../../src/superagent/host/builder-requests.ts'
+import {
+  BLUEPRINT_REVIEW_TTL_MS,
+  BuilderRequestStore,
+  delegateRequestIdFrom,
+  evaluateBlueprintValidity,
+  validateBlueprintReviewInput,
+  validateBlueprintWithdrawInput,
+} from '../../src/superagent/host/builder-requests.ts'
 import { builderSessions, type InventoryInput } from '../../src/superagent/host/builder-tools.ts'
+import type { StaffingEntry } from '../../src/superagent/host/staffing.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
@@ -234,5 +242,286 @@ describe('/__dsh_a2a/superagent/builder (#903 S2 requests, answers, threads)', (
     expect((await call('GET', '/__dsh_a2a/superagent/builder?view=thread', auth)).status).toBe(400)
     expect((await call('GET', '/__dsh_a2a/superagent/builder?view=thread&id=br-00000000', auth)).status).toBe(404)
     expect((await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'answer', id: 'br-00000000', text: 'hi' })).status).toBe(404)
+  })
+})
+
+describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound review, withdraw)', () => {
+  type Handler = (req: unknown, res: unknown) => void
+  let handler: Handler = () => {}
+  let tokenA = ''
+  let tokenB = ''
+  let reqFile = ''
+  let auditFile = ''
+  let reqStore!: BuilderRequestStore
+  let browserOwner = false
+  let nowMs = at.getTime()
+  let ruleRev = 3
+  let entries = new Map<string, StaffingEntry>()
+
+  const makeEntry = (overrides: Partial<StaffingEntry> = {}): StaffingEntry => ({
+    id: 'bp-s3',
+    source: 'owner-local',
+    by: { session: 'b1' },
+    summary: 'Update ops rules',
+    ops: [{ op: 'team.rules.set', params: { team: 't1', scope: 'team', value: [{ name: 'intake', text: 'new text', enabled: true }] } }],
+    hash: 'a'.repeat(64),
+    at: at.toISOString(),
+    state: 'awaiting',
+    cards: {},
+    steps: [{ op: 'team.rules.set', state: 'pending' }],
+    bases: { 't1|team': 3 },
+    ...overrides,
+  })
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'builder-face-s3-'))
+    reqFile = join(dir, 'builder-requests.json')
+    auditFile = join(dir, 'audit.jsonl')
+    nowMs = at.getTime()
+    ruleRev = 3
+    browserOwner = false
+    entries = new Map([['bp-s3', makeEntry()]])
+    const store = join(dir, 'owner-delegates.json')
+    configureOwnerDelegates(new OwnerDelegates(store, auditFile, () => new Date(nowMs)))
+    tokenA = issueOwnerDelegate(store, 'coord-a', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, t) => { writeFileSync(p, t) },
+      random: () => ({ token: `dshod_${'a'.repeat(40)}`, id: 'da' }),
+      now: () => at,
+    }).token
+    tokenB = issueOwnerDelegate(store, 'coord-b', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, t) => { writeFileSync(p, t) },
+      random: () => ({ token: `dshod_${'b'.repeat(40)}`, id: 'db' }),
+      now: () => at,
+    }).token
+    reqStore = new BuilderRequestStore(reqFile, () => new Date(nowMs))
+    registerBuilderFace({ register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
+      ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => (browserOwner ? { peer: { id: 'owner' } } : { rejection: 401 }) }) } as never,
+      controlRoute: fn => fn,
+      readJsonBody: (req, _res, use) => { use((req as unknown as { body?: Record<string, unknown> }).body ?? {}) },
+      inventory,
+      roster: () => [{ id: 'b1', live: true, joined: true }],
+      requests: {
+        store: reqStore,
+        isBuilder: s => s === 'b1',
+        deliver: () => ({ ok: true }),
+        eventsOf: () => [],
+        statusOf: () => 'idle',
+      },
+      blueprints: {
+        getEntry: id => entries.get(id),
+        teamRules: ref => (ref === 't1' ? { canvas: 'ops', rules: [{ name: 'intake', text: 'take ops tickets', enabled: true }], dispatch: 'by skill' } : undefined),
+        ruleRevision: (teamId, scope) => (teamId === 't1' && scope === 'team' ? ruleRev : undefined),
+        withdraw: (id, reason) => {
+          const entry = entries.get(id)
+          if (entry === undefined) return { ok: false, code: 'unknown', error: `no staffing change ${id}` }
+          if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `change ${id} is ${entry.state}` }
+          entry.state = 'withdrawn'
+          if (reason !== undefined && reason !== '') entry.reason = reason
+          return { ok: true, entry }
+        },
+        now: () => nowMs,
+      },
+    })
+  })
+  afterEach(() => { configureOwnerDelegates(undefined); rmSync(dir, { recursive: true, force: true }) })
+
+  const call = (method: string, url: string, headers: Record<string, string> = {}, body?: Record<string, unknown>) =>
+    new Promise<{ status: number; body: Record<string, unknown>; text: string }>((resolve) => {
+      let status = 0
+      handler({ method, url, headers, body, socket: { localPort: 3080 } }, {
+        writeHead: (s: number) => { status = s },
+        end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown>, text }) },
+      })
+    })
+
+  it('reads blueprint diff, hash, thread link, records hash-bound review without executing, and persists across reload', async () => {
+    const authA = { [OWNER_DELEGATE_HEADER]: tokenA }
+    // Request a thread and record the exact immutable blueprint-to-thread binding
+    const reqOut = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'request', builder: 'b1', scene: 'rules-update', plan: 'plan-s3', text: 'Update team rules',
+    })
+    expect(reqOut.status).toBe(200)
+    const threadId = String(reqOut.body.id)
+    expect(reqStore.bindBlueprint('bp-s3', threadId, 'b1')).toBe(true)
+
+    const shown = await call('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=bp-s3', authA)
+    expect(shown.status).toBe(200)
+    const bp = shown.body.blueprint as Record<string, any>
+    expect(bp.id).toBe('bp-s3')
+    expect(bp.sha256).toBe('a'.repeat(64))
+    expect(bp.threadId).toBe(threadId)
+    expect(bp.plan).toBe('plan-s3')
+    expect(bp.review).toBeNull()
+    expect(bp.validity).toEqual({ valid: true, expired: false, staleRules: [], reasons: [] })
+    expect(bp.diff[0]).toContain('take ops tickets')
+    expect(bp.diff[0]).toContain('new text')
+
+    // Hash mismatch is refused 409
+    const badHash = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'review', blueprint: 'bp-s3', sha256: 'b'.repeat(64), verdict: 'pass',
+    })
+    expect(badHash.status).toBe(409)
+    expect(badHash.body.code).toBe('hash-mismatch')
+    expect(badHash.body.currentSha256).toBe('a'.repeat(64))
+
+    // Matching hash records review; blueprint remains awaiting and unagreed (never executes!)
+    const reviewed = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'review', blueprint: 'bp-s3', sha256: 'a'.repeat(64), verdict: 'pass', notes: 'LGTM',
+    })
+    expect(reviewed.status).toBe(200)
+    expect(reviewed.body.review).toMatchObject({ blueprint: 'bp-s3', sha256: 'a'.repeat(64), verdict: 'pass', notes: 'LGTM', reviewer: { id: 'da', name: 'coord-a' } })
+    expect(entries.get('bp-s3')?.state).toBe('awaiting')
+    expect(entries.get('bp-s3')?.agreed).toBeUndefined()
+
+    // Audit line written
+    const audit = readFileSync(auditFile, 'utf8')
+    expect(audit).toContain('builder.review')
+
+    // Persistence across store reload + reviewStale flips true if hash changes
+    const reloaded = new BuilderRequestStore(reqFile, () => new Date(nowMs))
+    expect(reloaded.reviewOf('bp-s3')?.verdict).toBe('pass')
+    entries.set('bp-s3', makeEntry({ hash: 'c'.repeat(64) }))
+    const afterMutation = await call('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=bp-s3', authA)
+    expect((afterMutation.body.blueprint as Record<string, unknown>).reviewStale).toBe(true)
+  })
+
+  it('refuses review when blueprint is expired (>72h), rule revision drifted, or no longer awaiting', async () => {
+    const authA = { [OWNER_DELEGATE_HEADER]: tokenA }
+
+    // Rule revision moved -> 409 stale-rules
+    ruleRev = 4
+    const stale = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'review', blueprint: 'bp-s3', sha256: 'a'.repeat(64), verdict: 'pass',
+    })
+    expect(stale.status).toBe(409)
+    expect(stale.body.code).toBe('stale-rules')
+    ruleRev = 3
+
+    // Expired (>72h) -> 409 expired
+    nowMs = at.getTime() + BLUEPRINT_REVIEW_TTL_MS + 1000
+    const expired = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'review', blueprint: 'bp-s3', sha256: 'a'.repeat(64), verdict: 'pass',
+    })
+    expect(expired.status).toBe(409)
+    expect(expired.body.code).toBe('expired')
+    nowMs = at.getTime()
+
+    // Non-awaiting -> 409 not-awaiting
+    entries.set('bp-s3', makeEntry({ state: 'done' }))
+    const done = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'review', blueprint: 'bp-s3', sha256: 'a'.repeat(64), verdict: 'pass',
+    })
+    expect(done.status).toBe(409)
+    expect(done.body.code).toBe('not-awaiting')
+  })
+
+  it('allows only the explicitly bound requesting delegate to withdraw; isolates multi-thread same-builder blueprints and fails closed when unbound', async () => {
+    const authA = { [OWNER_DELEGATE_HEADER]: tokenA }
+    const authB = { [OWNER_DELEGATE_HEADER]: tokenB }
+
+    entries.set('bp-a', makeEntry({ id: 'bp-a', at: '2026-11-25T00:01:00Z' }))
+    entries.set('bp-b', makeEntry({ id: 'bp-b', at: '2026-11-25T00:02:00Z' }))
+    entries.set('bp-unbound', makeEntry({ id: 'bp-unbound', at: '2026-11-25T00:03:00Z' }))
+
+    // Delegate A opens thread A on builder b1, Delegate B opens thread B on the SAME builder b1
+    const reqA = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'request', builder: 'b1', scene: 'cleanup-a', text: 'Draft blueprint A',
+    })
+    expect(reqA.status).toBe(200)
+    const threadA = String(reqA.body.id)
+
+    const reqB = await call('POST', '/__dsh_a2a/superagent/builder', authB, {
+      action: 'request', builder: 'b1', scene: 'cleanup-b', text: 'Draft blueprint B',
+    })
+    expect(reqB.status).toBe(200)
+    const threadB = String(reqB.body.id)
+
+    // Without exact durable binding, BOTH delegates are refused 403 even though both have earlier threads on b1
+    for (const auth of [authA, authB]) {
+      const unbound = await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'withdraw', blueprint: 'bp-unbound' })
+      expect(unbound.status).toBe(403)
+      expect(unbound.body.code).toBe('not-requester')
+    }
+    expect(entries.get('bp-unbound')?.state).toBe('awaiting')
+
+    // Host records immutable exact bindings for bp-a -> threadA and bp-b -> threadB
+    expect(reqStore.bindBlueprint('bp-a', threadA, 'b1')).toBe(true)
+    expect(reqStore.bindBlueprint('bp-b', threadB, 'b1')).toBe(true)
+    // Rebinding an already-bound blueprint to another thread is refused (write-once immutability)
+    expect(reqStore.bindBlueprint('bp-a', threadB, 'b1')).toBe(false)
+    // Cross-builder mismatch is refused
+    expect(reqStore.bindBlueprint('bp-unbound', threadA, 'b-other')).toBe(false)
+    // Reload from disk preserves exact immutable bindings
+    const reloaded = new BuilderRequestStore(reqFile, () => new Date(nowMs))
+    expect(reloaded.boundThreadForBlueprint('bp-a', 'b1')?.id).toBe(threadA)
+    expect(reloaded.boundThreadForBlueprint('bp-b', 'b1')?.id).toBe(threadB)
+    expect(reloaded.boundThreadForBlueprint('bp-unbound', 'b1')).toBeUndefined()
+
+    // Multi-thread same-builder isolation: Delegate B cannot withdraw bp-a; Delegate A cannot withdraw bp-b
+    const bOnA = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-a' })
+    expect(bOnA.status).toBe(403)
+    expect(bOnA.body.code).toBe('not-requester')
+    const aOnB = await call('POST', '/__dsh_a2a/superagent/builder', authA, { action: 'withdraw', blueprint: 'bp-b' })
+    expect(aOnB.status).toBe(403)
+    expect(aOnB.body.code).toBe('not-requester')
+    expect(entries.get('bp-a')?.state).toBe('awaiting')
+    expect(entries.get('bp-b')?.state).toBe('awaiting')
+
+    // Each delegate can withdraw only its own bound blueprint
+    const okA = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'withdraw', blueprint: 'bp-a', reason: 'superseded',
+    })
+    expect(okA.status).toBe(200)
+    expect(okA.body).toEqual({ ok: true, id: 'bp-a', state: 'withdrawn', reason: 'superseded' })
+    expect(entries.get('bp-a')?.state).toBe('withdrawn')
+
+    // Second withdraw -> 409 not-awaiting
+    const again = await call('POST', '/__dsh_a2a/superagent/builder', authA, { action: 'withdraw', blueprint: 'bp-a' })
+    expect(again.status).toBe(409)
+    expect(again.body.code).toBe('not-awaiting')
+
+    // Delegate B withdraws bp-b
+    const okB = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-b' })
+    expect(okB.status).toBe(200)
+    expect(entries.get('bp-b')?.state).toBe('withdrawn')
+
+    // Browser owner (not a delegate) can still withdraw unbound bp-unbound
+    browserOwner = true
+    const ownerWithdraw = await call('POST', '/__dsh_a2a/superagent/builder', {}, { action: 'withdraw', blueprint: 'bp-unbound', reason: 'owner cleanup' })
+    expect(ownerWithdraw.status).toBe(200)
+    expect(entries.get('bp-unbound')?.state).toBe('withdrawn')
+  })
+
+  it('extracts active delegate request id only when the latest non-neutral user turn is owner-delegate', () => {
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+    ])).toBe('br-1111')
+    // A subsequent owner human turn clears delegate attribution
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+    ])).toBeUndefined()
+    // Latest delegate turn wins over an earlier delegate turn on the same builder session
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-2222' } } },
+    ])).toBe('br-2222')
+  })
+
+  it('validates blueprint review and withdraw inputs and validity helper', () => {
+    expect(validateBlueprintReviewInput({ blueprint: '', sha256: 'a'.repeat(64), verdict: 'pass' }).ok).toBe(false)
+    expect(validateBlueprintReviewInput({ blueprint: 'bp-1', sha256: 'short', verdict: 'pass' }).ok).toBe(false)
+    expect(validateBlueprintReviewInput({ blueprint: 'bp-1', sha256: 'a'.repeat(64), verdict: 'approve' }).ok).toBe(false)
+    expect(validateBlueprintWithdrawInput({ blueprint: '' }).ok).toBe(false)
+    const v = evaluateBlueprintValidity(
+      { at: '2026-11-20T00:00:00Z', bases: { 't1|team': 1 } },
+      () => 2,
+      Date.parse('2026-11-25T00:00:00Z'),
+    )
+    expect(v.valid).toBe(false)
+    expect(v.expired).toBe(true)
+    expect(v.staleRules).toEqual(['t1|team (r1 -> r2)'])
   })
 })

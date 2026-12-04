@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** The right bar's decisions view (docs/design/superagent-decision-cards.md). */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { DecisionList, STAGE_REUSE_MS, canApprove, inputMet, inputOf, type DecisionRow } from '../../src/client/TeamDecisionsTab.tsx'
 import { en } from '../../src/client/locales.ts'
 
@@ -21,6 +21,36 @@ const posts = (f: ReturnType<typeof serve>) => f.mock.calls.filter(([, init]) =>
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 describe('the decisions view', () => {
+  it('#1013 a later slow poll does not hide the last successful response', async () => {
+    let first!: (value: Response) => void, second!: (value: Response) => void, poll!: () => void
+    const clock = vi.spyOn(globalThis, 'setInterval').mockImplementation(callback => { poll = callback as () => void; return 0 as never })
+    vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { first = resolve })).mockReturnValueOnce(new Promise<Response>(resolve => { second = resolve })))
+    try {
+      render(<DecisionList t={t} />)
+      await act(async () => { poll() })
+      await act(async () => { first({ ok: true, status: 200, json: async () => ({ decisions: [card()] }) } as Response) })
+      expect(screen.getByText('要不要升级？')).toBeTruthy()
+      await act(async () => { second({ ok: true, status: 200, json: async () => ({ decisions: [] }) } as Response) })
+      expect(screen.queryByText('要不要升级？')).toBeNull()
+    } finally { clock.mockRestore() }
+  })
+
+  it.each([200, 403])('#1013 an older %s response cannot replace a newer empty API list', async status => {
+    let finish!: (value: Response) => void
+    let poll!: () => void
+    const clock = vi.spyOn(globalThis, 'setInterval').mockImplementation(callback => { poll = callback as () => void; return 0 as never })
+    const old = new Promise<Response>(resolve => { finish = resolve })
+    const f = vi.fn().mockReturnValueOnce(old).mockResolvedValue({ ok: true, status: 200, json: async () => ({ decisions: [], observerDecisions: [] }) } as Response)
+    vi.stubGlobal('fetch', f)
+    try {
+      render(<DecisionList t={t} />)
+      await act(async () => { poll() })
+      expect(f).toHaveBeenCalledTimes(2)
+      await act(async () => { finish({ ok: status === 200, status, json: async () => ({ decisions: [card()] }) } as Response) })
+      expect(screen.queryByText('要不要升级？')).toBeNull()
+      expect(screen.queryByRole('alert')).toBeNull()
+    } finally { clock.mockRestore() }
+  })
   it('#821 retains the approver identity in a settled receipt', async () => {
     serve([card({ source: 'observer', observerResult: { generation: 'v-approver', role: 'approver', name: 'Named reviewer', at: '2026-11-30T01:00:00Z', state: 'applied', option: '升级', reason: 'fixture', canCorrect: false } })])
     render(<DecisionList t={t} />)
