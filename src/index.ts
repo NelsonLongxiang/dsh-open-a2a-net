@@ -60,7 +60,7 @@ import { resolveStageMount } from './stage-mount.ts'
 import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedBy, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
-import { SuperagentHost } from './superagent/host/index.ts'
+import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
@@ -159,6 +159,7 @@ import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
+import { registerTeamRolePrompt } from './superagent/host/team-role-prompt.ts'
 import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
 import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
@@ -1073,6 +1074,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Live top-level agents: the join surface's candidates and the cold-row
   // complement (apply scope — the direct-route wake below reads it too).
   const liveRoots = new Map<string, Agent>()
+  /** A live session's name as the team shows it: `name (id8)`, so two members of one name can be told apart; undefined when it is not live. */
+  const sessionLabel = (id: string): string | undefined => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : `${nodeMetadataOf(agent).name} (${id.replace(/^session-/, '').slice(0, 8)})` }
   /**
    * The agent preset a live session runs (the preset registry's inspection of its exact revision); undefined when the
    * session is not loaded or the host has no preset registry.
@@ -2294,7 +2297,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
-    home: join(home, 'a2a'), logger,
+    home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
@@ -2390,7 +2393,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // Design D11: the latest message in the session that is not host context, when a person typed it. `source` is set by
     // the host on arrival; a nudge the plugin itself sends through the same RPC is marked by its rpcId.
     personMessage: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
-    sessionName: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : `${nodeMetadataOf(agent).name} (${id.replace(/^session-/, '').slice(0, 8)})` },
+    sessionName: sessionLabel,
     sessionLoaded: id => sessionNodes.has(id),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).
@@ -2513,6 +2516,27 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
     registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
+    // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
+    if (config.superagentTeamRoleInPrompt === true) {
+      registerTeamRolePrompt(ctx.systemPrompt, {
+        enabled: () => config.superagentTeamRoleInPrompt === true,
+        teamOfSession: id => {
+          const team = superagentTeams!.ofSession(id)
+          if (team === undefined) return undefined
+          const teamKey = superagentTeams!.idOf(team) ?? ''
+          return {
+            teamKey: teamKey === '' ? 'primary' : teamKey,
+            roleOf: sessionId => team.roleOf(sessionId),
+            displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
+            settings: team.settings,
+            revisions: team.ruleChanges.view().revisions,
+            remoteWorkers: workerRemotes(team.settings),
+            children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
+          }
+        },
+        warn: message => logger.warn(message),
+      })
+    }
     // superagent-builder BS1 / #968 I1–I3: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
     const builderSessionNameOf = (id: string): string => { const agent = sessionNodes.get(id) ?? liveRoots.get(id); return agent === undefined ? id : nodeMetadataOf(agent).name }
