@@ -1232,9 +1232,11 @@ export class SuperagentHost {
   /**
    * #1051: reconcile open tickets whose persisted latest assignment is `running` yet has no active or parked binding in
    * `executor.json` after a host restart.
-   * - When the prior holder (`ticketMembers` / `lastMembers`) is still an eligible member of the pool, rebind it (as
-   *   `parked` if idle/settled between turns so its next report/ack succeeds, or as `active` and feed upstream's
-   *   `assignmentInterrupted` if mid-turn).
+   * - When the prior holder (`ticketMembers` / `lastMembers`) is still an eligible member of the pool, rebind it using
+   *   the exact same `settled` predicate as upstream `Assignments.interrupted` (`report.state` in
+   *   `waiting|ready|blocked|failed` with no delivery at or after `report.at`): settled assignments rebind as `parked`
+   *   so their next report/ack succeeds; unsettled assignments rebind as `active` and feed upstream's
+   *   `assignmentInterrupted` so restart recovery matches the kept-binding path.
    * - Otherwise (holder unknown, left the team, or excluded), record `deliveryFailed` and a host note so `ticketStage`
    *   and `retry` immediately reflect that the assignment has no live holder and can be retried.
    */
@@ -1249,10 +1251,8 @@ export class SuperagentHost {
       const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
       if (eligible) {
         const report = latest.report
-        const busySinceReport = !!latest.deliveredAt && !!report && latest.deliveredAt >= report.at
-        const busySinceIdle = !!latest.deliveredAt && !!latest.idleAt && latest.deliveredAt > latest.idleAt
-        const settled = (latest.idleAt !== undefined && !busySinceIdle)
-          || (!!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busySinceReport)
+        const busy = !!latest.deliveredAt && !!report && latest.deliveredAt >= report.at
+        const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
         if (settled) {
           this.executor.rebindRunning(ticket, latest, candidate, 'parked')
           this.d.logger.info('superagent: #1051 rebound orphaned parked running assignment %s of %s to %s', latest.id, ticket.id, candidate)

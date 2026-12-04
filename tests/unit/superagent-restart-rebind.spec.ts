@@ -35,8 +35,9 @@ async function boot(options: { members?: () => string[] } = {}) {
     return { ticket, trigger: asked.triggerId }
   }
   const idle = async (host: typeof h) => { host.memberIdle('session-m'); await vi.waitFor(() => { expect(host.executor.bindingOf('session-m')).toBeUndefined() }) }
-  const restart = async (host: typeof h) => { await host.stop(); const next = new SuperagentHost(deps as never); next.start(); return next }
-  return { h, home, sent, accept, idle, restart }
+  const startFresh = () => { const next = new SuperagentHost(deps as never); next.start(); return next }
+  const restart = async (host: typeof h) => { await host.stop(); return startFresh() }
+  return { h, home, sent, accept, idle, startFresh, restart }
 }
 
 describe('#1051 a member that was idle between turns, before and after a host restart', () => {
@@ -131,6 +132,7 @@ describe('#1051 a member that was idle between turns, before and after a host re
   it('rebinds and restarts an orphaned mid-turn running assignment on its known eligible member after restart', async () => {
     const m = await boot()
     const { ticket } = await m.accept('回合中途丢失绑定')
+    const oldAssignmentId = m.h.store.tickets.get(ticket)!.assignments[0]!.id
     await m.h.stop()
 
     // Simulate crash mid-turn (no idleAt yet) with bindings lost from executor.json but lastMembers intact.
@@ -141,15 +143,105 @@ describe('#1051 a member that was idle between turns, before and after a host re
     writeFileSync(execPath, JSON.stringify(raw))
 
     const beforeAssigns = m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length
-    const h2 = await m.restart(m.h)
+    // Start synchronously (before launch microtask runs) so we also verify dropBinding immediately persisted the removal.
+    const h2 = m.startFresh()
+    const persistedAfterStart = JSON.parse(readFileSync(execPath, 'utf8')) as {
+      bindings?: Array<{ assignmentId?: string }>
+      parked?: Array<{ assignmentId?: string }>
+    }
+    expect([...(persistedAfterStart.bindings ?? []), ...(persistedAfterStart.parked ?? [])].map(b => b.assignmentId)).not.toContain(oldAssignmentId)
+
     await vi.waitFor(() => {
       expect(m.sent.filter(([id, text]) => id === 'session-m' && text.startsWith('[superagent assignment]')).length).toBeGreaterThan(beforeAssigns)
+      expect(h2.store.tickets.get(ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
     })
     const recovered = h2.store.tickets.get(ticket)!
     expect(recovered.assignments).toHaveLength(2)
     expect(recovered.assignments[0]!.state).toBe('ended')
     expect(recovered.assignments[1]!.state).toBe('running')
     expect(h2.report('session-m', { state: 'ready', summary: 'finished after restart recovery' }, ticket)).toMatchObject({ ok: true, ticketId: ticket })
+    await h2.stop()
+  })
+
+  it('matches upstream interrupted() when a host note was delivered after idle and binding was lost before restart', async () => {
+    // Compare two identical persisted states after idle + post-idle host note delivery:
+    // (1) control keeps executor bindings and runs upstream executor.recover() -> interrupted()
+    // (2) orphaned drops bindings/parked from executor.json and runs reconcileOrphanedRunningAssignments()
+    const setupAfterIdleDelivery = async () => {
+      const m = await boot()
+      const { ticket } = await m.accept('停泊后追加宿主备注')
+      await m.idle(m.h)
+      await new Promise(resolve => setTimeout(resolve, 15))
+      const beforeNotes = m.sent.filter(([id, text]) => id === 'session-m' && text.includes('post-idle host follow-up')).length
+      m.h.engine.note(ticket, 'post-idle host follow-up')
+      await vi.waitFor(() => {
+        expect(m.sent.filter(([id, text]) => id === 'session-m' && text.includes('post-idle host follow-up')).length).toBe(beforeNotes + 1)
+        const a = m.h.store.tickets.get(ticket)!.assignments.at(-1)!
+        expect(a.deliveredAt).toBeDefined()
+        expect(a.report).toBeDefined()
+        expect(a.deliveredAt! >= a.report!.at).toBe(true)
+      })
+      const pre = m.h.store.tickets.get(ticket)!.assignments.at(-1)!
+      expect(pre.idleAt).toBeDefined()
+      expect(pre.report?.state).toBe('waiting')
+      expect(pre.deliveredAt! >= pre.report!.at).toBe(true)
+      await m.h.stop()
+      return { m, ticket, oldAssignmentId: pre.id }
+    }
+
+    // Control path: bindings preserved -> upstream recover() calls interrupted() -> ends old assignment and restarts.
+    const control = await setupAfterIdleDelivery()
+    const hControl = control.m.startFresh()
+    expect(hControl.store.tickets.get(control.ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'pending'])
+    await vi.waitFor(() => {
+      expect(hControl.store.tickets.get(control.ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+    })
+
+    // Orphaned path: bindings/parked lost -> must match control (end old assignment + restart, never mis-park).
+    const orphan = await setupAfterIdleDelivery()
+    const execPath = join(orphan.m.home, 'superagent', 'executor.json')
+    const raw = JSON.parse(readFileSync(execPath, 'utf8')) as Record<string, unknown>
+    raw.bindings = []
+    raw.parked = []
+    writeFileSync(execPath, JSON.stringify(raw))
+
+    const hOrphan = orphan.m.startFresh()
+    expect(hOrphan.store.tickets.get(orphan.ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'pending'])
+    // Verify dropBinding immediately persisted removal of the ended assignment before launch microtask runs.
+    const persisted = JSON.parse(readFileSync(execPath, 'utf8')) as {
+      bindings?: Array<{ assignmentId?: string }>
+      parked?: Array<{ assignmentId?: string }>
+    }
+    expect([...(persisted.bindings ?? []), ...(persisted.parked ?? [])].map(b => b.assignmentId)).not.toContain(orphan.oldAssignmentId)
+
+    await vi.waitFor(() => {
+      expect(hOrphan.store.tickets.get(orphan.ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+    })
+    expect(hOrphan.report('session-m', { state: 'ready', summary: 'recovered after post-idle delivery' }, orphan.ticket)).toMatchObject({ ok: true, ticketId: orphan.ticket })
+
+    await hControl.stop()
+    await hOrphan.stop()
+  })
+
+  it('restarts (does not park) an orphaned assignment that recorded idleAt without a settled report', async () => {
+    const m = await boot()
+    const { ticket } = await m.accept('仅记录 idleAt 无终结报告')
+    const running = m.h.store.tickets.get(ticket)!.assignments[0]!
+    // Simulate a non-quiet turn end (e.g. background shell job still running): idleAt set, no settled report.
+    m.h.engine.turnEnded(ticket, running.id)
+    await m.h.stop()
+
+    const execPath = join(m.home, 'superagent', 'executor.json')
+    const raw = JSON.parse(readFileSync(execPath, 'utf8')) as Record<string, unknown>
+    raw.bindings = []
+    raw.parked = []
+    writeFileSync(execPath, JSON.stringify(raw))
+
+    const h2 = m.startFresh()
+    expect(h2.store.tickets.get(ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'pending'])
+    await vi.waitFor(() => {
+      expect(h2.store.tickets.get(ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+    })
     await h2.stop()
   })
 
@@ -216,5 +308,30 @@ describe('#1051 a member that was idle between turns, before and after a host re
     // Once session-n holds the new running assignment, retryTicket refuses again (healthy running ticket).
     expect(() => h2.retryTicket(ticket)).toThrow(/notRetryable|Only an open ticket can be retried/)
     await h2.stop()
+  })
+
+  it('persists executor.json immediately when dropBinding removes an active or parked binding', async () => {
+    const m = await boot()
+    const { ticket } = await m.accept('验证 dropBinding 立即落盘')
+    await m.idle(m.h)
+    const assignmentId = m.h.store.tickets.get(ticket)!.assignments[0]!.id
+    const execPath = join(m.home, 'superagent', 'executor.json')
+
+    // Confirm the parked binding is persisted on disk before dropBinding.
+    const before = JSON.parse(readFileSync(execPath, 'utf8')) as {
+      bindings?: Array<{ assignmentId?: string }>
+      parked?: Array<{ assignmentId?: string }>
+    }
+    expect([...(before.bindings ?? []), ...(before.parked ?? [])].map(b => b.assignmentId)).toContain(assignmentId)
+
+    // Calling dropBinding removes the binding in memory and immediately persists executor.json.
+    m.h.executor.dropBinding(assignmentId)
+    expect(m.h.executor.list().map(b => b.assignmentId)).not.toContain(assignmentId)
+    const after = JSON.parse(readFileSync(execPath, 'utf8')) as {
+      bindings?: Array<{ assignmentId?: string }>
+      parked?: Array<{ assignmentId?: string }>
+    }
+    expect([...(after.bindings ?? []), ...(after.parked ?? [])].map(b => b.assignmentId)).not.toContain(assignmentId)
+    await m.h.stop()
   })
 })
