@@ -21,7 +21,7 @@
 `881fd3f5` 之后新增的 2 个工具定义：
 1. `a2a_team_message`（`src/superagent/host/tools.ts:698`，167 字符）：团队成员间同伴通道工具，已列入 `TEAM_TOOLS`，仅当宿主 `peerMessageOf` 放行时可用。
 2. `superagent_net_doctor`（`src/superagent/host/builder-tools.ts:190`，415 字符）：`#838 A` 组队顾问只读网络诊断工具，已加入 `BUILDER_TOOLS`。
-   - **现状边界发现**：`ade3e1b9` 的 `src/superagent/host/role-tools.ts:137` 中 `TEAM_TOOLS` 尚未包含 `superagent_net_doctor`，导致 `memberBoundary()` 外层策略对其放行（成员/观察者的外层允许集比显式数组多出它），实际调用靠 `builder-tools.ts:196` 内层 `isBuilder` 拒绝（`not-builder`）。实施单入口时须将其纳入 `TEAM_TOOLS` / builder 专属能力策略，避免非 builder 角色的 `help` 露出该动作。
+   - **现状边界发现**：`ade3e1b9` 的 `src/superagent/host/role-tools.ts:137` 中 `TEAM_TOOLS` 尚未包含 `superagent_net_doctor`，导致两处外层可见面一并放行它：（1）`memberBoundary()` 对成员/观察者放行（外层允许集比显式数组多出它）；（2）`RoleTools.sync` 对无角色的**非团队普通会话**走 `hideTeamTools`（`role-tools.ts:345`，仅隐藏 `TEAM_TOOLS`），因此普通会话同样可见它。两处实际调用均靠 `builder-tools.ts:196` 内层 `isBuilder` 拒绝（`not-builder`）。将其补入 `TEAM_TOOLS` 可同时把成员/观察者与普通会话的外层可见面一并收走，并避免非 builder 角色的 `help` 露出该动作。
 
 ### 1.2 现状按角色分组（`ade3e1b9` 实测）
 
@@ -36,7 +36,7 @@
 | 成员（`member`） | T6 边界 denylist | 37 | 11 / 4,488 | 19 / 9,485 | `a2a_teams`、`a2a_status`、`a2a_tasks`、`a2a_probe`、`a2a_file_grants`、`a2a_file_revoke`、`a2a_task_read`、`superagent_net_doctor`（内层拒） |
 | 观察者（`observer`） | T6 边界 denylist | 42 | 16 / 7,873 | 24 / 12,870 | 同成员（8 项） |
 | 组队顾问（`builder`） | 显式 allowlist | 29 | 12 / 7,529 | 12 / 7,529 | 无 |
-| 非团队普通会话 | 非 `TEAM_TOOLS` 开放 | — | — | 13（`self`/`network`/`file` 全量，不含团队与 builder 动作） | 另含条件注册的 `node_update_self`（不计入 48 项） |
+| 非团队普通会话 | `hideTeamTools`（仅隐藏 `TEAM_TOOLS`，`role-tools.ts:345`） | — | — | 14 / 8,183（13 项 `self`/`network`/`file` 全量 7,768 字符 + `superagent_net_doctor` 415 字符，内层 `not-builder` 拒） | `superagent_net_doctor`（未入 `TEAM_TOOLS`，内层拒）；另含条件注册的 `node_update_self`（不计入 48 项） |
 
 各角色按能力域分组现状：
 - **路由员（14）**：`self`（`a2a_whoami`）、`team`（`superagent_split`/`route`/`read`/`reply`/`note`/`status`/`request`/`assign`/`rules_propose`/`rules_apply`/`decision_propose`）、`outbound`（`a2a_outbound_request`）、`tool`（`a2a_tool_request`）。
@@ -193,7 +193,14 @@
 
 ### 4.2 确定性可见工具总数投影（`RoleTools.sync` 内存夹具）
 
-在固定内存注册夹具（48 项本插件定义 + 15 work + 7 self-reflection + 5 ygl + 4 现代 schedule 工具；无额外外部插件、grants/blocks；`run_code` 传输层不计入原生工具表）上执行真实 `RoleTools.sync` 所得可见总数（`C_r` 为未变的非 A2A 工具数，真实节点总数为 `C_r + A_r`，全部收敛后目标为 `C_r + 1`）：
+在固定内存注册夹具（共 79 项 = 附录 A 的 48 项本插件定义 + 以下 31 项非 A2A 夹具工具；无额外外部插件、grants/blocks；`run_code` 传输层不计入原生工具表）上执行真实 `RoleTools.sync` 所得可见总数（`C_r` 为未变的非 A2A 工具数，真实节点总数为 `C_r + A_r`，全部收敛后目标为 `C_r + 1`）：
+
+- **31 项非 A2A 夹具精确清单**（均取自 `src/superagent/host/role-tools.ts` 常量，可直接独立复核 `C_r`）：
+  - **15 项 work**（`MEMBER_WORK_TOOLS`）：`read`、`write`、`edit`、`read_image`、`glob`、`grep`、`bash`、`pwsh`、`job_output`、`job_list`、`job_kill`、`web_search`、`web_fetch`、`skill`、`todo_write`；
+  - **7 项 self-reflection**（`SELF_REFLECT_TOOLS`）：`lesson_write`、`lesson_none`、`lesson_keep`、`lesson_timeline`、`lesson_type_propose`、`selfcheck_write`、`selfcheck_conclude`；
+  - **5 项 ygl**（`YGL_WORK_TOOLS`）：`mcp__ygl__read`、`mcp__ygl__trees`、`mcp__ygl__write`、`mcp__ygl__verify`、`mcp__ygl__doctor`；
+  - **4 项现代 schedule**（DSH 0.2.2 世代）：`schedule_create`、`schedule_edit`、`schedule_list`、`schedule_view`。
+  - 对应 `C_r` 分解：`router` = 4 schedule + 7 self-reflection + 2 `YGL_READ_TOOLS` + 4 `ROUTER_READ_TOOLS` = **17**；`builder` = 4 schedule + 7 self-reflection + 4 `read/glob/grep/skill` = **15**；`member` 与 `observer`（T6 denylist）保留全部 31 项 = **31**。
 
 | 角色 | `C_r`（非 A2A） | 基线完整总数 | 两试点兼容期 | 两试点去旧后 | 全部收敛后（`C_r + 1`） |
 |---|---:|---:|---:|---:|---:|
@@ -211,11 +218,11 @@
 | 观察者 | 42 | 43 | 37 | 27 |
 | 组队顾问 | 29 | 30 | 27 | 18 |
 
-> 另注：若在实施 S0 时同步将 `superagent_net_doctor` 补入 `TEAM_TOOLS`，成员与观察者的基线本插件外层允许数将各自 `-1`（成员 19→18、观察者 24→23，完整总数 50→49、55→54），全部收敛后仍同为 `C_r + 1`（32）。
+> 另注：若在实施 S0 时同步将 `superagent_net_doctor` 补入 `TEAM_TOOLS`，成员、观察者与非团队普通会话的基线本插件外层允许数将各自 `-1`（成员 19→18、观察者 24→23、普通会话 14→13 / 8,183→7,768 字符；上述夹具下完整总数分别为成员 50→49、观察者 55→54、普通会话 45→44），全部收敛后四角色仍同为 `C_r + 1`（18 / 32 / 32 / 16）。
 
 ### 4.3 合入实现前的 6 条机械验收判据
 
-1. **同快照双面计量**：固定同一宿主/预设/插件/标志/角色/grant/block 快照，导出实际 `tools/list` 与 `run_code` 注入 SDK；分别报告总工具数、本插件归属数（不得仅按 `a2a_` 前缀计数）、顶层 `description` 字符数、全部参数 schema + SDK 声明的 UTF-8 总字节数。
+1. **同快照双面计量（按实施当时 HEAD 重测）**：本文数字钉在 `ade3e1b9`，若有在途 PR 修改工具顶层 `description` 或新增工具，实施 PR 合入前必须以同一 AST 测量与 `RoleTools.sync` 快照脚本在**当时 HEAD** 重新采集基线与增量作为验收准绳；固定同一宿主/预设/插件/标志/角色/grant/block 快照，导出实际 `tools/list` 与 `run_code` 注入 SDK，分别报告总工具数、本插件归属数（不得仅按 `a2a_` 前缀计数）、顶层 `description` 字符数、全部参数 schema + SDK 声明的 UTF-8 总字节数。
 2. **载荷硬预算**：根入口 `description ≤ 160` 字符、紧凑 JSON 定义 `≤ 700` bytes；两试点长说明合计至少下降 **80%**（投影 84.4%–88.7%），且含参数 schema 在内的初始总 payload 严格低于基线（禁止把长文挪进参数 `description` 或 `_meta` 逃避计数）。
 3. **数量上限与非 A2A 不变性**：兼容期本插件工具数上限为 `原定义数 + 1`（不得每域加入口）；全部退役后四角色各 1 个入口、总可见数收敛至 `C_r + 1`，非 A2A 工具集合逐项不变。
 4. **权限与等价测试**：每个允许的 canonical 能力具备新旧入口合法参数/输出等价正向断言；去旧前后各角色授权集合逐项相等，新增能力须另案审批。
@@ -231,7 +238,7 @@
 - **待属主拍板**：
   1. 确认采用「单入口 `a2a`（`a2a-tools/1`）+ 独立 canonical 能力策略 + `blueprint → ticket` 首批试点 + 至少一版完整兼容」路线；
   2. 指定首个实现版本 `R` 与旧名退役发布窗口 `R+1` 的排空判据；
-  3. 确认是否在 S0 同步把 `superagent_net_doctor` 补入 `TEAM_TOOLS`（收紧外层 `memberBoundary` 与内层 `isBuilder` 对齐）。
+  3. 确认是否在 S0 同步把 `superagent_net_doctor` 补入 `TEAM_TOOLS`（同步收走成员/观察者的 `memberBoundary` 外层放行**以及**非团队普通会话的 `hideTeamTools` 外层可见面，与内层 `isBuilder` 完全对齐）。
 
 ---
 
@@ -286,7 +293,7 @@
 | `superagent_blueprint_withdraw` | `blueprint/withdraw` | 69 | 69 | `src/superagent/host/builder-tools.ts:244` | builder |
 | `superagent_org_read` | `builder/inventory` | 426 | 428 | `src/superagent/host/builder-tools.ts:168` | builder |
 | `superagent_rule_templates` | `builder/rule-templates` | 249 | 253 | `src/superagent/host/builder-tools.ts:176` | builder |
-| `superagent_net_doctor` | `builder/net-doctor` | 415 | 419 | `src/superagent/host/builder-tools.ts:190` | builder（待补入 `TEAM_TOOLS`） |
+| `superagent_net_doctor` | `builder/net-doctor` | 415 | 419 | `src/superagent/host/builder-tools.ts:190` | builder（未入 `TEAM_TOOLS`，当前外层对 member/observer/普通会话可见但内层拒；待补入 `TEAM_TOOLS`） |
 | `superagent_issue_propose` | `builder/issue-propose` | 267 | 267 | `src/superagent/host/builder-tools.ts:289` | builder |
 | `superagent_issue_file` | `builder/issue-file` | 194 | 194 | `src/superagent/host/builder-tools.ts:313` | builder |
 
