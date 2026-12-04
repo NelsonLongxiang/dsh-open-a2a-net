@@ -132,14 +132,6 @@ export interface Config {
    */
   readonly originClaimByPeer: Record<string, string>
   /**
-   * gh#8 (N9) escape hatch: when true, team-name resolution also considers
-   * the referral-learned peer tail (the legacy whole-store basis) instead
-   * of the seeded/delegate subset only. Default false — a team name binds
-   * to hosts the operator linked; fleets relying on referral discovery for
-   * routing migrate by adding explicit seeds, then leave this off.
-   */
-  readonly referralTeamResolution: boolean
-  /**
    * Harness home slice for the node keypair and peer store; `''` (the
    * default) uses the process DSH home. The Ed25519 key lives at
    * `<home>/a2a/node-key.pem` and is generated on first announce; a
@@ -379,14 +371,6 @@ export const Config: s<Config> = s.object({
    * set for the lifetime of the config that named them.
    */
   referralLearning: s.boolean().default(true),
-
-  /**
-   * gh#8 (N9): team-name resolution rides the operator-established peer
-   * basis (config seeds + delegates) only; the referral-learned tail's
-   * self-published card claims do not bind team names. Set true to restore
-   * the legacy whole-store basis (fleet migration window).
-   */
-  referralTeamResolution: s.boolean().default(false),
 
   /**
    * #19 D2 (ruling final, owner-level knob): how much of a session team's
