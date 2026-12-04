@@ -54,7 +54,8 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   // #902 S1: the observer's card line names the basis, the card kinds and a2a_card_queue; S2 adds a2a_card_draft.
   // Owner 2026-11-25 (forward personas): each rule now leads with the action or allowed path, keeping its force; router, member and observer gain one wrap-up line.
   // Owner 2026-11-26 (fewer steps): router and observer gain a 「Fewer steps」 block (one matter one card, one named lead, read-before-change, no acknowledgement-only messages).
-  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: 'a0f345bf20cddd113de9124423f3defe754d74751830c6ab57564e4fa0e10b85' }
+  // Owner 2026-12-02 (#1012): the observer adds the full final delivery number as a knowledge tag; scores stay in the ledger.
+  const originalPrefixes = { member: '56985b61d5f68398c14a8121d85e8ff123abd237c6327a3c52babcebcd9a8624', observer: '3099de6063582506a44d23170555fcea0c89f1e579f3bd23ded31eb59702b7c2' }
   for (const [role, sha] of Object.entries(originalPrefixes)) {
     const original = readFileSync(new URL('src/superagent/prompts/' + role + '.md', root), 'utf8')
     expect(digest(original)).toBe(sha)
@@ -68,8 +69,10 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   // #83 (owner-approved minimal fix) added one sentence to the builder's persona: a loaded skill is guidance to read and
   // grants no tool. Pin the new text as #791 did.
   expect(builder).toContain('A skill is guidance you read: it gives you no tool')
-  // Owner 2026-11-25 (forward personas): the builder's rules lead with the allowed path; the pinned clauses above are unchanged.
-  expect(digest(builder)).toBe('5ac7ace8c82506d373d1576312b5fc7a1d9156677469f347e23990f9866dd2a6')
+  // #903 S2 (owner ruling 2026-11-25): builder treats host-marked owner-delegate messages as authorised drafting requests, never consent.
+  expect(builder).toContain('host source owner-delegate')
+  expect(builder).toContain('never call superagent_blueprint_apply or superagent_issue_file from it')
+  expect(digest(builder)).toBe('23ea9ec0505642cd6f8682b45218fed87d2d79b6147bef0a1b7ca1f6166d9118')
 })
 
 it('adds office rules to the member persona without changing its tool composition', () => {

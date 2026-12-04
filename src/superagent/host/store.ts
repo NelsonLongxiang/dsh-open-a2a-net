@@ -6,7 +6,7 @@
  * Outbox's queued messages live in the same document, so a decision and the reply it queued commit together.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/store
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { ReplyRetry } from './reply-backoff.ts'
 import { dirname } from 'node:path'
@@ -42,6 +42,15 @@ export class JsonRepositories implements Repositories {
   /** @param path - the JSON document; '' keeps the store in memory (tests). */
   constructor(private readonly path: string) {
     this.loadError = this.load()
+  }
+
+  /** Measure the committed history file using metadata only. Missing files have no persisted bytes. */
+  historyFileBytes(): number {
+    if (this.path === '') return 0
+    const stat = lstatSync(this.path, { throwIfNoEntry: false })
+    if (stat === undefined) return 0
+    if (!stat.isFile()) throw new Error('team history path is not a regular file')
+    return stat.size
   }
 
   private maps(): Map<string, unknown>[] {
@@ -123,6 +132,12 @@ export class JsonRepositories implements Repositories {
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
     open: (): Ticket[] => this.tickets.list().filter(ticket => !ticket.ended),
     active: (): Ticket[] => this.tickets.list().filter(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Read-only count without cloning every stored ticket payload. */
+    countWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): number => {
+      let count = 0
+      for (const ticket of this.ticketRows.values()) if (predicate(ticket)) count += 1
+      return count
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),
