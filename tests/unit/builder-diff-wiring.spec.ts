@@ -11,7 +11,8 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { CanvasStore } from '../../src/canvas-store.ts'
 import { SuperagentTeams } from '../../src/superagent/host/teams.ts'
 import { registerBuilderTools, type InventoryInput } from '../../src/superagent/host/builder-tools.ts'
-import { builderDiffWiring } from '../../src/superagent/host/builder-diff-state.ts'
+import { builderDiffWiring, hostDiffWiring } from '../../src/superagent/host/builder-diff-state.ts'
+import { JoinedSessions } from '../../src/joined-store.ts'
 import { buildBlueprintView } from '../../src/superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../../src/superagent/host/staffing.ts'
 
@@ -32,17 +33,18 @@ function host() {
     profiles: { [M1]: { role: '写文档', rules: [{ name: 'own-repo', text: '只接 acme/docs', enabled: true }] } },
   }, yes)
   expect(saved).toMatchObject({ ok: true })
-  const joined = new Set([R, M1, M2, JOINED_FREE])
+  // JOINED_FREE is remembered as joined but is not loaded now; FREE is loaded and not joined.
+  const joined = new JoinedSessions('')
+  for (const id of [R, M1, M2, JOINED_FREE]) joined.add(id)
+  const live = [FREE, R, M1, M2]
   const titles: Record<string, { title?: string; pinned: boolean }> = { [FREE]: { title: '旧标题', pinned: true } }
-  const wiring = builderDiffWiring({
-    teamOf: id => teams.get(id),
-    teamCanvasNames: () => teams.all().map(t => t.settings.canvas).filter((c): c is string => c !== undefined),
-    canvasNames: () => canvas.list(),
-    canvasMembers: name => canvas.membersOf(name),
-    sessionIds: () => [FREE, ...joined],
-    joined: id => joined.has(id),
+  const wiring = hostDiffWiring({
+    teams,
+    canvases: canvas,
+    liveSessionIds: () => live,
+    joined,
     titleOf: id => titles[id] ?? { pinned: false },
-    seatNameOf: id => id === FREE ? '旧席名' : undefined,
+    seatNames: () => ({ [FREE]: '旧席名' }),
     nameOf: id => id === M2 ? '审批席' : id,
   })
   return { teams, canvas, wiring, joined }
@@ -88,6 +90,28 @@ describe('the builder\'s diff reads the host\'s real state (#968 I2, #1040 revie
     expect(text).toContain('现在：未入网')
     expect(text).toContain('现在：「旧标题」（已固定）')
     expect(text).toContain('现在：「旧席名」')
+  })
+
+  it('a session that is joined but not loaded reads as joined; a member rule is read by its seat id as well as its session', async () => {
+    const h = host()
+    const propose = proposeTool(h)
+    const seat = h.teams.primary.named.seatIdOf(M1)
+    expect(seat, 'the saved team gives its member a seat').toBeDefined()
+    const text = (await propose([
+      { op: 'session.join', params: { session: JOINED_FREE } },
+      { op: 'team.rules.set', params: { team: 'primary', scope: `member:${seat!}`, value: [{ name: 'own-repo', text: '接全部仓库' }] } },
+    ])).join('\n')
+    expect(text).toContain('现在：已入网')
+    expect(text).toContain('现在：「own-repo」只接 acme/docs')
+  })
+
+  it('an unset A2A source reads as false, not as an empty object', () => {
+    const wiring = builderDiffWiring({
+      teamOf: () => ({ settings: { canvas: 'x', rules: [], dispatch: '', sources: {}, members: [], profiles: {} }, named: { seatIdOf: () => undefined } }),
+      teamCanvasNames: () => [], canvasNames: () => [], canvasMembers: () => [], sessionIds: () => [], joined: () => false,
+      titleOf: () => ({ pinned: false }), seatNameOf: () => undefined, nameOf: id => id,
+    })
+    expect(wiring.teamRules('t')!.settings!.sources).toEqual({ a2a: false })
   })
 
   it('the owner\'s blueprint page is built from the same wiring and shows the same current values', () => {

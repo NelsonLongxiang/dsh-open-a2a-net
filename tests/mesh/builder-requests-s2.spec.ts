@@ -186,6 +186,8 @@ async function bootBuilderFixture() {
     baseUrl,
     builder,
     member,
+    // A loaded session that has not joined (#1040 review: the host's current state behind the diff).
+    addAgent: (id: string, name: string) => { const agent = makeAgent(id, name); agents.map.set(id, agent); ctx.emit('agent/created', { agent: agent as unknown as Agent }); return agent },
     api,
     tool,
     runCli,
@@ -197,6 +199,32 @@ async function bootBuilderFixture() {
     },
   }
 }
+
+describe('#968 I2 (#1040 review): the host feeds its current state to the builder\'s diff and the owner\'s blueprint page', () => {
+  it('the same blueprint reads \u73b0\u5728 lines from the host\'s real joined and loaded sessions, in the tool and on the page', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const FREE = 'session-f0000000ffff0001'
+      f.addAgent(FREE, 'Loaded but not joined')
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, {
+        summary: 'join a loaded session',
+        ops: [{ op: 'session.join', params: { session: FREE } }, { op: 'session.join', params: { session: MEMBER_ID } }],
+      })
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      const toolDiff = String(proposed.diff)
+      // Only a diff given the host's state has these lines; without it each op is its head alone.
+      expect(toolDiff).toContain('\u73b0\u5728\uff1a\u672a\u5165\u7f51')
+      expect(toolDiff).toContain('\u73b0\u5728\uff1a\u5df2\u5165\u7f51')
+      const page = await f.api('GET', `/__dsh_a2a/superagent/builder?view=blueprint&id=${String(proposed.id)}`)
+      expect(page.status).toBe(200)
+      const pageDiff = ((await page.json()) as { blueprint: { diff: string[] } }).blueprint.diff.join('\n')
+      expect(pageDiff).toContain('\u73b0\u5728\uff1a\u672a\u5165\u7f51')
+      expect(pageDiff).toContain('\u73b0\u5728\uff1a\u5df2\u5165\u7f51')
+    } finally {
+      await f.dispose()
+    }
+  })
+})
 
 describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent boundary', () => {
   it('delivers owner-delegate requests for drafting, refuses _apply under TB4 even after an earlier owner message, and serves thread + CLI', async () => {

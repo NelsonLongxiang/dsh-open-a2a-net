@@ -87,3 +87,31 @@ export function builderDiffWiring(d: BuilderDiffWiringDeps): BuilderDiffWiring {
   }
   return { teamRules, diffContext }
 }
+
+/** What the host holds, as the diff reads it: the same objects the host keeps (teams, canvases, live and joined sessions). */
+export interface HostDiffSources {
+  readonly teams: { readonly get: (id: string) => DiffTeamSource | undefined; readonly all: () => ReadonlyArray<{ readonly settings: { readonly canvas?: string } }> }
+  readonly canvases: { readonly list: () => readonly string[]; readonly membersOf: (canvas: string) => readonly string[] }
+  /** The sessions loaded on this host now. */
+  readonly liveSessionIds: () => Iterable<string>
+  /** The sessions whose join intent the host remembers (loaded or not). */
+  readonly joined: { readonly list: () => readonly string[]; readonly has: (id: string) => boolean }
+  readonly titleOf: (session: string) => { readonly title?: string; readonly pinned: boolean }
+  readonly seatNames: () => Readonly<Record<string, string | undefined>>
+  readonly nameOf: (session: string) => string
+}
+
+/** The wiring the host hands to both consumers (#1040): a session is known when it is loaded or remembered as joined. */
+export function hostDiffWiring(s: HostDiffSources): BuilderDiffWiring {
+  return builderDiffWiring({
+    teamOf: id => s.teams.get(id),
+    teamCanvasNames: () => s.teams.all().map(team => team.settings.canvas).filter((c): c is string => c !== undefined),
+    canvasNames: () => s.canvases.list(),
+    canvasMembers: name => s.canvases.membersOf(name),
+    sessionIds: () => [...s.liveSessionIds(), ...s.joined.list()],
+    joined: id => s.joined.has(id),
+    titleOf: s.titleOf,
+    seatNameOf: id => s.seatNames()[id],
+    nameOf: s.nameOf,
+  })
+}
