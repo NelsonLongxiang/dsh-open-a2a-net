@@ -4,7 +4,9 @@ import { networkInterfaces } from 'node:os'
 import { selectLanIPv4 } from '../../src/lan-ip.ts'
 import { bootNode, ghostNode, craftCard, reservePort, runContext } from './harness.ts'
 
-const state = async (url: string): Promise<any> => { const r = await fetch(url + '/__dsh_a2a/state'); const text = await r.text(); expect(r.status, text || 'empty state response').toBe(200); return JSON.parse(text) }
+// #1044: multi-node mesh boot + probe can exceed default 5s test / 1s waitFor budgets under parallel load.
+const LAN_TEST_TIMEOUT_MS = 25_000
+const state = async (url: string): Promise<any> => { const r = await fetch(url + '/__dsh_a2a/state', { headers: { Connection: 'close' } }); const text = await r.text(); expect(r.status, text || 'empty state response').toBe(200); return JSON.parse(text) }
 describe('#311 state projection on real adapters and origin aliases', () => {
   it.each([undefined, 'http://explicit.example:13080'])('publishes ranked adapters and signs with override=%s', async (override) => {
     const interfaces = networkInterfaces()
@@ -29,7 +31,7 @@ describe('#311 state projection on real adapters and origin aliases', () => {
       } finally { await remote.dispose() }
       console.log('gh311 real-adapter state', JSON.stringify({ at: new Date().toISOString(), interfaces: Object.values(interfaces).flat().filter(r => r?.family === 'IPv4').map(r => r?.address), host: (await state(node.baseUrl)).host }))
     } finally { await node.dispose() }
-  })
+  }, LAN_TEST_TIMEOUT_MS)
   it('state peers[].link recognizes the configured audience origin', async () => {
     const pa = await reservePort()
     const alias = 'http://localhost:' + pa
@@ -42,8 +44,8 @@ describe('#311 state projection on real adapters and origin aliases', () => {
       await vi.waitFor(async () => {
         const s = await state(a.baseUrl)
         expect(s.peers.find((p: any) => p.url === b.baseUrl)).toMatchObject({ link: 'linked', verified: true })
-      })
+      }, { timeout: 10_000 })
       console.log('gh311 alias-state', JSON.stringify({ at: new Date().toISOString(), host: (await state(a.baseUrl)).host, peers: (await state(a.baseUrl)).peers.map((p: any) => ({url:p.url, link:p.link, verified:p.verified})) }))
     } finally { await a.dispose(); await b.close() }
-  })
+  }, LAN_TEST_TIMEOUT_MS)
 })
