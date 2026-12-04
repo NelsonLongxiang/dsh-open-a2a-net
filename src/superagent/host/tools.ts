@@ -314,7 +314,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (h === undefined) return { ...notRouter }
       const text = str(args.text)
       if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
-      try { const ticket = h.engine.note(String(args.ticket_id ?? ''), text); h.pass(); return { ok: true, ticket_id: ticket.id } } catch (error) { return refusal(h, error, { ticket: String(args.ticket_id ?? '') }) }
+      try { const ticket = h.noteAs(String(args.ticket_id ?? ''), text, 'router'); h.pass(); return { ok: true, ticket_id: ticket.id } } catch (error) { return refusal(h, error, { ticket: String(args.ticket_id ?? '') }) }
     },
   }))
 
@@ -338,7 +338,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       ticket_id: { type: 'string', required: true, description: 'The ticket this report is about: the id on its assignment card.' },
       state: { type: 'string', required: true, description: 'progress | waiting | ready | blocked | failed | dropped' },
       summary: { type: 'string', required: true, description: 'What changed, with evidence; links for results.' },
-      deliverable: { type: 'object', properties: { result: { type: 'string', required: true }, to: { type: 'string', required: true } }, additionalProperties: false, description: 'Only with ready: a usable final result handed to the owner/business recipient; {result: path or file number, to: recipient}. Omit on pickup/transfer/review/intermediate reports.' },
+      deliverable: { type: 'object', properties: { result: { type: 'string', required: true }, to: { type: 'string', required: true } }, additionalProperties: false, description: 'Only with ready: a usable final result handed to the owner/business recipient; {result: a link the recipient can open directly (GitHub, workbench page) or the result itself in brief — workspace-relative paths and file numbers cannot be opened by the owner, to: recipient}. Omit on pickup/transfer/review/intermediate reports.' },
       peer_channel: { type: 'object', additionalProperties: true, description: 'Request seven days of messaging to one teammate on this held ticket. Summary is the reason. Leave custom decision fields empty.' },
       question: { type: 'string', description: 'One concrete question for the ticket owner; empty to keep, "null" to clear. A question needs options and recommended.' },
       options: { type: 'array', items: { type: 'string' }, description: 'With a question: the 2 to 6 choices the owner decides between.' },

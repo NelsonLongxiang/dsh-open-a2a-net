@@ -4,7 +4,7 @@ Candidate implementation contract, not a deployment or verification receipt. Ven
 
 ## Identity and declaration
 
-A member reports ready with optional deliverable: {result, to} only for a usable final result handed to the owner or business recipient. Pickup, transfer and review reports omit it. A declaration on another state refuses before ticket changes. Remote reports retain the declaration through the signed serving-host path; that host owns the ledger.
+A member reports ready with optional deliverable: {result, to} only for a usable final result handed to the owner or business recipient. `result` is a link the recipient can open directly (GitHub, a workbench page) or the result itself in brief; workspace-relative paths and file numbers cannot be opened from the owner's card. Pickup, transfer and review reports omit it. A declaration on another state refuses before ticket changes. Remote reports retain the declaration through the signed serving-host path; that host owns the ledger.
 
 The stable deliverableId is the complete final ticket number. The display alias uses the canvas label (whitespace removed), a hyphen and the first eight characters. It is computed, never authoritative. Full numbers and unique current aliases are accepted for scoring; ambiguous prefixes refuse. Each team has a separate ledger.
 
