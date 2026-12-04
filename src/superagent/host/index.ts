@@ -52,6 +52,7 @@ import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKB
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
+import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
 import { searchTeam } from './search.ts'
 import { A2aReceipts, END_RECEIPT_GRACE_MS, END_RECEIPT_HORIZON_MS } from './receipts.ts'
@@ -236,6 +237,8 @@ export class SuperagentHost {
   private routerFailure: { at: string; error: string } | undefined
   /** The A2A executor (PR-C1): the owner's fixed member pool, one worker slot each. */
   readonly executor: MemberExecutor
+  /** #983 one exact-receiver delivery shared by report and subsequent dispatch. */
+  readonly ticketFileHost: TicketFileHost
   private readonly decisions: DecisionBook
   readonly deliverables: DeliverableBook
   /** The team's settings saves, for the team page's 设置 (each team keeps its own, with its state). */
@@ -277,6 +280,17 @@ export class SuperagentHost {
   constructor(private readonly d: SuperagentHostDeps) {
     const dir = this.stateDir = d.stateDir ?? join(d.home, 'superagent')
     this.peerChannels = new PeerChannelBook(join(dir, 'peer-channels.json'))
+    this.ticketFileHost = new TicketFileHost({
+      path: join(dir, 'ticket-files.json'), channel: d.ticketFileChannel, peers: this.peerChannels,
+      sync: () => this.syncPeerBindings(), on: () => !this.settingsValue.paused && this.store.loadError === undefined, team: () => this.peerTeam(), now: () => Date.parse(this.now()),
+      local: id => this.settings.members.includes(id) && this.roleOf(id) !== undefined && this.roleOf(id) !== 'router' && this.settings.serves?.members.includes(id) !== true && this.peerRemote(id) === undefined,
+      reporter: id => this.roleOf(id) === 'member',
+      resolve: value => this.resolvePeer(value), assignment: (member, ticket) => this.peerAssignment(member, ticket),
+      workspace: (id, ticket) => this.executor.workspaceFor(id, ticket), cwd: id => d.workspaceOf?.(id), repo: ticket => this.executor.repoOfTicket(ticket),
+      receipt: (ticket, assignment) => this.store.tickets.get(ticket)?.assignments.find(a => a.id === assignment)?.report,
+      report: (member, report, ticket, pull) => this.report(member, report, ticket, pull), assign: (ticket, member) => this.assignTicket(ticket, member),
+      notify: (member, text) => d.deliverToSession(member, text),
+    })
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
     this.store = new JsonRepositories(join(dir, 'state.json'))
@@ -293,7 +307,7 @@ export class SuperagentHost {
       held: ticketId => this.splitHeld(ticketId) || this.named.held(ticketId),
       repoOf: member => this.settingsValue.repos[member],
       excluded: ticketId => this.credentialExcluded(ticketId),
-      memberNotes: (member, ticket) => this.memberNotes(member, ticket),
+      memberNotes: (member, ticket) => [...this.memberNotes(member, ticket), ...this.ticketFileHost.files.assignmentLines(ticket.id, member)],
       deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine, noteAs: (ticketId, text, author) => { this.noteAs(ticketId, text, author) },
       paused: () => this.settingsValue.paused,
       ready: () => this.yglReady(),

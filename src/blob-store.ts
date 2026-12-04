@@ -72,6 +72,11 @@ export type StageResult =
   | { readonly ok: true; readonly sha256: string; readonly size: number; readonly name: string; readonly expiresAt: number }
   | { readonly ok: false; readonly code: 'bad-request' | 'too-large' | 'full'; readonly error: string }
 
+/** A conditional lease: rollback can remove only the exact fresh grant this call wrote. */
+export type BlobStageLease = Extract<StageResult, { ok: true }> & { readonly fresh: boolean; readonly rollback: () => boolean }
+/** Not an A2A address. Only the owning host's local ticket receiver may admit this audience. */
+export const LOCAL_TICKET_BLOB_PREFIX = 'local-ticket:'
+
 /** A file name that can only land inside the inbox: no path, no `..`, no control characters, bounded. */
 export function sanitizeBlobName(name: string): string {
   const base = (name.split(/[\\/]/).pop() ?? '')
@@ -194,6 +199,20 @@ export class BlobStore {
       : { sha256, size: bytes.byteLength, name, to: meta.to, by: meta.by, grantedAt: at, expiresAt, ...(meta.taskId !== undefined ? { taskId: meta.taskId } : {}) }
     this.commit([grant, ...this.grants.filter(g => !mine(g))])
     return { ok: true, sha256, size: bytes.byteLength, name, expiresAt }
+  }
+
+  /** Stage without renewing a prior live grant; a concurrent stage/fetch never gets rolled back by this lease. */
+  lease(bytes: Uint8Array, meta: { name: string; to: string; by: string; taskId?: string }): BlobStageLease | Extract<StageResult, { ok: false }> {
+    const sha = createHash('sha256').update(bytes).digest('hex')
+    const prior = this.grants.find(g => g.sha256 === sha && g.to === meta.to && g.by === meta.by && g.expiresAt > this.now())
+    if (prior !== undefined) {
+      if (this.read(prior) === undefined) return { ok: false, code: 'bad-request', error: 'the prior granted bytes are unavailable' }
+      return { ok: true, sha256: prior.sha256, size: prior.size, name: prior.name, expiresAt: prior.expiresAt, fresh: false, rollback: () => false }
+    }
+    const out = this.stage(bytes, meta)
+    if (!out.ok) return out
+    const written = this.grants.find(g => g.sha256 === out.sha256 && g.to === meta.to && g.by === meta.by)!
+    return { ...out, fresh: true, rollback: () => this.grants.includes(written) && this.revoke(out.sha256, meta.to, meta.by).ok }
   }
 
   /**

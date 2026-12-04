@@ -26,7 +26,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Config } from '../index.ts'
-import { BLOB_FILE_MAX, formatFileRef, type BlobGrant, type BlobStore } from '../blob-store.ts'
+import { LOCAL_TICKET_BLOB_PREFIX, BLOB_FILE_MAX, formatFileRef, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import type { CanvasStore } from '../canvas-store.ts'
 import { isRootOriginUrl } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
@@ -64,6 +64,7 @@ export interface FileFaceDeps {
  * `caller` is already proven by `signer`.
  */
 export function grantAdmits(to: string, caller: string, signer: string, zone: string, localCanvasMembers: (name: string) => readonly string[], cli = false): boolean {
+  if (to.startsWith(LOCAL_TICKET_BLOB_PREFIX)) return false // #983: internal local ticket grants never cross the HTTP face
   if (to === caller) return true
   if (cli) return false
   if (to === signer) return true
