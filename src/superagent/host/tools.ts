@@ -309,7 +309,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (h === undefined) return { ...notRouter }
       const text = str(args.text)
       if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
-      try { const ticket = h.engine.note(String(args.ticket_id ?? ''), text); h.pass(); return { ok: true, ticket_id: ticket.id } } catch (error) { return refusal(h, error, { ticket: String(args.ticket_id ?? '') }) }
+      try { const ticket = h.noteAs(String(args.ticket_id ?? ''), text, 'router'); h.pass(); return { ok: true, ticket_id: ticket.id } } catch (error) { return refusal(h, error, { ticket: String(args.ticket_id ?? '') }) }
     },
   }))
 
