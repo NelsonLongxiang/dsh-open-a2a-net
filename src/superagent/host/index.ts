@@ -1048,17 +1048,32 @@ export class SuperagentHost {
     return { tickets, ...(outcome !== undefined ? { outcome } : {}) }
   }
 
-  /** #888 D4: whether a ticket's open question is a card with an option that needs input (decided on the decision page). */
-  private questionNeedsInput(ticketId: string, question: string): boolean {
-    const card = this.decisions.get(ticketCardId(ticketId, question))
-    return card !== undefined && card.decided === undefined && needsInput(card)
+  /**
+   * #1013: single source of truth for whether an open ticket's current `attention` has a live, version-matching decision card.
+   * Shared by `questionNeedsInput`, `choicesOf`, `decisionCards` and `answer` so `user state`, `user decisions`, `user decide`
+   * and `user answer` never disagree about whether a card exists or requires input.
+   */
+  private openTicketCard(ticket: Ticket): StoredCard | undefined {
+    if (ticket.ended !== undefined || ticket.attention === undefined) return undefined
+    const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+    if (card === undefined || card.source !== 'ticket' || card.ticketId !== ticket.id) return undefined
+    if (card.decided !== undefined || card.ownerDecisionAttempt !== undefined) return undefined
+    const target = card.observerBinding?.target
+    if (target?.kind === 'ticket-answer' && (target.ticketId !== ticket.id || target.questionVersion !== ticket.attention.id)) return undefined
+    return card
+  }
+
+  /** #888 D4 / #1013: whether a ticket's open question has a live card with an option that needs input. */
+  private questionNeedsInput(ticket: Ticket): boolean {
+    const card = this.openTicketCard(ticket)
+    return card !== undefined && needsInput(card)
   }
 
   /** market N1d: the answers the ticket's open question offers, from the card the member's question report raised. */
   choicesOf(ticketId: string): { options: string[]; recommended?: string } | undefined {
     const ticket = this.store.tickets.get(ticketId)
     if (ticket?.attention === undefined) return undefined
-    const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+    const card = this.openTicketCard(ticket)
     // #888 D4: a question with an option that needs input is decided on this host only in phase one; no choices go out.
     if (card === undefined || card.options.length === 0 || needsInput(card)) return undefined
     return { options: [...card.options], ...(card.recommended !== '' ? { recommended: card.recommended } : {}) }
@@ -2715,13 +2730,22 @@ export class SuperagentHost {
       // R7b: while the observer holds the question it has not reached the person.
       if (this.questionGate.held(ticket.id)) return []
       const id = ticketCardId(ticket.id, ticket.attention.question)
-      const card = this.decisions.get(id)
-      if (card?.decided !== undefined || card?.ownerDecisionAttempt !== undefined) return []
+      const stored = this.decisions.get(id)
+      if (stored?.ownerDecisionAttempt !== undefined) return []
+      const openCard = this.openTicketCard(ticket)
+      // #1013: only suppress the ticket's open question when the stored decision actually matches THIS attention version;
+      // a stale earlier decision or mismatched questionVersion falls back to a ticket-derived card so the owner is never stranded.
+      if (openCard === undefined && stored?.decided !== undefined
+        && stored.observerBinding?.target.kind === 'ticket-answer'
+        && stored.observerBinding.target.ticketId === ticket.id
+        && stored.observerBinding.target.questionVersion === ticket.attention.id) {
+        return []
+      }
       // The person's clock (workbench-market 15) starts when the question reached them, not when the member asked.
       const reached = this.questionGate.reachedAt(ticket.id)
       const since = reached !== undefined ? { at: new Date(reached).toISOString() } : {}
-      // A question asked before cards, or by an older member: it has no recommendation, so it is the strictest kind.
-      return [{ ...(card ?? { id, question: ticket.attention.question, source: 'ticket' as const, by: '', ticketId: ticket.id, at: ticket.updatedAt, level: 'P1' as const, options: [], recommended: '' }), ...since, title: ticket.title }]
+      // A question asked before cards, or whose stored card is missing/stale: it has no recommendation, so it is the strictest kind.
+      return [{ ...(openCard ?? { id, question: ticket.attention.question, source: 'ticket' as const, by: '', ticketId: ticket.id, at: ticket.updatedAt, level: 'P1' as const, options: [], recommended: '' }), ...since, title: ticket.title }]
     })
     // Owner 2026-11-23: credential cards the host closed on a timeout stay a day, so the owner sees them and may decide again.
     const autoAcked = this.decisions.autoAcked(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
@@ -3661,10 +3685,14 @@ export class SuperagentHost {
       if (ticket.ended !== undefined || ticket.attention === undefined) return false
       const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
       const decision = card?.decided, target = card?.observerBinding?.target
-      return decision?.triggerId !== undefined && decision.by === undefined && target?.kind === 'ticket-answer'
-        && target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
-        && this.store.triggers.get(decision.triggerId)?.human === true
-        && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)
+      if (decision?.triggerId === undefined || decision.by !== undefined) return false
+      if (this.store.triggers.get(decision.triggerId)?.human !== true) return false
+      if (!ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) return false
+      if (target?.kind === 'ticket-answer') return target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
+      // #1013: legacy pre-#1018 decided ticket cards carry no observerBinding; consume the lingering attention only when
+      // the owner's decided trigger landed at or after the latest report that raised this question.
+      const latestReportAt = ticket.assignments.findLast(a => a.report !== undefined)?.report?.at
+      return target === undefined && (latestReportAt === undefined || Date.parse(decision.at) >= Date.parse(latestReportAt))
     }
     // atomic() persists the whole state even without writes: keep idle passes outside it.
     const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
@@ -4114,15 +4142,23 @@ export class SuperagentHost {
     }
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
     if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
-    const target = card?.observerBinding?.target
-    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined
-      && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
+    const open = this.openTicketCard(ticket)
     if (option !== undefined && option !== '') {
       if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
       return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body), card: open.id }
     }
-    // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
-    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
+    // #888 D3 / #1013: a question with an option that needs input is answered with --option (while observer-held it is not
+    // in `user decisions`, so point directly to `user answer <ticket> --option` rather than a `user decide` that would fail).
+    if (open !== undefined && needsInput(open)) {
+      const held = this.questionGate.held(ticket.id)
+      return {
+        ok: false, code: 'needs-input', card: open.id, options: open.options,
+        ...(held ? { observerHeld: true } : {}),
+        error: held
+          ? `这个问题正由观察者暂留且有需要填写的选项：直接用 user answer ${ticket.id} --option <选项文字|o2|2> <说明> 作答（暂留期间尚未出现在 user decisions）`
+          : `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答`,
+      }
+    }
     return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body)
   }
 
@@ -4392,7 +4428,7 @@ export class SuperagentHost {
         replies: thread.ref.source === 'workbench' ? repliesOf(thread.ref.id) : [],
       })),
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
-      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
+      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
   }
 
