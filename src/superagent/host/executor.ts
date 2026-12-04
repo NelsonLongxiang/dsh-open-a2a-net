@@ -146,6 +146,23 @@ export interface DeliveryEvidence {
   readonly tree: string
   readonly verdict: string
   readonly cleanup: true
+  readonly roundKind?: 'review' | 'merge'
+  readonly reviewTask?: string
+  readonly mergeCommitSha?: string
+  readonly cleanupVerifiedAt?: string
+}
+
+/** #965 T08 Rule A: host-observed GitHub PR/merge snapshot (written ONLY by host PrFollower / host verification, never member self-report). */
+export interface HostPrObservation {
+  readonly ticketId: string
+  readonly thread: string
+  readonly head: string
+  readonly base?: string
+  readonly baseRef?: string
+  readonly tree?: string
+  readonly merged: boolean
+  readonly mergeCommitSha?: string
+  readonly observedAt: string
 }
 
 /** #965 T08: authoritative durable record of a delivery slot release (Rule A) or authorized supersede (Rule B). */
@@ -173,7 +190,7 @@ export interface SlotReleaseRecord {
   }
 }
 
-/** #965 T08 Rule A: host-persisted formal report/PR delivery witness bound to a specific (ticket, assignment, run). */
+/** #965 T08 Rule A: host-persisted same-run report/PR delivery witness bound to a specific (ticket, assignment, run). Never trusts member self-report for formal round type or cleanup. */
 export interface RunDeliveryWitness {
   readonly ticketId: string
   readonly assignmentId: string
@@ -185,14 +202,11 @@ export interface RunDeliveryWitness {
   readonly originTriggerId: string
   readonly originSource: string
   readonly mandateActor: string
-  readonly roundKind?: 'review' | 'merge'
-  readonly reviewTask?: string
   readonly pullId?: string
   readonly head?: string
   readonly base?: string
   readonly tree?: string
   readonly verdict?: string
-  readonly cleanup?: boolean
 }
 
 /** #965 T08: run generation consumed by delivery release or supersede; late callbacks for it are reconciled-only. */
@@ -211,7 +225,7 @@ export interface MemberSlotProjection {
   readonly executionSlotsUsed: number
   readonly executionCapacity: number
   readonly freeExecutionSlots: number
-  readonly activeBindings: readonly { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly at: string }[]
+  readonly activeBindings: readonly { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly at: string; readonly cardDelivery: 'not-sent' | 'sending' | 'unknown' | 'confirmed' }[]
   readonly parkedTickets: readonly { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly at: string; readonly deliveryReleased: boolean }[]
 }
 
@@ -336,6 +350,8 @@ export class MemberExecutor implements Executor {
   private consumedRuns: Record<string, ConsumedRun>
   /** #965 T08: host-persisted formal report/PR delivery witnesses keyed by run id. */
   private runDeliveries: Record<string, RunDeliveryWitness>
+  /** #965 T08 Rule A: host-observed PR/merge snapshots keyed by `${ticketId}\0${thread}` (never set by member report). */
+  private hostPrObservations: Record<string, HostPrObservation>
   /** #965: consecutive `priority` launches while a `normal` ticket was waiting; bounds priority burst to PRIORITY_QUOTA. */
   private priorityStreak: number
   /**
@@ -395,6 +411,7 @@ export class MemberExecutor implements Executor {
     this.slotReleases = stored.slotReleases ?? []
     this.consumedRuns = stored.consumedRuns ?? {}
     this.runDeliveries = stored.runDeliveries ?? {}
+    this.hostPrObservations = stored.hostPrObservations ?? {}
     for (const rec of this.slotReleases) {
       this.consumedRuns[rec.run] ??= { kind: rec.kind, ticketId: rec.ticketId, assignmentId: rec.assignmentId, member: rec.member, operationId: rec.operationId, at: rec.at }
     }
@@ -436,10 +453,10 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -489,11 +506,19 @@ export class MemberExecutor implements Executor {
             && typeof v.reportAt === 'string' && typeof v.reportState === 'string' && typeof v.summary === 'string'
         }),
       )
+      const hostPrObservations = Object.fromEntries(
+        Object.entries(raw.hostPrObservations && typeof raw.hostPrObservations === 'object' && !Array.isArray(raw.hostPrObservations) ? raw.hostPrObservations : {}).filter((entry): entry is [string, HostPrObservation] => {
+          const v = entry[1] as Partial<HostPrObservation> | null | undefined
+          return v !== null && typeof v === 'object'
+            && typeof v.ticketId === 'string' && typeof v.thread === 'string'
+            && typeof v.head === 'string' && typeof v.merged === 'boolean' && typeof v.observedAt === 'string'
+        }),
+      )
       const priorityStreak = typeof raw.priorityStreak === 'number' && Number.isInteger(raw.priorityStreak) && raw.priorityStreak >= 0 ? raw.priorityStreak : 0
       return {
         workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos,
         ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}),
-        ticketPriorities, schedulingAudit, slotReleases, consumedRuns, runDeliveries, priorityStreak, lastMembers,
+        ticketPriorities, schedulingAudit, slotReleases, consumedRuns, runDeliveries, hostPrObservations, priorityStreak, lastMembers,
         ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}),
         ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}),
       }
@@ -516,12 +541,16 @@ export class MemberExecutor implements Executor {
     if (deliveryEntries.length > CONSUMED_RUNS_CAP) {
       this.runDeliveries = Object.fromEntries(deliveryEntries.slice(-CONSUMED_RUNS_CAP))
     }
+    const prObsEntries = Object.entries(this.hostPrObservations)
+    if (prObsEntries.length > CONSUMED_RUNS_CAP) {
+      this.hostPrObservations = Object.fromEntries(prObsEntries.slice(-CONSUMED_RUNS_CAP))
+    }
     this.prepared = Object.fromEntries(Object.entries(this.prepared).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended })) as Record<string, true>
     this.lastMembers = Object.fromEntries(Object.entries(this.lastMembers).filter(([id]) => this.d.ticket(id) !== undefined).slice(-LAST_MEMBERS_CAP))
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -559,7 +588,7 @@ export class MemberExecutor implements Executor {
     const stopping = this.stopping.get(member)
     if (stopping !== undefined && Date.now() - stopping >= STOPPING_MS) this.stopping.delete(member)
     const held = this.bindings.filter(b => b.member === member)
-    return !this.closed && !held.some(b => b.card !== undefined) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.background.has(member)
+    return !this.closed && !held.some(b => b.card !== undefined || b.deferredAssign === true) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.background.has(member)
   }
 
   /** The repository a ticket was accepted for. */
@@ -703,6 +732,22 @@ export class MemberExecutor implements Executor {
     return this.runDeliveries[run]
   }
 
+  /** #965 T08 Rule A: persist host-observed PR/merge snapshot (never writable by member report). */
+  recordHostPrObservation(obs: HostPrObservation): void {
+    this.hostPrObservations[`${obs.ticketId}\0${obs.thread}`] = { ...obs }
+    try { this.save() } catch (error) { this.d.logger.warn('superagent: PR observation for %s not saved: %s', obs.ticketId, String(error)) }
+  }
+
+  /** #965 T08 Rule A: look up host-observed PR/merge snapshot for a ticket and thread. */
+  hostPrObservationOf(ticketId: string, thread: string): HostPrObservation | undefined {
+    return this.hostPrObservations[`${ticketId}\0${thread}`]
+  }
+
+  /** #965 T08 Rule A: check whether a host review task was already consumed by a prior delivery slot release on a different run. */
+  isReviewTaskConsumed(task: string, forRun?: string): boolean {
+    return this.slotReleases.some(r => r.kind === 'delivery-release' && r.evidence?.reviewTask === task && (forRun === undefined || r.run !== forRun))
+  }
+
   /** #965 T08 Rule B: all committed supersede records awaiting ticket-store alignment. */
   pendingSupersedes(): readonly SlotReleaseRecord[] {
     return this.slotReleases.filter(r => r.kind === 'supersede' && r.status === 'committed-pending-reconcile')
@@ -742,7 +787,13 @@ export class MemberExecutor implements Executor {
       executionSlotsUsed: active.length,
       executionCapacity: capacity,
       freeExecutionSlots: Math.max(0, capacity - active.length),
-      activeBindings: active.map(b => ({ ticketId: b.ticketId, assignmentId: b.assignmentId, run: runOf(b), at: b.at })),
+      activeBindings: active.map(b => ({
+        ticketId: b.ticketId,
+        assignmentId: b.assignmentId,
+        run: runOf(b),
+        at: b.at,
+        cardDelivery: b.card === 'sending' ? 'sending' : b.card === 'unknown' ? 'unknown' : b.deferredAssign === true ? 'not-sent' : 'confirmed',
+      })),
       parkedTickets: parked.map(b => {
         const r = runOf(b)
         return { ticketId: b.ticketId, assignmentId: b.assignmentId, run: r, at: b.at, deliveryReleased: this.consumedRuns[r]?.kind === 'delivery-release' }
@@ -810,8 +861,8 @@ export class MemberExecutor implements Executor {
     if (input.run !== liveRun) {
       return { ok: false, code: 'stale-run', error: `expected run ${input.run} does not match active run ${liveRun} of ticket ${input.ticketId}` }
     }
-    if (binding.card !== undefined) {
-      return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight or awaiting reconciliation; slot cannot be released' }
+    if (binding.card !== undefined || binding.deferredAssign === true) {
+      return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight, deferred, or awaiting reconciliation; slot cannot be released' }
     }
     const unreadTriggers = ticket.inputs.some(i => i.kind === 'trigger' && !i.readAt && i.deliveredTo === binding.assignmentId)
     if (this.delivering.has(binding.assignmentId) || ticket.undelivered.length > 0 || unreadTriggers) {
@@ -907,8 +958,8 @@ export class MemberExecutor implements Executor {
     if (input.oldRun !== liveRun) {
       return { ok: false, code: 'stale-run', error: `expected oldRun ${input.oldRun} does not match live run ${liveRun} of old ticket ${input.oldTicketId}` }
     }
-    if (oldBinding.card !== undefined) {
-      return { ok: false, code: 'assignment-in-flight', error: 'old ticket assignment card is still in flight or awaiting reconciliation' }
+    if (oldBinding.card !== undefined || oldBinding.deferredAssign === true) {
+      return { ok: false, code: 'assignment-in-flight', error: 'old ticket assignment card is still in flight, deferred, or awaiting reconciliation' }
     }
     if (activeBinding !== undefined) {
       if (this.background.has(activeBinding.member)) {
@@ -1238,8 +1289,9 @@ export class MemberExecutor implements Executor {
     for (let progressed = true; progressed;) {
       if (this.closed || this.d.paused?.() === true || this.d.ready?.() === false || this.hasPendingReconcile()) return
       progressed = false
-      // #965 T08 Rule B: flush any prepared assignments whose card delivery waited on supersede reconciliation (delivered once).
-      for (const deferred of [...this.bindings].filter(b => b.deferredAssign === true)) {
+      // #965 T08 Rule B: flush any prepared assignments whose card delivery waited on supersede reconciliation,
+      // following the exact same durable card delivery semantics (`not-sent` -> `sending` -> `confirmed` | `unknown`).
+      for (const deferred of [...this.bindings].filter(b => b.deferredAssign === true && b.card === undefined)) {
         if (this.closed || this.hasPendingReconcile()) return
         if (!this.bindings.includes(deferred)) continue
         const now = this.d.ticket(deferred.ticketId)
@@ -1250,18 +1302,9 @@ export class MemberExecutor implements Executor {
           this.save()
           continue
         }
-        delete deferred.deferredAssign
-        this.save()
-        const name = now.execution?.name ?? now.id
-        const notes = [...(this.d.memberNotes?.(deferred.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
-        const ok = await this.tryDeliver(deferred.member, assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, deferred.assignmentId), runOf(deferred)), 'assign', now.id, runOf(deferred))
+        const outcome = await this.deliverPreparedAssignment(deferred, now)
         if (this.closed) return
-        if (!ok) {
-          try { this.d.engine().deliveryFailed(now.id, deferred.assignmentId, `member ${deferred.member} did not receive the assignment`) } catch (error) { this.d.logger.warn('superagent: deferred assignment failure of %s not recorded: %s', now.id, String(error)) }
-          this.bindings = this.bindings.filter(b => b !== deferred)
-          this.save()
-        }
-        progressed = true
+        if (outcome === 'accepted') progressed = true
       }
       // A parked Assignment with something new for it comes before a new ticket (upstream keeps a slot for a person's message).
       for (const held of [...this.parked]) {
@@ -1311,7 +1354,7 @@ export class MemberExecutor implements Executor {
           this.assigning.delete(assignment.id)
           const current = this.d.ticket(ticket.id)
           if (!this.bindings.includes(binding) || current === undefined || current.ended || current.assignments.find(a => a.id === assignment.id)?.state !== 'pending') break
-          if (binding.card === 'unknown' || acceptance === 'unknown') {
+          if ((binding as Binding).card === 'unknown' || acceptance === 'unknown') {
             this.waiting = this.waiting.filter(w => w !== next)
             this.holdUnknownCard(binding)
             break
@@ -1375,6 +1418,61 @@ export class MemberExecutor implements Executor {
     return cwd === undefined || cwd === '' ? 'no-workspace' : { ...prepare, cwd }
   }
 
+  /**
+   * #965 T08 Rule B: unified durable card delivery for prepared & deferred-after-reconcile assignments.
+   * Transitions durably through `sending` before sending so:
+   * - `accepted` (`true`): durably clears `card`/`deferredAssign` (confirmed);
+   * - `refused` (`false`, confirmed not-sent): records `deliveryFailed` and restores `deferredAssign: true` (never dropped);
+   * - `unknown` (thrown/non-boolean, or crash while `card === 'sending'`): holds `card: 'unknown'` for reconciliation and NEVER auto-replays.
+   */
+  private async deliverPreparedAssignment(binding: Binding, now: Ticket): Promise<'accepted' | 'refused' | 'unknown'> {
+    if (this.closed || this.hasPendingReconcile()) return 'refused'
+    const name = now.execution?.name ?? now.id
+    const notes = [...(this.d.memberNotes?.(binding.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
+    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, binding.assignmentId), runOf(binding))
+    const wasDeferred = binding.deferredAssign === true
+    delete binding.deferredAssign
+    binding.card = 'sending'
+    const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
+    this.assigning.set(binding.assignmentId, send)
+    try {
+      this.save()
+    } catch (error) {
+      this.assigning.delete(binding.assignmentId)
+      delete binding.card
+      if (wasDeferred) binding.deferredAssign = true
+      throw error
+    }
+    const acceptance = await this.sendAssignment(binding, cardText)
+    if (this.closed) return 'unknown'
+    this.assigning.delete(binding.assignmentId)
+    const current = this.d.ticket(binding.ticketId)
+    if (!this.bindings.includes(binding) || current === undefined || current.ended || current.assignments.find(a => a.id === binding.assignmentId)?.state !== 'running') {
+      return acceptance
+    }
+    if ((binding as Binding).card === 'unknown' || acceptance === 'unknown') {
+      this.holdUnknownCard(binding)
+      return 'unknown'
+    }
+    if (acceptance === 'refused') {
+      try { this.d.engine().deliveryFailed(now.id, binding.assignmentId, `member ${binding.member} did not receive the assignment`) } catch (error) { this.d.logger.warn('superagent: prepared assignment failure of %s not recorded: %s', now.id, String(error)) }
+      delete binding.card
+      binding.deferredAssign = true
+      this.refused.set(binding.assignmentId, { member: binding.member, at: new Date().toISOString() })
+      this.save()
+      return 'refused'
+    }
+    this.refused.delete(binding.assignmentId)
+    delete binding.card
+    delete binding.deferredAssign
+    try { this.save() } catch (error) { binding.card = 'sending'; throw error }
+    this.notesCarded(now.id, binding.assignmentId)
+    if (send.idle !== undefined && send.idle.claimed > send.sent && this.claimSeq.get(binding.member) === send.idle.claimed && this.bindings.includes(binding)) {
+      this.memberIdle(binding.member, send.idle.turn, runOf(binding))
+    }
+    return 'accepted'
+  }
+
   /** R1–R3: run the prepare command for a bound ticket, then hand the member its card; a failure frees the member. */
   private async prepareThenAssign(ticketId: string, assignmentId: string, member: string, preparing: { command: string; timeoutMs: number; cwd: string } | 'no-workspace'): Promise<void> {
     const ticket = this.d.ticket(ticketId)
@@ -1403,8 +1501,7 @@ export class MemberExecutor implements Executor {
       return
     }
     this.save()
-    const notes = [...(this.d.memberNotes?.(member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
-    if (!(await this.tryDeliver(member, assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, assignmentId), runOf(bound)), 'assign', now.id, runOf(bound)))) fail(`member ${member} did not receive the assignment`)
+    await this.deliverPreparedAssignment(bound, now)
   }
 
   deliver(ticket: Ticket, assignment: Assignment): void {

@@ -383,7 +383,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       return refused
     }
     signedFace('/a2a/superagent-member', (body, claim) => {
-      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run))
+      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run, body.ticket))
       const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)

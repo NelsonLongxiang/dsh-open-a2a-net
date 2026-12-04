@@ -16,16 +16,6 @@ import { OBSERVER_OPEN_MAX, proposerKind } from './policy.ts'
 import { grantableTool, memberBoundary, roleTools } from './role-tools.ts'
 import { parseDecision } from './decisions.ts'
 import { COMPLETED_WITHOUT_TICKET } from './receipts.ts'
-import { superagentRunFromEvents } from '../session-reads.ts'
-
-const agentSessionEvents = (agent: unknown): readonly unknown[] => {
-  const session = (agent as { session?: { snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } } | undefined)?.session
-  if (session === undefined) return []
-  if (typeof session.snapshotEvents === 'function') {
-    try { const snap = session.snapshotEvents(); if (Array.isArray(snap)) return snap } catch { /* fall through */ }
-  }
-  return Array.isArray(session.events) ? session.events : []
-}
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -356,8 +346,8 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       level: { type: 'string', description: 'With a question: P0 irreversible or production, P1 significant, P2 routine and easy to undo, P3 trivial. Default P1.' },
       inputs: { type: 'object', additionalProperties: true, description: 'With a question (#888): Per option, what the owner must fill in to choose it: { "<option, copied exactly>": { kind: text | file | text+file, prompt: what to write or attach } }. Use it whenever an answer needs the owner\'s words or files, instead of an unmarked 「其他（请说明）」 option.' },
       pull_request: { type: 'string', description: 'The URL of the pull request this ticket opened. The ticket then ends when that pull request merges or closes.' },
-      run_id: { type: 'string', description: 'Optional execution run id copied from this turn\'s [superagent assignment|input] card; defaults to the run claimed by the calling turn.' },
-      delivery_evidence: { type: 'object', properties: { head: { type: 'string', required: true }, base: { type: 'string', required: true }, tree: { type: 'string', required: true }, verdict: { type: 'string', required: true }, cleanup: { type: 'boolean', required: true }, round: { type: 'string' } }, additionalProperties: false, description: 'Only with ready on a formal review/merge PR round: same-run verifiable delivery evidence {head, base, tree, verdict, cleanup, round?: "review"|"merge"} persisted on the host for auditable slot release.' },
+      run_id: { type: 'string', description: 'Optional execution run id matching this turn\'s host-recognized run; cannot override the host\'s active turn binding.' },
+      delivery_evidence: { type: 'object', properties: { head: { type: 'string', required: true }, base: { type: 'string', required: true }, tree: { type: 'string', required: true }, verdict: { type: 'string', required: true } }, additionalProperties: false, description: 'Only with ready on a formal review/merge PR round: same-run commit coordinates {head, base, tree, verdict} cross-checked against host-verified review/merge & cleanup records.' },
       answers: { type: 'string', description: 'The trigger id of the person\'s question this report answers.' },
       files: { type: 'array', items: { type: 'string' }, description: 'With a question: existing card attachments. Ordinary local progress/ready: up to 16 artifacts in this ticket project tmp namespace, with file_to selecting an already owner-approved local receiving peer; no general sending permission.' },
       file_to: { type: 'string', description: 'Ordinary files only: select this held ticket’s already owner-approved local receiving peer. The host verifies the exact current grant and assignment; another teammate or canvas is refused.' },
@@ -366,7 +356,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('ticket report', value) },
     presentCall: args => ({ card: 'generic', title: `ticket report: ${String(args.state)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; state: string; summary: string; deliverable?: unknown; delivery_evidence?: { head?: string; base?: string; tree?: string; verdict?: string; cleanup?: boolean; round?: string }; run_id?: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; state: string; summary: string; deliverable?: unknown; delivery_evidence?: { head?: string; base?: string; tree?: string; verdict?: string }; run_id?: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
@@ -375,16 +365,25 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (ticketId === undefined) return { ok: false, code: 'missing', error: 'ticket_id is required: the id on the ticket\'s assignment card' }
       const said = str(args.summary)
       if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
-      // #965 T08: bind the report to its actual execution run at tool-call time (explicit arg, calling turn's session card, or claimed turn run — never future/latest binding).
-      const runId = str(args.run_id) ?? superagentRunFromEvents(agentSessionEvents(exec.agent), ticketId) ?? h.claimedRunOf(me, ticketId)
+      // #965 T08: bind strictly to the host-recognized active turn run (NEVER scan session history or let caller forge run_id).
+      const hostTurnRun = h.activeTurnRunOf(me, ticketId)
+      const explicitRun = str(args.run_id)
+      if (explicitRun !== undefined && hostTurnRun !== undefined && explicitRun !== hostTurnRun) {
+        return { ok: true, stale: true, reconciled: true, ticketId, stage: null }
+      }
+      const runId = hostTurnRun
       const rawEv = args.delivery_evidence
-      let deliveryEvidence: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string; readonly cleanup?: boolean; readonly round?: 'review' | 'merge' } | undefined
+      let deliveryEvidence: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string } | undefined
       if (rawEv !== undefined) {
-        if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv) || (rawEv.round !== undefined && rawEv.round !== 'review' && rawEv.round !== 'merge')) {
-          return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree, verdict, cleanup and optional round (review|merge)' }
+        if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
+          return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree and verdict' }
         }
-        const { round, ...restEv } = rawEv
-        deliveryEvidence = { ...restEv, ...(round !== undefined ? { round: round as 'review' | 'merge' } : {}) }
+        deliveryEvidence = {
+          ...(rawEv.head !== undefined ? { head: rawEv.head } : {}),
+          ...(rawEv.base !== undefined ? { base: rawEv.base } : {}),
+          ...(rawEv.tree !== undefined ? { tree: rawEv.tree } : {}),
+          ...(rawEv.verdict !== undefined ? { verdict: rawEv.verdict } : {}),
+        }
       }
       if (args.peer_channel !== undefined) {
         if (typeof args.peer_channel?.to !== 'string' || args.question !== undefined || args.options !== undefined || args.level !== undefined ||

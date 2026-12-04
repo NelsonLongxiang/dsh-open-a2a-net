@@ -186,7 +186,7 @@ import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
-import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles, superagentRunFromEvents, superagentRunFromMessage } from './superagent/session-reads.ts'
+import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
 import { BLOB_FILE_MAX, BlobStore, formatFileRef } from './blob-store.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
@@ -2299,7 +2299,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const transcriptCache = new TranscriptCache()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
+    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2560,12 +2560,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
-    // A member's turn ending is the executor's turn-end fact (PR-C1), attributed to the exact run claimed by that turn (#965 T08).
-    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); const turnRun = superagentRunFromEvents(sessionEventsOf(payload.agent as Agent)) ?? team?.claimedRunOf(id); team?.memberIdle(id, turnRun); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
+    // A member's turn ending is the executor's turn-end fact (PR-C1), attributed to the host-recognized active turn run (#965 T08).
+    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); team?.memberIdle(id); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
     // A failed turn is retried or fails the ticket for a person (upstream); without this it read as still working.
-    ctx.on('agent/error', ({ agent, error }) => { const id = String(agent.id); const team = superagentTeams!.ofSession(id); const turnRun = superagentRunFromEvents(sessionEventsOf(agent as Agent)) ?? team?.claimedRunOf(id); team?.memberFailed(id, error, turnRun) })
-    // PR-F: an Input counts as read once the member's session takes the message carrying it into its history.
-    ctx.on('agent/inbox/claimed', ({ agent, message }) => { const id = String(agent.id); const claimed = superagentRunFromMessage(message); const turnRun = claimed?.run ?? superagentRunFromEvents(sessionEventsOf(agent as Agent)); superagentTeams!.ofSession(id)?.memberClaimed(id, turnRun, claimed?.ticketId) })
+    ctx.on('agent/error', ({ agent, error }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberFailed(id, error) })
+    // PR-F: an Input counts as read once the member's session takes the host-issued message carrying it into its history.
+    ctx.on('agent/inbox/claimed', ({ agent, message }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberInboxClaimed(id, String(message.id)) })
     ctx.tools.guard(exec => {
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).

@@ -48,6 +48,8 @@ export interface PrFollowDeps {
   readonly paused: () => boolean
   /** An open pull request was read: the review channel looks at its head. */
   readonly onOpen?: (thread: string, head: string, url: string, ticketId: string) => Promise<void>
+  /** #965 T08 Rule A: host-observed PR head/base/merge snapshot from GitHub API (never member self-report). */
+  readonly onPullObserved?: (obs: { readonly thread: string; readonly ticketId: string; readonly head: string; readonly base?: string; readonly baseRef?: string; readonly merged: boolean; readonly mergeCommitSha?: string; readonly at: string }) => void
   readonly logger: { warn(format: string, ...args: unknown[]): void }
 }
 
@@ -105,7 +107,7 @@ export class PrFollower {
   private async readThread(id: string): Promise<void> {
     const hash = id.lastIndexOf('#')
     const repo = id.slice(0, hash), number = id.slice(hash + 1)
-    const pull = await this.api<{ state?: string; merged?: boolean; merged_at?: string | null; closed_at?: string | null; head?: { sha?: string }; html_url?: string }>(`repos/${repo}/pulls/${number}`)
+    const pull = await this.api<{ state?: string; merged?: boolean; merged_at?: string | null; closed_at?: string | null; merge_commit_sha?: string | null; head?: { sha?: string }; base?: { sha?: string; ref?: string }; html_url?: string }>(`repos/${repo}/pulls/${number}`)
     const [issue, reviews, inline] = await Promise.all([
       this.api<GhComment[]>(`repos/${repo}/issues/${number}/comments?per_page=100`),
       this.api<GhComment[]>(`repos/${repo}/pulls/${number}/reviews?per_page=100`),
@@ -129,6 +131,18 @@ export class PrFollower {
       if (fresh.length > 0) { this.seen[id] = before.slice(-SEEN_CAP); this.save() }
     }
     const owner = this.d.tickets().find(t => !t.ended && (t.follows ?? []).some(f => f.own && !f.closed && f.thread === `${GITHUB_SOURCE}:${id}`))
+    if (owner !== undefined && typeof pull.head?.sha === 'string') {
+      this.d.onPullObserved?.({
+        thread: `${GITHUB_SOURCE}:${id}`,
+        ticketId: owner.id,
+        head: pull.head.sha,
+        ...(typeof pull.base?.sha === 'string' && pull.base.sha !== '' ? { base: pull.base.sha } : {}),
+        ...(typeof pull.base?.ref === 'string' && pull.base.ref !== '' ? { baseRef: pull.base.ref } : {}),
+        merged: pull.merged === true,
+        ...(typeof pull.merge_commit_sha === 'string' && pull.merge_commit_sha !== '' ? { mergeCommitSha: pull.merge_commit_sha } : {}),
+        at: pull.merged_at ?? new Date().toISOString(),
+      })
+    }
     if (pull.state !== 'closed' && owner !== undefined && typeof pull.head?.sha === 'string') await this.d.onOpen?.(id, pull.head.sha, pull.html_url ?? `https://github.com/${repo}/pull/${number}`, owner.id)
     if (pull.state === 'closed') {
       this.d.engine().threadClosed({ source: GITHUB_SOURCE, id }, pull.merged === true ? 'merged' : 'closed', pull.merged_at ?? pull.closed_at ?? new Date().toISOString())
