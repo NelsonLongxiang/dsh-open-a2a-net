@@ -3,8 +3,8 @@
  * Covers non-observer member access, strict field allowlist, zero leakage of tokens/config/other-team session content,
  * three-zero counting semantics, and end-to-end plugin wiring.
  */
-import { describe, expect, it } from 'vitest'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -16,6 +16,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { apply } from '../../src/index.ts'
 import { peerContentOf, toolTaint } from '../../src/node-self.ts'
 import type { QueueRow } from '../../src/queue-guard.ts'
+import { TaskLedger } from '../../src/task-ledger.ts'
 import { RoleTools, memberBoundary, roleToolRefusal, type Role, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
 import {
   HOST_QUIET_FIELDS,
@@ -312,5 +313,150 @@ describe('a2a_host_quiet (#1048)', () => {
     expect(text).not.toContain(otherId)
 
     await expect(tool!.execute({}, execAs(unjoinedId))).rejects.toThrow('你被禁止使用 a2a 网络')
+  })
+
+  it('keeps TaskLedger strictly read-only on overdue pending rows without mutating memory or rewriting tasks.json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-ledger-'))
+    const tasksFile = join(dir, 'tasks.json')
+    let clock = 10_000
+    const ledger = new TaskLedger(tasksFile, { staleTtlMs: 1_000, now: () => clock })
+    const s1 = 'session-1111aaaa00000001'
+    ledger.trackInbound('task-overdue-1', `host/${id8(s1)}`, 'caller', undefined, true)
+
+    const liveRoots = new Map<string, HostQuietAgent>([
+      [s1, { id: s1, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
+    ])
+
+    // Fresh row counts as queued
+    clock = 10_500
+    const freshSnap = buildHostQuietSnapshot({
+      liveRoots,
+      id8,
+      sessionTeamOf: agent => `host/${id8(String(agent.id))}`,
+      ledgerRows: () => ledger.peek(),
+      inFlightCount: () => 0,
+      now: () => new Date(clock),
+    })
+    expect(freshSnap.queued).toBe(1)
+
+    // Advance past staleTtlMs: peek() excludes the expired row without mutating in-memory state or writing tasks.json
+    const bytesBefore = readFileSync(tasksFile, 'utf8')
+    clock = 15_000
+    const staleSnap = buildHostQuietSnapshot({
+      liveRoots,
+      id8,
+      sessionTeamOf: agent => `host/${id8(String(agent.id))}`,
+      ledgerRows: () => ledger.peek(),
+      inFlightCount: () => 0,
+      now: () => new Date(clock),
+    })
+    expect(staleSnap.queued).toBe(0)
+    expect(readFileSync(tasksFile, 'utf8')).toBe(bytesBefore)
+    expect((JSON.parse(readFileSync(tasksFile, 'utf8')) as { tasks: Array<{ status: string }> }).tasks[0]!.status).toBe('pending')
+
+    // Rewinding clock proves the in-memory row itself was never flipped to dead by peek()
+    clock = 10_500
+    expect(ledger.peek()[0]!.status).toBe('pending')
+  })
+
+  it('allows an unjoined superagent team member through index.ts isTeamMember wiring while never sweeping tasks.json on disk', async () => {
+    const memberId = 'session-mem1111122223333'
+    const routerId = 'session-rtr4444455556666'
+    const outsiderId = 'session-out7777788889999'
+
+    const memberAgent = { id: memberId, status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
+    const routerAgent = { id: routerId, status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
+
+    class FakeAgentsService extends Service {
+      readonly list: Agent[] = [memberAgent, routerAgent]
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      requireInitiator(): Agent { throw new Error('no initiator in this fiber') }
+      roots(): Agent[] { return this.list }
+      get(id: Agent['id']): Agent | undefined { return this.list.find(a => a.id === id) }
+    }
+
+    vi.useFakeTimers()
+    try {
+      const bootAt = 1_700_000_000_000
+      vi.setSystemTime(bootAt)
+
+      const ctx = new Context()
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(TimerService)
+      await ctx.plugin(FakeAgentsService)
+
+      const home = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-superagent-'))
+      mkdirSync(join(home, 'a2a', 'superagent'), { recursive: true })
+      // Deliberately leave joined.json empty: memberId is NOT joined, so access MUST pass through index.ts isTeamMember
+      writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [] }), 'utf8')
+      writeFileSync(join(home, 'a2a', 'superagent', 'settings.json'), JSON.stringify({
+        router: routerId,
+        serves: {
+          url: 'http://remote.invalid',
+          key: 'A'.repeat(44),
+          members: [memberId],
+        },
+      }), 'utf8')
+
+      // Pre-populate tasks.json with a row that is fresh at boot (survives boot settlementEnforceBlockers)
+      // and becomes overdue before a2a_host_quiet is called
+      const tasksPath = join(home, 'a2a', 'tasks.json')
+      writeFileSync(tasksPath, JSON.stringify({
+        version: 1,
+        tasks: [{
+          taskId: 'task-overdue-e2e',
+          team: `quiet-sa/${id8(memberId)}`,
+          peer: 'http://peer.invalid',
+          startedAt: bootAt,
+          status: 'pending',
+          direction: 'inbound',
+          receiptExpected: true,
+        }],
+        archived: [],
+      }), 'utf8')
+
+      apply(ctx, {
+        dshHome: home,
+        session: 'quiet-sa',
+        team: 'quiet-sa',
+        sessionNodes: true,
+        superagent: true,
+        taskStaleTtlMs: 1_000,
+        apiKey: 'secret-control-api-key',
+        peers: [],
+        delegates: [],
+        cardTtlMs: 172_800_000,
+      })
+      ctx.emit('agent/created', { agent: memberAgent })
+      ctx.emit('agent/created', { agent: routerAgent })
+
+      const tool = ctx.tools.get('a2a_host_quiet')
+      expect(tool).toBeDefined()
+
+      const execAs = (id: string): ToolRunContext => ({ signal: new AbortController().signal, agent: { id } }) as unknown as ToolRunContext
+
+      // While fresh: unjoined superagent team member succeeds via isTeamMember (kills Q6 & Q8) and sees queued=1
+      const freshOut = await tool!.execute({}, execAs(memberId)) as HostQuietSnapshot
+      expect(Object.keys(freshOut).sort()).toEqual([...HOST_QUIET_FIELDS].sort())
+      expect(freshOut.sessions).toBe(2)
+      expect(freshOut.running).toEqual([])
+      expect(freshOut.queued).toBe(1)
+      expect(freshOut.inFlight).toBe(0)
+
+      // Advance clock past taskStaleTtlMs: a2a_host_quiet must report queued=0 WITHOUT sweeping or rewriting tasks.json
+      const tasksBytesBefore = readFileSync(tasksPath, 'utf8')
+      vi.setSystemTime(bootAt + 5_000)
+      const staleOut = await tool!.execute({}, execAs(memberId)) as HostQuietSnapshot
+      expect(staleOut.queued).toBe(0)
+      expect(readFileSync(tasksPath, 'utf8')).toBe(tasksBytesBefore)
+      expect((JSON.parse(readFileSync(tasksPath, 'utf8')) as { tasks: Array<{ status: string }> }).tasks[0]!.status).toBe('pending')
+
+      // Unjoined router (roleOf === 'router', not 'member') and unjoined outsider are still refused
+      await expect(tool!.execute({}, execAs(routerId))).rejects.toThrow('你被禁止使用 a2a 网络')
+      await expect(tool!.execute({}, execAs(outsiderId))).rejects.toThrow('你被禁止使用 a2a 网络')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
