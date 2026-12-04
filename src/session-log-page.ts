@@ -3,7 +3,7 @@
  * the ones session-log reads; this adds a cursor and a small cache of parsed transcripts keyed by file, size and mtime.
  * @module @nelsonlongxiang/dsh-open-a2a-net/session-log-page
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   decodeSessionLog,
@@ -80,13 +80,81 @@ export class TranscriptCache {
 
 export type SessionPageResult = ({ ok: true; id: string } & TranscriptPage) | { ok: false; code: 'no-log' | 'too-large' | 'unreadable'; error: string }
 
+/** File-size threshold above which latest-page reads skip full-history decode and read only the bounded tail (#990). */
+export const TRANSCRIPT_TAIL_DIRECT_BYTES = 4 * 1024 * 1024
+/** Initial trailing byte window read from disk for large plain `.jsonl` logs without loading the whole file (#990). */
+export const TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
+/** Hard bounded ceiling for expanding a plain `.jsonl` tail window when the latest line or tool burst spans past the initial window (#990). */
+export const TRANSCRIPT_PLAIN_TAIL_MAX_WINDOW_BYTES = 16 * 1024 * 1024
+
+/** Notification emitted when a session log crosses the large-log threshold (#990). */
+export interface LargeSessionLogNotice {
+  readonly id: string
+  readonly sizeBytes: number
+  readonly thresholdBytes: number
+  readonly mode: 'plain-window' | 'zstd-tail' | 'rejected'
+}
+
+/** One trailing byte slice read from a plain `.jsonl` file, tracking whether any leading bytes were skipped (#990). */
+export interface PlainJsonlTailSlice {
+  readonly buffer: Buffer
+  readonly offset: number
+  readonly droppedLeadingLine: boolean
+}
+
+/**
+ * Read at most `maxWindowBytes` from the trailing end of a plain `.jsonl` file via fd offset,
+ * avoiding full-file allocation on multi-tens-of-MB session logs (#990).
+ * When `offset > 0`, any partial leading line before the first newline is dropped; if the window
+ * contains no newline at all (a single line larger than the window), `buffer` is empty and
+ * `droppedLeadingLine` is `true` so callers never silently mistake a torn fragment for an empty log.
+ */
+export function readPlainJsonlTailSlice(path: string, size: number, maxWindowBytes = TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES): PlainJsonlTailSlice {
+  const toRead = Math.min(size, Math.max(1, Math.floor(maxWindowBytes)))
+  const offset = Math.max(0, size - toRead)
+  const buf = Buffer.allocUnsafe(toRead)
+  const fd = openSync(path, 'r')
+  let bytesRead = 0
+  try {
+    while (bytesRead < toRead) {
+      const n = readSync(fd, buf, bytesRead, toRead - bytesRead, offset + bytesRead)
+      if (n <= 0) break
+      bytesRead += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+  const view = buf.subarray(0, bytesRead)
+  if (offset > 0) {
+    const firstNewline = view.indexOf(0x0a)
+    if (firstNewline < 0) return { buffer: Buffer.alloc(0), offset, droppedLeadingLine: true }
+    return { buffer: view.subarray(firstNewline + 1), offset, droppedLeadingLine: true }
+  }
+  return { buffer: view, offset: 0, droppedLeadingLine: false }
+}
+
+/**
+ * Read complete trailing JSONL lines from at most `maxWindowBytes` at the end of a plain `.jsonl` file (#990).
+ */
+export function readPlainJsonlTailWindow(path: string, size: number, maxWindowBytes = TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES): Buffer {
+  return readPlainJsonlTailSlice(path, size, maxWindowBytes).buffer
+}
+
 export interface ReadSessionPageOptions {
   readonly roots: () => readonly string[]
   readonly cache: TranscriptCache
   /** Test seam: bounded full-file decoder (defaults to decodeSessionLog). */
   readonly decodeFull?: (buffer: Buffer) => string
-  /** Test seam: bounded reverse-tail reader used when full decode hits the decompressed-size cap (#1014). */
+  /** Test seam: bounded reverse-tail reader used when full decode hits the decompressed-size cap (#1014) or large-log fast path (#990). */
   readonly readTail?: (buffer: Buffer, options?: { limit?: number; entryCap?: number }) => TranscriptEntry[]
+  /** Optional file-size threshold above which latest-page reads bypass full-file decode (#990; defaults to 4 MiB). */
+  readonly tailDirectBytes?: number
+  /** Optional initial trailing byte window read for large plain `.jsonl` logs (#990; defaults to 4 MiB). */
+  readonly plainTailWindowBytes?: number
+  /** Optional hard bounded ceiling for plain `.jsonl` tail-window expansion (#990; defaults to 16 MiB). */
+  readonly plainTailMaxWindowBytes?: number
+  /** Optional hook notified when a session log triggers large-log protection (#990). */
+  readonly onLargeLog?: (notice: LargeSessionLogNotice) => void
 }
 
 const STATE_FALLBACK_HINT = 'use /__dsh_a2a/state for live status and description'
@@ -104,10 +172,56 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
     if (path === undefined) return { ok: false, code: 'no-log', error: 'no log artifact for this session' }
     const stat = statSync(path)
     if (stat.size > TRANSCRIPT_MAX_FILE_BYTES) {
+      on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: TRANSCRIPT_MAX_FILE_BYTES, mode: 'rejected' })
       return { ok: false, code: 'too-large', error: `session log exceeds the size cap (${STATE_FALLBACK_HINT})` }
     }
+    const tailDirect = Math.max(1, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(on.tailDirectBytes ?? TRANSCRIPT_TAIL_DIRECT_BYTES)))
+    const plainWindow = Math.max(1, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(on.plainTailWindowBytes ?? TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES)))
+    const plainMaxWindow = Math.max(plainWindow, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(on.plainTailMaxWindowBytes ?? TRANSCRIPT_PLAIN_TAIL_MAX_WINDOW_BYTES)))
+    const isZstd = path.endsWith('.zstd')
     const decodeFull = on.decodeFull ?? decodeSessionLog
     const readTail = on.readTail ?? readTranscriptTail
+    // #990: for latest-page reads on large plain JSONL logs, read a bounded trailing fd window so multi-tens-of-MB
+    // logs never allocate a full-file Buffer or inflate full history into V8 heap. If a single oversized trailing record
+    // or a tool-only tail burst leaves no visible entry in the initial window, double up to `plainMaxWindow` and fail
+    // closed with `too-large` instead of silently returning an empty transcript when earlier bytes were skipped.
+    if (page.before === undefined && !isZstd && stat.size > tailDirect) {
+      const capWindow = Math.min(stat.size, plainMaxWindow)
+      let windowBytes = Math.min(stat.size, plainWindow)
+      while (true) {
+        const slice = readPlainJsonlTailSlice(path, stat.size, windowBytes)
+        const tailEntries = slice.buffer.length === 0 ? [] : readTail(slice.buffer, { limit: page.limit, entryCap: page.entryCap })
+        if (tailEntries.length > 0) {
+          on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'plain-window' })
+          return {
+            ok: true,
+            id,
+            ...pageTranscript(tailEntries, { limit: page.limit, entryCap: page.entryCap }),
+            ...(slice.offset > 0 ? { tailOnly: true } : {}),
+          }
+        }
+        if (slice.offset === 0) {
+          on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'plain-window' })
+          return { ok: true, id, ...pageTranscript([], { limit: page.limit, entryCap: page.entryCap }) }
+        }
+        if (windowBytes >= capWindow) {
+          on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: capWindow, mode: 'rejected' })
+          return {
+            ok: false,
+            code: 'too-large',
+            error: `no visible transcript entry fits within the bounded ${String(capWindow)}-byte tail window (${STATE_FALLBACK_HINT})`,
+          }
+        }
+        windowBytes = Math.min(capWindow, windowBytes * 2)
+      }
+    }
+    // #990: for latest-page reads on large compressed logs, bypass full-history decode + parseTranscriptEntries
+    // and decode only the newest zstd frames backwards via readTail.
+    if (page.before === undefined && isZstd && stat.size > tailDirect) {
+      const tailEntries = readTail(readFileSync(path), { limit: page.limit, entryCap: page.entryCap })
+      on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: tailDirect, mode: 'zstd-tail' })
+      return { ok: true, id, ...pageTranscript(tailEntries, { limit: page.limit, entryCap: page.entryCap }), tailOnly: true }
+    }
     let raw: Buffer | undefined
     try {
       const entries = on.cache.entries(path, stat.size, stat.mtimeMs, () => {
