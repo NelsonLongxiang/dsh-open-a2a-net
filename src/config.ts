@@ -59,6 +59,11 @@ export interface Config {
    * until the owner binds a canvas team and names its router in the workbench; `false` turns it off.
    */
   readonly superagent?: boolean
+  /**
+   * #961 S1: keep team role and rule definitions in a resident system-prompt section (`a2a:team-role`, order 8900)
+   * and omit those repeated definition lines from ticket cards. Default false (opt-in).
+   */
+  readonly superagentTeamRoleInPrompt: boolean
   /** Human-facing name published on the agent card. */
   readonly agentName: string
   /**
@@ -308,6 +313,7 @@ export const Config: s<Config> = s.object({
   receiptBypassProgressIntervalMs: s.number().default(60_000),
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
+  superagentTeamRoleInPrompt: s.boolean().default(false),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),
