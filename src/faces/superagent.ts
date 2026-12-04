@@ -189,7 +189,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             } else if (fields.action === 'request-status') {
               send(200, sa.requestStatus(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
             } else if (fields.action === 'answer') {
-              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined))
+              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files))
             } else if (fields.action === 'serve') {
               // Design v5 (D4): serve another host's team — the canvas team `<zone>/canvas/<name>@<fp8>`. The fingerprint picks
               // the linked peer whose signed card key it names and which advertises that canvas; that key is pinned, so only it
@@ -402,7 +402,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           const owner = browserOwnerProof(connection, req, { delegate: false }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
-          const fields = body as { teamId?: unknown; id?: unknown; how?: unknown; generation?: unknown; option?: unknown; note?: unknown; files?: unknown }
+          const fields = body as { teamId?: unknown; id?: unknown; how?: unknown; generation?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
           const requestedTeamId = typeof fields.teamId === 'string' ? fields.teamId : ''
           const id = typeof fields.id === 'string' ? fields.id : ''
           const team = superagentTeams.get(requestedTeamId === '' ? undefined : requestedTeamId)
@@ -429,6 +429,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             return
           }
           if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+          if (fields.how === 'withdraw') {
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note))
+            return
+          }
           if (peerCard) {
             void team.checkPeerDecision(id, fields.option).then(current => {
               send(200, current ? team.decide(id, fields.how, fields.option, fields.note, fields.files, true) : { ok: false, code: 'not-granted' })

@@ -42,7 +42,7 @@ import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type Re
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
@@ -2716,7 +2716,7 @@ export class SuperagentHost {
       if (this.questionGate.held(ticket.id)) return []
       const id = ticketCardId(ticket.id, ticket.attention.question)
       const card = this.decisions.get(id)
-      if (card?.decided !== undefined || card?.ownerDecisionAttempt !== undefined) return []
+      if (card?.decided !== undefined || card?.withdrawn !== undefined || card?.ownerDecisionAttempt !== undefined) return []
       // The person's clock (workbench-market 15) starts when the question reached them, not when the member asked.
       const reached = this.questionGate.reachedAt(ticket.id)
       const since = reached !== undefined ? { at: new Date(reached).toISOString() } : {}
@@ -2759,6 +2759,7 @@ export class SuperagentHost {
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
     if (card === undefined) return this.staleDecision(id)
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
+    if (how === 'withdraw') return this.withdrawCard(card, note)
     // The owner's files, staged by the right bar like a request's (C8): reference lines, added below the decision.
     const parsedFiles = decisionFiles(files)
     if (!parsedFiles.ok) return parsedFiles
@@ -2777,7 +2778,7 @@ export class SuperagentHost {
       if (named !== undefined) chosen = named
       else if (option === undefined || option === null || option === '') { if (words === '') return { ok: false, code: 'choice', error: 'choose an option, or write your decision' }; chosen = '' }
       else return { ok: false, code: 'choice', error: `that is not one of the options: give its text, its id (o1..o${String(card.options.length)}) or its number (1..${String(card.options.length)})` }
-    } else return { ok: false, code: 'how', error: 'how must be approve or choose' }
+    } else return { ok: false, code: 'how', error: 'how must be approve, choose or withdraw' }
     // #888 D3: an option that needs input is chosen only with it (the owner's own free-text decision, no option, stays open).
     const required = chosen === '' ? undefined : inputFor(card, chosen)
     if (required !== undefined) {
@@ -2878,6 +2879,57 @@ export class SuperagentHost {
   }
 
   /**
+   * #929 / #951 S1b: the owner withdraws a waiting decision card with an explicit reason.
+   * Transitions the card to `withdrawn` (never granting tools/outbound/peer-channel permissions) and clears open ticket attention.
+   */
+  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown): Record<string, unknown> {
+    const why = typeof reason === 'string' ? reason.trim() : ''
+    if (why === '' || why.length > DECISION_WITHDRAW_REASON_MAX) {
+      return { ok: false, code: 'reason', error: `reason is required, at most ${String(DECISION_WITHDRAW_REASON_MAX)} characters` }
+    }
+    const at = this.now()
+    const { title: _title, ...stored } = card
+    if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
+      try {
+        if (!this.decisions.reserveOwnerDecision(card, at)) return this.staleDecision(card.id)
+      } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
+    }
+    if (card.source === 'outbound') {
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      void this.outbound.decided(card.id, false, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: withdrawn outbound %s cleanup failed: %s', card.id, String(error)))
+      return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
+    }
+    if (card.ticketId !== undefined) {
+      const target = card.observerBinding?.target
+      const ticket = this.store.tickets.get(card.ticketId)
+      let version: string | undefined
+      if (target?.kind === 'ticket-answer') {
+        if (target.ticketId === card.ticketId) version = target.questionVersion
+      } else if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
+        version = ticket.attention.id
+      }
+      let cleared = false
+      if (ticket !== undefined && ticket.ended === undefined) {
+        try {
+          this.store.atomic(() => {
+            const live = this.store.tickets.get(card.ticketId!)
+            if (version !== undefined && live !== undefined) cleared = this.consumeAnsweredQuestion(live, version)
+          })
+          this.noteAs(card.ticketId, `[属主撤卡] 已撤回问题卡 ${card.id}（原因：${why}）`, 'owner')
+        } catch (error) {
+          this.d.logger.warn('superagent: withdrawn ticket card %s note failed: %s', card.id, String(error))
+        }
+        if (cleared) this.questionTick()
+        this.pass()
+      }
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      return { ok: true, id: card.id, state: 'withdrawn', ticket_id: card.ticketId, reason: why, at }
+    }
+    this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+    return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
+  }
+
+  /**
    * #934: a card that is no longer waiting, and where it went: its decision (when, by whom, its first line), or the stage of
    * the ticket it was asked on. Nothing changes; the answer only tells the decider what to look at instead.
    */
@@ -2886,7 +2938,10 @@ export class SuperagentHost {
     const ticketId = known?.ticketId ?? known?.outbound?.ticketId
     let now: Record<string, unknown> | undefined
     let where = 'this host has no record of it'
-    if (known?.decided !== undefined) {
+    if (known?.withdrawn !== undefined) {
+      now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, by: known.withdrawn.by, reason: known.withdrawn.reason } }
+      where = `it was withdrawn at ${known.withdrawn.at} by ${known.withdrawn.by}: ${known.withdrawn.reason}`
+    } else if (known?.decided !== undefined) {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
       // time, the host's fixed text); a later owner decision, even in the same millisecond, stays the owner's.
@@ -4099,14 +4154,16 @@ export class SuperagentHost {
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
    */
-  answer(ticketId: string, text: string, option?: string): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown): Record<string, unknown> {
     const body = text.trim()
+    const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
-    if (body === '' && (option === undefined || option === '')) return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
+    if (body === '' && (option === undefined || option === '') && !hasFiles) return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'no open ticket has that id' }
     if (ticket.attention === undefined) {
       if (option !== undefined && option !== '') return { ok: false, code: 'no-question', error: 'that ticket has no open question, so there is no option to answer; send the text alone to leave the holder a note' }
+      if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
       try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
@@ -4115,15 +4172,15 @@ export class SuperagentHost {
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
     if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
     const target = card?.observerBinding?.target
-    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined
+    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined && card.withdrawn === undefined
       && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
     if (option !== undefined && option !== '') {
       if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
-      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body), card: open.id }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files), card: open.id }
     }
-    // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
-    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
-    return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body)
+    // #888 D3: a question with an option that needs input is answered on the decision page or with explicit option + inputs.
+    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> [--note <说明>] [--file <路径>]（或 user answer … --option）作答，也可到决策页作答` }
+    return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body, files)
   }
 
   /**
