@@ -11,9 +11,9 @@
 
 | 关联单 / PR | 状态 | 已覆盖范围 | 与本文剩余范围的边界 |
 |---|---|---|---|
-| `#995`（`ae3ffa1b`） | **MERGED**（`next/0.8`） | `#838` 第一批 **H + A**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 `writeHomeA2a` → `onHomeA2aWritten` 原子热加载生效（`src/live-net-config.ts`、`src/index.ts:292-295, 3400-3415`），删 peer 清 `cardCache`/`signedDiscoveryPeers`；`teamScope` 即时生效；控制面 `GET /__dsh_a2a/net-doctor`、双侧 `POST /a2a/link-check`（四门顺序不出站、统一 404）与组队顾问只读工具 `superagent_net_doctor`（`src/faces/net-doctor.ts`、`src/net-doctor.ts`、`src/superagent/host/builder-tools.ts:190`）。 | 仅落 `next/0.8`（`master` 未含）；`announce` 仍按重启生效；蓝图 diff/账本仍写“重启后生效”；`superagent_net_doctor` 未入 `TEAM_TOOLS`。 |
+| `#995`（`ae3ffa1b`） | **MERGED**（已含于 `master` 与 `next/0.8`，自 `v0.8.5` 起发布：`v0.8.5`/`v0.8.6`/`v0.8.7`） | `#838` 第一批 **H + A**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 `writeHomeA2a` → `onHomeA2aWritten` 原子热加载生效（`src/live-net-config.ts`、`src/index.ts:292-295, 3400-3415`），删 peer 清 `cardCache`/`signedDiscoveryPeers`；`teamScope` 即时生效；控制面 `GET /__dsh_a2a/net-doctor`、双侧 `POST /a2a/link-check`（四门顺序不出站、统一 404）与组队顾问只读工具 `superagent_net_doctor`（`src/faces/net-doctor.ts`、`src/net-doctor.ts`、`src/superagent/host/builder-tools.ts:190`）。 | 自 `v0.8.5` 起发布（`master` `0.8.7` 已含）；`v0.8.5` 之前的旧版节点尚无热加载；`announce` 仍按重启生效；蓝图 diff/账本仍写“重启后生效”；`superagent_net_doctor` 未入 `TEAM_TOOLS`。 |
 | `#1053`（Refs `#57`） | **OPEN Draft**（纯文档） | `#57` 跨主机直投三方案比较（`docs/design/57-direct-delivery-options.md`）：确认沿用方案 A（本 home 宿主一跳转发，`src/direct-forward.ts`），C（zone 解析）复用为地址发现输入，B（多主机户口）非前置条件。 | `#57` 方案 A 仍前提收发宿主可达，**不是** `#838` 的 D 中继；`#57` 的 C（zone 解析）**不是** `#838` 的 C-min（配对钉公钥）。 |
-| `#1054`（Closes `#856`） | **OPEN Ready** | 组队顾问蓝图在 superagent 团队画布单条增删外部 CLI 请求方：`canvas.requester.add` / `canvas.requester.remove`（仅 superagent 团队画布、仅远端 `CLI_HANDLE_RE`、禁整表替换、复用 `linkCanvasRequester` home 钉选、owner-local `confirm`、diff 展示主机标识/跨画布登记/变更前后列表及「bot 名单与规则不变」、移除即刻拒入站与结算重检）。 | 覆盖的是**接收方单机手工/顾问单条登记**；跨主机配对自动带入已验签 `callerUrl` 作为 `home` 与普通画布成对落盘仍属 `#838` G / P4。 |
+| `#1054`（Closes `#856`） | **OPEN Ready** | 组队顾问蓝图在 superagent 团队画布单条增删外部 CLI 请求方：`canvas.requester.add` / `canvas.requester.remove`（仅 superagent 团队画布、仅远端 `CLI_HANDLE_RE`、禁整表替换、复用 `linkCanvasRequester` home 钉选、owner-local `confirm`、diff 展示主机标识/跨画布登记/变更前后列表及「bot 名单与规则不变」；移除取消该画布登记，待不再存在其他有效画布链接后入站准入与结算重检即停止放行，以最终合入版本为准）。 | 覆盖的是**接收方单机手工/顾问单条登记**；跨主机配对自动带入已验签 `callerUrl` 作为 `home` 与普通画布成对落盘仍属 `#838` G / P4。 |
 
 ---
 
@@ -28,15 +28,16 @@
   1. **蓝图 diff 与账本结果文案与实际热加载行为矛盾**：`src/superagent/host/builder-tools.ts:130-133` 对 `network.set`、`network.peer.add/remove`、`network.originClaimByPeer.set` 仍全部输出「重启后生效」，`src/superagent/host/builder-tools.ts:202` 工具描述仍写 `take effect on restart`，`src/superagent/host/staffing.ts:647` 仍对全部网络 op 统一返回 `takesEffect: 'after a restart'`。这会误导属主与组队顾问在已热加载的场景下重复重启宿主。
   2. **`announce` 热切换缺口**：若要完整达成 `#838 §3 H` 的 6 键热加载，需要让发现通告器响应 `onHomeA2aWritten` 启停；若属主接受 `announce` 保持重启生效，也必须在 diff 与账本中按键精确区分（`announce` 标“重启后生效”，其余 5 键标“热加载立即生效”）。
   3. **防解构捕获旧快照的静态回归检查缺失**：`liveNet.config` 依赖属性 getter；一旦后续代码写出 `const { peers } = config` 并在长生命周期闭包中复用，就会静默绕过热加载。需补一条单测/静态检查守住读点约束。
-  4. **跨版本能力探测缺失**：`master` 节点尚无热加载；后续成对蓝图向对端下发网络变更时，需按对端能力区分是否提示“对端版本较旧，需重启生效”。
+  4. **跨版本能力探测缺失**：`v0.8.5` 之前的旧版节点尚无热加载；后续成对蓝图向对端下发网络变更时，需依据**对端版本号或显式能力位**（而非 git 分支）判断是否提示“对端版本较旧，需重启生效”。
 
 ### 2.2 体检（A）
 
 - **现状（`ade3e1b9`）**：
   - 本机有效配置/来源层/冲突检查、离线规则检查、未验证 `claimRejectsRecent` 提示、控制面 `GET /__dsh_a2a/net-doctor`、双侧 `POST /a2a/link-check` 与组队顾问工具 `superagent_net_doctor` 均已合入（`#995`）。
+  - `tests/unit/net-doctor.spec.ts` 已具备前两类本机诊断单测：loopback 绑定且 `originClaimUrl` 为空（`claim-url-loopback`，`#814`）以及受众未命中归属本机（`boundMisses` → `audience-miss`、`about: 'this-host'`）。
 - **剩余缺口**：
-  1. **外层角色边界漏列 `superagent_net_doctor`**：`src/superagent/host/role-tools.ts:132` 已将其加入 `BUILDER_TOOLS`，但 `role-tools.ts:137` 的 `TEAM_TOOLS` 漏列该名，导致 `memberBoundary()` 对成员/观察者外层放行、仅靠 `builder-tools.ts:196` 内层 `isBuilder` 拒绝（`not-builder`）。需补入 `TEAM_TOOLS` 使外层可见性与内层守卫一致（同步对齐 `#909`）。
-  2. **结构化修复建议与三类故障合成回归未补齐**：当前 `net-doctor` 返回问题诊断，但未输出「本机可执行建议蓝图片段（只读建议，仍走属主确认）」；`#838 §5` 指定的三类经典故障合成夹具（loopback `originClaimUrl`、受众未命中、跨主机误用蓝图）端到端体检→修法断言尚未补全。
+  1. **外层角色边界漏列 `superagent_net_doctor`**：`src/superagent/host/role-tools.ts:132` 已将其加入 `BUILDER_TOOLS`，但 `role-tools.ts:137` 的 `TEAM_TOOLS` 漏列该名，导致两处外层可见面一并放行：（1）`memberBoundary()` 对成员/观察者放行；（2）`RoleTools.sync` 对无角色的**非团队普通会话**走 `hideTeamTools`（`role-tools.ts:345`，仅隐藏 `TEAM_TOOLS`），因此普通会话同样可见它。两处实际调用均靠 `builder-tools.ts:196` 内层 `isBuilder` 拒绝（`not-builder`）。补入 `TEAM_TOOLS` 可同时收走这两处外层泄漏（与 `#909` / `#1058` 保持一致）。
+  2. **结构化修复建议与剩余故障端到端回归未补齐**：当前 `net-doctor` 返回问题诊断，但未输出「本机可执行建议蓝图片段（只读建议，仍走属主确认）」；该建议片段**仅可由本机已验证的 findings（`about: 'this-host'`）派生**，必须严格保留 `src/net-doctor.ts:6-9` 既有约束——**绝不从未经验证的 `claimRejectsRecent` 为任一方起草配置变更**。回归测试方面，`tests/unit/net-doctor.spec.ts` 已有 `claim-url-loopback` 与本机 `boundMisses` 两条单测，真正剩余的是第三类（跨主机误用蓝图，依赖 Slice 1 的 `targetHost`）以及「体检 → 建议蓝图 → 修法」端到端断言。
   3. **无独立 CLI 只读入口**：运维排障目前只能经控制面 HTTP 或 builder 会话调用，缺少只读 `a2a-net doctor` 命令（可选增强，不放宽控制面鉴权）。
 
 ### 2.3 列表只增删与目标主机核对（E）及成对蓝图（G）
@@ -81,7 +82,7 @@
 
 | 分片 | 范围 | 前置依赖 | 验收要点 |
 |---|---|---|---|
-| **Slice 1（推荐最小下一片）：E + H/A 尾项** | `network.audience.add/remove`、`network.set` 受众整表退出路径；蓝图 `targetHost` 强校验（`wrong-host`）与 diff 首行展示；按实际键区分热加载与重启文案（`builder-tools.ts`、`staffing.ts`）；`superagent_net_doctor` 补入 `TEAM_TOOLS`；防 `config` 解构直读检查与三类故障合成体检夹具。 | 无（纯本机收紧，不改协议与信任锚） | 目标主机不符直接拒；增删受众不冲掉其余项且回滚干净；热加载键不再误报“重启后生效”；非 builder 外层不可见 `superagent_net_doctor`。 |
+| **Slice 1（推荐最小下一片）：E + H/A 尾项** | `network.audience.add/remove`、`network.set` 受众整表退出路径；蓝图 `targetHost` 强校验（`wrong-host`）与 diff 首行展示；按实际键区分热加载与重启文案（`builder-tools.ts`、`staffing.ts`）；`superagent_net_doctor` 补入 `TEAM_TOOLS`；防 `config` 解构直读检查；基于本机已验证 findings 的只读建议蓝图片段（严禁采信 `claimRejectsRecent`）与跨主机误用蓝图 / 体检→修法端到端回归。 | 无（纯本机收紧，不改协议与信任锚） | 目标主机不符直接拒；增删受众不冲掉其余项且回滚干净；热加载键不再误报“重启后生效”；非 builder 角色与非团队普通会话外层均不可见 `superagent_net_doctor`。 |
 | **Slice 2：G 成对蓝图 + P4 观测自动准入** | 签名成对蓝图对象、15 分钟一次性邀请码（原子消费 + 公钥指纹校验）、B 侧待处理卡上限（20/3/24h）与限速、双端各自本机确认、接收方取已验签 `callerUrl` 自动写画布链接与 `home`、单边撤回（含 `replaceHome: true`）与收尾双向 `link-check`。 | Slice 1（依赖 `targetHost` 与增删 op） + `#1054` 合入（若复用团队画布 requester 写口）；仅限可互达主机，**不依赖 C-min**。 | 互达两主机（Host A ↔ Host B）端到端建联零重启、零手工算 `home`；指纹不一致/邀请码重放/超上限均拒绝且零配置写入；单边拒绝可一键回滚。 |
 | **Slice 3a：C-min 协议补充稿（纯设计/裁定）** | `delivery-origin-auth` 补充稿：配对钉公钥与地址白名单的数据模型、威胁分析、默认关与非 TOFU 规则、撤销与轮换策略。 | Slice 2（或并行起草，但必须先获属主裁定才可开工 3b） | 非作者安全评审 PASS + 属主明文拍板，未裁定前零代码改动。 |
 | **Slice 3b：D 中继 + 经中继首次接触与中继 `home`** | 端点对中继授权蓝图、最终受众校验、非 `/a2a/direct` 路径幂等去重、经中继配对与中继 `home`。 | Slice 2 + Slice 3a 属主裁定通过 | 经属主自有中继宿主（Host R）打通不可直连的 Host A ↔ Host B，零操作系统 portproxy、零重启；未授权端点对与篡改受众一律拒绝。 |
