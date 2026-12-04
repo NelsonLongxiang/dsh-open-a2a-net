@@ -281,9 +281,9 @@ export function extractTranscript(logText: string, limit = TRANSCRIPT_DEFAULT_LI
   return collectEntries(logText, clampEntry).slice(-limit)
 }
 
-/** All turns with whitespace flattened and nothing cut, for paging (#951): the cut is applied per page. */
+/** All turns with whitespace flattened and bounded to TRANSCRIPT_PAGE_CHARS_MAX (#990), so cached transcripts never retain multi-MB entries beyond what pageTranscript can emit. */
 export function parseTranscriptEntries(logText: string): TranscriptEntry[] {
-  return collectEntries(logText, flatten)
+  return collectEntries(logText, text => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX))
 }
 
 /** The largest per-entry text a page may ask for (#951); the default stays the historical cap. */

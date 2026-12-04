@@ -16,8 +16,10 @@ export interface TeamMcpServer {
   readonly name: string
   readonly url: string
   readonly transport: 'streamable-http'
-  /** The tools members may call; absent: every tool the server offers. */
+  /** The tools members may call; absent: every tool permitted by the server's mode. */
   readonly tools?: readonly string[]
+  /** Opt in to a dedicated market ygl upstream and a fixed scope for its compatibility tools. */
+  readonly marketYgl?: { readonly prefix: string; readonly scope: string }
 }
 
 export const MCP_SERVERS_MAX = 4
@@ -57,7 +59,18 @@ export function parseMcpServers(raw: unknown): { ok: true; servers: readonly Tea
     if (e.routerTools !== undefined) return { ok: false, error: `${where}.routerTools: the router gets no team MCP tools yet (members only in this version)` }
     const tools = list(e.tools, 'tools')
     if (typeof tools === 'string') return { ok: false, error: tools }
-    out.push({ name: e.name, url: url.toString(), transport: 'streamable-http', ...(tools !== undefined ? { tools } : {}) })
+    let marketYgl: TeamMcpServer['marketYgl']
+    if (e.marketYgl !== undefined) {
+      const pilot = e.marketYgl as Record<string, unknown> | null
+      if (pilot === null || typeof pilot !== 'object' || Array.isArray(pilot) || Object.keys(pilot).some(key => key !== 'prefix' && key !== 'scope') ||
+        typeof pilot.prefix !== 'string' || !/^[a-z][a-z0-9]{0,15}$/.test(pilot.prefix) ||
+        typeof pilot.scope !== 'string' || !/^(bench|dept):[A-Za-z0-9._-]{1,64}$/.test(pilot.scope)) {
+        return { ok: false, error: `${where}.marketYgl needs a market prefix and an explicit bench: or dept: scope` }
+      }
+      if (out.some(server => server.marketYgl !== undefined)) return { ok: false, error: 'only one market ygl pilot per team' }
+      marketYgl = { prefix: pilot.prefix, scope: pilot.scope }
+    }
+    out.push({ name: e.name, url: url.toString(), transport: 'streamable-http', ...(tools !== undefined ? { tools } : {}), ...(marketYgl !== undefined ? { marketYgl } : {}) })
   }
   return { ok: true, servers: out.length > 0 ? out : undefined }
 }
@@ -76,7 +89,7 @@ const TIMEOUT_MS = 30_000
 const RECORDS_KEPT = 200
 
 export class McpError extends Error {
-  constructor(readonly code: 'token-unavailable' | 'token-refused' | 'no-seat' | 'unknown-server' | 'not-allowed' | 'changed' | 'authority' | 'server', message: string) { super(message) }
+  constructor(readonly code: 'token-unavailable' | 'token-refused' | 'no-seat' | 'unknown-server' | 'not-allowed' | 'changed' | 'authority' | 'market-ygl-arguments' | 'server', message: string) { super(message) }
 }
 
 /** The text of a streamable-HTTP answer: plain JSON, or the `data:` lines of an event stream; the message with `id`. */
@@ -176,7 +189,24 @@ export class TeamMcp {
   offered(name: string): readonly McpToolInfo[] {
     const server = this.d.servers().find(s => s.name === name)
     if (server === undefined) return []
-    return (this.catalog.get(name) ?? []).filter(t => server.tools === undefined || server.tools.includes(t.name))
+    const tools = this.catalog.get(name) ?? []
+    const pilot = server.marketYgl
+    if (pilot !== undefined && !tools.some(tool => tool.name === pilot.prefix + '__read')) return []
+    const allowed = tools.filter(tool => this.allowed(server, tool.name))
+    if (pilot === undefined) return allowed
+    return allowed.map(tool => {
+      const read = tool.name === pilot.prefix + '__read'
+      const action = read ? 'search' : 'add'
+      const fields = read ? ['query'] : ['name', 'body']
+      return {
+        name: tool.name,
+        description: read ? 'Search notes in the team’s market ygl workspace.' : 'Add an inline note to the team’s market ygl workspace.',
+        inputSchema: { type: 'object', properties: {
+          domain: { type: 'string', enum: ['kb'] }, action: { type: 'string', enum: [action] },
+          ...Object.fromEntries(fields.map(field => [field, { type: 'string' }])),
+        }, required: ['domain', 'action', ...fields] },
+      }
+    })
   }
 
   /** Read every server's tool list again (the team's servers or seats changed). */
@@ -221,6 +251,10 @@ export class TeamMcp {
       const result = await this.call(server, 'tools/list', {}, seat)
       this.stillCurrent(server)
       const tools = Array.isArray(result.tools) ? result.tools as Array<Record<string, unknown>> : []
+      const pilot = server.marketYgl
+      if (pilot !== undefined && !tools.some(tool => tool?.name === pilot.prefix + '__read')) {
+        throw new Error('market ygl pilot requires the upstream compatibility read tool')
+      }
       this.endpoints.set(name, server.url)
       this.catalog.set(name, tools.filter(t => typeof t.name === 'string' && TOOL.test(t.name)).map(t => ({ name: t.name as string, ...(typeof t.description === 'string' ? { description: t.description.slice(0, 1_000) } : {}), ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}) })))
       this.problems.delete(name)
@@ -271,7 +305,7 @@ export class TeamMcp {
   }
 
   /** A server's whole configuration as the owner saved it: name, endpoint and allowed tools. */
-  private configOf(server: TeamMcpServer): string { return JSON.stringify([server.name, server.url, server.transport, server.tools ?? null]) }
+  private configOf(server: TeamMcpServer): string { return JSON.stringify([server.name, server.url, server.transport, server.tools ?? null, server.marketYgl ?? null]) }
 
   /**
    * #690 re-review F4: the server a request is about to go to is still the one this call started with — same endpoint, same
@@ -354,17 +388,32 @@ export class TeamMcp {
     }
   }
 
-  private allowed(server: TeamMcpServer): (tool: string) => boolean {
-    return tool => server.tools === undefined || server.tools.includes(tool)
+  private allowed(server: TeamMcpServer, name: string): boolean {
+    const pilot = server.marketYgl
+    return (server.tools === undefined || server.tools.includes(name)) &&
+      (pilot === undefined || name === pilot.prefix + '__read' || name === pilot.prefix + '__write')
   }
 
-  /** M2: one tool call as the member's seat, for its running ticket; recorded without arguments or result. */
+  /** The old kb tools have workspace-wide defaults. Send only a recognized operation with the saved scope. */
+  private marketYglArgs(pilot: NonNullable<TeamMcpServer['marketYgl']>, tool: string, args: Record<string, unknown>): Record<string, unknown> {
+    const read = tool === pilot.prefix + '__read'
+    const keys = read ? ['domain', 'action', 'query'] : ['domain', 'action', 'name', 'body']
+    if (args.domain !== 'kb' || args.action !== (read ? 'search' : 'add') ||
+      Object.keys(args).some(key => !keys.includes(key)) ||
+      keys.some(key => typeof args[key] !== 'string' || args[key].trim() === '' || args[key].includes('\0')) ||
+      String(read ? args.query : args.name).trimStart().startsWith('-')) {
+      throw new McpError('market-ygl-arguments', 'market ygl accepts kb/search with query or kb/add with name and body; the team sets the scope')
+    }
+    return { ...args, scope: pilot.scope }
+  }
+
+  /** M2: one tool call as the caller's seat; recorded without arguments or result. */
   async callTool(name: string, tool: string, args: Record<string, unknown>, who: { by: string; seat?: string; ticketId?: string; authority?: Guard }): Promise<{ text: string; size: number; clipped: boolean; isError: boolean }> {
     const at = this.d.now()
     const base = { at, server: name, tool, by: who.by, ...(who.seat !== undefined ? { seatId: who.seat } : {}), ...(who.ticketId !== undefined ? { ticketId: who.ticketId } : {}) }
     let server: TeamMcpServer
     try { server = this.server(name) } catch (error) { this.record({ ...base, size: 0, outcome: 'refused' }); throw error }
-    if (!this.allowed(server)(tool)) {
+    if (!this.allowed(server, tool)) {
       this.record({ ...base, size: 0, outcome: 'refused' })
       throw new McpError('not-allowed', `${tool} is not among ${name}'s tools the owner allowed`)
     }
@@ -373,7 +422,8 @@ export class TeamMcp {
       throw new McpError('no-seat', "you have no seat id yet: the market issues tokens to seats in this host's roster")
     }
     try {
-      const result = await this.call(server, 'tools/call', { name: tool, arguments: args }, who.seat, who.authority)
+      const parameters = server.marketYgl === undefined ? args : this.marketYglArgs(server.marketYgl, tool, args)
+      const result = await this.call(server, 'tools/call', { name: tool, arguments: parameters }, who.seat, who.authority)
       const clipped = clipResult(result)
       const isError = result.isError === true
       this.clearFault(name, who.seat)
@@ -382,7 +432,7 @@ export class TeamMcp {
     } catch (error) {
       const tokenFault = error instanceof McpError && (error.code === 'token-refused' || error.code === 'token-unavailable')
       if (tokenFault) { this.setFault(name, who.seat, error.message); this.d.toolsChanged?.() }
-      this.record({ ...base, size: 0, outcome: tokenFault ? error.code as 'token-refused' | 'token-unavailable' : error instanceof McpError && (error.code === 'authority' || error.code === 'changed') ? 'refused' : 'error' })
+      this.record({ ...base, size: 0, outcome: tokenFault ? error.code as 'token-refused' | 'token-unavailable' : error instanceof McpError && (error.code === 'authority' || error.code === 'changed' || error.code === 'market-ygl-arguments') ? 'refused' : 'error' })
       throw error
     }
   }
