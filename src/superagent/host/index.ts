@@ -51,6 +51,7 @@ import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TR
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
+import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -308,7 +309,7 @@ export class SuperagentHost {
       repoOf: member => this.settingsValue.repos[member],
       excluded: ticketId => this.credentialExcluded(ticketId),
       memberNotes: (member, ticket) => [...this.memberNotes(member, ticket), ...this.ticketFileHost.files.assignmentLines(ticket.id, member)],
-      deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine,
+      deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine, noteAs: (ticketId, text, author) => { this.noteAs(ticketId, text, author) },
       paused: () => this.settingsValue.paused,
       ready: () => this.yglReady(),
       cancelTurn: member => this.d.cancelTurn?.(member) === true,
@@ -429,12 +430,12 @@ export class SuperagentHost {
       grantFiles: record => this.d.grantFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')) ?? { ok: false, error: 'this host cannot grant files' },
       revokeFiles: record => this.d.revokeFiles?.(record.by, record.files ?? [], this.settings.canvas ?? '', record.address.replace(/@[0-9a-f]{8}$/, '')),
       narrowReceipt:(binding,caller,message)=>this.d.narrowRecovery?.receipt(binding,caller,message)===true,
-      narrowNote:(ticketId,text)=>{try{const ticket=this.store.tickets.get(ticketId);if(!ticket||ticket.ended)return false;if(!ticket.inputs.some(input=>input.kind==='note'&&input.text===text))this.engine.note(ticketId,text);return true}catch{return false}},
+      narrowNote:(ticketId,text)=>{try{const ticket=this.store.tickets.get(ticketId);if(!ticket||ticket.ended)return false;if(!ticket.inputs.some(input=>input.kind==='note'&&input.text===text))this.noteAs(ticketId,text,'host');return true}catch{return false}},
       query: async (record, attempt) => d.outboundOutcome?.({ sender: attempt.sender, task: attempt.task, address: record.address, message: record.approval!.message }) ?? { delivery: 'unknown' }, logger: d.logger, now: () => this.now(),
       // Only a note actually added wakes another pass: one already in the ticket must not, or a checkpoint that keeps failing
       // to save would wake pass after pass without end (#882 review B1).
-      noteOnce: (ticketId, text) => { let added = false; const result = writeTicketNoteOnce(this.store.tickets.get(ticketId), text, t => { this.engine.note(ticketId, t); added = true }); if (added) queueMicrotask(() => { this.pass() }); return result },
-      note: (ticketId, text) => { try { this.engine.note(ticketId, text); this.pass() } catch (error) { this.d.logger.warn('superagent: outbound note on %s lost: %s', ticketId, String(error)) } } })
+      noteOnce: (ticketId, text) => { let added = false; const result = writeTicketNoteOnce(this.store.tickets.get(ticketId), text, t => { this.noteAs(ticketId, t, 'host'); added = true }); if (added) queueMicrotask(() => { this.pass() }); return result },
+      note: (ticketId, text) => { try { this.noteAs(ticketId, text, 'host'); this.pass() } catch (error) { this.d.logger.warn('superagent: outbound note on %s lost: %s', ticketId, String(error)) } } })
     this.narrowOutbound=new NarrowOutboundRecovery({outbound:this.outbound,now:()=>Date.parse(this.now()),
       approval:record=>{if(!this.settingsValue.sources.a2a||this.settingsValue.paused)return undefined;const t=this.store.tickets.get(record.ticketId);return t&&!t.ended?legacyOutboundApproval(record,this.decisions.retainedForRecovery(record.card),this.settingsValue.canvas??'',Date.parse(this.now())):undefined},
       identity:()=>this.d.narrowRecovery?.identity(this.a2a.address??''),
@@ -444,7 +445,7 @@ export class SuperagentHost {
       path: join(dir, 'reviews.json'), reviewer: () => this.settingsValue.reviewer, logger: d.logger,
       // #877 (owner decision 2026-11-24): review requests carry a task id recorded before the send, from the team identity.
       ...reviewRoute(this.a2a),
-      note: (ticketId, text) => { try { this.engine.note(ticketId, text); this.pass() } catch (error) { this.d.logger.warn('superagent: review verdict of %s not noted: %s', ticketId, String(error)) } },
+      note: (ticketId, text) => { try { this.noteAs(ticketId, text, 'host'); this.pass() } catch (error) { this.d.logger.warn('superagent: review verdict of %s not noted: %s', ticketId, String(error)) } },
     })
     this.engine = new Engine({
       repo: this.store,
@@ -1506,6 +1507,22 @@ export class SuperagentHost {
   }
 
   /**
+   * #1049: write a ticket note through the engine and stamp its author in the same unit of work. Delivery to the member runs
+   * in a microtask after this returns, so the member never reads the note unstamped. The author is the caller's role, set by
+   * the host at the write site; nothing in the note's text can choose it.
+   * @param author - owner, observer, router or host.
+   * @throws what the engine throws: an unknown or ended ticket.
+   */
+  noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
+    return this.store.atomic(() => {
+      const known = new Set((this.store.tickets.get(ticketId)?.inputs ?? []).map(input => input.id))
+      const ticket = this.engine.note(ticketId, text)
+      if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
+      return ticket
+    })
+  }
+
+  /**
    * R7b: the observer leaves a note on one of this team's open tickets. It reaches the member holding it as a fact that
    * grants nothing, like the router's notes; it cannot change, stop or reassign the ticket. A note carrying a question's
    * `[提问 <ticket>]` token handles that question, and starts the no-loop hour on the ticket.
@@ -1516,7 +1533,7 @@ export class SuperagentHost {
     if (body === '' || body.length > 4_000) return { ok: false, code: 'text', error: 'text must be 1..4000 characters' }
     const ticket = this.store.tickets.get(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'name an open ticket of this team' }
-    try { this.engine.note(ticketId, `[观察者留言] ${body}`) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+    try { this.noteAs(ticketId, `[观察者留言] ${body}`, 'observer') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
     const at = Date.parse(this.now())
     this.questionGate.notedOn(ticketId, at)
     this.questionGate.acted(session, body, at)
@@ -3135,7 +3152,7 @@ export class SuperagentHost {
         const accepted = this.engine.report(binding.ticketId, report)
         if (intent !== undefined) {
           // Existing TicketInput kind, no upstream/schema change. This witness commits with the accepted report.
-          accepted.inputs.push({ id: 'deliverable-intent:' + intent, kind: 'note', text: 'Accepted final-delivery declaration', at: this.now() })
+          accepted.inputs.push(authoredNote({ id: 'deliverable-intent:' + intent, kind: 'note', text: 'Accepted final-delivery declaration', at: this.now() }, 'host'))
           this.store.tickets.save(accepted)
         }
         return accepted
@@ -3195,8 +3212,8 @@ export class SuperagentHost {
           if (session !== this.routerSession || this.deliveryResultSettled(parent) || JSON.stringify(this.acceptedDeliveryGroup(root)) !== JSON.stringify(declarations) || this.deliverySplitVersion(root) !== integration.splitVersion) throw Error('integration precondition changed')
           const reply = this.engine.reply({ purpose: 'result', ticketId: root, text })
           const ticket = this.store.tickets.get(root)!
-          ticket.inputs.push({ id: 'deliverable-integration:' + integration.intentId, kind: 'note', at: integration.at,
-            text: JSON.stringify({ version: 1, integration, replyId: reply.id }) })
+          ticket.inputs.push(authoredNote({ id: 'deliverable-integration:' + integration.intentId, kind: 'note', at: integration.at,
+            text: JSON.stringify({ version: 1, integration, replyId: reply.id }) }, 'host'))
           this.store.tickets.save(ticket)
         })
       } catch (error) {
@@ -4136,7 +4153,7 @@ export class SuperagentHost {
     if (ticket.attention === undefined) {
       if (option !== undefined && option !== '') return { ok: false, code: 'no-question', error: 'that ticket has no open question, so there is no option to answer; send the text alone to leave the holder a note' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
-      try { this.engine.note(ticketId, `[属主留言] ${body}`) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
       return { ok: true, noted: true, ticketId }
     }
