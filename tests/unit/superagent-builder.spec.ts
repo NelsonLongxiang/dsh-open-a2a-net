@@ -5,11 +5,11 @@
  */
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { orgInventory, registerBuilderIssueTools, type InventoryTeam } from '../../src/superagent/host/builder-tools.ts'
+import { blueprintDiff, orgInventory, registerBuilderIssueTools, type DiffContext, type DiffTeamState, type InventoryTeam } from '../../src/superagent/host/builder-tools.ts'
 import { BUILDER_PRESET, BUILDER_TOOLS, memberBoundary, roleToolRefusal } from '../../src/superagent/host/role-tools.ts'
 import { RULE_TEMPLATES } from '../../src/superagent/host/rule-templates.ts'
 
-const R = 'session-r0000000', M = 'session-m0000000', O = 'session-o0000000', FREE = 'session-f0000000'
+const R = 'session-r0000000', M = 'session-m0000000', O = 'session-o0000000', FREE = 'session-f0000000', JOINED = 'session-j0000000'
 
 describe('the builder\'s guard', () => {
   it('reads and proposes only: its list, nothing that writes or leaves', () => {
@@ -93,40 +93,160 @@ describe('#791: the builder checks itself and files issues through the owner', (
 })
 
 describe('the inventory', () => {
+  const UNJOINED = 'session-u0000000'
   const team: InventoryTeam = {
     ref: 't-1',
     settings: {
       canvas: 'docs', router: R, members: [M, O], observers: [O],
+      approvers: [M],
+      sources: { a2a: true }, progressOff: true, decisionPush: true, reviewer: 'dsh/12345678',
       rules: [{ name: 'take-docs', text: '接文档请求', enabled: true }], dispatch: '按仓库派单',
       profiles: { [M]: { role: '写文档', rules: [{ name: 'own-repo', text: '只接 acme/docs' }] } },
       repos: { [M]: 'acme/docs' }, acceptMode: 'auto',
-      // W3 fields the host's settings carry; the inventory must never show them.
-      ...({ bots: { a2a: ['market/0123456789abcdef'] }, allowed: { workbench: ['owner'], a2a: ['x/0123456789abcdef'], github: ['someone'] }, mcp: [{ name: 'market', url: 'http://127.0.0.1:9890/mcp' }], prepare: { command: '/home/alice/prep.sh', timeoutMs: 1 }, extraTools: { member: ['bash'] }, blockedTools: ['web_fetch'], github: { repos: ['acme/docs'] }, approvers: [M] } as object),
+      // W3 fields and an unknown sensitive field the host's settings carry; the inventory must never show them.
+      ...({ bots: { a2a: ['market/0123456789abcdef'] }, allowed: { workbench: ['owner'], a2a: ['x/0123456789abcdef'], github: ['someone'] }, mcp: [{ name: 'market', url: 'http://127.0.0.1:9890/mcp' }], prepare: { command: '/home/alice/prep.sh', timeoutMs: 1 }, extraTools: { member: ['bash'] }, blockedTools: ['web_fetch'], github: { repos: ['acme/docs'] }, secretToken: 's3cr3t-w3-value' } as object),
     } as never,
     revisions: { team: 3, dispatch: 1, [`member:${M}`]: 2 },
     seatOf: session => session === M ? 'seat-0000abcd' : undefined,
     children: [{ ref: 'ext/canvas/sales@0a1b2c3d', slots: 2 }],
   }
-  const out = orgInventory({ teams: [team], sessions: [R, M, O, FREE], nameOf: id => `name-${id.slice(8, 9)}`, presetOf: id => id === FREE ? 'superagent-member' : undefined,
-    staffing: [{ id: 'bp-1', state: 'done', source: 'owner-local', at: '2026-11-13T00:00:00Z', summary: '建队', ops: [{ op: 'team.create' }] }] })
+  const out = orgInventory({
+    teams: [team],
+    canvases: [
+      { name: 'docs', members: [{ ref: R, kind: 'local' }] },
+      { name: 'shared-bridge', label: '跨机桥', members: [{ ref: FREE, kind: 'local' }, { ref: 'dsh/446ce672', kind: 'remote' }, { ref: 'superagent-team/d6bf8b860fee4867', kind: 'cli' }] },
+    ],
+    sessions: [R, M, O, FREE],
+    unjoinedSessions: [UNJOINED],
+    nameOf: id => `name-${id.slice(8, 9)}`,
+    presetOf: id => id === FREE ? 'superagent-member' : id === UNJOINED ? 'superagent-observer' : undefined,
+    seatNameOf: id => id === M ? '文档席' : undefined,
+    titlePinnedOf: id => id === FREE || id === R,
+    staffing: [{ id: 'bp-1', state: 'done', source: 'owner-local', at: '2026-11-13T00:00:00Z', summary: '建队', ops: [{ op: 'team.create' }] }],
+  })
 
-  it('has what a builder needs: members by seat, roles and rules with revisions, root children, candidates, the ledger', () => {
+  it('has what a builder needs: members by seat, approvers, A2A settings, plain canvases, joined/unjoined candidates, session flags, the ledger (#968 I1)', () => {
     const teams = out.teams as Array<Record<string, unknown>>
-    expect(teams[0]).toMatchObject({ team: 't-1', canvas: 'docs', router: { session: R }, acceptMode: 'auto', root: { children: [{ ref: 'ext/canvas/sales@0a1b2c3d', slots: 2 }] },
-      rules: { team: [{ name: 'take-docs' }], teamRevision: 3, dispatch: '按仓库派单', dispatchRevision: 1 } })
+    expect(teams[0]).toMatchObject({
+      team: 't-1', canvas: 'docs',
+      router: { session: R, name: 'name-r', preset: null, seatNameSet: false, titlePinned: true },
+      approvers: [{ session: M, name: 'name-m' }],
+      a2aSettings: { sources: { a2a: true }, progressOff: true, decisionPush: true, reviewer: 'dsh/12345678' },
+      acceptMode: 'auto',
+      root: { children: [{ ref: 'ext/canvas/sales@0a1b2c3d', slots: 2 }] },
+      rules: { team: [{ name: 'take-docs' }], teamRevision: 3, dispatch: '按仓库派单', dispatchRevision: 1 },
+    })
     expect(teams[0]!.members).toEqual([
-      { seatId: 'seat-0000abcd', session: M, name: 'name-m', preset: null, kind: 'member', role: '写文档', rules: [{ name: 'own-repo', text: '只接 acme/docs', enabled: true }], revision: 2, repo: 'acme/docs' },
-      { session: O, name: 'name-o', preset: null, kind: 'observer', rules: [], revision: 0 },
+      { seatId: 'seat-0000abcd', session: M, name: 'name-m', preset: null, kind: 'member', seatNameSet: true, titlePinned: false, role: '写文档', rules: [{ name: 'own-repo', text: '只接 acme/docs', enabled: true }], revision: 2, repo: 'acme/docs' },
+      { session: O, name: 'name-o', preset: null, kind: 'observer', seatNameSet: false, titlePinned: false, rules: [], revision: 0 },
     ])
-    expect(out.candidates).toEqual([{ session: FREE, name: 'name-f', preset: 'superagent-member' }])
+    // Plain canvases exclude team canvases ('docs') and classify local/remote/cli members.
+    expect(out.canvases).toEqual([
+      {
+        canvas: 'shared-bridge', label: '跨机桥',
+        members: [
+          { member: FREE, kind: 'local', name: 'name-f' },
+          { member: 'dsh/446ce672', kind: 'remote' },
+          { member: 'superagent-team/d6bf8b860fee4867', kind: 'cli' },
+        ],
+      },
+    ])
+    expect(out.candidates).toEqual([
+      { session: FREE, name: 'name-f', preset: 'superagent-member', joined: true, seatNameSet: false, titlePinned: true },
+      { session: UNJOINED, name: 'name-u', preset: 'superagent-observer', joined: false, seatNameSet: false, titlePinned: false },
+    ])
     expect(out.staffing).toEqual([{ id: 'bp-1', state: 'done', source: 'owner-local', at: '2026-11-13T00:00:00Z', summary: '建队', ops: ['team.create'] }])
   })
 
-  it('never shows a W3 field: bots, allow-lists, MCP, tool grants or blocks, GitHub, approvers, commands or paths', () => {
+  it('never shows a W3 field or an unknown sensitive field on settings: bots, allow-lists, MCP, tool grants or blocks, GitHub, commands, paths, secretToken', () => {
     // The note names the kinds it leaves out; the data itself must carry none of them.
     const { note: _note, ...data } = out
     const text = JSON.stringify(data)
-    for (const leak of ['bots', 'allowed', 'mcp', '9890', 'prepare', '/home/alice', 'extraTools', 'blockedTools', 'github', 'approvers', 'someone', 'market/0123456789abcdef']) expect(text, leak).not.toContain(leak)
+    for (const leak of ['bots', 'allowed', 'mcp', '9890', 'prepare', '/home/alice', 'extraTools', 'blockedTools', 'github', 'someone', 'market/0123456789abcdef', 'secretToken', 's3cr3t-w3-value']) expect(text, leak).not.toContain(leak)
+  })
+})
+
+describe('the inventory edge cases (#1040 review R1, R4, R9, R12)', () => {
+  const base: InventoryTeam = {
+    ref: 't-1',
+    settings: { canvas: 'docs', router: R, members: [M], observers: [], approvers: [M], reviewer: '', rules: [], dispatch: '', profiles: {}, repos: {}, acceptMode: 'auto' },
+    revisions: {}, seatOf: () => undefined, children: [],
+  }
+  const out = orgInventory({
+    teams: [base], sessions: [R, M, FREE], unjoinedSessions: [FREE, 'session-u0000000'],
+    nameOf: id => id === M ? 'dirty\nname\u0007' : id, presetOf: () => undefined,
+    seatNameOf: id => id === M ? '' : undefined, titlePinnedOf: () => false, staffing: [],
+  })
+  it('lists a joined session once, as joined, even when it is also named unjoined', () => {
+    expect((out.candidates as Array<{ session: string; joined: boolean }>).filter(c => c.session === FREE)).toEqual([expect.objectContaining({ session: FREE, joined: true })])
+  })
+  it('an empty reviewer reads as none, and an empty seat name is not a set seat name', () => {
+    expect((out.teams as Array<{ a2aSettings: { reviewer: unknown } }>)[0]!.a2aSettings.reviewer).toBeNull()
+    expect((out.teams as Array<{ members: Array<{ seatNameSet: boolean }> }>)[0]!.members[0]!.seatNameSet).toBe(false)
+  })
+  it('an approver\'s name is cleaned like every other shown name', () => {
+    expect((out.teams as Array<{ approvers: Array<{ name: string }> }>)[0]!.approvers).toEqual([{ session: M, name: 'dirty name' }])
+  })
+})
+
+describe('#968 I2: blueprintDiff shows current and proposed values including real member rules', () => {
+  const teamState: DiffTeamState = {
+    canvas: 'ops',
+    rules: [{ name: 'take-ops', text: '接运维单' }],
+    dispatch: '按空闲派单',
+    approvers: [M],
+    settings: { sources: { a2a: false }, progressOff: false, decisionPush: false, reviewer: 'dsh/11111111' },
+    memberRules: { 'seat-0000abcd': [{ name: 'own-repo', text: '只接 acme/docs' }] },
+  }
+  const diffCtx: DiffContext = {
+    canvases: { 'plain-a': [FREE, 'dsh/446ce672'] },
+    sessions: {
+      [FREE]: { joined: false, title: '旧标题', titlePinned: false, seatName: '旧席名' },
+      [JOINED]: { joined: true, titlePinned: false },
+    },
+    nameOf: id => id === M ? '文档席' : id === O ? '观察席' : id,
+  }
+
+  it('renders current and proposed values for team settings, approvers, canvases, sessions, and member:<seatId> rules', () => {
+    const lines = blueprintDiff([
+      { op: 'team.settings.set', params: { team: 't-ops', sources: { a2a: true }, decisionPush: true, reviewer: 'dsh/87654321' } },
+      { op: 'team.approvers.set', params: { team: 't-ops', approvers: [O] } },
+      { op: 'canvas.create', params: { canvas: 'new-bridge' } },
+      { op: 'canvas.member.add', params: { canvas: 'plain-a', member: 'superagent-team/d6bf8b860fee4867' } },
+      { op: 'canvas.member.remove', params: { canvas: 'plain-a', member: 'dsh/446ce672' } },
+      { op: 'session.join', params: { session: FREE } },
+      { op: 'session.title.set', params: { session: FREE, title: '新标题' } },
+      { op: 'session.seatName.set', params: { session: FREE, name: '新席名' } },
+      { op: 'team.rules.set', params: { team: 't-ops', scope: 'member:seat-0000abcd', value: [{ name: 'own-repo', text: '接全部仓库' }] } },
+      { op: 'session.join', params: { session: JOINED } },
+      { op: 'canvas.member.remove', params: { canvas: 'nowhere', member: FREE } },
+    ], team => team === 't-ops' ? teamState : undefined, diffCtx)
+
+    expect(lines[0]).toContain('现在：sources = {"a2a":false}；decisionPush = false；reviewer = "dsh/11111111"')
+    expect(lines[0]).toContain('改为：sources = {"a2a":true}；decisionPush = true；reviewer = "dsh/87654321"')
+    expect(lines[1]).toContain(`现在：${M}（文档席）`)
+    expect(lines[1]).toContain(`改为：${O}（观察席）`)
+    expect(lines[2]).toContain('现在：（不存在）')
+    expect(lines[2]).toContain('改为：普通画布 new-bridge')
+    expect(lines[3]).toContain(`现在：${FREE}、dsh/446ce672`)
+    expect(lines[3]).toContain(`改为：${FREE}、dsh/446ce672、superagent-team/d6bf8b860fee4867`)
+    expect(lines[4]).toContain(`现在：${FREE}、dsh/446ce672`)
+    // Exact: the removed member is gone from the proposed list, not merely listed after the right prefix.
+    expect(lines[4]!.split('\n')[2]).toBe(`   改为：${FREE}`)
+    expect(lines[5]).toContain('现在：未入网')
+    expect(lines[5]).toContain('改为：已入网')
+    expect(lines[6]).toContain('现在：「旧标题」（自动生成）')
+    expect(lines[6]).toContain('改为：「新标题」（已固定）')
+    expect(lines[7]).toContain('现在：「旧席名」')
+    expect(lines[7]).toContain('改为：「新席名」')
+    expect(lines[8]).toContain('现在：「own-repo」只接 acme/docs')
+    expect(lines[8]).not.toContain('（该席位当前规则）')
+    expect(lines[8]).toContain('改为：「own-repo」接全部仓库')
+    // An already joined session is said to be joined now; an unregistered canvas has nothing to remove from.
+    expect(lines[9]).toContain('现在：已入网')
+    expect(lines[9]).toContain('改为：已入网')
+    expect(lines[10]).toContain('现在：（未登记画布）')
+    expect(lines[10]).toContain('改为：（无）')
   })
 })
 
