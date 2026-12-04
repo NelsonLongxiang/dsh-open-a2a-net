@@ -5,13 +5,16 @@
  * CLI handles only, owner-local confirm only (no extra team card), shared home-pinning gate (`linkCanvasRequester`),
  * never touching members, bots, or team rules, with immediate revocation on removal (T4).
  */
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { CanvasStore, CANVAS_MEMBER_CAP } from '../../src/canvas-store.ts'
+import { signCard } from '../../src/card.ts'
+import { CliDepositStore } from '../../src/cli-deposit.ts'
 import { linkCanvasRequester } from '../../src/canvas-root.ts'
-import { StaffingExecutor, type PolicyMode, type StaffingChange, type StaffingDeps, type StaffingOp } from '../../src/superagent/host/staffing.ts'
+import { DEFAULT_POLICY, StaffingExecutor, type PolicyMode, type StaffingChange, type StaffingDeps, type StaffingOp } from '../../src/superagent/host/staffing.ts'
 import { createStaffing } from '../../src/superagent/host/staffing-wiring.ts'
 import { blueprintDiff, registerBuilderTools } from '../../src/superagent/host/builder-tools.ts'
 import { callerAdmission, recheckCallerAdmission, recheckRemoteCliAuthorization, type AdmissionRecords } from '../../src/task-auth.ts'
@@ -136,7 +139,18 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(await sub(w.x, 'no-deps', [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A } }])).toMatchObject({ ok: false, code: 'not-yet' })
   })
 
-  it('policy: owner-local is always confirm (never auto) and market is always off even with policy overrides', async () => {
+  it('policy: default policy is owner-local confirm / market off, and overrides never turn owner-local auto or enable market', async () => {
+    expect(DEFAULT_POLICY['owner-local']['canvas.requester.add']).toBe('confirm')
+    expect(DEFAULT_POLICY['owner-local']['canvas.requester.remove']).toBe('confirm')
+    expect(DEFAULT_POLICY.market['canvas.requester.add']).toBe('off')
+    expect(DEFAULT_POLICY.market['canvas.requester.remove']).toBe('off')
+
+    const wDefault = world()
+    wDefault.store.addRequester('ops-team', CLI_A, HOME_A)
+    expect(await sub(wDefault.x, 'def-add', [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_B } }])).toMatchObject({ ok: true, entry: { state: 'awaiting' } })
+    expect(await sub(wDefault.x, 'def-rem', [{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } }])).toMatchObject({ ok: true, entry: { state: 'awaiting' } })
+    expect(wDefault.store.requestersOf('ops-team')).toEqual([CLI_A])
+
     const w = world({
       policy: () => ({
         'owner-local': { 'canvas.requester.add': 'auto', 'canvas.requester.remove': 'auto' },
@@ -193,21 +207,22 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(wCap.store.requestersOf('ops-team')).toHaveLength(CANVAS_MEMBER_CAP)
   })
 
-  it('idempotency & undo: re-adding an existing requester survives a later step failure; removing restores its pinned home on undo', async () => {
+  it('idempotency & undo: re-adding an existing requester survives a later step failure; removing restores its exact pinned home on undo; removing an absent handle errors', async () => {
     const w = world()
-    w.store.addRequester('ops-team', CLI_A, HOME_A)
+    // Pin CLI_A to HOME_B (distinct from default pinHome(handle, undefined) -> HOME_A) so undo MUST pass the captured home explicitly (kills Q8).
+    w.store.addRequester('ops-team', CLI_A, HOME_B)
 
     // Re-add existing CLI_A + add unlinked home for CLI_B (fails) -> CLI_A MUST stay.
     await sub(w.x, 'idem-undo', [
-      { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_A } },
+      { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_A, home: HOME_B } },
       { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_B, home: 'https://unlinked.example' } },
     ])
     await w.x.agree('idem-undo', 'owner-reply')
     expect(w.x.get('idem-undo')!.state).toBe('failed')
     expect(w.store.requestersOf('ops-team')).toEqual([CLI_A])
-    expect(w.store.cliHomeOf(CLI_A)).toBe(HOME_A)
+    expect(w.store.cliHomeOf(CLI_A)).toBe(HOME_B)
 
-    // Remove CLI_A (its last link, so cliHome clears) + failing step -> undo MUST restore CLI_A and HOME_A.
+    // Remove CLI_A (its last link, so cliHome clears) + failing step -> undo MUST restore CLI_A and its exact prior HOME_B (not undefined -> HOME_A).
     await sub(w.x, 'rem-undo', [
       { op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_A } },
       { op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: CLI_B, home: 'https://unlinked.example' } },
@@ -215,7 +230,13 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     await w.x.agree('rem-undo', 'owner-reply')
     expect(w.x.get('rem-undo')!.steps.map(s => s.state)).toEqual(['undone', 'failed'])
     expect(w.store.requestersOf('ops-team')).toEqual([CLI_A])
-    expect(w.store.cliHomeOf(CLI_A)).toBe(HOME_A)
+    expect(w.store.cliHomeOf(CLI_A)).toBe(HOME_B)
+
+    // Standalone remove of an absent handle fails explicitly rather than succeeding as a no-op (kills Q9).
+    await sub(w.x, 'rem-missing', [{ op: 'canvas.requester.remove', params: { canvas: 'ops-team', handle: CLI_B } }])
+    await w.x.agree('rem-missing', 'owner-reply')
+    expect(w.x.get('rem-missing')!.state).toBe('failed')
+    expect(w.x.get('rem-missing')!.reason).toContain(`${CLI_B} is not a requester of canvas ops-team`)
 
     // Add fresh CLI_B + failing step -> undo MUST remove CLI_B and clean up its pinned home.
     await sub(w.x, 'add-undo', [
@@ -338,6 +359,13 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
       idOf: (t: unknown) => t === fakeTeam ? '' : undefined,
       add: () => ({ ok: false as const, error: 'not used' }),
     }
+    const deposits = new CliDepositStore(join(dir, 'cli-deposits.json'))
+    const LOCAL_CLI = 'local-dep/a1b2c3d4e5f60718'
+    const depCard = signCard(
+      { name: 'local-dep', session: 'local-dep', team: LOCAL_CLI, capabilities: { route: true, async: true }, expiresAt: Date.now() + 3_600_000 },
+      generateKeyPairSync('ed25519').privateKey,
+    )
+    expect(deposits.deposit(JSON.stringify(depCard))).toMatchObject({ ok: true })
     const executor = createStaffing({
       path: join(dir, 'staffing.json'),
       teams: teams as never,
@@ -347,7 +375,7 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
       presetOf: () => undefined,
       memberForWrite: async ref => ({ ok: true, member: ref }),
       cliHomeForAdd: async (_h, req) => ({ ok: true, home: typeof req === 'string' ? req : HOME_A }),
-      cliDeposited: () => false,
+      cliDeposited: h => deposits.directoryRows().some(row => row.team === h),
       teamCanvasRefusal: () => undefined,
       revokeCanvasMember: () => false,
       logger: { info: () => {}, warn: () => {} },
@@ -388,5 +416,17 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
     expect(await call('superagent_blueprint_apply', { id: proposed.id })).toMatchObject({ ok: true, state: 'done' })
     expect(new CanvasStore(canvasPath).requestersOf('ops-team')).toEqual([CLI_A])
     expect(new CanvasStore(canvasPath).cliHomeOf(CLI_A)).toBe(HOME_A)
+
+    // Locally deposited CLI handle MUST be rejected through createStaffing's cliDeposited wiring (kills Q12).
+    const depProposed = await call('superagent_blueprint_propose', {
+      summary: '尝试把本机寄存 CLI 登记为外部请求方',
+      ops: [{ op: 'canvas.requester.add', params: { canvas: 'ops-team', handle: LOCAL_CLI, home: HOME_A } }],
+    })
+    expect(depProposed).toMatchObject({ ok: true, state: 'awaiting' })
+    person = { id: 'msg-2', atMs: Date.now() + 10_000, text: '同意执行' }
+    const depApplied = await call('superagent_blueprint_apply', { id: depProposed.id })
+    expect(depApplied).toMatchObject({ ok: true, state: 'failed' })
+    expect(String(depApplied.reason)).toContain('deposited on this host')
+    expect(new CanvasStore(canvasPath).requestersOf('ops-team')).toEqual([CLI_A])
   })
 })
