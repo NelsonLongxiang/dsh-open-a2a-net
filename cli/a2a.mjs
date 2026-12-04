@@ -1162,8 +1162,11 @@ async function cmdUser() {
     if (id === undefined || (!has('--approve') && flag('--option') === undefined && flag('--note') === undefined)) usage('usage: a2a user decide <card id> (--approve | --option TEXT|o2|2) [--note T]')
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
     const card = cards.find(c => c.id === id)
-    if (card === undefined) die(`[user] no waiting decision ${id}`)
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: card.teamId, id, how: has('--approve') ? 'approve' : 'choose', ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}) }), () => console.log(`[user] ${id} decided`))
+    // #1013: when --team is given and the card is not in the waiting list (e.g. observer-held or already settled),
+    // forward to the team host so its structured diagnostic (observer-held / stale reason) reaches the owner.
+    if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}`)
+    const targetTeamId = card !== undefined ? card.teamId : team
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
