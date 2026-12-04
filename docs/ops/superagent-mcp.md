@@ -102,6 +102,24 @@ curl -s -X PUT -H "X-Admin-Token: <admin-token>" -H 'Content-Type: application/j
 - **总工仍按白名单**：它只用自己的那组工具。要让总工用市场的只读工具，在「总工额外放行的工具」里填，如 `mcp__market__ygllc__read`；总工调到名单外、可以放行的工具时，宿主会给属主提一张 P0 决策卡。
 - 市场侧的授权仍然有效：宿主放行了，市场没授权的工具照样被拒。要让某个团队只读，就让它的令牌只授读工具。
 
+### 1.6 单团队试接市场 ygl-trees
+
+先由市场管理员为该团队配置独立的 `ygl_home` 与专用前缀，并确认上游仍提供兼容 `read`；成员要写时还须提供 `write`。两者用同一团队工作区，工作区不与其他团队或个人共用。市场侧给总工和观察者席位只授对应读工具，给获准写入的成员席位授相应写工具。席位令牌沿 1.2 的方式交换。实际目录归属由市场管理员核验。
+
+在现有属主团队设置接口 `POST /__dsh_a2a/superagent` 的 `action: "settings"` 请求中，传对应 `teamId`，并把下列条目加入该队 `settings.mcp`。该列表整体替换，保留其他原有条目。一个团队可以配置一个试接条目：
+
+~~~json
+{
+  "name": "market-ygl",
+  "url": "https://market.example/mcp",
+  "marketYgl": { "prefix": "ygllc", "scope": "bench:example-team" }
+}
+~~~
+
+- `team__market-ygl__ygllc__read` 接受 `{ "domain": "kb", "action": "search", "query": "…" }`。总工还须在「总工额外放行的工具」中填实际注册的读工具名。已有工单绑定的成员及观察者用各自席位读取。
+- `team__market-ygl__ygllc__write` 接受 `{ "domain": "kb", "action": "add", "name": "…", "body": "…" }`，只供有工单绑定且获市场授权的成员调用。宿主注入已保存的 scope。兼容 KB 工具在团队工作区按 scope 操作，因此调用方无需提供 project 或 scope。
+- 市场只暴露聚合 `trees` 时，团队 MCP 状态会显示缺兼容读工具。现有团队默认直连照常使用；本节配置只增加试接入口。回退时从该队 MCP 列表移除试接条目。验证生产工作区和切换预设由原维护流程办理。
+
 ---
 
 ## 2. 在团队预设之外挂载 ygl-trees MCP

@@ -509,6 +509,18 @@ export class StaffingExecutor {
     return { ok: true }
   }
 
+  /** Withdraw an awaiting change from the owner/delegate builder control route (#903 S3). */
+  withdrawByOwner(id: string, reason?: string): { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string } {
+    const entry = this.get(id)
+    if (entry === undefined) return { ok: false, code: 'unknown', error: `no staffing change ${id}` }
+    if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `change ${id} is ${entry.state}` }
+    entry.state = 'withdrawn'
+    if (reason !== undefined && reason.trim() !== '') entry.reason = reason.trim().slice(0, 500)
+    entry.finished = this.d.now()
+    this.save()
+    return { ok: true, entry }
+  }
+
   /** Carry the change out in order; on a failure, undo the completed steps in reverse. */
   private async run(entry: StaffingEntry): Promise<void> {
     // A rule set that moved since the change was drafted: nothing runs (BS2, as superagent_rules_apply's stale check).

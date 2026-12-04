@@ -1,5 +1,7 @@
 /** The general PTC collaboration preset is a package asset, not a deployment-specific superagent role. */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { apply as applyGeneralPtc, inject as generalPtcInject, name as generalPtcName } from '../../src/presets/ptc.ts'
 import { readFileSync, mkdirSync, cpSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -55,6 +57,83 @@ it('selects the supported PTC executor and omits the entire local delegation cap
   expect(a2aPlanModePrompt()).toMatchSnapshot('general plan mode')
   expect(plugins.find(row => row.id === 'compaction')).toMatchObject({ group: true, isolate: { compaction: true, toolResultPruner: true } })
   for (const id of ['tool-bash', 'tool-pwsh']) expect(plugins.find(row => row.id === id)?.disabled).toHaveProperty('__jsExpr')
+})
+
+describe('general PTC entry fail-closed lifecycle', () => {
+  function host(options: { oldTools?: boolean; setExecutor?: ReturnType<typeof vi.fn>; imported?: () => Promise<unknown>; compatible?: boolean } = {}) {
+    const ctx = new Context()
+    const setExecutor = options.oldTools ? undefined : options.setExecutor ?? vi.fn(() => vi.fn())
+    ctx.provide('tools', { setExecutor } as never)
+    ctx.provide('systemPrompt', {} as never)
+    const mounted = vi.fn(), removed = vi.fn(), importer = vi.fn(options.imported ?? (async () => ({ apply(child: Context) { mounted(); child.effect(() => () => { removed() }) } })))
+    ctx.baseUrl = import.meta.url
+    ctx.provide('loader', { import: importer, ctx } as never)
+    ctx.logger.warn = vi.fn()
+    const load = () => ctx.plugin({ name: generalPtcName, inject: generalPtcInject, apply: applyGeneralPtc })
+    const provide = async () => {
+      if (!options.compatible) return
+      const fiber = ctx.plugin((child: Context) => { child.provide('ptcRuntime', {
+        language: 'typescript', programFormat: 'function-body', retainsState: false,
+        release() {}, resolve() {}, run() {},
+      } as never) })
+      await fiber
+      return fiber
+    }
+    return { ctx, setExecutor, mounted, removed, importer, load, provide }
+  }
+
+  it('rejects explicitly when the scoped executor API is missing', async () => {
+    const h = host({ oldTools: true })
+    try {
+      await expect(h.load()).rejects.toThrow('a2a-net-ptc requires the scoped tool executor API')
+      expect(h.importer).not.toHaveBeenCalled()
+    } finally { await h.ctx.fiber.dispose() }
+  })
+
+  it('installs the blocker and immediately releases its selection before delegating activation', async () => {
+    const release = vi.fn(), setExecutor = vi.fn(() => release)
+    const h = host({ setExecutor })
+    try {
+      await h.load()
+      expect(setExecutor).toHaveBeenCalledTimes(1)
+      expect(release).toHaveBeenCalledTimes(1)
+      const [blocker] = setExecutor.mock.calls[0] as [{ describe(): never; execute(): Promise<never> }]
+      expect(() => blocker.describe()).toThrow('compatible PTC executor/runtime unavailable; native fallback is disabled')
+      await expect(blocker.execute()).rejects.toThrow('compatible PTC executor/runtime unavailable; native fallback is disabled')
+      expect(release.mock.invocationCallOrder[0]).toBeLessThan(h.importer.mock.invocationCallOrder[0]!)
+      expect(h.importer.mock.calls.map(call => call[0])).toEqual(['@deepseek-ai/dsh-tool-executor-ptc'])
+      expect(h.mounted).not.toHaveBeenCalled()
+    } finally { await h.ctx.fiber.dispose() }
+  })
+
+  it.each(['ready', 'late'] as const)('keeps activation for a compatible %s runtime', async timing => {
+    const h = host({ compatible: true })
+    try {
+      if (timing === 'ready') await h.provide()
+      await h.load()
+      if (timing === 'late') await h.provide()
+      await vi.waitFor(() => expect(h.mounted).toHaveBeenCalledTimes(1))
+      expect(h.setExecutor).toHaveBeenCalledTimes(1)
+    } finally { await h.ctx.fiber.dispose() }
+  })
+
+  it.each(['absent', 'incompatible', 'denied'] as const)('keeps the blocking selection when activation is %s', async mode => {
+    const h = host(mode === 'absent' ? { imported: async () => { throw Object.assign(new Error("Cannot find package '@deepseek-ai/dsh-tool-executor-ptc' imported from fixture"), { code: 'ERR_MODULE_NOT_FOUND' }) } } : {})
+    try {
+      if (mode === 'denied') {
+        h.ctx.provide('profileContext', { dir: 'test-only-profile' } as never)
+        h.importer.mockImplementation(async id => id === '@deepseek-ai/dsh-app-boot' ? { prepareProfileEntries: () => [{ disabled: true }] } : {})
+      }
+      if (mode === 'incompatible') {
+        const fiber = h.ctx.plugin((child: Context) => { child.provide('ptcRuntime', { language: 'typescript', resolve() {}, run() {} } as never) })
+        await fiber
+      }
+      await h.load()
+      expect(h.setExecutor).toHaveBeenCalledTimes(1)
+      expect(h.mounted).not.toHaveBeenCalled()
+      if (mode !== 'denied') expect(h.ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining(mode === 'absent' ? 'no split PTC executor' : 'incompatible PTC runtime'))
+    } finally { await h.ctx.fiber.dispose() }
+  })
 })
 
 it('does not import a deployment identity, filesystem redline, business role or implicit authorization', () => {
