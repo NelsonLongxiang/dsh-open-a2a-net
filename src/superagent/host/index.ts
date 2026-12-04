@@ -288,7 +288,7 @@ export class SuperagentHost {
       resolve: value => this.resolvePeer(value), assignment: (member, ticket) => this.peerAssignment(member, ticket),
       workspace: (id, ticket) => this.executor.workspaceFor(id, ticket), cwd: id => d.workspaceOf?.(id), repo: ticket => this.executor.repoOfTicket(ticket),
       receipt: (ticket, assignment) => this.store.tickets.get(ticket)?.assignments.find(a => a.id === assignment)?.report,
-      report: (member, report, ticket, pull) => this.report(member, report, ticket, pull), assign: (ticket, member) => this.assignTicket(ticket, member),
+      report: (member, report, ticket, pull, run) => this.report(member, report, ticket, pull, run), assign: (ticket, member) => this.assignTicket(ticket, member),
       notify: (member, text) => d.deliverToSession(member, text),
     })
     this.settingsPath = join(dir, 'settings.json')
@@ -626,8 +626,16 @@ export class SuperagentHost {
     return { ...turn, text, person: this.d.personMessage?.(sessionId) !== undefined }
   }
 
-  /** #965 T08: latest run id received for each local session serving a remote team host. */
-  private readonly servedRuns = new Map<string, string>()
+  /** #965 T08: last execution run ACTUALLY claimed into each session's turn (updated ONLY on inbox claim, never on delivery/receive). */
+  private readonly claimedRuns = new Map<string, { readonly ticketId?: string; readonly run: string }>()
+
+  /** #965 T08: read the execution run claimed by `sessionId`'s current turn (optionally constrained to `ticketId`). */
+  claimedRunOf(sessionId: string, ticketId?: string): string | undefined {
+    const entry = this.claimedRuns.get(sessionId)
+    if (entry === undefined) return undefined
+    if (ticketId !== undefined && entry.ticketId !== undefined && entry.ticketId !== ticketId) return undefined
+    return entry.run
+  }
 
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
   memberIdle(sessionId: string, run?: string): void { this.memberEvent(sessionId, 'idle', run) }
@@ -644,8 +652,8 @@ export class SuperagentHost {
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      const runId = run ?? this.servedRuns.get(sessionId)
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error), ...(runId !== undefined ? { run_id: runId } : {}) } })
+      // #965 T08: NEVER backfill run_id from "last received assignment"; transmit ONLY a run bound at event generation time.
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error), ...(run !== undefined ? { run_id: run } : {}) } })
         .catch(failure => { this.d.logger.warn('superagent: failed turn not told to the team host: %s', String(failure)) })
     }
   }
@@ -655,7 +663,12 @@ export class SuperagentHost {
    * from then on — as upstream's executor marks them when the message enters the session — not only once the turn ends:
    * a member that answers and reports in the same turn has read the person's message before its report.
    */
-  memberClaimed(sessionId: string, run?: string): void { this.memberEvent(sessionId, 'read', run) }
+  memberClaimed(sessionId: string, run?: string, ticketId?: string): void {
+    if (run !== undefined && run.trim() !== '') {
+      this.claimedRuns.set(sessionId, { ...(ticketId !== undefined ? { ticketId } : {}), run: run.trim() })
+    }
+    this.memberEvent(sessionId, 'read', run)
+  }
 
   private memberEvent(sessionId: string, op: 'idle' | 'read', run?: string): void {
     if (this.settings.members.includes(sessionId)) {
@@ -665,8 +678,8 @@ export class SuperagentHost {
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      const runId = run ?? this.servedRuns.get(sessionId)
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: { ...(this.turnOf(sessionId) ?? { quiet: true, text: '' }), ...(runId !== undefined ? { run_id: runId } : {}) } } : runId !== undefined ? { report: { run_id: runId } } : {}) })
+      // #965 T08: NEVER backfill run_id from "last received assignment"; transmit ONLY a run bound at event generation time.
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: { ...(this.turnOf(sessionId) ?? { quiet: true, text: '' }), ...(run !== undefined ? { run_id: run } : {}) } } : run !== undefined ? { report: { run_id: run } } : {}) })
         .catch(error => { this.d.logger.warn('superagent: %s not told to the team host: %s', op, String(error)) })
     }
   }
@@ -784,7 +797,11 @@ export class SuperagentHost {
     // the whole report instead of falling back to a bare card. Inputs without a question are refused too.
     if (typeof r.question === 'string') { const decision = parseDecision(r); if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}` } }
     else if (r.inputs !== undefined && r.inputs !== null) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner' }
-    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(r.deliverable !== undefined ? { deliverable: r.deliverable } : {}), ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined, typeof r.run_id === 'string' && r.run_id.trim() !== '' ? r.run_id.trim() : undefined)
+    const deliveryEvidence = r.delivery_evidence !== undefined && r.delivery_evidence !== null && typeof r.delivery_evidence === 'object' && !Array.isArray(r.delivery_evidence)
+      ? r.delivery_evidence as { head?: string; base?: string; tree?: string; verdict?: string; cleanup?: boolean; round?: 'review' | 'merge' }
+      : r.delivery_evidence !== undefined ? 'invalid' : undefined
+    if (deliveryEvidence === 'invalid') return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree, verdict and cleanup' }
+    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(r.deliverable !== undefined ? { deliverable: r.deliverable } : {}), ...(deliveryEvidence !== undefined ? { deliveryEvidence } : {}), ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined, typeof r.run_id === 'string' && r.run_id.trim() !== '' ? r.run_id.trim() : undefined)
   }
 
   /** A Pi seat's turn fact for its current run (#688): the executor hears it. */
@@ -811,19 +828,24 @@ export class SuperagentHost {
     const runId = typeof run === 'string' && run.trim() !== '' ? run.trim() : undefined
     if (op === 'stop') {
       this.d.cancelTurn?.(local)
-      if (runId === undefined || this.servedRuns.get(local) === runId) this.servedRuns.delete(local)
-    } else if (runId !== undefined) {
-      this.servedRuns.set(local, runId)
+      return { ok: this.d.deliverToSession(local, text) }
     }
-    return { ok: this.d.deliverToSession(local, text) }
+    // #965 T08: embed run into the delivered card header (if not already present) so the remote session binds the run
+    // only when that card is actually claimed into a turn — never backfilled from "last received run".
+    let deliveredText = text
+    if (runId !== undefined && /^\[superagent (?:assignment|input)\] ticket \S+/.test(text) && !/^\[superagent (?:assignment|input)\] ticket \S+[^\n]*\nrun: /.test(text)) {
+      const nl = text.indexOf('\n')
+      deliveredText = nl < 0 ? `${text}\nrun: ${runId}` : `${text.slice(0, nl)}\nrun: ${runId}${text.slice(nl)}`
+    }
+    return { ok: this.d.deliverToSession(local, deliveredText) }
   }
 
   /** PR-C2, member host side: a served member's report goes to the team host (it answers whether it took it). */
-  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; ticket_id?: string; pull_request?: string; run_id?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
+  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; delivery_evidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string; readonly cleanup?: boolean; readonly round?: 'review' | 'merge' }; ticket_id?: string; pull_request?: string; run_id?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
     const serves = this.settingsValue.serves
     if (serves === undefined || !serves.members.includes(member) || this.d.signedPost === undefined || this.d.handleOf === undefined) return { ok: false, code: 'not-member', error: 'this session serves no team' }
-    const runId = report.run_id ?? this.servedRuns.get(member)
-    try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report: { ...report, ...(runId !== undefined ? { run_id: runId } : {}) } }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
+    // #965 T08: NEVER backfill run_id from last received assignment; transmit ONLY a run bound at event generation time.
+    try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
   }
 
   /** PR-F: a served member's acknowledgement or handback goes to the team host as a report does, signed. */
@@ -1445,23 +1467,51 @@ export class SuperagentHost {
     if (witness === undefined || witness.ticketId !== ticketId || witness.assignmentId !== assignmentId || witness.run !== run || witness.reportState !== 'ready') {
       return { ok: false, code: 'unverified-delivery', error: `no host-persisted formal delivery witness matches run ${run} of assignment ${assignmentId}` }
     }
+    // Verify task source / origin trigger binding against persisted store records.
+    const originTrigger = this.store.triggers.get(ticket.origin.triggerId)
+    if (originTrigger === undefined || witness.originTriggerId !== ticket.origin.triggerId || witness.originSource !== originTrigger.source) {
+      return { ok: false, code: 'unverified-delivery', error: `task origin ${ticket.origin.triggerId} does not match persisted delivery witness; slot cannot be released` }
+    }
+    // Verify this run is bound to a formal review or merge round (not an unverified ad-hoc task).
+    if (witness.roundKind !== 'review' && witness.roundKind !== 'merge') {
+      return { ok: false, code: 'not-review-or-merge-round', error: `run ${run} has no host-verified formal review/merge round witness; slot cannot be released` }
+    }
     const expectedThread = `${GITHUB_SOURCE}:${pull!.id}`
     const followedPr = (ticket.follows ?? []).some(f => !f.closed && f.own === true && f.thread === expectedThread)
-    if (!followedPr || (witness.pullId !== undefined && witness.pullId !== pull!.id)) {
-      return { ok: false, code: 'unverified-delivery', error: `PR ${pull!.id} is not bound to this ticket/run's persisted PR follow record` }
+    if (!followedPr || witness.pullId === undefined || witness.pullId !== pull!.id) {
+      return { ok: false, code: 'unverified-delivery', error: `PR ${pull!.id} is not bound to this ticket/run's persisted PR follow witness` }
     }
     const ticketRepo = this.executor.repoOfTicket(ticketId)
     if (ticketRepo !== undefined && ticketRepo.toLowerCase() !== pull!.repo.toLowerCase()) {
       return { ok: false, code: 'unverified-delivery', error: `PR repository ${pull!.repo} does not match ticket repository ${ticketRepo}` }
     }
+    // Mandatory complete host-persisted version, verdict, and cleanup witness — missing any field fails closed!
+    const missingWitness: string[] = []
+    if (witness.head === undefined || !SHA_RE.test(witness.head)) missingWitness.push('head')
+    if (witness.base === undefined || witness.base === '') missingWitness.push('base')
+    if (witness.tree === undefined || !SHA_RE.test(witness.tree)) missingWitness.push('tree')
+    if (witness.verdict === undefined || witness.verdict === '') missingWitness.push('verdict')
+    if (witness.cleanup !== true) missingWitness.push('cleanup')
+    if (missingWitness.length > 0) {
+      return { ok: false, code: 'unverified-delivery', missing: missingWitness, error: `host-persisted same-run delivery witness is incomplete (missing: ${missingWitness.join(', ')}); execution slot not released` }
+    }
     if (
-      (witness.head !== undefined && witness.head.toLowerCase() !== head.toLowerCase())
-      || (witness.base !== undefined && witness.base !== base)
-      || (witness.tree !== undefined && witness.tree.toLowerCase() !== tree.toLowerCase())
-      || (witness.verdict !== undefined && witness.verdict !== verdict)
-      || (witness.cleanup === false)
+      witness.head!.toLowerCase() !== head.toLowerCase()
+      || witness.base !== base
+      || witness.tree!.toLowerCase() !== tree.toLowerCase()
+      || witness.verdict !== verdict
     ) {
       return { ok: false, code: 'evidence-mismatch', error: 'submitted delivery evidence does not match host-persisted same-run delivery record' }
+    }
+    // Cross-check against persisted review request record for this ticket/PR when present.
+    const reviewRecord = this.reviews.list().find(rev => rev.ticketId === ticketId && rev.thread === expectedThread)
+    if (reviewRecord !== undefined) {
+      if (reviewRecord.head.toLowerCase() !== head.toLowerCase()) {
+        return { ok: false, code: 'evidence-mismatch', error: `persisted review request head ${reviewRecord.head} does not match submitted head ${head}` }
+      }
+      if (reviewRecord.verdict?.checked === 'verified' && reviewRecord.verdict.pass === false) {
+        return { ok: false, code: 'evidence-mismatch', error: 'persisted verified review verdict for this head is FAIL; execution slot cannot be released as delivered' }
+      }
     }
     if (this.deliverables.hasPendingTicket(ticketId)) {
       return { ok: false, code: 'delivery-unconfirmed', error: 'unconfirmed deliverable intent exists for this ticket; execution slot cannot be released yet' }
@@ -3460,9 +3510,21 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string; readonly cleanup?: boolean }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string; readonly cleanup?: boolean; readonly round?: 'review' | 'merge' }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
+    if (deliveryEvidence !== undefined) {
+      const SHA_RE = /^[0-9a-f]{7,40}$/i
+      if (report.state !== 'ready') return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence is only accepted with state=ready' }
+      if (typeof deliveryEvidence.head !== 'string' || !SHA_RE.test(deliveryEvidence.head.trim())
+        || typeof deliveryEvidence.base !== 'string' || deliveryEvidence.base.trim() === ''
+        || typeof deliveryEvidence.tree !== 'string' || !SHA_RE.test(deliveryEvidence.tree.trim())
+        || typeof deliveryEvidence.verdict !== 'string' || deliveryEvidence.verdict.trim() === ''
+        || typeof deliveryEvidence.cleanup !== 'boolean'
+        || (deliveryEvidence.round !== undefined && deliveryEvidence.round !== 'review' && deliveryEvidence.round !== 'merge')) {
+        return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence requires valid head SHA, base, tree SHA, verdict, boolean cleanup, and optional round (review|merge)' }
+      }
+    }
     let binding
     if (run !== undefined) {
       const checked = this.executor.checkRun(member, ticketId, run)
@@ -3513,6 +3575,9 @@ export class SuperagentHost {
       const ghPrefix = `${GITHUB_SOURCE}:`
       const ownedFollow = (ticket.follows ?? []).find(f => !f.closed && f.own === true && f.thread.startsWith(ghPrefix))
       const activePullId = parsedPull?.id ?? (ownedFollow !== undefined ? ownedFollow.thread.slice(ghPrefix.length) : undefined)
+      const originTrigger = this.store.triggers.get(ticket.origin.triggerId)
+      const reviewRecord = activePullId !== undefined ? this.reviews.list().find(rev => rev.ticketId === binding.ticketId && rev.thread === `${ghPrefix}${activePullId}`) : undefined
+      const roundKind: 'review' | 'merge' | undefined = deliveryEvidence?.round ?? (reviewRecord !== undefined ? 'review' : undefined)
       this.executor.recordRunDeliveryWitness({
         ticketId: binding.ticketId,
         assignmentId: binding.assignmentId,
@@ -3521,6 +3586,11 @@ export class SuperagentHost {
         reportAt: assigned?.report?.at ?? this.now(),
         reportState: report.state,
         summary: report.summary,
+        originTriggerId: ticket.origin.triggerId,
+        originSource: originTrigger?.source ?? ticket.mandate.actor.source,
+        mandateActor: `${ticket.mandate.actor.source}:${ticket.mandate.actor.id}`,
+        ...(roundKind !== undefined ? { roundKind } : {}),
+        ...(reviewRecord !== undefined ? { reviewTask: reviewRecord.task } : {}),
         ...(activePullId !== undefined ? { pullId: activePullId } : {}),
         ...(typeof deliveryEvidence?.head === 'string' && deliveryEvidence.head.trim() !== '' ? { head: deliveryEvidence.head.trim() } : {}),
         ...(typeof deliveryEvidence?.base === 'string' && deliveryEvidence.base.trim() !== '' ? { base: deliveryEvidence.base.trim() } : {}),

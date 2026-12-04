@@ -99,6 +99,8 @@ interface Binding {
   readonly run?: string
   /** A card send whose result is not durable yet. A restored one is held for reconciliation, never automatically resent. */
   card?: 'sending' | 'unknown'
+  /** #965 T08 Rule B: workspace prepare completed while supersede reconcile barrier was active; deliver card once cleared. */
+  deferredAssign?: true
 }
 
 /** A binding's run id; bindings stored before runs had ids use their start time. */
@@ -180,6 +182,11 @@ export interface RunDeliveryWitness {
   readonly reportAt: string
   readonly reportState: string
   readonly summary: string
+  readonly originTriggerId: string
+  readonly originSource: string
+  readonly mandateActor: string
+  readonly roundKind?: 'review' | 'merge'
+  readonly reviewTask?: string
   readonly pullId?: string
   readonly head?: string
   readonly base?: string
@@ -1180,9 +1187,11 @@ export class MemberExecutor implements Executor {
     this.launch()
   }
 
-  /** Inputs still undelivered on the Assignments that run (held while paused, or left by a failed delivery). */
+  /** Inputs still undelivered on the Assignments that run (held while paused or awaiting supersede reconciliation, or left by a failed delivery). */
   private redeliver(): void {
+    if (this.hasPendingReconcile()) return
     for (const binding of this.bindings) {
+      if (binding.deferredAssign === true) continue
       const ticket = this.d.ticket(binding.ticketId)
       const assignment = ticket?.assignments.find(a => a.id === binding.assignmentId)
       if (ticket !== undefined && !ticket.ended && assignment?.state === 'running' && ticket.undelivered.length > 0) this.deliver(ticket, assignment)
@@ -1227,9 +1236,36 @@ export class MemberExecutor implements Executor {
   private async launchLoop(): Promise<void> {
     // Oldest first, but a ticket waiting for its repository's member does not hold up the ones behind it.
     for (let progressed = true; progressed;) {
+      if (this.closed || this.d.paused?.() === true || this.d.ready?.() === false || this.hasPendingReconcile()) return
       progressed = false
+      // #965 T08 Rule B: flush any prepared assignments whose card delivery waited on supersede reconciliation (delivered once).
+      for (const deferred of [...this.bindings].filter(b => b.deferredAssign === true)) {
+        if (this.closed || this.hasPendingReconcile()) return
+        if (!this.bindings.includes(deferred)) continue
+        const now = this.d.ticket(deferred.ticketId)
+        const assignment = now?.assignments.find(a => a.id === deferred.assignmentId)
+        if (now === undefined || now.ended || assignment?.state !== 'running') {
+          delete deferred.deferredAssign
+          this.bindings = this.bindings.filter(b => b !== deferred)
+          this.save()
+          continue
+        }
+        delete deferred.deferredAssign
+        this.save()
+        const name = now.execution?.name ?? now.id
+        const notes = [...(this.d.memberNotes?.(deferred.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
+        const ok = await this.tryDeliver(deferred.member, assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, deferred.assignmentId), runOf(deferred)), 'assign', now.id, runOf(deferred))
+        if (this.closed) return
+        if (!ok) {
+          try { this.d.engine().deliveryFailed(now.id, deferred.assignmentId, `member ${deferred.member} did not receive the assignment`) } catch (error) { this.d.logger.warn('superagent: deferred assignment failure of %s not recorded: %s', now.id, String(error)) }
+          this.bindings = this.bindings.filter(b => b !== deferred)
+          this.save()
+        }
+        progressed = true
+      }
       // A parked Assignment with something new for it comes before a new ticket (upstream keeps a slot for a person's message).
       for (const held of [...this.parked]) {
+        if (this.closed || this.hasPendingReconcile()) return
         const ticket = this.d.ticket(held.ticketId)
         const assignment = ticket?.assignments.find(a => a.id === held.assignmentId)
         if (ticket === undefined || ticket.ended || assignment?.state !== 'running') { this.parked = this.parked.filter(b => b !== held); this.save(); continue }
@@ -1242,6 +1278,7 @@ export class MemberExecutor implements Executor {
         progressed = true
       }
       for (const next of this.orderedWaiting()) {
+        if (this.closed || this.hasPendingReconcile()) return
         const engine = this.d.engine()
         const ticket = this.d.ticket(next.ticketId)
         const assignment = ticket?.assignments.find(a => a.id === next.assignmentId)
@@ -1257,10 +1294,11 @@ export class MemberExecutor implements Executor {
         const run = newRun()
         let preparing: { command: string; timeoutMs: number; cwd: string } | 'no-workspace' | undefined
         for (const candidate of this.free(ticket.id)) {
+          if (this.closed || this.hasPendingReconcile()) return
           preparing = this.preparationFor(ticket.id, candidate)
           if (preparing !== undefined) { member = candidate; break }
           tried = candidate
-          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], this.pendingNoteLines(ticket, assignment.id))
+          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], this.pendingNoteLines(ticket, assignment.id), run)
           // Reserve the member before any external effect, but do not claim that the card arrived or the assignment started.
           const binding: Binding = { member: candidate, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run, card: 'sending' }
           const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
@@ -1320,7 +1358,7 @@ export class MemberExecutor implements Executor {
           delete bound.card
           try { this.save() } catch (error) { bound.card = 'sending'; throw error }
         }
-        if (ended !== undefined && this.bindings.includes(bound)) this.memberIdle(member, ended.turn)
+        if (ended !== undefined && this.bindings.includes(bound)) this.memberIdle(member, ended.turn, runOf(bound))
         if (preparing !== undefined) void this.prepareThenAssign(ticket.id, assignment.id, member, preparing)
         progressed = true
         // Re-evaluate orderedWaiting() after each launch so bounded priority quota applies across simultaneous free slots.
@@ -1352,25 +1390,32 @@ export class MemberExecutor implements Executor {
     const name = ticket.execution?.name ?? ticket.id
     const env = { SUPERAGENT_TICKET_ID: ticket.id, SUPERAGENT_TICKET_NAME: name, SUPERAGENT_REPO: this.ticketRepos[ticket.id] ?? '', SUPERAGENT_MEMBER: member }
     const result = await (this.d.runPrepare ?? defaultPrepare)(preparing.command, preparing.cwd, env, preparing.timeoutMs)
+    if (this.closed) return
     const now = this.d.ticket(ticketId)
-    if (now === undefined || now.ended || !this.bindings.some(b => b.assignmentId === assignmentId)) return
+    const bound = this.bindings.find(b => b.assignmentId === assignmentId)
+    if (now === undefined || now.ended || bound === undefined) return
     if (!result.ok) { fail(`prepare command failed: ${result.output}`); return }
     this.prepared[ticketId] = true
+    // #965 T08 Rule B: re-check supersede reconcile barrier before delivering a prepared assignment card.
+    if (this.hasPendingReconcile()) {
+      bound.deferredAssign = true
+      this.save()
+      return
+    }
     this.save()
     const notes = [...(this.d.memberNotes?.(member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
-    const bound = this.bindings.find(b => b.assignmentId === assignmentId)
-    if (!(await this.tryDeliver(member, assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, assignmentId)), 'assign', now.id, bound !== undefined ? runOf(bound) : undefined))) fail(`member ${member} did not receive the assignment`)
+    if (!(await this.tryDeliver(member, assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, this.pendingNoteLines(now, assignmentId), runOf(bound)), 'assign', now.id, runOf(bound)))) fail(`member ${member} did not receive the assignment`)
   }
 
   deliver(ticket: Ticket, assignment: Assignment): void {
     queueMicrotask(() => { void (async () => {
-      if (this.d.paused?.() === true) return
+      if (this.d.paused?.() === true || this.hasPendingReconcile()) return
       // An Input that arrives during a delivery goes out right after it.
       if (this.delivering.has(assignment.id)) { this.deliverAgain.add(assignment.id); return }
       const binding = this.bindings.find(b => b.assignmentId === assignment.id)
       // A parked Assignment comes back through the launch loop once its member is free.
       if (binding === undefined) { if (this.parked.some(b => b.assignmentId === assignment.id)) this.launch(); return }
-      if (this.closed || binding.card !== undefined) return
+      if (this.closed || binding.card !== undefined || binding.deferredAssign === true) return
       this.delivering.add(assignment.id)
       let sent: number | 'failed' | undefined = 'failed'
       try { sent = await this.deliverNow(ticket, assignment, binding) } finally {
@@ -1398,7 +1443,7 @@ export class MemberExecutor implements Executor {
     const sentAt = Date.now()
     // #745 R1/R2: only an actual send takes a causal number; recording already-carded Triggers sends nothing.
     const sentSeq = fresh.length > 0 ? ++this.causal : undefined
-    if (fresh.length > 0 && !(await this.tryDeliver(binding.member, inputsCard(current, fresh, this.d.trigger), 'input', ticket.id, runOf(binding)))) {
+    if (fresh.length > 0 && !(await this.tryDeliver(binding.member, inputsCard(current, fresh, this.d.trigger, runOf(binding)), 'input', ticket.id, runOf(binding)))) {
       try { engine.deliveryFailed(ticket.id, assignment.id, `member ${binding.member} did not receive the input`) } catch { /* the ticket ended meanwhile */ }
       return 'failed'
     }
@@ -1606,6 +1651,7 @@ export class MemberExecutor implements Executor {
         this.holdUnknownCard(binding)
         continue
       }
+      if (binding.deferredAssign === true) continue
       // A child team keeps working on its own host: nothing was interrupted, and a new Assignment would send it the ticket again.
       if (this.d.outlivesRestart?.(binding.member) === true) continue
       if (assignment.state === 'running') {
@@ -1645,11 +1691,12 @@ export interface QueuedAssignment {
 }
 
 /** The first message a member gets for a ticket: what it may do, bounded by its Mandate, and how to report. */
-export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = []): string {
+export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string): string {
   const origin = trigger(ticket.origin.triggerId)
   const name = ticket.execution?.name ?? ticket.id
   return [
     `[superagent assignment] ticket ${ticket.id} «${ticket.title}»`,
+    ...(run !== undefined ? [`run: ${run}`] : []),
     `request: trigger ${ticket.origin.triggerId}`,
     ...(repo !== undefined ? [`repository: ${repo} (yours)`] : []),
     ...notes,
@@ -1693,8 +1740,8 @@ export function policyChangedLines(effect: PolicyEffect | undefined): string[] {
   return lines
 }
 
-export function inputsCard(ticket: Ticket, inputs: readonly TicketInput[], trigger: MemberExecutorDeps['trigger']): string {
-  const lines = [`[superagent input] ticket ${ticket.id} «${ticket.title}»`]
+export function inputsCard(ticket: Ticket, inputs: readonly TicketInput[], trigger: MemberExecutorDeps['trigger'], run?: string): string {
+  const lines = [`[superagent input] ticket ${ticket.id} «${ticket.title}»`, ...(run !== undefined ? [`run: ${run}`] : [])]
   for (const input of inputs) {
     if (input.kind === 'trigger') {
       const t = trigger(input.triggerId)

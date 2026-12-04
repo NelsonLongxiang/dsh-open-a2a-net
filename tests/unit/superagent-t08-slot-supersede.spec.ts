@@ -17,6 +17,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { runOf } from '../../src/superagent/host/executor.ts'
+import { superagentRunFromEvents, superagentRunFromMessage } from '../../src/superagent/session-reads.ts'
+import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { OBSERVER_PRESET } from '../../src/superagent/host/role-tools.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
@@ -39,6 +41,9 @@ async function makeTeam(opts: {
   repos?: Record<string, string>
   deliver?: (member: string, text: string) => boolean | Promise<boolean>
   memberTurn?: (member: string) => { quiet: boolean; text: string } | undefined
+  workspaceOf?: (member: string) => string | undefined
+  runPrepare?: (command: string, cwd: string, env: Readonly<Record<string, string>>, timeoutMs: number) => Promise<{ ok: boolean; output: string }>
+  prepare?: { command: string; timeoutMs: number }
   autoStart?: boolean
 } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
@@ -59,12 +64,15 @@ async function makeTeam(opts: {
     memberTurn: opts.memberTurn ?? (() => ({ quiet: true, text: '' })),
     sessionName: (id: string) => id,
     presetOf,
+    ...(opts.workspaceOf !== undefined ? { workspaceOf: opts.workspaceOf } : {}),
+    ...(opts.runPrepare !== undefined ? { runPrepare: opts.runPrepare } : {}),
   } as never)
   if (opts.home === undefined) {
     expect(h.saveSettings({
       canvas: 'team',
       router: 'session-r',
       ...(opts.repos !== undefined ? { repos: opts.repos } : {}),
+      ...(opts.prepare !== undefined ? { prepare: opts.prepare } : {}),
     }, () => true, presetOf)).toMatchObject({ ok: true })
   }
   if (opts.autoStart !== false) h.start()
@@ -86,7 +94,7 @@ async function makeTeam(opts: {
   return { h, home, delivered, accept, waitBound }
 }
 
-function recordFormalDelivery(h: Awaited<ReturnType<typeof makeTeam>>['h'], member: string, ticketId: string, run?: string) {
+function recordFormalDelivery(h: Awaited<ReturnType<typeof makeTeam>>['h'], member: string, ticketId: string, run?: string, round: 'review' | 'merge' = 'review') {
   return h.report(member, {
     state: 'ready',
     summary: 'PR #42 reviewed and ready',
@@ -96,6 +104,7 @@ function recordFormalDelivery(h: Awaited<ReturnType<typeof makeTeam>>['h'], memb
       tree: COMPLETE_EVIDENCE.tree,
       verdict: COMPLETE_EVIDENCE.verdict,
       cleanup: true,
+      round,
     },
   }, ticketId, PR_URL, run)
 }
@@ -150,6 +159,51 @@ describe('#965 T08: verifiable delivery slot release, end-to-end generation isol
     expect(recordFormalDelivery(m.h, 'session-m1', t1, run1)).toMatchObject({ ok: true, ticketId: t1 })
 
     // 3. Mismatched PR / head SHA against host-persisted witness is refused!
+    // 3. A bare ready+PR report WITHOUT complete same-run deliveryEvidence or WITHOUT formal review/merge round fails closed!
+    turnState = { quiet: true, text: '' }
+    expect(m.h.report('session-m1', { state: 'ready', summary: 'bare ready without delivery witness' }, t1, PR_URL, run1)).toMatchObject({ ok: true })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-missing-round',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'bare ready report lacks round & witness',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'not-review-or-merge-round' })
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t1)
+
+    // Report with cleanup:false fails closed (`unverified-delivery`, missing:['cleanup'])!
+    expect(m.h.report('session-m1', {
+      state: 'ready',
+      summary: 'not cleaned up yet',
+      deliveryEvidence: { head: COMPLETE_EVIDENCE.head, base: COMPLETE_EVIDENCE.base, tree: COMPLETE_EVIDENCE.tree, verdict: COMPLETE_EVIDENCE.verdict, cleanup: false, round: 'review' },
+    }, t1, PR_URL, run1)).toMatchObject({ ok: true })
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-missing-cleanup',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'witness says cleanup=false',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: false, code: 'unverified-delivery', missing: ['cleanup'] })
+
+    // Persist complete formal delivery via host report (verifying originTriggerId + roundKind + full witness).
+    expect(recordFormalDelivery(m.h, 'session-m1', t1, run1, 'review')).toMatchObject({ ok: true })
+    expect(m.h.executor.runDeliveryWitnessOf(run1)).toMatchObject({
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      originSource: 'workbench',
+      roundKind: 'review',
+      pullId: 'org/repo#42',
+      head: COMPLETE_EVIDENCE.head,
+      base: COMPLETE_EVIDENCE.base,
+      tree: COMPLETE_EVIDENCE.tree,
+      verdict: COMPLETE_EVIDENCE.verdict,
+      cleanup: true,
+    })
     expect(m.h.releaseDeliveredSlot({
       operationId: 'op-wrong-pr',
       ticketId: t1,
@@ -338,15 +392,16 @@ describe('#965 T08: verifiable delivery slot release, end-to-end generation isol
     expect(m.h.report('session-m1', { state: 'progress', summary: 'working on run3 rework' }, t1, undefined, run3)).toMatchObject({ ok: true, ticketId: t1 })
     expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('working on run3 rework')
 
-    // Remote served-member run propagation: assignedWork remembers run and forwardReport/memberEvent attach run_id.
+    // Remote served-member: assignedWork embeds run in delivered card text and NEVER backfills un-attributed events from "last received run".
     const signedPosts: Array<{ path: string; body: Record<string, unknown> }> = []
+    const remoteDelivered: string[] = []
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const servedHome = mkdtempSync(join(tmpdir(), 'sa-t08-served-'))
     const served = new SuperagentHost({
       canvasTeam: () => undefined,
       home: servedHome,
       logger: { info: () => {}, warn: () => {} },
-      deliverToSession: () => true,
+      deliverToSession: (_id: string, text: string) => { remoteDelivered.push(text); return true },
       interval: () => () => {},
       memberTurn: () => ({ quiet: true, text: '' }),
       sessionName: (id: string) => id,
@@ -358,16 +413,110 @@ describe('#965 T08: verifiable delivery slot release, end-to-end generation isol
       },
     } as never)
     expect(served.serveTeam({ url: 'http://team-host', canvas: 'dsh/canvas/team', key: 'team-key' }, ['session-remote'], () => true)).toEqual({ ok: true })
-    expect(served.assignedWork('assign', 'dsh/m-remote', 'team-key', '[superagent assignment]', 'remote-run-9')).toEqual({ ok: true })
-    await served.forwardReport('session-remote', { state: 'progress', summary: 'remote progress' })
+    expect(served.assignedWork('assign', 'dsh/m-remote', 'team-key', '[superagent assignment] ticket t-rem «Remote»', 'remote-run-9')).toEqual({ ok: true })
+    // Delivered card embeds run: remote-run-9 so the session binds it only when claimed into a turn.
+    expect(remoteDelivered[0]).toContain('run: remote-run-9')
+    const claimedRemote = superagentRunFromMessage(remoteDelivered[0])
+    expect(claimedRemote).toEqual({ ticketId: 't-rem', run: 'remote-run-9' })
+    // Un-attributed calls MUST NOT be backfilled with 'remote-run-9'!
+    await served.forwardReport('session-remote', { state: 'progress', summary: 'unattributed remote progress' })
     served.memberIdle('session-remote')
-    served.memberFailed('session-remote', new Error('remote err'))
+    served.memberFailed('session-remote', new Error('unattributed remote err'))
+    expect(signedPosts).toHaveLength(3)
+    for (const post of signedPosts) {
+      expect((post.body.report as Record<string, unknown>).run_id).toBeUndefined()
+    }
+    // Event-bound calls (carrying run extracted at claim/turn time) DO carry run_id: 'remote-run-9'!
+    signedPosts.length = 0
+    await served.forwardReport('session-remote', { state: 'progress', summary: 'attributed remote progress', run_id: claimedRemote!.run })
+    served.memberIdle('session-remote', claimedRemote!.run)
+    served.memberFailed('session-remote', new Error('attributed remote err'), claimedRemote!.run)
     expect(signedPosts).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'report', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
       expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'idle', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
       expect.objectContaining({ path: '/a2a/superagent-team', body: expect.objectContaining({ op: 'error', report: expect.objectContaining({ run_id: 'remote-run-9' }) }) }),
     ]))
     await served.stop()
+    await m.h.stop()
+  })
+
+  it('Formal tool (a2a_ticket_report) + local session events bind actual execution run end-to-end across same-member reuse and same-ticket rework', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
+    const tools = new Map<string, { execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<Record<string, unknown>> }>()
+    registerSuperagentTools({ tools: { register: (t: { name: string; execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<Record<string, unknown>> }) => { tools.set(t.name, t) } } } as never, () => m.h)
+    const ticketReport = tools.get('a2a_ticket_report')!
+    expect(ticketReport).toBeDefined()
+
+    const t1 = m.accept('tool-t1')
+    const b1 = await m.waitBound('session-m1', t1)
+    const run1 = runOf(b1)
+    const card1 = m.delivered.find(d => d.member === 'session-m1' && d.text.includes(`ticket ${t1}`))!.text
+    expect(card1).toContain(`run: ${run1}`)
+
+    // Session claims run1 card into its history.
+    const sessionEvents: Array<{ type: string; data: { content: Array<{ type: string; text: string }> } }> = [
+      { type: 'user/message', data: { content: [{ type: 'text', text: card1 }] } },
+    ]
+    const agent = { id: 'session-m1', session: { snapshotEvents: () => [...sessionEvents] } }
+    const claimed1 = superagentRunFromMessage(card1)!
+    expect(claimed1).toEqual({ ticketId: t1, run: run1 })
+    m.h.memberClaimed('session-m1', claimed1.run, claimed1.ticketId)
+
+    // Formal a2a_ticket_report (WITHOUT explicit run_id) binds run1 from session events & persists complete delivery_evidence!
+    expect(await ticketReport.execute({
+      ticket_id: t1,
+      state: 'ready',
+      summary: 'formal tool ready',
+      pull_request: PR_URL,
+      delivery_evidence: { head: COMPLETE_EVIDENCE.head, base: COMPLETE_EVIDENCE.base, tree: COMPLETE_EVIDENCE.tree, verdict: COMPLETE_EVIDENCE.verdict, cleanup: true, round: 'review' },
+    }, { agent })).toMatchObject({ ok: true, ticketId: t1 })
+
+    const t2 = m.accept('tool-t2')
+    expect(m.h.releaseDeliveredSlot({
+      operationId: 'op-tool-rel',
+      ticketId: t1,
+      assignmentId: b1.assignmentId,
+      run: run1,
+      reason: 'formal tool delivery verified',
+      actor: 'browser-owner',
+      evidence: COMPLETE_EVIDENCE,
+    })).toMatchObject({ ok: true, released: true })
+
+    const b2 = await m.waitBound('session-m1', t2)
+    const run2 = runOf(b2)
+    const card2 = m.delivered.find(d => d.member === 'session-m1' && d.text.includes(`ticket ${t2}`))!.text
+    expect(card2).toContain(`run: ${run2}`)
+
+    // BEFORE run2 is claimed into sessionEvents, session still holds only run1 -> stale tool report & idle reconcile-only!
+    expect(superagentRunFromEvents(sessionEvents)).toBe(run1)
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'stale run1 via tool' }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    m.h.memberIdle('session-m1', superagentRunFromEvents(sessionEvents))
+    expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
+    expect(runOf(m.h.executor.bindingOf('session-m1')!)).toBe(run2)
+
+    // AFTER run2 card is claimed into sessionEvents, formal a2a_ticket_report (no explicit run_id) works cleanly on t2/run2!
+    sessionEvents.push({ type: 'user/message', data: { content: [{ type: 'text', text: card2 }] } })
+    const claimed2 = superagentRunFromMessage(card2)!
+    m.h.memberClaimed('session-m1', claimed2.run, claimed2.ticketId)
+    expect(await ticketReport.execute({ ticket_id: t2, state: 'progress', summary: 't2 run2 progress via tool' }, { agent })).toMatchObject({ ok: true, ticketId: t2 })
+    expect(m.h.store.tickets.get(t2)?.assignments[0]?.report?.summary).toBe('t2 run2 progress via tool')
+
+    // Finish t2 and wake t1 for rework (run3); after run3 input card is claimed, formal a2a_ticket_report works cleanly on t1/run3!
+    m.h.engine.stopTicket(t2, 'done')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')).toBeUndefined() })
+    m.h.engine.note(t1, 'rework requested')
+    const b3 = await m.waitBound('session-m1', t1)
+    const run3 = runOf(b3)
+    const card3 = m.delivered.find(d => d.member === 'session-m1' && d.text.includes(`run: ${run3}`))!.text
+    // Before claiming card3, stale report on t1 still resolves run1 -> reconciles-only!
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'failed', summary: 'stale pre-claim t1 report' }, { agent })).toMatchObject({ ok: true, stale: true, reconciled: true })
+    // Claim card3 -> tool resolves run3 -> succeeds on t1/run3!
+    sessionEvents.push({ type: 'user/message', data: { content: [{ type: 'text', text: card3 }] } })
+    const claimed3 = superagentRunFromMessage(card3)!
+    expect(claimed3).toEqual({ ticketId: t1, run: run3 })
+    m.h.memberClaimed('session-m1', claimed3.run, claimed3.ticketId)
+    expect(await ticketReport.execute({ ticket_id: t1, state: 'progress', summary: 't1 run3 rework via tool' }, { agent })).toMatchObject({ ok: true, ticketId: t1 })
+    expect(m.h.store.tickets.get(t1)?.assignments[0]?.report?.summary).toBe('t1 run3 rework via tool')
     await m.h.stop()
   })
 
@@ -704,6 +853,121 @@ describe('#965 T08: verifiable delivery slot release, end-to-end generation isol
     } finally {
       configureOwnerDelegates(undefined)
       await m.h.stop()
+    }
+  })
+
+  it('Rule B reconcile barrier suspends ALREADY-ENTERED async launchLoop AND post-prepare dispatch, delivering exactly once after recovery', async () => {
+    // Part A: in-flight launchLoop() pauses on Ticket A delivery while supersede enters committed-pending-reconcile ->
+    // Ticket A settles cleanly, Ticket B stays suspended until reconcilePendingSupersedes() finishes, then launches ONCE!
+    let releaseA: ((ok: boolean) => void) | undefined
+    const mA = await makeTeam({
+      local: ['session-r', 'session-m1', 'session-m2', 'session-m3'],
+      deliver: (_member, text) => {
+        if (text.includes('«in-flight-A»') && releaseA === undefined) {
+          return new Promise<boolean>(resolve => { releaseA = resolve })
+        }
+        return true
+      },
+    })
+    try {
+      const tOld = mA.accept('old-on-m3', { member: 'session-m3' })
+      const bOld = await mA.waitBound('session-m3', tOld)
+      const oldRun = runOf(bOld)
+
+      // Accept tA (pauses inside launchLoop on deliver) and tB (waiting behind in the same launchLoop pass).
+      const tA = mA.accept('in-flight-A', { member: 'session-m1' })
+      const tB = mA.accept('queued-B', { member: 'session-m2' })
+      const tNew = mA.accept('replacement-for-old', { member: 'session-m3' })
+      await vi.waitFor(() => { expect(releaseA).toBeDefined() })
+
+      // WHILE launchLoop is awaiting tA's delivery, supersede commits committed-pending-reconcile!
+      const atomicSpy = vi.spyOn(mA.h.store, 'atomic').mockImplementationOnce(() => { throw new Error('store unavailable mid-launch') })
+      expect(mA.h.supersedeTicket({
+        operationId: 'op-mid-launch-barrier',
+        oldTicketId: tOld,
+        oldRun,
+        newTicketId: tNew,
+        sharedRef: 'org/repo#88',
+        reason: 'mid-launch barrier check',
+        actor: 'browser-owner',
+      })).toMatchObject({ ok: true, committed: true, status: 'committed-pending-reconcile', reconciled: false })
+      atomicSpy.mockRestore()
+      expect(mA.h.executor.hasPendingReconcile()).toBe(true)
+
+      // Finish tA's in-flight delivery -> tA settles cleanly, while tB MUST remain suspended (NOT dispatched)!
+      releaseA!(true)
+      await mA.waitBound('session-m1', tA)
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(mA.h.executor.bindingOf('session-m2')).toBeUndefined()
+      expect(mA.delivered.filter(d => d.text.includes('«queued-B»'))).toHaveLength(0)
+
+      // Reconcile pending supersede -> barrier lifts -> tB (and tNew) launch EXACTLY ONCE!
+      expect(mA.h.reconcilePendingSupersedes()).toEqual({ reconciled: 1, pending: 0 })
+      await mA.waitBound('session-m2', tB)
+      await mA.waitBound('session-m3', tNew)
+      mA.h.executor.launch()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(mA.delivered.filter(d => d.text.includes('«queued-B»'))).toHaveLength(1)
+    } finally {
+      await mA.h.stop()
+    }
+
+    // Part B: in-flight prepareThenAssign() finishes while supersede is in committed-pending-reconcile ->
+    // card delivery is deferred (NOT delivered while blocked), then delivered EXACTLY ONCE after recovery!
+    let finishPrepare: ((res: { ok: boolean; output: string }) => void) | undefined
+    let prepareCallsM1 = 0
+    const mB = await makeTeam({
+      local: ['session-r', 'session-m1', 'session-m2'],
+      workspaceOf: (id) => `/tmp/ws-${id}`,
+      prepare: { command: 'true', timeoutMs: 60_000 },
+      runPrepare: (_cmd, _cwd, env) => {
+        if (env.SUPERAGENT_MEMBER === 'session-m1') {
+          prepareCallsM1 += 1
+          return new Promise(resolve => { finishPrepare = resolve })
+        }
+        return Promise.resolve({ ok: true, output: 'ok' })
+      },
+    })
+    try {
+      const tOld = mB.accept('prep-old-m2', { member: 'session-m2' })
+      const bOld = await mB.waitBound('session-m2', tOld)
+      const oldRun = runOf(bOld)
+      const tNew = mB.accept('prep-new-m2', { member: 'session-m2' })
+
+      // tPrep enters prepareThenAssign on session-m1 and awaits runPrepare.
+      const tPrep = mB.accept('prepared-ticket', { member: 'session-m1' })
+      await vi.waitFor(() => { expect(finishPrepare).toBeDefined() })
+      expect(prepareCallsM1).toBe(1)
+
+      // Supersede enters committed-pending-reconcile BEFORE runPrepare finishes.
+      const atomicSpy = vi.spyOn(mB.h.store, 'atomic').mockImplementationOnce(() => { throw new Error('store unavailable mid-prepare') })
+      expect(mB.h.supersedeTicket({
+        operationId: 'op-mid-prep-barrier',
+        oldTicketId: tOld,
+        oldRun,
+        newTicketId: tNew,
+        sharedRef: 'org/repo#89',
+        reason: 'mid-prepare barrier check',
+        actor: 'browser-owner',
+      })).toMatchObject({ ok: true, committed: true, status: 'committed-pending-reconcile', reconciled: false })
+      atomicSpy.mockRestore()
+
+      // Finish runPrepare while reconcile barrier is active -> MUST NOT deliver card yet!
+      finishPrepare!({ ok: true, output: 'ok' })
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(mB.delivered.filter(d => d.text.includes('«prepared-ticket»'))).toHaveLength(0)
+
+      // Reconcile pending supersede -> deferred prepared assignment is delivered EXACTLY ONCE (no re-prepare, no double send)!
+      expect(mB.h.reconcilePendingSupersedes()).toEqual({ reconciled: 1, pending: 0 })
+      await vi.waitFor(() => {
+        expect(mB.delivered.filter(d => d.text.includes('«prepared-ticket»'))).toHaveLength(1)
+      })
+      mB.h.executor.launch()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(mB.delivered.filter(d => d.text.includes('«prepared-ticket»'))).toHaveLength(1)
+      expect(prepareCallsM1).toBe(1)
+    } finally {
+      await mB.h.stop()
     }
   })
 })

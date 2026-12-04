@@ -12,6 +12,50 @@ import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
 type TextBlocks = ReadonlyArray<{ type?: string; text?: string }>
 const textOf = (blocks: TextBlocks | undefined): string => (blocks ?? []).filter(block => block.type === 'text').map(block => block.text ?? '').join('\n').trim()
 
+const SUPERAGENT_CARD_RUN_RE = /^\[superagent (?:assignment|input)\] ticket (\S+)[^\n]*\nrun: ([A-Za-z0-9._:-]{1,80})\b/
+
+/** #965 T08: extract `{ ticketId, run }` embedded by the host in an assignment or input card text. */
+export function superagentCardRunFromText(text: string): { readonly ticketId: string; readonly run: string } | undefined {
+  const match = SUPERAGENT_CARD_RUN_RE.exec(text.trimStart())
+  if (match === null) return undefined
+  return { ticketId: match[1]!, run: match[2]! }
+}
+
+/** #965 T08: extract `{ ticketId, run }` from an inbox-claimed message payload (string or `{ text | content }`). */
+export function superagentRunFromMessage(message: unknown): { readonly ticketId: string; readonly run: string } | undefined {
+  if (typeof message === 'string') return superagentCardRunFromText(message)
+  if (message === null || typeof message !== 'object') return undefined
+  const m = message as { text?: unknown; content?: TextBlocks | string }
+  if (typeof m.text === 'string') {
+    const found = superagentCardRunFromText(m.text)
+    if (found !== undefined) return found
+  }
+  if (typeof m.content === 'string') return superagentCardRunFromText(m.content)
+  if (Array.isArray(m.content)) return superagentCardRunFromText(textOf(m.content))
+  return undefined
+}
+
+/**
+ * #965 T08: read the execution run bound to the session's claimed superagent turn directly from session events.
+ * When `ticketId` is specified, returns the latest claimed run for that exact ticket; otherwise the latest claimed
+ * superagent turn run on this session. Never guesses from future undelivered/unclaimed assignments.
+ */
+export function superagentRunFromEvents(events: readonly unknown[], ticketId?: string): string | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i] as { type?: string; data?: { content?: TextBlocks | string; message?: unknown } } | undefined
+    if (e?.type === 'user/message') {
+      const content = e.data?.content
+      const text = typeof content === 'string' ? content : Array.isArray(content) ? textOf(content) : ''
+      const parsed = text !== '' ? superagentCardRunFromText(text) : undefined
+      if (parsed !== undefined && (ticketId === undefined || parsed.ticketId === ticketId)) return parsed.run
+    } else if (e?.type === 'agent/inbox/claimed') {
+      const parsed = superagentRunFromMessage(e.data?.message)
+      if (parsed !== undefined && (ticketId === undefined || parsed.ticketId === ticketId)) return parsed.run
+    }
+  }
+  return undefined
+}
+
 /**
  * Design D11: the latest message in the session that is not host context, when a person typed it. `source` is set by the
  * host on arrival; a nudge the plugin itself sends through the same RPC is marked by its rpcId.
