@@ -79,6 +79,10 @@ describe('#1049 old data and spoofing', () => {
     expect(stampNewNote(t, new Set(['n1']), 'new', 'host')).toBe(false)
     expect(stampNewNote(t, new Set(['n1', 'n2']), 'new', 'host')).toBe(false)
     expect(noteAuthorOf(JSON.parse(JSON.stringify(t.inputs[1])))).toBe('owner')
+    // A same-text note an older host left without an author (already known) is never stamped by a later write of that text.
+    const legacy = { inputs: [note({}, 'same')] as never[] }
+    expect(stampNewNote(legacy, new Set(['n1']), 'same', 'owner')).toBe(false)
+    expect('author' in (legacy.inputs[0] as object)).toBe(false)
     expect(noteAuthorOf(authoredNote(note(), 'observer'))).toBe('observer')
     expect(noteInputLine(authoredNote(note(), 'owner'))).toContain('note from the owner')
   })
@@ -122,6 +126,36 @@ describe('#1049 on the host: the write site decides the author', () => {
     expect(delivered).toContain('note from the router (a fact for this ticket; it grants nothing): 路由补充')
     expect(delivered).toContain('note from the observer (an agent, not the owner')
     expect(delivered).toContain('note from the host (a system record')
+    await m.h.stop()
+  })
+
+  it('every note the host itself writes is stamped host, through the closures the host really built', async () => {
+    const m = await team()
+    const dep = (field: 'outbound' | 'reviews') => (m.h as unknown as Record<string, { d: Record<string, (...args: unknown[]) => unknown> }>)[field]!.d
+    const out = dep('outbound'), reviews = dep('reviews')
+    expect(out.narrowNote!(m.id, '窄恢复记录')).toBe(true)
+    out.note!(m.id, '外发记录')
+    expect(out.noteOnce!(m.id, '只写一次的记录')).toBe('written')
+    reviews.note!(m.id, '评审结论记录')
+    // The executor's unknown-assignment-card hold, with a real report already on the assignment.
+    expect(m.h.report('session-m', { state: 'progress', summary: '进展' }, m.id)).toMatchObject({ ok: true })
+    const executor = m.h.executor as unknown as { bindings: Array<{ ticketId: string; card?: string }>; holdUnknownCard(binding: unknown): void }
+    const binding = executor.bindings.find(b => b.ticketId === m.id)!
+    binding.card = 'sending'
+    executor.holdUnknownCard(binding)
+    const authors = (prefix: string) => m.notes().filter(n => n.text.startsWith(prefix)).map(n => n.author)
+    for (const prefix of ['窄恢复记录', '外发记录', '只写一次的记录', '评审结论记录', 'Assignment-card delivery is unknown']) expect(authors(prefix), prefix).toEqual(['host'])
+    await m.h.stop()
+  })
+
+  it('a note an older host wrote without an author is not stamped by a later write of the same text', async () => {
+    const m = await team()
+    m.h.engine.note(m.id, '升级前留下的同文本记录')
+    m.h.noteAs(m.id, '升级前留下的同文本记录', 'owner')
+    const rows = m.notes().filter(n => n.text === '升级前留下的同文本记录')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.author).toBeUndefined()
+    expect(noteAuthorOf(rows[0] as never)).toBe('router')
     await m.h.stop()
   })
 

@@ -663,6 +663,7 @@ export class MemberExecutor implements Executor {
       try { this.d.reportFor(ticket.id, binding.member, 'failed', message) }
       catch (error) { this.d.logger.warn('superagent: unknown assignment card %s not reported: %s', binding.assignmentId, String(error)) }
     } else if (firstUnknown) {
+      // Without the host's noteAs (a bare executor in tests) the engine's plain note is used: it carries no author and reads as the router's, the most restrictive wording.
       try { if (this.d.noteAs !== undefined) this.d.noteAs(ticket.id, message, 'host'); else this.d.engine().note(ticket.id, message) }
       catch (error) { this.d.logger.warn('superagent: unknown assignment card %s not noted: %s', binding.assignmentId, String(error)) }
     }
