@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { selfCheckIdle, watchState, watchChanges, watchLine } from '../../src/superagent/idle-watch.ts'
+import { selfCheckIdle, watchState, watchChanges, watchLine, type WatchEvent, type WatchState } from '../../src/superagent/idle-watch.ts'
 
 const snapshot = () => ({ settings: { router: 'r', observers: ['observer'] },
   executor: { members: ['a', 'b', 'observer'], bindings: [{ member: 'a', ticketId: 't', assignmentId: 'as' }] },
@@ -32,6 +32,26 @@ describe('#924 read-only watch projection', () => {
     expect(watchChanges(before, watchState(s))).toEqual([])
     s.tickets[0]!.assignments[0]!.report.summary = 'New explicit evidence'
     expect(watchChanges(before, watchState(s))).toMatchObject([{ type: 'IDLE', member: 'a', report: { summary: 'New explicit evidence' } }])
+  })
+
+  it('watchChanges ignores a minutes-only snapshot change but emits a report-only change', () => {
+    const idle: WatchEvent = {
+      type: 'IDLE', member: 'a', name: 'Worker', ticket: 't', title: 'Current task',
+      reason: 'session-no-selfcheck', minutes: 5,
+      report: { state: 'progress', summary: 'Waiting for an explicit result' },
+    }
+    const before: WatchState = new Map([['a', { kind: 'idle', name: 'Worker', alerts: [idle] }]])
+    // Independent snapshots: all event and member fields are retained; only minutes changes.
+    const later = structuredClone(idle)
+    later.minutes = 90
+    const minutesOnly: WatchState = new Map([['a', { ...before.get('a')!, alerts: [later] }]])
+    expect(watchChanges(before, minutesOnly)).toEqual([])
+
+    // Keep minutes fixed for the second transition: report summary alone must still emit IDLE.
+    const reported = structuredClone(later)
+    reported.report!.summary = 'New explicit evidence'
+    const reportOnly: WatchState = new Map([['a', { ...minutesOnly.get('a')!, alerts: [reported] }]])
+    expect(watchChanges(minutesOnly, reportOnly)).toEqual([reported])
   })
 
   it('emits BACK on recovery, FREE on release and BACK when a formerly free member holds work', () => {
