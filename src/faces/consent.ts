@@ -43,9 +43,13 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
       if (req.method === 'GET') {
         const proof = browserOwnerProof(connection, req)
         if (!proof.ok) { send(proof.status, proof); return }
+        if (!d.enabled()) {
+          send(200, { ok: true, enabled: false, records: [] })
+          return
+        }
         const params = new URL(req.url ?? '/', 'http://x').searchParams
         const session = params.get('session') ?? undefined
-        send(200, { ok: true, enabled: d.enabled(), records: d.gate.list(session) })
+        send(200, { ok: true, enabled: true, records: d.gate.list(session) })
         return
       }
 
@@ -53,6 +57,10 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
       if (!proof.ok) { send(proof.status, proof); return }
       if (proof.delegate !== undefined) {
         send(403, { ok: false, code: 'owner-ui-only', error: 'structured consent decisions require the browser owner UI; delegates cannot confirm' })
+        return
+      }
+      if (!d.enabled()) {
+        send(409, { ok: false, code: 'structured-consent-disabled', error: 'superagentStructuredConsent is disabled on this host' })
         return
       }
       d.readJsonBody(req, res, (body) => {

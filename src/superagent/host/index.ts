@@ -1344,7 +1344,14 @@ export class SuperagentHost {
     if (this.d.structuredConsent === true && this.d.consentGate !== undefined) {
       const kind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
       consentHash = consentPayloadHash(kind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
-      this.d.consentGate.register({ kind, proposalId: proposal.id, contentHash: consentHash, session: by })
+      this.d.consentGate.register({
+        kind,
+        proposalId: proposal.id,
+        contentHash: consentHash,
+        session: by,
+        summary: `${scope}: ${proposal.reason || 'rule change'}`,
+        preview: JSON.stringify(proposal.value, null, 2),
+      })
     }
     return {
       ok: true,
@@ -1364,25 +1371,30 @@ export class SuperagentHost {
     if (!useStructured && person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
     const proposal = this.ruleChanges.pending(scope)
     if (proposal === undefined || proposal.by !== by) return { ok: false, code: 'no-proposal', error: 'there is no proposal of yours for this rule set' }
+    if (this.ruleChanges.revision(scope) !== proposal.base) return { ok: false, code: 'stale', error: 'this rule set changed after the proposal: read it again and propose afresh', revision: this.ruleChanges.revision(scope) }
+    const parsed = parseSettings(this.rulePatch(scope, proposal.value), this.settings)
+    if (!parsed.ok) return { ok: false, code: 'invalid', error: parsed.error }
     let auditMessage: string
     const consentKind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
     if (useStructured) {
       const currentHash = consentPayloadHash(consentKind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
-      const verified = this.d.consentGate!.verify(consentKind, proposal.id, currentHash)
-      if (!verified.ok) return { ok: false, code: verified.code, error: verified.error }
-      auditMessage = `owner UI confirmation (${verified.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
+      const claimed = this.d.consentGate!.claim(consentKind, proposal.id, currentHash)
+      if (!claimed.ok) return { ok: false, code: claimed.code, error: claimed.error }
+      auditMessage = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
     } else {
       if (person!.atMs <= proposal.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this proposal: show it to them and wait' }
       auditMessage = clip(person!.text, 1_000)
     }
-    if (this.ruleChanges.revision(scope) !== proposal.base) return { ok: false, code: 'stale', error: 'this rule set changed after the proposal: read it again and propose afresh', revision: this.ruleChanges.revision(scope) }
-    const parsed = parseSettings(this.rulePatch(scope, proposal.value), this.settings)
-    if (!parsed.ok) return { ok: false, code: 'invalid', error: parsed.error }
     const before = policyVersion(this.settingsValue)
     const previous = this.settings
-    this.writeSettings(parsed.settings)
-    this.ruleChanges.applied(scope, { at: this.now(), by, reason: proposal.reason, message: auditMessage })
-    if (useStructured) this.d.consentGate!.consume(consentKind, proposal.id)
+    try {
+      this.writeSettings(parsed.settings)
+      this.ruleChanges.applied(scope, { at: this.now(), by, reason: proposal.reason, message: auditMessage })
+    } catch (error) {
+      if (useStructured) this.d.consentGate!.markUncertain(consentKind, proposal.id, String((error as Error)?.message ?? error))
+      throw error
+    }
+    if (useStructured) this.d.consentGate!.complete(consentKind, proposal.id)
     const after = policyVersion(parsed.settings)
     if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
     this.pass()

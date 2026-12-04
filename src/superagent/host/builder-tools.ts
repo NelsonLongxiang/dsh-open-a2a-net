@@ -219,12 +219,13 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
+      const diffText = blueprintDiff(ops, blueprints.teamRules).join('\n')
       let consentHash: string | undefined
       if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
         consentHash = consentPayloadHash('blueprint', out.entry.id, { summary: out.entry.summary ?? '', ops: out.entry.ops })
-        blueprints.consentGate.register({ kind: 'blueprint', proposalId: out.entry.id, contentHash: consentHash, session })
+        blueprints.consentGate.register({ kind: 'blueprint', proposalId: out.entry.id, contentHash: consentHash, session, summary: out.entry.summary ?? out.entry.id, preview: diffText })
       }
-      return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
+      return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: diffText,
         next: consentHash !== undefined
           ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_blueprint_apply。'
           : cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
@@ -236,22 +237,26 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
     parameters: { id: { type: 'string', required: true, description: 'The blueprint id from superagent_blueprint_propose.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('blueprint', value) },
     presentCall: () => ({ card: 'generic', title: 'blueprint (apply)', kind: 'other', rawInput: {} }),
-    execute: async (args: { id?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { id?: string }, exec: { agent?: { id: unknown }; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const staffing = blueprints.staffing(); if (staffing === undefined) return noExecutor
       const entry = staffing.get(String(args.id ?? ''))
       if (entry === undefined || entry.by.session !== session) return { ok: false, code: 'no-blueprint', error: 'there is no blueprint of yours with that id' }
       if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}`, ...entryView(entry) }
       let agreedVia: string
-      if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
+      const useStructured = blueprints.structuredConsent === true && blueprints.consentGate !== undefined
+      if (useStructured) {
         const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops })
-        const verified = blueprints.consentGate.verify('blueprint', entry.id, currentHash)
-        if (!verified.ok) {
-          if (verified.code === 'rejected') staffing.withdraw(entry.id, session)
-          return { ok: false, code: verified.code, error: verified.error }
+        const claimed = blueprints.consentGate!.claim('blueprint', entry.id, currentHash)
+        if (!claimed.ok) {
+          if (claimed.code === 'rejected') staffing.withdraw(entry.id, session)
+          return { ok: false, code: claimed.code, error: claimed.error }
         }
-        agreedVia = `owner UI confirmation (${verified.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
-        blueprints.consentGate.consume('blueprint', entry.id)
+        if (exec.signal?.aborted === true) {
+          blueprints.consentGate!.markCancelled('blueprint', entry.id, 'aborted before staffing.agree')
+          return { ok: false, code: 'cancelled', error: 'blueprint execution was cancelled before starting' }
+        }
+        agreedVia = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
       } else {
         // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
         const person = blueprints.personMessage(session)
@@ -259,8 +264,18 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
         if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
         agreedVia = `owner message ${person.id} in builder session ${session}`
       }
-      const out = await staffing.agree(entry.id, agreedVia)
-      if (!out.ok) return { ok: false, code: out.code, error: out.error }
+      let out: Awaited<ReturnType<StaffingExecutor['agree']>>
+      try {
+        out = await staffing.agree(entry.id, agreedVia)
+      } catch (error) {
+        if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, String((error as Error)?.message ?? error))
+        return { ok: false, code: useStructured ? 'uncertain-outcome' : 'agree-failed', error: String((error as Error)?.message ?? error) }
+      }
+      if (!out.ok) {
+        if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, out.error)
+        return { ok: false, code: out.code, error: out.error }
+      }
+      if (useStructured) blueprints.consentGate!.complete('blueprint', entry.id)
       const waiting = Object.entries(out.entry.cards).filter(([, card]) => card.state === 'open').map(([team]) => team)
       return { ok: true, ...entryView(out.entry), ...(out.entry.state === 'awaiting' && waiting.length > 0 ? { next: `已提交到团队 ${waiting.join('、')}，等主人在团队页确认卡片。` } : {}) }
     },
@@ -296,7 +311,17 @@ export interface IssueDeps {
 }
 
 /** A builder's issue draft, kept in memory until filed (a restart drops pending drafts; nothing was sent). */
-interface IssueDraft { readonly id: string; readonly session: string; readonly repo: string; readonly title: string; readonly body: string; readonly atMs: number; filed?: { url: string; number: number }; rejected?: boolean }
+interface IssueDraft {
+  readonly id: string
+  readonly session: string
+  readonly repo: string
+  readonly title: string
+  readonly body: string
+  readonly atMs: number
+  state: 'pending' | 'filing' | 'filed' | 'uncertain' | 'cancelled'
+  filed?: { url: string; number: number }
+  rejected?: boolean
+}
 
 const ISSUE_DRAFT_CAP = 20, ISSUE_TITLE_MAX = 200, ISSUE_BODY_MAX = 8000
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -332,12 +357,19 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       if (body === '' || body.length > ISSUE_BODY_MAX) return { ok: false, code: 'body', error: `body is 1..${String(ISSUE_BODY_MAX)} characters` }
       const pending = [...drafts.values()].filter(d => d.session === session && d.filed === undefined)
       if (pending.length >= ISSUE_DRAFT_CAP) return { ok: false, code: 'full', error: `you have ${String(ISSUE_DRAFT_CAP)} unfiled drafts; file or drop some first` }
-      const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now() }
+      const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now(), state: 'pending' }
       drafts.set(draft.id, draft)
       let consentHash: string | undefined
       if (deps.structuredConsent === true && deps.consentGate !== undefined) {
         consentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
-        deps.consentGate.register({ kind: 'issue', proposalId: draft.id, contentHash: consentHash, session })
+        deps.consentGate.register({
+          kind: 'issue',
+          proposalId: draft.id,
+          contentHash: consentHash,
+          session,
+          summary: `${draft.repo}: ${draft.title}`,
+          preview: draft.body,
+        })
       }
       return { ok: true, ...view(draft), ...(consentHash !== undefined ? { consentHash } : {}), next: consentHash !== undefined ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_issue_file。' : '把草稿给主人看；主人在本会话里亲口同意后，调用 superagent_issue_file。' }
     },
@@ -348,18 +380,29 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
     parameters: { id: { type: 'string', required: true, description: 'The draft id from superagent_issue_propose.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('issue', value) },
     presentCall: () => ({ card: 'generic', title: 'issue (file)', kind: 'other', rawInput: {} }),
-    execute: async (args: { id?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { id?: string }, exec: { agent?: { id: unknown }; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const draft = drafts.get(String(args.id ?? ''))
       if (draft === undefined || draft.session !== session) return { ok: false, code: 'no-draft', error: 'there is no issue draft of yours with that id' }
       if (draft.filed !== undefined) return { ok: true, already: true, ...view(draft) }
       if (draft.rejected === true) return { ok: false, code: 'rejected', error: 'this issue draft was rejected by the owner' }
-      if (deps.structuredConsent === true && deps.consentGate !== undefined) {
+      if (draft.state === 'filing') return { ok: false, code: 'in-flight', error: 'this issue draft is already being filed' }
+      if (draft.state === 'uncertain') return { ok: false, code: 'uncertain-outcome', error: 'previous filing attempt had an indeterminate outcome; check the repository and draft a fresh issue if needed' }
+      if (draft.state === 'cancelled') return { ok: false, code: 'cancelled', error: 'this issue filing was cancelled; draft and confirm afresh to retry' }
+      const useStructured = deps.structuredConsent === true && deps.consentGate !== undefined
+      if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team` }
+      if (useStructured) {
         const currentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
-        const verified = deps.consentGate.verify('issue', draft.id, currentHash)
-        if (!verified.ok) {
-          if (verified.code === 'rejected') draft.rejected = true
-          return { ok: false, code: verified.code, error: verified.error }
+        // Atomically claim exclusive execution ownership BEFORE any external side effect runs.
+        const claimed = deps.consentGate!.claim('issue', draft.id, currentHash)
+        if (!claimed.ok) {
+          if (claimed.code === 'rejected') draft.rejected = true
+          return { ok: false, code: claimed.code, error: claimed.error }
+        }
+        if (exec.signal?.aborted === true) {
+          draft.state = 'cancelled'
+          deps.consentGate!.markCancelled('issue', draft.id, 'aborted before external gh call')
+          return { ok: false, code: 'cancelled', error: 'issue filing was cancelled before starting' }
         }
       } else {
         // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
@@ -367,13 +410,51 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
         if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
         if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
       }
-      if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team` }
+      // Establish exclusive in-flight state synchronously before invoking the async external transport.
+      draft.state = 'filing'
       const body = `${draft.body}\n\n---\n由 superagent 组队顾问起草，主人在会话中同意后由宿主提交。`
       let out: { html_url?: unknown; number?: unknown }
-      try { out = JSON.parse(await deps.gh(['api', '-X', 'POST', `repos/${draft.repo}/issues`, '-f', `title=${draft.title}`, '-f', `body=${body}`])) as typeof out }
-      catch (error) { return { ok: false, code: 'gh', error: `the host could not file it (gh: ${String((error as Error)?.message ?? error).split('\n')[0]!.slice(0, 200)}); the draft is kept` } }
-      if (typeof out.html_url !== 'string' || typeof out.number !== 'number') return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
-      if (deps.structuredConsent === true && deps.consentGate !== undefined) deps.consentGate.consume('issue', draft.id)
+      try {
+        const ghPromise = deps.gh(['api', '-X', 'POST', `repos/${draft.repo}/issues`, '-f', `title=${draft.title}`, '-f', `body=${body}`])
+        const raw = exec.signal === undefined
+          ? await ghPromise
+          : await new Promise<string>((resolve, reject) => {
+            const onAbort = (): void => { reject(Object.assign(new Error('issue filing cancelled'), { name: 'AbortError' })) }
+            if (exec.signal!.aborted) { onAbort(); return }
+            exec.signal!.addEventListener('abort', onAbort, { once: true })
+            ghPromise.then(
+              val => { exec.signal!.removeEventListener('abort', onAbort); resolve(val) },
+              err => { exec.signal!.removeEventListener('abort', onAbort); reject(err) },
+            )
+          })
+        out = JSON.parse(raw) as typeof out
+      } catch (error) {
+        const isAbort = (error as { name?: unknown } | null)?.name === 'AbortError' || exec.signal?.aborted === true
+        const msg = String((error as Error)?.message ?? error).split('\n')[0]!.slice(0, 200)
+        if (useStructured) {
+          if (isAbort) {
+            draft.state = 'cancelled'
+            deps.consentGate!.markCancelled('issue', draft.id, `cancelled during gh call: ${msg}`)
+            return { ok: false, code: 'cancelled', error: `issue filing was cancelled (${msg}); check external state before re-proposing` }
+          }
+          draft.state = 'uncertain'
+          deps.consentGate!.markUncertain('issue', draft.id, `gh transport failed: ${msg}`)
+          return { ok: false, code: 'uncertain-outcome', error: `external issue filing outcome is indeterminate (gh: ${msg}); check the repository before re-proposing` }
+        }
+        draft.state = 'pending'
+        return { ok: false, code: 'gh', error: `the host could not file it (gh: ${msg}); the draft is kept` }
+      }
+      if (typeof out.html_url !== 'string' || typeof out.number !== 'number') {
+        if (useStructured) {
+          draft.state = 'uncertain'
+          deps.consentGate!.markUncertain('issue', draft.id, 'gh answered without an issue url/number')
+          return { ok: false, code: 'uncertain-outcome', error: 'gh answered without an issue; external outcome is indeterminate — check the repository before re-proposing' }
+        }
+        draft.state = 'pending'
+        return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
+      }
+      if (useStructured) deps.consentGate!.complete('issue', draft.id)
+      draft.state = 'filed'
       draft.filed = { url: out.html_url, number: out.number }
       return { ok: true, ...view(draft) }
     },

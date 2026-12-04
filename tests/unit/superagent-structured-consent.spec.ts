@@ -52,6 +52,7 @@ describe('/__dsh_a2a/superagent/consent face (#967)', () => {
   let handler: Handler = () => {}
   let delegateToken = ''
   let gate: StructuredConsentGate
+  let faceEnabled = true
   const at = new Date('2026-12-04T00:00:00Z')
 
   beforeEach(() => {
@@ -75,9 +76,10 @@ describe('/__dsh_a2a/superagent/consent face (#967)', () => {
       } as never,
       controlRoute: fn => fn,
       readJsonBody: (req, _res, use) => { use((req as unknown as { body?: Record<string, unknown> }).body ?? {}) },
-      enabled: () => true,
+      enabled: () => faceEnabled,
       gate,
     })
+    faceEnabled = true
   })
   afterEach(() => { configureOwnerDelegates(undefined); rmSync(dir, { recursive: true, force: true }) })
 
@@ -114,15 +116,38 @@ describe('/__dsh_a2a/superagent/consent face (#967)', () => {
     expect(ownerPost.status).toBe(200)
     expect(gate.verify('issue', 'is-1', hash).ok).toBe(true)
   })
+
+  it('refuses POST when superagentStructuredConsent is disabled (409) without writing any decision record, and GET reports enabled=false with empty records', async () => {
+    faceEnabled = false
+    const hash = consentPayloadHash('issue', 'is-off', { repo: 'o/r', title: 't', body: 'b' })
+    gate.register({ kind: 'issue', proposalId: 'is-off', contentHash: hash, session: 'b1' })
+
+    const getOff = await call('GET', '/__dsh_a2a/superagent/consent', { 'x-browser-owner': '1' })
+    expect(getOff.status).toBe(200)
+    expect(getOff.body).toEqual({ ok: true, enabled: false, records: [] })
+
+    const postOff = await call('POST', '/__dsh_a2a/superagent/consent', { 'x-browser-owner': '1' }, {
+      kind: 'issue', proposalId: 'is-off', contentHash: hash, decision: 'approve',
+    })
+    expect(postOff.status).toBe(409)
+    expect(postOff.body.code).toBe('structured-consent-disabled')
+    // Zero mutation written to the gate when disabled.
+    expect(gate.get('issue', 'is-off')?.status).toBe('pending')
+    expect(gate.get('issue', 'is-off')?.decidedAt).toBeUndefined()
+  })
 })
 
 describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#967)', () => {
   let dir = ''
-  const mkTools = (structuredConsent: boolean, gate: StructuredConsentGate) => {
-    const tools = new Map<string, (args: Record<string, unknown>, exec: { agent: { id: string } }) => Promise<Record<string, unknown>>>()
+  const mkTools = (
+    structuredConsent: boolean,
+    gate: StructuredConsentGate,
+    ghImpl?: (args: string[]) => Promise<string>,
+  ) => {
+    const tools = new Map<string, (args: Record<string, unknown>, exec: { agent: { id: string }; signal?: AbortSignal }) => Promise<Record<string, unknown>>>()
     const ctx = {
       tools: {
-        register: (t: { name: string; execute: (args: Record<string, unknown>, exec: { agent: { id: string } }) => Promise<Record<string, unknown>> }) => {
+        register: (t: { name: string; execute: (args: Record<string, unknown>, exec: { agent: { id: string }; signal?: AbortSignal }) => Promise<Record<string, unknown>> }) => {
           tools.set(t.name, t.execute)
         },
       },
@@ -169,7 +194,11 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
       },
     )
     registerBuilderIssueTools(ctx, id => id === 'b1', {
-      gh: async () => { filedCalls++; return JSON.stringify({ html_url: 'https://example.invalid/1', number: 1 }) },
+      gh: async (args) => {
+        filedCalls++
+        if (ghImpl !== undefined) return await ghImpl(args)
+        return JSON.stringify({ html_url: 'https://example.invalid/1', number: 1 })
+      },
       repos: () => ['owner/repo'],
       personMessage: () => personReply,
       now: () => Date.parse('2026-12-04T00:00:00.000Z'),
@@ -291,5 +320,71 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     gate.decide({ kind: 'member-rules', proposalId: String(mp2.proposal_id), contentHash: String(mp2.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
     expect(host.applyRules('member:m1', 'm1', undefined)).toMatchObject({ ok: true, scope: 'member:m1' })
     expect(host.settings.profiles.m1?.role).toBe('QA v2')
+  })
+
+  it('atomically claims issue consent before async transport: enforces single execution under concurrency and never auto-rearms on cancellation or indeterminate failure', async () => {
+    // 1) Concurrent calls against a deferred synthetic transport execute gh EXACTLY ONCE.
+    const gate = new StructuredConsentGate()
+    let releaseGh!: (value: string) => void
+    const deferredGh = new Promise<string>((resolve) => { releaseGh = resolve })
+    const envConcurrent = mkTools(true, gate, () => deferredGh)
+
+    const d = await envConcurrent.tools.get('superagent_issue_propose')!({ repo: 'owner/repo', title: 'Concurrent test', body: 'Single shot' }, { agent: { id: 'b1' } })
+    gate.decide({ kind: 'issue', proposalId: String(d.id), contentHash: String(d.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+
+    const p1 = envConcurrent.tools.get('superagent_issue_file')!({ id: d.id }, { agent: { id: 'b1' } })
+    // Consent is already synchronously claimed (`executing`) BEFORE the transport resolves.
+    expect(gate.get('issue', String(d.id))?.status).toBe('executing')
+    const p2 = envConcurrent.tools.get('superagent_issue_file')!({ id: d.id }, { agent: { id: 'b1' } })
+
+    releaseGh(JSON.stringify({ html_url: 'https://example.invalid/42', number: 42 }))
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toMatchObject({ ok: true, filed: { url: 'https://example.invalid/42', number: 42 } })
+    expect(r2).toMatchObject({ ok: false, code: 'in-flight' })
+    expect(envConcurrent.getFiledCalls()).toBe(1)
+    expect(gate.get('issue', String(d.id))?.status).toBe('executed')
+
+    // 2) Indeterminate transport failure marks consent `uncertain` and blocks silent retry (no double-file).
+    const gateErr = new StructuredConsentGate()
+    const envErr = mkTools(true, gateErr, async () => { throw new Error('ECONNRESET synthetic timeout') })
+    const dErr = await envErr.tools.get('superagent_issue_propose')!({ repo: 'owner/repo', title: 'Uncertain test', body: 'Network drop' }, { agent: { id: 'b1' } })
+    gateErr.decide({ kind: 'issue', proposalId: String(dErr.id), contentHash: String(dErr.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+
+    const firstTry = await envErr.tools.get('superagent_issue_file')!({ id: dErr.id }, { agent: { id: 'b1' } })
+    expect(firstTry).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(gateErr.get('issue', String(dErr.id))?.status).toBe('uncertain')
+    expect(envErr.getFiledCalls()).toBe(1)
+
+    const retryAfterUncertain = await envErr.tools.get('superagent_issue_file')!({ id: dErr.id }, { agent: { id: 'b1' } })
+    expect(retryAfterUncertain).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(envErr.getFiledCalls()).toBe(1)
+
+    // 3) Pre-flight cancellation marks `cancelled` with zero external calls; in-flight abort marks `cancelled` and refuses replay.
+    const gateCancel = new StructuredConsentGate()
+    let hangResolve!: (value: string) => void
+    const envCancel = mkTools(true, gateCancel, () => new Promise<string>(resolve => { hangResolve = resolve }))
+    const dPre = await envCancel.tools.get('superagent_issue_propose')!({ repo: 'owner/repo', title: 'Pre-cancel', body: 'Abort before call' }, { agent: { id: 'b1' } })
+    gateCancel.decide({ kind: 'issue', proposalId: String(dPre.id), contentHash: String(dPre.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    const preAc = new AbortController()
+    preAc.abort()
+    const preOut = await envCancel.tools.get('superagent_issue_file')!({ id: dPre.id }, { agent: { id: 'b1' }, signal: preAc.signal })
+    expect(preOut).toMatchObject({ ok: false, code: 'cancelled' })
+    expect(envCancel.getFiledCalls()).toBe(0)
+    expect(gateCancel.get('issue', String(dPre.id))?.status).toBe('cancelled')
+    expect(await envCancel.tools.get('superagent_issue_file')!({ id: dPre.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'cancelled' })
+    expect(envCancel.getFiledCalls()).toBe(0)
+
+    const dMid = await envCancel.tools.get('superagent_issue_propose')!({ repo: 'owner/repo', title: 'Mid-cancel', body: 'Abort in flight' }, { agent: { id: 'b1' } })
+    gateCancel.decide({ kind: 'issue', proposalId: String(dMid.id), contentHash: String(dMid.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    const midAc = new AbortController()
+    const midPromise = envCancel.tools.get('superagent_issue_file')!({ id: dMid.id }, { agent: { id: 'b1' }, signal: midAc.signal })
+    midAc.abort()
+    const midOut = await midPromise
+    hangResolve(JSON.stringify({ html_url: 'https://example.invalid/99', number: 99 }))
+    expect(midOut).toMatchObject({ ok: false, code: 'cancelled' })
+    expect(envCancel.getFiledCalls()).toBe(1)
+    expect(gateCancel.get('issue', String(dMid.id))?.status).toBe('cancelled')
+    expect(await envCancel.tools.get('superagent_issue_file')!({ id: dMid.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'cancelled' })
+    expect(envCancel.getFiledCalls()).toBe(1)
   })
 })

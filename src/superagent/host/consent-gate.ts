@@ -20,24 +20,33 @@ export type ConsentActor =
   | { readonly kind: 'owner-ui'; readonly by: string }
   | { readonly kind: 'model' | 'rpc' | 'a2a-owner-proxy' | 'text' | 'delegate'; readonly by: string }
 
+export type ConsentStatus = 'pending' | 'approved' | 'rejected' | 'executing' | 'executed' | 'uncertain' | 'cancelled'
+
 export interface ConsentRecord {
   readonly kind: ConsentKind
   readonly proposalId: string
   readonly contentHash: string
   readonly session: string
-  readonly status: 'pending' | 'approved' | 'rejected'
+  readonly summary?: string
+  readonly preview?: string
+  readonly status: ConsentStatus
   readonly registeredAt: string
   readonly decidedAt?: string
   readonly decidedBy?: string
+  readonly claimedAt?: string
+  readonly settledAt?: string
+  readonly outcomeNote?: string
 }
 
 export type ConsentDecideResult =
   | { readonly ok: true; readonly record: ConsentRecord }
   | { readonly ok: false; readonly code: 'forbidden-actor' | 'unknown' | 'content-changed' | 'already-decided'; readonly error: string }
 
+export type ConsentGateRefusalCode = 'not-confirmed' | 'rejected' | 'content-changed' | 'in-flight' | 'already-executed' | 'uncertain-outcome' | 'cancelled'
+
 export type ConsentVerifyResult =
   | { readonly ok: true; readonly record: ConsentRecord }
-  | { readonly ok: false; readonly code: 'not-confirmed' | 'rejected' | 'content-changed'; readonly error: string }
+  | { readonly ok: false; readonly code: ConsentGateRefusalCode; readonly error: string }
 
 const SHA256_HEX = /^[a-f0-9]{64}$/
 const MAX_RECORDS = 500
@@ -73,12 +82,14 @@ export class StructuredConsentGate {
     return `${kind}:${proposalId}`
   }
 
-  /** Register (or reset on re-proposal) a pending consent record bound to a canonical content hash. */
+  /** Register (or reset on re-proposal) a pending consent record bound to a canonical content hash and owner preview. */
   register(input: {
     readonly kind: ConsentKind
     readonly proposalId: string
     readonly contentHash: string
     readonly session: string
+    readonly summary?: string
+    readonly preview?: string
   }): ConsentRecord {
     const k = this.key(input.kind, input.proposalId)
     const record: ConsentRecord = {
@@ -86,6 +97,8 @@ export class StructuredConsentGate {
       proposalId: input.proposalId,
       contentHash: input.contentHash,
       session: input.session,
+      ...(input.summary !== undefined && input.summary !== '' ? { summary: input.summary.slice(0, 300) } : {}),
+      ...(input.preview !== undefined && input.preview !== '' ? { preview: input.preview.slice(0, 4000) } : {}),
       status: 'pending',
       registeredAt: this.now().toISOString(),
     }
@@ -142,7 +155,7 @@ export class StructuredConsentGate {
     return { ok: true, record: updated }
   }
 
-  /** Verify that the owner explicitly approved the exact current content hash via UI. */
+  /** Verify that the owner explicitly approved the exact current content hash via UI (read-only check). */
   verify(kind: ConsentKind, proposalId: string, currentContentHash: string): ConsentVerifyResult {
     const existing = this.records.get(this.key(kind, proposalId))
     if (existing === undefined || existing.status === 'pending') {
@@ -159,6 +172,34 @@ export class StructuredConsentGate {
         error: 'the owner rejected this proposal via structured consent UI',
       }
     }
+    if (existing.status === 'executing') {
+      return {
+        ok: false,
+        code: 'in-flight',
+        error: 'this confirmed proposal is already being executed',
+      }
+    }
+    if (existing.status === 'executed') {
+      return {
+        ok: false,
+        code: 'already-executed',
+        error: 'this confirmed proposal has already been executed',
+      }
+    }
+    if (existing.status === 'uncertain') {
+      return {
+        ok: false,
+        code: 'uncertain-outcome',
+        error: 'previous execution outcome was indeterminate; check external state and re-propose for fresh owner confirmation',
+      }
+    }
+    if (existing.status === 'cancelled') {
+      return {
+        ok: false,
+        code: 'cancelled',
+        error: 'previous execution was cancelled; re-propose for fresh owner confirmation',
+      }
+    }
     if (existing.contentHash !== currentContentHash) {
       return {
         ok: false,
@@ -167,6 +208,73 @@ export class StructuredConsentGate {
       }
     }
     return { ok: true, record: existing }
+  }
+
+  /**
+   * Atomically verify and claim exclusive execution ownership BEFORE any side effect runs (`approved -> executing`).
+   * Concurrent callers for the same proposal are synchronously refused with `in-flight`.
+   */
+  claim(kind: ConsentKind, proposalId: string, currentContentHash: string): ConsentVerifyResult {
+    const verified = this.verify(kind, proposalId, currentContentHash)
+    if (!verified.ok) return verified
+    const k = this.key(kind, proposalId)
+    const claimed: ConsentRecord = {
+      ...verified.record,
+      status: 'executing',
+      claimedAt: this.now().toISOString(),
+    }
+    this.records.set(k, claimed)
+    return { ok: true, record: claimed }
+  }
+
+  /** Mark a claimed execution as completed (`executing -> executed`, terminal; cannot be replayed). */
+  complete(kind: ConsentKind, proposalId: string): ConsentRecord | undefined {
+    const k = this.key(kind, proposalId)
+    const existing = this.records.get(k)
+    if (existing === undefined) return undefined
+    const settled: ConsentRecord = {
+      ...existing,
+      status: 'executed',
+      settledAt: this.now().toISOString(),
+    }
+    this.records.set(k, settled)
+    return settled
+  }
+
+  /**
+   * Mark a claimed execution as indeterminate (`executing -> uncertain`, terminal).
+   * Never reverts to `approved`, preventing silent double-execution after transport failure or partial side effects.
+   */
+  markUncertain(kind: ConsentKind, proposalId: string, note: string): ConsentRecord | undefined {
+    const k = this.key(kind, proposalId)
+    const existing = this.records.get(k)
+    if (existing === undefined) return undefined
+    const settled: ConsentRecord = {
+      ...existing,
+      status: 'uncertain',
+      settledAt: this.now().toISOString(),
+      outcomeNote: note.slice(0, 300),
+    }
+    this.records.set(k, settled)
+    return settled
+  }
+
+  /**
+   * Mark a claimed execution as cancelled (`executing -> cancelled`, terminal).
+   * Never reverts to `approved`; fresh owner confirmation is required to retry.
+   */
+  markCancelled(kind: ConsentKind, proposalId: string, note: string): ConsentRecord | undefined {
+    const k = this.key(kind, proposalId)
+    const existing = this.records.get(k)
+    if (existing === undefined) return undefined
+    const settled: ConsentRecord = {
+      ...existing,
+      status: 'cancelled',
+      settledAt: this.now().toISOString(),
+      outcomeNote: note.slice(0, 300),
+    }
+    this.records.set(k, settled)
+    return settled
   }
 
   /** Consume a verified consent record after execution so it cannot be replayed. */

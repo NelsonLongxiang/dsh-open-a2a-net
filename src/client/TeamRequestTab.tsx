@@ -10,6 +10,7 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import styles from './TeamRequestTab.module.css'
 import { TeamHealthBanner } from './TeamHealthBanner.tsx'
 import { DecisionList } from './TeamDecisionsTab.tsx'
+import { StructuredConsentList } from './StructuredConsentList.tsx'
 import { AttachedFiles, stageFiles, useAttachedFiles } from './team-files.tsx'
 
 export { FILES_MAX, FILE_BYTES_MAX } from './team-files.tsx'
@@ -173,7 +174,7 @@ export function TeamRequestTab({ t, sessionId }: TeamRequestTabProps) {
 
   // The decisions are not gated on the request box (feedback 2026-11-12): a team list that cannot be read, or has no team to
   // send to, says so where the box would be, and the cards waiting for the owner still show above it.
-  const head = <><TeamHealthBanner t={t} /><DecisionList t={t} /></>
+  const head = <><TeamHealthBanner t={t} /><StructuredConsentList t={t} /><DecisionList t={t} /></>
   if (loaded === undefined) return <div className={styles.view}>{head}<p className={styles.hint}>{t('team.loading')}</p></div>
   if (loaded.state !== 'ready') return <div className={styles.view}>{head}<p className={styles.hint}>{t(loaded.state === 'denied' ? 'team.denied' : 'team.unreadable')}</p></div>
   if (chosen === undefined) return <div className={styles.view}>{head}<p className={styles.hint}>{t('team.none')}</p><a className={styles.link} href="/__dsh_a2a_nexus/" target="_blank" rel="noreferrer">{t('team.open')}</a></div>
