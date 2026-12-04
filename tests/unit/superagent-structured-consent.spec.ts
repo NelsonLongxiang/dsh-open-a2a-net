@@ -44,6 +44,56 @@ describe('StructuredConsentGate core invariants (#967)', () => {
     gate.consume('blueprint', 'bp-1')
     expect(gate.verify('blueprint', 'bp-1', h1)).toMatchObject({ ok: false, code: 'not-confirmed' })
   })
+
+  const OWNER = { kind: 'owner-ui', by: 'owner' } as const
+  const approved = () => {
+    const gate = new StructuredConsentGate(() => new Date('2026-12-04T00:00:00Z'))
+    const hash = consentPayloadHash('blueprint', 'bp-g', { summary: 'g' })
+    gate.register({ kind: 'blueprint', proposalId: 'bp-g', contentHash: hash, session: 'b1' })
+    expect(gate.decide({ kind: 'blueprint', proposalId: 'bp-g', contentHash: hash, decision: 'approve', actor: OWNER })).toMatchObject({ ok: true })
+    return { gate, hash }
+  }
+
+  it('C3: deciding an already-decided consent is refused and changes nothing (approve then reject, reject then approve)', () => {
+    const { gate, hash } = approved()
+    const before = gate.get('blueprint', 'bp-g')
+    expect(gate.decide({ kind: 'blueprint', proposalId: 'bp-g', contentHash: hash, decision: 'reject', actor: OWNER })).toMatchObject({ ok: false, code: 'already-decided' })
+    expect(gate.get('blueprint', 'bp-g')).toEqual(before)
+    expect(gate.get('blueprint', 'bp-g')?.status).toBe('approved')
+
+    const h2 = consentPayloadHash('issue', 'is-g', { t: 1 })
+    gate.register({ kind: 'issue', proposalId: 'is-g', contentHash: h2, session: 'b1' })
+    gate.decide({ kind: 'issue', proposalId: 'is-g', contentHash: h2, decision: 'reject', actor: OWNER })
+    expect(gate.decide({ kind: 'issue', proposalId: 'is-g', contentHash: h2, decision: 'approve', actor: OWNER })).toMatchObject({ ok: false, code: 'already-decided' })
+    expect(gate.get('issue', 'is-g')?.status).toBe('rejected')
+  })
+
+  it('C6: while a claimed execution is in flight a second verify and a second claim are refused with in-flight', () => {
+    const { gate, hash } = approved()
+    expect(gate.claim('blueprint', 'bp-g', hash)).toMatchObject({ ok: true })
+    expect(gate.get('blueprint', 'bp-g')?.status).toBe('executing')
+    expect(gate.verify('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'in-flight' })
+    expect(gate.claim('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'in-flight' })
+    expect(gate.get('blueprint', 'bp-g')?.status).toBe('executing')
+  })
+
+  it('C7: an executed consent can be neither verified nor claimed again, and its record stays executed', () => {
+    const { gate, hash } = approved()
+    gate.claim('blueprint', 'bp-g', hash)
+    gate.complete('blueprint', 'bp-g')
+    expect(gate.verify('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'already-executed' })
+    expect(gate.claim('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'already-executed' })
+    expect(gate.get('blueprint', 'bp-g')?.status).toBe('executed')
+  })
+
+  it('C8: an uncertain consent is never re-applied (verify and claim refuse), and the record keeps its note', () => {
+    const { gate, hash } = approved()
+    gate.claim('blueprint', 'bp-g', hash)
+    gate.markUncertain('blueprint', 'bp-g', 'transport dropped')
+    expect(gate.verify('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(gate.claim('blueprint', 'bp-g', hash)).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(gate.get('blueprint', 'bp-g')).toMatchObject({ status: 'uncertain', outcomeNote: 'transport dropped' })
+  })
 })
 
 describe('/__dsh_a2a/superagent/consent face (#967)', () => {
@@ -143,6 +193,7 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     structuredConsent: boolean,
     gate: StructuredConsentGate,
     ghImpl?: (args: string[]) => Promise<string>,
+    agreeImpl?: (id: string, via: string) => Promise<{ ok: false; code: string; error: string } | undefined>,
   ) => {
     const tools = new Map<string, (args: Record<string, unknown>, exec: { agent: { id: string }; signal?: AbortSignal }) => Promise<Record<string, unknown>>>()
     const ctx = {
@@ -165,6 +216,8 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
       },
       get: id => entries.get(id),
       agree: async (id, via) => {
+        const injected = agreeImpl === undefined ? undefined : await agreeImpl(id, via)
+        if (injected !== undefined) return injected as never
         const entry = entries.get(id)!
         agreedCount++
         entry.agreed = { at: '2026-12-04T00:01:00.000Z', via }
@@ -386,5 +439,65 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     expect(gateCancel.get('issue', String(dMid.id))?.status).toBe('cancelled')
     expect(await envCancel.tools.get('superagent_issue_file')!({ id: dMid.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'cancelled' })
     expect(envCancel.getFiledCalls()).toBe(1)
+  })
+
+  const applyBlueprint = async (env: ReturnType<typeof mkTools>, gate: StructuredConsentGate, summary: string) => {
+    const bp = await env.tools.get('superagent_blueprint_propose')!({ summary, ops: [{ op: 'session.join', params: { session: 's1' } }] }, { agent: { id: 'b1' } })
+    gate.decide({ kind: 'blueprint', proposalId: String(bp.id), contentHash: String(bp.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    return bp
+  }
+
+  it('C13: a successful blueprint apply marks the consent executed, and a replay is refused with already-executed and no second agree', async () => {
+    const gate = new StructuredConsentGate()
+    const env = mkTools(true, gate)
+    const bp = await applyBlueprint(env, gate, 'Join once')
+    expect(await env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: true })
+    expect(gate.get('blueprint', String(bp.id))?.status).toBe('executed')
+    expect(env.getAgreedCount()).toBe(1)
+    // the executed entry is no longer awaiting, and the gate refuses it too
+    expect(gate.verify('blueprint', String(bp.id), String(bp.consentHash))).toMatchObject({ ok: false, code: 'already-executed' })
+    expect(await env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false })
+    expect(env.getAgreedCount()).toBe(1)
+  })
+
+  it('C12: when staffing.agree fails (thrown or refused) the consent becomes uncertain, not executed, and the apply is not re-run', async () => {
+    for (const mode of ['throws', 'refuses'] as const) {
+      const gate = new StructuredConsentGate()
+      const env = mkTools(true, gate, undefined, async () => {
+        if (mode === 'throws') throw new Error('agree transport dropped')
+        return { ok: false, code: 'conflict', error: 'agree refused by host' }
+      })
+      const bp = await applyBlueprint(env, gate, 'Join ' + mode)
+      const out = await env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })
+      expect(out).toMatchObject({ ok: false, code: mode === 'throws' ? 'uncertain-outcome' : 'conflict' })
+      const rec = gate.get('blueprint', String(bp.id))
+      expect(rec?.status, mode).toBe('uncertain')
+      expect(rec?.outcomeNote, mode).toContain(mode === 'throws' ? 'agree transport dropped' : 'agree refused by host')
+      // a retry never reaches agree again: the gate refuses an uncertain consent
+      expect(await env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+      expect(env.getAgreedCount()).toBe(0)
+    }
+  })
+
+  it('C6 (blueprint): a second apply while the first agree is in flight is refused with in-flight and agree runs once', async () => {
+    const gate = new StructuredConsentGate()
+    let release!: () => void
+    let agreeCalls = 0
+    const env = mkTools(true, gate, undefined, async () => {
+      agreeCalls++
+      if (agreeCalls === 1) await new Promise<void>(resolve => { release = resolve })
+      return undefined
+    })
+    const bp = await applyBlueprint(env, gate, 'Join concurrently')
+    const first = env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })
+    await Promise.resolve()
+    expect(gate.get('blueprint', String(bp.id))?.status).toBe('executing')
+    const second = await env.tools.get('superagent_blueprint_apply')!({ id: bp.id }, { agent: { id: 'b1' } })
+    expect(second).toMatchObject({ ok: false, code: 'in-flight' })
+    expect(agreeCalls).toBe(1)
+    release()
+    expect(await first).toMatchObject({ ok: true })
+    expect(gate.get('blueprint', String(bp.id))?.status).toBe('executed')
+    expect(agreeCalls).toBe(1)
   })
 })
