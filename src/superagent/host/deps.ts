@@ -155,16 +155,28 @@ export interface SuperagentHostDeps {
   /** #888 D3: whether a staged file is still on the file channel (an input that is a file must be). */
   readonly blobExists?: (sha256: string) => boolean
   /**
-   * #929 / #951 S1b: verify each attached file ref is validly granted to this team's canvas (or pending-staged for this
-   * exact team/card/questionVersion) and atomically lease-promote pending grants with a rollback handle.
+   * #929 / #951 S1b: read-only pre-commit verification that every attached file ref belongs to this host and is either
+   * already granted to this team's canvas or pending-staged for this exact `(teamId, cardId, questionVersion)`. Performs
+   * zero writes so a pre-commit refusal or crash never leaves a newly visible canvas grant.
    */
-  readonly prepareDecisionFiles?: (args: {
+  readonly verifyDecisionFiles?: (args: {
     readonly files: readonly { readonly ref: string; readonly name: string; readonly sha256: string; readonly size: number }[]
     readonly teamId: string
     readonly cardId: string
     readonly questionVersion?: string
     readonly canvas: string
-  }) => { readonly ok: true; readonly commit: () => void; readonly rollback: () => void } | { readonly ok: false; readonly code: string; readonly error: string }
+  }) => { readonly ok: true } | { readonly ok: false; readonly code: string; readonly error: string }
+  /**
+   * #929 / #951 S1b: idempotent post-commit promotion of pending decision attachments to this team's canvas grant.
+   * Called only after the ticket answer or decision has durably committed; never rolls back granted attachments.
+   */
+  readonly grantDecisionFiles?: (args: {
+    readonly files: readonly { readonly ref: string; readonly name: string; readonly sha256: string; readonly size: number }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+    readonly canvas: string
+  }) => { readonly ok: true } | { readonly ok: false; readonly code: string; readonly error: string }
   /** #929 / #951 S1b: revoke un-committed pending decision attachment grants when a submission is rejected or stale. */
   readonly discardPendingDecisionFiles?: (args: {
     readonly files: readonly { readonly sha256: string }[]

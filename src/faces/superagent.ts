@@ -499,6 +499,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             send(409, { ok: false, code: 'ticket-mismatch', error: 'decision card does not belong to that ticket on this team' }); req.resume(); return
           }
           const liveVersion = team.questionVersionOfCard(card)
+          if (card.ticketId !== undefined && (liveVersion === undefined || liveVersion === '')) {
+            send(409, { ok: false, code: 'stale', error: 'ticket card has no live question generation; re-read before staging' }); req.resume(); return
+          }
           if (requestedVersion !== undefined && requestedVersion !== '' && requestedVersion !== liveVersion) {
             send(409, { ok: false, code: 'stale', error: 'question generation changed; re-read the card before staging' }); req.resume(); return
           }
@@ -519,13 +522,29 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           })
           req.on('end', () => {
             if (over) { send(413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); return }
-            const pendingTo = decisionPendingAudience(teamId, card.id, liveVersion)
+            // Re-verify target card, ticket, canvas, and question generation right before persisting to disk so a card
+            // that changed or closed during upload leaves zero staged blobs/grants.
+            const freshCard = team.decisionCards().find(c => c.id === cardId)
+            if (freshCard === undefined) {
+              send(409, { ok: false, code: 'stale', error: 'decision card is no longer waiting; upload discarded' }); return
+            }
+            if (ticketId !== undefined && ticketId !== '' && freshCard.ticketId !== ticketId) {
+              send(409, { ok: false, code: 'ticket-mismatch', error: 'decision card no longer matches that ticket; upload discarded' }); return
+            }
+            const freshVersion = team.questionVersionOfCard(freshCard)
+            if (freshVersion !== liveVersion || (freshCard.ticketId !== undefined && (freshVersion === undefined || freshVersion === '')) || (requestedVersion !== undefined && requestedVersion !== '' && requestedVersion !== freshVersion)) {
+              send(409, { ok: false, code: 'stale', error: 'question generation changed during upload; upload discarded' }); return
+            }
+            if ((team.settings.canvas ?? '') === '') {
+              send(400, { ok: false, code: 'team', error: 'team has no canvas configured for decision attachments' }); return
+            }
+            const pendingTo = decisionPendingAudience(teamId, freshCard.id, freshVersion)
             const staged = blobStore.stage(Buffer.concat(chunks), { name, to: pendingTo, by: DECISION_PENDING_BY })
             const from = d.ownOrigin?.() ?? ''
             send(staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, {
               ...staged,
               ...(staged.ok && from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}),
-              ...(staged.ok ? { cardId: card.id, teamId, ...(liveVersion !== undefined ? { questionVersion: liveVersion } : {}) } : {}),
+              ...(staged.ok ? { cardId: freshCard.id, teamId, ...(freshVersion !== undefined ? { questionVersion: freshVersion } : {}) } : {}),
             })
           })
           return

@@ -1235,7 +1235,10 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const card = matchCard(cards, id, team)
     if (card === undefined) die(`[user] no waiting decision ${id}${team !== undefined ? ` on team ${team || 'primary'}` : ''}`)
     const targetTeamId = card.teamId ?? ''
-    const qv = typeof card.questionVersion === 'string' ? card.questionVersion : undefined
+    const qv = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
+    if (card.ticketId !== undefined && (filePaths.length > 0 || fileRefs.length > 0) && qv === undefined) {
+      die(`[user] ticket card ${id} is missing questionVersion; re-read decisions before attaching files`)
+    }
     const refs = await stageUserDecisionFiles(homeKey(), { teamId: targetTeamId, cardId: card.id, ticketId: card.ticketId, questionVersion: qv }, filePaths, fileRefs)
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
@@ -1258,13 +1261,16 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     }
     let refs = [...fileRefs]
     let questionVersion
-    if (filePaths.length > 0) {
+    if (filePaths.length > 0 || fileRefs.length > 0) {
       const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-      // Strictly bind to the requested team: never fall back to a card from another team.
+      // Strictly bind every attachment submission (--file or --file-ref) to the same team, ticket, and live questionVersion.
       const card = cards.find(c => c.ticketId === ticket && (c.teamId ?? '') === team)
-      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to stage --file`)
-      questionVersion = typeof card.questionVersion === 'string' ? card.questionVersion : undefined
-      refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
+      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to attach files`)
+      questionVersion = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
+      if (questionVersion === undefined) die(`[user] waiting question on ticket ${ticket} is missing questionVersion; cannot bind attachments`)
+      if (filePaths.length > 0) {
+        refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
+      }
     }
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return

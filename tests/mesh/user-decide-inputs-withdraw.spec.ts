@@ -318,6 +318,22 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const wrongTeam = await m.runCli(['user', 'answer', '--team', 'nonexistent-team', ticketId, '--option', '2', '--file', specFile, '--json'])
       expect(wrongTeam.status).not.toBe(0)
 
+      // Server refuses ticket attachment answer missing questionVersion (and leaves zero visible canvas grant).
+      const waitingQ1 = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)!
+      expect(waitingQ1.questionVersion).toBeTruthy()
+      const stageNoQv = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(waitingQ1.id)}&ticketId=${encodeURIComponent(ticketId)}&questionVersion=${encodeURIComponent(waitingQ1.questionVersion!)}&name=noqv.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.minimalDelegate.token, Connection: 'close' },
+        body: 'must-require-qv-on-submit',
+      })
+      expect(stageNoQv.status).toBe(200)
+      const noQvRef = ((await stageNoQv.json()) as { ref: string }).ref
+      const missingQvAns = await m.post('/__dsh_a2a/superagent/decisions', {
+        teamId: '', how: 'answer', ticketId, option: '2', files: [noQvRef],
+      }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
+      expect(missingQvAns.body).toMatchObject({ ok: false, code: 'stale' })
+      expect(await m.tool('a2a_file_fetch', m.M, { ref: noQvRef })).toMatchObject({ ok: false, code: 'not-granted' })
+
       // Minimal delegate (NO X-API-Key) completes `user answer --team '' <ticket> --option 2 --file <specFile>`.
       const answered = await m.runCli(['user', 'answer', '--team', '', ticketId, '--option', '2', '--file', specFile, '--json'])
       expect(answered.status, `${answered.stdout}\n${answered.stderr}`).toBe(0)
@@ -338,6 +354,33 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(holderFetched, JSON.stringify(holderFetched)).toMatchObject({ ok: true })
       expect(readFileSync(String(holderFetched.path), 'utf8')).toBe(specContent)
       expect(await m.tool('a2a_file_fetch', m.O, { ref: holderRef })).toMatchObject({ ok: false, code: 'not-granted' })
+
+      // Follow-up question answered via CLI `--file-ref` (without `--file`) MUST also bind and send questionVersion automatically!
+      const qRef = await m.tool('a2a_ticket_report', m.M, {
+        state: 'blocked',
+        ticket_id: ticketId,
+        summary: 'Need second template via file-ref',
+        question: 'Provide second template ref?',
+        options: ['Skip', 'Attach ref'],
+        recommended: 'Skip',
+        inputs: { 'Attach ref': { kind: 'file', prompt: 'Attach ref' } },
+      })
+      expect(qRef, JSON.stringify(qRef)).toMatchObject({ ok: true })
+      const waitingQRef = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)!
+      const stageForRef = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(waitingQRef.id)}&ticketId=${encodeURIComponent(ticketId)}&questionVersion=${encodeURIComponent(waitingQRef.questionVersion!)}&name=via-ref.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.minimalDelegate.token, Connection: 'close' },
+        body: 'synthetic-via-file-ref-v2',
+      })
+      expect(stageForRef.status).toBe(200)
+      const stagedForRef = ((await stageForRef.json()) as { ref: string }).ref
+      const ansByRef = await m.runCli(['user', 'answer', '--team', '', ticketId, '--option', '2', '--file-ref', stagedForRef, '--json'])
+      expect(ansByRef.status, `${ansByRef.stdout}\n${ansByRef.stderr}`).toBe(0)
+      expect(JSON.parse(ansByRef.stdout)).toMatchObject({ ok: true, ticket_id: ticketId })
+      const fetchedRef2 = await m.tool('a2a_file_fetch', m.M, { ref: stagedForRef })
+      expect(fetchedRef2, JSON.stringify(fetchedRef2)).toMatchObject({ ok: true })
+      expect(readFileSync(String(fetchedRef2.path), 'utf8')).toBe('synthetic-via-file-ref-v2')
+      expect(await m.tool('a2a_file_fetch', m.O, { ref: stagedForRef })).toMatchObject({ ok: false, code: 'not-granted' })
 
       // Raise a second ticket question card and withdraw it via minimal delegate `user withdraw --reason`.
       const q2 = await m.tool('a2a_ticket_report', m.M, {

@@ -97,7 +97,7 @@ export interface StoredCard extends DecisionSpec {
   readonly files?: readonly DecisionFile[]
   readonly observerBinding?: ObserverCardBinding
   readonly observerDecision?: ObserverDecision
-  readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number }
+  readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number; readonly kind?: 'decide' | 'withdraw'; readonly reason?: string }
   /** `by: 'host'` only on the host's automatic decision (#888 D5); the owner's own decision never carries it. */
   readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer'; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
   /** #929 / #951 S1b: the owner withdrew this waiting card with an explicit reason (never treated as decided). */
@@ -364,13 +364,22 @@ export class DecisionBook {
   }
 
   /** The card of a member's question on a ticket. */
-  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean }): void {
+  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean; archivePreviousWithdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner'; readonly questionVersion: string } }): void {
     const id = ticketCardId(input.ticketId, input.question)
     const previous = this.get(id)
     if (previous !== undefined && (input.questionVersion === undefined || !input.newQuestion && previous.observerBinding?.target.kind === 'ticket-answer' && previous.observerBinding.target.questionVersion === input.questionVersion
       && JSON.stringify([previous.level, previous.options, previous.recommended, previous.inputs, previous.by]) === JSON.stringify([input.spec.level, input.spec.options, input.spec.recommended, input.spec.inputs, input.by]))) return
-    // Keep a previous observer decision for history and quota, while the legacy card ID points to the newly opened question.
-    const next = this.cards.flatMap(card => card.id !== id ? [card] : card.observerDecision === undefined ? [] : [{ ...card, id: card.observerDecision.id }])
+    // Keep a previous observer decision (or durably persisted prior-generation withdrawal) for history while the legacy card ID points to the newly opened question.
+    const next = this.cards.flatMap(card => {
+      if (card.id !== id) return [card]
+      if (card.observerDecision !== undefined) return [{ ...card, id: card.observerDecision.id }]
+      if (input.archivePreviousWithdrawn !== undefined) {
+        const { ownerDecisionAttempt: _claim, ...rest } = card
+        const archiveId = `${card.id}@${input.archivePreviousWithdrawn.questionVersion}`
+        return [{ ...rest, id: archiveId, withdrawn: { at: input.archivePreviousWithdrawn.at, reason: input.archivePreviousWithdrawn.reason, by: input.archivePreviousWithdrawn.by } }]
+      }
+      return []
+    })
     const binding: ObserverCardBinding | undefined = input.questionVersion === undefined ? undefined : {
       generation: randomUUID(), createdAt: input.at, proposer: input.by,
       target: { kind: 'ticket-answer', ticketId: input.ticketId, questionVersion: input.questionVersion, member: input.by },
@@ -402,11 +411,26 @@ export class DecisionBook {
 
   observerHistory(): StoredCard[] { return this.cards.filter(card => card.observerDecision !== undefined) }
 
-  reserveOwnerDecision(card: StoredCard, at: string, option?: number): boolean {
+  reserveOwnerDecision(card: StoredCard, at: string, option?: number, kind?: 'decide' | 'withdraw', reason?: string): boolean {
     const current = this.get(card.id)
     if (current?.observerBinding === undefined || current.observerBinding.generation !== card.observerBinding?.generation
       || current.decided !== undefined || current.withdrawn !== undefined || current.ownerDecisionAttempt !== undefined) return false
-    this.replaceCards(this.cards.map(row => row === current ? { ...row, ownerDecisionAttempt: { at, generation: current.observerBinding!.generation, option } } : row))
+    const attempt = { at, generation: current.observerBinding.generation, ...(option !== undefined ? { option } : {}), ...(kind !== undefined ? { kind } : {}), ...(reason !== undefined ? { reason } : {}) }
+    this.replaceCards(this.cards.map(row => row === current ? { ...row, ownerDecisionAttempt: attempt } : row))
+    return true
+  }
+
+  /** #929 / #951 S1b: release a withdraw-only owner reservation when the ticket update fails before committing. */
+  releaseOwnerWithdrawReservation(id: string, generation: string): boolean {
+    const current = this.get(id)
+    if (current?.ownerDecisionAttempt === undefined || current.ownerDecisionAttempt.kind !== 'withdraw'
+      || current.ownerDecisionAttempt.generation !== generation
+      || current.decided !== undefined || current.withdrawn !== undefined) return false
+    this.replaceCards(this.cards.map(row => {
+      if (row !== current) return row
+      const { ownerDecisionAttempt: _claim, ...rest } = row
+      return rest
+    }))
     return true
   }
 

@@ -14,12 +14,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
-import { ticketCardId } from '../../src/superagent/host/decisions.ts'
+import { DECISION_PENDING_BY, decisionPendingAudience, ticketCardId } from '../../src/superagent/host/decisions.ts'
+import { BlobStore, formatFileRef, parseFileRef } from '../../src/blob-store.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { registerSuperagentFaces } from '../../src/faces/superagent.ts'
 
-async function makeTeam() {
+async function makeTeam(extraDeps: Record<string, unknown> = {}) {
   const home = mkdtempSync(join(tmpdir(), 'sa-withdraw-rec-'))
   const delivered: Array<{ member: string; text: string }> = []
   const h = new SuperagentHost({
@@ -33,6 +34,7 @@ async function makeTeam() {
     interval: () => () => {},
     memberTurn: () => ({ quiet: true, text: '' }),
     sessionName: (id: string) => id,
+    ...extraDeps,
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
   h.start()
@@ -234,6 +236,297 @@ describe('#929 / #951 S1b withdrawal failure recovery & special-card boundaries'
       expect(await call(decisionsHandler!, '/__dsh_a2a/superagent/decisions', JSON.stringify({ teamId: '', id: peerCardId, how: 'withdraw', reason: 'browser owner withdrew' }), { cookie: 'owner=ok' })).toMatchObject({ status: 200, body: { ok: true, state: 'withdrawn' } })
     } finally {
       configureOwnerDelegates(undefined)
+      await m.h.stop()
+    }
+  })
+
+  it('releases or resumes observer-armed withdraw reservation when ticket persistence fails', async () => {
+    const m = await makeTeam()
+    try {
+      // Enable observer delegation so withdrawCard takes reserveOwnerDecision before writing ticket store.
+      expect(m.h.saveSettings({ observerDecides: { maxLevel: 'P1', perHour: 4 } }, () => true, () => undefined)).toMatchObject({ ok: true })
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'Need approval',
+        question: 'Deploy v2?',
+        decision: { level: 'P1', options: ['Deploy', 'Hold'], recommended: 'Hold' },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const card = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv = m.h.questionVersionOfCard(card)!
+
+      // Fault A: ticket store fails -> reservation is released cleanly, card stays waiting and ownerDecisionAttempt is cleared.
+      const atomicSpyA = vi.spyOn(m.h.store, 'atomic').mockImplementationOnce(() => { throw new Error('disk full A') })
+      expect(m.h.decide(card.id, 'withdraw', undefined, 'abort deploy', undefined, false, qv)).toMatchObject({ ok: false, code: 'storage' })
+      atomicSpyA.mockRestore()
+      expect(m.h.decisions.get(card.id)?.ownerDecisionAttempt).toBeUndefined()
+      expect(m.h.decisionCards().some(c => c.id === card.id)).toBe(true)
+
+      // Fault B: ticket store fails AND releasing reservation ALSO fails -> reservation stays as kind:'withdraw',
+      // and retrying withdraw resumes it cleanly to converge to `withdrawn`!
+      const atomicSpyB = vi.spyOn(m.h.store, 'atomic').mockImplementationOnce(() => { throw new Error('disk full B') })
+      const releaseSpy = vi.spyOn(m.h.decisions, 'releaseOwnerWithdrawReservation').mockImplementationOnce(() => { throw new Error('decisions book busy') })
+      expect(m.h.decide(card.id, 'withdraw', undefined, 'abort deploy', undefined, false, qv)).toMatchObject({ ok: false, code: 'storage' })
+      atomicSpyB.mockRestore()
+      releaseSpy.mockRestore()
+      expect(m.h.decisions.get(card.id)?.ownerDecisionAttempt).toMatchObject({ kind: 'withdraw', reason: 'abort deploy' })
+
+      // Retrying withdraw resumes the reserved withdrawal and completes cleanly.
+      const resumed = m.h.decide(card.id, 'withdraw', undefined, 'abort deploy', undefined, false, qv)
+      expect(resumed).toMatchObject({ ok: true, id: card.id, state: 'withdrawn', ticket_id: m.ticketId })
+      expect(m.h.decisions.get(card.id)?.withdrawn).toMatchObject({ by: 'owner', reason: 'abort deploy' })
+      expect(m.h.decisions.get(card.id)?.ownerDecisionAttempt).toBeUndefined()
+      expect(m.h.store.tickets.get(m.ticketId)?.attention).toBeUndefined()
+      await vi.waitFor(() => {
+        expect(m.delivered.filter(d => d.member === 'session-m1' && d.text.includes(`[属主撤卡 ${card.id}@${qv}]`))).toHaveLength(1)
+      })
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('recovers exact persisted withdrawal fact when the EXACT SAME question text opens a new generation without touching the new question or duplicating notice', async () => {
+    const m = await makeTeam()
+    try {
+      const sameQuestion = 'Should we proceed with rollout?'
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'First rollout check',
+        question: sameQuestion,
+        decision: { level: 'P1', options: ['Proceed', 'Wait'], recommended: 'Wait' },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const cardV1 = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv1 = m.h.questionVersionOfCard(cardV1)!
+
+      // Ticket side commits withdrawal of qv1 with original reason, but decisions.ownerWithdraw fails.
+      const withdrawSpy = vi.spyOn(m.h.decisions, 'ownerWithdraw').mockImplementationOnce(() => { throw new Error('decisions write error') })
+      expect(m.h.decide(cardV1.id, 'withdraw', undefined, 'original-v1-reason', undefined, false, qv1)).toMatchObject({ ok: false, code: 'storage' })
+      withdrawSpy.mockRestore()
+      const persistedNote = m.h.store.tickets.get(m.ticketId)!.inputs.find(i => i.id === `withdraw-notice:${cardV1.id}:${qv1}`)!
+      expect(persistedNote).toBeDefined()
+      await vi.waitFor(() => {
+        expect(m.delivered.filter(d => d.member === 'session-m1' && d.text.includes(`[属主撤卡 ${cardV1.id}@${qv1}]`))).toHaveLength(1)
+      })
+
+      // Member re-asks the EXACT SAME question text -> new generation qv2 sharing the same card ID!
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'Second rollout check',
+        question: sameQuestion,
+        decision: { level: 'P1', options: ['Proceed', 'Wait'], recommended: 'Wait' },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const cardV2 = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv2 = m.h.questionVersionOfCard(cardV2)!
+      expect(cardV2.id).toBe(cardV1.id)
+      expect(qv2).not.toBe(qv1)
+
+      // Prior v1 withdrawal was durably archived with exact original fact, while v2 stays open.
+      expect(m.h.decisions.get(`${cardV1.id}@${qv1}`)?.withdrawn).toMatchObject({ at: persistedNote.at, reason: 'original-v1-reason', by: 'owner' })
+
+      // Retrying withdraw of qv1 (even with different caller reason) recovers exact persisted v1 fact, leaves v2 open, and sends ZERO duplicate notice!
+      const recovered = m.h.decide(cardV1.id, 'withdraw', undefined, 'different-retry-reason', undefined, false, qv1)
+      expect(recovered).toMatchObject({
+        ok: true,
+        id: cardV1.id,
+        state: 'withdrawn',
+        questionVersion: qv1,
+        recovered: true,
+        reason: 'original-v1-reason',
+        at: persistedNote.at,
+      })
+      expect(m.h.store.tickets.get(m.ticketId)?.attention?.id).toBe(qv2)
+      expect(m.h.decisionCards().find(c => c.id === cardV2.id)).toBeDefined()
+      expect(m.h.questionVersionOfCard(m.h.decisionCards().find(c => c.id === cardV2.id)!)).toBe(qv2)
+      await new Promise(resolveWait => setTimeout(resolveWait, 50))
+      expect(m.delivered.filter(d => d.member === 'session-m1' && d.text.includes(`[属主撤卡 ${cardV1.id}`))).toHaveLength(1)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('never leaks visible canvas grants on pre-commit failure, never rolls back committed attachments when decisions.decide fails, recovers post-commit grant failure, and discards mid-upload stale files', async () => {
+    const blobDir = mkdtempSync(join(tmpdir(), 'sa-blob-rec-'))
+    const blobStore = new BlobStore(blobDir)
+    const ownOrigin = 'http://127.0.0.1:43210'
+    const targetCanvas = 'dsh/canvas/team'
+    let failGrantOnce = false
+
+    const m = await makeTeam({
+      decisionTeamId: '',
+      verifyDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }: { files: readonly { ref: string; name: string; sha256: string; size: number }[]; teamId: string; cardId: string; questionVersion?: string; canvas: string }) => {
+        if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'no canvas' }
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        const grants = blobStore.list()
+        for (const f of files) {
+          const parsed = parseFileRef(f.ref)
+          if (parsed === undefined || parsed.sha256 !== f.sha256 || parsed.from !== ownOrigin) return { ok: false, code: 'file-not-granted', error: 'bad ref' }
+          const live = grants.find(g => g.sha256 === f.sha256 && g.to === targetCanvas && g.size === f.size)
+          if (live !== undefined && blobStore.read(live) !== undefined) continue
+          const pending = grants.find(g => g.sha256 === f.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === f.size)
+          if (pending === undefined || blobStore.read(pending) === undefined) return { ok: false, code: 'file-not-granted', error: 'not staged' }
+        }
+        return { ok: true }
+      },
+      grantDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }: { files: readonly { ref: string; name: string; sha256: string; size: number }[]; teamId: string; cardId: string; questionVersion?: string; canvas: string }) => {
+        if (failGrantOnce) { failGrantOnce = false; return { ok: false, code: 'file-stage-failed', error: 'simulated blob grant write error' } }
+        if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'no canvas' }
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        const grants = blobStore.list()
+        for (const f of files) {
+          const live = grants.find(g => g.sha256 === f.sha256 && g.to === targetCanvas && g.size === f.size)
+          if (live !== undefined && blobStore.read(live) !== undefined) continue
+          const pending = grants.find(g => g.sha256 === f.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === f.size)
+          const bytes = pending === undefined ? undefined : blobStore.read(pending)
+          if (bytes === undefined) return { ok: false, code: 'file-not-granted', error: 'missing pending' }
+          const staged = blobStore.stage(bytes, { name: f.name, to: targetCanvas, by: 'control' })
+          if (!staged.ok) return { ok: false, code: 'file-stage-failed', error: staged.error }
+        }
+        for (const f of files) blobStore.revoke(f.sha256, pendingTo, DECISION_PENDING_BY)
+        return { ok: true }
+      },
+      discardPendingDecisionFiles: ({ files, teamId, cardId, questionVersion }: { files: readonly { sha256: string }[]; teamId: string; cardId: string; questionVersion?: string }) => {
+        const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+        for (const f of files) blobStore.revoke(f.sha256, pendingTo, DECISION_PENDING_BY)
+      },
+    })
+
+    const stagePending = (cardId: string, qv: string, name: string, content: string) => {
+      const staged = blobStore.stage(Buffer.from(content, 'utf8'), { name, to: decisionPendingAudience('', cardId, qv), by: DECISION_PENDING_BY })
+      expect(staged.ok).toBe(true)
+      if (!staged.ok) throw new Error('stage failed')
+      return { sha256: staged.sha256, ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from: ownOrigin }) }
+    }
+
+    try {
+      // Question 1: test missing questionVersion, pre-commit ticket failure, AND post-commit decisions.decide failure!
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'Need artifact 1',
+        question: 'Provide artifact 1?',
+        decision: { level: 'P1', options: ['Default', 'Attach'], recommended: 'Default', inputs: { Attach: { kind: 'file', prompt: 'Attach file' } } },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const c1 = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv1 = m.h.questionVersionOfCard(c1)!
+
+      // (a) Missing questionVersion on ticket attachment answer -> refused, zero canvas grant!
+      const fMissing = stagePending(c1.id, qv1, 'no-qv.txt', 'must-not-grant-without-qv')
+      expect(m.h.answer(m.ticketId, '', 'Attach', [fMissing.ref])).toMatchObject({ ok: false, code: 'stale' })
+      expect(blobStore.grantFor(fMissing.sha256, [targetCanvas])).toBeUndefined()
+
+      // (b) Pre-commit ticket store failure -> ZERO newly visible canvas grants!
+      const fPreFail = stagePending(c1.id, qv1, 'prefail.txt', 'must-not-leak-on-ticket-fail')
+      const atomicSpy = vi.spyOn(m.h.store, 'atomic').mockImplementationOnce(() => { throw new Error('ticket write failed') })
+      expect(m.h.answer(m.ticketId, '', 'Attach', [fPreFail.ref], qv1)).toMatchObject({ ok: false, code: 'refused' })
+      atomicSpy.mockRestore()
+      expect(blobStore.grantFor(fPreFail.sha256, [targetCanvas])).toBeUndefined()
+
+      // (c) Post-commit decisions.decide failure -> ticket committed + canvas grant created and NEVER rolled back!
+      const fBookFail = stagePending(c1.id, qv1, 'committed.txt', 'committed-answer-payload-v1')
+      const decideSpy = vi.spyOn(m.h.decisions, 'decide').mockImplementationOnce(() => { throw new Error('decisions book write error') })
+      const bookFailOut = m.h.answer(m.ticketId, '', 'Attach', [fBookFail.ref], qv1)
+      decideSpy.mockRestore()
+      expect(bookFailOut).toMatchObject({ ok: false, code: 'storage', retryable: true })
+      // Canvas grant MUST remain live and readable for the already-committed ticket answer!
+      const liveGrant1 = blobStore.grantFor(fBookFail.sha256, [targetCanvas])
+      expect(liveGrant1).toBeDefined()
+      expect(Buffer.from(blobStore.read(liveGrant1!)!).toString('utf8')).toBe('committed-answer-payload-v1')
+      const triggerCountBefore = m.h.store.tickets.get(m.ticketId)!.inputs.filter(i => i.kind === 'trigger').length
+
+      // Retrying completes decisions.json without duplicating the ticket trigger or revoking the grant!
+      const rec1 = m.h.decide(c1.id, 'choose', 'Attach', undefined, [fBookFail.ref], false, qv1)
+      expect(rec1).toMatchObject({ ok: true, recovered: true, ticket_id: m.ticketId })
+      expect(m.h.decisions.get(c1.id)?.decided).toBeDefined()
+      expect(m.h.store.tickets.get(m.ticketId)!.inputs.filter(i => i.kind === 'trigger')).toHaveLength(triggerCountBefore)
+      expect(blobStore.grantFor(fBookFail.sha256, [targetCanvas])).toBeDefined()
+
+      // Question 2: test post-commit grantDecisionFiles failure -> pending preserved -> retry converges to readable canvas grant!
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'Need artifact 2',
+        question: 'Provide artifact 2?',
+        decision: { level: 'P1', options: ['Default', 'Attach'], recommended: 'Default', inputs: { Attach: { kind: 'file', prompt: 'Attach file 2' } } },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const c2 = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv2 = m.h.questionVersionOfCard(c2)!
+      const fGrantFail = stagePending(c2.id, qv2, 'grant-retry.txt', 'committed-then-grant-retried')
+      failGrantOnce = true
+      expect(m.h.answer(m.ticketId, '', 'Attach', [fGrantFail.ref], qv2)).toMatchObject({ ok: false, code: 'storage', retryable: true })
+      // Not granted to canvas yet, pending still preserved so retry can promote it without re-uploading.
+      expect(blobStore.grantFor(fGrantFail.sha256, [targetCanvas])).toBeUndefined()
+      const trigCountQ2 = m.h.store.tickets.get(m.ticketId)!.inputs.filter(i => i.kind === 'trigger').length
+      const rec2 = m.h.answer(m.ticketId, '', 'Attach', [fGrantFail.ref], qv2)
+      expect(rec2).toMatchObject({ ok: true, recovered: true, ticket_id: m.ticketId })
+      const liveGrant2 = blobStore.grantFor(fGrantFail.sha256, [targetCanvas])
+      expect(liveGrant2).toBeDefined()
+      expect(Buffer.from(blobStore.read(liveGrant2!)!).toString('utf8')).toBe('committed-then-grant-retried')
+      expect(m.h.store.tickets.get(m.ticketId)!.inputs.filter(i => i.kind === 'trigger')).toHaveLength(trigCountQ2)
+
+      // Question 3: mid-upload target invalidation on POST /__dsh_a2a/superagent/decisions/file persists ZERO blobs!
+      expect(m.h.report('session-m1', {
+        state: 'blocked',
+        summary: 'Need artifact 3',
+        question: 'Provide artifact 3?',
+        decision: { level: 'P1', options: ['Default', 'Attach'], recommended: 'Default', inputs: { Attach: { kind: 'file', prompt: 'Attach file 3' } } },
+      }, m.ticketId)).toMatchObject({ ok: true })
+      const c3 = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv3 = m.h.questionVersionOfCard(c3)!
+
+      let fileHandler: ((req: IncomingMessage, res: ServerResponse) => void) | undefined
+      const webServer = {
+        register: (spec: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+          if (spec.path === '/__dsh_a2a/superagent/decisions/file') fileHandler = spec.handler
+          return () => {}
+        },
+      }
+      const connection = { browserPeer: { id: 'browser-owner' }, admit: () => ({ peer: { id: 'browser-owner' } }) }
+      registerSuperagentFaces(webServer as never, {
+        ctx: { effect: (fn: () => unknown) => { fn() }, get: (name: string) => name === 'connection' ? connection : undefined } as never,
+        config: { team: 'dsh' } as never,
+        superagentHost: m.h,
+        superagentTeams: {
+          get: () => m.h,
+          decisionCards: () => m.h.decisionCards().map(c => ({ ...c, teamId: '', team: 'team', questionVersion: m.h.questionVersionOfCard(c) })),
+          health: () => [],
+          observerDecisionBoard: () => [],
+        } as never,
+        controlRoute: handler => handler,
+        readJsonBody: () => {},
+        recordActivity: () => {},
+        routeTrunk: async () => ({}),
+        sessionNodes: new Map(),
+        sessionPresetOf: () => undefined,
+        sessionTeamOf: () => '',
+        joinedSessions: { has: () => true },
+        archivedSessionFilter: () => undefined,
+        verifyOriginClaim: async () => ({ ok: false, reason: 'none' }) as never,
+        fetchPeerCard: async () => undefined,
+        peerStore: { list: () => [] },
+        cardCache: new Map(),
+        ownCanvasFingerprint: 'fp',
+        peerAdmissionLinkState: () => ({ link: 'stranger', verified: false }),
+        blobStore,
+        ownOrigin: () => ownOrigin,
+      })
+
+      const grantsBeforeUpload = blobStore.list().length
+      const req = new EventEmitter() as IncomingMessage
+      req.method = 'POST'
+      req.url = `/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(c3.id)}&ticketId=${encodeURIComponent(m.ticketId)}&questionVersion=${encodeURIComponent(qv3)}&name=raced.txt`
+      req.headers = { cookie: 'owner=ok' }
+      ;(req as unknown as { resume: () => void }).resume = () => {}
+      let status = 0, payload = ''
+      const res = {
+        writeHead: (code: number) => { status = code; return res },
+        end: (data?: string) => { payload = data ?? '' },
+      } as unknown as ServerResponse
+      fileHandler!(req, res)
+      req.emit('data', Buffer.from('raced-upload-payload', 'utf8'))
+      // Card is withdrawn BEFORE the upload stream completes!
+      expect(m.h.decide(c3.id, 'withdraw', undefined, 'withdrawn mid-upload', undefined, false, qv3)).toMatchObject({ ok: true, state: 'withdrawn' })
+      req.emit('end')
+      expect(status).toBe(409)
+      expect(JSON.parse(payload)).toMatchObject({ ok: false, code: 'stale' })
+      expect(blobStore.list()).toHaveLength(grantsBeforeUpload)
+    } finally {
       await m.h.stop()
     }
   })

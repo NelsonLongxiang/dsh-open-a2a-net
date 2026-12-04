@@ -2457,15 +2457,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
     blobExists: sha256 => blobStore.list().some(grant => grant.sha256 === sha256),
-    // #929 / #951 S1b: verify every decision/answer file ref against this team's canvas (or pending card+generation lease) and promote atomically with rollback.
-    prepareDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+    // #929 / #951 S1b: read-only pre-commit verification of decision/answer file refs (zero blobStore writes before commit).
+    verifyDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
       if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
       const ownOrigin = originOf(ownCardUrl)
       const targetTo = `${config.team}/canvas/${canvas}`
       const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
       const grants = blobStore.list()
-      const toPromote: Array<{ readonly file: { readonly name: string; readonly sha256: string; readonly size: number }; readonly bytes: Uint8Array }> = []
-      const pendingShas: string[] = []
       for (const file of files) {
         const parsed = parseFileRef(file.ref)
         if (parsed === undefined || parsed.sha256 !== file.sha256 || parsed.size !== file.size || (ownOrigin !== '' && parsed.from !== ownOrigin)) {
@@ -2478,28 +2476,36 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (pendingBytes === undefined) {
           return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is not granted to ${targetTo} or is no longer staged for this card; stage it again` }
         }
-        toPromote.push({ file, bytes: pendingBytes })
+      }
+      return { ok: true }
+    },
+    // #929 / #951 S1b: idempotent post-commit grant promotion (called ONLY after durable ticket/decision commit; never rolls back).
+    grantDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+      if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
+      const targetTo = `${config.team}/canvas/${canvas}`
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      const grants = blobStore.list()
+      const pendingShas: string[] = []
+      for (const file of files) {
+        const liveGrant = grants.find(g => g.sha256 === file.sha256 && g.to === targetTo && g.size === file.size)
+        if (liveGrant !== undefined && blobStore.read(liveGrant) !== undefined) {
+          pendingShas.push(file.sha256)
+          continue
+        }
+        const pendingGrant = grants.find(g => g.sha256 === file.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === file.size)
+        const pendingBytes = pendingGrant === undefined ? undefined : blobStore.read(pendingGrant)
+        if (pendingBytes === undefined) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is no longer staged for this card; stage it again` }
+        }
+        const staged = blobStore.stage(pendingBytes, { name: file.name, to: targetTo, by: 'control' })
+        if (!staged.ok) {
+          return { ok: false, code: 'file-stage-failed', error: `${file.name}: ${staged.error}` }
+        }
         pendingShas.push(file.sha256)
       }
-      const leases: Array<{ rollback: () => boolean }> = []
-      for (const item of toPromote) {
-        const leased = blobStore.lease(item.bytes, { name: item.file.name, to: targetTo, by: 'control' })
-        if (!leased.ok) {
-          for (const prev of leases) prev.rollback()
-          return { ok: false, code: 'file-stage-failed', error: `${item.file.name}: ${leased.error}` }
-        }
-        leases.push(leased)
-      }
-      return {
-        ok: true,
-        commit: () => {
-          for (const sha of pendingShas) blobStore.revoke(sha, pendingTo, DECISION_PENDING_BY)
-        },
-        rollback: () => {
-          for (const lease of leases) lease.rollback()
-          for (const sha of pendingShas) blobStore.revoke(sha, pendingTo, DECISION_PENDING_BY)
-        },
-      }
+      // Clean up pending grants only after every canvas grant in this committed answer has persisted.
+      for (const sha of pendingShas) blobStore.revoke(sha, pendingTo, DECISION_PENDING_BY)
+      return { ok: true }
     },
     discardPendingDecisionFiles: ({ files, teamId, cardId, questionVersion }) => {
       const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
