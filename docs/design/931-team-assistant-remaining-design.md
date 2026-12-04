@@ -57,41 +57,85 @@ interface TicketReadContextArgs {
 | 视图 | 返回结构与数据来源 | 截断与脱敏规则 |
 |---|---|---|
 | `summary`（默认，一屏看完） | `{ ok: true, session, role, state: 'working'\|'idle'\|'unloaded', idleMs, goal, openTickets, lastReport, queues: { queued, steered }, lastStopReason, recentSelfChecks: [<=3], lessonBalance: { right, wrong, source } \| null, activeTemplates, recentInterventions: [<=5] }`。复用 `listUserSessions` / `ownerSeatState`（`src/user-sessions.ts`）、`self-check-read.ts`、`a2a_ticket_read` 既有工单/模板/投卡投影，以及可选的 `dsh-prompt-templates` `/lessons/summary` 读口（插件不可用时显式返回 `null` + `balanceUnavailableReason`，不伪造 0/0）。 | `lastReport.summary` 与 `goal` 限 500 字符；不回传原始会话正文。 |
-| `turns` | 最近 `turns`（`1..20`）轮结构化摘要：`[{ turnIndex, at, inputKind, inputText, assistantText, toolCalls: [{ name, ok, errorCode? }], errorSummary? }]`。底层复用 `readSessionPage` / `TranscriptCache`（`src/session-log-page.ts`）。 | 单段文本上限 2,000 字符，整次响应硬上限 24 KiB；**不回显任何文件内容正文**（仅保留工具名、路径摘要与成败）。 |
+| `turns` | 最近 `turns`（`1..20`）轮结构化摘要：`[{ turnIndex, at, inputKind, inputText, assistantText, toolCalls: [{ name, ok, errorCode? }], errorSummary? }]`。底层复用 `readSessionPage` / `TranscriptCache`（`src/session-log-page.ts`）。 | 单段文本上限 2,000 字符，整次响应硬上限 24 KiB；**不回显任何文件内容正文**（仅保留工具名、路径摘要与成败）；**`inputKind === 'owner'` 的条目不回显属主原文**（保留 `turnIndex`/`at`/`inputKind`，将 `inputText` 置为 `[owner-input-redacted]`，避免属主私聊给某成员的原文透传给助理）。 |
 | `errors` | 最近 `turns` 轮内失败工具调用与宿主拒绝列表：`[{ turnIndex, at, tool, code, message }]`。 | `message` 限 500 字符并强制脱敏。 |
 
 #### 强安全边界（fail-closed）
 
 1. **同队严格校验**：仅允许本队 `observer` 读取**同一团队的 `router` 或 `member`**；目标为跨队会话、未入队会话、`personal-assistant`、或不存在的会话时，一律返回 `{ ok: false, code: 'not-team' }`（不泄露跨队会话是否存在）。
-2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`。
-3. **审计先行（fail-closed）**：每次读取在返回数据前，向宿主审计流写入 `{ kind: 'observer.context.read', team, actor: me, target: session_id, view, turns }`（只记元数据与字节数，不落正文）；审计写入失败时拒绝返回（`code: 'audit-unavailable'`）。
+2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`；`turns` 中 `inputKind === 'owner'` 的用户输入替换为 `[owner-input-redacted]`，不回传属主私聊原文。
+3. **审计先行（fail-closed）**：每次读取在返回数据前，向宿主审计流写入 `{ kind: 'observer.context.read', team, actor: me, target: session_id, view, turns, bytes }`（`bytes` 为**脱敏后实际返回给助理的 JSON 响应 UTF-8 字节数**，仅记元数据与字节数，绝不落正文或 `inputText`/`assistantText`）；审计写入失败时拒绝返回（`code: 'audit-unavailable'`）。
 
 ---
 
 ### 2.2 切片 R2（#931 D）：单一 `a2a_user` 超级工具
 
-**目标**：让团队助理仅凭一个动态参数工具 `a2a_user` 即可按属主授权使用 `a2a-net user` 的受控子集，无需浏览器、无需为每条子命令堆叠独立工具，且绝不接触任何原始令牌。
+**目标**：让团队助理仅凭一个动态参数工具 `a2a_user` 即可按属主授权使用 `a2a-net user` 的受控子集，无需浏览器、无需为每条子命令堆叠独立工具，且绝不接触任何原始令牌、绝不冒用属主身份或绕过任何既有硬门。
 
-#### 工具形态与同源 `help`
+#### 工具形态与同源 `USER_COMMAND_SPECS`（默认 `admin-forbidden` fail-closed）
 
 ```ts
 // 注册名：a2a_user（仅加入 OBSERVER_TOOLS 的条件挂载，或由团队开关显式开放；绝不进入 MEMBER_TOOLS / ROUTER_TOOLS / ASSISTANT_TOOLS）
 interface A2aUserArgs {
-  command: string                  // 'help' | 'decisions' | 'decide' | 'state' | 'request' | 'answer' | 'seats' | 'context' | 'steer' | 'queue' | 'api' | ...
+  command: string                  // 与 CLI `a2a user` 1:1 对齐的规范子命令名（见下表）或仅工具侧命令 'help' | 'context'
   args?: Record<string, JsonValue> // 子命令参数对象（动态校验）
 }
 ```
 
-- **单一事实源清单（`src/user-commands-manifest.ts`）**：抽出声明式命令表 `USER_COMMAND_SPECS`，每条记录包含 `{ command, summary, argsSchema, category: 'read' | 'decide' | 'ticket' | 'session' | 'api' | 'admin-forbidden', teamScoped: boolean }`。
-  - `cli/a2a.mjs` 的 `user --help` 与 `a2a_user { command: "help" }` **共同消费同一份 `USER_COMMAND_SPECS`**（并附单测门禁验证两者子命令集零漂移）；
-  - `a2a_user { command: "help" }` 额外标出当前团队 `assistantScope` 下每条子命令是 `allowed`、`scope-disabled` 还是 `hard-forbidden`，让助理一眼知道边界而不必盲试。
+- **单一事实源清单（`src/user-commands-manifest.ts`）**：抽出声明式命令表 `USER_COMMAND_SPECS`，每条记录包含 `{ command, cliCommand: string | null, toolOnly?: boolean, summary, argsSchema, category: 'read' | 'decide' | 'ticket' | 'session' | 'api' | 'admin-forbidden', teamScoped: boolean }`。
+  - **新增 CLI 子命令默认 `admin-forbidden`（fail-closed）**：任何未在 `USER_COMMAND_SPECS` 中显式声明非禁类别的新增 `a2a user` CLI 子命令，运行时一律视作 `category: 'admin-forbidden'` 拒绝执行；单测门禁核对 `cli/a2a.mjs` `cmdUser()` 的全部子命令在 `USER_COMMAND_SPECS` 中均有精确条目（零遗漏、零漂移），**防止未来新增属主写命令静默进入可授权集合**；
+  - `a2a_user { command: "help" }` 额外标出每条命令的 `cliCommand`（仅工具侧命令标注 `not-in-cli`）以及当前团队 `assistantScope` 下的状态（`allowed` / `scope-disabled` / `hard-forbidden`）。
 
-#### 宿主内执行与零令牌暴露
+#### CLI `a2a user` ↔ `a2a_user` 完整 1:1 映射表（核对 `cli/a2a.mjs@d83def14`）
+
+| CLI 子命令（`cli/a2a.mjs`） | `a2a_user` 命令名 | `category` | 默认策略与归属/门禁说明 |
+|---|---|---|---|
+| `user issue` | `issue` | `admin-forbidden` | 永久硬禁（本地写委托库） |
+| `user import` | `import` | `admin-forbidden` | 永久硬禁（导入属主令牌） |
+| `user pair` | `pair` | `admin-forbidden` | 永久硬禁（设备配对发令牌） |
+| `user nodes` | `nodes` | `admin-forbidden` | 永久硬禁（读本机委托簿多节点表） |
+| `user list` | `list` | `admin-forbidden` | 永久硬禁（属主委托令牌列表） |
+| `user revoke` | `revoke` | `admin-forbidden` | 永久硬禁（撤销属主委托） |
+| `user node status` | `node status` | `admin-forbidden` | 永久硬禁（跨团队宿主进程信息；若后续只读需单开卡） |
+| `user node install` | `node install` | `admin-forbidden` | 永久硬禁（安装包） |
+| `user node rollback` | `node rollback` | `admin-forbidden` | 永久硬禁（回滚包） |
+| `user node restart` | `node restart` | `admin-forbidden` | 永久硬禁（重启宿主） |
+| `user builder inventory` | `builder inventory` | `admin-forbidden` | 永久硬禁（跨团队编制总览） |
+| `user builder list` | `builder list` | `admin-forbidden` | 永久硬禁（跨团队建设席列表） |
+| `user builder thread` | `builder thread` | `admin-forbidden` | 永久硬禁（建设席对话） |
+| `user builder show` | `builder show` | `admin-forbidden` | 永久硬禁（蓝图详情） |
+| `user builder request` | `builder request` | `admin-forbidden` | 永久硬禁（属主权建设请求） |
+| `user builder answer` | `builder answer` | `admin-forbidden` | 永久硬禁（属主权建设回复） |
+| `user builder review` | `builder review` | `admin-forbidden` | 永久硬禁（属主权蓝图评审） |
+| `user builder withdraw` | `builder withdraw` | `admin-forbidden` | 永久硬禁（属主权撤回蓝图） |
+| `user canvas label` | `canvas label` | `admin-forbidden` | 永久硬禁（属主权修改画布团队显示标签） |
+| `user score` | `score` | `admin-forbidden` | 永久硬禁（属主权交付物打分） |
+| `user ticket priority` | `ticket priority` | `admin-forbidden` | 永久硬禁（属主权工单插队/强制指派，违反 D19 助理不派单改派边界） |
+| `user ticket stop` | `ticket stop` | `admin-forbidden` | 永久硬禁（属主权 `human/stopped` 强停工单） |
+| `user session stop` | `session stop` | `admin-forbidden` | 永久硬禁（属主权强停席位会话） |
+| `user teams` | `teams` | `read` | 仅返回调用方所属单队条目（禁止列出跨队） |
+| `user state` | `state` | `read` | 默认推荐允许；强制绑定本队 `teamId` |
+| `user decisions` | `decisions` | `read` | 默认推荐允许；仅返回本队待决卡 |
+| `user decide` | `decide` | `decide` | 默认推荐允许；**强制经 `#970` `observerOrApproverDecide` 硬门**，记为助理代决（24h 属主改判窗） |
+| `user request status` | `request status` | `read` | 默认推荐允许；仅查本队触发单状态 |
+| `user request` | `request` | `ticket` | 默认推荐允许；**改走现有成员 `a2a_ticket_request` 路径，归属为助理（调用席位），绝不以属主身份建单** |
+| `user answer` | `answer` | `ticket` / `decide` | 默认推荐允许，**强制分流防提权**：① 携带 `option` 或目标工单挂有待决卡时，**必须经 `observerOrApproverDecide` 硬门**（同 `decide` 拦截 P0/`inputs`/自提卡/小时配额，彻底阻断绕过）；② 纯文本答复/留注走助理备注通道（`a2a_ticket_note` / 助理归属答复），**明确归属为助理，绝不落成属主答复或属主备注** |
+| `user sessions` | `sessions` | `read` | 默认推荐允许；强制限定本队 `teamId` 且过滤 `personal-assistant` |
+| `user session read` | `session read` | `read` | 默认推荐允许；强制同队 `router`/`member`（禁读 `personal-assistant`），复走 R1 脱敏与审计 |
+| `user session prompt`（`--steer` \| `--queue`） | `session prompt` | `session` | 默认推荐允许（`args.mode: 'steer' \| 'queue'` 对应 CLI `--steer`/`--queue`）；强制同队且禁触 `personal-assistant`，必填 `request_id`（复用 `PromptIdempotency`）与理由，**归属为助理（非 `inputKind: 'owner'`）** |
+| `user api` | `api` | `api` | 默认不勾选；仅限本队只读 `GET` 及 `apiWriteAllow` 白名单，永久拦截全部属主管理/写路由 |
+| *（仅工具侧，not in CLI）* | `help` | `read` | 始终允许；读取 `USER_COMMAND_SPECS` 并标明 `cliCommand` 与当前授权状态 |
+| *（仅工具侧，not in CLI）* | `context` | `read` | 默认推荐允许；直接复用 R1 `a2a_ticket_read { kind: "context" }`（标注 `toolOnly: true`） |
+
+#### 宿主内执行、严格归属与零令牌暴露
 
 - `a2a_user` **不通过 shell 调 `a2a-net` 子进程**，也**不向模型或工具层下发 `X-DSH-Owner-Delegate` 明文令牌**。
-- 工具在宿主进程内直接调用对应的内部服务句柄（与 `src/faces/superagent.ts`、`src/faces/user-sessions.ts` 共享同一套业务函数与验证器），以宿主侧结构化身份 `{ actorKind: 'team-assistant', teamId, sessionId }` 执行：
-  - 若调用路径复用 `OwnerDelegates` 审计账本（`#1037`），由宿主直接写入 `owner-delegates-audit.jsonl`，固定带 `caller: "a2a_user:<team>:<session>"`、`action: "a2a_user.<command>"`、`target`（目标卡/工单/席位 ID）、`argsDigest`（脱敏参数摘要，永不落自由文本或密钥）；**审计写盘失败即拒绝执行**。
-  - 响应返回前经过递归脱敏扫描，确保任何 `token` / `secret` / `x-dsh-owner-delegate` / `cookie` 字段永不进入工具返回或事件日志。
+- **严格调用方归属（绝不伪装成属主）**：通过 `a2a_user` 执行的**一切操作一律归属为团队助理（调用方席位 `{ actorKind: 'team-assistant', teamId, sessionId }`），绝不以属主（owner）身份写入工单请求、答复、备注、决策或会话输入**：
+  - `request` 必须直接走现有成员通道 `a2a_ticket_request` 落单，不经属主 user-scope `POST /__dsh_a2a/superagent { action: 'request' }`，确保不携带属主权威或突破 D19 `inputs`/P0 边界；
+  - `answer` 在目标为待决卡或带 `option` 时**必须走 `observerOrApproverDecide`**（与 `decide` 共享同一套 P0/`inputs`/自提卡/敏感/级别/小时配额硬拒绝与 24h 属主改判窗），纯文本留注走 `a2a_ticket_note` / 助理归属答复，绝不直接调属主 user-scope `action: 'answer'`；
+  - `session prompt`（`mode: 'steer' | 'queue'`）送入成员会话时，消息来源标记为团队助理（非 `inputKind: 'owner'`）；
+  - 审计统一复用 `OwnerDelegates.audit()`（`#1037`）写入 `owner-delegates-audit.jsonl`，固定带 `caller: "a2a_user:<team>:<session>"`、`action: "a2a_user.<command>"`、`target`（目标卡/工单/席位 ID）、`argsDigest`（脱敏参数摘要，永不落自由文本或密钥）；**审计写盘失败即拒绝执行**。
+- 响应返回前经过递归脱敏扫描，确保任何 `token` / `secret` / `x-dsh-owner-delegate` / `cookie` 字段永不进入工具返回或事件日志。
 
 #### `TeamSettings.assistantScope` 与不可绕过硬禁名单
 
@@ -100,8 +144,8 @@ export interface AssistantScopeRule {
   /** 默认 false（fail-closed，由属主在浏览器团队设置中显式开启并配置）。 */
   readonly enabled: boolean
   /**
-   * 允许的子命令集合（默认推荐勾选：['help','decisions','state','seats','context','decide','request','answer','steer','queue']）。
-   * 即使配置中写入硬禁子命令，保存与执行双侧均强制拒绝。
+   * 允许的子命令集合（默认推荐勾选：['help','teams','state','decisions','request status','sessions','session read','context','decide','request','answer','session prompt']）。
+   * 即使配置中写入硬禁子命令或未登记子命令，保存与执行双侧均强制拒绝。
    */
   readonly allow: readonly string[]
   /** 仅当 allow 含 'api' 时生效：除只读 GET 外允许的同队 user-scope 写路径白名单（默认空数组）。 */
@@ -115,9 +159,9 @@ export interface AssistantScopeRule {
 
 | 硬门 | 规则 | 违规返回 |
 |---|---|---|
-| **1. 永久硬禁命令（Hard Deny）** | `node install`、`node rollback`、`node restart`、`issue`、`import`、`pair`、`revoke`、`list`（委托管理）、`saveSettings`（修改团队/全局设置）、`ticket stop` / `session stop`（默认禁止，除非后续单独开卡放开）**永远不可通过 `a2a_user` 执行**，即使 `assistantScope.allow` 出现也静默剔除并在调用时拒回。 | `{ ok: false, code: 'hard-forbidden' }` |
-| **2. 同队隔离与既有门禁叠加** | ① `state` / `decisions` / `seats` / `context` / `request` / `answer` / `steer` / `queue` 强制绑定调用方所属 `teamId`，参数中 `team` 若非本队或目标 `session_id`/`ticket_id`/`card_id` 不属本队一律拒绝；② `decide` **完全复用 `#970` 的 `observerOrApproverDecide` 门禁**（受 `observerDecides` 级别、小时配额、P0/`inputs`/敏感/自提卡硬拒约束，绝不借 `a2a_user` 提权成真属主）；③ `steer` / `queue` 对 `personal-assistant` 与非本队会话强制拒绝，且要求调用方带 `request_id`（复用 `PromptIdempotency` 幂等去重）与单条理由。 | `{ ok: false, code: 'not-in-scope' }` 或 `{ ok: false, code: 'not-team' }` |
-| **3. `api` 窄白名单** | `command: "api"` 仅允许调用本队作用域内的 `GET` 只读路径及 `apiWriteAllow` 显式列出的同队已注册 user 写路径；**永久拒绝** `/__dsh_a2a/owner-delegates*`、`/__dsh_a2a/node-ops*`、`/__dsh_a2a/admin*` 及带路径穿越（`..`、`%2e`）或未规范化的路径。 | `{ ok: false, code: 'api-not-allowed' }` |
+| **1. 永久硬禁与默认拒绝（Hard Deny）** | 上表所有 `admin-forbidden` 命令——`issue`、`import`、`pair`、`nodes`、`list`、`revoke`、`node status\|install\|rollback\|restart`、`builder inventory\|list\|thread\|show\|request\|answer\|review\|withdraw`、`canvas label`、`score`、`ticket priority`、`ticket stop`、`session stop`、`saveSettings`——以及**任何未在 `USER_COMMAND_SPECS` 显式放行的新增 CLI 子命令**，永远不可通过 `a2a_user` 执行；即使写入 `assistantScope.allow` 也在保存与执行双侧拒绝。 | `{ ok: false, code: 'hard-forbidden' }` |
+| **2. 同队隔离、归属约束与 `observerDecides` 硬门叠加** | ① 所有可读/可写子命令强制绑定调用方所属 `teamId`，参数中 `team` 若非本队或目标 `session_id`/`ticket_id`/`card_id` 不属本队一律拒绝；② **`decide` 以及携带 `option` 或命中待决卡的 `answer` 均强制复用 `#970` `observerOrApproverDecide` 硬门**（受 `observerDecides` 级别、小时配额、P0/`inputs`/敏感/自提卡硬拒约束，绝不借 `a2a_user` 提权成真属主）；③ `request` 走成员 `a2a_ticket_request`、`answer` 文本走助理备注，绝不以属主身份落单/留注；④ `session read` / `session prompt` 对 `personal-assistant` 与非本队会话强制拒绝，`session prompt` 必填 `request_id`（复用 `PromptIdempotency`）与理由且不得标为 `inputKind: 'owner'`。 | `{ ok: false, code: 'not-in-scope' }` 或 `{ ok: false, code: 'not-team' }` |
+| **3. `api` 窄白名单** | `command: "api"` 仅允许调用本队作用域内的 `GET` 只读路径及 `apiWriteAllow` 显式列出的同队已注册 user 写路径；**永久拒绝** `/__dsh_a2a/owner-delegates*`、`/__dsh_a2a/node-ops*`、`/__dsh_a2a/admin*`、`/__dsh_a2a/canvas*`、`/__dsh_a2a/superagent/deliverables*`、`/__dsh_a2a/superagent/builder*`、以及带路径穿越（`..`、`%2e`）或未规范化的路径。 | `{ ok: false, code: 'api-not-allowed' }` |
 
 > **与 G4（工作台属主操作 `workbench-market#1063`）的边界**：本切片不包含工作台侧写入能力；待 `workbench-market#1063` 属主令牌上线后，作为独立后续切片挂入，默认关闭且由属主单独开启。
 
@@ -163,7 +207,7 @@ export interface AssistantScopeRule {
 
 - 仅本队 `observer` 可读；返回本队每个席位（含助理自身）的两类指标：
   1. **体会均衡（`lessons`）**：按席位聚合 `right` / `wrong` 条数。优先通过宿主内部插件接缝调用 `dsh-prompt-templates` 的汇总接口（对齐 `dsh-prompt-templates#95` / PR `#134` 的 `/plugins/dsh-prompt-templates/lessons/summary?session_id=`）；当该插件未安装或未暴露汇总路由时，**显式返回 `lessons: { status: 'unavailable', reason }`，绝不伪造 0/0 或误报 `BALANCE`**。
-  2. **回报否定词密度（`negationPer100`）**：对每席最近 `N`（默认 5）次工单回报计算每百字否定词频次（可配置词表），给出 `density` 与 `sampleChars`（样本不足 100 字时不触发阈值告警）。
+  2. **回报否定词密度（`negationPer100`）**：对每席最近 `N`（默认 5）次工单回报计算每百字否定词频次，给出 `density` 与 `sampleChars`（样本不足 100 非空白字符时不触发阈值告警）。
 
 #### C. 自我度量记分牌（J：`a2a_ticket_read { kind: "scorecard" }`）
 
@@ -176,6 +220,11 @@ export interface AssistantScopeRule {
   6. **说法准确层**：报「完成/合入/落盘」后经事后核对发现失实的次数；
   7. **自身均衡层**：助理自身 `right`/`wrong` 体会数与每百字否定词密度。
 - 当任一指标跌破阈值（如已复盘率 `< 80%`、改判率 `> 20%`、失实 `>= 1`），事件引擎向助理发出 `SELF` 事件，由助理按人设约定自行收紧动作（先补复盘、主动降档同类卡交属主等）。
+
+#### D. R3 可复现测试夹具定义（`FOCUS` 可选 ygl 检查 & G8 否定词词表）
+
+- **`FOCUS` 可选 ygl 证据核对夹具**：事件引擎接收可注入接口 `yglEvidenceProbe?: (nodeId: string) => Promise<{ ok: true; latestEvidenceAt: number | null } | { ok: false; reason: string }>`。单测须用 3 个确定性桩覆盖：① 桩返回 `latestEvidenceAt` 在 `goal.everyMin` 窗口内 → 抑制 `FOCUS`；② 桩返回超期或 `null` 且无 `ready` 回报 → 触发 `FOCUS`；③ 未配置桩或桩返回 `{ ok: false, reason }` → 在事件载荷显式标注 `yglStatus: 'ygl-skipped'` 并仅依据工单 `ready` 时间戳判定（绝不静默当成无进展或阻塞事件拍）。
+- **G8 否定词词表夹具（`DEFAULT_NEGATION_TERMS_V1`）**：实现须导出冻结版本化默认词表（中文：`['不要','不能','禁止','严禁','别','勿','不行','不可','错误','不对','失败','拒绝','漏了','遗漏','违背','违反']`；英文词边界匹配：`\b(don't|do not|never|cannot|can't|must not|wrong|failed|forbidden|missing)\b`，大小写不敏感），按「不重叠命中次数 ÷（非空白字符数 / 100）」计算 `density`，`minSampleChars = 100`，并支持单测通过参数注入自定义词表，保证 `BALANCE` 阈值回归完全确定可复现。
 
 ---
 
@@ -249,8 +298,8 @@ flowchart LR
 
 | 切片 | 范围 | 前置依赖 | 默认开关与破坏面 | 核心验收判据 |
 |---|---|---|---|---|
-| **R1（H）** | `a2a_ticket_read { kind: "context" }`（`summary`/`turns`/`errors`）+ 脱敏 + 同队门禁 + 审计 | 无（直接复用 `session-log-page.ts`、`user-sessions.ts`、`credential-audit.ts`） | 仅对本队 `observer` 开放；只读无副作用 | 跨队/非队/查 `personal-assistant` 返回 `not-team`；凭据路径正文被 `[credential-content-redacted]`；审计失败拒返；真实场景测试（等运维席排障时不误催等待方席位、读出最近做成的事）。 |
-| **R2（D）** | `src/user-commands-manifest.ts` + `a2a_user` 工具 + `TeamSettings.assistantScope` + `#1037` 审计复用与团队面板投影 | **R1**（`context` 子命令共享实现） | `assistantScope.enabled` **默认 `false`** | `a2a_user { command: "help" }` 与 `cli/a2a.mjs user --help` 子命令集单测零漂移；硬禁命令（`node install/rollback/restart`、`issue/import/pair/revoke`、`saveSettings`）即使写入 `allow` 仍返回 `hard-forbidden`；越权子命令返回 `not-in-scope`；`decide` 无法突破 `observerDecides` 的 P0/`inputs`/配额门禁；工具入参/出参/日志零明文令牌；审计写入 `owner-delegates-audit.jsonl` 并支持按队查。 |
+| **R1（H）** | `a2a_ticket_read { kind: "context" }`（`summary`/`turns`/`errors`）+ 脱敏 + 同队门禁 + 审计 | 无（直接复用 `session-log-page.ts`、`user-sessions.ts`、`credential-audit.ts`） | 仅对本队 `observer` 开放；只读无副作用 | 跨队/非队/查 `personal-assistant` 返回 `not-team`；凭据路径正文被 `[credential-content-redacted]`、`inputKind === 'owner'` 原文被 `[owner-input-redacted]`；审计记录脱敏后 `bytes` 且写入失败拒返；真实场景测试（等运维席排障时不误催等待方席位、读出最近做成的事）。 |
+| **R2（D）** | `src/user-commands-manifest.ts` + `a2a_user` 工具 + `TeamSettings.assistantScope` + `#1037` 审计复用与团队面板投影 | **R1**（`context` 子命令共享实现） | `assistantScope.enabled` **默认 `false`** | `USER_COMMAND_SPECS` 覆盖 `cli/a2a.mjs` `cmdUser()` 全部子命令且新增 CLI 子命令默认 `admin-forbidden`；硬禁命令（`node *`、`builder *`、`issue/import/pair/nodes/list/revoke`、`canvas label`、`score`、`ticket priority/stop`、`session stop`、`saveSettings`）即使写入 `allow` 仍返回 `hard-forbidden`；越权子命令返回 `not-in-scope`；`decide` 与带 `option`/命中待决卡的 `answer` 均无法突破 `observerDecides` 的 P0/`inputs`/自提卡/配额硬门；`request` 走 `a2a_ticket_request`、`answer` 文本走助理备注、`session prompt` 非 `owner` 归属；工具入参/出参/日志零明文令牌；审计写入 `owner-delegates-audit.jsonl` 并支持按队查。 |
 | **R3（E + G8 + J）** | `assistant-events.ts`（60 秒边缘触发 + 持久化 + 合批 + 限频 + R7a 1h 升级）+ `TeamSettings.assistantEvents` / `goal` + `a2a_ticket_read { kind: "balance" \| "scorecard" }` | **R1**（`IDLE`/`BALANCE`/`SELF` 依赖上下文与状态投影） | `assistantEvents.enabled` **默认 `false`** | 整队空闲 5 分钟收到 `HALT`；新 P1 卡 / `stale` 卡收到 `CARD`；同拍多事件合并为一条且重启不重报；1 小时未结算带原 token 升级属主；`dsh-prompt-templates` 缺席时 `balance` 显式标 `unavailable` 不误报；`scorecard` 7 层数字与审计账本一致；跌破 `<80%` 复盘或 `>20%` 改判阈值触发 `SELF`。 |
 | **R4（C + F + G + I）** | **经属主批准提案后**更新 `observer.md`、`presets.patch.yml`、`superagent.md`，并执行带/不带对照测试 + 上线前后一周 G12 指标对比 | **属主批准 §3 提案** + R1/R2/R3 合入 | 预设 ID 仍为 `superagent-observer`，不破坏存量会话 | ① `scripts/verify-agent-presets-runtime.mjs` 全绿；② F（3 情境）、H（2 情境）、I（4 情境）带与不带 A/B 对照中，带提案组全对且显著优于基线；③ G12 观察期（上线后 7 天 vs 上线前 7 天）记录属主插手次数、整队停摆分钟数、卡在属主处平均时长。 |
 
