@@ -8,6 +8,7 @@ import { registerBuilderFace } from '../../src/faces/builder.ts'
 import {
   BLUEPRINT_REVIEW_TTL_MS,
   BuilderRequestStore,
+  delegateRequestIdFrom,
   evaluateBlueprintValidity,
   validateBlueprintReviewInput,
   validateBlueprintWithdrawInput,
@@ -233,6 +234,8 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
   let tokenB = ''
   let reqFile = ''
   let auditFile = ''
+  let reqStore!: BuilderRequestStore
+  let browserOwner = false
   let nowMs = at.getTime()
   let ruleRev = 3
   let entries = new Map<string, StaffingEntry>()
@@ -258,6 +261,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
     auditFile = join(dir, 'audit.jsonl')
     nowMs = at.getTime()
     ruleRev = 3
+    browserOwner = false
     entries = new Map([['bp-s3', makeEntry()]])
     const store = join(dir, 'owner-delegates.json')
     configureOwnerDelegates(new OwnerDelegates(store, auditFile, () => new Date(nowMs)))
@@ -273,9 +277,9 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
       random: () => ({ token: `dshod_${'b'.repeat(40)}`, id: 'db' }),
       now: () => at,
     }).token
-    const reqStore = new BuilderRequestStore(reqFile, () => new Date(nowMs))
+    reqStore = new BuilderRequestStore(reqFile, () => new Date(nowMs))
     registerBuilderFace({ register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
-      ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }) } as never,
+      ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => (browserOwner ? { peer: { id: 'owner' } } : { rejection: 401 }) }) } as never,
       controlRoute: fn => fn,
       readJsonBody: (req, _res, use) => { use((req as unknown as { body?: Record<string, unknown> }).body ?? {}) },
       inventory,
@@ -316,12 +320,13 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
 
   it('reads blueprint diff, hash, thread link, records hash-bound review without executing, and persists across reload', async () => {
     const authA = { [OWNER_DELEGATE_HEADER]: tokenA }
-    // Request a thread first so bp-s3 links to thread + plan
+    // Request a thread and record the exact immutable blueprint-to-thread binding
     const reqOut = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
       action: 'request', builder: 'b1', scene: 'rules-update', plan: 'plan-s3', text: 'Update team rules',
     })
     expect(reqOut.status).toBe(200)
     const threadId = String(reqOut.body.id)
+    expect(reqStore.bindBlueprint('bp-s3', threadId, 'b1')).toBe(true)
 
     const shown = await call('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=bp-s3', authA)
     expect(shown.status).toBe(200)
@@ -394,37 +399,97 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
     expect(done.body.code).toBe('not-awaiting')
   })
 
-  it('allows only the requesting delegate to withdraw its awaiting blueprint; refuses other delegates with 403', async () => {
+  it('allows only the explicitly bound requesting delegate to withdraw; isolates multi-thread same-builder blueprints and fails closed when unbound', async () => {
     const authA = { [OWNER_DELEGATE_HEADER]: tokenA }
     const authB = { [OWNER_DELEGATE_HEADER]: tokenB }
 
-    // Before any request thread exists, delegate B cannot withdraw
-    const noThread = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-s3' })
-    expect(noThread.status).toBe(403)
-    expect(noThread.body.code).toBe('not-requester')
+    entries.set('bp-a', makeEntry({ id: 'bp-a', at: '2026-11-25T00:01:00Z' }))
+    entries.set('bp-b', makeEntry({ id: 'bp-b', at: '2026-11-25T00:02:00Z' }))
+    entries.set('bp-unbound', makeEntry({ id: 'bp-unbound', at: '2026-11-25T00:03:00Z' }))
 
-    // Delegate A requests thread on b1
-    expect((await call('POST', '/__dsh_a2a/superagent/builder', authA, {
-      action: 'request', builder: 'b1', scene: 'cleanup', text: 'Draft blueprint',
-    })).status).toBe(200)
-
-    // Delegate B still refused 403
-    const wrongDelegate = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-s3' })
-    expect(wrongDelegate.status).toBe(403)
-    expect(wrongDelegate.body.code).toBe('not-requester')
-
-    // Delegate A withdraws successfully
-    const ok = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
-      action: 'withdraw', blueprint: 'bp-s3', reason: 'superseded',
+    // Delegate A opens thread A on builder b1, Delegate B opens thread B on the SAME builder b1
+    const reqA = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'request', builder: 'b1', scene: 'cleanup-a', text: 'Draft blueprint A',
     })
-    expect(ok.status).toBe(200)
-    expect(ok.body).toEqual({ ok: true, id: 'bp-s3', state: 'withdrawn', reason: 'superseded' })
-    expect(entries.get('bp-s3')?.state).toBe('withdrawn')
+    expect(reqA.status).toBe(200)
+    const threadA = String(reqA.body.id)
+
+    const reqB = await call('POST', '/__dsh_a2a/superagent/builder', authB, {
+      action: 'request', builder: 'b1', scene: 'cleanup-b', text: 'Draft blueprint B',
+    })
+    expect(reqB.status).toBe(200)
+    const threadB = String(reqB.body.id)
+
+    // Without exact durable binding, BOTH delegates are refused 403 even though both have earlier threads on b1
+    for (const auth of [authA, authB]) {
+      const unbound = await call('POST', '/__dsh_a2a/superagent/builder', auth, { action: 'withdraw', blueprint: 'bp-unbound' })
+      expect(unbound.status).toBe(403)
+      expect(unbound.body.code).toBe('not-requester')
+    }
+    expect(entries.get('bp-unbound')?.state).toBe('awaiting')
+
+    // Host records immutable exact bindings for bp-a -> threadA and bp-b -> threadB
+    expect(reqStore.bindBlueprint('bp-a', threadA, 'b1')).toBe(true)
+    expect(reqStore.bindBlueprint('bp-b', threadB, 'b1')).toBe(true)
+    // Rebinding an already-bound blueprint to another thread is refused (write-once immutability)
+    expect(reqStore.bindBlueprint('bp-a', threadB, 'b1')).toBe(false)
+    // Cross-builder mismatch is refused
+    expect(reqStore.bindBlueprint('bp-unbound', threadA, 'b-other')).toBe(false)
+    // Reload from disk preserves exact immutable bindings
+    const reloaded = new BuilderRequestStore(reqFile, () => new Date(nowMs))
+    expect(reloaded.boundThreadForBlueprint('bp-a', 'b1')?.id).toBe(threadA)
+    expect(reloaded.boundThreadForBlueprint('bp-b', 'b1')?.id).toBe(threadB)
+    expect(reloaded.boundThreadForBlueprint('bp-unbound', 'b1')).toBeUndefined()
+
+    // Multi-thread same-builder isolation: Delegate B cannot withdraw bp-a; Delegate A cannot withdraw bp-b
+    const bOnA = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-a' })
+    expect(bOnA.status).toBe(403)
+    expect(bOnA.body.code).toBe('not-requester')
+    const aOnB = await call('POST', '/__dsh_a2a/superagent/builder', authA, { action: 'withdraw', blueprint: 'bp-b' })
+    expect(aOnB.status).toBe(403)
+    expect(aOnB.body.code).toBe('not-requester')
+    expect(entries.get('bp-a')?.state).toBe('awaiting')
+    expect(entries.get('bp-b')?.state).toBe('awaiting')
+
+    // Each delegate can withdraw only its own bound blueprint
+    const okA = await call('POST', '/__dsh_a2a/superagent/builder', authA, {
+      action: 'withdraw', blueprint: 'bp-a', reason: 'superseded',
+    })
+    expect(okA.status).toBe(200)
+    expect(okA.body).toEqual({ ok: true, id: 'bp-a', state: 'withdrawn', reason: 'superseded' })
+    expect(entries.get('bp-a')?.state).toBe('withdrawn')
 
     // Second withdraw -> 409 not-awaiting
-    const again = await call('POST', '/__dsh_a2a/superagent/builder', authA, { action: 'withdraw', blueprint: 'bp-s3' })
+    const again = await call('POST', '/__dsh_a2a/superagent/builder', authA, { action: 'withdraw', blueprint: 'bp-a' })
     expect(again.status).toBe(409)
     expect(again.body.code).toBe('not-awaiting')
+
+    // Delegate B withdraws bp-b
+    const okB = await call('POST', '/__dsh_a2a/superagent/builder', authB, { action: 'withdraw', blueprint: 'bp-b' })
+    expect(okB.status).toBe(200)
+    expect(entries.get('bp-b')?.state).toBe('withdrawn')
+
+    // Browser owner (not a delegate) can still withdraw unbound bp-unbound
+    browserOwner = true
+    const ownerWithdraw = await call('POST', '/__dsh_a2a/superagent/builder', {}, { action: 'withdraw', blueprint: 'bp-unbound', reason: 'owner cleanup' })
+    expect(ownerWithdraw.status).toBe(200)
+    expect(entries.get('bp-unbound')?.state).toBe('withdrawn')
+  })
+
+  it('extracts active delegate request id only when the latest non-neutral user turn is owner-delegate', () => {
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+    ])).toBe('br-1111')
+    // A subsequent owner human turn clears delegate attribution
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+    ])).toBeUndefined()
+    // Latest delegate turn wins over an earlier delegate turn on the same builder session
+    expect(delegateRequestIdFrom([
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-1111' } } },
+      { type: 'user/message', data: { source: { kind: 'owner-delegate', requestId: 'br-2222' } } },
+    ])).toBe('br-2222')
   })
 
   it('validates blueprint review and withdraw inputs and validity helper', () => {

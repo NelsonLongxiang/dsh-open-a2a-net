@@ -119,7 +119,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
               teamRules: d.blueprints.teamRules,
               ruleRevision: d.blueprints.ruleRevision,
               review: d.requests?.store.reviewOf(entry.id),
-              thread: d.requests?.store.threadForBlueprint(entry),
+              thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
               nowMs,
             }),
           })
@@ -239,8 +239,8 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           if (entry === undefined) { send(404, { ok: false, code: 'no-blueprint', error: `no blueprint ${checked.blueprint}` }); return }
           if (entry.state !== 'awaiting') { send(409, { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}` }); return }
           if (proof.delegate !== undefined) {
-            const thread = requests.store.threadForBlueprint(entry)
-            if (thread === undefined || thread.requester.id !== proof.delegate.id) {
+            const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
+            if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
               send(403, { ok: false, code: 'not-requester', error: `delegate ${proof.delegate.name} did not request blueprint ${entry.id}` })
               return
             }

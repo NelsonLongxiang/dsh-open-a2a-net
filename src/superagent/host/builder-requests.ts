@@ -10,6 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { NEUTRAL_SOURCES } from '../../node-self.ts'
 import { blueprintDiff } from './builder-tools.ts'
 import type { StaffingEntry } from './staffing.ts'
 
@@ -35,6 +36,7 @@ export const BUILDER_SCENE_MAX = 200
 export const BUILDER_TEXT_MAX = 8000
 export const BUILDER_THREADS_MAX = 200
 export const BUILDER_REVIEWS_MAX = 400
+export const BUILDER_BLUEPRINT_BINDINGS_MAX = 800
 export const BUILDER_REVIEW_NOTES_MAX = 2000
 export const BUILDER_WITHDRAW_REASON_MAX = 500
 /** #903 B3: default blueprint validity window (72 hours). */
@@ -387,10 +389,30 @@ export function buildThreadView(
   }
 }
 
-/** Persistent store for `#903 S2 + S3` builder request threads and hash-bound blueprint reviews. */
+/**
+ * Host-set request thread id of the builder turn currently being answered, if and only if the latest non-neutral
+ * `user/message` event in the builder session carries `source.kind === 'owner-delegate'`. A subsequent human turn,
+ * schedule turn, or missing source returns `undefined` so owner-prompted blueprints are never attributed to a prior
+ * delegate request thread.
+ */
+export function delegateRequestIdFrom(events: readonly unknown[]): string | undefined {
+  for (const event of [...events].reverse()) {
+    const e = event as { type?: unknown; data?: { source?: { kind?: unknown; requestId?: unknown } } } | undefined
+    if (e?.type !== 'user/message') continue
+    const kind = e.data?.source?.kind
+    if (typeof kind === 'string' && NEUTRAL_SOURCES.has(kind)) continue
+    if (kind !== 'owner-delegate') return undefined
+    const requestId = e.data?.source?.requestId
+    return typeof requestId === 'string' && requestId !== '' ? requestId : undefined
+  }
+  return undefined
+}
+
+/** Persistent store for `#903 S2 + S3` builder request threads, immutable blueprint bindings, and hash-bound reviews. */
 export class BuilderRequestStore {
   private readonly threads = new Map<string, BuilderRequestThread>()
   private readonly reviews = new Map<string, BlueprintReviewRecord>()
+  private readonly blueprintThreads = new Map<string, string>()
 
   constructor(private readonly path: string, private readonly now: () => Date = () => new Date()) {
     this.load()
@@ -399,7 +421,7 @@ export class BuilderRequestStore {
   private load(): void {
     if (this.path === '' || !existsSync(this.path)) return
     try {
-      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as { threads?: unknown; reviews?: unknown }
+      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as { threads?: unknown; reviews?: unknown; blueprintThreads?: unknown }
       if (Array.isArray(parsed?.threads)) {
         for (const item of parsed.threads) {
           const row = item as Partial<BuilderRequestThread> | null
@@ -429,6 +451,13 @@ export class BuilderRequestStore {
           }
         }
       }
+      if (parsed?.blueprintThreads !== null && typeof parsed?.blueprintThreads === 'object' && !Array.isArray(parsed.blueprintThreads)) {
+        for (const [blueprintId, threadId] of Object.entries(parsed.blueprintThreads as Record<string, unknown>)) {
+          if (blueprintId !== '' && typeof threadId === 'string' && threadId !== '') {
+            this.blueprintThreads.set(blueprintId, threadId)
+          }
+        }
+      }
     } catch { /* unreadable store starts empty; next valid write repairs */ }
   }
 
@@ -437,9 +466,10 @@ export class BuilderRequestStore {
     mkdirSync(dirname(this.path), { recursive: true })
     const all = [...this.threads.values()].slice(-BUILDER_THREADS_MAX)
     const reviews = [...this.reviews.values()].slice(-BUILDER_REVIEWS_MAX)
+    const blueprintThreads = Object.fromEntries([...this.blueprintThreads.entries()].slice(-BUILDER_BLUEPRINT_BINDINGS_MAX))
     const tmp = `${this.path}.tmp-${randomUUID()}`
     try {
-      writeFileSync(tmp, `${JSON.stringify({ v: 1, threads: all, reviews }, null, 2)}\n`, { mode: 0o600, flag: 'wx', flush: true })
+      writeFileSync(tmp, `${JSON.stringify({ v: 1, threads: all, reviews, blueprintThreads }, null, 2)}\n`, { mode: 0o600, flag: 'wx', flush: true })
       renameSync(tmp, this.path)
     } catch (error) {
       try { rmSync(tmp, { force: true }) } catch { /* preserve original error */ }
@@ -479,19 +509,35 @@ export class BuilderRequestStore {
     return record
   }
 
-  /** Locate the most recent delegate request thread on the builder session that preceded this blueprint. */
-  threadForBlueprint(entry: Pick<StaffingEntry, 'at' | 'by'>): BuilderRequestThread | undefined {
-    const session = entry.by?.session
-    if (typeof session !== 'string' || session === '') return undefined
-    const entryMs = Date.parse(entry.at)
-    let matched: BuilderRequestThread | undefined
-    for (const thread of this.threads.values()) {
-      if (thread.builder !== session) continue
-      const createdMs = Date.parse(thread.createdAt)
-      if (Number.isFinite(entryMs) && Number.isFinite(createdMs) && createdMs > entryMs) continue
-      matched = thread
+  /**
+   * Record an exact, durable, write-once binding from a proposed blueprint id to the originating request thread id.
+   * Refuses unknown threads, cross-builder mismatches, and attempts to overwrite an existing binding.
+   */
+  bindBlueprint(blueprintId: string, threadId: string, builderSession?: string): boolean {
+    if (blueprintId === '' || threadId === '') return false
+    const thread = this.threads.get(threadId)
+    if (thread === undefined) return false
+    if (builderSession !== undefined && thread.builder !== builderSession) return false
+    const existing = this.blueprintThreads.get(blueprintId)
+    if (existing !== undefined) return existing === threadId
+    this.blueprintThreads.set(blueprintId, threadId)
+    while (this.blueprintThreads.size > BUILDER_BLUEPRINT_BINDINGS_MAX) {
+      const oldest = this.blueprintThreads.keys().next().value
+      if (oldest === undefined) break
+      this.blueprintThreads.delete(oldest)
     }
-    return matched
+    this.persist()
+    return true
+  }
+
+  /** Look up the exact, immutable request thread bound to a blueprint id. Never guesses from session or timestamps. */
+  boundThreadForBlueprint(blueprintId: string, builderSession?: string): BuilderRequestThread | undefined {
+    const threadId = this.blueprintThreads.get(blueprintId)
+    if (threadId === undefined) return undefined
+    const thread = this.threads.get(threadId)
+    if (thread === undefined) return undefined
+    if (builderSession !== undefined && thread.builder !== builderSession) return undefined
+    return thread
   }
 
   /** Prepare a new thread and initial message without persisting yet (commit after delivery succeeds). */
