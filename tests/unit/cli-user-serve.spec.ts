@@ -10,6 +10,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
+import { cliEnv } from '../mesh/harness.ts'
 import {
   listRegisteredNodes,
   redactSecrets,
@@ -380,7 +381,7 @@ describe('a2a-net user serve (#951 S2)', () => {
     }), { encoding: 'utf8', mode: 0o600 })
 
     const child = spawn(process.execPath, [CLI_PATH, 'user', 'serve', '--port', '0', '--json'], {
-      env: { ...process.env, A2A_CLI_HOME: cliHome },
+      env: cliEnv(cliHome),
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
