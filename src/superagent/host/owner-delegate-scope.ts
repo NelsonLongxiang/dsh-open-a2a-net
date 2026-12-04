@@ -13,6 +13,7 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/superagent/teams', 'team.read'],
   ['GET /__dsh_a2a/superagent/decisions', 'team.read'],
   ['POST /__dsh_a2a/superagent/decisions', 'decision.decide'],
+  ['POST /__dsh_a2a/superagent/decisions/file', 'decision.decide'],
   ['GET /__dsh_a2a/superagent/deliverables', 'team.read'],
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])

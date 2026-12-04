@@ -20,6 +20,11 @@ const OPTIONS_MIN = 2, OPTIONS_MAX = 6, OPTION_MAX = 1_000, QUESTION_MAX = 2_000
 export const OPEN_CARDS_MAX = 10
 /** How long a decided card is kept, and how many at most: the record of what was decided, not an archive. */
 export const DECIDED_KEEP_MS = 30 * 24 * 3_600_000, DECIDED_KEEP_MAX = 500
+/** #929 / #951 S1b: un-routable pending audience for decision attachments staged before submission commits. */
+export const DECISION_PENDING_BY = 'decision-stage'
+export function decisionPendingAudience(teamId: string, cardId: string, questionVersion?: string): string {
+  return `decision-pending:${teamId || 'primary'}:${cardId}:${questionVersion ?? 'none'}`
+}
 
 /** #888 D1: what the owner must fill in when choosing one option: words, files, or both, and what to write. */
 export interface DecisionInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }

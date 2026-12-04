@@ -2733,6 +2733,25 @@ export class SuperagentHost {
     return [...open, ...autoAcked, ...autoApproved, ...onTickets].filter(card => this.decisionTicketOpen(card))
   }
 
+  /** #929 / #951 S1b: the live ticket question generation bound to a waiting decision card, if any. */
+  questionVersionOfCard(card: Pick<StoredCard, 'id' | 'ticketId' | 'observerBinding' | 'autoApproved'>): string | undefined {
+    if (card.ticketId === undefined) return undefined
+    const target = card.observerBinding?.target
+    if (target?.kind === 'ticket-answer' && target.ticketId === card.ticketId) return target.questionVersion
+    const ticket = this.store.tickets.get(card.ticketId)
+    if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
+      return ticket.attention.id
+    }
+    return undefined
+  }
+
+  private discardPendingFiles(cardId: string, files: unknown, questionVersion?: string): void {
+    if (this.d.discardPendingDecisionFiles === undefined || files === undefined) return
+    const parsed = decisionFiles(files)
+    if (!parsed.ok || parsed.files.length === 0) return
+    this.d.discardPendingDecisionFiles({ files: parsed.files, teamId: this.d.decisionTeamId ?? '', cardId, questionVersion })
+  }
+
   /**
    * The owner decides a card (decision cards C3, C4).
    * @param id - the card.
@@ -2741,12 +2760,12 @@ export class SuperagentHost {
    * @param note - the owner's words, added to the decision or standing as it.
    * @returns what was filed, or why not.
    */
-  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
-    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner)
+  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
+    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner, expectedQuestionVersion)
   }
 
   /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
-  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false): Record<string, unknown> {
+  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -2756,36 +2775,97 @@ export class SuperagentHost {
         catch { return { ok: false, code: 'storage' } }
       }
     }
+    // #929 / #951 S1b: recover an interrupted ticket withdrawal where the ticket side committed (clearing that question
+    // generation and writing the deterministic withdrawal note) but `decisions.ownerWithdraw` failed to persist.
+    if (card === undefined && how === 'withdraw') {
+      const known = this.decisions.get(id)
+      if (known?.source === 'ticket' && known.ticketId !== undefined && known.decided === undefined && known.withdrawn === undefined) {
+        const why = typeof note === 'string' ? note.trim() : ''
+        if (why === '' || why.length > DECISION_WITHDRAW_REASON_MAX) {
+          return { ok: false, code: 'reason', error: `reason is required, at most ${String(DECISION_WITHDRAW_REASON_MAX)} characters` }
+        }
+        const ticket = this.store.tickets.get(known.ticketId)
+        const noticePrefix = `[属主撤卡 ${known.id}`
+        if (ticket?.inputs.some(input => input.kind === 'note' && input.text.startsWith(noticePrefix)) === true) {
+          if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
+          const at = this.now()
+          try {
+            this.decisions.ownerWithdraw(known.id, { at, reason: why, by: 'owner' }, known)
+          } catch {
+            return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
+          }
+          return { ok: true, id: known.id, state: 'withdrawn', ticket_id: known.ticketId, recovered: true, reason: why, at }
+        }
+      }
+    }
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
-    if (card === undefined) return this.staleDecision(id)
-    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
-    if (how === 'withdraw') return this.withdrawCard(card, note)
-    // The owner's files, staged by the right bar like a request's (C8): reference lines, added below the decision.
+    if (card === undefined) {
+      this.discardPendingFiles(id, files, expectedQuestionVersion)
+      return this.staleDecision(id)
+    }
+    if (!this.decisions.observerStorageReady) {
+      this.discardPendingFiles(card.id, files, expectedQuestionVersion)
+      return { ok: false, code: 'storage', error: 'decision book unavailable' }
+    }
+    if (how === 'withdraw') return this.withdrawCard(card, note, expectedQuestionVersion)
+    const liveVersion = this.questionVersionOfCard(card)
+    if (expectedQuestionVersion !== undefined && expectedQuestionVersion !== liveVersion) {
+      this.discardPendingFiles(card.id, files, expectedQuestionVersion)
+      this.discardPendingFiles(card.id, files, liveVersion)
+      return { ok: false, code: 'stale', error: 'question generation changed; re-read the card before deciding' }
+    }
+    const reject = (out: Record<string, unknown>): Record<string, unknown> => {
+      this.discardPendingFiles(card.id, files, liveVersion)
+      if (expectedQuestionVersion !== undefined && expectedQuestionVersion !== liveVersion) this.discardPendingFiles(card.id, files, expectedQuestionVersion)
+      return out
+    }
+    // The owner's files, staged by the right bar or user CLI (C8 / #929): reference lines, added below the decision.
     const parsedFiles = decisionFiles(files)
-    if (!parsedFiles.ok) return parsedFiles
+    if (!parsedFiles.ok) return reject(parsedFiles)
     const attached = parsedFiles.files
     const words = typeof note === 'string' ? note.trim() : ''
-    if (words.length > DECISION_NOTE_MAX) return { ok: false, code: 'text', error: `a decision's words are at most ${String(DECISION_NOTE_MAX)} characters` }
+    if (words.length > DECISION_NOTE_MAX) return reject({ ok: false, code: 'text', error: `a decision's words are at most ${String(DECISION_NOTE_MAX)} characters` })
     let chosen: string
     if (how === 'approve') {
-      if (!oneClick(card.level) || card.recommended === '') return { ok: false, code: 'needs-choice', error: `a ${card.level} decision needs an option chosen, not one click` }
+      if (!oneClick(card.level) || card.recommended === '') return reject({ ok: false, code: 'needs-choice', error: `a ${card.level} decision needs an option chosen, not one click` })
       // #888 D3: a recommendation that needs input is never one click, whatever came with the request.
-      if (recommendedNeedsInput(card)) return { ok: false, code: 'needs-input', error: 'the recommended option needs you to fill something in: choose it and fill it in' }
+      if (recommendedNeedsInput(card)) return reject({ ok: false, code: 'needs-input', error: 'the recommended option needs you to fill something in: choose it and fill it in' })
       chosen = card.recommended
     } else if (how === 'choose') {
       // #923: the option by its exact text, its id (o2) or its number (2).
       const named = resolveOption(card.options, option)
       if (named !== undefined) chosen = named
-      else if (option === undefined || option === null || option === '') { if (words === '') return { ok: false, code: 'choice', error: 'choose an option, or write your decision' }; chosen = '' }
-      else return { ok: false, code: 'choice', error: `that is not one of the options: give its text, its id (o1..o${String(card.options.length)}) or its number (1..${String(card.options.length)})` }
-    } else return { ok: false, code: 'how', error: 'how must be approve, choose or withdraw' }
+      else if (option === undefined || option === null || option === '') { if (words === '') return reject({ ok: false, code: 'choice', error: 'choose an option, or write your decision' }); chosen = '' }
+      else return reject({ ok: false, code: 'choice', error: `that is not one of the options: give its text, its id (o1..o${String(card.options.length)}) or its number (1..${String(card.options.length)})` })
+    } else return reject({ ok: false, code: 'how', error: 'how must be approve, choose or withdraw' })
     // #888 D3: an option that needs input is chosen only with it (the owner's own free-text decision, no option, stays open).
     const required = chosen === '' ? undefined : inputFor(card, chosen)
     if (required !== undefined) {
-      if (required.kind !== 'file' && words === '') return { ok: false, code: 'needs-input', error: `「${chosen}」需要你填写：${required.prompt}` }
-      if (required.kind !== 'text' && attached.length === 0) return { ok: false, code: 'needs-input', error: `「${chosen}」需要你附上文件：${required.prompt}` }
-      if (required.kind !== 'text' && this.d.blobExists !== undefined && attached.some(file => this.d.blobExists!(file.sha256) !== true)) return { ok: false, code: 'needs-input', error: 'an attached file is no longer on the file channel; stage it again' }
+      if (required.kind !== 'file' && words === '') return reject({ ok: false, code: 'needs-input', error: `「${chosen}」需要你填写：${required.prompt}` })
+      if (required.kind !== 'text' && attached.length === 0) return reject({ ok: false, code: 'needs-input', error: `「${chosen}」需要你附上文件：${required.prompt}` })
+      if (required.kind !== 'text' && this.d.prepareDecisionFiles === undefined && this.d.blobExists !== undefined && attached.some(file => this.d.blobExists!(file.sha256) !== true)) return reject({ ok: false, code: 'needs-input', error: 'an attached file is no longer on the file channel; stage it again' })
     }
+    if (card.source === 'peer-channel' && attached.length > 0) return reject({ ok: false, code: 'choice' })
+    // #929 / #951 S1b: verify every attached file ref against this team's canvas (or exact pending card+generation grant)
+    // and promote via a rollbackable lease so rejected or failed commits never leave newly visible attachments.
+    let preparedFiles: { readonly commit: () => void; readonly rollback: () => void } | undefined
+    if (attached.length > 0 && this.d.prepareDecisionFiles !== undefined) {
+      const prepared = this.d.prepareDecisionFiles({
+        files: attached,
+        teamId: this.d.decisionTeamId ?? '',
+        cardId: card.id,
+        questionVersion: liveVersion,
+        canvas: this.settingsValue.canvas ?? '',
+      })
+      if (!prepared.ok) return reject({ ok: false, code: prepared.code, error: prepared.error })
+      preparedFiles = prepared
+    }
+    const finish = (out: Record<string, unknown>): Record<string, unknown> => {
+      if (out.ok === true) preparedFiles?.commit()
+      else preparedFiles?.rollback()
+      return out
+    }
+    try {
     // The first line stays exactly 决定：<option>; readers of decided.text depend on it.
     const answer = [...(chosen !== '' ? [`决定：${chosen}`] : []), ...(words !== '' ? [`说明：${words}`] : []), ...attached.map(file => file.ref)].join('\n')
     const withFiles = attached.length > 0 ? { files: attached } : {}
@@ -2796,14 +2876,14 @@ export class SuperagentHost {
     const at = this.now()
     const { title: _title, ...stored } = card
     if (card.source === 'peer-channel') {
-      if (!peerOwner) return { ok: false, code: 'not-owner' }
+      if (!peerOwner) return finish({ ok: false, code: 'not-owner' })
       const target = card.observerBinding?.target
-      if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return { ok: false, code: 'not-granted' }
-      if (optionAt < 0 || attached.length > 0) return { ok: false, code: 'choice' }
+      if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return finish({ ok: false, code: 'not-granted' })
+      if (optionAt < 0 || attached.length > 0) return finish({ ok: false, code: 'choice' })
       try {
         this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
-        return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
-      } catch { return { ok: false, code: 'storage' } }
+        return finish({ ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) })
+      } catch { return finish({ ok: false, code: 'storage' }) }
     }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
@@ -2811,81 +2891,83 @@ export class SuperagentHost {
       this.healthReminders.decided(card.id, chosen, Date.parse(at))
       // Owner ruling 2026-11-23 (ticket 4351d67f): on a credential-access card the owner's own choice acts. Only this
       // owner route reaches here; the timeout writes 「知道了」 without it, and an approver may decide outbound cards only.
-      if (card.by.startsWith('credential:') && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return { ok: true, ...this.credentialAction(card.id, card.by.slice('credential:'.length), card.question, chosen) }
-      return { ok: true }
+      if (card.by.startsWith('credential:') && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return finish({ ok: true, ...this.credentialAction(card.id, card.by.slice('credential:'.length), card.question, chosen) })
+      return finish({ ok: true })
     }
     // Staffing changes (S1a): the team's confirmation of a change; the host's executor carries it out once all agree.
     if (card.source === 'staffing') {
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       this.d.staffingDecided?.(card.by, this, chosen === STAFFING_CONFIRM)
-      return { ok: true, confirmed: chosen === STAFFING_CONFIRM }
+      return finish({ ok: true, confirmed: chosen === STAFFING_CONFIRM })
     }
     // Design M12: the owner takes, or not, one request from a sender the bot list does not hold.
     if (card.source === 'sender') {
-      if (chosen === '') return { ok: false, code: 'choice', error: 'choose whether to take this request' }
+      if (chosen === '') return finish({ ok: false, code: 'choice', error: 'choose whether to take this request' })
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
-      if (chosen === SENDER_DECLINE) { this.pass(); return { ok: true, taken: false } }
+      if (chosen === SENDER_DECLINE) { this.pass(); return finish({ ok: true, taken: false }) }
       const trigger = this.store.triggers.get(card.by)
       if (chosen === SENDER_TAKE_LIST && trigger !== undefined && !this.settingsValue.bots.a2a.includes(trigger.actor.id)) {
         const out = this.saveSettings({ bots: { ...this.settingsValue.bots, a2a: [...this.settingsValue.bots.a2a, trigger.actor.id] } }, () => true, this.d.presetOf ?? (() => undefined))
         if (!out.ok) this.d.logger.warn('superagent: sender %s not put on the bot list: %s', trigger.actor.id, out.error)
       }
       const again = trigger === undefined ? { ok: false as const, code: 'unknownTrigger', error: 'the message is gone' } : this.reevaluate(card.by)
-      return { ok: true, taken: true, ...(again.ok ? { queued: again.queued } : { note: again.error }) }
+      return finish({ ok: true, taken: true, ...(again.ok ? { queued: again.queued } : { note: again.error }) })
     }
     // Design tool-requests T4: a tool request is applied to the team's grants, not ticketed.
     if (card.source === 'tool') {
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       if (chosen.startsWith('批准')) this.grantTool(card.by)
-      return { ok: true, granted: chosen.startsWith('批准') }
+      return finish({ ok: true, granted: chosen.startsWith('批准') })
     }
     // Design outbound-requests O4: the decision sends, or not; the result reaches the ticket as a note.
     if (card.source === 'outbound') {
       // Refuse before consuming the decision: re-enabling the Source can then approve this same card.
-      if (chosen === OUTBOUND_APPROVE && (!this.settingsValue.sources.a2a || this.settingsValue.paused)) return { ok: false, code: 'a2a-off', error: '团队来源已停用或暂停；原卡仍待批准，没有发出。' }
+      if (chosen === OUTBOUND_APPROVE && (!this.settingsValue.sources.a2a || this.settingsValue.paused)) return finish({ ok: false, code: 'a2a-off', error: '团队来源已停用或暂停；原卡仍待批准，没有发出。' })
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
-      return { ok: true, approved: chosen === OUTBOUND_APPROVE }
+      return finish({ ok: true, approved: chosen === OUTBOUND_APPROVE })
     }
     const requestText = `[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`
     if (card.ticketId === undefined) {
       const error = workbenchRequestError(requestText.trim())
-      if (error !== undefined) return { ok: false, code: 'refused', error }
+      if (error !== undefined) return finish({ ok: false, code: 'refused', error })
     }
     // Owner and Observer both claim the same generation before doing anything outside the book.
     if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
-        if (!this.decisions.reserveOwnerDecision(card, at, choice.option)) return this.staleDecision(card.id)
-      } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
+        if (!this.decisions.reserveOwnerDecision(card, at, choice.option)) return finish(this.staleDecision(card.id))
+      } catch { return finish({ ok: false, code: 'storage', error: 'owner decision could not be reserved' }) }
     }
     if (card.ticketId !== undefined) {
-      const target = card.observerBinding?.target
-      const ticket = this.store.tickets.get(card.ticketId)
-      let version: string | undefined
-      if (target?.kind === 'ticket-answer') {
-        if (target.ticketId === card.ticketId) version = target.questionVersion
-      } else if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
-        version = ticket.attention.id
-      }
-      const out = this.attachAnswer(card.ticketId, answer, version)
-      if (!out.ok) return out
+      const out = this.attachAnswer(card.ticketId, answer, liveVersion)
+      if (!out.ok) return finish(out)
       this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
-      return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
+      return finish({ ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId })
     }
     const filed = this.request(requestText)
-    if (!filed.ok) return { ok: false, code: 'refused', error: filed.error }
+    if (!filed.ok) return finish({ ok: false, code: 'refused', error: filed.error })
     this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
-    return { ok: true, trigger_id: filed.triggerId, thread: filed.thread }
+    return finish({ ok: true, trigger_id: filed.triggerId, thread: filed.thread })
+    } catch (error) {
+      preparedFiles?.rollback()
+      throw error
+    }
   }
 
   /**
    * #929 / #951 S1b: the owner withdraws a waiting decision card with an explicit reason.
-   * Transitions the card to `withdrawn` (never granting tools/outbound/peer-channel permissions) and clears open ticket attention.
+   * Transitions the card to `withdrawn` (never granting tools/outbound/peer-channel permissions), atomically clears
+   * same-generation ticket attention and writes a deterministic owner withdrawal note for delivery to the ticket holder,
+   * never reports success when either ticket or decision persistence fails, and supports idempotent retry recovery.
    */
-  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown): Record<string, unknown> {
+  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
     const why = typeof reason === 'string' ? reason.trim() : ''
     if (why === '' || why.length > DECISION_WITHDRAW_REASON_MAX) {
       return { ok: false, code: 'reason', error: `reason is required, at most ${String(DECISION_WITHDRAW_REASON_MAX)} characters` }
+    }
+    const version = this.questionVersionOfCard(card)
+    if (expectedQuestionVersion !== undefined && expectedQuestionVersion !== version) {
+      return { ok: false, code: 'stale', error: 'question generation changed; re-read the card before withdrawing' }
     }
     const at = this.now()
     const { title: _title, ...stored } = card
@@ -2895,37 +2977,70 @@ export class SuperagentHost {
       } catch { return { ok: false, code: 'storage', error: 'owner decision could not be reserved' } }
     }
     if (card.source === 'outbound') {
-      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      try {
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      } catch {
+        return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
+      }
       void this.outbound.decided(card.id, false, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: withdrawn outbound %s cleanup failed: %s', card.id, String(error)))
       return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
     }
     if (card.ticketId !== undefined) {
-      const target = card.observerBinding?.target
       const ticket = this.store.tickets.get(card.ticketId)
-      let version: string | undefined
-      if (target?.kind === 'ticket-answer') {
-        if (target.ticketId === card.ticketId) version = target.questionVersion
-      } else if (card.autoApproved === undefined && ticket?.attention !== undefined && ticketCardId(ticket.id, ticket.attention.question) === card.id) {
-        version = ticket.attention.id
-      }
+      const noticeTag = `[属主撤卡 ${card.id}${version !== undefined ? `@${version}` : ''}]`
+      const noticeId = `withdraw-notice:${card.id}:${version ?? 'card'}`
+      const noticeText = `${noticeTag} 已撤回问题卡 ${card.id}（原因：${why}）`
       let cleared = false
+      let deliverTarget: { readonly ticketId: string; readonly assignmentId: string } | undefined
       if (ticket !== undefined && ticket.ended === undefined) {
         try {
           this.store.atomic(() => {
             const live = this.store.tickets.get(card.ticketId!)
-            if (version !== undefined && live !== undefined) cleared = this.consumeAnsweredQuestion(live, version)
+            if (live === undefined || live.ended !== undefined) return
+            const sameQuestion = version !== undefined && live.attention?.id === version
+            const alreadyNoted = live.inputs.some(input => input.id === noticeId || (input.kind === 'note' && input.text.startsWith(noticeTag)))
+            if (sameQuestion) cleared = this.consumeAnsweredQuestion(live, version!)
+            if (!alreadyNoted && (sameQuestion || (version === undefined && live.attention === undefined))) {
+              // Add owner-authored withdrawal note directly to inputs AND undelivered so blocked/parked holders actually
+              // receive it via executor.deliver (upstream engine.note holds automatic notes while waitsForPerson is true).
+              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, 'owner'))
+              live.undelivered.push(noticeId)
+              live.updatedAt = at
+              this.store.tickets.save(live)
+              const running = live.assignments.find(a => a.state === 'running')
+              if (running !== undefined) deliverTarget = { ticketId: live.id, assignmentId: running.id }
+            }
           })
-          this.noteAs(card.ticketId, `[属主撤卡] 已撤回问题卡 ${card.id}（原因：${why}）`, 'owner')
         } catch (error) {
-          this.d.logger.warn('superagent: withdrawn ticket card %s note failed: %s', card.id, String(error))
+          this.d.logger.warn('superagent: withdrawn ticket card %s ticket update failed: %s', card.id, String(error))
+          return { ok: false, code: 'storage', error: 'ticket withdrawal state could not be saved; retry to complete' }
         }
+      }
+      const deliverNotice = (): void => {
+        if (deliverTarget === undefined) return
+        const fresh = this.store.tickets.get(deliverTarget.ticketId)
+        const assignment = fresh?.assignments.find(a => a.id === deliverTarget!.assignmentId && a.state === 'running')
+        if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
+      }
+      try {
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      } catch (error) {
+        this.d.logger.warn('superagent: withdrawn ticket card %s decision save failed: %s', card.id, String(error))
+        deliverNotice()
         if (cleared) this.questionTick()
         this.pass()
+        return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
       }
-      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      deliverNotice()
+      if (cleared) this.questionTick()
+      this.pass()
       return { ok: true, id: card.id, state: 'withdrawn', ticket_id: card.ticketId, reason: why, at }
     }
-    this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+    try {
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+    } catch {
+      return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
+    }
     return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
   }
 
@@ -4154,7 +4269,7 @@ export class SuperagentHost {
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
    */
-  answer(ticketId: string, text: string, option?: string, files?: unknown): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
     const body = text.trim()
     const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
@@ -4163,24 +4278,68 @@ export class SuperagentHost {
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'no open ticket has that id' }
     if (ticket.attention === undefined) {
       if (option !== undefined && option !== '') return { ok: false, code: 'no-question', error: 'that ticket has no open question, so there is no option to answer; send the text alone to leave the holder a note' }
+      if (hasFiles) return { ok: false, code: 'no-question', error: 'that ticket has no open question to attach files to; attachments are not accepted on a plain note' }
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
       try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
       return { ok: true, noted: true, ticketId }
     }
-    const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
-    if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
+    const cardId = ticketCardId(ticket.id, ticket.attention.question)
+    if (expectedQuestionVersion !== undefined && ticket.attention.id !== expectedQuestionVersion) {
+      this.discardPendingFiles(cardId, files, expectedQuestionVersion)
+      return { ok: false, code: 'stale', error: 'ticket question changed; re-read before answering' }
+    }
+    const card = this.decisions.get(cardId)
+    if (card?.ownerDecisionAttempt !== undefined) {
+      this.discardPendingFiles(card.id, files, expectedQuestionVersion ?? ticket.attention.id)
+      return this.staleDecision(card.id)
+    }
     const target = card?.observerBinding?.target
     const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined && card.withdrawn === undefined
       && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
     if (option !== undefined && option !== '') {
-      if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
-      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files), card: open.id }
+      if (open === undefined) {
+        this.discardPendingFiles(cardId, files, expectedQuestionVersion ?? ticket.attention.id)
+        return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
+      }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files, false, expectedQuestionVersion), card: open.id }
     }
     // #888 D3: a question with an option that needs input is answered on the decision page or with explicit option + inputs.
-    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> [--note <说明>] [--file <路径>]（或 user answer … --option）作答，也可到决策页作答` }
-    return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body, files)
+    if (open !== undefined && needsInput(open)) {
+      this.discardPendingFiles(open.id, files, expectedQuestionVersion ?? ticket.attention.id)
+      return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> [--note <说明>] [--file <路径>]（或 user answer … --option）作答，也可到决策页作答` }
+    }
+    if (open !== undefined) return this.decideCard(open.id, open, 'choose', undefined, body, files, false, expectedQuestionVersion)
+    // Open plain question without a structured card: never silently drop attachments — validate & promote grants first.
+    if (!hasFiles) return this.attachAnswer(ticketId, body, ticket.attention.id)
+    const parsed = decisionFiles(files)
+    if (!parsed.ok) return parsed
+    let preparedFiles: { readonly commit: () => void; readonly rollback: () => void } | undefined
+    if (this.d.prepareDecisionFiles !== undefined) {
+      const prepared = this.d.prepareDecisionFiles({
+        files: parsed.files,
+        teamId: this.d.decisionTeamId ?? '',
+        cardId,
+        questionVersion: ticket.attention.id,
+        canvas: this.settingsValue.canvas ?? '',
+      })
+      if (!prepared.ok) {
+        this.discardPendingFiles(cardId, files, ticket.attention.id)
+        return { ok: false, code: prepared.code, error: prepared.error }
+      }
+      preparedFiles = prepared
+    }
+    const fullBody = [...(body !== '' ? [body] : []), ...parsed.files.map(f => f.ref)].join('\n')
+    try {
+      const out = this.attachAnswer(ticketId, fullBody, ticket.attention.id)
+      if (out.ok) preparedFiles?.commit()
+      else preparedFiles?.rollback()
+      return out
+    } catch (error) {
+      preparedFiles?.rollback()
+      throw error
+    }
   }
 
   /**

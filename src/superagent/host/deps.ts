@@ -154,6 +154,24 @@ export interface SuperagentHostDeps {
   }
   /** #888 D3: whether a staged file is still on the file channel (an input that is a file must be). */
   readonly blobExists?: (sha256: string) => boolean
+  /**
+   * #929 / #951 S1b: verify each attached file ref is validly granted to this team's canvas (or pending-staged for this
+   * exact team/card/questionVersion) and atomically lease-promote pending grants with a rollback handle.
+   */
+  readonly prepareDecisionFiles?: (args: {
+    readonly files: readonly { readonly ref: string; readonly name: string; readonly sha256: string; readonly size: number }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+    readonly canvas: string
+  }) => { readonly ok: true; readonly commit: () => void; readonly rollback: () => void } | { readonly ok: false; readonly code: string; readonly error: string }
+  /** #929 / #951 S1b: revoke un-committed pending decision attachment grants when a submission is rejected or stale. */
+  readonly discardPendingDecisionFiles?: (args: {
+    readonly files: readonly { readonly sha256: string }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+  }) => void
   /** #881 v2: the host's disclosure policy for outbound result bodies; absent means deny all. */
   readonly disclosure?: import('./outbound-disclosure.ts').DisclosurePolicy
   /** #881 v2: mark a session restricted before a body reaches it; true only when the mark is on disk. */

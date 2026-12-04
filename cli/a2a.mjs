@@ -1164,23 +1164,30 @@ async function cmdUser() {
     printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', { teamId: team ?? '', id, score, reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }), out => console.log(out.ok ? '[user] delivery scored ' + id : '[user] score refused: ' + String(out.error ?? out.code)))
     return
   }
-async function stageUserDecisionFiles(base, address, filePaths, fileRefs) {
+async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   if (filePaths.length + fileRefs.length > 16) die('[user] at most 16 files per decision')
   const refs = []
   if (filePaths.length > 0) {
-    if (typeof address !== 'string' || address === '') die('[user] card has no team canvas address for staging files; pass --file-ref instead')
+    if (typeof target?.cardId !== 'string' || target.cardId === '') die('[user] no waiting decision card to bind --file staging; pass --file-ref instead')
     const origin = new URL(base).origin
     for (const p of filePaths) {
       let st
       try { st = statSync(p) } catch { die(`[user] cannot read file ${p}`) }
       if (!st.isFile()) die(`[user] ${p} is not a file`)
       if (st.size > FILE_MAX) die(`[user] ${p} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}`)
-      const res = await homeFetch(`${base}/__dsh_a2a/blob?to=${encodeURIComponent(address)}&name=${encodeURIComponent(basename(p))}`, {
+      const params = new URLSearchParams({
+        teamId: typeof target.teamId === 'string' ? target.teamId : '',
+        id: target.cardId,
+        name: basename(p),
+        ...(typeof target.ticketId === 'string' && target.ticketId !== '' ? { ticketId: target.ticketId } : {}),
+        ...(typeof target.questionVersion === 'string' && target.questionVersion !== '' ? { questionVersion: target.questionVersion } : {}),
+      })
+      const res = await homeFetch(`${base}/__dsh_a2a/superagent/decisions/file?${params.toString()}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream', ...userHeaders(base) },
         body: readFileSync(p),
       })
-      if (res.status === 401 || res.status === 403) die(keyHint(res.status))
+      if (res.status === 401) die(keyHint(res.status))
       const out = await replyOf(res)
       if (out.ok !== true) die(`[user] staging ${p} failed: ${String(out.error ?? out.code ?? 'refused')}`)
       refs.push(typeof out.ref === 'string' && out.ref !== '' ? out.ref : fileRef({ sha256: out.sha256, size: out.size, name: out.name, from: origin }))
@@ -1191,15 +1198,17 @@ async function stageUserDecisionFiles(base, address, filePaths, fileRefs) {
 }
 
   if (sub === 'decisions') { printOut(await userCall('GET', '/__dsh_a2a/superagent/decisions'), out => { for (const c of out.decisions ?? []) { const inputs = c.inputs && typeof c.inputs === 'object' ? c.inputs : {}; console.log(`${String(c.id)}  ${String(c.level)}  [${String(c.team ?? '')}] ${String(c.question)}${(c.options ?? []).map((o, i) => { const req = Object.prototype.hasOwnProperty.call(inputs, o) ? inputs[o] : undefined; return `\n    ${i + 1}) ${String(o)}${req !== undefined ? `  [requires ${String(req.kind)}: ${String(req.prompt)}]` : ''}` }).join('')}\n    recommended: ${c.recommendedId !== undefined ? `${String(c.recommendedId).slice(1)}) ` : ''}${String(c.recommended ?? '')}`) } }); return }
+  const matchCard = (cards, id, teamFilter) => cards.find(c => c.id === id && (teamFilter === undefined || (c.teamId ?? '') === teamFilter))
   if (sub === 'withdraw') {
     const [id] = words
     const reason = (flag('--reason') ?? flag('--note') ?? '').trim()
     if (id === undefined || reason === '') usage('usage: a2a user withdraw <card id> --reason TEXT [--team ID]')
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-    const card = cards.find(c => c.id === id)
+    const card = matchCard(cards, id, team)
     if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}`)
-    const targetTeamId = card !== undefined ? card.teamId : team
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
+    const targetTeamId = card !== undefined ? (card.teamId ?? '') : team
+    const qv = typeof card?.questionVersion === 'string' ? card.questionVersion : undefined
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason, ...(qv !== undefined ? { questionVersion: qv } : {}) }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
     return
   }
   if (sub === 'decide') {
@@ -1212,20 +1221,23 @@ async function stageUserDecisionFiles(base, address, filePaths, fileRefs) {
         usage('usage: a2a user decide <card id> --withdraw --reason TEXT [--team ID]')
       }
       const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-      const card = cards.find(c => c.id === id)
+      const card = matchCard(cards, id, team)
       if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}`)
-      const targetTeamId = card !== undefined ? card.teamId : team
-      printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
+      const targetTeamId = card !== undefined ? (card.teamId ?? '') : team
+      const qv = typeof card?.questionVersion === 'string' ? card.questionVersion : undefined
+      printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason, ...(qv !== undefined ? { questionVersion: qv } : {}) }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
       return
     }
     if (id === undefined || (!has('--approve') && flag('--option') === undefined && flag('--note') === undefined && filePaths.length === 0 && fileRefs.length === 0)) {
       usage('usage: a2a user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT)')
     }
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-    const card = cards.find(c => c.id === id)
-    if (card === undefined) die(`[user] no waiting decision ${id}`)
-    const refs = await stageUserDecisionFiles(homeKey(), card.address, filePaths, fileRefs)
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: card.teamId, id, how: has('--approve') ? 'approve' : 'choose', ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
+    const card = matchCard(cards, id, team)
+    if (card === undefined) die(`[user] no waiting decision ${id}${team !== undefined ? ` on team ${team || 'primary'}` : ''}`)
+    const targetTeamId = card.teamId ?? ''
+    const qv = typeof card.questionVersion === 'string' ? card.questionVersion : undefined
+    const refs = await stageUserDecisionFiles(homeKey(), { teamId: targetTeamId, cardId: card.id, ticketId: card.ticketId, questionVersion: qv }, filePaths, fileRefs)
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
@@ -1245,13 +1257,16 @@ async function stageUserDecisionFiles(base, address, filePaths, fileRefs) {
       usage('usage: a2a user answer --team ID <ticket id> [<text…>] [--option TEXT|o2|2] [--file PATH] [--file-ref REF] (an option answers a question that is a card; text alone leaves a ticket with no question a note)')
     }
     let refs = [...fileRefs]
+    let questionVersion
     if (filePaths.length > 0) {
       const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-      const card = cards.find(c => c.ticketId === ticket && (team === '' ? (c.teamId ?? '') === '' : c.teamId === team)) ?? cards.find(c => c.ticketId === ticket)
-      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for staging --file`)
-      refs = await stageUserDecisionFiles(homeKey(), card.address, filePaths, fileRefs)
+      // Strictly bind to the requested team: never fall back to a card from another team.
+      const card = cards.find(c => c.ticketId === ticket && (c.teamId ?? '') === team)
+      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to stage --file`)
+      questionVersion = typeof card.questionVersion === 'string' ? card.questionVersion : undefined
+      refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
     }
-    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'answer', teamId: team, ticket_id: ticket, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.

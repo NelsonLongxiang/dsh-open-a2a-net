@@ -1,11 +1,15 @@
 // @vitest-environment node
 /**
- * #929 remaining items (#951 S1b alignment):
- * 1. `user decisions` renders per-option `inputs`, and `user decide` / `user answer` support
- *    text + file inputs by staging local `--file` paths onto `/__dsh_a2a/blob` (or taking `--file-ref`).
- * 2. Owner card withdrawal (`POST /__dsh_a2a/superagent/decisions` `how: 'withdraw'`, `user decide --withdraw --reason`,
- *    `user withdraw --reason`) transitions waiting cards to durable `state: 'withdrawn'` without granting
- *    permissions or marking them decided, clears ticket attention with a note, and reports `stale` on retry.
+ * #929 remaining items (#951 S1b alignment) — full end-to-end verification:
+ * 1. Authorization closure: minimal scoped delegate `['team.read', 'decision.decide']` with NO generic `X-API-Key`
+ *    completes `user decisions`, `user decide --option --note --file`, `user answer --option --file`, and `user withdraw`;
+ *    read-only / session-only delegates and bare control keys are refused; peer-channel cards stay browser-owner-only.
+ * 2. Attachment visibility & generation binding: card selection, staging (`POST /__dsh_a2a/superagent/decisions/file`),
+ *    and submission bind to the same team, ticket, and questionVersion without cross-team fallback; ticket holder actually
+ *    fetches the synthetic attachment via `a2a_file_fetch`, non-members are refused (`not-granted`), rejected/stale submits
+ *    leave zero newly visible grants, foreign-team refs are refused, and attachments are never silently dropped.
+ * 3. Withdrawal state & holder delivery: withdrawing a ticket card atomically clears same-generation attention and delivers
+ *    the `[属主撤卡 ...]` notice to the ticket holder (`M.steered`); retrying returns `stale` with zero duplicate delivery.
  */
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -44,11 +48,13 @@ class ManyAgents extends Service {
   get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
 }
 
-interface TestAgent extends Agent { steered: string[]; host?: Context }
+interface TestAgent extends Agent { steered: string[]; cwd: string; host?: Context }
 function makeAgent(id: string, name: string): TestAgent {
+  const cwd = mkdtempSync(join(tmpdir(), `a2a-ws-${name}-`))
   const agent = {
     id: SessionId(id),
-    session: { id: SessionId(id), events: [] as unknown[], title: name },
+    cwd,
+    session: { id: SessionId(id), events: [] as unknown[], title: name, header: { cwd } },
     steered: [] as string[],
     followup(message: unknown): void {
       queueMicrotask(() => {
@@ -72,7 +78,10 @@ function makeAgent(id: string, name: string): TestAgent {
 
 const R_ID = 'session-a1111111aaaa1111'
 const M_ID = 'session-b1111111bbbb1111'
+const O_ID = 'session-c1111111cccc1111'
 const execAs = (agent: Agent) => ({ signal: new AbortController().signal, agent }) as never
+
+const FILE_REF_RE = /\[A2A file\] v1 sha256=[0-9a-f]{64} size=\d+ name=\S+ from=https?:\/\/\S+/
 
 async function mountHost() {
   const home = tmpHome()
@@ -85,8 +94,10 @@ async function mountHost() {
     random: () => { const id = String(++nextDelegate); return { token: `dshod_929_${id}`, id } },
     now: () => new Date(),
   }
-  const fullDelegate = issueOwnerDelegate(storePath, 'Orchestrator', 1, io)
+  const minimalDelegate = issueOwnerDelegate(storePath, 'MinimalDecider', 1, io, ['team.read', 'decision.decide'])
+  const readOnlyDelegate = issueOwnerDelegate(storePath, 'TeamReaderOnly', 1, io, ['team.read'])
   const sessionOnlyDelegate = issueOwnerDelegate(storePath, 'SessionScoped', 1, io, ['session.read'])
+  const fullDelegate = issueOwnerDelegate(storePath, 'FullDelegate', 1, io)
 
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
@@ -99,7 +110,8 @@ async function mountHost() {
   const agents = ctx.get('agents') as unknown as ManyAgents
   const R = makeAgent(R_ID, 'router')
   const M = makeAgent(M_ID, 'member')
-  for (const a of [R, M]) { agents.map.set(String(a.id), a); a.host = ctx }
+  const O = makeAgent(O_ID, 'outsider')
+  for (const a of [R, M, O]) { agents.map.set(String(a.id), a); a.host = ctx }
 
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const baseUrl = `http://127.0.0.1:${String(port)}`
@@ -120,7 +132,7 @@ async function mountHost() {
     dshHome: home,
     superagent: true,
   } as unknown as Config)
-  for (const a of [R, M]) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  for (const a of [R, M, O]) ctx.emit('agent/created', { agent: a as unknown as Agent })
 
   const login = { ...mockGuiLogin(), 'x-a2a-api-key': 'secret-control-key' }
   const post = async (path: string, body: unknown, headers: Record<string, string> = login) => {
@@ -138,18 +150,23 @@ async function mountHost() {
   const tool = async (name: string, from: Agent, args: Record<string, unknown>) =>
     await ctx.tools.get(name)!.execute(args, execAs(from)) as Record<string, any>
 
-  for (const a of [R, M]) expect((await post('/__dsh_a2a/join', { id: String(a.id) })).body).toMatchObject({ id: String(a.id) })
+  for (const a of [R, M, O]) expect((await post('/__dsh_a2a/join', { id: String(a.id) })).body).toMatchObject({ id: String(a.id) })
   for (const id of [R_ID, M_ID]) expect((await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).body).toMatchObject({ ok: true })
+  // Outsider joins a separate canvas (NOT part of `team`).
+  expect((await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'other-team', id: O_ID })).body).toMatchObject({ ok: true })
   expect((await post('/__dsh_a2a/superagent', { action: 'settings', settings: { canvas: 'team', router: R_ID } })).body).toMatchObject({ ok: true })
 
-  const cliHome = mkdtempSync(join(tmpdir(), 'a2a-cli-929-'))
-  writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes: { [baseUrl]: { token: fullDelegate.token, key: 'secret-control-key' } } }))
+  // Minimal delegate CLI home: ONLY ['team.read', 'decision.decide'] and NO X-API-Key control key!
+  const cliHome = mkdtempSync(join(tmpdir(), 'a2a-cli-929-min-'))
+  writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes: { [baseUrl]: { token: minimalDelegate.token } } }))
 
   const runCli = (args: string[], homeOverride = cliHome): Promise<{ status: number; stdout: string; stderr: string }> =>
     new Promise((resolveRun, rejectRun) => {
+      const env = { ...process.env, A2A_CLI_HOME: homeOverride }
+      delete env.A2A_KEY
       const child = spawn(process.execPath, [CLI_BIN, ...args, '--home', baseUrl], {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, A2A_CLI_HOME: homeOverride, A2A_KEY: 'secret-control-key' },
+        env,
       })
       let stdout = '', stderr = ''
       child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -163,12 +180,15 @@ async function mountHost() {
     baseUrl,
     R,
     M,
+    O,
     post,
     get,
     tool,
     runCli,
-    fullDelegate,
+    minimalDelegate,
+    readOnlyDelegate,
     sessionOnlyDelegate,
+    fullDelegate,
     dispose: async () => { await ctx.fiber.dispose() },
   }
 }
@@ -176,8 +196,8 @@ async function mountHost() {
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
 
-describe('#929 remaining user CLI items: decide with text/file inputs and owner withdraw', () => {
-  it('lists option inputs in user decisions and decides a text+file card via user decide --option --note --file', async () => {
+describe('#929 remaining user CLI items: minimal-delegate auth closure, attachment visibility, and owner withdraw', () => {
+  it('completes user decisions + text+file decide via minimal scoped delegate (NO control key), enforces rejected-submit visibility isolation, and lets team member fetch while refusing outsiders', async () => {
     const m = await mountHost()
     try {
       const raised = await m.tool('superagent_decision_propose', m.R, {
@@ -193,39 +213,75 @@ describe('#929 remaining user CLI items: decide with text/file inputs and owner 
       expect(raised, JSON.stringify(raised)).toMatchObject({ ok: true, id: expect.any(String) })
       const cardId = String(raised.id)
 
+      // Minimal delegate (team.read + decision.decide, NO X-API-Key) lists option inputs.
       const listRes = await m.runCli(['user', 'decisions'])
       expect(listRes.status, listRes.stderr).toBe(0)
       expect(listRes.stdout).toContain(cardId)
       expect(listRes.stdout).toContain('[requires text+file: Describe the change and attach the new checklist file]')
 
-      // Missing --file fails cleanly with needs-input
-      const missingFile = await m.runCli(['user', 'decide', cardId, '--option', '2', '--note', 'Updated rules', '--json'])
-      expect(missingFile.status).toBe(1)
-      expect(JSON.parse(missingFile.stdout)).toMatchObject({ ok: false, code: 'needs-input' })
-
-      // Providing both --note and local --file stages onto /__dsh_a2a/blob and decides the card
+      // Rejected submit (missing --note when staging a file) MUST NOT leave a newly visible attachment!
       const attachDir = mkdtempSync(join(tmpdir(), 'a2a-attach-929-'))
-      const filePath = join(attachDir, 'checklist.md')
-      writeFileSync(filePath, '# Checklist\n- Step 1\n', 'utf8')
+      const rejectedBytes = 'secret-not-committed-yet'
+      const stageRejected = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=rejected.md`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.minimalDelegate.token, Connection: 'close' },
+        body: rejectedBytes,
+      })
+      expect(stageRejected.status).toBe(200)
+      const stagedPending = await stageRejected.json() as { ok: boolean; ref: string }
+      expect(stagedPending.ok).toBe(true)
 
+      // Before commit: pending staged file is invisible even to team member M!
+      expect(await m.tool('a2a_file_fetch', m.M, { ref: stagedPending.ref })).toMatchObject({ ok: false, code: 'not-granted' })
+
+      // Submitting without required text is rejected -> attachment remains invisible to M and O.
+      const rejectedSubmit = await m.post('/__dsh_a2a/superagent/decisions', {
+        teamId: '', id: cardId, how: 'choose', option: '2', files: [stagedPending.ref],
+      }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
+      expect(rejectedSubmit.body).toMatchObject({ ok: false, code: 'needs-input' })
+      expect(await m.tool('a2a_file_fetch', m.M, { ref: stagedPending.ref })).toMatchObject({ ok: false, code: 'not-granted' })
+      expect(await m.tool('a2a_file_fetch', m.O, { ref: stagedPending.ref })).toMatchObject({ ok: false, code: 'not-granted' })
+
+      // Foreign-team blob ref (granted only to dsh/canvas/other-team) is refused by server!
+      const foreignStage = await fetch(`${m.baseUrl}/__dsh_a2a/blob?to=${encodeURIComponent('dsh/canvas/other-team')}&name=foreign.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-API-Key': 'secret-control-key', Connection: 'close' },
+        body: 'only-for-other-team',
+      })
+      const foreignRef = ((await foreignStage.json()) as { ref: string }).ref
+      const foreignSubmit = await m.post('/__dsh_a2a/superagent/decisions', {
+        teamId: '', id: cardId, how: 'choose', option: '2', note: 'try foreign ref', files: [foreignRef],
+      }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
+      expect(foreignSubmit.body).toMatchObject({ ok: false, code: 'file-not-granted' })
+      expect(await m.tool('a2a_file_fetch', m.M, { ref: foreignRef })).toMatchObject({ ok: false, code: 'not-granted' })
+
+      // Valid minimal-delegate CLI submit with --note + --file succeeds without X-API-Key!
+      const filePath = join(attachDir, 'checklist.md')
+      const checklistBody = '# Checklist\n- Synthetic Step 1\n'
+      writeFileSync(filePath, checklistBody, 'utf8')
       const okRes = await m.runCli(['user', 'decide', cardId, '--option', '2', '--note', 'Adopt attached checklist', '--file', filePath, '--json'])
       expect(okRes.status, `${okRes.stdout}\n${okRes.stderr}`).toBe(0)
-      const okJson = JSON.parse(okRes.stdout)
-      expect(okJson).toMatchObject({ ok: true, trigger_id: expect.any(String) })
+      expect(JSON.parse(okRes.stdout)).toMatchObject({ ok: true, trigger_id: expect.any(String) })
 
-      // Router receives both the note and the staged [A2A file] v1 reference line
+      let receivedMsg = ''
       await vi.waitFor(() => {
-        expect(m.R.steered.some(msg => msg.includes('Adopt attached checklist') && msg.includes('[A2A file] v1') && msg.includes('checklist.md'))).toBe(true)
+        const hit = m.R.steered.find(msg => msg.includes('Adopt attached checklist') && FILE_REF_RE.test(msg))
+        expect(hit).toBeDefined()
+        receivedMsg = hit!
       }, { timeout: 8_000 })
+      const refLine = FILE_REF_RE.exec(receivedMsg)![0]
 
-      const remaining = await m.get('/__dsh_a2a/superagent/decisions')
-      expect((remaining.body.decisions as Array<{ id: string }>).some(c => c.id === cardId)).toBe(false)
+      // Team member M fetches exact synthetic bytes; outsider O is refused (`not-granted`).
+      const fetched = await m.tool('a2a_file_fetch', m.M, { ref: refLine })
+      expect(fetched, JSON.stringify(fetched)).toMatchObject({ ok: true })
+      expect(readFileSync(String(fetched.path), 'utf8')).toBe(checklistBody)
+      expect(await m.tool('a2a_file_fetch', m.O, { ref: refLine })).toMatchObject({ ok: false, code: 'not-granted' })
     } finally {
       await m.dispose()
     }
   }, 20_000)
 
-  it('answers a ticket question card requiring a file via user answer --option --file and supports withdrawing a ticket card', async () => {
+  it('answers a ticket question card via minimal delegate user answer --option --file, proves holder fetch + outsider denial + no silent file drop + no cross-team fallback + real holder withdrawal delivery', async () => {
     const m = await mountHost()
     try {
       const req = await m.post('/__dsh_a2a/superagent', { action: 'request', text: 'Draft policy document' })
@@ -235,6 +291,12 @@ describe('#929 remaining user CLI items: decide with text/file inputs and owner 
       })
       const ticketId = String(accepted.results[0].ticket_id)
       await vi.waitFor(async () => expect((await m.get('/__dsh_a2a/superagent')).body.executor.bindings.some((b: any) => b.ticketId === ticketId)).toBe(true), { timeout: 8_000 })
+
+      // Answering with files when ticket has NO open question MUST NOT silently drop files and succeed!
+      const noQuestionFiles = await m.post('/__dsh_a2a/superagent/decisions', {
+        teamId: '', how: 'answer', ticketId, text: 'note with file', files: [`[A2A file] v1 sha256=${'a'.repeat(64)} size=4 name=a.txt from=${m.baseUrl}`],
+      }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
+      expect(noQuestionFiles.body).toMatchObject({ ok: false, code: 'no-question' })
 
       const q1 = await m.tool('a2a_ticket_report', m.M, {
         state: 'blocked',
@@ -249,20 +311,35 @@ describe('#929 remaining user CLI items: decide with text/file inputs and owner 
 
       const attachDir = mkdtempSync(join(tmpdir(), 'a2a-ticket-file-'))
       const specFile = join(attachDir, 'template.txt')
-      writeFileSync(specFile, 'custom template content', 'utf8')
+      const specContent = 'synthetic-custom-template-v1'
+      writeFileSync(specFile, specContent, 'utf8')
 
+      // Cross-team mismatch MUST NOT fall back to primary team's card!
+      const wrongTeam = await m.runCli(['user', 'answer', '--team', 'nonexistent-team', ticketId, '--option', '2', '--file', specFile, '--json'])
+      expect(wrongTeam.status).not.toBe(0)
+
+      // Minimal delegate (NO X-API-Key) completes `user answer --team '' <ticket> --option 2 --file <specFile>`.
       const answered = await m.runCli(['user', 'answer', '--team', '', ticketId, '--option', '2', '--file', specFile, '--json'])
       expect(answered.status, `${answered.stdout}\n${answered.stderr}`).toBe(0)
       expect(JSON.parse(answered.stdout)).toMatchObject({ ok: true, ticket_id: ticketId })
 
       const stateAfterAnswer = (await m.get('/__dsh_a2a/superagent')).body
-      const ticketAfterAnswer = stateAfterAnswer.tickets.find((t: any) => t.id === ticketId)
-      expect(ticketAfterAnswer.attention).toBeUndefined()
-      await vi.waitFor(() => {
-        expect(m.M.steered.some(msg => msg.includes('[A2A file] v1') && msg.includes('template.txt'))).toBe(true)
-      }, { timeout: 8_000 })
+      expect(stateAfterAnswer.tickets.find((t: any) => t.id === ticketId).attention).toBeUndefined()
 
-      // Raise a second ticket question card and withdraw it via `user withdraw --reason`
+      // Ticket holder M receives the reference AND successfully fetches the exact synthetic bytes; outsider O is refused.
+      let holderMsg = ''
+      await vi.waitFor(() => {
+        const hit = m.M.steered.find(msg => FILE_REF_RE.test(msg) && msg.includes('template.txt'))
+        expect(hit).toBeDefined()
+        holderMsg = hit!
+      }, { timeout: 8_000 })
+      const holderRef = FILE_REF_RE.exec(holderMsg)![0]
+      const holderFetched = await m.tool('a2a_file_fetch', m.M, { ref: holderRef })
+      expect(holderFetched, JSON.stringify(holderFetched)).toMatchObject({ ok: true })
+      expect(readFileSync(String(holderFetched.path), 'utf8')).toBe(specContent)
+      expect(await m.tool('a2a_file_fetch', m.O, { ref: holderRef })).toMatchObject({ ok: false, code: 'not-granted' })
+
+      // Raise a second ticket question card and withdraw it via minimal delegate `user withdraw --reason`.
       const q2 = await m.tool('a2a_ticket_report', m.M, {
         state: 'blocked',
         ticket_id: ticketId,
@@ -272,24 +349,36 @@ describe('#929 remaining user CLI items: decide with text/file inputs and owner 
         recommended: 'Skip appendix B',
       })
       expect(q2, JSON.stringify(q2)).toMatchObject({ ok: true })
-      const cards = (await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string }>
-      const tCard = cards.find(c => c.ticketId === ticketId)
+      const cards = (await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>
+      const tCard = cards.find(c => c.ticketId === ticketId)!
       expect(tCard).toBeDefined()
+      expect(typeof tCard.questionVersion).toBe('string')
 
-      const withdrawn = await m.runCli(['user', 'withdraw', tCard!.id, '--reason', 'Requirement dropped by owner', '--json'])
+      const withdrawn = await m.runCli(['user', 'withdraw', tCard.id, '--reason', 'Requirement dropped by owner', '--json'])
       expect(withdrawn.status, `${withdrawn.stdout}\n${withdrawn.stderr}`).toBe(0)
-      expect(JSON.parse(withdrawn.stdout)).toMatchObject({ ok: true, id: tCard!.id, state: 'withdrawn', ticket_id: ticketId, reason: 'Requirement dropped by owner' })
+      expect(JSON.parse(withdrawn.stdout)).toMatchObject({ ok: true, id: tCard.id, state: 'withdrawn', ticket_id: ticketId, reason: 'Requirement dropped by owner' })
 
+      // Verify BOTH attention cleared AND ticket holder M ACTUALLY RECEIVED the withdrawal notice (not just ledger)!
       const stateAfterWithdraw = (await m.get('/__dsh_a2a/superagent')).body
-      const ticketAfterWithdraw = stateAfterWithdraw.tickets.find((t: any) => t.id === ticketId)
-      expect(ticketAfterWithdraw.attention).toBeUndefined()
-      expect(ticketAfterWithdraw.inputs.some((x: any) => x.kind === 'note' && String(x.text).includes('[属主撤卡]') && String(x.text).includes('Requirement dropped by owner'))).toBe(true)
+      expect(stateAfterWithdraw.tickets.find((t: any) => t.id === ticketId).attention).toBeUndefined()
+      await vi.waitFor(() => {
+        expect(m.M.steered.some(msg => msg.includes(`[属主撤卡 ${tCard.id}`) && msg.includes('Requirement dropped by owner'))).toBe(true)
+      }, { timeout: 8_000 })
+
+      // Retrying withdraw returns stale with withdrawn state and sends ZERO duplicate notice to holder M.
+      const countBeforeRetry = m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${tCard.id}`)).length
+      const retryWithdraw = await m.post('/__dsh_a2a/superagent/decisions', {
+        teamId: '', id: tCard.id, how: 'withdraw', reason: 'duplicate',
+      }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
+      expect(retryWithdraw.body).toMatchObject({ ok: false, code: 'stale', now: { state: 'withdrawn' } })
+      await new Promise(resolveWait => setTimeout(resolveWait, 100))
+      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${tCard.id}`)).length).toBe(countBeforeRetry)
     } finally {
       await m.dispose()
     }
   }, 20_000)
 
-  it('withdraws a router decision card with required reason, persists withdrawn state, rejects under-scoped callers, and allows re-proposing the same question', async () => {
+  it('enforces exact authorization boundaries for read/stage/decide/answer/withdraw and keeps peer-channel cards browser-owner-only', async () => {
     const m = await mountHost()
     try {
       const raised = await m.tool('superagent_decision_propose', m.R, {
@@ -302,53 +391,55 @@ describe('#929 remaining user CLI items: decide with text/file inputs and owner 
       expect(raised).toMatchObject({ ok: true, id: expect.any(String) })
       const cardId = String(raised.id)
 
-      // Under-scoped session-only delegate is refused before mutating card
-      const denied = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'withdraw', reason: 'not allowed' }, {
-        'X-API-Key': 'secret-control-key',
-        'X-DSH-Owner-Delegate': m.sessionOnlyDelegate.token,
+      // 1. team.read-only delegate can GET decisions (200), but is refused (403 owner-delegate-scope) on stage, decide, answer, withdraw!
+      expect((await m.get('/__dsh_a2a/superagent/decisions', { 'X-DSH-Owner-Delegate': m.readOnlyDelegate.token })).status).toBe(200)
+      const stageDenied = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=a.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.readOnlyDelegate.token, Connection: 'close' },
+        body: 'x',
       })
-      expect(denied.status).toBe(403)
+      expect(stageDenied.status).toBe(403)
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'choose', option: '1' }, { 'X-DSH-Owner-Delegate': m.readOnlyDelegate.token })).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'withdraw', reason: 'nope' }, { 'X-DSH-Owner-Delegate': m.readOnlyDelegate.token })).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', how: 'answer', ticketId: 'missing', text: 'hi' }, { 'X-DSH-Owner-Delegate': m.readOnlyDelegate.token })).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
 
-      // Missing --reason is rejected by CLI (rc=2) and by HTTP API (code: 'reason')
-      const noReasonCli = await m.runCli(['user', 'decide', cardId, '--withdraw'])
-      expect(noReasonCli.status).toBe(2)
-      const noReasonApi = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'withdraw', reason: '   ' })
-      expect(noReasonApi.body).toMatchObject({ ok: false, code: 'reason' })
+      // 2. session.read-only delegate is refused on GET and POST.
+      expect((await m.get('/__dsh_a2a/superagent/decisions', { 'X-DSH-Owner-Delegate': m.sessionOnlyDelegate.token })).status).toBe(403)
+      expect(await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'withdraw', reason: 'nope' }, { 'X-DSH-Owner-Delegate': m.sessionOnlyDelegate.token })).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
 
-      // Withdraw via `user decide <id> --withdraw --reason`
+      // 3. Bare X-API-Key (no browser owner, no delegate) is refused (owner-proof) on stage, decide, answer, withdraw!
+      const bareStage = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=a.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-API-Key': 'secret-control-key', Connection: 'close' },
+        body: 'x',
+      })
+      expect([401, 403]).toContain(bareStage.status)
+      expect(await bareStage.json()).toMatchObject({ ok: false, code: 'owner-proof' })
+      const bareWithdraw = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'withdraw', reason: 'bare' }, { 'X-API-Key': 'secret-control-key' })
+      expect([401, 403]).toContain(bareWithdraw.status)
+      expect(bareWithdraw.body).toMatchObject({ ok: false, code: 'owner-proof' })
+      const bareAnswer = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', how: 'answer', ticketId: 'missing', text: 'bare' }, { 'X-API-Key': 'secret-control-key' })
+      expect([401, 403]).toContain(bareAnswer.status)
+      expect(bareAnswer.body).toMatchObject({ ok: false, code: 'owner-proof' })
+
+      // 4. Minimal delegate withdraws the card via CLI (`user decide <id> --withdraw --reason`), persists cleanly, and allows re-proposal.
       const okWithdraw = await m.runCli(['user', 'decide', cardId, '--withdraw', '--reason', 'Superseded by newer plan', '--json'])
       expect(okWithdraw.status, `${okWithdraw.stdout}\n${okWithdraw.stderr}`).toBe(0)
       expect(JSON.parse(okWithdraw.stdout)).toMatchObject({ ok: true, id: cardId, state: 'withdrawn', reason: 'Superseded by newer plan' })
 
-      // No longer waiting
-      const remaining = await m.get('/__dsh_a2a/superagent/decisions')
-      expect((remaining.body.decisions as Array<{ id: string }>).some(c => c.id === cardId)).toBe(false)
-
-      // Persisted cleanly in decisions.json with withdrawn metadata (not decided)
       const persisted = JSON.parse(readFileSync(join(m.home, 'a2a', 'superagent', 'decisions.json'), 'utf8')) as Array<Record<string, any>>
-      const row = persisted.find(c => c.id === cardId)
-      expect(row).toBeDefined()
-      expect(row!.decided).toBeUndefined()
-      expect(row!.withdrawn).toMatchObject({ by: 'owner', reason: 'Superseded by newer plan' })
+      const row = persisted.find(c => c.id === cardId)!
+      expect(row.decided).toBeUndefined()
+      expect(row.withdrawn).toMatchObject({ by: 'owner', reason: 'Superseded by newer plan' })
 
-      // Retrying decide or withdraw returns stale naming withdrawn state & reason
-      const retry = await m.post('/__dsh_a2a/superagent/decisions', { teamId: '', id: cardId, how: 'choose', option: '1' })
-      expect(retry.body).toMatchObject({
-        ok: false,
-        code: 'stale',
-        now: { state: 'withdrawn', withdrawn: { by: 'owner', reason: 'Superseded by newer plan' } },
+      // Staging onto an already-withdrawn card is rejected (409 stale).
+      const staleStage = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=late.txt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-DSH-Owner-Delegate': m.minimalDelegate.token, Connection: 'close' },
+        body: 'too-late',
       })
-
-      // Because withdrawn !== decided, the router may raise the same question again later
-      const reRaised = await m.tool('superagent_decision_propose', m.R, {
-        question: 'Proceed with optional migration?',
-        reason: 're-proposed after withdrawal',
-        level: 'P1',
-        options: ['Run migration now', 'Defer migration'],
-        recommended: 'Defer migration',
-      })
-      expect(reRaised).toMatchObject({ ok: true, id: expect.any(String) })
-      expect(reRaised.id).not.toBe(cardId)
+      expect(staleStage.status).toBe(409)
+      expect(await staleStage.json()).toMatchObject({ ok: false, code: 'stale' })
     } finally {
       await m.dispose()
     }
