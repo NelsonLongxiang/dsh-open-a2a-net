@@ -331,7 +331,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               const ticket = fields.action === 'stop'
                 ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
-                : sa.engine.retryTicket(ticketId)
+                : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
             } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })

@@ -256,7 +256,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         return { ok: true, ticket: json(ticket), ...(queue !== undefined ? { queue: json(queue) } : {}) }
       }
       if (args.kind === 'tickets') {
-        const tickets = h.store.tickets.list().slice(0, 50).map(t => ({ id: t.id, title: t.title, ended: t.ended ?? null, stage: h.ticket(t.id)?.stage ?? null, origin: t.origin, queue: h.queueOf(t.id) ?? null }))
+        const tickets = h.store.tickets.recent(50).map(t => ({ id: t.id, title: t.title, ended: t.ended ?? null, stage: h.ticket(t.id)?.stage ?? null, origin: t.origin, queue: h.queueOf(t.id) ?? null }))
         return { ok: true, tickets: json(tickets) }
       }
       if (args.kind === 'decisions') return { ok: true, decisions: json(h.recentDecisions()) }
@@ -810,7 +810,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         return json({ id: t.id, title: t.title, scope: t.mandate?.scope ?? null, stage: t.ended !== undefined ? { stage: 'ended', outcome: t.ended.outcome } : h.ticket(t.id)?.stage ?? null,
           report: report === undefined ? null : { state: report.state, summary: report.summary, at: report.at }, question: t.attention?.question ?? null, updatedAt: t.updatedAt, queue: h.queueOf(t.id) ?? null })
       }
-      const mine = (): string[] => h.store.tickets.list().filter(t => t.ended === undefined && h.executor.memberOfTicket(t.id)?.member === me).map(t => t.id)
+      const mine = (): string[] => h.store.tickets.where(t => t.ended === undefined && h.executor.memberOfTicket(t.id)?.member === me).map(t => t.id)
       if (args.kind === 'mine') return { ok: true, tickets: mine().map(summary) }
       if (args.kind === 'ticket') {
         const id = String(args.ticket_id ?? '')
@@ -827,7 +827,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       // The observer has no assignment card to name the team's ygl-trees project: kind team carries it (#762 review).
       // The ygl block comes before the tickets: the host prunes long tool results keeping the head, and the 3084 pilot's
       // observer lost ygl.project behind 50 tickets.
-      if (args.kind === 'team') return { ok: true, ...(h.yglProject() !== undefined ? { ygl: json({ project: h.yglProject()!, ...(h.yglScope() !== undefined ? { scope: h.yglScope()! } : {}) }) } : {}), tickets: h.store.tickets.list().slice(0, 50).map(t => summary(t.id)) }
+      if (args.kind === 'team') return { ok: true, ...(h.yglProject() !== undefined ? { ygl: json({ project: h.yglProject()!, ...(h.yglScope() !== undefined ? { scope: h.yglScope()! } : {}) }) } : {}), tickets: h.store.tickets.recent(50).map(t => summary(t.id)) }
       if (args.kind === 'decisions') return { ok: true, decisions: json(h.recentDecisions()) }
       // R7a (workbench-market 18 §七 3): the host's health list, which the observer sees first.
       if (args.kind === 'health') return { ok: true, health: json(h.health()) }

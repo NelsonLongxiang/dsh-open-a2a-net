@@ -43,28 +43,37 @@ export function searchTeam(store: JsonRepositories, query: string): Record<strin
     if (results.length >= 30 || results.some(row => row.kind === kind && row.id === id)) return
     results.push({ kind, id, title, ...(at !== undefined ? { at } : {}), ...extra })
   }
-  for (const ticket of store.tickets.list()) {
+  const matchedTickets = store.tickets.where((ticket) => {
     const thread = ticket.channels[0]?.thread
     const numbered = hash !== undefined && ticket.id.endsWith(hash)
-    if (!numbered && !has(ticket.id, ticket.title, ticket.mandate?.scope, ticket.attention?.question, thread)) continue
+    return numbered || has(ticket.id, ticket.title, ticket.mandate?.scope, ticket.attention?.question, thread)
+  }, 30)
+  for (const ticket of matchedTickets) {
+    const thread = ticket.channels[0]?.thread
     push('ticket', ticket.id, ticket.title, ticket.updatedAt, { stage: ticket.ended !== undefined ? 'ended' : ticketStage(ticket).stage, thread })
   }
-  for (const thread of store.threads.list()) {
-    const texts = [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
-      .map(id => store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
-    const hit = texts.find(t => has(t.id, t.text))
-    if (hit === undefined && !has(thread.key, thread.ref.id)) continue
-    const text = hit?.text ?? store.triggers.get(thread.pending[0] ?? '')?.text ?? ''
-    push('request', thread.ref.id, clip(text, 120), thread.lastAt ?? thread.createdAt, { key: thread.key, ticket: store.tickets.list().find(t => t.channels.some(c => c.thread === thread.ref.id))?.id })
+  const ticketIdForThread = (threadId: string): string | undefined => store.tickets.findNewestId(t => t.channels.some(c => c.thread === threadId))
+  const threads = results.length < 30 ? store.threads.list() : []
+  if (results.length < 30) {
+    for (const thread of threads) {
+      if (results.length >= 30) break
+      const texts = [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
+        .map(id => store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
+      const hit = texts.find(t => has(t.id, t.text))
+      if (hit === undefined && !has(thread.key, thread.ref.id)) continue
+      const text = hit?.text ?? store.triggers.get(thread.pending[0] ?? '')?.text ?? ''
+      push('request', thread.ref.id, clip(text, 120), thread.lastAt ?? thread.createdAt, { key: thread.key, ticket: ticketIdForThread(thread.ref.id) })
+    }
   }
   // A trigger id the person pasted: name the thread it belongs to (the trigger list itself is not enumerable).
   const byTrigger = /^wb-[0-9a-f-]{36}$/.test(q) || /^\d+$/.test(q) ? q : undefined
-  if (byTrigger !== undefined) {
-    for (const thread of store.threads.list()) {
+  if (byTrigger !== undefined && results.length < 30) {
+    for (const thread of threads) {
+      if (results.length >= 30) break
       const ids = [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
       if (ids.includes(byTrigger) && !results.some(row => row.id === thread.ref.id)) {
         const text = store.triggers.get(byTrigger)?.text ?? ''
-        push('request', thread.ref.id, clip(text, 120), thread.lastAt ?? thread.createdAt, { key: thread.key, ticket: store.tickets.list().find(t => t.channels.some(c => c.thread === thread.ref.id))?.id })
+        push('request', thread.ref.id, clip(text, 120), thread.lastAt ?? thread.createdAt, { key: thread.key, ticket: ticketIdForThread(thread.ref.id) })
       }
     }
   }

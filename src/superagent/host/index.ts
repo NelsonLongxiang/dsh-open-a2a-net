@@ -516,13 +516,17 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
-    // #965 T08 Rule B recovery: align any committed supersede records before allowing any ticket scheduling.
-    this.reconcilePendingSupersedes()
+    // #965 T08 Rule B recovery: align any committed supersede records before orphaned-running reconciliation or ticket scheduling.
+    const supersedeRecovery = this.reconcilePendingSupersedes({ launchPending: false })
     if (!this.executor.hasPendingReconcile()) {
+      // #1051: reconcile persisted open `running` assignments that lost their executor binding across restart
+      // (either rebind to the known eligible member, or mark deliveryFailed + note so retry can immediately recover).
+      this.reconcileOrphanedRunningAssignments()
       for (const ticket of this.store.tickets.open()) {
         const latest = ticket.assignments.at(-1)
         if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
       }
+      if (supersedeRecovery.reconciled > 0) this.executor.launch()
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
@@ -1434,6 +1438,88 @@ export class SuperagentHost {
     return [head + ':', clip(text, PROMPT_MAX)]
   }
 
+  /**
+   * #1051: reconcile open tickets whose persisted latest assignment is `running` yet has no active or parked binding in
+   * `executor.json` after a host restart.
+   * - When the prior holder (`ticketMembers` / `lastMembers`) is still an eligible member of the pool, rebind it using
+   *   the exact same `settled` predicate as upstream `Assignments.interrupted` (`report.state` in
+   *   `waiting|ready|blocked|failed` with no delivery at or after `report.at`): settled assignments rebind as `parked`
+   *   so their next report/ack succeeds; unsettled assignments rebind as `active` and feed upstream's
+   *   `assignmentInterrupted` so restart recovery matches the kept-binding path.
+   * - Otherwise (holder unknown, left the team, or excluded), record `deliveryFailed` and a host note so `ticketStage`
+   *   and `retry` immediately reflect that the assignment has no live holder and can be retried.
+   */
+  private reconcileOrphanedRunningAssignments(): void {
+    let pool: readonly string[] = []
+    try { pool = this.pool() } catch { pool = [] }
+    for (const ticket of this.store.tickets.open()) {
+      const latest = ticket.assignments.at(-1)
+      if (latest === undefined || latest.state !== 'running') continue
+      if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
+      const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
+      if (eligible) {
+        const report = latest.report
+        const busy = !!latest.deliveredAt && !!report && latest.deliveredAt >= report.at
+        const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+        if (settled) {
+          this.executor.rebindRunning(ticket, latest, candidate, 'parked')
+          this.d.logger.info('superagent: #1051 rebound orphaned parked running assignment %s of %s to %s', latest.id, ticket.id, candidate)
+          if (ticket.undelivered.length > 0) this.executor.deliver(ticket, latest)
+          continue
+        }
+        const binding = this.executor.rebindRunning(ticket, latest, candidate, 'active')
+        this.d.logger.info('superagent: #1051 rebound orphaned active running assignment %s of %s to %s; running restart recovery', latest.id, ticket.id, candidate)
+        if (!isChildTeam(candidate)) {
+          try { this.engine.assignmentInterrupted(ticket.id, latest.id) } catch (error) { this.d.logger.warn('superagent: interrupted %s not recorded: %s', latest.id, String(error)) }
+          const after = this.store.tickets.get(ticket.id)
+          const current = after?.assignments.find(a => a.id === latest.id)
+          if (after === undefined || after.ended !== undefined || current === undefined || current.state === 'ended') {
+            this.executor.dropBinding(binding.assignmentId)
+          }
+        }
+        continue
+      }
+      if (candidate !== undefined && !pool.includes(candidate) && this.executor.memberOfTicket(ticket.id)?.named === false) {
+        this.executor.clearMember(ticket.id)
+      }
+      if (ticket.delivery === undefined) {
+        const reason = 'Host restarted without an executor binding for this running assignment; retry to re-dispatch.'
+        try {
+          this.engine.deliveryFailed(ticket.id, latest.id, reason)
+          this.noteAs(ticket.id, `${reason} (assignment ${latest.id} had no active or parked seat binding after restart.)`, 'host')
+          this.d.logger.warn('superagent: #1051 orphaned running assignment %s of %s marked retryable (%s)', latest.id, ticket.id, candidate ?? 'unknown-member')
+        } catch (error) {
+          this.d.logger.warn('superagent: orphaned running assignment %s of %s not marked retryable: %s', latest.id, ticket.id, String(error))
+        }
+      }
+    }
+  }
+
+  /**
+   * Retry a stalled open ticket. Besides upstream's failed/blocked/delivery-failed tickets, #1051 also transitions an
+   * open ticket whose latest assignment is `running` yet has no active or parked binding in the executor into a retryable
+   * state with a host note so `retry` never deadlocks on an unbound running assignment. A healthy `running` assignment
+   * still bound to a seat keeps upstream's `notRetryable` refusal.
+   */
+  retryTicket(ticketId: string): Ticket {
+    const ticket = this.store.tickets.get(ticketId)
+    const latest = ticket?.assignments.at(-1)
+    if (
+      ticket !== undefined
+      && ticket.ended === undefined
+      && latest !== undefined
+      && latest.state === 'running'
+      && !this.executor.list().some(b => b.assignmentId === latest.id)
+      && ticket.delivery === undefined
+    ) {
+      const reason = 'Running assignment has no active or parked seat binding; marked retryable.'
+      this.engine.deliveryFailed(ticket.id, latest.id, reason)
+      this.noteAs(ticket.id, `${reason} (assignment ${latest.id} was unbound when retry was requested.)`, 'host')
+    }
+    return this.engine.retryTicket(ticketId)
+  }
+
   /** Give a ticket to another member: one still waiting for its first, or one whose member reported it cannot go on (design D6, D7a). */
   assignTicket(ticketId: string, value: string): Record<string, unknown> {
     const ticket = this.store.tickets.get(ticketId)
@@ -1450,7 +1536,7 @@ export class SuperagentHost {
     // A refused reassignment leaves nothing changed (#690 F1): the running member keeps the ticket, its name and its hold.
     const before = this.executor.memberOfTicket(ticketId)
     this.executor.setMember(ticketId, member)
-    try { this.engine.retryTicket(ticketId) } catch (error) {
+    try { this.retryTicket(ticketId) } catch (error) {
       this.executor.restoreMember(ticketId, before)
       return { ok: false, code: error instanceof UserError ? error.code : 'refused', error: `the ticket is running and its member has not reported it cannot go on: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -1786,7 +1872,7 @@ export class SuperagentHost {
    * #965 T08 Rule B: idempotently align every committed supersede record (`committed-pending-reconcile`) with the ticket
    * store before allowing scheduling to proceed. Returns `{ reconciled, pending }`.
    */
-  reconcilePendingSupersedes(): { readonly reconciled: number; readonly pending: number } {
+  reconcilePendingSupersedes(options: { readonly launchPending?: boolean } = {}): { readonly reconciled: number; readonly pending: number } {
     let reconciled = 0
     for (const rec of this.executor.pendingSupersedes()) {
       if (rec.supersededBy === undefined) continue
@@ -1821,7 +1907,7 @@ export class SuperagentHost {
       reconciled += 1
     }
     const pending = this.executor.pendingSupersedes().length
-    if (pending === 0 && reconciled > 0) {
+    if (options.launchPending !== false && pending === 0 && reconciled > 0) {
       for (const ticket of this.store.tickets.open()) {
         const latest = ticket.assignments.at(-1)
         if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
@@ -2031,7 +2117,7 @@ export class SuperagentHost {
     this.writeSettings(parsed.settings)
     this.ruleChanges.applied(scope, { at: this.now(), by, reason: proposal.reason, message: clip(person.text, 1_000) })
     const after = policyVersion(parsed.settings)
-    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
+    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.open()))
     this.pass()
     return { ok: true, scope, revision: this.ruleChanges.revision(scope) }
   }
@@ -2049,8 +2135,8 @@ export class SuperagentHost {
   /** What an observer or a member filed that is still undecided or on an open ticket. */
   private proposerOpen(actor: string): Trigger[] {
     const ids = new Set<string>()
-    for (const thread of this.store.threads.list()) for (const id of [...thread.pending, ...(thread.evaluating?.triggerIds ?? [])]) ids.add(id)
-    for (const ticket of this.store.tickets.list()) if (ticket.ended === undefined && ticket.mandate?.actor.id === actor) for (const id of ticket.origin?.triggerIds ?? []) ids.add(id)
+    for (const thread of this.store.threads.active()) for (const id of [...thread.pending, ...(thread.evaluating?.triggerIds ?? [])]) ids.add(id)
+    for (const ticket of this.store.tickets.where(t => t.ended === undefined && t.mandate?.actor.id === actor)) for (const id of ticket.origin?.triggerIds ?? []) ids.add(id)
     return [...ids].flatMap(id => { const t = this.store.triggers.get(id); return t !== undefined && t.actor.source === 'workbench' && t.actor.id === actor ? [t] : [] })
   }
 
@@ -3651,8 +3737,8 @@ export class SuperagentHost {
   /** #1019: flush any pending workbench replies queued for one newly loaded local session. */
   private flushWorkbenchRepliesFor(session: string): void {
     if (this.store.loadError !== undefined || this.settingsValue.paused) return
-    for (const row of this.store.messages.list()) {
-      if (row.status !== 'pending' || row.message.channel.source !== 'workbench' || this.sending.has(row.message.id)) continue
+    for (const row of this.store.messages.where(r => r.status === 'pending' && r.message.channel.source === 'workbench')) {
+      if (this.sending.has(row.message.id)) continue
       if (this.workbenchProposerOf(row.message)?.target === session) this.deliverWorkbenchProposerReply(row)
     }
   }
@@ -3774,11 +3860,30 @@ export class SuperagentHost {
         return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
       }
       binding = checked.binding
-    } else {
-      binding = ticketId === undefined ? this.executor.bindingOf(member) : this.executor.bindingFor(member, ticketId)
-      if (binding === undefined) return ticketId === undefined ? { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' } : this.notYours(member, ticketId)
+    } else if (ticketId !== undefined) {
+      binding = this.executor.bindingFor(member, ticketId)
+      if (binding === undefined) return this.notYours(member, ticketId)
       if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
         return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
+      }
+    } else {
+      const active = this.executor.bindingOf(member)
+      if (active !== undefined) {
+        if (this.executor.isRunConsumed(runOf(active)) !== undefined || this.executor.requiresRunAttribution(member, active.ticketId)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: active.ticketId, stage: undefined }
+        }
+        binding = active
+      } else if (this.executor.requiresRunAttribution(member)) {
+        // #965 T08: once run attribution is required for this member, unattributed reports must reconcile-only
+        // instead of falling back to soleParkedOf().
+        return { ok: true, stale: true, reconciled: true, ticketId: '', stage: undefined }
+      } else {
+        // #1051: no run context and attribution not required — allow sole parked fallback after restart.
+        binding = this.executor.soleParkedOf(member)
+        if (binding === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
+        if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
+        }
       }
     }
     const current = this.store.tickets.get(binding.ticketId)
@@ -3916,7 +4021,7 @@ export class SuperagentHost {
     }
     // Workbench result messages commit as sent in this store. An exact integration witness
     // may exclude its own reply, but not another reply or an unattributed A2A settlement.
-    return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent' && r.message.id !== ownReplyId)
+    return this.store.messages.some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent' && r.message.id !== ownReplyId)
   }
   private acceptedDeliveryGroup(root: string): PendingDelivery[] | undefined {
     const group = this.deliverables.pendingFor(root)
@@ -4201,29 +4306,30 @@ export class SuperagentHost {
   private receiptEndedWorkbenchRequests(): boolean {
     const now = Date.parse(this.now())
     if (!Number.isFinite(now)) return false
-    const messages = this.store.messages.list()
     let queued = false
-    for (const ticket of this.store.tickets.list()) {
-      if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) continue
+    const recentEnded = this.store.tickets.where((ticket) => {
+      if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) return false
+      const endedMs = Date.parse(ticket.ended.at)
+      return Number.isFinite(endedMs) && (now - endedMs) <= END_RECEIPT_HORIZON_MS
+    })
+    for (const ticket of recentEnded) {
       const trigger = this.store.triggers.get(ticket.origin.triggerId)
       if (trigger?.source !== 'workbench' || trigger.channel === undefined) continue
       if (this.workbenchProposerOfTrigger(trigger) === undefined) continue
-      const endedMs = Date.parse(ticket.ended.at)
-      if (!Number.isFinite(endedMs)) continue
+      const endedMs = Date.parse(ticket.ended!.at)
       const since = now - endedMs
-      if (since > END_RECEIPT_HORIZON_MS) continue
-      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      const grace = ticket.ended!.outcome === 'stopped' || ticket.ended!.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
       if (since < grace) continue
       const id = `wb-end:${ticket.id}`
       if (this.store.messages.get(id) !== undefined) continue
       const readyAt = [...ticket.assignments].reverse().find(a => a.report?.state === 'ready')?.report?.at
-      const sinceReply = readyAt !== undefined && readyAt < ticket.ended.at ? readyAt : ticket.ended.at
-      const replied = messages.some(row => row.message.ticketId === ticket.id && row.message.channel.source === 'workbench' && row.status !== 'dropped'
+      const sinceReply = readyAt !== undefined && readyAt < ticket.ended!.at ? readyAt : ticket.ended!.at
+      const replied = this.store.messages.some(row => row.message.ticketId === ticket.id && row.message.channel.source === 'workbench' && row.status !== 'dropped'
         && (row.message.kind === 'notice' || (row.message.kind === 'reply' && row.queuedAt >= sinceReply)))
       if (replied) continue
       const summary = [...ticket.assignments].reverse().find(a => a.report !== undefined)?.report?.summary
       const split = this.splitView(ticket.id)
-      const ended = split?.outcome ?? ticket.ended.outcome
+      const ended = split?.outcome ?? ticket.ended!.outcome
       const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
       this.store.atomic(() => {
         if (this.store.messages.get(id) !== undefined) return
@@ -4236,8 +4342,8 @@ export class SuperagentHost {
 
   /** Send pending Channel messages (workbench proposer replies, a2a, github); failed sends stay pending for retry. */
   private flushOutbox(): void {
-    for (const row of this.store.messages.list()) {
-      if (row.status !== 'pending' || this.sending.has(row.message.id)) continue
+    for (const row of this.store.messages.pending()) {
+      if (this.sending.has(row.message.id)) continue
       if (row.message.channel.source === 'workbench') {
         if (!this.settingsValue.paused) this.deliverWorkbenchProposerReply(row)
         continue
@@ -4451,7 +4557,7 @@ export class SuperagentHost {
     if (router === undefined || this.settingsValue.paused || !this.yglReady()) return
     for (const [evalId, entry] of this.candidates) {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
-      const open = this.store.tickets.list().filter(t => !t.ended)
+      const open = this.store.tickets.open()
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
       if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
       entry.delivered = true
@@ -4472,7 +4578,7 @@ export class SuperagentHost {
     this.noteRefusal('superagent-wrong-id', { target: given })
     const open = kind === 'trigger'
       ? [...new Set([...this.candidates.values()].flatMap(entry => entry.candidate.triggers.map(t => t.id)))]
-      : this.store.tickets.list().filter(t => !t.ended).map(t => t.id)
+      : this.store.tickets.open().map(t => t.id)
     const lead = `No ${kind} has the id ${given}, and nothing was changed.`
     if (open.length === 0) return `${lead} Nothing is open for you now.`
     const distance = (id: string): number => id.length !== given.length ? Number.MAX_SAFE_INTEGER : [...id].filter((c, n) => c !== given[n]).length
@@ -4793,7 +4899,7 @@ export class SuperagentHost {
     this.poolChanged()
     const after = policyVersion(parsed.settings)
     // Open tickets hear what the change means to them (upstream PolicyEffect): their rule, proactive work, their requester.
-    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
+    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.open()))
     // A new router receives whatever the old one had not decided yet.
     if (routerChanged) for (const entry of this.candidates.values()) entry.delivered = false
     this.d.logger.info('superagent: team settings saved (policy %s)', after)
@@ -5103,7 +5209,7 @@ export class SuperagentHost {
       ...(this.prs.problem !== undefined ? { pullRequestProblem: this.prs.problem } : {}),
       ...(this.issues.problem !== undefined ? { githubIssuesProblem: this.issues.problem } : {}),
       // #918: metadata only; neither the reply body nor command errors belong in this retry view.
-      replyRetries: this.store.messages.list().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
+      replyRetries: messages.filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
         .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       deliverables: this.deliverableRows(),
       deliverablesReady: this.deliverables.ready,

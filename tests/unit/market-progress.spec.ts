@@ -10,6 +10,7 @@ import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId } from '../../src/receipt.ts'
 import { pinnedCallerDeclares } from '../../src/canvas-member.ts'
 import { ProgressReceipts, progressState, PROGRESS_MIN_MS, PROGRESS_SUMMARY_MS } from '../../src/superagent/host/progress.ts'
+import { JsonRepositories } from '../../src/superagent/host/store.ts'
 
 const flags = (values: Record<string, string>) => (name: string) => values[name]
 const AT = '2026-11-11T13:00:00.000Z'
@@ -70,19 +71,28 @@ function ticket(id: string, triggerId: string, stage: 'queued' | 'working' | 'wa
     ...(stage === 'ended' ? { ended: { at: AT, by: 'executor', outcome: 'completed' } } : {}), ...(stage === 'blocked' ? { answers: [] } : {}) }
 }
 
-function sender(tickets: any[], options: { gone?: boolean; answered?: string[] } = {}) {
+function sender(tickets: any[], options: { gone?: boolean; answered?: string[]; extraTriggers?: Record<string, any> } = {}) {
   let now = Date.parse(AT)
   const sent: Array<{ task: string; step: any }> = []
   let saved: Record<string, any> | undefined
-  const triggers: Record<string, any> = { tr1: { id: 'tr1', source: 'a2a', human: false, channel: { address: { caller: 'market/aaaa1111', task: 'direct-1' } } } }
+  const store = new JsonRepositories('')
+  const triggers: Record<string, any> = {
+    tr1: { id: 'tr1', source: 'a2a', human: false, threads: [], actor: { source: 'a2a', id: 'market/aaaa1111' }, at: AT, text: 'req', meta: {}, channel: { source: 'a2a', thread: 'direct-1', address: { caller: 'market/aaaa1111', task: 'direct-1' } } },
+    ...(options.extraTriggers ?? {}),
+  }
+  for (const tr of Object.values(triggers)) store.triggers.save(tr)
+  const syncTickets = () => {
+    for (const t of tickets) store.tickets.save(t)
+  }
+  syncTickets()
   const p = new ProgressReceipts({
-    store: { tickets: { list: () => tickets }, triggers: { get: (id: string) => triggers[id] } } as never,
+    store,
     a2a: { progress: async (address: Record<string, string>, step: unknown) => { if (options.gone) return 'gone'; sent.push({ task: address.task!, step }); return 'sent' } } as never,
     on: () => true, nowMs: () => now, seatOf: id => ({ seat: `dsh/${id}` }), queueAhead: () => 2, answered: task => options.answered?.includes(task) ?? false,
     load: () => undefined, save: value => { saved = value }, logger: { info: () => {}, warn: () => {} },
   })
-  const tick = async () => { p.tick(); for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 1)) }
-  return { p, sent, tick, advance: (ms: number) => { now += ms }, saved: () => saved }
+  const tick = async () => { syncTickets(); p.tick(); for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 1)) }
+  return { p, store, sent, tick, advance: (ms: number) => { now += ms }, saved: () => saved }
 }
 
 describe('superagent sends progress', () => {
@@ -128,5 +138,29 @@ describe('superagent sends progress', () => {
     const answered = sender([ticket('tk1', 'tr1', 'working')], { answered: ['direct-1'] })
     await answered.tick()
     expect(answered.sent).toEqual([])
+  })
+
+  it('selects only open tickets in the main loop while related tickets preserve newest-first order including ended ones, capped at 16', async () => {
+    const tr2 = { id: 'tr2', source: 'a2a', human: false, threads: [], actor: { source: 'a2a', id: 'market/aaaa1111' }, at: AT, text: 'ended req', meta: {}, channel: { source: 'a2a', thread: 'direct-2', address: { caller: 'market/aaaa1111', task: 'direct-2' } } }
+    // Seed 17 ended tickets + 1 newest open ticket on tr1 (oldest -> newest), plus an unrelated ended ticket on tr2.
+    const rows: any[] = [ticket('ended-other', 'tr2', 'ended')]
+    for (let i = 1; i <= 17; i += 1) rows.push(ticket(`tk-ended-${String(i).padStart(2, '0')}`, 'tr1', 'ended'))
+    rows.push(ticket('tk-open-18', 'tr1', 'working', '仍在推进'))
+
+    const s = sender(rows, { extraTriggers: { tr2 } })
+    await s.tick()
+
+    // Main loop only emits for open tickets (never for direct-2 whose only ticket is ended).
+    expect(s.sent).toHaveLength(1)
+    expect(s.sent[0]!.task).toBe('direct-1')
+
+    // Related `became` list preserves newest-first order (matching list().filter().slice(0, 16)), includes ended tickets, and caps at 16.
+    const expectedIds = s.store.tickets.list().filter(t => t.origin.triggerIds.includes('tr1')).slice(0, 16).map(t => t.id)
+    const gotTickets = s.sent[0]!.step.tickets as Array<{ id: string; state: string; outcome?: string }>
+    expect(gotTickets).toHaveLength(16)
+    expect(gotTickets.map(t => t.id)).toEqual(expectedIds)
+    expect(gotTickets[0]).toMatchObject({ id: 'tk-open-18', state: 'working' })
+    expect(gotTickets[1]).toMatchObject({ id: 'tk-ended-17', state: 'ended', outcome: 'completed' })
+    expect(gotTickets[15]).toMatchObject({ id: 'tk-ended-03', state: 'ended', outcome: 'completed' })
   })
 })

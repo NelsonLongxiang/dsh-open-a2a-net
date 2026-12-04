@@ -1397,4 +1397,88 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
       await mE.h.stop()
     }
   })
+
+  it('Merge invariant (#1068 x #1070): unattributed report never falls back to soleParkedOf after T08 release, and restart reconciles supersedes before orphaned running assignments', async () => {
+    // Part 1: After T08 delivery slot release leaves t1 as the sole parked ticket (no active binding),
+    // omitting both ticketId and run must reconcile-only instead of falling back to soleParkedOf().
+    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
+    try {
+      const t1 = m.accept('sole-parked-after-t08')
+      const b1 = await m.waitBound('session-m1', t1)
+      const run1 = runOf(b1)
+      expect(recordReportCoordinates(m.h, 'session-m1', t1, 'PASS', run1)).toMatchObject({ ok: true })
+      seedHostReview(m.h, { ticketId: t1, verdict: { pass: true, checked: 'verified' } })
+      expect(m.h.releaseDeliveredSlot({
+        operationId: 'op-merge-parked-guard',
+        ticketId: t1,
+        assignmentId: b1.assignmentId,
+        run: run1,
+        reason: 'formal delivery verified; sole parked ticket',
+        actor: 'browser-owner',
+        evidence: COMPLETE_EVIDENCE,
+      })).toMatchObject({ ok: true, released: true })
+
+      // Sanity: no active binding, t1 is the sole parked binding, and attribution is required.
+      expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
+      expect(m.h.executor.soleParkedOf('session-m1')?.ticketId).toBe(t1)
+      expect(m.h.executor.requiresRunAttribution('session-m1')).toBe(true)
+
+      const beforeSummary = m.h.store.tickets.get(t1)!.assignments.at(-1)!.report?.summary
+      const unattributed = m.h.report('session-m1', { state: 'failed', summary: 'unattributed late failure' })
+      expect(unattributed).toMatchObject({ ok: true, stale: true, reconciled: true })
+      expect(m.h.store.tickets.get(t1)!.assignments.at(-1)!.report?.summary).toBe(beforeSummary)
+    } finally {
+      await m.h.stop()
+    }
+
+    // Part 2: On restart with BOTH a committed pending supersede (tOld -> tNew on m1) AND an orphaned running assignment
+    // (tOrphan on m2), start() reconciles supersedes first (closing tOld cleanly, never rebinding tOld as an orphan)
+    // and then reconciles tOrphan before launching pending assignments.
+    const m2 = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'] })
+    try {
+      const tOld = m2.accept('superseded-before-restart', { member: 'session-m1' })
+      const bOld = await m2.waitBound('session-m1', tOld)
+      const tNew = m2.accept('replacement-for-tOld', { member: 'session-m1' })
+      const tOrphan = m2.accept('orphaned-running-on-m2', { member: 'session-m2' })
+      await m2.waitBound('session-m2', tOrphan)
+      m2.h.memberIdle('session-m2')
+      await vi.waitFor(() => { expect(m2.h.executor.bindingOf('session-m2')).toBeUndefined() })
+
+      // Simulate crash right after supersede commit (before alignment stops tOld) + lost parked binding for tOrphan.
+      const stopSpy = vi.spyOn(m2.h.engine, 'stopTicket').mockImplementationOnce(() => { throw new Error('simulated crash before alignment') })
+      const sup = m2.h.supersedeTicket({
+        operationId: 'op-merge-restart-order',
+        oldTicketId: tOld,
+        oldRun: runOf(bOld),
+        newTicketId: tNew,
+        sharedRef: 'org/repo#965',
+        reason: 'owner replaces stalled tOld',
+        actor: 'browser-owner',
+        member: 'session-m1',
+      })
+      stopSpy.mockRestore()
+      expect(sup).toMatchObject({ ok: true, status: 'committed-pending-reconcile' })
+      await m2.h.stop()
+
+      // Drop m2's parked binding for tOrphan from executor.json so tOrphan becomes an orphaned running assignment.
+      const execPath = join(m2.home, 'superagent', 'executor.json')
+      const raw = JSON.parse(readFileSync(execPath, 'utf8')) as { parked?: Array<{ ticketId: string }> }
+      raw.parked = (raw.parked ?? []).filter(b => b.ticketId !== tOrphan)
+      writeFileSync(execPath, JSON.stringify(raw))
+
+      // Restart: supersede reconciles first (tOld ended, tNew starts on m1) AND tOrphan rebinds to m2!
+      const m2Restart = await makeTeam({ home: m2.home, local: ['session-r', 'session-m1', 'session-m2'] })
+      try {
+        expect(m2Restart.h.executor.hasPendingReconcile()).toBe(false)
+        expect(m2Restart.h.store.tickets.get(tOld)!.ended).toBeDefined()
+        expect(m2Restart.h.executor.bindingFor('session-m2', tOrphan)).toBeDefined()
+        await m2Restart.waitBound('session-m1', tNew)
+        expect(m2Restart.h.report('session-m2', { state: 'progress', summary: 'orphan still alive after supersede recovery' }, tOrphan)).toMatchObject({ ok: true, ticketId: tOrphan })
+      } finally {
+        await m2Restart.h.stop()
+      }
+    } finally {
+      await m2.h.stop()
+    }
+  })
 })
