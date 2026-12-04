@@ -8,6 +8,7 @@ import type { SuperagentHost } from './index.ts'
 import type { SuperagentTeams } from './teams.ts'
 import { isRemoteMemberRef, type CanvasStore } from '../../canvas-store.ts'
 import { addCanvasMember } from '../../canvas-member-write.ts'
+import { linkCanvasRequester } from '../../canvas-root.ts'
 import type { CliHomeDecision } from '../../cli-home.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homeA2aWrittenSinceBoot, writeHomeA2a } from '../../owner-settings.ts'
@@ -17,7 +18,7 @@ import type { NetworkSettings } from './staffing.ts'
 export interface StaffingWiring {
   readonly path: string
   readonly teams: SuperagentTeams
-  readonly canvasStore: Pick<CanvasStore, 'create' | 'remove' | 'hasTeam' | 'addMember' | 'rawMembersOf' | 'membersOf' | 'cliHomeOf' | 'removeMember' | 'isSuspended'>
+  readonly canvasStore: Pick<CanvasStore, 'create' | 'remove' | 'hasTeam' | 'addMember' | 'rawMembersOf' | 'membersOf' | 'cliHomeOf' | 'removeMember' | 'isSuspended' | 'addRequester' | 'removeRequester' | 'requestersOf'>
   readonly canvasNameReserved: (name: string) => boolean
   /** A joined (or live) local session. */
   readonly sessionValid: (id: string) => boolean
@@ -26,6 +27,8 @@ export interface StaffingWiring {
   readonly memberForWrite: (id: string, peer?: unknown) => Promise<{ ok: true; member: string; ownerKey?: string } | { ok: false; error: string }>
   /** #808: the canvas route's CLI home pin for a CLI member. */
   readonly cliHomeForAdd: (handle: string, requested?: unknown) => Promise<CliHomeDecision>
+  /** #856: whether a CLI handle is deposited locally on this host (local deposits are never registered as external requesters). */
+  readonly cliDeposited?: (handle: string) => boolean
   /** #808 P2: the DSH home whose cordis.patch.yml holds the home-layer a2a config, and the running a2a config. */
   readonly a2aHome?: string
   /** #808 P3: session joins and seat names, from the host (the join/leave routes' and the owner panel's own steps). */
@@ -79,6 +82,10 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     canvasRemoveMember: (name, member) => isRemoteMemberRef(member) ? !w.canvasStore.isSuspended(name, member) && w.canvasStore.removeMember(name, member) : w.revokeCanvasMember(member, 'remove', name),
     canvasMembers: name => w.canvasStore.membersOf(name),
     canvasCliHome: member => w.canvasStore.cliHomeOf(member),
+    // #856: external requesters on a superagent team canvas through the shared linkCanvasRequester gate.
+    canvasAddRequester: (name, handle, home) => linkCanvasRequester({ store: w.canvasStore, deposited: w.cliDeposited ?? (() => false), pinHome: w.cliHomeForAdd }, name, handle, home),
+    canvasRemoveRequester: (name, handle) => w.canvasStore.removeRequester(name, handle),
+    canvasRequesters: name => w.canvasStore.requestersOf(name),
     ...(w.a2aHome !== undefined && w.a2aConfig !== undefined ? networkDeps(w.a2aHome, w.a2aConfig) : {}),
     ...(w.sessionOps !== undefined ? { sessionJoin: w.sessionOps.join, sessionLeave: w.sessionOps.leave, sessionJoined: w.sessionOps.joined } : {}),
     ...(w.seatNames !== undefined ? { seatNamesRead: w.seatNames.read, seatNamesWrite: w.seatNames.write } : {}),

@@ -111,9 +111,32 @@ const githubLine = (g: { enabled?: unknown; allowed?: unknown; repos?: unknown; 
   return parts.join('；')
 }
 
+/** Extra host context `blueprintDiff` uses to render external requester changes clearly (#856). */
+export interface BlueprintDiffContext {
+  readonly hostId?: string
+  readonly teamOfCanvas?: (canvas: string) => string | undefined
+  readonly canvasRequesters?: (canvas: string) => readonly string[]
+  readonly canvasesOfHandle?: (handle: string) => readonly string[]
+  readonly cliHomeOf?: (handle: string) => string | undefined
+}
+
+const requesterListText = (list: readonly string[]): string => list.length > 0 ? list.join('、') : '（空）'
+
 /** What a blueprint changes, in lines the owner reads before agreeing (TB3: the diff). */
-export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined): string[] {
+export function blueprintDiff(
+  ops: StaffingChange['ops'],
+  current: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined,
+  context?: BlueprintDiffContext,
+): string[] {
   const rules = (value: unknown): string => Array.isArray(value) ? value.map(r => `「${String((r as { name?: unknown }).name)}」${String((r as { text?: unknown }).text)}`).join('；') : String(value)
+  const requesters = new Map<string, string[]>()
+  const currentRequesters = (canvas: string): string[] => {
+    const known = requesters.get(canvas)
+    if (known !== undefined) return known
+    const init = [...(context?.canvasRequesters?.(canvas) ?? [])]
+    requesters.set(canvas, init)
+    return init
+  }
   return ops.map((input, index) => {
     const p = input.params as Record<string, unknown>
     const n = `${String(index + 1)}.`
@@ -134,6 +157,23 @@ export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string
     if (input.op === 'canvas.create') return `${n} 新建普通画布 ${String(p.canvas)}`
     if (input.op === 'canvas.member.add') return `${n} 画布 ${String(p.canvas)} 加成员 ${String(p.member)}${String(p.member).includes('/') ? '（远端：此后它可经这个画布跨主机进门）' : ''}`
     if (input.op === 'canvas.member.remove') return `${n} 画布 ${String(p.canvas)} 去掉成员 ${String(p.member)}`
+    if (input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') {
+      const canvas = String(p.canvas), handle = String(p.handle)
+      const hostTag = context?.hostId !== undefined && context.hostId !== '' ? `主机 ${context.hostId}，` : ''
+      const teamId = context?.teamOfCanvas?.(canvas)
+      const teamTag = teamId !== undefined ? `（团队 ${teamId}）` : ''
+      const before = [...currentRequesters(canvas)]
+      const after = input.op === 'canvas.requester.add' ? (before.includes(handle) ? before : [...before, handle]) : before.filter(h => h !== handle)
+      requesters.set(canvas, after)
+      const other = (context?.canvasesOfHandle?.(handle) ?? []).filter(c => c !== canvas)
+      const otherText = other.length > 0 ? `\n   该 handle 已登记在其他画布：${other.join('、')}` : ''
+      const pinned = context?.cliHomeOf?.(handle)
+      const homeText = input.op === 'canvas.requester.add'
+        ? `（home：${typeof p.home === 'string' ? p.home : pinned ?? '由唯一已建联对等方自动绑定'}）`
+        : (pinned !== undefined ? `（原 home：${pinned}）` : '')
+      const sign = input.op === 'canvas.requester.add' ? '+' : '-'
+      return `${n} ${hostTag}团队画布 ${canvas}${teamTag}：${sign} requester ${handle}${homeText}\n   之前：${requesterListText(before)}\n   之后：${requesterListText(after)}${otherText}\n   说明：bot 名单与规则不变（仅线上准入，不是团队成员）`
+    }
     if (input.op === 'team.github.set') {
       // The builder's inventory leaves GitHub settings out (allow-lists are the owner's): the diff names the change only.
       return `${n} 团队 ${String(p.team)} 的 GitHub 来源改为：${githubLine(p)}（未提到的不变；现在的设置请在团队页查看）`
@@ -154,6 +194,8 @@ export interface BlueprintDeps {
   readonly staffing: () => StaffingExecutor | undefined
   readonly personMessage: (sessionId: string) => { id: string; atMs: number; text: string } | undefined
   readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
+  /** #856: host/canvas context for rendering external requester diffs. */
+  readonly diffContext?: () => BlueprintDiffContext
   /** Host-side hook invoked immediately after a blueprint is recorded so the host can immutably bind it to the active request thread. */
   readonly onProposed?: (blueprintId: string, builderSession: string) => void
 }
@@ -199,7 +241,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const noExecutor = { ok: false, code: 'no-staffing', error: 'this host has no staffing executor' }
   ctx.tools.register(defineTool({
     name: 'superagent_blueprint_propose',
-    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. Network settings of this host (#808 P2, take effect on restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}; an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
+    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. External requesters on a superagent team canvas (#856, superagent team canvas only, CLI handles only, add/remove one at a time): canvas.requester.add {canvas, handle: <name>/<16 hex>, home?}, canvas.requester.remove {canvas, handle}; registers wire-level admission only, never adds a team member and never touches bots or rules. Network settings of this host (#808 P2, take effect on restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}; an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
     parameters: {
       summary: { type: 'string', required: true, description: 'What the blueprint does, in the owner\'s language.' },
       ops: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The operations, in order: { op, params }.' },
@@ -215,7 +257,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
-      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
+      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules, blueprints.diffContext?.()).join('\n'),
         next: cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
     },
   } as never))

@@ -22,6 +22,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { GITHUB_REPOS_MAX, REPO_RE, parseSettings, type TeamSettings } from './policy.ts'
+import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { normalizeOriginClaimByPeer } from '../../origin-claim-by-peer.ts'
 import { parseSeatNames } from '../../owner-settings.ts'
 
@@ -33,18 +34,18 @@ import { parseSeatNames } from '../../owner-settings.ts'
  */
 export const TEAM_SETTING_KEYS = ['sources', 'progressOff', 'decisionPush', 'reviewer'] as const
 
-export const STAFFING_OPS = ['team.create', 'team.retire', 'member.add', 'member.retire', 'member.retemplate', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'] as const
+export const STAFFING_OPS = ['team.create', 'team.retire', 'member.add', 'member.retire', 'member.retemplate', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'] as const
 export type StaffingOp = typeof STAFFING_OPS[number]
 export type StaffingSource = 'owner-local' | `market:${string}`
 export type PolicyMode = 'auto' | 'confirm' | 'off'
 
 /** What this version carries out; the rest is refused as `not-yet`. */
-const BUILT: ReadonlySet<StaffingOp> = new Set(['team.create', 'member.add', 'member.retire', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'])
+const BUILT: ReadonlySet<StaffingOp> = new Set(['team.create', 'member.add', 'member.retire', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'])
 
 /** #626 W2 defaults for the market; `owner-local` (a blueprint, agreed as a whole) is `confirm`, retiring is `off`. */
 export const DEFAULT_POLICY: Readonly<Record<'owner-local' | 'market', Readonly<Record<StaffingOp, PolicyMode>>>> = {
-  'owner-local': { 'team.create': 'confirm', 'team.retire': 'off', 'member.add': 'confirm', 'member.retire': 'confirm', 'member.retemplate': 'off', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'confirm', 'canvas.member.add': 'confirm', 'canvas.member.remove': 'confirm', 'network.set': 'confirm', 'network.peer.add': 'confirm', 'network.peer.remove': 'confirm', 'network.originClaimByPeer.set': 'confirm', 'team.approvers.set': 'confirm', 'session.join': 'confirm', 'session.seatName.set': 'confirm', 'session.title.set': 'confirm', 'team.settings.set': 'confirm' },
-  market: { 'team.create': 'confirm', 'team.retire': 'confirm', 'member.add': 'auto', 'member.retire': 'auto', 'member.retemplate': 'confirm', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'off', 'canvas.member.add': 'off', 'canvas.member.remove': 'off', 'network.set': 'off', 'network.peer.add': 'off', 'network.peer.remove': 'off', 'network.originClaimByPeer.set': 'off', 'team.approvers.set': 'off', 'session.join': 'off', 'session.seatName.set': 'off', 'session.title.set': 'off', 'team.settings.set': 'off' },
+  'owner-local': { 'team.create': 'confirm', 'team.retire': 'off', 'member.add': 'confirm', 'member.retire': 'confirm', 'member.retemplate': 'off', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'confirm', 'canvas.member.add': 'confirm', 'canvas.member.remove': 'confirm', 'canvas.requester.add': 'confirm', 'canvas.requester.remove': 'confirm', 'network.set': 'confirm', 'network.peer.add': 'confirm', 'network.peer.remove': 'confirm', 'network.originClaimByPeer.set': 'confirm', 'team.approvers.set': 'confirm', 'session.join': 'confirm', 'session.seatName.set': 'confirm', 'session.title.set': 'confirm', 'team.settings.set': 'confirm' },
+  market: { 'team.create': 'confirm', 'team.retire': 'confirm', 'member.add': 'auto', 'member.retire': 'auto', 'member.retemplate': 'confirm', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'off', 'canvas.member.add': 'off', 'canvas.member.remove': 'off', 'canvas.requester.add': 'off', 'canvas.requester.remove': 'off', 'network.set': 'off', 'network.peer.add': 'off', 'network.peer.remove': 'off', 'network.originClaimByPeer.set': 'off', 'team.approvers.set': 'off', 'session.join': 'off', 'session.seatName.set': 'off', 'session.title.set': 'off', 'team.settings.set': 'off' },
 }
 
 /** The parameters each operation takes; any other key is refused (`not-allowed`, #626 W3: nothing outside these). */
@@ -59,6 +60,8 @@ const PARAMS: Readonly<Record<StaffingOp, readonly string[]>> = {
   'canvas.create': ['canvas'],
   'canvas.member.add': ['canvas', 'member', 'home'],
   'canvas.member.remove': ['canvas', 'member'],
+  'canvas.requester.add': ['canvas', 'handle', 'home'],
+  'canvas.requester.remove': ['canvas', 'handle'],
   'network.set': ['announce', 'teamScope', 'originClaimUrl', 'originClaimAudiences'],
   'network.peer.add': ['url'],
   'network.peer.remove': ['url'],
@@ -143,6 +146,13 @@ export interface StaffingDeps {
   readonly canvasRemoveMember?: (name: string, member: string) => boolean
   /** The members a canvas has now. */
   readonly canvasMembers?: (name: string) => readonly string[]
+  /**
+   * #856: register or remove a remote CLI identity as an external requester on a superagent team's canvas (same home-pinning
+   * and store gate as admitting a remote root; never a member, never touches bots or team rules). Absent: requester ops fail.
+   */
+  readonly canvasAddRequester?: (name: string, handle: string, home?: string) => Promise<{ ok: true; home: string } | { ok: false; error: string }>
+  readonly canvasRemoveRequester?: (name: string, handle: string) => boolean
+  readonly canvasRequesters?: (name: string) => readonly string[]
   /**
    * #808 P2: this host's a2a network settings as they will be after a restart (the running config, overlaid with what was
    * written to the home layer since boot). Absent: network ops fail.
@@ -291,6 +301,13 @@ function canvasOpRefusal(op: StaffingOp, p: Readonly<Record<string, unknown>>): 
   return undefined
 }
 
+function canvasRequesterOpRefusal(op: StaffingOp, p: Readonly<Record<string, unknown>>): string | undefined {
+  if (typeof p.canvas !== 'string' || !NAME.test(p.canvas)) return 'canvas is a canvas name'
+  if (typeof p.handle !== 'string' || !CLI_HANDLE_RE.test(p.handle)) return 'handle is a remote CLI handle (<name>/<16 hex>)'
+  if ('home' in p && (op !== 'canvas.requester.add' || !httpUrl(p.home))) return 'home is the requester\'s http(s) home origin without credentials'
+  return undefined
+}
+
 export class StaffingExecutor {
   private entries: StaffingEntry[] = []
 
@@ -338,6 +355,8 @@ export class StaffingExecutor {
       const extra = Object.keys(params).filter(key => !PARAMS[op].includes(key))
       if (extra.length > 0) return { ok: false, code: 'not-allowed', error: `${where} (${op}) takes no ${extra.join(', ')}: only ${PARAMS[op].join(', ')} (#626 W3)` }
       if (this.mode(change.source, input.op) === 'off') return { ok: false, code: 'off', error: `${input.op} is off for ${sourceKind(change.source)} changes` }
+      // #856: external requester changes on a team canvas are strictly owner-local (never market, even under a policy override).
+      if ((input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') && change.source !== 'owner-local') return { ok: false, code: 'off', error: `${input.op} is off for ${sourceKind(change.source)} changes` }
       // Owner ruling 2026-11-18 gave retiring to the team builder (owner-local) only; the market's `auto` default for it stays unused.
       if (input.op === 'member.retire' && change.source !== 'owner-local') return { ok: false, code: 'not-yet', error: 'member.retire comes only from the team builder\'s blueprint (owner-local) in this version' }
       if (!BUILT.has(input.op)) return { ok: false, code: 'not-yet', error: `${input.op} is not carried out in this version (retiring a whole team is not in a blueprint; templates need #626 S2)` }
@@ -373,6 +392,14 @@ export class StaffingExecutor {
           if (created.has(canvas) || createdCanvases.has(canvas) || this.d.canvasExists(canvas)) return { ok: false, code: 'invalid', error: `${where}: canvas ${canvas} exists already` }
           createdCanvases.add(canvas)
         } else if (!createdCanvases.has(canvas) && !this.d.canvasExists(canvas)) return { ok: false, code: 'invalid', error: `${where}: no canvas ${canvas}: create it first (canvas.create)` }
+      } else if (input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') {
+        const bad = canvasRequesterOpRefusal(input.op, params)
+        if (bad !== undefined) return { ok: false, code: 'invalid', error: `${where}.${bad}` }
+        if (this.d.canvasAddRequester === undefined || this.d.canvasRemoveRequester === undefined) return { ok: false, code: 'not-yet', error: `${where}: this host does not carry canvas requester writes` }
+        const canvas = params.canvas as string
+        // #856: only a superagent team's canvas (existing or created by an earlier team.create in this change);
+        // plain canvases use canvas.member.add/remove. Owner agrees directly in the builder session (D10), so no team card is added.
+        if (this.d.teamOfCanvas(canvas) === undefined && !created.has(canvas)) return { ok: false, code: 'invalid', error: `${where}: canvas ${canvas} is not a superagent team's canvas (for a plain canvas use canvas.member.add or canvas.member.remove)` }
       } else if (input.op === 'network.set' || input.op === 'network.peer.add' || input.op === 'network.peer.remove' || input.op === 'network.originClaimByPeer.set') {
         const bad = networkOpRefusal(input.op, params)
         if (bad !== undefined) return { ok: false, code: 'invalid', error: `${where}.${bad}` }
@@ -675,6 +702,29 @@ export class StaffingExecutor {
       if (!this.d.canvasRemoveMember(canvas, member)) return { ok: false, error: `${member} could not be taken off canvas ${canvas}` }
       onUndo(async () => (await this.d.canvasAddMember!(canvas, member, home)).ok)
       return { ok: true, result: { canvas, member, by: `builder-blueprint ${entry.id}` } }
+    }
+    if (input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') {
+      const canvas = p.canvas as string, handle = p.handle as string
+      // #856: re-checked at run time (TOCTOU): a canvas unbound from its superagent team since submit is refused.
+      if (this.d.teamOfCanvas(canvas) === undefined && !created.has(canvas)) {
+        return { ok: false, error: `canvas ${canvas} is not a superagent team's canvas` }
+      }
+      if (this.d.canvasAddRequester === undefined || this.d.canvasRemoveRequester === undefined) {
+        return { ok: false, error: 'this host does not carry canvas requester writes' }
+      }
+      const before = new Set(this.d.canvasRequesters?.(canvas) ?? [])
+      if (input.op === 'canvas.requester.add') {
+        const added = await this.d.canvasAddRequester(canvas, handle, typeof p.home === 'string' ? p.home : undefined)
+        if (!added.ok) return added
+        if (!before.has(handle)) onUndo(() => this.d.canvasRemoveRequester!(canvas, handle))
+        return { ok: true, result: { canvas, handle, home: added.home, by: `builder-blueprint ${entry.id}` } }
+      }
+      if (!before.has(handle)) return { ok: false, error: `${handle} is not a requester of canvas ${canvas}` }
+      // Removing a requester from its last link forgets its pinned home; capture it so undo puts the same home back.
+      const home = this.d.canvasCliHome?.(handle)
+      if (!this.d.canvasRemoveRequester(canvas, handle)) return { ok: false, error: `${handle} could not be removed from canvas ${canvas}` }
+      onUndo(async () => (await this.d.canvasAddRequester!(canvas, handle, home)).ok)
+      return { ok: true, result: { canvas, handle, ...(home !== undefined ? { home } : {}), by: `builder-blueprint ${entry.id}` } }
     }
     const teamId = resolve(p.team)
     const team = teamId === undefined ? undefined : this.d.team(teamId)
