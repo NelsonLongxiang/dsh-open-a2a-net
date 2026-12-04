@@ -12,9 +12,13 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createSessionLogDecoder,
   createSessionLogTailReader,
+  pageTranscript,
+  parseTranscriptEntries,
   readTranscriptTail,
+  TRANSCRIPT_PAGE_CHARS_MAX,
 } from '../../src/session-transcript.ts'
-import { readSessionPage, TranscriptCache } from '../../src/session-log-page.ts'
+import { readPlainJsonlTailSlice, readPlainJsonlTailWindow, readSessionPage, TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES, TranscriptCache, type LargeSessionLogNotice } from '../../src/session-log-page.ts'
+import { memberTurnFrom, personMessageFrom } from '../../src/superagent/session-reads.ts'
 
 const ID = 'session-1014abcdef012345'
 
@@ -138,5 +142,189 @@ describe('#1014: bounded tail reading for large / long-trailing session logs', (
     expect(entries).toHaveLength(1)
     expect(entries[0]!.text.startsWith('two-')).toBe(true)
     expect(entries[0]!.text.length).toBe(201)
+  })
+})
+
+describe('#990: avoid full-history memory amplification on large session logs and live events', () => {
+  it('bypasses full-file zstd decode on latest-page reads above tailDirectBytes and notifies onLargeLog', () => {
+    const olderFrames = Array.from({ length: 6 }, (_, i) =>
+      zstdCompressSync(assistantLine(`old-${String(i)}-` + 'a'.repeat(400), i + 1) + '\n'),
+    )
+    const lastFrame = zstdCompressSync(assistantLine('NEWEST_ZSTD_' + 'z'.repeat(600), 99) + '\n')
+    const combined = Buffer.concat([...olderFrames, lastFrame])
+    const root = writeSessionLog('session.v3.jsonl.zstd', combined)
+
+    const decodeFull = vi.fn((buf: Buffer) => createSessionLogDecoder(zstdDecompressSync)(buf))
+    const decompressSpy = vi.fn((bytes: Uint8Array, opts: { maxOutputLength: number }) => zstdDecompressSync(bytes, opts))
+    const readTail = createSessionLogTailReader(decompressSpy)
+    const notices: LargeSessionLogNotice[] = []
+
+    const page = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), decodeFull, readTail, tailDirectBytes: 128, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 1, entryCap: 120 },
+    )
+    expect(page.ok).toBe(true)
+    if (!page.ok) throw Error('expected ok')
+    expect(page.tailOnly).toBe(true)
+    expect(page.entries).toHaveLength(1)
+    expect(page.entries[0]!.text.startsWith('NEWEST_ZSTD_')).toBe(true)
+    expect(page.entries[0]!.text.length).toBe(121)
+    // Full-history decoder must NEVER be invoked on latest-page read above threshold.
+    expect(decodeFull).not.toHaveBeenCalled()
+    // Only the probe call + the single newest frame were decompressed.
+    expect(decompressSpy).toHaveBeenCalledTimes(2)
+    expect(notices).toEqual([{ id: ID, sizeBytes: combined.length, thresholdBytes: 128, mode: 'zstd-tail' }])
+
+    // Explicit --before cursor still falls back to full paged decode when under hard cap.
+    const paged = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), decodeFull, readTail, tailDirectBytes: 128 },
+      ID,
+      { before: 3, limit: 2, entryCap: 120 },
+    )
+    expect(paged.ok).toBe(true)
+    expect(decodeFull).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads only a bounded trailing fd window for large plain .jsonl logs without calling decodeFull', () => {
+    const lines = [
+      ...Array.from({ length: 40 }, (_, i) => assistantLine(`old-${String(i)}-` + 'x'.repeat(200), i + 1)),
+      userLine('PENULTIMATE_TURN', 100),
+      assistantLine('FINAL_TURN_WINDOW', 101),
+    ].join('\n') + '\n'
+    const buf = Buffer.from(lines, 'utf8')
+    const root = writeSessionLog('session.jsonl', buf)
+    const logPath = join(root, 'b1', ID, 'session.jsonl')
+
+    // Direct window helper reads strictly <= window bytes and strips any torn leading line.
+    const win = readPlainJsonlTailWindow(logPath, buf.length, 512)
+    expect(win.length).toBeLessThanOrEqual(512)
+    expect(win.toString('utf8')).toContain('FINAL_TURN_WINDOW')
+    expect(win.toString('utf8')).not.toContain('old-0-')
+
+    const decodeFull = vi.fn()
+    const notices: LargeSessionLogNotice[] = []
+    const page = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), decodeFull, tailDirectBytes: 1024, plainTailWindowBytes: 1024, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 2, entryCap: 200 },
+    )
+    expect(page.ok).toBe(true)
+    if (!page.ok) throw Error('expected ok')
+    expect(page.tailOnly).toBe(true)
+    expect(page.entries.map(e => e.text)).toEqual(['PENULTIMATE_TURN', 'FINAL_TURN_WINDOW'])
+    expect(decodeFull).not.toHaveBeenCalled()
+    expect(notices).toEqual([{ id: ID, sizeBytes: buf.length, thresholdBytes: 1024, mode: 'plain-window' }])
+  })
+
+  it('bounds retained entry text in parseTranscriptEntries to TRANSCRIPT_PAGE_CHARS_MAX without altering pageTranscript output', () => {
+    const huge = 'HEAD_' + 'q'.repeat(100_000) + '_TAIL'
+    const log = `${userLine('short', 1)}\n${assistantLine(huge, 2)}\n`
+    const parsed = parseTranscriptEntries(log)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[1]!.text.length).toBeLessThanOrEqual(TRANSCRIPT_PAGE_CHARS_MAX + 1)
+    expect(pageTranscript(parsed, { entryCap: 500 }).entries[1]!.text.length).toBe(501)
+    expect(pageTranscript(parsed, { entryCap: TRANSCRIPT_PAGE_CHARS_MAX }).entries[1]!.text.length).toBe(TRANSCRIPT_PAGE_CHARS_MAX + 1)
+    expect(pageTranscript(parsed, { entryCap: 99_999 }).entries[1]!.text.length).toBe(TRANSCRIPT_PAGE_CHARS_MAX + 1)
+    expect(pageTranscript(parsed, { entryCap: TRANSCRIPT_PAGE_CHARS_MAX }).entries[1]!.text.endsWith('……')).toBe(false)
+  })
+
+  it('personMessageFrom and memberTurnFrom scan events in reverse without mutating or copying frozen arrays', () => {
+    const events = Object.freeze([
+      { type: 'user/message', time: 1, data: { id: 'm1', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] } },
+      { type: 'assistant/message', time: 2, data: { message: { content: [{ type: 'text', text: 'reply-1' }] } } },
+      { type: 'user/message', time: 3, data: { id: 'm2', source: { kind: 'user' }, content: [{ type: 'text', text: 'latest-owner' }] } },
+      { type: 'assistant/message', time: 4, data: { message: { content: [{ type: 'text', text: 'reply-2' }] } } },
+    ])
+    expect(personMessageFrom(events)).toEqual({ id: 'm2', atMs: 3, text: 'latest-owner' })
+    expect(memberTurnFrom('session-1', events, undefined)).toEqual({ quiet: true, text: 'reply-2' })
+  })
+
+  it('R1: default 4 MiB plain window never hides a single oversized latest assistant line (with or without trailing newline)', () => {
+    // Exact reviewer counterexample shape: a single valid assistant JSONL line slightly larger than the default 4 MiB window.
+    const text = 'SYNTHETIC_LATEST_' + 'z'.repeat(TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES + 256)
+    const line = assistantLine(text, 777)
+    for (const trailingNewline of [true, false]) {
+      const buf = Buffer.from(trailingNewline ? `${line}\n` : line, 'utf8')
+      expect(buf.length).toBeGreaterThan(TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES)
+      const root = writeSessionLog('session.jsonl', buf)
+      const logPath = join(root, 'b1', ID, 'session.jsonl')
+
+      // Direct single-window slice reports droppedLeadingLine=true and returns an empty complete buffer (never a torn fragment).
+      const slice = readPlainJsonlTailSlice(logPath, buf.length, TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES)
+      expect(slice.droppedLeadingLine).toBe(true)
+      expect(slice.buffer.length).toBe(0)
+
+      // Actual default readSessionPage expands within bounded ceiling and preserves the latest message.
+      const page = readSessionPage({ roots: () => [root], cache: new TranscriptCache() }, ID, { limit: 1, entryCap: 200 })
+      expect(page.ok, `trailingNewline=${String(trailingNewline)}`).toBe(true)
+      if (!page.ok) throw Error('expected ok')
+      expect(page.total).toBe(1)
+      expect(page.entries).toHaveLength(1)
+      expect(page.entries[0]!.role).toBe('assistant')
+      expect(page.entries[0]!.text.startsWith('SYNTHETIC_LATEST_')).toBe(true)
+      expect(page.entries[0]!.text.length).toBe(201)
+    }
+  })
+
+  it('R1: tool-only tail burst expands within bounded ceiling to recover the newest visible message, and fails closed with too-large past ceiling', () => {
+    const toolLine = (i: number) => JSON.stringify({ type: 'tool/result', time: i, data: { output: 't'.repeat(240) } })
+    const log = [
+      assistantLine('EARLIER_VISIBLE_REPLY', 10),
+      ...Array.from({ length: 12 }, (_, i) => toolLine(20 + i)),
+    ].join('\n') // no trailing newline on purpose
+    const buf = Buffer.from(log, 'utf8')
+    const root = writeSessionLog('session.jsonl', buf)
+
+    // Initial 1024 B window only sees tool lines; doubling up to 8192 B recovers the visible assistant message.
+    const recovered = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 512, plainTailWindowBytes: 1024, plainTailMaxWindowBytes: 8192 },
+      ID,
+      { limit: 1, entryCap: 200 },
+    )
+    expect(recovered.ok).toBe(true)
+    if (!recovered.ok) throw Error('expected ok')
+    expect(recovered.entries.map(e => e.text)).toEqual(['EARLIER_VISIBLE_REPLY'])
+
+    // When even the hard bounded ceiling cannot reach any visible entry (offset > 0), fail closed with too-large instead of returning empty ok:true.
+    const notices: LargeSessionLogNotice[] = []
+    const rejected = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 512, plainTailWindowBytes: 1024, plainTailMaxWindowBytes: 2048, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 1, entryCap: 200 },
+    )
+    expect(rejected.ok).toBe(false)
+    if (rejected.ok) throw Error('expected too-large')
+    expect(rejected.code).toBe('too-large')
+    expect(rejected.error).toContain('bounded 2048-byte tail window')
+    expect(notices).toEqual([{ id: ID, sizeBytes: buf.length, thresholdBytes: 2048, mode: 'rejected' }])
+  })
+
+  it('R1: oversized single trailing line exceeding hard bounded ceiling fails closed with too-large (both with and without trailing newline)', () => {
+    const oversized = assistantLine('TOO_BIG_FOR_CEILING_' + 'y'.repeat(4000), 99)
+    for (const trailingNewline of [true, false]) {
+      const buf = Buffer.from(trailingNewline ? `${oversized}\n` : oversized, 'utf8')
+      const root = writeSessionLog('session.jsonl', buf)
+      const page = readSessionPage(
+        { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 512, plainTailWindowBytes: 1024, plainTailMaxWindowBytes: 2048 },
+        ID,
+        { limit: 1, entryCap: 200 },
+      )
+      expect(page.ok, `trailingNewline=${String(trailingNewline)}`).toBe(false)
+      if (page.ok) throw Error('expected too-large')
+      expect(page.code).toBe('too-large')
+    }
+  })
+
+  it('R1: a genuine tool-only log that fits completely inside the bounded ceiling still returns ok:true with 0 entries', () => {
+    const toolOnly = Array.from({ length: 8 }, (_, i) => JSON.stringify({ type: 'tool/result', time: i, data: { output: 'k'.repeat(200) } })).join('\n')
+    const root = writeSessionLog('session.jsonl', Buffer.from(toolOnly, 'utf8'))
+    const page = readSessionPage(
+      { roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 512, plainTailWindowBytes: 1024, plainTailMaxWindowBytes: 8192 },
+      ID,
+      { limit: 1, entryCap: 200 },
+    )
+    expect(page).toMatchObject({ ok: true, id: ID, total: 0, entries: [] })
+    expect('tailOnly' in page && page.tailOnly).toBeFalsy()
   })
 })

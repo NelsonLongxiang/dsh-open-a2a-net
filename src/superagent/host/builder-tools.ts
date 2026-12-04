@@ -13,6 +13,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { randomBytes } from 'node:crypto'
 import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
+import { ASSISTANT_PRESET } from './role-tools.ts'
 import type { StaffingChange, StaffingEntry, StaffingExecutor } from './staffing.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -60,7 +61,7 @@ export function orgInventory(input: InventoryInput): { [key: string]: JsonValue 
       const seat = t.seatOf(session)
       return {
         ...(seat !== undefined ? { seatId: seat } : {}), session, name: nameOf(session), preset: input.presetOf(session) ?? null,
-        kind: s.observers.includes(session) ? 'observer' : 'member',
+        kind: s.observers.includes(session) ? 'observer' : input.presetOf(session) === ASSISTANT_PRESET ? 'assistant' : 'member',
         ...(typeof profile?.role === 'string' ? { role: profile.role } : {}),
         rules: rulesOf(profile?.rules), revision: t.revisions[`member:${session}`] ?? 0,
         ...(typeof s.repos[session] === 'string' ? { repo: s.repos[session]! } : {}),
@@ -154,6 +155,8 @@ export interface BlueprintDeps {
   readonly staffing: () => StaffingExecutor | undefined
   readonly personMessage: (sessionId: string) => { id: string; atMs: number; text: string } | undefined
   readonly teamRules: (team: string) => { canvas?: string; rules: ReadonlyArray<{ name: string; text: string }>; dispatch: string } | undefined
+  /** Host-side hook invoked immediately after a blueprint is recorded so the host can immutably bind it to the active request thread. */
+  readonly onProposed?: (blueprintId: string, builderSession: string) => void
 }
 
 const entryView = (entry: StaffingEntry): Record<string, JsonValue> => JSON.parse(JSON.stringify({ id: entry.id, state: entry.state, cards: entry.cards, steps: entry.steps, ...(entry.reason !== undefined ? { reason: entry.reason } : {}) })) as Record<string, JsonValue>
@@ -211,6 +214,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       const change: StaffingChange = { id: `bp-${randomBytes(4).toString('hex')}`, source: 'owner-local', by: { session, name: '组队顾问' }, summary: String(args.summary ?? '').slice(0, 500), ops }
       const out = await staffing.submit(change)
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
+      blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
       return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules).join('\n'),
         next: cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }

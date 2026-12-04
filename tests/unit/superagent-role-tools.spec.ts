@@ -253,9 +253,81 @@ describe('the team\'s agent presets: shipped in the bundle layer, required of a 
     expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
     presets['session-m'] = 'superagent-member-work'
     expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
+    presets['session-m'] = 'personal-assistant'
+    expect(presetRefusal('session-r', ['session-m'], of)).toBeUndefined()
+    expect(presetRefusal(undefined, ['session-m'], of, true)).toContain('superagent-member')
     expect(presetRefusal('session-s', ['session-m'], of)).toContain('superagent-router')
     expect(presetRefusal('session-r', ['session-s'], of)).toContain('superagent-member')
     expect(presetRefusal('session-r', ['session-cold'], of)).toBeUndefined()
+  })
+
+  it('personal-assistant role allows read/follow-up and declared market MCP tools while refusing arbitrary MCP, extraTools grants, shell, writes, ygl, and team tools (#971)', async () => {
+    const { RoleTools, grantClass, grantableTool, isAllowedAssistantMcpTool, roleToolRefusal } = await import('../../src/superagent/host/role-tools.ts')
+    expect(roleToolRefusal('assistant', 'read')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'glob')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'grep')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'skill')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'todo_write')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'present')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'a2a_whoami')).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'schedule_create', { target: 'this_session' })).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'schedule_create', { target: 'new_session' })).toContain('this_session')
+    // Blocker 1: MCP admission is fail-closed when no market MCP server is declared; only declared non-ygl server names pass.
+    expect(isAllowedAssistantMcpTool('mcp__market__arrange_work', [])).toBe(false)
+    expect(isAllowedAssistantMcpTool('mcp__market__arrange_work', ['market'])).toBe(true)
+    expect(isAllowedAssistantMcpTool('mcp__market__nested__action', ['market'])).toBe(true)
+    expect(isAllowedAssistantMcpTool('mcp__market_evil__arrange_work', ['market'])).toBe(false)
+    expect(isAllowedAssistantMcpTool('mcp__ygl__read', ['ygl'])).toBe(false)
+    expect(isAllowedAssistantMcpTool('mcp__market__', ['market'])).toBe(false)
+    expect(roleToolRefusal('assistant', 'mcp__market__arrange_work')).toContain('[superagent-role-tools]')
+    expect(roleToolRefusal('assistant', 'mcp__market__arrange_work', undefined, [], [], ['market'])).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'mcp__market__ygllc__read', undefined, [], [], ['market'])).toBeUndefined()
+    expect(roleToolRefusal('assistant', 'mcp__filesystem__write_file', undefined, [], [], ['market'])).toContain('[superagent-role-tools]')
+    expect(roleToolRefusal('assistant', 'mcp__github__merge_pull_request', undefined, [], [], ['market'])).toContain('[superagent-role-tools]')
+    expect(roleToolRefusal('assistant', 'mcp__market_other__arrange_work', undefined, [], [], ['market'])).toContain('[superagent-role-tools]')
+    expect(roleToolRefusal('assistant', 'mcp__market__subagent', undefined, [], [], ['market'])).toContain('[superagent-role-tools]')
+    expect(roleToolRefusal('assistant', 'mcp__ygl__read', undefined, [], [], ['ygl', 'market'])).toContain('[superagent-role-tools]')
+    // Owner-blocked market tool is still refused even when its server is declared.
+    expect(roleToolRefusal('assistant', 'mcp__market__arrange_work', undefined, [], ['mcp__market__arrange_work'], ['market'])).toContain('blocked')
+    // Blocker 2: assistant takes no team extraTools grants and refuses MEMBER_WORK_TOOLS even if passed in `granted`.
+    expect(grantClass('assistant')).toBeUndefined()
+    for (const tool of ['bash', 'pwsh', 'write', 'edit', 'web_fetch', 'gitbash', 'mcp__filesystem__write_file']) {
+      expect(grantableTool('assistant', tool), tool).toBe(false)
+      expect(roleToolRefusal('assistant', tool, undefined, [tool], [], ['market']), tool).toContain('[superagent-role-tools]')
+    }
+    for (const denied of ['bash', 'pwsh', 'write', 'edit', 'web_fetch', 'subagent', 'send_message', 'a2a_route', 'superagent_route', 'a2a_ticket_report', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_outbound_request', 'mcp__ygl__trees', 'mcp__ygl__read']) {
+      expect(roleToolRefusal('assistant', denied, undefined, [], [], ['market']), denied).toBeDefined()
+    }
+    // RoleTools wiring: guard enforces declared servers, blockedTools, and ignores grantedOf for assistant; sync denies work/blocked tools.
+    let declared: string[] = []
+    let blocked: string[] = []
+    const log: string[] = []
+    const known = ['read', 'bash', 'write', 'edit', 'superagent_route', 'mcp__ygl__trees', 'mcp__market__arrange_work', 'mcp__filesystem__write_file']
+    const pa: RoleAgent = {
+      id: 'pa',
+      ctx: { [Symbol('dsh.scope')]: {}, tools: { get: name => (known.includes(name) ? {} : undefined), restrict: f => { log.push(`deny ${f.deny!.join(',')}`); return () => { log.push('lift') } } } },
+    }
+    const rt = new RoleTools({
+      roleOf: id => (id === 'pa' ? 'assistant' : undefined),
+      grantedOf: () => ['bash', 'write', 'edit', 'web_fetch'],
+      blockedOf: () => blocked,
+      assistantMcpServersOf: () => declared,
+      agentOf: () => undefined,
+      logger: { warn: () => {} },
+    })
+    expect(rt.guard('mcp__market__arrange_work', pa)).toContain('[superagent-role-tools]')
+    declared = ['market']
+    expect(rt.guard('mcp__market__arrange_work', pa)).toBeUndefined()
+    expect(rt.guard('mcp__filesystem__write_file', pa)).toContain('[superagent-role-tools]')
+    expect(rt.guard('bash', pa)).toContain('[superagent-role-tools]')
+    expect(rt.guard('web_fetch', pa)).toContain('[superagent-role-tools]')
+    blocked = ['mcp__market__arrange_work']
+    expect(rt.guard('mcp__market__arrange_work', pa)).toContain('blocked')
+    rt.sync(pa)
+    expect(log[0]).toContain('bash')
+    expect(log[0]).toContain('write')
+    expect(log[0]).toContain('mcp__market__arrange_work')
+    expect(log[0]).not.toContain('read')
   })
 
   it('the host refuses such settings', async () => {

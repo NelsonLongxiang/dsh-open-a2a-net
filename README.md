@@ -6,7 +6,7 @@ English | [中文](README_zh.md)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Version boundary:** npm `latest` is 0.8.2 in the [published release record](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5e550134ecf1dc55075bc905355e45440ee1219b/docs/release.md#082正式版已发布到-npm-的-latest-标签). Team features still depend on the host configuration. The checkout’s CLI can describe commands that are awaiting release, including device-code pairing and the profile dependency updates in #937.
+> **Stable release:** npm `latest` is **0.8.4** as checked on 2026-12-03; 0.8.5 is the release candidate in preparation. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -40,7 +40,7 @@ This is a workflow illustration, not a completed case study or a promise to acce
 - **External intake is opt-in.** A2A intake is controlled by the bot list and accept mode. GitHub Issue intake is off by default and requires owner-configured repositories and allowed users; this is not automatic monitoring of every issue.
 - **No silent expansion of authority.** Rule changes need human confirmation. Members cannot widen tickets, open sessions or directly dispatch to other teams; outbound team requests follow the configured approval flow.
 
-See the [Superagent guide shipped with 0.8.2](https://github.com/NelsonLongxiang/dsh-open-a2a-net/blob/5465acecb8312f5c38c2bf80fd82a9110df0879e/src/skill/references/superagent.md). Root teams are still marked in progress and are not represented here as a mature capability.
+See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md). Cross-team and root-team coordination depend on explicit links, admission and the deployed configuration.
 
 ### How is this different from an ordinary canvas team?
 
@@ -186,7 +186,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Delegate lifecycle | `user issue`, `import`, `list`, `revoke`, `nodes` |
 | Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
 | Node operations | `user node status`, `install`, `rollback`, `restart` |
-| Builder (read only) | `user builder inventory`, `list` |
+| Builder | `user builder inventory`, `list`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
 
 Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 
@@ -242,6 +242,7 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `receiptBypassProgressIntervalMs` | `60000` | The shortest gap between two such progress receipts for one task; closer ones are judged by team-scope and warned. `0` is accepted and means no interval (the count still applies); only a non-finite or negative value means the default. A very large finite value is effectively no further progress after the first. |
 | `receiptBypassAttentionMax` | `20` | Distinct attention questions per owed task that may skip sender team-scope as the receipt of an admitted task; resending a question that already passed is the same receipt. Over it, team-scope judges the receipt and a warning is logged. `0` is accepted and lets no attention receipt skip team-scope; only a non-finite or negative value means the default. A very large finite value is effectively no limit. |
 | `superagent` | `true` | superagent (design v4, team model v5): run superagent's own domain engine (vendored upstream `src/core`) in this host. It stays idle until a team is bound; `false` turns it off. The team is a canvas team: the owner composes it on the canvas (router and members, local or on other hosts) and binds it at `/__dsh_a2a/superagent` with the router and the allowed senders; its A2A address is the canvas address `<zone>/canvas/<name>`. The router and members run the shipped `superagent-router` / `superagent-member` agent presets; see [`superagent.md`](src/skill/references/superagent.md). Host setup for the team's MCP tools (workbench market, ygl-trees outside the presets; Chinese): [docs/ops/superagent-mcp.md](docs/ops/superagent-mcp.md). |
+| `superagentTeamRoleInPrompt` | `false` | Opt-in (#961 S1): keep dynamic superagent team role and rule definitions in a resident system-prompt section (`a2a:team-role`, order 8900, via `{{a2a_team_role}}`) and omit those repeated definition lines from ticket messages. Presets remain static; off by default. |
 | `peers` | `[]` | Seed base URLs; referred peers are learned from their cards. |
 | `delegates` | `[]` | Zone delegations: `{ name, url, publicKey }` published on the card. |
 | `team` | `'dsh'` | Team name this node exposes for direct routing. |

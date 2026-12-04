@@ -27,11 +27,12 @@ import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
 import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
-import { OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { canvasOwnerFingerprint, splitCanvasOwner } from '../canvas-id.ts'
 import type { StaffingExecutor, StaffingChange } from '../superagent/host/staffing.ts'
 import type { SidebarSends } from '../sidebar-sends.ts'
@@ -576,9 +577,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
  * @param webServer - the host's web server.
  * @param d - the context, the control-route guard, the body reader and the delegate store.
  */
-export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string }): void {
+export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string; readonly ownerDelegatesAuditPath?: string }): void {
   const { ctx, controlRoute, readJsonBody } = d
   const delegatesPath = d.ownerDelegatesPath
+  const auditPath = d.ownerDelegatesAuditPath ?? join(dirname(delegatesPath), 'owner-delegates-audit.jsonl')
   {
     // The control API's user scope (owner-delegate.ts): list for the control key; issue and revoke for the browser owner
     // only, so a remote node's owner can hand its agent a delegate without a shell on that node.
@@ -599,9 +601,24 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
+          const params = new URL(req.url ?? '/', 'http://local').searchParams
+          const wantAudit = params.get('audit') === '1' || params.get('audit') === 'true' || params.has('delegate')
+          const rawLimit = params.get('limit')
+          let limit: number | undefined
+          if (rawLimit !== null) {
+            if (!/^\d+$/.test(rawLimit)) { send(400, { ok: false, code: 'limit', error: `limit must be an integer 1..${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)}` }); return }
+            const parsed = Number(rawLimit)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > OWNER_DELEGATE_AUDIT_LIMIT_MAX) { send(400, { ok: false, code: 'limit', error: `limit must be an integer 1..${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)}` }); return }
+            limit = parsed
+          }
+          const delegateId = params.get('delegate') ?? undefined
           const text = read(delegatesPath)
           sweepPairings()
-          send(200, { delegates: (text === undefined ? [] : parseOwnerDelegates(text)).map(({ sha256: _sha, ...row }) => row), pairings: pairings.list() })
+          send(200, {
+            delegates: (text === undefined ? [] : parseOwnerDelegates(text)).map(({ sha256: _sha, ...row }) => row),
+            pairings: pairings.list(),
+            ...(wantAudit ? { audit: readOwnerDelegateAudit(auditPath, { ...(delegateId !== undefined ? { delegateId } : {}), ...(limit !== undefined ? { limit } : {}) }) } : {}),
+          })
           return
         }
         readJsonBody(req, res, (body) => {
