@@ -5352,17 +5352,16 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
 
   function resolutionPeers(): readonly string[] {
-    return config.referralTeamResolution === true ? peerStore.list() : [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url)])]
+    return [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url)])]
   }
   async function directoryPeerCandidates(fetch: (url: string) => Promise<A2aPeerCard | undefined>, team: string, failures: string[], scopedCanvasCaller?: { id: string; handle: string }): Promise<string[]> {
-    // gh#8 (N9): a team name resolves only to hosts an operator linked —
-    // the seeded subset of the peer store (config seeds, eviction-immune)
-    // plus the delegate records (config-time operator acts). The
-    // referral-learned tail stays in the store for probing and visibility,
-    // but its self-published card claims no longer bind team names
-    // (gh#8: a squatter two gossip hops away captured routes by naming
-    // itself after the target). referralTeamResolution restores the legacy
-    // whole-store basis for fleets mid-migration.
+    // gh#8 (N9) + #282 S4: a team name resolves only to hosts an operator
+    // linked — the seeded subset of the peer store (config seeds,
+    // eviction-immune) plus the delegate records (config-time operator acts).
+    // The referral-learned tail stays in the store for probing and visibility,
+    // but its self-published card claims never bind team names (gh#8: a
+    // squatter two gossip hops away captured routes by naming itself after the
+    // target).
     // #282 S2: `<canvas>@<fp8>` selects only the owner whose signed card key matches; no delegation walk.
     if (!splitQualifiedMember(team)) {
       const qualifiedRefs = [...new Set(canvasStore.list().flatMap(name=>canvasStore.membersOf(name)).filter(ref=>splitQualifiedMember(ref)?.handle===team))]
