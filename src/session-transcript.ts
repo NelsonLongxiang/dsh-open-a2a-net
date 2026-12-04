@@ -36,8 +36,6 @@ export const TRANSCRIPT_MAX_FILE_BYTES = 64 * 1024 * 1024
 export const TRANSCRIPT_MAX_STREAMING_TAIL_BYTES = 256 * 1024 * 1024
 /** Maximum newest zstd frame ranges retained in memory during fd-based tail scanning (#990). */
 export const TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES = 4096
-/** Maximum zstd frame headers scanned on a single streaming tail read (#990). */
-export const TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES = 200_000
 export const TRANSCRIPT_MAX_DECOMPRESSED_BYTES = 160 * 1024 * 1024
 export const TRANSCRIPT_ENTRY_TEXT_CAP = 500
 export const TRANSCRIPT_DEFAULT_LIMIT = 20
@@ -87,10 +85,10 @@ export function scanZstdFramesFromFd(
   fd: number,
   fileSize: number,
   maxRetained = TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES,
-  maxScan = TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES,
+  maxScan = Number.POSITIVE_INFINITY,
 ): ZstdFdScanResult {
   const retainedCap = Math.max(1, Math.floor(maxRetained))
-  const scanCap = Math.max(1, Math.floor(maxScan))
+  const scanCap = Number.isFinite(maxScan) ? Math.max(1, Math.floor(maxScan)) : Number.POSITIVE_INFINITY
   const scratch = Buffer.allocUnsafe(16)
   const ring: FrameRange[] = []
   let ringHead = 0
@@ -374,7 +372,7 @@ export function createSessionLogZstdFileTailReader(
   if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
   const maxFileBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, Math.floor(limits.maxFileBytes ?? TRANSCRIPT_MAX_STREAMING_TAIL_BYTES)))
   const maxRetainedFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES, Math.floor(limits.maxRetainedFrames ?? TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES)))
-  const maxScanFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES, Math.floor(limits.maxScanFrames ?? TRANSCRIPT_ZSTD_MAX_SCAN_FRAMES)))
+  const maxScanFrames = limits.maxScanFrames !== undefined && Number.isFinite(limits.maxScanFrames) ? Math.max(1, Math.floor(limits.maxScanFrames)) : Number.POSITIVE_INFINITY
   const maxSingleFrameBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(limits.maxSingleFrameBytes ?? TRANSCRIPT_MAX_FILE_BYTES)))
   let limitSupported: boolean | undefined
   function requireOutputLimit(): void {

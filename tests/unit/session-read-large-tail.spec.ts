@@ -4,10 +4,10 @@
  * when a long-lived session log exceeds the full-decode budget or ends with a very long trailing entry.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { closeSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import { describe, expect, it, vi } from 'vitest'
 import {
   createSessionLogDecoder,
@@ -20,6 +20,7 @@ import {
   scanZstdFrames,
   scanZstdFramesFromFd,
   TRANSCRIPT_MAX_FILE_BYTES,
+  TRANSCRIPT_MAX_STREAMING_TAIL_BYTES,
   TRANSCRIPT_PAGE_CHARS_MAX,
 } from '../../src/session-transcript.ts'
 import {
@@ -477,5 +478,137 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     const root2 = writeSessionLog('session.jsonl', Buffer.from(toolBurst, 'utf8'))
     const rejected = readSessionLogTailBounded([root2], ID, 1, { tailDirectBytes: 256, plainTailWindowBytes: 512, plainTailMaxWindowBytes: 1024 })
     expect(rejected.ok).toBe(false)
+  })
+
+  it('reads >200,000-frame append-only zstd log under 64 MiB without false scan-cap rejection and preserves chronological order (M8)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-990-many-frames-'))
+    const dir = join(root, 'b1', ID)
+    mkdirSync(dir, { recursive: true })
+    const logPath = join(dir, 'session.v4.jsonl.zstd')
+
+    // Build a minimal valid zstd frame (~25 bytes) and repeat 210,000 times (~5.2 MiB, well under 64 MiB) + 4 trailing visible frames.
+    const tinyToolFrame = zstdCompressSync('{"t":1}\n')
+    const chunk5000 = Buffer.concat(Array.from({ length: 5000 }, () => tinyToolFrame))
+    const tailFrames = [
+      zstdCompressSync(assistantLine('TAIL_ORDER_1', 101) + '\n'),
+      zstdCompressSync(assistantLine('TAIL_ORDER_2', 102) + '\n'),
+      zstdCompressSync(assistantLine('TAIL_ORDER_3', 103) + '\n'),
+      zstdCompressSync(assistantLine('TAIL_ORDER_4', 104) + '\n'),
+    ]
+    const fd = openSync(logPath, 'w')
+    try {
+      for (let i = 0; i < 42; i++) writeSync(fd, chunk5000) // 210,000 frames
+      for (const f of tailFrames) writeSync(fd, f)
+    } finally {
+      closeSync(fd)
+    }
+    const sizeBytes = statSync(logPath).size
+    expect(sizeBytes).toBeLessThan(TRANSCRIPT_MAX_FILE_BYTES)
+
+    // Default streaming tail reader succeeds on >200,000 frames and returns newest 3 entries oldest-to-newest (M8).
+    const direct = readTranscriptZstdTailFromFile(logPath, sizeBytes, { limit: 3 })
+    expect(direct.isZstd).toBe(true)
+    expect(direct.framesScanned).toBe(210_004)
+    expect(direct.framesDecoded).toBe(3)
+    expect(direct.entries.map(e => e.text)).toEqual(['TAIL_ORDER_2', 'TAIL_ORDER_3', 'TAIL_ORDER_4'])
+
+    // Page and bounded-tail routes both succeed and match exact chronological tail order.
+    const page = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), tailDirectBytes: 1024 }, ID, { limit: 3 })
+    expect(page.ok).toBe(true)
+    if (!page.ok) throw Error('expected ok')
+    expect(page.entries.map(e => e.text)).toEqual(['TAIL_ORDER_2', 'TAIL_ORDER_3', 'TAIL_ORDER_4'])
+
+    const bounded = readSessionLogTailBounded([root], ID, 3, { tailDirectBytes: 1024 })
+    expect(bounded.ok).toBe(true)
+    if (!bounded.ok) throw Error('expected ok')
+    expect(bounded.messages.map(m => m.text)).toEqual(['TAIL_ORDER_2', 'TAIL_ORDER_3', 'TAIL_ORDER_4'])
+  }, 20_000)
+
+  it('fd scanner accurately parses checksummed frames (M1), RLE blocks (M3), and dictionary-ID flags 1/2/3 (M16) and enforces single-frame/streaming/bounded caps (M6/M10/M13/M14)', () => {
+    // M1 (checksummed frame) + M3 (RLE-compressible repetitive payload) + trailing frame.
+    const checksumFrame = zstdCompressSync(assistantLine('CHECKSUM_FRAME', 1) + '\n', {
+      params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 },
+    })
+    const rleFrame = zstdCompressSync(assistantLine('RLE_' + 'A'.repeat(16_384), 2) + '\n')
+    const finalFrame = zstdCompressSync(assistantLine('AFTER_CHECKSUM_AND_RLE', 3) + '\n')
+    const combined = Buffer.concat([checksumFrame, rleFrame, finalFrame])
+    const root = writeSessionLog('session.v4.jsonl.zstd', combined)
+    const logPath = join(root, 'b1', ID, 'session.v4.jsonl.zstd')
+
+    const fd = openSync(logPath, 'r')
+    try {
+      const scan = scanZstdFramesFromFd(fd, combined.length)
+      expect(scan.frames).toEqual(scanZstdFrames(combined))
+      expect(scan.frames).toHaveLength(3)
+    } finally {
+      closeSync(fd)
+    }
+    const tail = readTranscriptZstdTailFromFile(logPath, combined.length, { limit: 2 })
+    expect(tail.entries.map(e => e.text)).toEqual([expect.stringMatching(/^RLE_A+/), 'AFTER_CHECKSUM_AND_RLE'])
+
+    // M3 explicit synthetic RLE block (blockType=1, blockSize=4096 -> 1 payload byte) + M16 synthetic dictIdFlag 1/2/3 frames.
+    const makeSyntheticFrame = (dictFlag: 0 | 1 | 2 | 3, rleBlock: boolean): Buffer => {
+      const magic = Buffer.alloc(4)
+      magic.writeUInt32LE(0xfd2fb528, 0)
+      // singleSegment=1 (0x20), contentSizeFlag=0 (1-byte FCS), dictFlag in low 2 bits
+      const fhd = Buffer.from([0x20 | dictFlag])
+      const dictBytes = dictFlag === 3 ? 4 : dictFlag
+      const dictBuf = Buffer.alloc(dictBytes, 0x55)
+      const fcsBuf = Buffer.from([0x04])
+      const blockHdr = Buffer.alloc(3)
+      // lastBlock=1, blockType = 1 (RLE, 1 byte payload) or 0 (raw, 4 bytes payload), blockSize = 4096 (RLE) or 4 (raw)
+      const hdrVal = rleBlock ? (1 | (1 << 1) | (4096 << 3)) : (1 | (0 << 1) | (4 << 3))
+      blockHdr.writeUIntLE(hdrVal, 0, 3)
+      const payload = rleBlock ? Buffer.from([0x41]) : Buffer.from([0x41, 0x42, 0x43, 0x44])
+      return Buffer.concat([magic, fhd, dictBuf, fcsBuf, blockHdr, payload])
+    }
+    const synBuf = Buffer.concat([
+      makeSyntheticFrame(0, true),
+      makeSyntheticFrame(1, false),
+      makeSyntheticFrame(2, false),
+      makeSyntheticFrame(3, false),
+      finalFrame,
+    ])
+    const synPath = join(root, 'b1', ID, 'synthetic.zstd')
+    writeFileSync(synPath, synBuf)
+    const synFd = openSync(synPath, 'r')
+    try {
+      const synScan = scanZstdFramesFromFd(synFd, synBuf.length)
+      expect(synScan.frames).toEqual(scanZstdFrames(synBuf))
+      expect(synScan.frames).toHaveLength(5)
+    } finally {
+      closeSync(synFd)
+    }
+
+    // M6: single compressed frame exceeding maxSingleFrameBytes is rejected.
+    const tightSingle = createSessionLogZstdFileTailReader(zstdDecompressSync, 1024 * 1024, { maxSingleFrameBytes: 8 })
+    expect(() => tightSingle(logPath, combined.length, { limit: 1 })).toThrow('compressed-size cap')
+
+    // M10: file exceeding maxFileBytes is rejected.
+    const tightFile = createSessionLogZstdFileTailReader(zstdDecompressSync, 1024 * 1024, { maxFileBytes: 16 })
+    expect(() => tightFile(logPath, combined.length, { limit: 1 })).toThrow('streaming file-size cap')
+
+    // M14: readSessionLogTailBounded rejects empty visible window when frames were dropped by the ring buffer.
+    const toolOnlyTail = Buffer.concat([
+      zstdCompressSync(assistantLine('DROPPED_OLD', 1) + '\n'),
+      zstdCompressSync(toolOnlyLine(2) + '\n'),
+      zstdCompressSync(toolOnlyLine(3) + '\n'),
+    ])
+    const rootDropped = writeSessionLog('session.v4.jsonl.zstd', toolOnlyTail)
+    const tightRetain = createSessionLogZstdFileTailReader(zstdDecompressSync, 1024 * 1024, { maxRetainedFrames: 2 })
+    const boundedDropped = readSessionLogTailBounded([rootDropped], ID, 1, { readZstdFileTail: tightRetain })
+    expect(boundedDropped.ok).toBe(false)
+    if (boundedDropped.ok) throw Error('expected bounded failure on dropped tool-only tail')
+    expect(boundedDropped.error).toContain('no visible transcript entry')
+
+    // M13: readSessionLogTailBounded rejects a >256 MiB sparse zstd file immediately with size cap error.
+    const sparseRoot = mkdtempSync(join(tmpdir(), 'sa-990-sparse-'))
+    const sparseDir = join(sparseRoot, 'b1', ID)
+    mkdirSync(sparseDir, { recursive: true })
+    const sparsePath = join(sparseDir, 'session.v4.jsonl.zstd')
+    writeFileSync(sparsePath, Buffer.alloc(0))
+    truncateSync(sparsePath, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES + 1024)
+    const sparseOut = readSessionLogTailBounded([sparseRoot], ID, 1)
+    expect(sparseOut).toEqual({ ok: false, error: 'session log exceeds the size cap' })
   })
 })
