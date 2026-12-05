@@ -70,7 +70,10 @@ export class SuperagentTeams {
 
   /** Every team's waiting decisions, each with the team it belongs to. */
   decisionCards(): Array<Record<string, unknown>> {
-    return [['', this.primary] as const, ...this.extras].flatMap(([id, team]) => team.decisionCards().map(card => ({ ...card, teamId: id, team: team.settings.canvas ?? '' })))
+    return [['', this.primary] as const, ...this.extras].flatMap(([id, team]) => team.decisionCards().map(card => {
+      const questionVersion = team.questionVersionOfCard(card)
+      return { ...card, teamId: id, team: team.settings.canvas ?? '', ...(questionVersion !== undefined ? { questionVersion } : {}) }
+    }))
   }
 
   /** Why a session may not join a canvas, asked of every team. */

@@ -192,7 +192,8 @@ import { SidebarSends } from './sidebar-sends.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
-import { BLOB_FILE_MAX, BlobStore, formatFileRef } from './blob-store.ts'
+import { BLOB_FILE_MAX, BlobStore, formatFileRef, parseFileRef } from './blob-store.ts'
+import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
@@ -2463,6 +2464,60 @@ export function apply(ctx: Context, bootConfig: Config): void {
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
     blobExists: sha256 => blobStore.list().some(grant => grant.sha256 === sha256),
+    // #929 / #951 S1b: read-only pre-commit verification of decision/answer file refs (zero blobStore writes before commit).
+    verifyDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+      if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
+      const ownOrigin = originOf(ownCardUrl)
+      const targetTo = `${config.team}/canvas/${canvas}`
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      const grants = blobStore.list()
+      for (const file of files) {
+        const parsed = parseFileRef(file.ref)
+        if (parsed === undefined || parsed.sha256 !== file.sha256 || parsed.size !== file.size || (ownOrigin !== '' && parsed.from !== ownOrigin)) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} must reference a staged file on this host` }
+        }
+        const liveGrant = grants.find(g => g.sha256 === file.sha256 && g.to === targetTo && g.size === file.size)
+        if (liveGrant !== undefined && blobStore.read(liveGrant) !== undefined) continue
+        const pendingGrant = grants.find(g => g.sha256 === file.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === file.size)
+        const pendingBytes = pendingGrant === undefined ? undefined : blobStore.read(pendingGrant)
+        if (pendingBytes === undefined) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is not granted to ${targetTo} or is no longer staged for this card; stage it again` }
+        }
+      }
+      return { ok: true }
+    },
+    // #929 / #951 S1b: idempotent post-commit grant promotion (called ONLY after durable ticket/decision commit; never rolls back).
+    grantDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+      if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
+      const targetTo = `${config.team}/canvas/${canvas}`
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      const grants = blobStore.list()
+      const pendingShas: string[] = []
+      for (const file of files) {
+        const liveGrant = grants.find(g => g.sha256 === file.sha256 && g.to === targetTo && g.size === file.size)
+        if (liveGrant !== undefined && blobStore.read(liveGrant) !== undefined) {
+          pendingShas.push(file.sha256)
+          continue
+        }
+        const pendingGrant = grants.find(g => g.sha256 === file.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === file.size)
+        const pendingBytes = pendingGrant === undefined ? undefined : blobStore.read(pendingGrant)
+        if (pendingBytes === undefined) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is no longer staged for this card; stage it again` }
+        }
+        const staged = blobStore.stage(pendingBytes, { name: file.name, to: targetTo, by: 'control' })
+        if (!staged.ok) {
+          return { ok: false, code: 'file-stage-failed', error: `${file.name}: ${staged.error}` }
+        }
+        pendingShas.push(file.sha256)
+      }
+      // Clean up pending grants only after every canvas grant in this committed answer has persisted.
+      for (const sha of pendingShas) blobStore.revoke(sha, pendingTo, DECISION_PENDING_BY)
+      return { ok: true }
+    },
+    discardPendingDecisionFiles: ({ files, teamId, cardId, questionVersion }) => {
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      for (const file of files) blobStore.revoke(file.sha256, pendingTo, DECISION_PENDING_BY)
+    },
     // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
@@ -4229,7 +4284,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
       sessionNodes, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
-      ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ...(staffing !== undefined ? { staffing } : {}),
+      ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ownOrigin: () => originOf(ownCardUrl), ...(staffing !== undefined ? { staffing } : {}),
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
   })
