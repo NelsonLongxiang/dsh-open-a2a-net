@@ -114,25 +114,33 @@ describe('a2a_host_quiet (#1048)', () => {
     expect(toolTaint('a2a_host_quiet', snap)).toBe('')
   })
 
-  it('computes three-zero quietness accurately across ledger rows, inbox queues, cold/canvas queues, and executor queues', () => {
+  it('computes three-zero quietness accurately across ledger rows, inbox queues, sessionNodes, cold/canvas queues, and executor queues', () => {
     const s1 = 'session-1111aaaa00000001'
-    const s2 = 'session-2222bbbb00000002'
+    const s2 = 'session-zzzzbbbb00000002'
     const s3 = 'session-import-3333cccc00000003'
+    const sNodeOnly = 'session-0000node00000005'
+    const sNodeArchived = 'session-9999arch00000006'
     const throwingAgent: HostQuietAgent = {
       id: 'session-4444dddd00000004',
       get status() { throw new Error('status unavailable') },
     }
 
+    // Deliberately insert higher id8 ('zzzzbbbb') before lower id8 ('0000node' / 'import-3333cccc') to pin running.sort() (Q17)
     const liveRoots = new Map<string, HostQuietAgent>([
-      [s1, { id: s1, status: 'idle', inbox: { nextTurn: [{}], nextStep: [] } }],
       [s2, { id: s2, status: 'running', inbox: { nextTurn: [], nextStep: [] } }],
+      [s1, { id: s1, status: 'idle', inbox: { nextTurn: [{}, {}], nextStep: [] } }],
       [s3, { id: s3, status: 'running' }],
       [String(throwingAgent.id), throwingAgent],
     ])
+    // Unit-level sessionNodes-only entries: active node counts toward sessions/running/queued (Q7); archived node is excluded (Q8)
+    const sessionNodes = new Map<string, HostQuietAgent>([
+      [sNodeOnly, { id: sNodeOnly, status: 'running', inbox: { nextTurn: [{}], nextStep: [] } }],
+      [sNodeArchived, { id: sNodeArchived, status: 'running', inbox: { nextTurn: [{}, {}], nextStep: [] } }],
+    ])
 
     const rows: QueueRow[] = [
-      // Matched to s1 (same 1 item also in s1.inbox.nextTurn -> Math.max(1, 1) = 1, no double count)
-      { taskId: 'q1', team: `host/${id8(s1)}`, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true },
+      // Matched to s1 ONLY via deliveredTo (different team alias) while s1 inbox has 2 items -> max(1, 2)=2 (pins Q12)
+      { taskId: 'q1', team: 'alias-team', deliveredTo: `host/${id8(s1)}`, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true },
       // Answered row -> NOT queued
       { taskId: 'q2', team: `host/${id8(s1)}`, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, answeredAt: 1 },
       // Acknowledged row -> NOT queued
@@ -149,6 +157,8 @@ describe('a2a_host_quiet (#1048)', () => {
 
     const snap = buildHostQuietSnapshot({
       liveRoots,
+      sessionNodes,
+      isArchived: id => id === sNodeArchived,
       id8,
       sessionTeamOf: agent => `host/${id8(String(agent.id))}`,
       ledgerRows: () => rows,
@@ -159,23 +169,23 @@ describe('a2a_host_quiet (#1048)', () => {
 
     expect(snap).toEqual({
       at: '2026-12-04T06:05:00.000Z',
-      sessions: 4,
-      running: ['2222bbbb', 'import-3333cccc'],
-      queued: 4, // s1: max(1, 1)=1 + canvas-ops: 1 + extraQueued: 2
+      sessions: 5, // 4 liveRoots + 1 active sessionNodeOnly (archived sessionNode excluded)
+      running: ['0000node', 'import-3333cccc', 'zzzzbbbb'],
+      queued: 6, // s1: max(1, 2)=2 + sNodeOnly: 1 + canvas-ops: 1 + extraQueued: 2
       inFlight: 1,
     })
 
-    // Quiet host reports all zeros
-    const quiet = buildHostQuietSnapshot({
+    // Defensive clamping: negative extraQueued (Q14) and NaN inFlightCount (Q16) clamp to 0
+    const clamped = buildHostQuietSnapshot({
       liveRoots: new Map([[s1, { id: s1, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }]]),
       id8,
       sessionTeamOf: agent => `host/${id8(String(agent.id))}`,
       ledgerRows: () => [],
-      inFlightCount: () => 0,
-      extraQueued: () => 0,
+      inFlightCount: () => Number.NaN,
+      extraQueued: () => -5,
       now: () => new Date('2026-12-04T06:06:00.000Z'),
     })
-    expect(quiet).toEqual({
+    expect(clamped).toEqual({
       at: '2026-12-04T06:06:00.000Z',
       sessions: 1,
       running: [],
@@ -358,6 +368,11 @@ describe('a2a_host_quiet (#1048)', () => {
 
     // Rewinding clock proves the in-memory row itself was never flipped to dead by peek()
     clock = 10_500
+    const peeked = ledger.peek()
+    expect(peeked[0]!.status).toBe('pending')
+    // Mutating a peek() snapshot row must not mutate ledger memory (pins L3 shallow clone)
+    ;(peeked[0] as { status: string }).status = 'dead'
+    expect(ledger.list()[0]!.status).toBe('pending')
     expect(ledger.peek()[0]!.status).toBe('pending')
   })
 
@@ -460,5 +475,150 @@ describe('a2a_host_quiet (#1048)', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('wires non-zero inFlightRoutes (I5), superagent executor queued (I3), and workspaceRegistry isArchived (I4) through plugin apply()', async () => {
+    const memberId = 'session-aa11111122223333'
+    const routerId = 'session-rr44444455556666'
+    const callerId = 'session-ca22222233334444'
+    const archivedId = 'session-ar77777788889999'
+    const coldTargetId = 'session-cc00000011112222'
+
+    const memberAgent = { id: memberId, status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
+    const routerAgent = { id: routerId, status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
+    const callerAgent = { id: callerId, status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
+    const archivedAgent = {
+      id: archivedId,
+      status: 'running',
+      inbox: { nextTurn: [{ text: 'archived-only' }], nextStep: [] },
+    } as unknown as Agent
+
+    let releaseWake!: (result: { error: { message: string } }) => void
+    let markWakeStarted!: () => void
+    const onWakeStarted = new Promise<void>(resolve => { markWakeStarted = resolve })
+
+    class FakeAgentsService extends Service {
+      readonly list: Agent[] = [memberAgent, routerAgent, callerAgent, archivedAgent]
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      requireInitiator(): Agent { return callerAgent }
+      roots(): Agent[] { return this.list }
+      get(id: Agent['id']): Agent | undefined { return this.list.find(a => a.id === id) }
+    }
+    class FakeWorkspaceRegistry extends Service {
+      readonly archivedSessionIds: readonly string[] = [archivedId]
+      constructor(ctx: Context) { super(ctx, 'workspaceRegistry') }
+    }
+    class FakeSessionController extends Service {
+      constructor(ctx: Context) { super(ctx, 'sessionController') }
+      resolveAgent(): Promise<{ error: { message: string } }> {
+        markWakeStarted()
+        return new Promise(resolve => { releaseWake = resolve })
+      }
+    }
+    class FakeWebServer extends Service {
+      constructor(ctx: Context) { super(ctx, 'webServer') }
+      register(): () => void { return () => {} }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    await ctx.plugin(FakeAgentsService)
+    await ctx.plugin(FakeWorkspaceRegistry)
+    await ctx.plugin(FakeSessionController)
+    await ctx.plugin(FakeWebServer)
+
+    const home = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-wiring-'))
+    mkdirSync(join(home, 'a2a', 'superagent'), { recursive: true })
+    // callerId & coldTargetId are joined (non-superagent) and share a canvas team so callerId can route to coldTargetId and suspend in inFlightRoutes
+    writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [callerId, coldTargetId] }), 'utf8')
+    writeFileSync(join(home, 'a2a', 'canvas.json'), JSON.stringify({ teams: [{ name: 'wire-ops', members: [callerId, coldTargetId] }] }), 'utf8')
+    // Paused superagent team with one persisted pending assignment so team.executor.queued().length === 1 (pins I3)
+    writeFileSync(join(home, 'a2a', 'superagent', 'settings.json'), JSON.stringify({
+      router: routerId,
+      paused: true,
+      serves: {
+        url: 'http://remote.invalid',
+        key: 'A'.repeat(44),
+        members: [memberId],
+      },
+    }), 'utf8')
+    writeFileSync(join(home, 'a2a', 'superagent', 'state.json'), JSON.stringify({
+      v: 1,
+      triggers: [],
+      dispositions: [],
+      threads: [],
+      tickets: [{
+        id: 'tk-queued-wiring',
+        title: 'queued assignment in executor',
+        decisionId: 'dec-1',
+        mandate: { goal: 'verify executor queue wiring', scope: [], constraints: [], doneWhen: [] },
+        channels: [],
+        assignments: [{ id: 'asg-queued-wiring', state: 'pending', createdAt: '2026-12-04T06:00:00.000Z' }],
+        inputs: [],
+        undelivered: [],
+        createdAt: '2026-12-04T06:00:00.000Z',
+        updatedAt: '2026-12-04T06:00:00.000Z',
+      }],
+      decisions: [],
+      outbox: [],
+    }), 'utf8')
+
+    apply(ctx, {
+      dshHome: home,
+      session: 'quiet-wire',
+      team: 'quiet-wire',
+      sessionNodes: true,
+      superagent: true,
+      apiKey: 'secret-control-api-key',
+      peers: [],
+      delegates: [],
+      cardTtlMs: 172_800_000,
+    })
+    ctx.emit('agent/created', { agent: memberAgent })
+    ctx.emit('agent/created', { agent: routerAgent })
+    ctx.emit('agent/created', { agent: callerAgent })
+    ctx.emit('agent/created', { agent: archivedAgent })
+
+    const quietTool = ctx.tools.get('a2a_host_quiet')
+    const routeTool = ctx.tools.get('a2a_route')
+    expect(quietTool).toBeDefined()
+    expect(routeTool).toBeDefined()
+
+    const execAs = (agent: Agent): ToolRunContext => ({ signal: new AbortController().signal, agent }) as unknown as ToolRunContext
+
+    // Start a real local async route to the shared canvas team whose only other member is coldTargetId;
+    // dispatchLocal registers inFlightRoutes before awaiting wakeColdTeam -> sessionController.resolveAgent
+    const pendingRoute = routeTool!.execute(
+      { team: 'quiet-wire/canvas/wire-ops', message: 'ping while waking', async: true },
+      execAs(callerAgent),
+    )
+    const raced = await Promise.race([
+      onWakeStarted.then(() => 'woke' as const),
+      pendingRoute.then(res => ({ early: res })),
+    ])
+    expect(raced).toBe('woke')
+
+    try {
+      const busy = await quietTool!.execute({}, execAs(memberAgent)) as HostQuietSnapshot
+      // I4: archivedAgent (running + 1 inbox item) must be excluded -> sessions=3, running=[]
+      expect(busy.sessions).toBe(3)
+      expect(busy.running).toEqual([])
+      // I3: superagent executor's queued assignment contributes +1 to queued
+      expect(busy.queued).toBe(1)
+      // I5: active in-flight route contributes +1 to inFlight
+      expect(busy.inFlight).toBe(1)
+    } finally {
+      releaseWake({ error: { message: 'test-release' } })
+      await pendingRoute
+    }
+
+    // Once the route settles, inFlight drops back to 0 while the paused executor ticket remains queued
+    const settled = await quietTool!.execute({}, execAs(memberAgent)) as HostQuietSnapshot
+    expect(settled.sessions).toBe(3)
+    expect(settled.running).toEqual([])
+    expect(settled.queued).toBe(1)
+    expect(settled.inFlight).toBe(0)
   })
 })

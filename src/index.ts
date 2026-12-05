@@ -5413,10 +5413,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerTasks()
   infoTools.registerProbe()
   // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
+  // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
   registerHostQuiet({
     ctx,
     liveRoots,
-    sessionNodes,
     isArchived: id => archivedSessionFilter()?.(id) === true,
     id8,
     sessionTeamOf: agent => sessionTeamOf(agent as Agent),
