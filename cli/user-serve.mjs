@@ -263,6 +263,15 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /teams/<id>/settings is not allowed` }
   }
 
+  // /nodes/<name>/lessons/<sessionId> (#951 S6): dsh-prompt-templates' read-only per-seat summary (#95); the plugin verifies the delegate
+  if (rest.length === 2 && rest[0] === 'lessons' && rest[1] !== '') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /lessons/<id> is not allowed` }
+    const q = new URLSearchParams({ session_id: rest[1] })
+    const limit = searchParams.get('limit')
+    if (limit !== null) q.set('limit', limit)
+    return { kind: 'upstream', nodeName, method: 'GET', path: `/plugins/dsh-prompt-templates/lessons/summary?${q.toString()}` }
+  }
+
   // /nodes/<name>/delegates/audit (#951 S3)
   if (rest.length === 2 && rest[0] === 'delegates' && rest[1] === 'audit') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /delegates/audit is not allowed` }

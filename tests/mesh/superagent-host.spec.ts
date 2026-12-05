@@ -33,6 +33,7 @@ import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, postJson, reservePor
 import {A2aSource} from '../../src/superagent/host/a2a-source.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import {pollMailbox} from '../../src/superagent/a2a-watch.ts'
+import { OWNER_DELEGATE_HEADER, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -716,6 +717,28 @@ describe('superagent engine in the a2a host', () => {
       expect(typeof svc.hasOpenTicket).toBe('function')
       expect(svc.hasOpenTicket(M_ID)).toBe(false)
       expect(svc.hasOpenTicket('session-nobody')).toBe(false)
+    } finally { await m.dispose() }
+  })
+
+  it('#951 S6: the plugin provides a2aOwnerDelegate — a live delegate is verified and audited for lesson.read, a revoked one is refused', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-host-lesson-delegate-'))
+    const m = await mount(home)
+    try {
+      const svc = m.ctx.get('a2aOwnerDelegate' as never) as unknown as { verify: (request: unknown, context: { action: string; sessionId: string }) => { ok: boolean; status?: number; code?: string; delegate?: { name: string } } }
+      expect(typeof svc.verify).toBe('function')
+      const store = join(home, 'a2a', 'owner-delegates.json')
+      const { token, record } = issueOwnerDelegate(store, 'coach', 30, {
+        read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+        write: (p, t) => { writeFileSync(p, t, 'utf8') },
+        random: () => ({ token: `dshod_${'z'.repeat(30)}`, id: 'id-lesson' }),
+        now: () => new Date(),
+      }, ['lesson.read'])
+      const request = { method: 'GET', url: '/plugins/dsh-prompt-templates/lessons/summary?session_id=session-x', headers: { [OWNER_DELEGATE_HEADER]: token } }
+      expect(svc.verify(request, { action: 'lesson.read', sessionId: 'session-x' })).toMatchObject({ ok: true, delegate: { name: 'coach' } })
+      const lines = readFileSync(join(home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(lines.at(-1)).toMatchObject({ id: record.id, action: 'lesson.read', target: 'session-x' })
+      expect(revokeOwnerDelegate(store, record.id, { read: p => readFileSync(p, 'utf8'), write: (p, t) => { writeFileSync(p, t, 'utf8') }, now: () => new Date() })).toBe(true)
+      expect(svc.verify(request, { action: 'lesson.read', sessionId: 'session-x' })).toMatchObject({ ok: false, status: 403, code: 'owner-delegate' })
     } finally { await m.dispose() }
   })
 
