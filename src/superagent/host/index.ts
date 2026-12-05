@@ -39,6 +39,7 @@ import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
@@ -2220,7 +2221,29 @@ export class SuperagentHost {
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
     return this.store.atomic(() => {
-      const known = new Set((this.store.tickets.get(ticketId)?.inputs ?? []).map(input => input.id))
+      const current = this.store.tickets.get(ticketId)
+      // #929 gap 1b: an owner recovery note on a blocked/failed ticket with no open question must lift
+      // `waitsForPerson` and reach the parked holder as a new delivery. Upstream `engine.note()` writes an
+      // automatic `kind: 'note'` input that `Tickets.addInput` holds back while `waitsForPerson(ticket)` is true;
+      // attaching a human workbench trigger delivers directly to the ticket (bypassing the router) and lifts the wait.
+      if (author === 'owner' && current !== undefined && !current.ended && waitsForPerson(current)) {
+        const trigger = this.workbenchTrigger(text)
+        this.engine.receive(trigger)
+        this.engine.attach(ticketId, trigger.id)
+        const updated = this.store.tickets.get(ticketId)!
+        const reportAt = updated.assignments.at(-1)?.report?.at
+        if (reportAt !== undefined) {
+          const attached = updated.inputs.findLast(input => input.kind === 'trigger' && input.triggerId === trigger.id)
+          if (attached !== undefined && attached.at <= reportAt) {
+            const afterReport = new Date(Date.parse(reportAt) + 1).toISOString()
+            const inputs = updated.inputs.map(input => input.id === attached.id ? { ...attached, at: afterReport } : input)
+            this.store.tickets.save({ ...updated, inputs, updatedAt: updated.updatedAt > afterReport ? updated.updatedAt : afterReport })
+            return this.store.tickets.get(ticketId)!
+          }
+        }
+        return updated
+      }
+      const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
       if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
       return ticket
@@ -5129,20 +5152,8 @@ export class SuperagentHost {
       let rows: ReadonlyArray<{ kind: string; conclusion: string | null; deadline: string | null; at: string }> | undefined
       try { rows = this.d.selfChecksOf(member) } catch { continue }
       if (rows === undefined) return out
-      const ref = { session: member, ticketId: ticket.id, title: ticket.title }
-      const current = rows.filter(row => Date.parse(row.at) >= since)
-      if (current.length === 0) {
-        const minutes = Math.floor((now - since) / 60_000)
-        if (minutes >= QUIET_MINUTES) out.push({ code: 'session-no-selfcheck', ...ref, minutes })
-        continue
-      }
-      const last = current.filter(row => row.kind === 'orphan' || row.kind === 'concluded').at(-1)
-      if (last === undefined) continue
-      if (last.kind === 'orphan' || last.conclusion === 'orphan') { out.push({ code: 'session-orphan-stop', ...ref }); continue }
-      if (last.conclusion === 'waiting' && last.deadline !== null) {
-        const due = Date.parse(last.deadline)
-        if (Number.isFinite(due) && now > due) out.push({ code: 'session-wait-overdue', ...ref, minutes: Math.floor((now - due) / 60_000), detail: last.deadline })
-      }
+      const problem = selfCheckIdle(rows, since, now, QUIET_MINUTES)
+      if (problem !== undefined) out.push({ ...problem, session: member, ticketId: ticket.id, title: ticket.title })
     }
     return out
   }

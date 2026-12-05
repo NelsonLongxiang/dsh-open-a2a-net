@@ -57,7 +57,7 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
-          · user teams · user state --team ID · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
+          · user teams · user state --team ID · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
@@ -122,7 +122,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -368,6 +368,7 @@ const TOOL_CATALOG = [
   ['a2a_teams', '列/搜可达队：本机行+远端 peer 行（teamScopeInfo 开时跟随协作圈）'],
   ['a2a_route', '向远端队发消息并等回复（长任务用 async；context_id 续谈）'],
   ['a2a_status', '网络健康：peers 质量分、在途路由、近期活动环、幂等窗占用'],
+  ['a2a_host_quiet', '面向团队成员的只读三空核验：仅返回 {at, sessions, running, queued, inFlight}，不含令牌/配置/他队内容'],
   ['a2a_tasks', '账本三层对账：pending（欠回执）/dead（超期）/archived（已结算）'],
   ['a2a_task_read', '按任务号读回投递给本会话的任务原文（只限接收会话；CLI 的原文本就在 inbox 里）'],
   ['a2a_probe', '探活整个 tracked fleet 或单 peer：可达性+往返延迟+失败原因'],
@@ -844,8 +845,8 @@ const userHeaders = (base = homeKey()) => {
 }
 const dshHome = () => flag('--dsh-home') ?? envValue('DSH_HOME') ?? join(homedir(), '.dsh')
 
-async function userCall(method, path, body, base = homeKey()) {
-  const res = await homeFetch(`${base}${path}`, { method, headers: { ...userHeaders(base), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+async function userCall(method, path, body, base = homeKey(), signal) {
+  const res = await homeFetch(`${base}${path}`, { method, signal, headers: { ...userHeaders(base), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
   const out = await replyOf(res)
   if (res.status === 401) die(keyHint(401))
   return out
@@ -1109,6 +1110,13 @@ async function cmdUser() {
   if (sub === 'builder') { await cmdUserBuilder(words); return }
   if (sub === 'teams') { printOut(await userCall('GET', '/__dsh_a2a/superagent/teams'), out => { for (const t of out.teams ?? []) console.log(`${String(t.id || '(primary)').padEnd(24)} ${String(t.address ?? '')}  ${t.open ? 'open' : 'closed'}${typeof t.label === 'string' ? `  ${t.label}` : ''}`) }); return }
   const team = flag('--team')
+  if (sub === 'watch') {
+    const { watchOptions, userWatch } = await import('./user-watch.mjs')
+    let options
+    try { if (words.length !== 0) throw Error('user watch takes flags only'); options = watchOptions(team, flag('--interval'), flag('--focus')) } catch (error) { usage(error.message) }
+    await userWatch((path, signal) => userCall('GET', path, undefined, homeKey(), signal), options, has('--json'))
+    return
+  }
   if (sub === 'ticket') {
     const [op, id, ...rest] = words
     const reason = flag('--reason')

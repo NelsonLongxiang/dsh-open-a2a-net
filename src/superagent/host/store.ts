@@ -118,6 +118,13 @@ export class JsonRepositories implements Repositories {
     save: (trigger: Trigger): void => { this.triggerRows.set(trigger.id, clone(trigger)) },
     disposition: (id: string): TriggerDisposition | undefined => clone(this.dispositionRows.get(id)),
     saveDisposition: (id: string, value: TriggerDisposition): void => { this.dispositionRows.set(id, clone(value)) },
+    /** Zero-clone A2A non-human task id lookup for hot receipt passes (#990). */
+    a2aTaskOf: (id: string): string | undefined => {
+      const trigger = this.triggerRows.get(id)
+      return trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address.task : undefined
+    },
+    /** Zero-clone trigger timestamp lookup for hot receipt horizon checks (#990). */
+    atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
   }
   readonly threads = {
     get: (key: string): Thread | undefined => clone(this.threadRows.get(key)),
@@ -173,11 +180,22 @@ export class JsonRepositories implements Repositories {
       for (const ticket of this.ticketRows.values()) if (predicate(ticket)) count += 1
       return count
     },
+    /** Read-only existence check without cloning stored ticket payloads (#990). */
+    some: (predicate: (ticket: Readonly<Ticket>) => boolean): boolean => {
+      for (const ticket of this.ticketRows.values()) if (predicate(ticket)) return true
+      return false
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),
     save: (decision: Decision): void => { this.decisionRows.set(decision.id, clone(decision)) },
     byThread: (key: string): Decision[] => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(clone),
+    /** Filter before cloning so hot receipt scans never deep-clone historical decisions (#990). */
+    where: (predicate: (decision: Readonly<Decision>) => boolean): Decision[] => {
+      const out: Decision[] = []
+      for (const decision of this.decisionRows.values()) if (predicate(decision)) out.push(clone(decision))
+      return out
+    },
     list: (): Decision[] => [...this.decisionRows.values()].map(clone),
   }
   /** The Outbox's rows (not part of the engine's Repositories port). */
