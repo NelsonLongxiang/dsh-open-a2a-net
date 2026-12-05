@@ -277,6 +277,17 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(audit.status).toBe(200)
       expect(audit.json.echoedUrl).toBe('/__dsh_a2a/owner-delegates/audit?delegate_id=del-coach&limit=10')
 
+      // Lessons summary (#951 S6): forwarded to dsh-prompt-templates' read-only route; only session_id and limit travel
+      const lessons = await call('GET', '/nodes/coach/lessons/session-1?limit=5&evil=1&team=x', auth)
+      expect(lessons.status).toBe(200)
+      expect(lessons.json.echoedUrl).toBe('/plugins/dsh-prompt-templates/lessons/summary?session_id=session-1&limit=5')
+      const trickyLessons = await call('GET', `/nodes/coach/lessons/${encodeURIComponent('a&session_id=other#')}`, auth)
+      const trickyLessonsUrl = new URL(trickyLessons.json.echoedUrl as string, 'http://127.0.0.1')
+      expect(trickyLessonsUrl.pathname).toBe('/plugins/dsh-prompt-templates/lessons/summary')
+      expect(trickyLessonsUrl.searchParams.getAll('session_id')).toEqual(['a&session_id=other#'])
+      expect((await call('POST', '/nodes/coach/lessons/session-1', { ...auth, 'Content-Type': 'application/json' }, '{}')).status).toBe(405)
+      expect((await call('GET', '/nodes/coach/lessons', auth)).status).toBe(404)
+
       // 5. Redirect refusal + secret redaction on upstream JSON (values & keys W8) & non-JSON replies
       mode = 'redirect'
       const redir = await call('GET', '/nodes/coach/sessions', auth)
