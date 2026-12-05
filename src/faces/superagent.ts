@@ -24,6 +24,7 @@ import type { JoinedSessions } from '../joined-store.ts'
 import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
 import { DECISION_PENDING_BY, decisionPendingAudience } from '../superagent/host/decisions.ts'
 import type { SuperagentHost } from '../superagent/host/index.ts'
+import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.ts'
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
@@ -136,7 +137,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           // The team page's 搜索: this team's records only, like the state it reads.
           const search = params.get('search')
           if (search !== null) { send(200, asked.search(search)); return }
-          send(200, asked.state())
+          // #1088: `only`, `open` and `summaryMax` trim the state on this side; with none of them it is all of it, as before.
+          const query = parseStateQuery(params)
+          if ('error' in query) { send(400, { ok: false, error: query.error, sections: STATE_SECTIONS }); return }
+          send(200, asked.state(query))
           return
         }
         readJsonBody(req, res, (body) => {

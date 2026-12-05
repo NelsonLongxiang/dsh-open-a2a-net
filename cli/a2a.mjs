@@ -57,7 +57,7 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
-          · user teams · user state --team ID · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
+          · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
@@ -122,8 +122,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
-const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
+const VALUE_FLAGS = new Set(['--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
+const SWITCHES = new Set(['--open-only', '--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1058,6 +1058,23 @@ async function cmdUserBuilder(words) {
   }
 }
 
+/**
+ * `GET /__dsh_a2a/superagent` for `user state` (#1088). `--only A,B`, `--open-only` and `--summary-max N` have the host leave out what is
+ * not asked for. The plain listing reads only the open tickets and the member tools, so it asks for just those; `--json` with none of
+ * the three is the whole state, as before. A host that predates the parameters ignores them and returns everything.
+ */
+function userStatePath(team) {
+  const query = []
+  if (team !== undefined) query.push(`teamId=${encodeURIComponent(team)}`)
+  const only = flag('--only'), max = flag('--summary-max')
+  const trimmed = only !== undefined || has('--open-only') || max !== undefined
+  if (only !== undefined) query.push(`only=${encodeURIComponent(only)}`)
+  if (has('--open-only') || (!trimmed && !has('--json'))) query.push('open=1')
+  if (max !== undefined) query.push(`summaryMax=${encodeURIComponent(max)}`)
+  if (!trimmed && !has('--json')) query.push('only=tickets,memberTools')
+  return `/__dsh_a2a/superagent${query.length > 0 ? `?${query.join('&')}` : ''}`
+}
+
 async function cmdUser() {
   const [sub, ...words] = positionals()
   if (sub === 'issue') {
@@ -1205,7 +1222,7 @@ async function cmdUser() {
     }
     usage('usage: a2a user ticket (priority|stop) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', `/__dsh_a2a/superagent${team !== undefined ? `?teamId=${encodeURIComponent(team)}` : ''}`), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
     const reason = rest.join(' '), score = Number(raw)

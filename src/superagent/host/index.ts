@@ -48,6 +48,7 @@ import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, Decisi
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
+import type { StateQuery } from './state-query.ts'
 import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
@@ -80,6 +81,23 @@ export interface SuperagentMemberRow {
   readonly repo?: string
   /** Tooltip summary of the member's profile role and enabled rules, when configured. */
   readonly tip?: string
+}
+
+/** A text cut to `max` code units without leaving half a surrogate pair. */
+function cutText(text: string, max: number): string {
+  const last = text.charCodeAt(max - 1)
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max)
+}
+
+/** A ticket whose reports' summaries are cut to `max` characters; one with no longer summary comes back as it was. */
+function shortSummaries<T extends { assignments: readonly { report?: { summary: string } }[] }>(ticket: T, max: number): T {
+  if (!ticket.assignments.some(a => a.report !== undefined && a.report.summary.length > max)) return ticket
+  return {
+    ...ticket,
+    assignments: ticket.assignments.map(a => a.report !== undefined && a.report.summary.length > max
+      ? { ...a, report: { ...a.report, summary: cutText(a.report.summary, max), summaryTruncated: true } }
+      : a),
+  }
 }
 
 /** Lightweight team member snapshot returned by `GET /__dsh_a2a/superagent/members` (#1031). */
@@ -5780,53 +5798,83 @@ export class SuperagentHost {
     return { priority: q.priority, reason: queueReason(q.reason, minutes), ...(q.member !== undefined ? { member: this.displayName(q.member) } : {}), ...(q.repo !== undefined ? { repo: q.repo } : {}), ...(since !== undefined ? { since } : {}), ...(q.refusedAt !== undefined ? { refusedAt: q.refusedAt } : {}) }
   }
 
-  state(): Record<string, unknown> {
-    const messages = this.store.messages.list()
-    const repliesOf = (thread: string): StoredMessage[] => messages.filter(row => row.message.channel.source === 'workbench' && row.message.channel.thread === thread)
-    return {
-      health: this.health(),
-      // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
-      ygl: { ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) },
-      settings: this.settings,
-      ...(this.canvasProblem() !== undefined ? { canvasProblem: this.canvasProblem() } : {}),
-      ...(this.servesProblem() !== undefined ? { servesProblem: this.servesProblem() } : {}),
-      canvases: [...(this.d.canvasNames?.() ?? [])],
-      policyVersion: policyVersion(this.settingsValue),
-      ruleChanges: this.ruleChanges.view(),
-      a2a: { enabled: this.settingsValue.sources.a2a, address: this.a2a.address ?? null, health: this.a2a.health },
-      refusals: { counts: Object.fromEntries(this.refusalCounts), recent: [...this.refusalRecent] },
-      credentialAudit: [...this.credentialHits],
-      mcp: { servers: this.mcp.status(), calls: this.mcp.calls().slice(-50) },
-      memberTools: this.memberTools(),
-      settingsHistory: this.settingsHistory.list(),
-      casts: this.castsView(),
-      modelResults: Object.fromEntries(this.modelResults),
-      ...(this.prs.problem !== undefined ? { pullRequestProblem: this.prs.problem } : {}),
-      ...(this.issues.problem !== undefined ? { githubIssuesProblem: this.issues.problem } : {}),
-      // #918: metadata only; neither the reply body nor command errors belong in this retry view.
-      replyRetries: messages.filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
-        .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
-      deliverables: this.deliverableRows(),
-      deliverablesReady: this.deliverables.ready,
-      deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
-      reviews: this.reviews.list(),
-      outbound: this.outbound.list(),
-      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
-      ...(this.settingsValue.serves !== undefined ? { serves: this.settingsValue.serves } : {}),
-      ...(this.store.loadError !== undefined ? { error: this.store.loadError } : {}),
-      threads: this.store.threads.list().map(thread => ({
-        key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
-        evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
-        pending: thread.pending,
-        triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...this.store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
-          .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
-          .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
-        decisions: this.store.decisions.byThread(thread.key),
-        replies: thread.ref.source === 'workbench' ? repliesOf(thread.ref.id) : [],
-      })),
-      // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
-      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
+  /**
+   * The team state the owner's workbench and `a2a-net user state` read. With a `query` it computes and returns only what was
+   * asked for (#1088): the thread and ticket histories dominate its size and only ever grow, so a section nobody named is
+   * not built. No `query`: every section, as before.
+   */
+  state(query: StateQuery = {}): Record<string, unknown> {
+    const wanted = query.only === undefined ? undefined : new Set(query.only)
+    const openOnly = query.openOnly === true
+    const summaryMax = query.summaryMax
+    const out: Record<string, unknown> = {}
+    const put = (key: string, make: () => unknown): void => {
+      if (wanted !== undefined && !wanted.has(key)) return
+      const value = make()
+      if (value !== undefined) out[key] = value
     }
+    let loaded: StoredMessage[] | undefined
+    const messages = (): StoredMessage[] => { loaded ??= this.store.messages.list(); return loaded }
+    put('health', () => this.health())
+      // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
+    put('ygl', () => ({ ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) }))
+    put('settings', () => this.settings)
+    put('canvasProblem', () => this.canvasProblem())
+    put('servesProblem', () => this.servesProblem())
+    put('canvases', () => [...(this.d.canvasNames?.() ?? [])])
+    put('policyVersion', () => policyVersion(this.settingsValue))
+    put('ruleChanges', () => this.ruleChanges.view())
+    put('a2a', () => ({ enabled: this.settingsValue.sources.a2a, address: this.a2a.address ?? null, health: this.a2a.health }))
+    put('refusals', () => ({ counts: Object.fromEntries(this.refusalCounts), recent: [...this.refusalRecent] }))
+    put('credentialAudit', () => [...this.credentialHits])
+    put('mcp', () => ({ servers: this.mcp.status(), calls: this.mcp.calls().slice(-50) }))
+    put('memberTools', () => this.memberTools())
+    put('settingsHistory', () => this.settingsHistory.list())
+    put('casts', () => this.castsView())
+    put('modelResults', () => Object.fromEntries(this.modelResults))
+    put('pullRequestProblem', () => this.prs.problem)
+    put('githubIssuesProblem', () => this.issues.problem)
+      // #918: metadata only; neither the reply body nor command errors belong in this retry view.
+    put('replyRetries', () => messages().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
+        .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })))
+    put('deliverables', () => this.deliverableRows())
+    put('deliverablesReady', () => this.deliverables.ready)
+    put('deliverableConflicts', () => [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))])
+    put('reviews', () => this.reviews.list())
+    put('outbound', () => this.outbound.list())
+    put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
+    put('serves', () => this.settingsValue.serves)
+    put('error', () => this.store.loadError)
+    put('threads', () => {
+      // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
+      const repliesByThread = new Map<string, StoredMessage[]>()
+      for (const row of messages()) {
+        if (row.message.channel.source !== 'workbench') continue
+        const thread = row.message.channel.thread
+        if (thread === undefined) continue
+        const list = repliesByThread.get(thread)
+        if (list === undefined) repliesByThread.set(thread, [row]); else list.push(row)
+      }
+      // `open`: the threads somebody is still waiting on, or whose open tickets follow them.
+      const openIds = openOnly ? new Set(this.store.tickets.list().filter(ticket => ticket.ended === undefined).map(ticket => ticket.id)) : undefined
+      return this.store.threads.list()
+        .filter(thread => openIds === undefined || thread.pending.length > 0 || Boolean(thread.evaluating) || thread.subscriptions.some(id => openIds.has(id)))
+        .map(thread => ({
+          key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
+          evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
+          pending: thread.pending,
+          triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...this.store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
+            .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
+            .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
+          decisions: this.store.decisions.byThread(thread.key),
+          replies: thread.ref.source === 'workbench' ? repliesByThread.get(thread.ref.id) ?? [] : [],
+        }))
+    })
+    // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
+    put('tickets', () => this.store.tickets.list().filter(ticket => !openOnly || ticket.ended === undefined)
+      .map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) }))
+      .map(ticket => summaryMax === undefined ? ticket : shortSummaries(ticket, summaryMax)))
+    return out
   }
 
   /**

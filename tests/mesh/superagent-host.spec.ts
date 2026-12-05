@@ -123,6 +123,28 @@ beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw n
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('superagent engine in the a2a host', () => {
+  it('#1088 GET /__dsh_a2a/superagent trims the state on the host: only, open, summaryMax; a bad name is a 400', async () => {
+    const m = await mount(tmpHome())
+    try {
+      expect(await m.team(R_ID, [M_ID, X_ID])).toMatchObject({ ok: true })
+      const get = async (query: string): Promise<{ status: number; body: Record<string, any> }> => {
+        const res = await retryOnStaleSocket(() => globalThis.fetch(`http://127.0.0.1:${m.port}/__dsh_a2a/superagent${query}`, { headers: { Connection: 'close' } }))
+        return { status: res.status, body: await res.json() as Record<string, any> }
+      }
+      const full = await get('')
+      expect(full.status).toBe(200)
+      expect(Object.keys(full.body)).toEqual(expect.arrayContaining(['health', 'settings', 'executor', 'threads', 'tickets']))
+      const picked = await get('?only=health,tickets&open=1&summaryMax=50')
+      expect(picked.status).toBe(200)
+      expect(Object.keys(picked.body)).toEqual(['health', 'tickets'])
+      expect(picked.body.tickets.every((t: { ended?: unknown }) => t.ended === undefined)).toBe(true)
+      const wrong = await get('?only=tickts')
+      expect(wrong.status).toBe(400)
+      expect(wrong.body).toMatchObject({ ok: false, error: 'only: unknown section tickts' })
+      expect(wrong.body.sections).toContain('tickets')
+      expect((await get('?summaryMax=3')).status).toBe(400)
+    } finally { await m.dispose() }
+  })
   it('#821 whoami reports only the caller approval status and follows live owner settings', async () => {
     const m = await mount(tmpHome())
     try {

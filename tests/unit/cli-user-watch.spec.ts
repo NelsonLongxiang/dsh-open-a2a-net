@@ -58,7 +58,7 @@ describe('#924 user watch command', () => {
       expect(out.code).toBe(0)
       expect(out.stdout.trim().split(String.fromCharCode(10)).map(s => JSON.parse(s))).toMatchObject([{ type: 'IDLE', member: 'a', ticket: 't' }, { type: 'BACK', member: 'a' }])
       expect(f.requests.length).toBeGreaterThanOrEqual(3)
-      expect(f.requests.every(r => r.method === 'GET' && r.url === '/__dsh_a2a/superagent?teamId=team%20x' && r.delegate === TOKEN)).toBe(true)
+      expect(f.requests.every(r => r.method === 'GET' && r.url === '/__dsh_a2a/superagent?teamId=team%20x&only=settings,executor,tickets,health,memberTools' && r.delegate === TOKEN)).toBe(true)
       expect(out.stdout + out.stderr).not.toContain(TOKEN)
       expect(f.unchanged()).toBe(true)
     } finally { await f.close() }
