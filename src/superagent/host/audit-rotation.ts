@@ -81,6 +81,8 @@ export function rotateAuditIfNeeded(auditPath: string, now: Date, limits: AuditL
   // Two rotations inside the same millisecond would collide; keep the first and take the next sequence number.
   let archivePath = join(dirname(auditPath), auditArchiveName(auditPath, now))
   for (let seq = 2; exists(archivePath) && seq < 1000; seq += 1) archivePath = join(dirname(auditPath), auditArchiveName(auditPath, now, seq))
+  // Out of sequence numbers for this millisecond: leave the live file in place rather than rename over a segment.
+  if (exists(archivePath)) return { rotated: false }
   try { renameSync(auditPath, archivePath); return { rotated: true, archivePath } } catch { return { rotated: false } }
 }
 

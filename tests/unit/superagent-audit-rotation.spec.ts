@@ -120,6 +120,19 @@ describe('segment order inside one millisecond (#1093 review)', () => {
     ])
   })
 
+  it('out of sequence numbers inside one millisecond: keeps the live file and overwrites no segment', () => {
+    const at = new Date('2026-12-05T20:00:00.000Z')
+    const names = [auditArchiveName(audit, at), ...Array.from({ length: 998 }, (_, i) => auditArchiveName(audit, at, i + 2))]
+    for (const name of names) writeFileSync(join(dir, name), 'segment ' + name + '\n', 'utf8')
+    write(line('live'))
+    expect(rotateAuditIfNeeded(audit, at, { maxBytes: 1 })).toEqual({ rotated: false })
+    expect(rows()).toHaveLength(1) // still the live file
+    for (const name of names) expect(readFileSync(join(dir, name), 'utf8')).toBe('segment ' + name + '\n')
+    expect(archives()).toHaveLength(999)
+    // The next millisecond has all of its sequence numbers again.
+    expect(rotateAuditIfNeeded(audit, new Date(at.getTime() + 1), { maxBytes: 1 })).toMatchObject({ rotated: true })
+  })
+
   it('reads the newest rows first across segments rotated inside one millisecond', () => {
     // Fixed clock and a 1-byte limit: every append rotates the previous row, so 12 rows are 11 segments of one stamp plus the live file.
     const b = new OwnerDelegates(join(dir, 'owner-delegates.json'), audit, () => NOW, { maxBytes: 1 })
