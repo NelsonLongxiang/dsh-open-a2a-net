@@ -7,12 +7,16 @@
  *   token stops at once (the file is read on every check).
  * - Issuing writes the store file under `<dsh-home>/a2a/`, so it takes this machine's account (`a2a-net user issue`):
  *   whoever can write that directory already owns the host.
- * - Every accepted use is appended to `owner-delegates-audit.jsonl` with the delegate's name, method and path.
+ * - Every use is appended to `owner-delegates-audit.jsonl` with the delegate's name, method and path (a refused attempt too,
+ *   #951 S6). The live file keeps the last 30 days or 50 MB, whichever it reaches first; older rows move to
+ *   `owner-delegates-audit-archive/` and are never deleted (#1094).
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/owner-delegate
  */
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
+import { dirname, join } from 'node:path'
+import { trimAuditFile, type AuditRetention } from './audit-retention.ts'
 import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { validOwnerScope, type OwnerAction } from './owner-delegate-scope.ts'
 
@@ -24,6 +28,24 @@ export const OWNER_DELEGATE_CALLER_HEADER = 'x-dsh-owner-caller'
 const CALLER_MAX = 80
 /** Maximum audit rows returned by {@link readOwnerDelegateAudit}. */
 export const OWNER_DELEGATE_AUDIT_LIMIT_MAX = 200
+/** The live audit file keeps rows from this many days back (#1094). */
+export const OWNER_DELEGATE_AUDIT_MAX_AGE_DAYS = 30
+/** The live audit file may not grow past this many bytes (#1094). */
+export const OWNER_DELEGATE_AUDIT_MAX_BYTES = 50 * 1024 * 1024
+/** After a size trim the live file holds this share of the limit, so the next trim is not a few rows away. */
+const AUDIT_LOW_WATER_RATIO = 0.8
+const AUDIT_ARCHIVE_DIR = 'owner-delegates-audit-archive'
+const AUDIT_CHECK_EVERY_MS = 60 * 60 * 1000
+const AUDIT_RETRY_BACKOFF_MS = 60 * 60 * 1000
+
+/** What {@link OwnerDelegates} keeps in the live audit file; each part may be overridden (tests do). */
+export interface OwnerDelegateAuditRetention extends Partial<AuditRetention> {
+  /** How often the age limit is looked at when the file is under its size limit. */
+  readonly checkEveryMs?: number
+  /** How long to wait after a trim failed before trying again. */
+  readonly retryBackoffMs?: number
+}
+
 /** Default audit rows returned by {@link readOwnerDelegateAudit}. */
 export const OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT = 50
 
@@ -126,7 +148,39 @@ export class OwnerDelegates {
     private readonly storePath: string,
     private readonly auditPath: string,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+    retention: OwnerDelegateAuditRetention = {},
+  ) {
+    this.retention = {
+      maxAgeMs: retention.maxAgeMs ?? OWNER_DELEGATE_AUDIT_MAX_AGE_DAYS * 86_400_000,
+      maxBytes: retention.maxBytes ?? OWNER_DELEGATE_AUDIT_MAX_BYTES,
+      lowWaterRatio: retention.lowWaterRatio ?? AUDIT_LOW_WATER_RATIO,
+      archiveDir: retention.archiveDir ?? join(dirname(auditPath), AUDIT_ARCHIVE_DIR),
+      chunkBytes: retention.chunkBytes ?? 64 * 1024,
+    }
+    this.checkEveryMs = retention.checkEveryMs ?? AUDIT_CHECK_EVERY_MS
+    this.retryBackoffMs = retention.retryBackoffMs ?? AUDIT_RETRY_BACKOFF_MS
+  }
+
+  private readonly retention: AuditRetention
+  private readonly checkEveryMs: number
+  private readonly retryBackoffMs: number
+  private nextAgeCheckAt = 0
+  private retryAfter = 0
+
+  /**
+   * Keep the live audit file inside its limits. Never throws and never changes whether the use that just wrote its line
+   * counts as recorded: a failed trim only leaves the file longer, and it is not tried again for a while.
+   */
+  private enforceRetention(): void {
+    const at = this.now().getTime()
+    if (at < this.retryAfter) return
+    try {
+      const overSize = statSync(this.auditPath).size > this.retention.maxBytes
+      if (!overSize && at < this.nextAgeCheckAt) return
+      this.nextAgeCheckAt = at + this.checkEveryMs
+      trimAuditFile(this.auditPath, this.retention, at)
+    } catch { this.retryAfter = at + this.retryBackoffMs }
+  }
 
   /**
    * Check a presented token.
@@ -174,8 +228,9 @@ export class OwnerDelegates {
     const more = Object.fromEntries(Object.entries(extra ?? {}).filter(([key]) => !['at', 'id', 'name', 'method', 'path'].includes(key)))
     try {
       appendFileSync(this.auditPath, `${JSON.stringify({ at: this.now().toISOString(), id: who.id, name: who.name, method: request.method ?? '', path, ...more })}\n`, { encoding: 'utf8', mode: 0o600 })
-      return true
     } catch { return false }
+    this.enforceRetention()
+    return true
   }
 }
 
