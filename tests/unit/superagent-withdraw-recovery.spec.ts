@@ -177,7 +177,8 @@ describe('#929 / #951 S1b withdrawal failure recovery & special-card boundaries'
       // Retrying withdraw on OLD card recovers decisions.json without sending a second notice and without touching the NEW question!
       const recovered = m.h.decide(oldCard.id, 'withdraw', undefined, 'old question dropped')
       expect(recovered).toMatchObject({ ok: true, id: oldCard.id, state: 'withdrawn', recovered: true })
-      expect(m.h.decisions.get(oldCard.id)?.withdrawn).toMatchObject({ by: 'owner', reason: 'old question dropped' })
+      // The recovered record names the generation it closed, so a later re-ask of the same words is not hidden by it.
+      expect(m.h.decisions.get(oldCard.id)?.withdrawn).toMatchObject({ by: 'owner', reason: 'old question dropped', questionVersion: oldQv })
 
       // New question is 100% untouched and still waiting!
       expect(m.h.store.tickets.get(m.ticketId)?.attention?.id).toBe(newAttentionId)
@@ -186,6 +187,38 @@ describe('#929 / #951 S1b withdrawal failure recovery & special-card boundaries'
       // Zero duplicate withdrawal notice sent to holder!
       await new Promise(resolveWait => setTimeout(resolveWait, 50))
       expect(m.delivered.filter(d => d.member === 'session-m1' && d.text.includes(`[属主撤卡 ${oldCard.id}`))).toHaveLength(1)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('recovers a half-finished withdrawal after the same words were asked again: the archived record names the closed generation and the new question stays visible', async () => {
+    const m = await makeTeam()
+    try {
+      const question = 'Use option A or B?'
+      const ask = () => m.h.report('session-m1', { state: 'blocked', summary: 'Need clarification', question, decision: { level: 'P1', options: ['Option A', 'Option B'], recommended: 'Option A' } }, m.ticketId)
+      expect(ask()).toMatchObject({ ok: true })
+      const card = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv1 = m.h.questionVersionOfCard(card)!
+
+      // The ticket side commits the withdrawal, then the decision book fails: the card is not yet recorded as withdrawn.
+      const spy = vi.spyOn(m.h.decisions, 'ownerWithdraw').mockImplementationOnce(() => { throw new Error('decisions.json full') })
+      expect(m.h.decide(card.id, 'withdraw', undefined, 'asked too early', undefined, false, qv1)).toMatchObject({ ok: false, code: 'storage' })
+      spy.mockRestore()
+
+      // The holder asks the very same question again (same card id, new generation).
+      expect(ask()).toMatchObject({ ok: true })
+      const qv2 = m.h.store.tickets.get(m.ticketId)?.attention?.id
+      expect(qv2).toBeDefined()
+      expect(qv2).not.toBe(qv1)
+
+      // Retrying the old withdrawal finishes it on the archived generation and leaves the new question alone.
+      const recovered = m.h.decide(card.id, 'withdraw', undefined, 'asked too early', undefined, false, qv1)
+      expect(recovered).toMatchObject({ ok: true, state: 'withdrawn', recovered: true })
+      const archived = m.h.decisions.get(`${card.id}@${qv1}`)
+      expect(archived?.withdrawn).toMatchObject({ by: 'owner', questionVersion: qv1 })
+      expect(m.h.store.tickets.get(m.ticketId)?.attention?.id).toBe(qv2)
+      expect(m.h.decisionCards().filter(c => c.ticketId === m.ticketId)).toHaveLength(1)
     } finally {
       await m.h.stop()
     }
