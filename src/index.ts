@@ -2301,7 +2301,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const transcriptCache = new TranscriptCache()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
+    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2588,12 +2588,22 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
-    // A member's turn ending is the executor's turn-end fact (PR-C1).
-    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); team?.memberIdle(id); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
-    // A failed turn is retried or fails the ticket for a person (upstream); without this it read as still working.
-    ctx.on('agent/error', ({ agent, error }) => { superagentTeams!.ofSession(String(agent.id))?.memberFailed(String(agent.id), error) })
-    // PR-F: an Input counts as read once the member's session takes the message carrying it into its history.
-    ctx.on('agent/inbox/claimed', ({ agent }) => { superagentTeams!.ofSession(String(agent.id))?.memberClaimed(String(agent.id)) })
+    // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
+    const endedTurnOf = (agent: Agent): number | undefined => {
+      const events = sessionEventsOf(agent)
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const e = events[i] as { type?: unknown; data?: { turn?: unknown } } | undefined
+        if (e?.type === 'turn/end' && typeof e.data?.turn === 'number') return e.data.turn
+        if (e?.type === 'turn/start') return undefined
+      }
+      return undefined
+    }
+    ctx.on('agent/turn-stopping', ({ agent, turn }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberTurnStopping(id, turn) })
+    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); const rawTurn = (payload as { turn?: unknown }).turn; const turn = typeof rawTurn === 'number' ? rawTurn : endedTurnOf(payload.agent); team?.memberIdle(id, undefined, turn); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
+    // A failed turn is retried or fails the ticket for a person (upstream); bound strictly to the failing runtime turn (#965 T08).
+    ctx.on('agent/error', ({ agent, turn, error }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberFailed(id, error, undefined, typeof turn === 'number' ? turn : undefined) })
+    // PR-F: an Input counts as read once the member's session takes the host-issued message into a specific runtime turn.
+    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberInboxClaimed(id, String(message.id), typeof turn === 'number' ? turn : undefined) })
     ctx.tools.guard(exec => {
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).
