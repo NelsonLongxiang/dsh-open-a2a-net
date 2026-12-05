@@ -6,7 +6,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -27,6 +27,7 @@ function expectRefusal(res: { status: number; json: Record<string, unknown> }, s
   expect(typeof res.json.error).toBe('string')
   expect(String(res.json.error).length).toBeGreaterThan(0)
   expect(res.json.next).toBe(userSessionRefusalNext(code))
+  expect(res.json.next).not.toBe(userSessionRefusalNext('__unknown_fallback__'))
   expect(typeof res.json.next).toBe('string')
   expect(String(res.json.next).trim().length).toBeGreaterThan(10)
   expect(String(res.json.next)).not.toMatch(/dshod_|\/Users\/|C:\\|SECRET/i)
@@ -35,7 +36,7 @@ function expectRefusal(res: { status: number; json: Record<string, unknown> }, s
 describe('userSessionRefusalNext (#282 S1)', () => {
   it('returns distinct actionable next steps for every known refusal code and a safe fallback for unknown codes', () => {
     const knownCodes = [
-      'method', 'owner-auth-unavailable', 'owner-delegate', 'on-behalf-of', 'owner-proof', 'audit',
+      'method', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'owner-proof', 'audit',
       'id', 'before', 'limit', 'chars', 'no-log', 'too-large', 'unreadable',
       'unknown-session', 'archived', 'not-joined', 'not-live', 'no-model-api',
       'not-saved', 'action', 'then', 'expires', 'when', 'full', 'no-release', 'not-armed',
@@ -44,11 +45,14 @@ describe('userSessionRefusalNext (#282 S1)', () => {
     ]
     const fallback = userSessionRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
+    const mapped = new Set<string>()
     for (const code of knownCodes) {
       const next = userSessionRefusalNext(code)
       expect(next.length).toBeGreaterThan(10)
       expect(next).not.toBe(fallback)
+      mapped.add(next)
     }
+    expect(mapped.size).toBe(knownCodes.length)
   })
 })
 
@@ -57,6 +61,7 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
   let base = ''
   let dir = ''
   let token = ''
+  let scopedToken = ''
   let routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   let effects: Array<() => unknown> = []
   let agent: { steer: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; status: string; inbox: { nextTurn: unknown[]; nextStep: unknown[] } }
@@ -86,6 +91,12 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
       random: () => ({ token: 'dshod_user-sessions-next-token', id: 'd-next' }),
       now: () => new Date(),
     }).token
+    scopedToken = issueOwnerDelegate(store, 'list-only', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, t) => writeFileSync(p, t),
+      random: () => ({ token: 'dshod_user-sessions-scoped-token', id: 'd-scoped' }),
+      now: () => new Date(),
+    }, ['session.list']).token
     const delegates = new OwnerDelegates(store, auditPath)
     const origAudit = delegates.audit.bind(delegates)
     delegates.audit = (...args) => (auditFails ? false : origAudit(...args))
@@ -164,9 +175,11 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
     expectRefusal(await call('GET', '/__dsh_a2a/user/session/stop'), 405, 'method')
     expectRefusal(await call('GET', '/__dsh_a2a/user/session/prompt'), 405, 'method')
 
-    // Auth refusals
+    // Auth refusals (including scoped owner delegate lacking action permission -> 403 owner-delegate-scope)
     expectRefusal(await call('GET', '/__dsh_a2a/user/sessions', {}), 401, 'owner-proof')
     expectRefusal(await call('GET', '/__dsh_a2a/user/sessions', { [OWNER_DELEGATE_HEADER]: 'dshod_bad' }), 403, 'owner-delegate')
+    expectRefusal(await call('GET', `/__dsh_a2a/user/session/state?id=${LIVE}`, { [OWNER_DELEGATE_HEADER]: scopedToken }), 403, 'owner-delegate-scope')
+    expectRefusal(await call('POST', '/__dsh_a2a/user/session/prompt', { [OWNER_DELEGATE_HEADER]: scopedToken }, { id: LIVE, mode: 'steer', text: 'hi' }), 403, 'owner-delegate-scope')
 
     // Audit refusal on sessions list
     auditFails = true

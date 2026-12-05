@@ -51,6 +51,8 @@ export function userSessionRefusalNext(code: string): string {
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
       return 'pass a valid X-DSH-Owner-Delegate token (or retry as the logged-in DSH browser owner) and ensure delegate audit storage is writable'
+    case 'owner-delegate-scope':
+      return 'use an owner-delegate token whose scope includes this user-session action, or retry from a logged-in DSH browser owner session'
     case 'on-behalf-of':
       return 'pass a valid on-behalf-of header containing both id and name, then retry'
     case 'owner-proof':
