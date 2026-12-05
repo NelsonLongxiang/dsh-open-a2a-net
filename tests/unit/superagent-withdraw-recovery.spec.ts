@@ -52,6 +52,58 @@ async function makeTeam(extraDeps: Record<string, unknown> = {}) {
 }
 
 describe('#929 / #951 S1b withdrawal failure recovery & special-card boundaries', () => {
+  // The owner withdrew this question; the same words asked again are a new generation and must reach the owner (#1013: never strand).
+  const structured = { level: 'P1' as const, options: ['Option A', 'Option B'], recommended: 'Option A' }
+  const askVariants: Array<[string, boolean, boolean]> = [
+    ['structured then structured', true, true],
+    ['plain then structured', false, true],
+    ['structured then plain', true, false],
+    ['plain then plain', false, false],
+  ]
+  for (const [name, firstStructured, againStructured] of askVariants) {
+    it(`a withdrawn question asked again with the same words reaches the owner (${name})`, async () => {
+      const m = await makeTeam()
+      try {
+        const question = 'Use option A or B?'
+        const ask = (withDecision: boolean) => m.h.report('session-m1', {
+          state: 'blocked', summary: 'Need clarification', question, ...(withDecision ? { decision: structured } : {}),
+        }, m.ticketId)
+        expect(ask(firstStructured)).toMatchObject({ ok: true })
+        const first = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+        const qv1 = m.h.questionVersionOfCard(first)!
+        expect(m.h.decide(first.id, 'withdraw', undefined, 'asked too early', undefined, false, qv1)).toMatchObject({ ok: true, state: 'withdrawn' })
+        // The withdrawal records the generation it closed; a closed card is neither waiting nor an open ticket question.
+        expect(m.h.decisions.get(first.id)?.withdrawn?.questionVersion).toBe(qv1)
+        expect(m.h.decisions.open().some(c => c.id === first.id)).toBe(false)
+        expect(m.h.decisionCards().filter(c => c.ticketId === m.ticketId)).toHaveLength(0)
+
+        expect(ask(againStructured)).toMatchObject({ ok: true })
+        const qv2 = m.h.store.tickets.get(m.ticketId)?.attention?.id
+        expect(qv2).toBeDefined()
+        expect(qv2).not.toBe(qv1)
+        expect(m.h.decisionCards().filter(c => c.ticketId === m.ticketId)).toHaveLength(1)
+      } finally {
+        await m.h.stop()
+      }
+    })
+  }
+
+  it('deciding a card the owner already withdrew is refused and does not reopen it', async () => {
+    const m = await makeTeam()
+    try {
+      expect(m.h.report('session-m1', { state: 'blocked', summary: 'Need clarification', question: 'Use option A or B?', decision: structured }, m.ticketId)).toMatchObject({ ok: true })
+      const card = m.h.decisionCards().find(c => c.ticketId === m.ticketId)!
+      const qv = m.h.questionVersionOfCard(card)!
+      expect(m.h.decide(card.id, 'withdraw', undefined, 'asked too early', undefined, false, qv)).toMatchObject({ ok: true })
+      const again = m.h.decide(card.id, 'choose', undefined, undefined, undefined, false, qv) as { ok?: boolean }
+      expect(again.ok).toBe(false)
+      expect(m.h.decisions.get(card.id)?.withdrawn).toBeDefined()
+      expect(m.h.decisions.get(card.id)?.decided).toBeUndefined()
+    } finally {
+      await m.h.stop()
+    }
+  })
+
   it('never reports success when ticket store atomic save fails, leaves card waiting, and succeeds cleanly on retry', async () => {
     const m = await makeTeam()
     try {

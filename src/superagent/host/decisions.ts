@@ -101,7 +101,7 @@ export interface StoredCard extends DecisionSpec {
   /** `by: 'host'` only on the host's automatic decision (#888 D5); the owner's own decision never carries it. */
   readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer'; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
   /** #929 / #951 S1b: the owner withdrew this waiting card with an explicit reason (never treated as decided). */
-  readonly withdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner' }
+  readonly withdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner'; /** The ticket question generation (attention id) the owner withdrew; absent on older records and outbound cards. */ readonly questionVersion?: string }
   /** The host closed this card as 「知道了」 on a timeout (owner 2026-11-23): the audit record; it stays when the owner decides again. */
   readonly autoAck?: { readonly at: string; readonly by: 'host'; readonly rule: 'credential-ack-timeout'; readonly minutes: number }
   /**

@@ -3538,8 +3538,9 @@ export class SuperagentHost {
       const id = ticketCardId(ticket.id, ticket.attention.question)
       const stored = this.decisions.get(id)
       if (stored?.ownerDecisionAttempt !== undefined) return []
-      // #929: a withdrawn card is closed too; only a matching decided one suppresses the ticket's question (#1013).
-      if (stored?.withdrawn !== undefined) return []
+      // #929: a withdrawn card is closed too, but only for the question generation the owner withdrew (like a decided one, #1013):
+      // the same words asked again are a new question and must reach the owner.
+      if (stored?.withdrawn !== undefined && stored.withdrawn.questionVersion === ticket.attention.id) return []
       const openCard = this.openTicketCard(ticket)
       // #1013: only suppress the ticket's open question when the stored decision actually matches THIS attention version;
       // a stale earlier decision or mismatched questionVersion falls back to a ticket-derived card so the owner is never stranded.
@@ -3782,7 +3783,7 @@ export class SuperagentHost {
           if (archived !== undefined && archived.withdrawn === undefined && archived.decided === undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, by: 'owner' }, archived)
+              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, by: 'owner', questionVersion: expectedQuestionVersion }, archived)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -3809,7 +3810,7 @@ export class SuperagentHost {
           if (fact !== undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, by: 'owner' }, known)
+              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, by: 'owner', ...(targetVersion !== undefined ? { questionVersion: targetVersion } : {}) }, known)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -4117,7 +4118,7 @@ export class SuperagentHost {
         if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
       }
       try {
-        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
       } catch (error) {
         this.d.logger.warn('superagent: withdrawn ticket card %s decision save failed: %s', card.id, String(error))
         deliverNotice()
@@ -4131,7 +4132,7 @@ export class SuperagentHost {
       return { ok: true, id: card.id, state: 'withdrawn', ticket_id: card.ticketId, ...(version !== undefined ? { questionVersion: version } : {}), reason: why, at }
     }
     try {
-      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
     } catch {
       releaseReservation()
       return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
