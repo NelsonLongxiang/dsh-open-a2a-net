@@ -2,7 +2,8 @@
 
 - **关联议题**：`#838`（相关：`#57`、`#808`、`#856`、`#909`）
 - **状态**：Draft 设计文档（**仅文档，不改源码、测试、配置或架构图**）
-- **源码核对基线**：`origin/next/0.8@ade3e1b964019970b573d51aca7e51b17f09ee48`（2026-12-04）
+- **源码核对基线**：`origin/next/0.8@ade3e1b964019970b573d51aca7e51b17f09ee48`（2026-12-04；下文行号与文件引用均按此基线）
+- **状态刷新**：`origin/next/0.8@24828bdf8d636a959e5b4a01364e1e6d0468fc8e`（2026-12-05）。仅更新第 1 节状态表：`#1053`、`#1054` 已合入。第 2 节缺口在该基线上用 grep 复核仍成立（蓝图 diff 与账本仍写“重启后生效”；`superagent_net_doctor` 仍未入 `TEAM_TOOLS`；无 `network.audience.add/remove`、无 `targetHost` / `wrong-host`、无成对蓝图）；行号未重锚，结论、分片与待属主确认项不变。
 - **定位**：承接 `#838` 第三版非作者复评 PASS 与 2026-11-25 属主选定，先明确扣除已合入与在途 PR 已覆盖的部分，**只梳理剩余部分**在「热加载、体检、成对蓝图、接收方自动准入、中继」五条线上的现状、缺口与建议分片。
 
 ---
@@ -12,8 +13,8 @@
 | 关联单 / PR | 状态 | 已覆盖范围 | 与本文剩余范围的边界 |
 |---|---|---|---|
 | `#995`（`ae3ffa1b`） | **MERGED**（已含于 `master` 与 `next/0.8`，自 `v0.8.5` 起发布：`v0.8.5`/`v0.8.6`/`v0.8.7`） | `#838` 第一批 **H + A**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 `writeHomeA2a` → `onHomeA2aWritten` 原子热加载生效（`src/live-net-config.ts`、`src/index.ts:292-295, 3400-3415`），删 peer 清 `cardCache`/`signedDiscoveryPeers`；`teamScope` 即时生效；控制面 `GET /__dsh_a2a/net-doctor`、双侧 `POST /a2a/link-check`（四门顺序不出站、统一 404）与组队顾问只读工具 `superagent_net_doctor`（`src/faces/net-doctor.ts`、`src/net-doctor.ts`、`src/superagent/host/builder-tools.ts:190`）。 | 自 `v0.8.5` 起发布（`master` `0.8.7` 已含）；`v0.8.5` 之前的旧版节点尚无热加载；`announce` 仍按重启生效；蓝图 diff/账本仍写“重启后生效”；`superagent_net_doctor` 未入 `TEAM_TOOLS`。 |
-| `#1053`（Refs `#57`） | **OPEN Draft**（纯文档） | `#57` 跨主机直投三方案比较（`docs/design/57-direct-delivery-options.md`）：确认沿用方案 A（本 home 宿主一跳转发，`src/direct-forward.ts`），C（zone 解析）复用为地址发现输入，B（多主机户口）非前置条件。 | `#57` 方案 A 仍前提收发宿主可达，**不是** `#838` 的 D 中继；`#57` 的 C（zone 解析）**不是** `#838` 的 C-min（配对钉公钥）。 |
-| `#1054`（Closes `#856`） | **OPEN Ready** | 组队顾问蓝图在 superagent 团队画布单条增删外部 CLI 请求方：`canvas.requester.add` / `canvas.requester.remove`（仅 superagent 团队画布、仅远端 `CLI_HANDLE_RE`、禁整表替换、复用 `linkCanvasRequester` home 钉选、owner-local `confirm`、diff 展示主机标识/跨画布登记/变更前后列表及「bot 名单与规则不变」；移除取消该画布登记，待不再存在其他有效画布链接后入站准入与结算重检即停止放行，以最终合入版本为准）。 | 覆盖的是**接收方单机手工/顾问单条登记**；跨主机配对自动带入已验签 `callerUrl` 作为 `home` 与普通画布成对落盘仍属 `#838` G / P4。 |
+| `#1053`（Refs `#57`） | **MERGED**（纯文档，2026-12-04 合入 `next/0.8`，`5540fab0`） | `#57` 跨主机直投三方案比较（`docs/design/57-direct-delivery-options.md`）：确认沿用方案 A（本 home 宿主一跳转发，`src/direct-forward.ts`），C（zone 解析）复用为地址发现输入，B（多主机户口）非前置条件。 | `#57` 方案 A 仍前提收发宿主可达，**不是** `#838` 的 D 中继；`#57` 的 C（zone 解析）**不是** `#838` 的 C-min（配对钉公钥）。 |
+| `#1054`（Closes `#856`） | **MERGED**（2026-12-04 合入 `next/0.8`，`10d1abf4`） | 组队顾问蓝图在 superagent 团队画布单条增删外部 CLI 请求方：`canvas.requester.add` / `canvas.requester.remove`（仅 superagent 团队画布、仅远端 `CLI_HANDLE_RE`、禁整表替换、复用 `linkCanvasRequester` home 钉选、owner-local `confirm`、diff 展示主机标识/跨画布登记/变更前后列表及「bot 名单与规则不变」；移除取消该画布登记，待不再存在其他有效画布链接后入站准入与结算重检即停止放行，以最终合入版本为准）。 | 覆盖的是**接收方单机手工/顾问单条登记**；跨主机配对自动带入已验签 `callerUrl` 作为 `home` 与普通画布成对落盘仍属 `#838` G / P4。 |
 
 ---
 
@@ -83,7 +84,7 @@
 | 分片 | 范围 | 前置依赖 | 验收要点 |
 |---|---|---|---|
 | **Slice 1（推荐最小下一片）：E + H/A 尾项** | `network.audience.add/remove`、`network.set` 受众整表退出路径；蓝图 `targetHost` 强校验（`wrong-host`）与 diff 首行展示；按实际键区分热加载与重启文案（`builder-tools.ts`、`staffing.ts`）；`superagent_net_doctor` 补入 `TEAM_TOOLS`；防 `config` 解构直读检查；基于本机已验证 findings 的只读建议蓝图片段（严禁采信 `claimRejectsRecent`）与跨主机误用蓝图 / 体检→修法端到端回归。 | 无（纯本机收紧，不改协议与信任锚） | 目标主机不符直接拒；增删受众不冲掉其余项且回滚干净；热加载键不再误报“重启后生效”；非 builder 角色与非团队普通会话外层均不可见 `superagent_net_doctor`。 |
-| **Slice 2：G 成对蓝图 + P4 观测自动准入** | 签名成对蓝图对象、15 分钟一次性邀请码（原子消费 + 公钥指纹校验）、B 侧待处理卡上限（20/3/24h）与限速、双端各自本机确认、接收方取已验签 `callerUrl` 自动写画布链接与 `home`、单边撤回（含 `replaceHome: true`）与收尾双向 `link-check`。 | Slice 1（依赖 `targetHost` 与增删 op） + `#1054` 合入（若复用团队画布 requester 写口）；仅限可互达主机，**不依赖 C-min**。 | 互达两主机（Host A ↔ Host B）端到端建联零重启、零手工算 `home`；指纹不一致/邀请码重放/超上限均拒绝且零配置写入；单边拒绝可一键回滚。 |
+| **Slice 2：G 成对蓝图 + P4 观测自动准入** | 签名成对蓝图对象、15 分钟一次性邀请码（原子消费 + 公钥指纹校验）、B 侧待处理卡上限（20/3/24h）与限速、双端各自本机确认、接收方取已验签 `callerUrl` 自动写画布链接与 `home`、单边撤回（含 `replaceHome: true`）与收尾双向 `link-check`。 | Slice 1（依赖 `targetHost` 与增删 op） + `#1054`（已合入，可复用团队画布 requester 写口）；仅限可互达主机，**不依赖 C-min**。 | 互达两主机（Host A ↔ Host B）端到端建联零重启、零手工算 `home`；指纹不一致/邀请码重放/超上限均拒绝且零配置写入；单边拒绝可一键回滚。 |
 | **Slice 3a：C-min 协议补充稿（纯设计/裁定）** | `delivery-origin-auth` 补充稿：配对钉公钥与地址白名单的数据模型、威胁分析、默认关与非 TOFU 规则、撤销与轮换策略。 | Slice 2（或并行起草，但必须先获属主裁定才可开工 3b） | 非作者安全评审 PASS + 属主明文拍板，未裁定前零代码改动。 |
 | **Slice 3b：D 中继 + 经中继首次接触与中继 `home`** | 端点对中继授权蓝图、最终受众校验、非 `/a2a/direct` 路径幂等去重、经中继配对与中继 `home`。 | Slice 2 + Slice 3a 属主裁定通过 | 经属主自有中继宿主（Host R）打通不可直连的 Host A ↔ Host B，零操作系统 portproxy、零重启；未授权端点对与篡改受众一律拒绝。 |
 
