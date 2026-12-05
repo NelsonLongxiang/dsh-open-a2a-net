@@ -49,6 +49,10 @@ See the [Superagent guide shipped with 0.8.5](src/skill/references/superagent.md
 | Which sessions are reachable, where does this message go, and has a receipt arrived? | Is this request accepted, who owns the ticket, where does it stand, and what needs a person’s decision? |
 | Discover routable teams; the caller organizes the work | The router accepts and assigns work, fixed members execute it, and reports and follow-ups remain attached to tickets |
 
+## General A2A collaboration preset
+
+The bundle also defines `a2a-net-ptc` (**A2A 协作（PTC）**), independent of the four Superagent roles. It uses the host PTC runtime and A2A tools, without local subagents or workflow delegation. It does not join the network, change the default preset or grant permissions. See the [preset and migration guide](docs/guides/a2a-ptc.md); a package containing this change and a compatible DSH runtime are required.
+
 ## The A2A foundation still matters
 
 - Session discovery, direct routing and visual canvas teams on one host or across linked hosts.
@@ -156,6 +160,7 @@ this host's joined-team scope: `[this host]` rows plus peers serving a team this
 | `a2a_exposure` | How visible is this session? | Sets the session's own tier: `linked` (the default floor) or `fleet` (a voluntary opt-up), changeable at any time; requires a joined session. **Today the tier is only persisted (`a2a/exposure.json`) and shown in the `exposure` field of the state face's session rows; it does not yet change what the card or the directory exposes** — "a group's visibility follows its strictest member" is a written rule with neither a group-level API nor an enforcement point in v1 (owner ruling 2026-11-08, #449: documented as is). |
 | `a2a_report` | Tell this host's supervision something while off the network. | The one write-ingress to this host that works while unjoined (the read-only `a2a_whoami` is exempt from the join gate too): one-way, lands in the state face's reports ring (newest 64 kept), grants no presence or routing. One report per 30s per session, ≤4000 chars; once the same session has reported the same text 3 times within 10 min, the 4th is refused as a loop. |
 | `a2a_status` | What is this node doing right now? | In-scope tracked peers with quality scores, in-flight routes, recent routing activity, and the idempotency window aggregate (occupancy + claim/replay/conflict counters). |
+| `a2a_host_quiet` | Is this host quiet enough for a pre-switch / pre-upgrade check? | Read-only check open to team members (including non-observer members) and joined sessions; returns strictly `{at, sessions, running, queued, inFlight}` (ISO timestamp, live unarchived session count, short `id8` prefixes of running sessions, total queued work, in-flight route count) with no tokens, config, message text, or other teams' session contents. |
 | `a2a_file_send` | Hand files to a team without putting them in a message. | Stages each file (≤16 per call, ≤64 MiB each) on this host, granted to that team for 24 hours, and routes ONE message of `[A2A file]` reference lines; the bytes never ride the message (#91). Needs this host to have published a card URL (`announce`), otherwise it refuses to send. |
 | `a2a_file_grants` | See your file grants and the store's space. | Lists the file-channel grants this session made that are still live — sha256, size, name, target, granted/expiry times, the task it went out in, and whether the target fetched it — plus the store's occupancy and ceilings (256 files, 1 GiB). |
 | `a2a_file_revoke` | Take back a file grant. | Revokes one grant this session made, by `sha256` and `to`; when no grant names the file any more its bytes are deleted, so the space is free at once. Another sender's grant is answered as missing. CLI: `a2a-net file grants` / `a2a-net file revoke <sha256> <to>`. |
@@ -262,7 +267,6 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `teamScopeInfo` | `true` | Deprecated (2026-11-18): the information half, read only while `teamScope` is absent. Use `teamScope`. |
 | `peerAllowlist` | `[]` | Non-empty: a referral is admitted only when its host matches an entry (exact `host[:port]`, bare domain suffix, or full URL). Seeds are never filtered. |
 | `referralLearning` | `true` | `false` freezes the tracked set to the configured seeds: referrals are neither learned nor offered. |
-| `referralTeamResolution` | `false` | gh#8: team names resolve over seeds + delegates only; `true` restores the legacy whole-store basis (referral-learned peers included). |
 | `exposureExcerpt` | `'full'` | How much of a session's activity excerpt the card publishes: `full`, `masked` (shape-only prefix) or `off`. Titles and handles stay. |
 | `originClaimWindow` | `false` | OriginClaim transition window, closed by default since #64 step 1: a delivery without an envelope is rejected like a failed signature. `true` reopens it — such deliveries walk the caller gate again, counted as `legacyInbound`. |
 | `originClaimUrl` | `''` | Override for the envelope's `callerUrl` (pocket-tunneled hosts); `''` derives it. |

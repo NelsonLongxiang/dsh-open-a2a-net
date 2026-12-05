@@ -1,0 +1,175 @@
+// @vitest-environment node
+/**
+ * #57 Option A + #1017 E2 acceptance matrix via the shipped `cli/a2a.mjs` binary:
+ * 1. Default `forwardDirect` (enabled by default since 0.6.38) + `settlementAuth: 'enforce'` + team scope on both hosts
+ *    + owner-host-only canvas link (no per-member link): `a2a-net route <remote-canvas> --sync` receives B's reply,
+ *    automatic receipt lands in `a2a-net inbox --json`, and A's outbound row settles on-chain (not off-chain);
+ *    async `a2a-net route <remote-canvas>` likewise settles on-chain and delivers the receipt to the CLI mailbox.
+ * 2. Unadmitted remote CLI caller: refused by B's `remote-ref-cli` admission with nonzero CLI exit, zero delivery to B,
+ *    and no stranded owed row on A.
+ * 3. Rollback (`forwardDirect: false`): refuses locally without forwarding, naming `forwardDirect is off` and the owner host.
+ */
+import { mkdtempSync } from '../temp-dirs.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { generateKeyPairSync } from 'node:crypto'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { signCard } from '../../src/card.ts'
+import { bootNode, cliEnv, reservePort, type MeshNode } from './harness.ts'
+
+beforeEach(() => vi.stubGlobal('WebSocket', function noSocket() { throw Error('no socket') }))
+afterEach(() => vi.unstubAllGlobals())
+
+const cliHandle = 'accept57-cli/1122334455667788'
+const cliKey = generateKeyPairSync('ed25519').privateKey
+const memberSessionId = 'session-57575757aaaabbbb'
+
+const post = async (node: MeshNode, path: string, body: unknown): Promise<any> =>
+  await fetch(node.baseUrl + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => await r.json())
+
+async function runCli(cliHome: string, args: string[]) {
+  return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome) })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => { stdout += String(chunk) })
+    child.stderr.on('data', chunk => { stderr += String(chunk) })
+    child.on('error', reject)
+    child.on('close', code => resolve({ code, stdout, stderr }))
+  })
+}
+
+async function setupHosts(opts: { readonly forwardDirect?: boolean; readonly admitCliOnB?: boolean } = {}) {
+  const portA = await reservePort()
+  const portB = await reservePort()
+  const common = {
+    sessionNodes: true,
+    teamScopeRouting: true,
+    teamScopeInfo: true,
+    settlementAuth: 'enforce' as const,
+    cardCacheTtlMs: 0,
+    ...(opts.forwardDirect !== undefined ? { forwardDirect: opts.forwardDirect } : {}),
+  }
+  const a = await bootNode({ name: 'A', session: 'gh57-home', team: 'alpha', port: portA, peers: [`http://127.0.0.1:${String(portB)}`], ...common })
+  const b = await bootNode({ name: 'B', session: 'gh57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: [a.baseUrl], ...common })
+
+  const cliHome = mkdtempSync(join(tmpdir(), 'gh57-cli-'))
+  writeFileSync(
+    join(cliHome, 'cli.json'),
+    JSON.stringify({
+      name: 'accept57-cli',
+      uuid: '1122334455667788',
+      handle: cliHandle,
+      home: a.baseUrl,
+      privateKeyPem: cliKey.export({ type: 'pkcs8', format: 'pem' }),
+    }),
+    { mode: 0o600 },
+  )
+  const card = JSON.stringify(signCard({
+    name: 'accept57-cli',
+    session: 'cli-gh57',
+    team: cliHandle,
+    capabilities: { route: true, async: true },
+    expiresAt: Date.now() + 172_800_000,
+  }, cliKey))
+  expect((await post(a, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
+
+  // Host B joins its receiving member and owns canvas `beta/canvas/ops`.
+  await post(b, '/__dsh_a2a/join', { id: memberSessionId })
+  await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: memberSessionId })
+  if (opts.admitCliOnB !== false) {
+    expect((await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: cliHandle, home: a.baseUrl })).ok).toBe(true)
+  }
+
+  // #1017 / #282 S3: Host A puts the CLI and ONLY the remote canvas owner target in scope (no direct per-member link).
+  await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: cliHandle })
+  await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: 'beta/canvas/ops' })
+
+  const agent = b.agents.agent as { steer: (payload: unknown) => void; session: { events: unknown[] } }
+  agent.steer = (payload: unknown) => {
+    b.steered.push(payload)
+    const content = typeof payload === 'string' ? [{ type: 'text', text: payload }] : (payload as { content: unknown[] }).content
+    agent.session.events.push({ type: 'user/message', data: { content } })
+    setTimeout(() => {
+      agent.session.events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'gh57 cross-host reply from B' }] } } })
+      b.ctx.emit('agent/status', { agent, status: 'idle' })
+    }, 150)
+  }
+  return { a, b, cliHome }
+}
+
+function readLedgerRows(home: string): Array<Record<string, any>> {
+  const path = join(home, 'a2a', 'tasks.json')
+  if (!existsSync(path)) return []
+  const doc = JSON.parse(readFileSync(path, 'utf8')) as { tasks?: any[]; archived?: any[] }
+  return [...(doc.tasks ?? []), ...(doc.archived ?? [])]
+}
+
+const nodeState = async (node: MeshNode): Promise<any> =>
+  await fetch(node.baseUrl + '/__dsh_a2a/state').then(async r => await r.json())
+
+describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)', () => {
+  it('routes sync and async to a remote canvas via owner-host link only under default forwardDirect + enforce and settles receipts in CLI inbox', async () => {
+    const { a, b, cliHome } = await setupHosts()
+    try {
+      const syncTask = 'direct-gh57-sync-01'
+      const syncOut = await runCli(cliHome, ['route', 'beta/canvas/ops', '--sync', '--task', syncTask, 'ping sync across hosts'])
+      expect(syncOut.code, syncOut.stderr).toBe(0)
+      expect(syncOut.stdout).toContain('gh57 cross-host reply from B')
+
+      const asyncTask = 'direct-gh57-async-01'
+      const asyncOut = await runCli(cliHome, ['route', 'beta/canvas/ops', '--task', asyncTask, 'ping async across hosts'])
+      expect(asyncOut.code, asyncOut.stderr).toBe(0)
+      expect(asyncOut.stdout).toContain(asyncTask)
+
+      await vi.waitFor(async () => {
+        const inbox = await runCli(cliHome, ['inbox', '--json'])
+        expect(inbox.code, inbox.stderr).toBe(0)
+        const mail = JSON.parse(inbox.stdout) as Array<{ text?: string }>
+        expect(mail.some(row => String(row.text ?? '').includes(asyncTask) && String(row.text ?? '').includes('gh57 cross-host reply from B'))).toBe(true)
+      }, { timeout: 10_000 })
+
+      await vi.waitFor(async () => {
+        const current = await nodeState(a)
+        const asyncRow = (current.archived as Array<Record<string, any>>).find(row => row.taskId === asyncTask)
+        expect(asyncRow).toMatchObject({ outcome: 'completed', forwarded: true, sender: { kind: 'cli', id: cliHandle } })
+        expect(asyncRow!.settledBy?.chain_role).not.toBe('off-chain')
+        expect(current.settlement.refusals).toEqual([])
+      }, { timeout: 10_000 })
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 30_000)
+
+  it('refuses an unadmitted CLI caller at remote host B without delivering or stranding an owed row on A', async () => {
+    const { a, b, cliHome } = await setupHosts({ admitCliOnB: false })
+    try {
+      const taskId = 'direct-gh57-unadmitted-01'
+      const out = await runCli(cliHome, ['route', 'beta/canvas/ops', '--sync', '--task', taskId, 'should be refused'])
+      expect(out.code).not.toBe(0)
+      expect(b.steered).toHaveLength(0)
+      const owed = readLedgerRows(a.home).find(row => row.taskId === taskId && row.status === 'pending')
+      expect(owed).toBeUndefined()
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 20_000)
+
+  it('honours forwardDirect: false rollback locally without forwarding to B', async () => {
+    const { a, b, cliHome } = await setupHosts({ forwardDirect: false })
+    try {
+      const taskId = 'direct-gh57-rollback-01'
+      const out = await runCli(cliHome, ['route', 'beta/canvas/ops', '--sync', '--task', taskId, 'rollback check'])
+      expect(out.code).not.toBe(0)
+      expect(out.stdout + out.stderr).toContain('forwardDirect is off')
+      expect(b.steered).toHaveLength(0)
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 20_000)
+})

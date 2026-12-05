@@ -271,14 +271,74 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               })
               if (out.ok === true && out.changed === true) sa.pass()
               send(200, out)
+            } else if (fields.action === 'release-slot') {
+              // #965 T08 Rule A: verifiable delivery slot release — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.release-slot', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '', operation_id: fields.operation_id })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.releaseDeliveredSlot({
+                operationId: fields.operation_id,
+                ticketId: fields.ticket_id,
+                assignmentId: fields.assignment_id,
+                run: fields.run,
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+                evidence: fields.evidence,
+              })
+              if (out.ok === true && out.released === true) sa.pass()
+              send(200, out)
+            } else if (fields.action === 'supersede') {
+              // #965 T08 Rule B: owner-authorized atomic supersede — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.supersede', old_ticket_id: typeof fields.old_ticket_id === 'string' ? fields.old_ticket_id : '', new_ticket_id: typeof fields.new_ticket_id === 'string' ? fields.new_ticket_id : '', operation_id: fields.operation_id })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.supersedeTicket({
+                operationId: fields.operation_id,
+                oldTicketId: fields.old_ticket_id,
+                oldRun: fields.old_run,
+                newTicketId: fields.new_ticket_id,
+                sharedRef: fields.shared_ref,
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+                ...(Object.hasOwn(fields, 'member') ? { member: fields.member } : {}),
+                ...(Object.hasOwn(fields, 'priority') ? { priority: fields.priority } : {}),
+              })
+              if (out.ok === true && out.reconciled === true) sa.pass()
+              send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               const ticket = fields.action === 'stop'
                 ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
-                : sa.engine.retryTicket(ticketId)
+                : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
-            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
+            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
           } catch (error) { send(200, { ok: false, error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
@@ -327,7 +387,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       return refused
     }
     signedFace('/a2a/superagent-member', (body, claim) => {
-      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text))
+      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run, body.ticket))
       const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)

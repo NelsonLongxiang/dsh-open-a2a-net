@@ -13,6 +13,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, readFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
+import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { validOwnerScope, type OwnerAction } from './owner-delegate-scope.ts'
 
 /** The request header that carries a delegate token. */
@@ -47,34 +48,35 @@ export interface OwnerDelegateAuditEntry {
 }
 
 /**
- * Read recent owner-delegate audit lines, optionally filtered to one delegate (#951 S3).
+ * Read recent owner-delegate audit lines, optionally filtered to one delegate (#951 S3, #990 bounded tail).
+ * Walks backwards from EOF in bounded chunks instead of loading the entire audit file into V8 heap.
  * Returns newest entries first; absent files or malformed lines fail safe as skipped/empty.
  */
 export function readOwnerDelegateAudit(
   auditPath: string,
-  options: { readonly delegateId?: string; readonly limit?: number } = {},
+  options: { readonly delegateId?: string; readonly limit?: number; readonly maxScanBytes?: number } = {},
 ): OwnerDelegateAuditEntry[] {
-  let text: string
-  try { text = readFileSync(auditPath, 'utf8') } catch { return [] }
   const rawLimit = options.limit ?? OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
   const limit = Number.isInteger(rawLimit) ? Math.min(OWNER_DELEGATE_AUDIT_LIMIT_MAX, Math.max(1, rawLimit)) : OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
   const filterId = typeof options.delegateId === 'string' && options.delegateId.trim() !== '' ? options.delegateId.trim() : undefined
-  const lines = text.split('\n')
   const matched: OwnerDelegateAuditEntry[] = []
-  for (let i = lines.length - 1; i >= 0 && matched.length < limit; i -= 1) {
-    const raw = lines[i]?.trim()
-    if (!raw) continue
-    let parsed: unknown
-    try { parsed = JSON.parse(raw) } catch { continue }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) continue
-    const row = parsed as Record<string, unknown>
-    if (typeof row.at !== 'string' || (row.id !== null && typeof row.id !== 'string') || typeof row.name !== 'string' || typeof row.method !== 'string' || typeof row.path !== 'string') continue
-    if (filterId !== undefined) {
-      const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
-      if (!hit) continue
-    }
-    matched.push(row as OwnerDelegateAuditEntry)
-  }
+  forEachJsonlTailLine(
+    auditPath,
+    (raw) => {
+      let parsed: unknown
+      try { parsed = JSON.parse(raw) } catch { return true }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+      const row = parsed as Record<string, unknown>
+      if (typeof row.at !== 'string' || (row.id !== null && typeof row.id !== 'string') || typeof row.name !== 'string' || typeof row.method !== 'string' || typeof row.path !== 'string') return true
+      if (filterId !== undefined) {
+        const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
+        if (!hit) return true
+      }
+      matched.push(row as OwnerDelegateAuditEntry)
+      return matched.length < limit
+    },
+    options.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : undefined,
+  )
   return matched
 }
 
