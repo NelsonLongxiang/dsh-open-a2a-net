@@ -38,10 +38,69 @@ export interface NodeFaceDeps {
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: { readonly id?: unknown; readonly name?: unknown; readonly action?: unknown }) => void, maxBytes?: number) => void
 }
 
+/**
+ * #282 S1: map a `/__dsh_a2a/nodes` refusal code to one concrete next step the caller can take.
+ * Never leaks tokens, credentials, or internal file paths.
+ */
+export function nodeFaceRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'send GET /__dsh_a2a/nodes (or ?name=<name>) to read, or POST /__dsh_a2a/nodes with X-API-Key to write'
+    case 'api-key-required':
+      return 'configure apiKey on this host first (node-identity §8-2), then retry with X-API-Key'
+    case 'unauthorized':
+      return 'pass this host apiKey in the X-API-Key header and retry'
+    case 'body':
+      return 'send a JSON object body with action and required fields, then retry'
+    case 'action':
+      return 'pass a supported action (create, update, archive, write-core, write-mutable, rollback, bind, unbind, track, untrack, review-approve, or review-reject) and retry'
+    case 'layer':
+      return 'pass layer: "core" or "mutable" in the rollback JSON body and retry'
+    case 'review-not-found':
+      return 'run GET /__dsh_a2a/nodes to list pending review item ids and retry with an existing id'
+    case 'bad-request':
+      return 'fix the invalid or missing parameters for this node action and retry'
+    case 'not-found':
+      return 'run GET /__dsh_a2a/nodes to list existing nodes, bindings, or tracked tasks and retry with a valid target'
+    case 'conflict':
+      return 'fetch GET /__dsh_a2a/nodes?name=<name> to inspect current state or sha256 (or pass rebase: true on review-approve), then retry'
+    case 'quota':
+      return 'shorten the layer or section text to stay within node-identity character limits and retry'
+    case 'cap':
+      return 'archive an unused node via POST /__dsh_a2a/nodes { action: "archive", name } before creating another'
+    case 'unavailable':
+      return 'check host node-identity store permissions and read-only status via GET /__dsh_a2a/nodes, then retry'
+    case 'internal-error':
+      return 'inspect host logs for the nodes face error and retry once the host recovers'
+    default:
+      return 'inspect GET /__dsh_a2a/nodes and fix the reported node-face refusal before retrying'
+  }
+}
+
+function refusalPayload(code: string, error: string): Record<string, unknown> {
+  return { ok: false, code, error, next: nodeFaceRefusalNext(code) }
+}
+
 /** §8-2: identity writes need the configured apiKey in the header — loopback is not enough, and no key means no identity writes. */
-export function identityVerdict(apiKey: string, presented: unknown, secretEqual: (a: string, b: string) => boolean): { ok: true } | { ok: false; status: 401 | 403; error: string } {
-  if (apiKey === '') return { ok: false, status: 403, error: 'identity writes require apiKey (node-identity §8-2): configure apiKey on this host first' }
-  if (typeof presented !== 'string' || !secretEqual(presented, apiKey)) return { ok: false, status: 401, error: 'unauthorized: X-API-Key required for identity writes (loopback is not enough)' }
+export function identityVerdict(apiKey: string, presented: unknown, secretEqual: (a: string, b: string) => boolean): { ok: true } | { ok: false; status: 401 | 403; code: 'api-key-required' | 'unauthorized'; error: string; next: string } {
+  if (apiKey === '') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'api-key-required',
+      error: 'identity writes require apiKey (node-identity §8-2): configure apiKey on this host first',
+      next: nodeFaceRefusalNext('api-key-required'),
+    }
+  }
+  if (typeof presented !== 'string' || !secretEqual(presented, apiKey)) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'unauthorized',
+      error: 'unauthorized: X-API-Key required for identity writes (loopback is not enough)',
+      next: nodeFaceRefusalNext('unauthorized'),
+    }
+  }
   return { ok: true }
 }
 
@@ -49,13 +108,13 @@ const STATUS: Record<NodeErrorCode, number> = { 'bad-request': 400, 'not-found':
 
 /** One POST body → status + payload. Pure: the route below only does I/O and the identity gate. */
 export function nodeAction(store: NodeStore, binder: NodeBinder, tasks: NodeTasks, reviews: NodeReviewQueue, raw: unknown): { status: number; payload: Record<string, unknown> } {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { status: 400, payload: { ok: false, error: 'body must be a JSON object' } }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { status: 400, payload: refusalPayload('body', 'body must be a JSON object') }
   const body = raw as Record<string, unknown>
   const by = typeof body.by === 'string' && body.by.trim() !== '' ? `human:${body.by.trim().slice(0, 64)}` : 'human:owner'
   const name = typeof body.name === 'string' ? body.name : ''
   const answer = (result: NodeResult<unknown>): { status: number; payload: Record<string, unknown> } => result.ok
     ? { status: 200, payload: { ok: true, value: result.value } }
-    : { status: STATUS[result.code], payload: { ok: false, error: result.error, code: result.code } }
+    : { status: STATUS[result.code], payload: refusalPayload(result.code, result.error) }
   switch (body.action) {
     case 'create': return answer(store.create(body, by))
     case 'update': return answer(store.update(name, { ...body, name: body.rename }))
@@ -71,14 +130,14 @@ export function nodeAction(store: NodeStore, binder: NodeBinder, tasks: NodeTask
     case 'write-core': return answer(store.writeLayer(name, 'core', { core: body.text }, { expectedSha: body.expected_sha256, reason: body.reason, by, via: 'host-face' }))
     case 'write-mutable': return answer(store.writeLayer(name, 'mutable', body.sections, { expectedSha: body.expected_sha256, reason: body.reason, by, via: 'host-face' }))
     case 'rollback':
-      if (body.layer !== 'core' && body.layer !== 'mutable') return { status: 400, payload: { ok: false, error: "layer must be 'core' or 'mutable'" } }
+      if (body.layer !== 'core' && body.layer !== 'mutable') return { status: 400, payload: refusalPayload('layer', "layer must be 'core' or 'mutable'") }
       return answer(store.rollback(name, body.layer, body.to, { expectedSha: body.expected_sha256, reason: body.reason, by }))
     case 'bind': return answer(binder.bind(typeof body.session === 'string' ? body.session : '', name, by))
     case 'unbind': return answer(binder.unbind(typeof body.session === 'string' ? body.session : ''))
     case 'track': {
       // §6 归因: the pointer records the node's versions at the moment it is tracked.
       const node = store.get(name)
-      if (node === undefined) return { status: 404, payload: { ok: false, error: `no node ${name}` } }
+      if (node === undefined) return { status: 404, payload: refusalPayload('not-found', `no node ${name}`) }
       return answer(tasks.track(name, body.ref, { core: node.prompt.core_version, mutable: node.prompt.mutable_version }, by))
     }
     case 'untrack': return answer(tasks.untrack(name, body.ref))
@@ -87,7 +146,7 @@ export function nodeAction(store: NodeStore, binder: NodeBinder, tasks: NodeTask
       // queued); `rebase: true` is the human's explicit choice to apply the proposed section onto the CURRENT
       // version after reading the diff the GET view shows (current section text beside the proposal).
       const item = typeof body.id === 'string' ? reviews.get(body.id) : undefined
-      if (item === undefined) return { status: 404, payload: { ok: false, error: `no review item ${String(body.id)}` } }
+      if (item === undefined) return { status: 404, payload: refusalPayload('review-not-found', `no review item ${String(body.id)}`) }
       const expectedSha = body.rebase === true ? store.get(item.node)?.prompt.mutable_sha256 ?? '' : item.expected_sha256
       const written = store.writeLayer(item.node, 'mutable', { [item.section]: item.text }, { expectedSha, reason: item.reason, by: `${by} approved${body.rebase === true ? ' (rebased)' : ''} node:${item.session}`, via: 'review-approved' })
       if (!written.ok) return answer(written)
@@ -95,7 +154,7 @@ export function nodeAction(store: NodeStore, binder: NodeBinder, tasks: NodeTask
       return { status: 200, payload: { ok: true, value: written.value, ...(removed.ok ? {} : { queue_warning: removed.error }) } }
     }
     case 'review-reject': return answer(typeof body.id === 'string' ? reviews.remove(body.id) : { ok: false, code: 'bad-request', error: 'id is required' })
-    default: return { status: 400, payload: { ok: false, error: 'action must be create | update | archive | write-core | write-mutable | rollback | bind | unbind | track | untrack | review-approve | review-reject' } }
+    default: return { status: 400, payload: refusalPayload('action', 'action must be create | update | archive | write-core | write-mutable | rollback | bind | unbind | track | untrack | review-approve | review-reject') }
   }
 }
 
@@ -123,7 +182,7 @@ export function nodeView(store: NodeStore, bindings: NodeBindings, binder: NodeB
     }
   }
   const node = store.get(name)
-  if (node === undefined) return { status: 404, payload: { ok: false, error: `no node ${name}` } }
+  if (node === undefined) return { status: 404, payload: refusalPayload('not-found', `no node ${name}`) }
   return {
     status: 200,
     payload: {
@@ -169,18 +228,18 @@ export function registerNodeFaces(webServer: WebServer, d: NodeFaceDeps): void {
               send(s, view.status, view.payload)
             })().catch((error: unknown) => {
               d.logger.warn('nodes face: %s', String(error))
-              if (!s.headersSent) send(s, 500, { ok: false, error: 'internal error' })
+              if (!s.headersSent) send(s, 500, refusalPayload('internal-error', 'internal error'))
             })
           } catch (error) {
             d.logger.warn('nodes face: %s', String(error))
-            if (!s.headersSent) send(s, 500, { ok: false, error: 'internal error' })
+            if (!s.headersSent) send(s, 500, refusalPayload('internal-error', 'internal error'))
           }
         })(req, res)
         return
       }
-      if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'GET or POST' })
+      if (req.method !== 'POST') return send(res, 405, refusalPayload('method', 'GET or POST'))
       const verdict = identityVerdict(d.apiKey(), req.headers['x-api-key'], d.secretEqual)
-      if (!verdict.ok) return send(res, verdict.status, { ok: false, error: verdict.error })
+      if (!verdict.ok) return send(res, verdict.status, { ok: false, code: verdict.code, error: verdict.error, next: verdict.next })
       readJsonBody(req, res, (body) => {
         // This runs in the body reader's 'end' callback, outside the web server's handler guard:
         // a throw here would be an uncaughtException and take the host down.
@@ -189,7 +248,7 @@ export function registerNodeFaces(webServer: WebServer, d: NodeFaceDeps): void {
           send(res, out.status, out.payload)
         } catch (error) {
           d.logger.warn('nodes face: %s', String(error))
-          if (!res.headersSent) send(res, 500, { ok: false, error: 'internal error' })
+          if (!res.headersSent) send(res, 500, refusalPayload('internal-error', 'internal error'))
         }
       }, NODE_BODY_MAX_BYTES)
     },
