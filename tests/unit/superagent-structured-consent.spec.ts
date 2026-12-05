@@ -588,4 +588,26 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     expect(env.getFiledCalls()).toBe(1)
   })
 
+
+  it('L1: with structured consent OFF applyRules keeps its original refusal order: not-yet before stale', () => {
+    const host = new SuperagentHost({
+      canvasTeam: (name: string) => (name === 'ops' ? { local: ['r1', 'm1'], remote: [] } : undefined),
+      home: dir,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      now: () => '2026-12-04T00:00:00.000Z',
+    } as never)
+    expect(host.saveSettings({ canvas: 'ops', router: 'r1', rules: [], dispatch: 'old' }, () => true)).toMatchObject({ ok: true })
+    const proposal = host.proposeRules('dispatch', 'r1', 'new dispatch', 'test')
+    expect(proposal.ok).toBe(true)
+    // the rule set changes after the proposal, so it is stale; the owner has not replied since it, so it is also not-yet
+    expect(host.saveSettings({ canvas: 'ops', router: 'r1', rules: [], dispatch: 'changed meanwhile' }, () => true)).toMatchObject({ ok: true })
+    const before = { id: 'msg-early', atMs: Date.parse('2026-12-03T23:00:00.000Z'), text: 'earlier' }
+    const early = host.applyRules('dispatch', 'r1', before)
+    const after = host.applyRules('dispatch', 'r1', { id: 'msg-late', atMs: Date.parse('2026-12-04T01:00:00.000Z'), text: 'go' })
+    expect(early).toMatchObject({ ok: false, code: 'not-yet' })
+    expect(after).toMatchObject({ ok: false, code: 'stale' })
+  })
+
 })

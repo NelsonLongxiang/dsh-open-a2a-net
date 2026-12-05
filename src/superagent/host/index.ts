@@ -2138,6 +2138,8 @@ export class SuperagentHost {
     if (!useStructured && person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
     const proposal = this.ruleChanges.pending(scope)
     if (proposal === undefined || proposal.by !== by) return { ok: false, code: 'no-proposal', error: 'there is no proposal of yours for this rule set' }
+    // Default-off path keeps its original refusal order: not-yet is checked before stale and invalid.
+    if (!useStructured && person!.atMs <= proposal.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this proposal: show it to them and wait' }
     if (this.ruleChanges.revision(scope) !== proposal.base) return { ok: false, code: 'stale', error: 'this rule set changed after the proposal: read it again and propose afresh', revision: this.ruleChanges.revision(scope) }
     const parsed = parseSettings(this.rulePatch(scope, proposal.value), this.settings)
     if (!parsed.ok) return { ok: false, code: 'invalid', error: parsed.error }
@@ -2149,7 +2151,6 @@ export class SuperagentHost {
       if (!claimed.ok) return { ok: false, code: claimed.code, error: claimed.error }
       auditMessage = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
     } else {
-      if (person!.atMs <= proposal.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this proposal: show it to them and wait' }
       auditMessage = clip(person!.text, 1_000)
     }
     const before = policyVersion(this.settingsValue)
