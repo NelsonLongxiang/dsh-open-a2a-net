@@ -5808,8 +5808,9 @@ export class SuperagentHost {
     const openOnly = query.openOnly === true
     const summaryMax = query.summaryMax
     const out: Record<string, unknown> = {}
-    const put = (key: string, make: () => unknown): void => {
-      if (wanted !== undefined && !wanted.has(key)) return
+    // `always`: a section that is returned whatever `only` names.
+    const put = (key: string, make: () => unknown, always = false): void => {
+      if (!always && wanted !== undefined && !wanted.has(key)) return
       const value = make()
       if (value !== undefined) out[key] = value
     }
@@ -5844,7 +5845,8 @@ export class SuperagentHost {
     put('outbound', () => this.outbound.list())
     put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
     put('serves', () => this.settingsValue.serves)
-    put('error', () => this.store.loadError)
+    // The read side's only way to tell that the team history cannot be read: a few dozen bytes, so it is never trimmed away (#1088).
+    put('error', () => this.store.loadError, true)
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()

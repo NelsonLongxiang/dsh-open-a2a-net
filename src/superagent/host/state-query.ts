@@ -11,7 +11,7 @@ export const STATE_SECTIONS = [
 export const STATE_SUMMARY_MAX = { min: 20, max: 20_000 } as const
 /**
  * What `SuperagentHost.state()` is asked for (#1088); no field means as before. `only`: just these sections, and the rest are not
- * built. `openOnly`: tickets that have not ended, and the threads somebody still waits on or those tickets follow.
+ * built (`error`, set when the team history cannot be read, is returned whatever is named). `openOnly`: tickets that have not ended, and the threads somebody still waits on or those tickets follow.
  * `summaryMax`: each report's summary cut to this many characters, marked `summaryTruncated`.
  */
 export interface StateQuery { only?: readonly string[]; openOnly?: boolean; summaryMax?: number }

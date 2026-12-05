@@ -4,17 +4,19 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { parseStateQuery, STATE_SECTIONS, STATE_SUMMARY_MAX } from '../../src/superagent/host/state-query.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
+import { watchState } from '../../src/superagent/idle-watch.ts'
 
 const T0 = Date.parse('2026-12-05T10:00:00Z')
 const LONG = '长'.repeat(500)
 
-function team() {
+function team(home = mkdtempSync(join(tmpdir(), 'sa-state-trim-'))) {
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined,
-    home: mkdtempSync(join(tmpdir(), 'sa-state-trim-')), logger: { info: () => {}, warn: () => {} },
+    home, logger: { info: () => {}, warn: () => {} },
     deliverToSession: () => true, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id,
     now: () => new Date(T0).toISOString(),
   } as never)
@@ -105,6 +107,20 @@ describe('#1088 state() trimming', () => {
     expect(keys).toContain('a2a:pending')
   })
 
+  it('`openOnly` keeps a thread that is being evaluated, and one an open ticket subscribes to', () => {
+    const { h, open } = populated()
+    const at = new Date(T0).toISOString()
+    h.store.atomic(() => {
+      h.store.threads.save({ key: 'a2a:eval', ref: { source: 'a2a', id: 'a2a:eval' }, createdAt: at, lastAt: at, subscriptions: [], pending: [], evaluating: { id: 'ev-1', triggerIds: [], deadline: at } } as never)
+      h.store.threads.save({ key: 'a2a:follows', ref: { source: 'a2a', id: 'a2a:follows' }, createdAt: at, lastAt: at, subscriptions: [open], pending: [] } as never)
+      h.store.threads.save({ key: 'a2a:follows-ended', ref: { source: 'a2a', id: 'a2a:follows-ended' }, createdAt: at, lastAt: at, subscriptions: ['no-such-ticket'], pending: [] } as never)
+    })
+    const keys = (h.state({ openOnly: true }).threads as { key: string }[]).map(x => x.key)
+    expect(keys).toContain('a2a:eval')
+    expect(keys).toContain('a2a:follows')
+    expect(keys).not.toContain('a2a:follows-ended')
+  })
+
   it('`summaryMax` cuts long report summaries and marks them, and leaves short ones alone', () => {
     const { h, open } = populated()
     const ticket = (h.state({ summaryMax: 40 }).tickets as { id: string; assignments: { id: string; report: { summary: string; summaryTruncated?: true } }[] }[]).find(x => x.id === open)!
@@ -131,6 +147,35 @@ describe('#1088 state() trimming', () => {
     const full = JSON.stringify(h.state()).length
     const light = JSON.stringify(h.state({ only: ['tickets', 'health', 'executor'], openOnly: true, summaryMax: 40 })).length
     expect(light).toBeLessThan(full / 2)
+  })
+})
+
+describe('#1088 an unreadable team history is never trimmed away', () => {
+  const unreadable = () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-state-trim-bad-'))
+    mkdirSync(join(home, 'superagent'), { recursive: true })
+    writeFileSync(join(home, 'superagent', 'state.json'), '{"v":9}')
+    return team(home).h
+  }
+  it('returns `error` whatever `only` names, in its place among the sections', () => {
+    const h = unreadable()
+    const full = h.state()
+    expect(String(full.error)).toContain('unreadable')
+    expect(h.state({ only: ['tickets', 'memberTools'] }).error).toBe(full.error)
+    expect(Object.keys(h.state({ only: ['tickets'] }))).toEqual(['error', 'tickets'])
+    // Whole state: `error` keeps the place it had before (after `serves`, before `threads`).
+    const order = Object.keys(full)
+    expect(order.indexOf('error')).toBeLessThan(order.indexOf('threads'))
+  })
+  it('the sections `user watch` asks for still make it refuse the snapshot', () => {
+    const h = unreadable()
+    const asked = h.state({ only: ['settings', 'executor', 'tickets', 'health', 'memberTools'] })
+    expect(() => watchState(asked)).toThrow(/incomplete team snapshot/)
+  })
+  it('a readable history has no `error` key, with or without `only`', () => {
+    const { h } = populated()
+    expect(h.state()).not.toHaveProperty('error')
+    expect(h.state({ only: ['tickets'] })).not.toHaveProperty('error')
   })
 })
 
