@@ -60,6 +60,26 @@ describe('built package layout', () => {
     await expect(readFile(artifact(manifest.exports['./superagent-ptc'].types), 'utf8')).resolves.toContain('compatiblePtcRuntime')
   })
 
+  it('exports the required general PTC entry as built code and declarations', async () => {
+    const manifest = JSON.parse(await readFile(artifact('package.json'), 'utf8'))
+    expect(manifest.exports['./general-ptc']).toEqual({ types: './lib/types/presets/ptc.d.ts', default: './lib/presets/ptc.js' })
+    const inspect = "const entry = await import('" + manifest.exports['./general-ptc'].default + "'); console.log('[general-ptc-layout] ' + JSON.stringify({ name: entry.name, apply: typeof entry.apply, inject: entry.inject }))"
+    const imported = spawnSync(process.execPath, ['--input-type=module', '-e', inspect], {
+      cwd: fileURLToPath(root), env: process.env, encoding: 'utf8', timeout: 4000,
+    })
+    expect(imported.error).toBeUndefined()
+    expect(imported.signal).toBeNull()
+    expect(imported.status, imported.stderr).toBe(0)
+    const lines = imported.stdout.split(/\r?\n/).filter(line => line.startsWith('[general-ptc-layout] '))
+    expect(lines).toHaveLength(1)
+    const entry = JSON.parse(lines[0]!.slice('[general-ptc-layout] '.length)) as { name: string; apply: string; inject: unknown }
+    expect(entry.name).toBe('a2a-net-ptc')
+    expect(entry.apply).toBe('function')
+    expect(entry.inject).toEqual(['tools', 'systemPrompt', 'loader'])
+    const declarations = await readFile(artifact(manifest.exports['./general-ptc'].types), 'utf8')
+    expect(declarations).toContain('export declare function apply(ctx: Context): Promise<void>')
+  })
+
   it('ships a compiled artifact for every host source module', async () => {
     // The pack file list is `lib` wholesale, so a module missing its build
     // output would ship as a broken import. The guard walks the host tree

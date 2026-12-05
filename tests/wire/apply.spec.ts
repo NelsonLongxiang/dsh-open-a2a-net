@@ -2644,8 +2644,6 @@ describe('a2a plugin module surface', () => {
       teamScopeInfo: true,
       peerAllowlist: [],
       referralLearning: true,
-      // gh#8 (N9): team resolution rides the seeded/delegate basis only.
-      referralTeamResolution: false,
       // gh#9+gh#10 OriginClaim window: closed by default since #64 step 1 (2026-11-17).
       originClaimWindow: false,
       // OriginClaim audience binding: unbound window open, no extra audiences.
@@ -2660,6 +2658,8 @@ describe('a2a plugin module surface', () => {
       exposureExcerpt: 'full',
       stateColdRowsTtlMs: 5_000,
       superagent: true,
+      // #967 G2/G3: content-hash-bound structured owner consent gate is opt-in.
+      superagentStructuredConsent: false,
       cardCacheTtlMs: 60_000,
       cardCacheNegativeTtlMs: 30_000,
       remoteRowsTtlMs: 15_000,

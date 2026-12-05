@@ -156,6 +156,8 @@ import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } 
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
+import { registerConsentFace } from './faces/consent.ts'
+import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
@@ -168,6 +170,7 @@ import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
 import { registerTaskRead } from './tools/task-read.ts'
+import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
@@ -188,7 +191,8 @@ import { SidebarSends } from './sidebar-sends.ts'
 import { PI_PLATFORM, piDeliverable, piSeatAdmission } from './superagent/platforms/pi.ts'
 import { cancelAgentTurn, memberTurnFrom, personMessageFrom, selectSessionModel, stageCardFiles } from './superagent/session-reads.ts'
 import { createFileTools, isSameHostFileTarget } from './tools/files.ts'
-import { BLOB_FILE_MAX, BlobStore, formatFileRef } from './blob-store.ts'
+import { BLOB_FILE_MAX, BlobStore, formatFileRef, parseFileRef } from './blob-store.ts'
+import { DECISION_PENDING_BY, decisionPendingAudience } from './superagent/host/decisions.ts'
 import { canvasCandidateMatches, canvasTargetAmbiguous, peerDirectoryRows, routableCallerLabel, sessionCandidateMatches, unroutableCallerNote } from './peer-directory.ts'
 import { createActTools } from './tools/act.ts'
 import type { A2aPeerCard, A2aRouteResult, ZoneRecord } from './types.ts'
@@ -2297,9 +2301,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let staffing: StaffingExecutor | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
+  const structuredConsent = config.superagentStructuredConsent === true
+  const consentGate = new StructuredConsentGate()
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; followupRelay(agent, text, config.team); return true },
+    structuredConsent, consentGate,
+    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2456,6 +2463,60 @@ export function apply(ctx: Context, bootConfig: Config): void {
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
     blobExists: sha256 => blobStore.list().some(grant => grant.sha256 === sha256),
+    // #929 / #951 S1b: read-only pre-commit verification of decision/answer file refs (zero blobStore writes before commit).
+    verifyDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+      if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
+      const ownOrigin = originOf(ownCardUrl)
+      const targetTo = `${config.team}/canvas/${canvas}`
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      const grants = blobStore.list()
+      for (const file of files) {
+        const parsed = parseFileRef(file.ref)
+        if (parsed === undefined || parsed.sha256 !== file.sha256 || parsed.size !== file.size || (ownOrigin !== '' && parsed.from !== ownOrigin)) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} must reference a staged file on this host` }
+        }
+        const liveGrant = grants.find(g => g.sha256 === file.sha256 && g.to === targetTo && g.size === file.size)
+        if (liveGrant !== undefined && blobStore.read(liveGrant) !== undefined) continue
+        const pendingGrant = grants.find(g => g.sha256 === file.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === file.size)
+        const pendingBytes = pendingGrant === undefined ? undefined : blobStore.read(pendingGrant)
+        if (pendingBytes === undefined) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is not granted to ${targetTo} or is no longer staged for this card; stage it again` }
+        }
+      }
+      return { ok: true }
+    },
+    // #929 / #951 S1b: idempotent post-commit grant promotion (called ONLY after durable ticket/decision commit; never rolls back).
+    grantDecisionFiles: ({ files, teamId, cardId, questionVersion, canvas }) => {
+      if (canvas === '') return { ok: false, code: 'file-not-granted', error: 'team has no canvas configured for decision attachments' }
+      const targetTo = `${config.team}/canvas/${canvas}`
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      const grants = blobStore.list()
+      const pendingShas: string[] = []
+      for (const file of files) {
+        const liveGrant = grants.find(g => g.sha256 === file.sha256 && g.to === targetTo && g.size === file.size)
+        if (liveGrant !== undefined && blobStore.read(liveGrant) !== undefined) {
+          pendingShas.push(file.sha256)
+          continue
+        }
+        const pendingGrant = grants.find(g => g.sha256 === file.sha256 && g.to === pendingTo && g.by === DECISION_PENDING_BY && g.size === file.size)
+        const pendingBytes = pendingGrant === undefined ? undefined : blobStore.read(pendingGrant)
+        if (pendingBytes === undefined) {
+          return { ok: false, code: 'file-not-granted', error: `attachment ${file.name} is no longer staged for this card; stage it again` }
+        }
+        const staged = blobStore.stage(pendingBytes, { name: file.name, to: targetTo, by: 'control' })
+        if (!staged.ok) {
+          return { ok: false, code: 'file-stage-failed', error: `${file.name}: ${staged.error}` }
+        }
+        pendingShas.push(file.sha256)
+      }
+      // Clean up pending grants only after every canvas grant in this committed answer has persisted.
+      for (const sha of pendingShas) blobStore.revoke(sha, pendingTo, DECISION_PENDING_BY)
+      return { ok: true }
+    },
+    discardPendingDecisionFiles: ({ files, teamId, cardId, questionVersion }) => {
+      const pendingTo = decisionPendingAudience(teamId, cardId, questionVersion)
+      for (const file of files) blobStore.revoke(file.sha256, pendingTo, DECISION_PENDING_BY)
+    },
     // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
@@ -2489,7 +2550,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     hasOpenTicket: (sessionId: string): boolean | undefined => holdsOpenTicket(superagentTeams?.all(), sessionId),
   } as never)
   if (superagentTeams !== undefined) staffing = createStaffing({ path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
-    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); teamMemberships.dropSession(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
+    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); teamMemberships.dropSession(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
     sessionTitles: { read: id => { const agent = liveRoots.get(id); if (agent === undefined) return { live: false }; const title = ctx.get('sessionTitle')?.get(agent.session)?.title; return title !== undefined ? { live: true, title } : { live: true } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
     teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name), logger })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
@@ -2572,24 +2633,39 @@ export function apply(ctx: Context, bootConfig: Config): void {
       seatNames: () => ownerSeatNames,
       nameOf: builderSessionNameOf,
     })
-   whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), ...builderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
+    const builderDiffContext = () => ({ hostId: `${config.team}@${ownCanvasFingerprint}`, teamOfCanvas: (canvas: string) => { const team = superagentTeams!.ofCanvas(canvas); const id = team === undefined ? undefined : superagentTeams!.idOf(team); return id === undefined ? undefined : id === '' ? 'primary' : id }, canvasRequesters: (canvas: string) => canvasStore.requestersOf(canvas), canvasesOfHandle: (handle: string) => canvasStore.list().filter(name => canvasStore.requestersOf(name).includes(handle) || canvasStore.membersOf(name).includes(handle)), cliHomeOf: (handle: string) => canvasStore.cliHomeOf(handle) })
+    const combinedBuilderDiff = { ...builderDiff, diffContext: () => ({ ...builderDiff.diffContext(), ...builderDiffContext() }) }
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
-      ...builderDiff,
+      structuredConsent, consentGate,
+      ...combinedBuilderDiff,
       onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
     registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+      structuredConsent, consentGate,
     })
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
-    // A member's turn ending is the executor's turn-end fact (PR-C1).
-    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); team?.memberIdle(id); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
-    // A failed turn is retried or fails the ticket for a person (upstream); without this it read as still working.
-    ctx.on('agent/error', ({ agent, error }) => { superagentTeams!.ofSession(String(agent.id))?.memberFailed(String(agent.id), error) })
-    // PR-F: an Input counts as read once the member's session takes the message carrying it into its history.
-    ctx.on('agent/inbox/claimed', ({ agent }) => { superagentTeams!.ofSession(String(agent.id))?.memberClaimed(String(agent.id)) })
+    // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
+    const endedTurnOf = (agent: Agent): number | undefined => {
+      const events = sessionEventsOf(agent)
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const e = events[i] as { type?: unknown; data?: { turn?: unknown } } | undefined
+        if (e?.type === 'turn/end' && typeof e.data?.turn === 'number') return e.data.turn
+        if (e?.type === 'turn/start') return undefined
+      }
+      return undefined
+    }
+    ctx.on('agent/turn-stopping', ({ agent, turn }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberTurnStopping(id, turn) })
+    ctx.on('agent/status', payload => { superagentRoleTools.sync(payload.agent as unknown as RoleAgent); if (payload.status === 'idle') { const id = String(payload.agent.id); const team = superagentTeams!.ofSession(id); const rawTurn = (payload as { turn?: unknown }).turn; const turn = typeof rawTurn === 'number' ? rawTurn : endedTurnOf(payload.agent); team?.memberIdle(id, undefined, turn); if (team?.settings.serves?.members.includes(id)) void team.refreshPeerGrants(id) } })
+    // A failed turn is retried or fails the ticket for a person (upstream); bound strictly to the failing runtime turn (#965 T08).
+    ctx.on('agent/error', ({ agent, turn, error }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberFailed(id, error, undefined, typeof turn === 'number' ? turn : undefined) })
+    // PR-F: an Input counts as read once the member's session takes the host-issued message into a specific runtime turn.
+    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => { const id = String(agent.id); superagentTeams!.ofSession(id)?.memberInboxClaimed(id, String(message.id), typeof turn === 'number' ? turn : undefined) })
     ctx.tools.guard(exec => {
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).
@@ -4186,7 +4262,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       sidebarSends,
       ctx, config, superagentHost, superagentTeams, controlRoute, readJsonBody, recordActivity, routeTrunk,
       sessionNodes, sessionPresetOf, sessionTeamOf, joinedSessions, archivedSessionFilter, verifyOriginClaim, fetchPeerCard, peerStore, cardCache,
-      ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ...(staffing !== undefined ? { staffing } : {}),
+      ownCanvasFingerprint, peerAdmissionLinkState, blobStore, ownOrigin: () => originOf(ownCardUrl), ...(staffing !== undefined ? { staffing } : {}),
       linkRequester: (canvas: string, handle: string, home: unknown) => linkRootRequester({ store: canvasStore, deposited: h => cliDeposits.directoryRows().some(row => row.team === h), pinHome: cliHomeForAdd }, canvas, handle, home),
     })
   })
@@ -5330,17 +5406,16 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   }
 
   function resolutionPeers(): readonly string[] {
-    return config.referralTeamResolution === true ? peerStore.list() : [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url)])]
+    return [...new Set([...peerStore.listSeeded(), ...config.delegates.map(delegate => delegate.url)])]
   }
   async function directoryPeerCandidates(fetch: (url: string) => Promise<A2aPeerCard | undefined>, team: string, failures: string[], scopedCanvasCaller?: { id: string; handle: string }): Promise<string[]> {
-    // gh#8 (N9): a team name resolves only to hosts an operator linked —
-    // the seeded subset of the peer store (config seeds, eviction-immune)
-    // plus the delegate records (config-time operator acts). The
-    // referral-learned tail stays in the store for probing and visibility,
-    // but its self-published card claims no longer bind team names
-    // (gh#8: a squatter two gossip hops away captured routes by naming
-    // itself after the target). referralTeamResolution restores the legacy
-    // whole-store basis for fleets mid-migration.
+    // gh#8 (N9) + #282 S4: a team name resolves only to hosts an operator
+    // linked — the seeded subset of the peer store (config seeds,
+    // eviction-immune) plus the delegate records (config-time operator acts).
+    // The referral-learned tail stays in the store for probing and visibility,
+    // but its self-published card claims never bind team names (gh#8: a
+    // squatter two gossip hops away captured routes by naming itself after the
+    // target).
     // #282 S2: `<canvas>@<fp8>` selects only the owner whose signed card key matches; no delegation walk.
     if (!splitQualifiedMember(team)) {
       const qualifiedRefs = [...new Set(canvasStore.list().flatMap(name=>canvasStore.membersOf(name)).filter(ref=>splitQualifiedMember(ref)?.handle===team))]
@@ -5388,6 +5463,20 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
+  // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
+  registerHostQuiet({
+    ctx,
+    liveRoots,
+    isArchived: id => archivedSessionFilter()?.(id) === true,
+    id8,
+    sessionTeamOf: agent => sessionTeamOf(agent as Agent),
+    ledgerRows: () => taskLedger.peek(),
+    inFlightCount: () => inFlightRoutes.size,
+    extraQueued: () => superagentTeams?.all().reduce((sum, team) => sum + team.executor.queued().length, 0) ?? 0,
+    isTeamMember: id => superagentTeams?.ofSession(id)?.roleOf(id) === 'member',
+    a2aJoinGateRefusal,
+  })
 
   /**
    * Steering targets awaiting a final reply, keyed by agent session id. Each

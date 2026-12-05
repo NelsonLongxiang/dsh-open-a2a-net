@@ -39,8 +39,104 @@ export interface UserSessionFaceDeps {
   readonly warn?: (message: string) => void
 }
 
+/**
+ * #282 S1: map a user-session control-face refusal code to one concrete next step the caller can take.
+ * Never leaks tokens, credentials, or internal file paths.
+ */
+export function userSessionRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'use the documented HTTP method (GET for sessions/session/state/releases; POST for model/release/stop/prompt)'
+    case 'owner-auth-unavailable':
+      return 'restore or upgrade the host DSH browser owner auth service, then retry'
+    case 'owner-delegate':
+      return 'pass a valid X-DSH-Owner-Delegate token (or retry as the logged-in DSH browser owner) and ensure delegate audit storage is writable'
+    case 'owner-delegate-scope':
+      return 'use an owner-delegate token whose scope includes this user-session action, or retry from a logged-in DSH browser owner session'
+    case 'on-behalf-of':
+      return 'pass a valid on-behalf-of header containing both id and name, then retry'
+    case 'owner-proof':
+      return 'retry with an authorized X-DSH-Owner-Delegate token or from a logged-in DSH browser owner session'
+    case 'audit':
+      return 'check host owner-delegate audit storage permissions and disk space, then retry'
+    case 'id':
+      return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry'
+    case 'before':
+      return 'pass before as a non-negative integer within range (or omit before) and retry'
+    case 'limit':
+      return `pass limit as an integer between 1 and ${String(TRANSCRIPT_MAX_LIMIT)} and retry`
+    case 'chars':
+      return `pass chars as an integer between 1 and ${String(TRANSCRIPT_PAGE_CHARS_MAX)} and retry`
+    case 'no-log':
+      return 'verify the session id with GET /__dsh_a2a/user/sessions or check live state via GET /__dsh_a2a/user/session/state?id=<id>'
+    case 'too-large':
+      return 'use GET /__dsh_a2a/user/session/state?id=<id> (or narrow limit/chars) instead of pulling the oversized log'
+    case 'unreadable':
+      return 'check session state via GET /__dsh_a2a/user/session/state?id=<id> and inspect host log readability before retrying'
+    case 'unknown-session':
+      return 'run GET /__dsh_a2a/user/sessions to list live or joined session ids on this host, then retry'
+    case 'archived':
+      return 'target an active (unarchived) joined session from GET /__dsh_a2a/user/sessions'
+    case 'not-joined':
+      return 'have the session join the A2A network before sending an owner prompt or stop'
+    case 'not-live':
+      return 'wake or start the joined session on this host first, then retry'
+    case 'no-model-api':
+      return 'change the session model in the DSH host UI until per-session model selection is exposed on this host'
+    case 'not-saved':
+      return 'configure and check write permissions for the host release store, then retry'
+    case 'action':
+      return 'pass action: "arm" or "withdraw" in the POST /__dsh_a2a/user/session/release JSON body'
+    case 'then':
+      return 'pass then: "steer", "queue", or "trigger" when arming a release'
+    case 'expires':
+      return 'pass expires_hours > 0 and <= 168 when arming a release'
+    case 'when':
+      return 'pass when as idle:10..1440 or an ISO at: timestamp 5 minutes to 7 days ahead and before expiry'
+    case 'full':
+      return 'withdraw an armed release via POST /__dsh_a2a/user/session/release { action: "withdraw", release } before arming another'
+    case 'no-release':
+      return 'run GET /__dsh_a2a/user/session/releases to list existing release ids, then retry'
+    case 'not-armed':
+      return 'inspect GET /__dsh_a2a/user/session/releases — only armed releases can be withdrawn'
+    case 'mode':
+      return 'pass mode: "steer", "queue", or "trigger" in the prompt body and retry'
+    case 'text':
+      return 'pass a non-empty text string in the JSON body and retry'
+    case 'text-too-long':
+      return 'shorten text to stay within the owner prompt character cap and retry'
+    case 'request-id':
+      return 'pass request_id matching 1..64 characters of letters, digits, or . _ : - (or omit request_id)'
+    case 'request-id-conflict':
+      return 'generate a fresh request_id for new payload content (or resend the identical request to replay)'
+    case 'busy':
+      return 'wait for the session to become idle (check GET /__dsh_a2a/user/session/state?id=<id>) or use mode "steer"/"queue"'
+    case 'no-idle-signal':
+      return 'check GET /__dsh_a2a/user/session/state?id=<id> or use mode "steer"/"queue" instead of "trigger"'
+    case 'state-unavailable':
+      return 'wait briefly and inspect GET /__dsh_a2a/user/session/state?id=<id> before retrying stop'
+    case 'no-cancel-api':
+      return 'stop the running session directly in the DSH host UI (this host does not expose per-session cancellation)'
+    case 'stop-unconfirmed':
+      return 'check GET /__dsh_a2a/user/session/state?id=<id> to verify whether the session stopped before retrying with a new request_id'
+    case 'deliver-failed':
+      return 'inspect GET /__dsh_a2a/user/session/state?id=<id> and retry with a fresh request_id once the session is healthy'
+    default:
+      return 'inspect the error above and retry with valid user-session parameters'
+  }
+}
+
+function withRefusalNext(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const record = value as Record<string, unknown>
+  if (record.ok !== false) return value
+  if (typeof record.next === 'string' && record.next.trim() !== '') return value
+  const code = typeof record.code === 'string' ? record.code : ''
+  return { ...record, next: userSessionRefusalNext(code) }
+}
+
 const sendJson = (res: ServerResponse, status: number, value: unknown): void => {
-  const payload = JSON.stringify(value)
+  const payload = JSON.stringify(withRefusalNext(value))
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
   res.end(payload)
 }

@@ -2,6 +2,34 @@
 
 状态：设计提案，待审；本 PR 只改文档，不改变现有调用面、默认值、准入或执行权限。核对基线：next/0.8@ade3e1b964019970b573d51aca7e51b17f09ee48。
 
+## 0. 问题、方案比较、推荐与待属主决定
+
+### 0.1 问题
+
+属主 2026-11-25 要求：SDK/user 能直达各节点的组队顾问，按场景提需求、调整团队配置，但调整必须经评审与批准。现状是统筹的 `a2a-net user` 够不着组队顾问，只能请属主到节点浏览器里逐句对话。服务端入口与 CLI（清单、顾问、线程、请求、回答、差异、评审、撤回）已由 #906、#913、#1034、#1042 合入；仍缺的是 SDK 专用方法、浏览器属主批准的 P0 编制卡及执行回退接线，以及跨节点 `plan` 汇总。属主的四条边界已于 [2026-11-25 裁定](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/903#issuecomment-7154434983)，本稿不重问。
+
+### 0.2 方案比较
+
+| 方案 | 做法 | 评价 |
+|---|---|---|
+| A 通用远程控制 | SDK 透传任意控制面路由 | 权限易串用，不采用 |
+| B 专用 SDK 方法 + 逐节点校验（本页下文提议） | 复用现有 builder 服务端语义，调用方与目标节点分别核权；细分 builder 动作范围，只用于新增的 scoped 路径 | 权限边界清楚；旧无范围 CLI 路径不变 |
+| C 统一或跨节点批准 | 一次批准覆盖多节点 | 违反「每个节点各自批准」，不采用 |
+
+下一片的顺序也有三种取向：先落 SDK 只读与请求方法；先做 P0 编制卡；先做 plan 汇总。
+
+### 0.3 推荐及理由
+
+**推荐方案 B，下一片先落 SDK 的只读与请求方法，P0 编制卡随后，plan 汇总最后。** 理由：SDK 只读与请求不产生执行效果，风险最低，可独立评审；P0 卡与执行回退涉及宿主独占认领与回退对账，且相邻的通用结构化确认 [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) 虽已合入，但需显式开启（代码要求 structuredConsent 为真且有 consentGate 才启用），页面仍要求不依赖它默认开启；plan 只是相关性，不是权限，可在前两片之后只读聚合。
+
+### 0.4 待属主决定
+
+1. 是否确认方案 B，以及 scoped builder 动作范围的粒度（读取、提交需求、评审、撤回分开）。
+2. 旧的无范围 CLI 路径是否保持不变；若要收紧，须单列为破坏性变更并另裁定。
+3. 下一片顺序：SDK 只读与请求、P0 编制卡、plan 汇总，是否按推荐排序。
+4. #1043 的结构化确认已合入且需显式开启；P0 编制卡是复用它的确认卡，还是保持独立（本页默认不依赖）。
+5. plan 汇总是否只读聚合，还是暂缓。
+
 ## 上下文
 
 [#903](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/903) 要求统筹可向各节点已有组队顾问提需求、读差异和记评审；[属主裁定](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/903#issuecomment-7154434983) 明确代理消息可触发起草但永不算同意，评审不通过不出 P0 卡。本稿补剩余接口和状态语义，不重做下表。
@@ -12,7 +40,7 @@
 | [#906](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/906)、[#913](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/913)、[#1034](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1034) | user 范畴节点清单、顾问列表、请求/线程/回答；请求只起草。 |
 | [#982](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/982) | SDK 已有委托配对与 scope echo 核对、会话与团队接口；没有专用 builder 方法，SDK 目标地址不代表节点权限。 |
 | [#1042](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1042) | 已合蓝图差异、哈希绑定评审、待批撤回；评审不执行。旧头的撤回归属 FAIL 已有新头独评，目标代码已使用持久绑定，不重做。 |
-| [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) | 相邻通用结构化确认仍未合，已见同头代码复评 PASS 与另一合成树的整链 exit 1；不把其接口当已可用或 #903 P0 集成已完成。 |
+| [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) | 相邻通用结构化确认已于 2026-12-05 合入 next/0.8（合并提交 b4c25d5d），需显式开启；是否承载 #903 的 P0 编制卡未核，不把它当 #903 P0 集成已完成。 |
 
 ## 决策（提议）
 

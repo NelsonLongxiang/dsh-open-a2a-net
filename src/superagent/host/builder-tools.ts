@@ -13,6 +13,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { randomBytes } from 'node:crypto'
 import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
+import { consentPayloadHash, type StructuredConsentGate } from './consent-gate.ts'
 import { ASSISTANT_PRESET } from './role-tools.ts'
 import type { StaffingChange, StaffingEntry, StaffingExecutor } from './staffing.ts'
 
@@ -156,6 +157,17 @@ const githubLine = (g: { enabled?: unknown; allowed?: unknown; repos?: unknown; 
   return parts.join('；')
 }
 
+/** Extra host context `blueprintDiff` uses to render external requester changes clearly (#856). */
+export interface BlueprintDiffContext {
+  readonly hostId?: string
+  readonly teamOfCanvas?: (canvas: string) => string | undefined
+  readonly canvasRequesters?: (canvas: string) => readonly string[]
+  readonly canvasesOfHandle?: (handle: string) => readonly string[]
+  readonly cliHomeOf?: (handle: string) => string | undefined
+}
+
+const requesterListText = (list: readonly string[]): string => list.length > 0 ? list.join('、') : '（空）'
+
 /** Current team state supplied to `blueprintDiff` so the owner reads both current and proposed values (#968 I2). */
 export interface DiffTeamState {
   readonly canvas?: string
@@ -173,7 +185,7 @@ export interface DiffTeamState {
 }
 
 /** Optional current host state for canvas and session operations in `blueprintDiff` (#968 I2). */
-export interface DiffContext {
+export interface DiffContext extends BlueprintDiffContext {
   readonly canvases?: Readonly<Record<string, readonly string[]>>
   readonly sessions?: Readonly<Record<string, { readonly joined?: boolean; readonly title?: string; readonly titlePinned?: boolean; readonly seatName?: string }>>
   readonly nameOf?: (session: string) => string
@@ -194,6 +206,14 @@ export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string
     const raw = context?.nameOf?.(id)
     const cleaned = raw === undefined ? undefined : cleanName(raw)
     return cleaned !== undefined && cleaned !== id ? `${id}（${cleaned}）` : id
+  }
+  const requesters = new Map<string, string[]>()
+  const currentRequesters = (canvas: string): string[] => {
+    const known = requesters.get(canvas)
+    if (known !== undefined) return known
+    const init = [...(context?.canvasRequesters?.(canvas) ?? [])]
+    requesters.set(canvas, init)
+    return init
   }
   return ops.map((input, index) => {
     const p = input.params as Record<string, unknown>
@@ -288,6 +308,29 @@ export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string
       }
       return head
     }
+    if (input.op === 'canvas.requester.add' || input.op === 'canvas.requester.remove') {
+      const canvas = String(p.canvas), handle = String(p.handle)
+      const hostTag = context?.hostId !== undefined && context.hostId !== '' ? `主机 ${context.hostId}，` : ''
+      const teamId = context?.teamOfCanvas?.(canvas)
+      const teamTag = teamId !== undefined ? `（团队 ${teamId}）` : ''
+      const before = [...currentRequesters(canvas)]
+      const after = input.op === 'canvas.requester.add' ? (before.includes(handle) ? before : [...before, handle]) : before.filter(h => h !== handle)
+      requesters.set(canvas, after)
+      const other = (context?.canvasesOfHandle?.(handle) ?? []).filter(c => c !== canvas)
+      const otherText = input.op === 'canvas.requester.add'
+        ? (other.length > 0 ? `\n   该 handle 已登记在其他画布：${other.join('、')}` : '')
+        : other.length > 0
+          ? `\n   该 handle 仍登记在其他画布：${other.join('、')}（本次仅移除 ${canvas} 的这一条链接；其他画布的有效链接与 home 会继续保留，仍可能提供线上准入/结算资格）`
+          : context?.canvasesOfHandle !== undefined
+            ? `\n   撤销范围：仅移除 ${canvas} 的这一条链接（当前无其他已登记画布链接，移除后将清理 home 且线上准入/结算重检即刻失效）`
+            : `\n   撤销范围：仅移除 ${canvas} 的这一条链接（若其他画布无剩余有效链接，线上准入/结算重检即刻失效；否则其他有效链接继续保留其资格）`
+      const pinned = context?.cliHomeOf?.(handle)
+      const homeText = input.op === 'canvas.requester.add'
+        ? `（home：${typeof p.home === 'string' ? p.home : pinned ?? '由唯一已建联对等方自动绑定'}）`
+        : (pinned !== undefined ? `（原 home：${pinned}）` : '')
+      const sign = input.op === 'canvas.requester.add' ? '+' : '-'
+      return `${n} ${hostTag}团队画布 ${canvas}${teamTag}：${sign} requester ${handle}${homeText}\n   之前：${requesterListText(before)}\n   之后：${requesterListText(after)}${otherText}\n   说明：bot 名单与规则不变（仅线上准入，不是团队成员）`
+    }
     if (input.op === 'team.github.set') {
       // The builder's inventory leaves GitHub settings out (allow-lists are the owner's): the diff names the change only.
       return `${n} 团队 ${String(p.team)} 的 GitHub 来源改为：${githubLine(p)}（未提到的不变；现在的设置请在团队页查看）`
@@ -324,6 +367,9 @@ export interface BlueprintDeps {
   readonly diffContext?: () => DiffContext
   /** Host-side hook invoked immediately after a blueprint is recorded so the host can immutably bind it to the active request thread. */
   readonly onProposed?: (blueprintId: string, builderSession: string) => void
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: StructuredConsentGate
 }
 
 const entryView = (entry: StaffingEntry): Record<string, JsonValue> => JSON.parse(JSON.stringify({ id: entry.id, state: entry.state, cards: entry.cards, steps: entry.steps, ...(entry.reason !== undefined ? { reason: entry.reason } : {}) })) as Record<string, JsonValue>
@@ -367,7 +413,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const noExecutor = { ok: false, code: 'no-staffing', error: 'this host has no staffing executor' }
   ctx.tools.register(defineTool({
     name: 'superagent_blueprint_propose',
-    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. Network settings of this host (#808 P2, take effect on restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}; an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
+    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. External requesters on a superagent team canvas (#856, superagent team canvas only, CLI handles only, add/remove one at a time): canvas.requester.add {canvas, handle: <name>/<16 hex>, home?}, canvas.requester.remove {canvas, handle}; registers wire-level admission only, never adds a team member and never touches bots or rules. Network settings of this host (#808 P2, take effect on restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}; an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
     parameters: {
       summary: { type: 'string', required: true, description: 'What the blueprint does, in the owner\'s language.' },
       ops: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The operations, in order: { op, params }.' },
@@ -383,8 +429,16 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
-      return { ok: true, ...entryView(out.entry), diff: blueprintDiff(ops, blueprints.teamRules, blueprints.diffContext?.()).join('\n'),
-        next: cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
+      const diffText = blueprintDiff(ops, blueprints.teamRules, blueprints.diffContext?.()).join('\n')
+      let consentHash: string | undefined
+      if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
+        consentHash = consentPayloadHash('blueprint', out.entry.id, { summary: out.entry.summary ?? '', ops: out.entry.ops })
+        blueprints.consentGate.register({ kind: 'blueprint', proposalId: out.entry.id, contentHash: consentHash, session, summary: out.entry.summary ?? out.entry.id, preview: diffText })
+      }
+      return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: diffText,
+        next: consentHash !== undefined
+          ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_blueprint_apply。'
+          : cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
     },
   } as never))
   ctx.tools.register(defineTool({
@@ -393,18 +447,45 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
     parameters: { id: { type: 'string', required: true, description: 'The blueprint id from superagent_blueprint_propose.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('blueprint', value) },
     presentCall: () => ({ card: 'generic', title: 'blueprint (apply)', kind: 'other', rawInput: {} }),
-    execute: async (args: { id?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { id?: string }, exec: { agent?: { id: unknown }; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const staffing = blueprints.staffing(); if (staffing === undefined) return noExecutor
       const entry = staffing.get(String(args.id ?? ''))
       if (entry === undefined || entry.by.session !== session) return { ok: false, code: 'no-blueprint', error: 'there is no blueprint of yours with that id' }
       if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}`, ...entryView(entry) }
-      // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
-      const person = blueprints.personMessage(session)
-      if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
-      if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
-      const out = await staffing.agree(entry.id, `owner message ${person.id} in builder session ${session}`)
-      if (!out.ok) return { ok: false, code: out.code, error: out.error }
+      let agreedVia: string
+      const useStructured = blueprints.structuredConsent === true && blueprints.consentGate !== undefined
+      if (useStructured) {
+        const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops })
+        const claimed = blueprints.consentGate!.claim('blueprint', entry.id, currentHash)
+        if (!claimed.ok) {
+          if (claimed.code === 'rejected') staffing.withdraw(entry.id, session)
+          return { ok: false, code: claimed.code, error: claimed.error }
+        }
+        if (exec.signal?.aborted === true) {
+          blueprints.consentGate!.markCancelled('blueprint', entry.id, 'aborted before staffing.agree')
+          return { ok: false, code: 'cancelled', error: 'blueprint execution was cancelled before starting' }
+        }
+        agreedVia = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
+      } else {
+        // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
+        const person = blueprints.personMessage(session)
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
+        if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
+        agreedVia = `owner message ${person.id} in builder session ${session}`
+      }
+      let out: Awaited<ReturnType<StaffingExecutor['agree']>>
+      try {
+        out = await staffing.agree(entry.id, agreedVia)
+      } catch (error) {
+        if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, String((error as Error)?.message ?? error))
+        return { ok: false, code: useStructured ? 'uncertain-outcome' : 'agree-failed', error: String((error as Error)?.message ?? error) }
+      }
+      if (!out.ok) {
+        if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, out.error)
+        return { ok: false, code: out.code, error: out.error }
+      }
+      if (useStructured) blueprints.consentGate!.complete('blueprint', entry.id)
       const waiting = Object.entries(out.entry.cards).filter(([, card]) => card.state === 'open').map(([team]) => team)
       return { ok: true, ...entryView(out.entry), ...(out.entry.state === 'awaiting' && waiting.length > 0 ? { next: `已提交到团队 ${waiting.join('、')}，等主人在团队页确认卡片。` } : {}) }
     },
@@ -434,10 +515,23 @@ export interface IssueDeps {
   readonly repos: () => readonly string[]
   readonly personMessage: (sessionId: string) => { id: string; atMs: number; text: string } | undefined
   readonly now?: () => number
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: StructuredConsentGate
 }
 
 /** A builder's issue draft, kept in memory until filed (a restart drops pending drafts; nothing was sent). */
-interface IssueDraft { readonly id: string; readonly session: string; readonly repo: string; readonly title: string; readonly body: string; readonly atMs: number; filed?: { url: string; number: number } }
+interface IssueDraft {
+  readonly id: string
+  readonly session: string
+  readonly repo: string
+  readonly title: string
+  readonly body: string
+  readonly atMs: number
+  state: 'pending' | 'filing' | 'filed' | 'uncertain' | 'cancelled'
+  filed?: { url: string; number: number }
+  rejected?: boolean
+}
 
 const ISSUE_DRAFT_CAP = 20, ISSUE_TITLE_MAX = 200, ISSUE_BODY_MAX = 8000
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
@@ -473,9 +567,21 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       if (body === '' || body.length > ISSUE_BODY_MAX) return { ok: false, code: 'body', error: `body is 1..${String(ISSUE_BODY_MAX)} characters` }
       const pending = [...drafts.values()].filter(d => d.session === session && d.filed === undefined)
       if (pending.length >= ISSUE_DRAFT_CAP) return { ok: false, code: 'full', error: `you have ${String(ISSUE_DRAFT_CAP)} unfiled drafts; file or drop some first` }
-      const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now() }
+      const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now(), state: 'pending' }
       drafts.set(draft.id, draft)
-      return { ok: true, ...view(draft), next: '把草稿给主人看；主人在本会话里亲口同意后，调用 superagent_issue_file。' }
+      let consentHash: string | undefined
+      if (deps.structuredConsent === true && deps.consentGate !== undefined) {
+        consentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
+        deps.consentGate.register({
+          kind: 'issue',
+          proposalId: draft.id,
+          contentHash: consentHash,
+          session,
+          summary: `${draft.repo}: ${draft.title}`,
+          preview: draft.body,
+        })
+      }
+      return { ok: true, ...view(draft), ...(consentHash !== undefined ? { consentHash } : {}), next: consentHash !== undefined ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_issue_file。' : '把草稿给主人看；主人在本会话里亲口同意后，调用 superagent_issue_file。' }
     },
   } as never))
   ctx.tools.register(defineTool({
@@ -484,21 +590,81 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
     parameters: { id: { type: 'string', required: true, description: 'The draft id from superagent_issue_propose.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('issue', value) },
     presentCall: () => ({ card: 'generic', title: 'issue (file)', kind: 'other', rawInput: {} }),
-    execute: async (args: { id?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { id?: string }, exec: { agent?: { id: unknown }; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const draft = drafts.get(String(args.id ?? ''))
       if (draft === undefined || draft.session !== session) return { ok: false, code: 'no-draft', error: 'there is no issue draft of yours with that id' }
       if (draft.filed !== undefined) return { ok: true, already: true, ...view(draft) }
-      // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
-      const person = deps.personMessage(session)
-      if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
-      if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
+      if (draft.rejected === true) return { ok: false, code: 'rejected', error: 'this issue draft was rejected by the owner' }
+      if (draft.state === 'filing') return { ok: false, code: 'in-flight', error: 'this issue draft is already being filed' }
+      if (draft.state === 'uncertain') return { ok: false, code: 'uncertain-outcome', error: 'previous filing attempt had an indeterminate outcome; check the repository and draft a fresh issue if needed' }
+      if (draft.state === 'cancelled') return { ok: false, code: 'cancelled', error: 'this issue filing was cancelled; draft and confirm afresh to retry' }
+      const useStructured = deps.structuredConsent === true && deps.consentGate !== undefined
       if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team` }
+      if (useStructured) {
+        const currentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
+        // Atomically claim exclusive execution ownership BEFORE any external side effect runs.
+        const claimed = deps.consentGate!.claim('issue', draft.id, currentHash)
+        if (!claimed.ok) {
+          if (claimed.code === 'rejected') draft.rejected = true
+          return { ok: false, code: claimed.code, error: claimed.error }
+        }
+        if (exec.signal?.aborted === true) {
+          draft.state = 'cancelled'
+          deps.consentGate!.markCancelled('issue', draft.id, 'aborted before external gh call')
+          return { ok: false, code: 'cancelled', error: 'issue filing was cancelled before starting' }
+        }
+      } else {
+        // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
+        const person = deps.personMessage(session)
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
+        if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
+      }
+      // Establish exclusive in-flight state synchronously before invoking the async external transport.
+      draft.state = 'filing'
       const body = `${draft.body}\n\n---\n由 superagent 组队顾问起草，主人在会话中同意后由宿主提交。`
       let out: { html_url?: unknown; number?: unknown }
-      try { out = JSON.parse(await deps.gh(['api', '-X', 'POST', `repos/${draft.repo}/issues`, '-f', `title=${draft.title}`, '-f', `body=${body}`])) as typeof out }
-      catch (error) { return { ok: false, code: 'gh', error: `the host could not file it (gh: ${String((error as Error)?.message ?? error).split('\n')[0]!.slice(0, 200)}); the draft is kept` } }
-      if (typeof out.html_url !== 'string' || typeof out.number !== 'number') return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
+      try {
+        const ghPromise = deps.gh(['api', '-X', 'POST', `repos/${draft.repo}/issues`, '-f', `title=${draft.title}`, '-f', `body=${body}`])
+        const raw = exec.signal === undefined
+          ? await ghPromise
+          : await new Promise<string>((resolve, reject) => {
+            const onAbort = (): void => { reject(Object.assign(new Error('issue filing cancelled'), { name: 'AbortError' })) }
+            if (exec.signal!.aborted) { onAbort(); return }
+            exec.signal!.addEventListener('abort', onAbort, { once: true })
+            ghPromise.then(
+              val => { exec.signal!.removeEventListener('abort', onAbort); resolve(val) },
+              err => { exec.signal!.removeEventListener('abort', onAbort); reject(err) },
+            )
+          })
+        out = JSON.parse(raw) as typeof out
+      } catch (error) {
+        const isAbort = (error as { name?: unknown } | null)?.name === 'AbortError' || exec.signal?.aborted === true
+        const msg = String((error as Error)?.message ?? error).split('\n')[0]!.slice(0, 200)
+        if (useStructured) {
+          if (isAbort) {
+            draft.state = 'cancelled'
+            deps.consentGate!.markCancelled('issue', draft.id, `cancelled during gh call: ${msg}`)
+            return { ok: false, code: 'cancelled', error: `issue filing was cancelled (${msg}); check external state before re-proposing` }
+          }
+          draft.state = 'uncertain'
+          deps.consentGate!.markUncertain('issue', draft.id, `gh transport failed: ${msg}`)
+          return { ok: false, code: 'uncertain-outcome', error: `external issue filing outcome is indeterminate (gh: ${msg}); check the repository before re-proposing` }
+        }
+        draft.state = 'pending'
+        return { ok: false, code: 'gh', error: `the host could not file it (gh: ${msg}); the draft is kept` }
+      }
+      if (typeof out.html_url !== 'string' || typeof out.number !== 'number') {
+        if (useStructured) {
+          draft.state = 'uncertain'
+          deps.consentGate!.markUncertain('issue', draft.id, 'gh answered without an issue url/number')
+          return { ok: false, code: 'uncertain-outcome', error: 'gh answered without an issue; external outcome is indeterminate — check the repository before re-proposing' }
+        }
+        draft.state = 'pending'
+        return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
+      }
+      if (useStructured) deps.consentGate!.complete('issue', draft.id)
+      draft.state = 'filed'
       draft.filed = { url: out.html_url, number: out.number }
       return { ok: true, ...view(draft) }
     },
