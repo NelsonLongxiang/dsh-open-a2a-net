@@ -49,6 +49,18 @@ export type LedgerOwed = 'owed' | 'acknowledged' | 'settled' | undefined
  * its sender is told, so the owner can still ask for a fresh judgement first (once told, the sender has the outcome).
  */
 export const UNAVAILABLE_RECEIPT_GRACE_MS = 30 * 60_000
+/** Hard per-set cap for in-process receipt deduplication sets so long-running hosts never grow them without bound (#990). */
+export const RECEIPT_CACHE_CAP = 4_096
+
+function addBounded(set: Set<string>, key: string, cap: number): void {
+  if (set.has(key)) return
+  set.add(key)
+  while (set.size > cap) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
 
 export interface A2aReceiptsDeps {
   readonly store: JsonRepositories
@@ -71,11 +83,16 @@ export interface A2aReceiptsDeps {
   readonly senderHold?: (triggerId: string) => 'hold' | 'taken' | 'declined' | 'listed' | 'busy' | 'full' | undefined
   /** The task ledger's state of a request the team identity received; see {@link LedgerOwed}. */
   readonly ledger?: (task: string) => LedgerOwed
+  /** Optional FIFO cap for in-process deduplication sets (#990; defaults to {@link RECEIPT_CACHE_CAP}). */
+  readonly cacheCap?: number
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
 }
 
 export class A2aReceipts {
-  constructor(private readonly d: A2aReceiptsDeps) {}
+  private readonly cacheCap: number
+  constructor(private readonly d: A2aReceiptsDeps) {
+    this.cacheCap = Math.max(1, Math.floor(d.cacheCap ?? RECEIPT_CACHE_CAP))
+  }
 
   /** One pass of each receipt kind, as the host's pass makes it. */
   tick(): void {
@@ -91,10 +108,51 @@ export class A2aReceipts {
   private readonly endReceipted = new Set<string>()
   private outcomeReceipting = false
   private readonly outcomeReceipted = new Set<string>()
+  private markAckSettled(task: string): void { addBounded(this.ackSettled, task, this.cacheCap) }
+  private markEndReceipted(key: string): void { addBounded(this.endReceipted, key, this.cacheCap) }
+  private markOutcomeReceipted(triggerId: string): void { addBounded(this.outcomeReceipted, triggerId, this.cacheCap) }
+  /** Current sizes of the bounded in-process receipt deduplication sets (#990). */
+  cacheSizes(): { readonly ackSettled: number; readonly endReceipted: number; readonly outcomeReceipted: number } {
+    return { ackSettled: this.ackSettled.size, endReceipted: this.endReceipted.size, outcomeReceipted: this.outcomeReceipted.size }
+  }
   /** The ledger's word on a task (undefined: it has no row, the in-process rules apply). */
   private ledgerOf(task: string): LedgerOwed { try { return this.d.ledger?.(task) } catch { return undefined } }
   /** Whether the ledger already holds an acknowledgement or the formal receipt for a task. */
   private acknowledgedInLedger(task: string): boolean { const state = this.ledgerOf(task); return state === 'acknowledged' || state === 'settled' }
+
+  /** Zero-clone pre-check for whether an ended ticket still has any target needing an ending receipt (#990). */
+  private endedTicketNeedsCheck(ticket: Readonly<Ticket>, now: number): boolean {
+    if (ticket.ended === undefined || this.d.parentOf?.(ticket.id) !== undefined) return false
+    const since = now - Date.parse(ticket.ended.at)
+    const targetNeedsCheck = (key: string, triggerId: string): boolean => {
+      if (this.endReceipted.has(key)) return false
+      const task = this.d.store.triggers.a2aTaskOf(triggerId)
+      if (task === undefined) return false
+      const ledger = this.ledgerOf(task)
+      if (ledger === 'settled' || this.d.a2a.answered(task) || (ledger === undefined && since > END_RECEIPT_HORIZON_MS)) return false
+      return true
+    }
+    if (targetNeedsCheck(ticket.id, ticket.origin.triggerId)) return true
+    for (const input of ticket.inputs) {
+      if (input.kind !== 'trigger' || input.deliveredTo === undefined || ticket.origin.triggerIds.includes(input.triggerId)) continue
+      if (targetNeedsCheck(`${ticket.id}:${input.triggerId}`, input.triggerId)) return true
+    }
+    return false
+  }
+
+  /** Zero-clone pre-check for whether a decision trigger may still require an outcome or hold acknowledgement (#990). */
+  private triggerNeedsOutcomeCheck(triggerId: string, now: number): boolean {
+    if (this.outcomeReceipted.has(triggerId)) return false
+    const task = this.d.store.triggers.a2aTaskOf(triggerId)
+    if (task === undefined) return false
+    const ledger = this.ledgerOf(task)
+    if (ledger === 'settled' || this.d.a2a.answered(task)) return false
+    if (ledger === undefined) {
+      const at = this.d.store.triggers.atOf(triggerId)
+      if (at !== undefined && now - Date.parse(at) > END_RECEIPT_HORIZON_MS) return false
+    }
+    return true
+  }
 
   /**
    * superagent v4 (requester acknowledgement): the A2A request a live ticket was accepted from gets one `acknowledged`
@@ -106,8 +164,8 @@ export class A2aReceipts {
   acknowledgeRequests(): void {
     if (this.acknowledging || !this.d.a2aOn()) return
     const due: Array<{ task: string; ticketId: string; address: Record<string, string>; text: string }> = []
-    for (const ticket of this.d.store.tickets.list()) {
-      if (ticket.ended || this.d.parentOf?.(ticket.id) !== undefined) continue
+    for (const ticket of this.d.store.tickets.open()) {
+      if (this.d.parentOf?.(ticket.id) !== undefined) continue
       const trigger = this.d.store.triggers.get(ticket.origin.triggerId)
       const address = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address : undefined
       const task = address?.task
@@ -125,7 +183,7 @@ export class A2aReceipts {
       for (const item of due) {
         try {
           const result = await this.d.a2a.acknowledge(item.address, item.text, this.d.seatOf?.(item.ticketId))
-          this.ackSettled.add(item.task)
+          this.markAckSettled(item.task)
           if (result === 'sent') this.d.logger.info('superagent: acknowledged A2A task %s to %s', item.task, item.address.caller ?? '?')
           else if (result === 'gone') this.d.logger.warn('superagent: A2A task %s cannot be acknowledged', item.task)
         } catch (error) { this.d.logger.warn('superagent: acknowledging A2A task %s failed (retried later): %s', item.task, String(error)) }
@@ -145,12 +203,11 @@ export class A2aReceipts {
     if (this.endReceipting || !this.d.a2aOn()) return
     const now = Date.parse(this.d.now())
     const due: Array<{ ticket: Ticket; channel: NonNullable<Trigger['channel']>; key: string }> = []
-    for (const ticket of this.d.store.tickets.list()) {
-      if (!ticket.ended || this.d.parentOf?.(ticket.id) !== undefined) continue
+    for (const ticket of this.d.store.tickets.where(row => this.endedTicketNeedsCheck(row, now))) {
       const trigger = this.d.store.triggers.get(ticket.origin.triggerId)
       const origin = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel : undefined
-      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
-      const since = now - Date.parse(ticket.ended.at)
+      const grace = ticket.ended!.outcome === 'stopped' || ticket.ended!.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      const since = now - Date.parse(ticket.ended!.at)
       // The request the ticket came from, and the messages that reached it as follow-ups.
       const targets = [{ key: ticket.id, channel: origin }, ...this.followUpsOf(ticket).map(f => ({ key: `${ticket.id}:${f.triggerId}`, channel: f.channel as typeof origin }))]
       for (const { key, channel } of targets) {
@@ -158,7 +215,7 @@ export class A2aReceipts {
         const task = channel?.address.task
         const ledger = task === undefined ? undefined : this.ledgerOf(task)
         // The ledger decides when it has the row: settled is done; owed or acknowledged is still owed, however old.
-        if (channel === undefined || task === undefined || ledger === 'settled' || this.d.a2a.answered(task) || (ledger === undefined && since > END_RECEIPT_HORIZON_MS)) { this.endReceipted.add(key); continue }
+        if (channel === undefined || task === undefined || ledger === 'settled' || this.d.a2a.answered(task) || (ledger === undefined && since > END_RECEIPT_HORIZON_MS)) { this.markEndReceipted(key); continue }
         if (since >= grace) due.push({ ticket, channel, key })
       }
     }
@@ -173,7 +230,7 @@ export class A2aReceipts {
         const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
         try {
           const result = await this.d.a2a.send({ id: `a2a-end:${key}`, channel, text, kind: 'notice', ticketId: ticket.id }, { ...(split !== undefined ? { ...(split.outcome !== undefined ? { outcome: split.outcome } : {}), tickets: split.tickets } : {}) })
-          this.endReceipted.add(key)
+          this.markEndReceipted(key)
           this.d.logger.info('superagent: ticket %s ended; its A2A request %s got the ending receipt (%s)', ticket.id, channel.address.task ?? '?', result)
         } catch (error) { this.d.logger.warn('superagent: ending receipt for ticket %s failed (retried later): %s', ticket.id, String(error)) }
       }
@@ -203,7 +260,19 @@ export class A2aReceipts {
   receiptOtherMessages(): void {
     if (this.outcomeReceipting || !this.d.a2aOn()) return
     const now = Date.parse(this.d.now())
-    const origins = new Set(this.d.store.tickets.list().flatMap(t => t.origin.triggerIds))
+    // Filter decisions before cloning so steady-state ticks never deep-clone historical threads, decisions, or tickets (#990).
+    const candidates = this.d.store.decisions.where((decision) => {
+      if (decision.kind === 'unavailable') {
+        if (now - Date.parse(decision.at) < UNAVAILABLE_RECEIPT_GRACE_MS) return false
+      } else if (decision.kind !== 'ignore') {
+        return false
+      }
+      return decision.triggerIds.some(triggerId => this.triggerNeedsOutcomeCheck(triggerId, now))
+    })
+    if (candidates.length === 0) return
+
+    const touchedThreads = new Set(candidates.map(decision => decision.threadKey))
+    const isTicketOrigin = (triggerId: string): boolean => this.d.store.tickets.some(ticket => ticket.origin.triggerIds.includes(triggerId))
     // A message the engine fanned out into a ticket is that ticket's follow-up even when the router also judged it and
     // ignored it in its own words (a requester's answer to a member's question, 2026-11-11): its one formal receipt is the
     // ticket's ending receipt, so a rejected one here would contradict the "passed to the member" acknowledgement and use it
@@ -215,20 +284,22 @@ export class A2aReceipts {
       const disposition = this.d.store.triggers.disposition(triggerId)
       const handedBack = (ticketId: string): boolean => (disposition?.handbacks ?? []).some(item => item.ticketId === ticketId)
       if ((disposition?.fanout ?? []).some(ticketId => !handedBack(ticketId))) return true
-      return this.d.store.tickets.list().some(ticket => !handedBack(ticket.id) && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId && input.deliveredTo !== undefined))
+      return this.d.store.tickets.some(ticket => !handedBack(ticket.id) && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId && input.deliveredTo !== undefined))
     }
     const due = new Map<string, { channel: NonNullable<Trigger['channel']>; text: string; outcome: 'completed' | 'rejected' | 'failed'; ticketId?: string }>()
     const consider = (triggerId: string, make: () => { text: string; outcome: 'completed' | 'rejected' | 'failed'; ticketId?: string }): void => {
-      if (origins.has(triggerId) || due.has(triggerId) || this.outcomeReceipted.has(triggerId)) return
+      if (isTicketOrigin(triggerId) || due.has(triggerId) || this.outcomeReceipted.has(triggerId)) return
       const trigger = this.d.store.triggers.get(triggerId)
       const channel = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel : undefined
       const task = channel?.address.task
       const ledger = task === undefined ? undefined : this.ledgerOf(task)
-      if (channel === undefined || task === undefined || ledger === 'settled' || this.d.a2a.answered(task) || (ledger === undefined && now - Date.parse(trigger!.at) > END_RECEIPT_HORIZON_MS)) { this.outcomeReceipted.add(triggerId); return }
+      if (channel === undefined || task === undefined || ledger === 'settled' || this.d.a2a.answered(task) || (ledger === undefined && now - Date.parse(trigger!.at) > END_RECEIPT_HORIZON_MS)) { this.markOutcomeReceipted(triggerId); return }
       due.set(triggerId, { channel, ...make() })
     }
     const holding: string[] = []
-    for (const thread of this.d.store.threads.list()) {
+    for (const threadKey of touchedThreads) {
+      const thread = this.d.store.threads.get(threadKey)
+      if (thread === undefined) continue
       const decisions = this.d.store.decisions.byThread(thread.key)
       // A message the team could not judge: the engine ends an Eval `unavailable` when the router never answered in time (or
       // the policy changed beneath it). When it queued the message again, a later Eval answers it; when it did not, the
@@ -279,7 +350,7 @@ export class A2aReceipts {
       for (const [triggerId, item] of due) {
         try {
           const result = await this.d.a2a.send({ id: `a2a-outcome:${triggerId}`, channel: item.channel, text: item.text, kind: 'notice', ...(item.ticketId !== undefined ? { ticketId: item.ticketId } : {}) }, { outcome: item.outcome })
-          this.outcomeReceipted.add(triggerId)
+          this.markOutcomeReceipted(triggerId)
           this.d.logger.info('superagent: A2A message %s got its outcome receipt (%s, %s)', triggerId, item.outcome, result)
         } catch (error) { this.d.logger.warn('superagent: outcome receipt for %s failed (retried later): %s', triggerId, String(error)) }
       }
@@ -304,7 +375,7 @@ export class A2aReceipts {
       for (const item of due) {
         try {
           const result = await this.d.a2a.acknowledge(item.address, '发送方不在团队名单上，这一单在等团队主人决定接不接。The sender is not on the team\'s list; the team\'s owner decides whether to take this request.')
-          this.ackSettled.add(item.task)
+          this.markAckSettled(item.task)
           if (result === 'sent') this.d.logger.info('superagent: A2A task %s waits on the owner (sender card)', item.task)
         } catch (error) { this.d.logger.warn('superagent: telling A2A task %s it waits failed (retried later): %s', item.task, String(error)) }
       }

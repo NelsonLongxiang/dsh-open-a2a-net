@@ -143,6 +143,8 @@ describe('a2a_host_quiet (#1048)', () => {
       { taskId: 'q5', team: 'remote-team', peer: 'http://p', status: 'pending', direction: 'outbound', receiptExpected: true },
       // Local pending row targeting a canvas/cold team (unmatched by live session) -> counts +1
       { taskId: 'q6', team: 'canvas-ops', peer: 'local', status: 'pending', direction: 'outbound', receiptExpected: true },
+      // Fire-and-forget pending inbound row (receiptExpected: false) -> NOT queued
+      { taskId: 'q7', team: `host/${id8(s2)}`, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: false },
     ]
 
     const snap = buildHostQuietSnapshot({

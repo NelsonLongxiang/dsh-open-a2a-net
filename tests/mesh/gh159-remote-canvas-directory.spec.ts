@@ -490,7 +490,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       ...signCard({ name: 'relay', session: 'gh159-relay', team: 'relay', capabilities: { roster: true }, expiresAt: Date.now() + 60_000 }, key.privateKey),
       peers: [rogue.baseUrl],
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-seed-check', team: 'home', teamScopeInfo: false, teamScopeRouting: false, peers: [relay.baseUrl], referralTeamResolution: false })
+    const a = await bootNode({ name: 'A', session: 'gh159-seed-check', team: 'home', teamScopeInfo: false, teamScopeRouting: false, peers: [relay.baseUrl] })
     try {
       // Existing open discovery may show referral-learned rows. Resolution is
       // still restricted to the operator's seed/delegate set (N9).
@@ -531,7 +531,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       ...signCard({ name: 'relay', session: 'gh159-collision-relay', team: 'relay', capabilities: { roster: true }, expiresAt: Date.now() + 60_000 }, relayKey.privateKey),
       peers: [peerUrl],
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-referral-local', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, referralLearning: true, referralTeamResolution: true, peers: [relay.baseUrl], cardCacheTtlMs: 30_000 })
+    const a = await bootNode({ name: 'A', session: 'gh159-referral-local', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, referralLearning: true, peers: [relay.baseUrl, peerUrl], cardCacheTtlMs: 30_000 })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       const context = runContext(a.agents.agent)
