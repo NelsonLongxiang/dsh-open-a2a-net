@@ -500,4 +500,92 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     expect(gate.get('blueprint', String(bp.id))?.status).toBe('executed')
     expect(agreeCalls).toBe(1)
   })
+
+  const rulesHost = (gate: StructuredConsentGate) => {
+    const host = new SuperagentHost({
+      canvasTeam: (name: string) => (name === 'ops' ? { local: ['r1', 'm1'], remote: [] } : undefined),
+      home: dir,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      now: () => '2026-12-04T00:00:00.000Z',
+      structuredConsent: true,
+      consentGate: gate,
+    } as never)
+    expect(host.saveSettings({ canvas: 'ops', router: 'r1', rules: [], dispatch: 'old' }, () => true)).toMatchObject({ ok: true })
+    return host
+  }
+  const approvedRules = (host: SuperagentHost, gate: StructuredConsentGate, scope: 'dispatch' | 'member:m1') => {
+    const by = scope === 'dispatch' ? 'r1' : 'm1'
+    const proposal = scope === 'dispatch'
+      ? host.proposeRules('dispatch', by, 'new dispatch', 'test')
+      : host.proposeRules('member:m1', by, { role: 'QA', rules: [{ name: 'check', text: 'verify' }] }, 'update member')
+    expect(proposal.ok).toBe(true)
+    const kind = scope === 'dispatch' ? 'router-rules' : 'member-rules'
+    gate.decide({ kind, proposalId: String(proposal.proposal_id), contentHash: String(proposal.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    return { by, kind, id: String(proposal.proposal_id) } as const
+  }
+  const writes = (host: SuperagentHost) => host as unknown as { writeSettings: (next: unknown) => void }
+
+  it.each(['dispatch', 'member:m1'] as const)('R1 (%s): applyRules takes exclusive ownership (executing) before writing, and a second apply during the write is refused with in-flight', scope => {
+    const gate = new StructuredConsentGate()
+    const host = rulesHost(gate)
+    const { by, kind, id } = approvedRules(host, gate, scope)
+    const original = writes(host).writeSettings.bind(host)
+    let statusDuringWrite: string | undefined
+    let nested: Record<string, unknown> | undefined
+    let writeCalls = 0
+    writes(host).writeSettings = next => {
+      writeCalls++
+      if (writeCalls === 1) {
+        statusDuringWrite = gate.get(kind, id)?.status
+        nested = host.applyRules(scope, by, undefined)
+      }
+      original(next)
+    }
+    expect(host.applyRules(scope, by, undefined)).toMatchObject({ ok: true, scope })
+    expect(statusDuringWrite).toBe('executing')
+    expect(nested).toMatchObject({ ok: false, code: 'in-flight' })
+    expect(writeCalls).toBe(1)
+  })
+
+  it.each(['dispatch', 'member:m1'] as const)('R2 (%s): a successful rules apply marks the consent executed, and neither verify nor claim can take it again', scope => {
+    const gate = new StructuredConsentGate()
+    const host = rulesHost(gate)
+    const { by, kind, id } = approvedRules(host, gate, scope)
+    expect(host.applyRules(scope, by, undefined)).toMatchObject({ ok: true, scope })
+    const hash = String(gate.get(kind, id)?.contentHash)
+    expect(gate.get(kind, id)?.status).toBe('executed')
+    expect(gate.verify(kind, id, hash)).toMatchObject({ ok: false, code: 'already-executed' })
+    expect(gate.claim(kind, id, hash)).toMatchObject({ ok: false, code: 'already-executed' })
+    // a replay of the applied proposal changes nothing and the record stays executed
+    expect(host.applyRules(scope, by, undefined)).toMatchObject({ ok: false })
+    expect(gate.get(kind, id)?.status).toBe('executed')
+  })
+
+  it.each(['dispatch', 'member:m1'] as const)('R3 (%s): a failing writeSettings makes the consent uncertain with its note, and a retry never writes again', scope => {
+    const gate = new StructuredConsentGate()
+    const host = rulesHost(gate)
+    const { by, kind, id } = approvedRules(host, gate, scope)
+    let writeCalls = 0
+    writes(host).writeSettings = () => { writeCalls++; throw new Error('disk full synthetic') }
+    expect(() => host.applyRules(scope, by, undefined)).toThrow('disk full synthetic')
+    expect(gate.get(kind, id)).toMatchObject({ status: 'uncertain', outcomeNote: expect.stringContaining('disk full synthetic') })
+    expect(host.applyRules(scope, by, undefined)).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(writeCalls).toBe(1)
+    expect(gate.get(kind, id)?.status).toBe('uncertain')
+  })
+
+  it('B5: when gh answers without an issue url/number the issue consent becomes uncertain and is never filed again', async () => {
+    const gate = new StructuredConsentGate()
+    const env = mkTools(true, gate, async () => JSON.stringify({ message: 'accepted' }))
+    const draft = await env.tools.get('superagent_issue_propose')!({ repo: 'owner/repo', title: 'No url', body: 'gh answers oddly' }, { agent: { id: 'b1' } })
+    gate.decide({ kind: 'issue', proposalId: String(draft.id), contentHash: String(draft.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    expect(await env.tools.get('superagent_issue_file')!({ id: draft.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(gate.get('issue', String(draft.id))).toMatchObject({ status: 'uncertain', outcomeNote: expect.stringContaining('without an issue url/number') })
+    expect(env.getFiledCalls()).toBe(1)
+    expect(await env.tools.get('superagent_issue_file')!({ id: draft.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: false, code: 'uncertain-outcome' })
+    expect(env.getFiledCalls()).toBe(1)
+  })
+
 })
