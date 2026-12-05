@@ -57,8 +57,8 @@ CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) 
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
-          · user teams · user state --team ID · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2) [--note T]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user teams · user state --team ID · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
@@ -122,8 +122,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--data', '--token-file', '--builder', '--scene', '--plan'])
-const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
+const VALUE_FLAGS = new Set(['--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--builder', '--scene', '--plan'])
+const SWITCHES = new Set(['--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
 const HOOK_MODE = process.argv.includes('--hook')
@@ -141,8 +141,15 @@ const usage = (msg) => { console.error(String(msg)); process.exit(2) }
  */
 function parseArgs(argv) {
   const flags = new Map()
+  const multiFlags = new Map()
   const positional = []
   let rest = false
+  const pushFlag = (name, val) => {
+    flags.set(name, val)
+    const list = multiFlags.get(name)
+    if (list === undefined) multiFlags.set(name, [val])
+    else list.push(val)
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = String(argv[i])
     if (rest) { positional.push(arg); continue }
@@ -150,9 +157,9 @@ function parseArgs(argv) {
     const eq = arg.indexOf('=')
     const name = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg
     if (VALUE_FLAGS.has(name)) {
-      if (eq > 0 && name !== arg) { flags.set(name, arg.slice(eq + 1)); continue }
+      if (eq > 0 && name !== arg) { pushFlag(name, arg.slice(eq + 1)); continue }
       if (i + 1 >= argv.length) usage(`${name} needs a value`)
-      flags.set(name, String(argv[i + 1]))
+      pushFlag(name, String(argv[i + 1]))
       i += 1
       continue
     }
@@ -160,7 +167,7 @@ function parseArgs(argv) {
     if (arg.startsWith('-') && arg.length > 1) usage(`unknown flag ${arg} — a message that starts with '-' goes after '--'`)
     positional.push(arg)
   }
-  return { flags, positional }
+  return { flags, multiFlags, positional }
 }
 
 // `version` / `--version`: the installed package's version, read next to this file so a global install's symlinked bin
@@ -171,12 +178,13 @@ if (process.argv[2] === 'version' || process.argv[2] === '--version') {
 }
 
 // `serve` owns its flags (cli/serve.mjs) and loads the node runtime lazily: the other commands never need it.
-const parsed = process.argv[2] === 'serve' ? { flags: new Map(), positional: ['serve'] } : parseArgs(process.argv.slice(2))
+const parsed = process.argv[2] === 'serve' ? { flags: new Map(), multiFlags: new Map(), positional: ['serve'] } : parseArgs(process.argv.slice(2))
 const cmd = parsed.positional[0] ?? ''
 const flag = (name) => {
   const value = parsed.flags.get(name)
   return typeof value === 'string' ? value : undefined
 }
+const flagsOf = (name) => parsed.multiFlags.get(name) ?? []
 const has = (name) => parsed.flags.has(name)
 const positionals = () => parsed.positional.slice(1)
 
@@ -852,7 +860,18 @@ async function userCall(method, path, body, base = homeKey(), signal) {
   return out
 }
 
-const printOut = (out, line) => { if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return } if (out.ok === false || (out.error !== undefined && out.ok !== true)) die(`[user] ${String(out.error ?? out.code ?? 'refused')}`); line(out) }
+const printOut = (out, line) => {
+  if (has('--json') || line === undefined) { console.log(JSON.stringify(out, null, has('--json') ? 0 : 2)); if (out.ok === false) process.exitCode = 1; return }
+  if (out.ok === false || (out.error !== undefined && out.ok !== true)) {
+    const hint = typeof out.retry_hint === 'string' && out.retry_hint.trim() !== ''
+      ? ` (retry with ${out.retry_hint.trim()})`
+      : typeof out.questionVersion === 'string' && out.questionVersion.trim() !== ''
+        ? ` (questionVersion: ${out.questionVersion.trim()})`
+        : ''
+    die(`[user] ${String(out.error ?? out.code ?? 'refused')}${hint}`)
+  }
+  line(out)
+}
 
 // Node operations (/__dsh_a2a/node-ops): update this plugin on a node, roll it back, restart it. One node per call
 // (status --all reads every saved node); a restart is waited for until the node answers with a new process.
@@ -1164,17 +1183,138 @@ async function cmdUser() {
     printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', { teamId: team ?? '', id, score, reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }), out => console.log(out.ok ? '[user] delivery scored ' + id : '[user] score refused: ' + String(out.error ?? out.code)))
     return
   }
-  if (sub === 'decisions') { printOut(await userCall('GET', '/__dsh_a2a/superagent/decisions'), out => { for (const c of out.decisions ?? []) console.log(`${String(c.id)}  ${String(c.level)}  [${String(c.team ?? '')}] ${String(c.question)}${(c.options ?? []).map((o, i) => `\n    ${i + 1}) ${String(o)}`).join('')}\n    recommended: ${c.recommendedId !== undefined ? `${String(c.recommendedId).slice(1)}) ` : ''}${String(c.recommended ?? '')}`) }); return }
+async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
+  if (filePaths.length + fileRefs.length > 16) die('[user] at most 16 files per decision')
+  const refs = []
+  if (filePaths.length > 0) {
+    if (typeof target?.cardId !== 'string' || target.cardId === '') die('[user] no waiting decision card to bind --file staging; pass --file-ref instead')
+    const origin = new URL(base).origin
+    for (const p of filePaths) {
+      let st
+      try { st = statSync(p) } catch { die(`[user] cannot read file ${p}`) }
+      if (!st.isFile()) die(`[user] ${p} is not a file`)
+      if (st.size > FILE_MAX) die(`[user] ${p} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}`)
+      const params = new URLSearchParams({
+        teamId: typeof target.teamId === 'string' ? target.teamId : '',
+        id: target.cardId,
+        name: basename(p),
+        ...(typeof target.ticketId === 'string' && target.ticketId !== '' ? { ticketId: target.ticketId } : {}),
+        ...(typeof target.questionVersion === 'string' && target.questionVersion !== '' ? { questionVersion: target.questionVersion } : {}),
+      })
+      const res = await homeFetch(`${base}/__dsh_a2a/superagent/decisions/file?${params.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', ...userHeaders(base) },
+        body: readFileSync(p),
+      })
+      if (res.status === 401) die(keyHint(res.status))
+      const out = await replyOf(res)
+      if (out.ok !== true) die(`[user] staging ${p} failed: ${String(out.error ?? out.code ?? 'refused')}`)
+      refs.push(typeof out.ref === 'string' && out.ref !== '' ? out.ref : fileRef({ sha256: out.sha256, size: out.size, name: out.name, from: origin }))
+    }
+  }
+  for (const r of fileRefs) refs.push(r)
+  return refs
+}
+
+  if (sub === 'decisions') { printOut(await userCall('GET', '/__dsh_a2a/superagent/decisions'), out => { for (const c of out.decisions ?? []) { const inputs = c.inputs && typeof c.inputs === 'object' ? c.inputs : {}; const qvTag = typeof c.questionVersion === 'string' && c.questionVersion !== '' ? `  qv:${c.questionVersion}` : ''; console.log(`${String(c.id)}  ${String(c.level)}  [${String(c.team ?? '')}]${qvTag} ${String(c.question)}${(c.options ?? []).map((o, i) => { const req = Object.prototype.hasOwnProperty.call(inputs, o) ? inputs[o] : undefined; return `\n    ${i + 1}) ${String(o)}${req !== undefined ? `  [requires ${String(req.kind)}: ${String(req.prompt)}]` : ''}` }).join('')}\n    recommended: ${c.recommendedId !== undefined ? `${String(c.recommendedId).slice(1)}) ` : ''}${String(c.recommended ?? '')}`) } }); return }
+  const matchCard = (cards, id, teamFilter) => cards.find(c => c.id === id && (teamFilter === undefined || (c.teamId ?? '') === teamFilter))
+  const runUserWithdraw = async (id, reason) => {
+    const explicitQv = (flag('--question-version') ?? flag('--qv') ?? '').trim() || undefined
+    const confirmCurrent = has('--confirm-current')
+    if (explicitQv !== undefined && confirmCurrent) {
+      usage('usage: pass either --question-version <qv> (pinned generation retry/withdraw) OR --confirm-current (confirm new withdrawal of current live card), not both')
+    }
+    if (explicitQv !== undefined) {
+      // Idempotent retry (or explicit generation withdrawal) pinned strictly to the specified questionVersion: never retargets a newer live card.
+      let targetTeamId = team
+      if (targetTeamId === undefined) {
+        const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
+        const matches = cards.filter(c => c.id === id)
+        const distinctTeams = [...new Set(matches.map(c => c.teamId ?? ''))]
+        if (distinctTeams.length > 1) die(`[user] multiple teams hold decision ${id}; pass --team ID with --question-version ${explicitQv}`)
+        targetTeamId = distinctTeams.length === 1 ? distinctTeams[0] : ''
+      }
+      printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason, questionVersion: explicitQv }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')}${out.recovered === true ? ', recovered' : ''})`))
+      return
+    }
+    const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
+    const matches = cards.filter(c => c.id === id && (team === undefined || (c.teamId ?? '') === team))
+    if (matches.length === 0) {
+      const out = {
+        ok: false,
+        code: 'confirmation-required',
+        id,
+        ...(team !== undefined ? { teamId: team } : {}),
+        retry_hint: `--question-version <original-qv>`,
+        error: `no waiting decision ${id}${team !== undefined ? ` on team ${team || 'primary'}` : ''}; cannot confirm original generation — verify the card and pass --question-version <original-qv> to retry an interrupted withdrawal`,
+      }
+      printOut(out, () => {})
+      return
+    }
+    if (matches.length > 1) {
+      die(`[user] multiple teams have waiting decision ${id}; pass --team ID to target one`)
+    }
+    const card = matches[0]
+    const targetTeamId = card.teamId ?? ''
+    const qv = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
+    if (card.ticketId !== undefined) {
+      if (!confirmCurrent) {
+        const retryCmd = `--team ${JSON.stringify(targetTeamId)} --question-version <original-qv>`
+        const confirmCmd = qv !== undefined ? `--question-version ${qv} (or --confirm-current)` : '--confirm-current'
+        const out = {
+          ok: false,
+          code: 'confirmation-required',
+          id,
+          teamId: targetTeamId,
+          ticketId: card.ticketId,
+          ...(qv !== undefined ? { currentQuestionVersion: qv } : {}),
+          retry_hint: retryCmd,
+          confirm_hint: confirmCmd,
+          error: `refusing to auto-select current generation${qv !== undefined ? ` (${qv})` : ''} for ticket card ${id}: if retrying an interrupted earlier withdrawal, pass ${retryCmd}; to confirm a NEW withdrawal of the currently waiting question, re-run with ${confirmCmd}`,
+        }
+        printOut(out, () => {})
+        return
+      }
+      if (qv === undefined) {
+        die(`[user] ticket card ${id} is missing questionVersion; verify the generation and pass --question-version <qv>`)
+      }
+    }
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: 'withdraw', reason, ...(qv !== undefined ? { questionVersion: qv } : {}) }), out => console.log(`[user] ${id} withdrawn (${String(out.state ?? 'withdrawn')})`))
+  }
+  if (sub === 'withdraw') {
+    const [id] = words
+    const reason = (flag('--reason') ?? flag('--note') ?? '').trim()
+    if (id === undefined || reason === '') usage('usage: a2a user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]')
+    await runUserWithdraw(id, reason)
+    return
+  }
   if (sub === 'decide') {
     const [id] = words
-    if (id === undefined || (!has('--approve') && flag('--option') === undefined && flag('--note') === undefined)) usage('usage: a2a user decide <card id> (--approve | --option TEXT|o2|2) [--note T]')
+    const filePaths = flagsOf('--file')
+    const fileRefs = flagsOf('--file-ref')
+    if (has('--withdraw')) {
+      const reason = (flag('--reason') ?? flag('--note') ?? '').trim()
+      if (id === undefined || reason === '' || has('--approve') || flag('--option') !== undefined || filePaths.length > 0 || fileRefs.length > 0) {
+        usage('usage: a2a user decide <card id> --withdraw --reason TEXT [--team ID] [--question-version QV | --confirm-current]')
+      }
+      await runUserWithdraw(id, reason)
+      return
+    }
+    if (id === undefined || (!has('--approve') && flag('--option') === undefined && flag('--note') === undefined && filePaths.length === 0 && fileRefs.length === 0)) {
+      usage('usage: a2a user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT)')
+    }
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
-    const card = cards.find(c => c.id === id)
-    // #1013: when --team is given and the card is not in the waiting list (e.g. observer-held or already settled),
-    // forward to the team host so its structured diagnostic (observer-held / stale reason) reaches the owner.
+    const card = matchCard(cards, id, team)
+    // #1013: with --team and no waiting card (observer-held or already settled) the team host still answers with its structured diagnostic.
     if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}`)
-    const targetTeamId = card !== undefined ? card.teamId : team
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}) }), () => console.log(`[user] ${id} decided`))
+    if (card === undefined && (filePaths.length > 0 || fileRefs.length > 0)) die(`[user] no waiting decision ${id} on team ${team || 'primary'}; re-read decisions before attaching files`)
+    const targetTeamId = card !== undefined ? (card.teamId ?? '') : team
+    const qv = typeof card?.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
+    if (card?.ticketId !== undefined && (filePaths.length > 0 || fileRefs.length > 0) && qv === undefined) {
+      die(`[user] ticket card ${id} is missing questionVersion; re-read decisions before attaching files`)
+    }
+    const refs = await stageUserDecisionFiles(homeKey(), { teamId: targetTeamId, cardId: card?.id ?? id, ticketId: card?.ticketId, questionVersion: qv }, filePaths, fileRefs)
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
@@ -1184,7 +1324,31 @@ async function cmdUser() {
     return
   }
   if (sub === 'request') { const text = words.join(' '); if (text === '' || team === undefined) usage('usage: a2a user request --team ID <text…>'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request', teamId: team, text }), out => console.log(`[user] ${String(out.result)} · trigger ${String(out.triggerId)} · thread ${String(out.thread)}`)); return }
-  if (sub === 'answer') { const [ticket, ...rest] = words; const text = rest.join(' '); const option = flag('--option'); if (ticket === undefined || (text === '' && option === undefined) || team === undefined) usage('usage: a2a user answer --team ID <ticket id> [<text…>] [--option TEXT|o2|2] (an option answers a question that is a card; text alone leaves a ticket with no question a note)'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'answer', teamId: team, ticket_id: ticket, ticketId: ticket, text, ...(option !== undefined ? { option } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`)); return }
+  if (sub === 'answer') {
+    const [ticket, ...rest] = words
+    const text = rest.join(' ')
+    const option = flag('--option')
+    const filePaths = flagsOf('--file')
+    const fileRefs = flagsOf('--file-ref')
+    if (ticket === undefined || (text === '' && option === undefined && filePaths.length === 0 && fileRefs.length === 0) || team === undefined) {
+      usage('usage: a2a user answer --team ID <ticket id> [<text…>] [--option TEXT|o2|2] [--file PATH] [--file-ref REF] (an option answers a question that is a card; text alone leaves a ticket with no question a note)')
+    }
+    let refs = [...fileRefs]
+    let questionVersion
+    if (filePaths.length > 0 || fileRefs.length > 0) {
+      const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
+      // Strictly bind every attachment submission (--file or --file-ref) to the same team, ticket, and live questionVersion.
+      const card = cards.find(c => c.ticketId === ticket && (c.teamId ?? '') === team)
+      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to attach files`)
+      questionVersion = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
+      if (questionVersion === undefined) die(`[user] waiting question on ticket ${ticket} is missing questionVersion; cannot bind attachments`)
+      if (filePaths.length > 0) {
+        refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
+      }
+    }
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    return
+  }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
   if (sub === 'canvas') {
     const [op, name, ...rest] = words

@@ -20,6 +20,11 @@ const OPTIONS_MIN = 2, OPTIONS_MAX = 6, OPTION_MAX = 1_000, QUESTION_MAX = 2_000
 export const OPEN_CARDS_MAX = 10
 /** How long a decided card is kept, and how many at most: the record of what was decided, not an archive. */
 export const DECIDED_KEEP_MS = 30 * 24 * 3_600_000, DECIDED_KEEP_MAX = 500
+/** #929 / #951 S1b: un-routable pending audience for decision attachments staged before submission commits. */
+export const DECISION_PENDING_BY = 'decision-stage'
+export function decisionPendingAudience(teamId: string, cardId: string, questionVersion?: string): string {
+  return `decision-pending:${teamId || 'primary'}:${cardId}:${questionVersion ?? 'none'}`
+}
 
 /** #888 D1: what the owner must fill in when choosing one option: words, files, or both, and what to write. */
 export interface DecisionInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }
@@ -76,6 +81,8 @@ export interface DecisionFile { readonly sha256: string; readonly size: number; 
 export const DECISION_FILES_MAX = 16
 /** #888 D3: an owner's words on a decision, at most (the same limit as answering a ticket's question). */
 export const DECISION_NOTE_MAX = 20_000
+/** #929 / #951 S1b: an owner's withdrawal reason on a decision card, at most. */
+export const DECISION_WITHDRAW_REASON_MAX = 500
 export interface StoredCard extends DecisionSpec {
   readonly id: string
   readonly question: string
@@ -90,9 +97,11 @@ export interface StoredCard extends DecisionSpec {
   readonly files?: readonly DecisionFile[]
   readonly observerBinding?: ObserverCardBinding
   readonly observerDecision?: ObserverDecision
-  readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number }
+  readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number; readonly kind?: 'decide' | 'withdraw'; readonly reason?: string }
   /** `by: 'host'` only on the host's automatic decision (#888 D5); the owner's own decision never carries it. */
   readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer'; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
+  /** #929 / #951 S1b: the owner withdrew this waiting card with an explicit reason (never treated as decided). */
+  readonly withdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner' }
   /** The host closed this card as 「知道了」 on a timeout (owner 2026-11-23): the audit record; it stays when the owner decides again. */
   readonly autoAck?: { readonly at: string; readonly by: 'host'; readonly rule: 'credential-ack-timeout'; readonly minutes: number }
   /**
@@ -242,11 +251,12 @@ export class DecisionBook {
 
   prune(): number {
     const cutoff = this.now() - DECIDED_KEEP_MS
-    const decided = this.cards.filter(card => card.decided !== undefined).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))
-    const keepDecided = new Set(decided.filter(card => Date.parse(card.decided!.at) >= cutoff).slice(0, DECIDED_KEEP_MAX).map(card => card.id))
+    const closedAt = (card: StoredCard): string | undefined => card.decided?.at ?? card.withdrawn?.at
+    const closed = this.cards.filter(card => closedAt(card) !== undefined).sort((a, b) => closedAt(b)!.localeCompare(closedAt(a)!))
+    const keepClosed = new Set(closed.filter(card => Date.parse(closedAt(card)!) >= cutoff).slice(0, DECIDED_KEEP_MAX).map(card => card.id))
     const before = this.cards.length
     const keepObserverSince = this.now() - 24 * 3_600_000
-    this.cards = this.cards.filter(card => card.observerDecision !== undefined && (card.observerDecision.state === 'pending' || card.observerDecision.state === 'attempting' || Date.parse(card.observerDecision.at) > keepObserverSince) || (card.decided !== undefined ? keepDecided.has(card.id) : card.source !== 'ticket' || card.ticketId === undefined || this.ticketOpen(card.ticketId)))
+    this.cards = this.cards.filter(card => card.observerDecision !== undefined && (card.observerDecision.state === 'pending' || card.observerDecision.state === 'attempting' || Date.parse(card.observerDecision.at) > keepObserverSince) || (closedAt(card) !== undefined ? keepClosed.has(card.id) : card.source !== 'ticket' || card.ticketId === undefined || this.ticketOpen(card.ticketId)))
     return before - this.cards.length
   }
 
@@ -272,16 +282,16 @@ export class DecisionBook {
     const card = this.get(id)
     return [...(card?.files ?? []), ...(card?.decided?.files ?? [])].find(file => file.sha256 === sha256)
   }
-  open(): StoredCard[] { return this.cards.filter(card => card.decided === undefined && card.ownerDecisionAttempt === undefined) }
+  open(): StoredCard[] { return this.cards.filter(card => card.decided === undefined && card.withdrawn === undefined && card.ownerDecisionAttempt === undefined) }
 
   /** Cards the host closed on a timeout since \`sinceMs\` that the owner has not decided since (they may still decide). */
   autoAcked(sinceMs: number): StoredCard[] {
-    return this.cards.filter(card => card.autoAck !== undefined && card.decided?.text === AUTO_ACK_TEXT && Date.parse(card.autoAck.at) >= sinceMs)
+    return this.cards.filter(card => card.autoAck !== undefined && card.withdrawn === undefined && card.decided?.text === AUTO_ACK_TEXT && Date.parse(card.autoAck.at) >= sinceMs)
   }
 
   /** #888 D5: cards the host took automatically since `sinceMs` that the owner has not decided since (they may still decide). */
   autoApprovedSince(sinceMs: number): StoredCard[] {
-    return this.cards.filter(card => autoDecided(card) && Date.parse(card.autoApproved!.at) >= sinceMs)
+    return this.cards.filter(card => card.withdrawn === undefined && autoDecided(card) && Date.parse(card.autoApproved!.at) >= sinceMs)
   }
   /** #888 D5: how many cards the host took automatically since `sinceMs` (the hourly cap). */
   autoApprovedCount(sinceMs: number): number {
@@ -289,11 +299,11 @@ export class DecisionBook {
   }
   /** #888 D5: cards whose automatic decision is recorded but not yet decided or not yet told to the proposer (restart). */
   autoUnfinished(): StoredCard[] {
-    return this.cards.filter(card => card.autoApproved !== undefined && card.autoApproved.deliveredAt === undefined && (card.decided === undefined || autoDecided(card)))
+    return this.cards.filter(card => card.autoApproved !== undefined && card.withdrawn === undefined && card.autoApproved.deliveredAt === undefined && (card.decided === undefined || autoDecided(card)))
   }
   /** #888 D5 step 1: record the automatic decision (durable) before the card is decided. */
   autoApproveRecord(id: string, at: string, minutes: number, deliveryId: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, autoApproved: { at, by: 'host', rule: 'auto-approve', minutes, deliveryId } } : c)
     this.save()
@@ -301,7 +311,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 2: decide it with the recommendation, at the recorded time. */
   autoApproveDecide(id: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at: card.autoApproved!.at, text: autoApprovedText(card.recommended), by: 'host', ...(card.options.indexOf(card.recommended) >= 0 ? { option: card.options.indexOf(card.recommended) } : {}) } } : c)
     this.save()
@@ -316,7 +326,7 @@ export class DecisionBook {
 
   /** Close an undecided card as 「知道了」 on a timeout, with the audit record (who, which rule, when, after how long). */
   autoAcknowledge(id: string, at: string, minutes: number): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at, text: AUTO_ACK_TEXT }, autoAck: { at, by: 'host', rule: 'credential-ack-timeout', minutes } } : c)
     this.save()
@@ -354,13 +364,22 @@ export class DecisionBook {
   }
 
   /** The card of a member's question on a ticket. */
-  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean }): void {
+  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean; archivePreviousWithdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner'; readonly questionVersion: string } }): void {
     const id = ticketCardId(input.ticketId, input.question)
     const previous = this.get(id)
     if (previous !== undefined && (input.questionVersion === undefined || !input.newQuestion && previous.observerBinding?.target.kind === 'ticket-answer' && previous.observerBinding.target.questionVersion === input.questionVersion
       && JSON.stringify([previous.level, previous.options, previous.recommended, previous.inputs, previous.by]) === JSON.stringify([input.spec.level, input.spec.options, input.spec.recommended, input.spec.inputs, input.by]))) return
-    // Keep a previous observer decision for history and quota, while the legacy card ID points to the newly opened question.
-    const next = this.cards.flatMap(card => card.id !== id ? [card] : card.observerDecision === undefined ? [] : [{ ...card, id: card.observerDecision.id }])
+    // Keep a previous observer decision (or durably persisted prior-generation withdrawal) for history while the legacy card ID points to the newly opened question.
+    const next = this.cards.flatMap(card => {
+      if (card.id !== id) return [card]
+      if (card.observerDecision !== undefined) return [{ ...card, id: card.observerDecision.id }]
+      if (input.archivePreviousWithdrawn !== undefined) {
+        const { ownerDecisionAttempt: _claim, ...rest } = card
+        const archiveId = `${card.id}@${input.archivePreviousWithdrawn.questionVersion}`
+        return [{ ...rest, id: archiveId, withdrawn: { at: input.archivePreviousWithdrawn.at, reason: input.archivePreviousWithdrawn.reason, by: input.archivePreviousWithdrawn.by } }]
+      }
+      return []
+    })
     const binding: ObserverCardBinding | undefined = input.questionVersion === undefined ? undefined : {
       generation: randomUUID(), createdAt: input.at, proposer: input.by,
       target: { kind: 'ticket-answer', ticketId: input.ticketId, questionVersion: input.questionVersion, member: input.by },
@@ -392,16 +411,31 @@ export class DecisionBook {
 
   observerHistory(): StoredCard[] { return this.cards.filter(card => card.observerDecision !== undefined) }
 
-  reserveOwnerDecision(card: StoredCard, at: string, option?: number): boolean {
+  reserveOwnerDecision(card: StoredCard, at: string, option?: number, kind?: 'decide' | 'withdraw', reason?: string): boolean {
     const current = this.get(card.id)
     if (current?.observerBinding === undefined || current.observerBinding.generation !== card.observerBinding?.generation
-      || current.decided !== undefined || current.ownerDecisionAttempt !== undefined) return false
-    this.replaceCards(this.cards.map(row => row === current ? { ...row, ownerDecisionAttempt: { at, generation: current.observerBinding!.generation, option } } : row))
+      || current.decided !== undefined || current.withdrawn !== undefined || current.ownerDecisionAttempt !== undefined) return false
+    const attempt = { at, generation: current.observerBinding.generation, ...(option !== undefined ? { option } : {}), ...(kind !== undefined ? { kind } : {}), ...(reason !== undefined ? { reason } : {}) }
+    this.replaceCards(this.cards.map(row => row === current ? { ...row, ownerDecisionAttempt: attempt } : row))
+    return true
+  }
+
+  /** #929 / #951 S1b: release a withdraw-only owner reservation when the ticket update fails before committing. */
+  releaseOwnerWithdrawReservation(id: string, generation: string): boolean {
+    const current = this.get(id)
+    if (current?.ownerDecisionAttempt === undefined || current.ownerDecisionAttempt.kind !== 'withdraw'
+      || current.ownerDecisionAttempt.generation !== generation
+      || current.decided !== undefined || current.withdrawn !== undefined) return false
+    this.replaceCards(this.cards.map(row => {
+      if (row !== current) return row
+      const { ownerDecisionAttempt: _claim, ...rest } = row
+      return rest
+    }))
     return true
   }
 
   commitObserverDecision(card: StoredCard, decision: ObserverDecision): boolean {
-    if (!this.observerStorageReady || card.decided !== undefined || card.ownerDecisionAttempt !== undefined || card.autoApproved !== undefined || this.get(card.id) !== card || card.observerBinding?.generation !== decision.generation) return false
+    if (!this.observerStorageReady || card.decided !== undefined || card.withdrawn !== undefined || card.ownerDecisionAttempt !== undefined || card.autoApproved !== undefined || this.get(card.id) !== card || card.observerBinding?.generation !== decision.generation) return false
     const decided = { at: decision.at, by: 'observer' as const, option: decision.option, text: '决定：' + card.options[decision.option] }
     const recorded = { ...card, decided, observerDecision: decision }
     this.replaceCards(this.cards.map(row => row === card ? recorded : row))
@@ -418,12 +452,23 @@ export class DecisionBook {
 
   /** Take an undecided card back (reliability R7: a problem that went away recalls its reminder). */
   withdraw(id: string): void {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined)
     if (card !== undefined) {
       this.cards = this.cards.filter(c => c.id !== id)
       this.save()
       this.changed('dropped', card)
     }
+  }
+
+  /** #929 / #951 S1b: the owner withdraws a waiting card with an explicit reason; persists state `withdrawn` and notifies listeners as `dropped`. */
+  ownerWithdraw(id: string, withdrawn: NonNullable<StoredCard['withdrawn']>, fallback?: Omit<StoredCard, 'decided' | 'withdrawn'>): void {
+    const known = this.cards.some(card => card.id === id)
+    this.replaceCards(known ? this.cards.map(card => {
+      if (card.id !== id) return card
+      const { ownerDecisionAttempt: _claim, ...previous } = card
+      return { ...previous, withdrawn }
+    }) : [...this.cards, ...(fallback !== undefined ? [{ ...fallback, withdrawn }] : [])])
+    this.changed('dropped', this.get(id))
   }
 
   /** Record what was decided; a question that had no card gets one, so it cannot be answered twice. */
