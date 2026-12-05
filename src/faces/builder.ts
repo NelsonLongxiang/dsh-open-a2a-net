@@ -44,6 +44,8 @@ export function builderRefusalNext(code: string): string {
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
       return 'pass a valid owner delegate token (or retry as the logged-in DSH browser owner) and ensure delegate audit storage is writable'
+    case 'owner-delegate-scope':
+      return 'use an owner-delegate token whose scope allows this builder action, or retry from a logged-in DSH browser owner session'
     case 'on-behalf-of':
       return 'pass a valid on-behalf-of header containing both id and name, then retry'
     case 'owner-proof':
@@ -53,7 +55,7 @@ export function builderRefusalNext(code: string): string {
     case 'id':
       return 'pass a non-empty id parameter and retry'
     case 'unavailable':
-      return 'enable builder request threads and blueprint review on this host before calling this endpoint'
+      return 'ensure builder request threads, blueprint review, and the host staffing executor are enabled and ready, then retry'
     case 'no-thread':
       return 'check the thread id or start a new thread via POST { action: "request", builder, scene, text }'
     case 'no-blueprint':
@@ -92,12 +94,12 @@ export function builderRefusalNext(code: string): string {
       return 'ask the team builder to re-draft the blueprint against the current team rules'
     case 'not-requester':
       return 'have the original requester delegate (or the DSH browser owner) withdraw this blueprint'
-    case 'offline':
-    case 'not-found':
-      return 'run GET /__dsh_a2a/superagent/builder?view=builders to confirm the builder session is live, then retry'
-    case 'busy':
-    case 'rate-limited':
-      return 'wait for the builder session to become idle, then retry'
+    case 'unknown':
+      return 'run GET /__dsh_a2a/superagent/builder?view=inventory to verify the blueprint id still exists on this host, then retry'
+    case 'not-live':
+      return 'run GET /__dsh_a2a/superagent/builder?view=builders to confirm the builder session is loaded and live, then retry'
+    case 'deliver-failed':
+      return 'check builder session health via GET /__dsh_a2a/superagent/builder?view=builders and retry delivery'
     default:
       return 'inspect the error above and retry with valid builder face parameters'
   }

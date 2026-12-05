@@ -52,6 +52,7 @@ function expectRefusal(reply: Reply, status: number, code: string): void {
   expect(typeof reply.body.error).toBe('string')
   expect(String(reply.body.error).length).toBeGreaterThan(0)
   expect(reply.body.next).toBe(builderRefusalNext(code))
+  expect(reply.body.next).not.toBe(builderRefusalNext('__unknown_fallback__'))
   expect(typeof reply.body.next).toBe('string')
   expect(String(reply.body.next).trim().length).toBeGreaterThan(10)
   // Never leak tokens or local paths in `next`
@@ -59,21 +60,24 @@ function expectRefusal(reply: Reply, status: number, code: string): void {
 }
 
 describe('builderRefusalNext (#282 S1)', () => {
-  it('returns distinct actionable next steps for all known refusal codes and a safe fallback for unknown codes', () => {
+  it('returns distinct actionable next steps for every reachable refusal code and a safe fallback for unknown codes', () => {
     const knownCodes = [
-      'method', 'read-only', 'owner-auth-unavailable', 'owner-delegate', 'on-behalf-of', 'owner-proof',
+      'method', 'read-only', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'owner-proof',
       'view', 'id', 'unavailable', 'no-thread', 'no-blueprint', 'action',
       'builder', 'scene', 'text', 'plan', 'blueprint', 'sha256', 'verdict', 'notes', 'reason',
       'not-builder', 'audit-unavailable', 'not-awaiting', 'hash-mismatch', 'expired', 'stale-rules',
-      'not-requester', 'offline', 'not-found', 'busy', 'rate-limited',
+      'not-requester', 'unknown', 'not-live', 'deliver-failed',
     ]
     const fallback = builderRefusalNext('some-future-code')
     expect(fallback.length).toBeGreaterThan(10)
+    const mapped = new Set<string>()
     for (const code of knownCodes) {
       const next = builderRefusalNext(code)
       expect(next.length).toBeGreaterThan(10)
       expect(next).not.toBe(fallback)
+      mapped.add(next)
     }
+    expect(mapped.size).toBe(knownCodes.length)
   })
 })
 
@@ -81,6 +85,7 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
   let dir = ''
   let tokenA = ''
   let tokenB = ''
+  let tokenScoped = ''
   let handler: Handler = () => {}
   let store!: BuilderRequestStore
   let entries = new Map<string, StaffingEntry>()
@@ -150,6 +155,12 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
       random: () => ({ token: `dshod_${'b'.repeat(40)}`, id: 'db' }),
       now: () => AT,
     }).token
+    tokenScoped = issueOwnerDelegate(storeFile, 'delegate-scoped', 30, {
+      read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+      write: (p, t) => { writeFileSync(p, t) },
+      random: () => ({ token: `dshod_${'c'.repeat(40)}`, id: 'dc' }),
+      now: () => AT,
+    }, ['session.list']).token
     store = new BuilderRequestStore(join(dir, 'threads.json'), () => new Date(nowMs))
     entries = new Map()
     ruleRev = 1
@@ -173,8 +184,10 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
     // GET owner-proof refusal (401)
     expectRefusal(invoke(handler, { method: 'GET', url: '/__dsh_a2a/superagent/builder?view=inventory' }), 401, 'owner-proof')
 
-    // GET bad owner-delegate token (403)
+    // GET bad owner-delegate token (403) & scoped delegate lacking builder permission (403 owner-delegate-scope)
     expectRefusal(invoke(handler, { method: 'GET', url: '/__dsh_a2a/superagent/builder?view=inventory', headers: { [OWNER_DELEGATE_HEADER]: 'dshod_bad' } }), 403, 'owner-delegate')
+    expectRefusal(invoke(handler, { method: 'GET', url: '/__dsh_a2a/superagent/builder?view=inventory', headers: { [OWNER_DELEGATE_HEADER]: tokenScoped } }), 403, 'owner-delegate-scope')
+    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: { [OWNER_DELEGATE_HEADER]: tokenScoped }, body: { action: 'request' } }), 403, 'owner-delegate-scope')
 
     // GET unknown view (400)
     const auth = { [OWNER_DELEGATE_HEADER]: tokenA }
@@ -222,9 +235,9 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
     expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'request', builder: 'b1', scene: 's', text: 't' } }), 503, 'audit-unavailable')
     auditFails = false
 
-    // Delivery failure on request
-    deliverResult = { ok: false, status: 409, code: 'offline', error: 'builder offline' }
-    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'request', builder: 'b1', scene: 's', text: 't' } }), 409, 'offline')
+    // Delivery failure on request (real src/index.ts wiring code: 409 not-live)
+    deliverResult = { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }
+    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'request', builder: 'b1', scene: 's', text: 't' } }), 409, 'not-live')
     deliverResult = { ok: true }
 
     // Create valid thread for answer tests
@@ -245,8 +258,9 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
     expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'answer', id: threadId, text: 'more' } }), 503, 'audit-unavailable')
     auditFails = false
 
-    deliverResult = { ok: false, status: 429, code: 'busy', error: 'builder busy' }
-    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'answer', id: threadId, text: 'more' } }), 429, 'busy')
+    // Delivery failure on answer (real src/index.ts wiring code: 500 deliver-failed)
+    deliverResult = { ok: false, status: 500, code: 'deliver-failed', error: 'followup threw' }
+    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: auth, body: { action: 'answer', id: threadId, text: 'more' } }), 500, 'deliver-failed')
   })
 
   it('adds next to POST review and withdraw refusals while preserving currentSha256 and validity fields', () => {
@@ -320,5 +334,11 @@ describe('/__dsh_a2a/superagent/builder refusal next coverage (#282 S1)', () => 
 
     withdrawResult = { ok: false, code: 'not-awaiting', error: 'already decided concurrently' }
     expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: authA, body: { action: 'withdraw', blueprint: 'bp-await' } }), 409, 'not-awaiting')
+
+    withdrawResult = { ok: false, code: 'unknown', error: 'no staffing change bp-await' }
+    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: authA, body: { action: 'withdraw', blueprint: 'bp-await' } }), 409, 'unknown')
+
+    withdrawResult = { ok: false, code: 'unavailable', error: 'staffing executor is not ready' }
+    expectRefusal(invoke(handler, { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: authA, body: { action: 'withdraw', blueprint: 'bp-await' } }), 409, 'unavailable')
   })
 })
