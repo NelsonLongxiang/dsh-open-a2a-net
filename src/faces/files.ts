@@ -38,6 +38,38 @@ export const BLOB_PULLS_PER_MINUTE = 16
 /** Distinct signers the pull limiter remembers; a full table refuses new signers rather than forgetting live ones. */
 const PULL_CALLERS_MAX = 1024
 
+/**
+ * #282 S1: map a file-channel refusal code to one concrete next step the caller can take.
+ * Keeps `not-granted` non-oracle (never hints whether a blob exists or expired).
+ */
+export function fileRefusalNext(code: string): string {
+  switch (code) {
+    case 'unauthorized': return 'pass this host apiKey or a linked peer key in X-API-Key'
+    case 'untrusted-origin': return 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
+    case 'not-granted': return 'ask the sender to run a2a_file_send / `a2a-net file send` targeting your handle or canvas team'
+    case 'rate-limited': return 'wait up to 60 seconds before retrying this file pull'
+    case 'gone': return 'ask the sender to re-stage the file and send a fresh reference'
+    case 'too-large': return `split or compress the file to at most ${String(BLOB_FILE_MAX)} bytes and retry`
+    case 'full': return 'free blob store space by revoking unused grants via a2a_file_grants / a2a_file_revoke (or wait for expired grants to clear)'
+    case 'not-found': return 'check the file path or run a2a_file_grants / `a2a-net file grants` to verify a live grant exists'
+    case 'bad-ref': return 'copy the exact "[A2A file] v1 sha256=… size=… name=… from=<origin>" or "[A2A file] v1 local …" line from the sender\'s message'
+    case 'no-workspace': return 'open or attach a session workspace (or pass an absolute path) and retry'
+    case 'isolated': return 'disable isolated mode on this host or transfer the file from a connected host'
+    case 'file-origin-unreachable': return 'verify the sender host is reachable with a2a_probe / a2a_status, then retry a2a_file_fetch'
+    case 'size-mismatch':
+    case 'digest-mismatch': return 'ask the sender to re-stage the file and send a fresh reference (do not use modified bytes)'
+    case 'unsafe-path':
+    case 'unsafe-inbox': return 'replace the symlink with a regular file or directory and retry'
+    case 'exists': return 'remove or rename the conflicting file under a2a-inbox/ and retry a2a_file_fetch'
+    case 'not-file': return 'pass the path to a regular file (not a directory) and retry'
+    case 'bad-path': return 'rename or move the file to a path without control characters or whitespace-only segments and retry'
+    case 'read-failed': return 'check that the file exists and is readable by this host, then retry'
+    case 'write-failed': return 'check workspace disk space and permissions for a2a-inbox/, then retry'
+    case 'bad-request': return 'fix the request arguments (sha256, target team, or JSON payload) and retry'
+    default: return 'inspect the error above and retry with valid file-channel parameters'
+  }
+}
+
 export interface FileFaceDeps {
   readonly ctx: Context
   readonly config: Pick<Config, 'apiKey' | 'team'>
@@ -102,19 +134,19 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     kind: 'exact',
     path: '/a2a/blob',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'GET') { json(res, 405, { ok: false, error: 'GET is the only method on this face' }); return }
+      if (req.method !== 'GET') { json(res, 405, { ok: false, error: 'GET is the only method on this face', next: 'send GET /a2a/blob?sha256=<64hex>&caller_session=<label>' }); return }
       if (!await peerKeyAdmits(req)) {
-        json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)' })
+        json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: fileRefusalNext('unauthorized') })
         return
       }
       const url = new URL(req.url ?? '/', 'http://x')
       const sha256 = url.searchParams.get('sha256') ?? ''
       const caller = url.searchParams.get('caller_session') ?? ''
-      const refuse = (status: number, code: string, error: string): void => {
+      const refuse = (status: number, code: string, error: string, next = fileRefusalNext(code)): void => {
         recordActivity('in', 'blob', caller === '' ? 'anonymous' : caller, false)
-        json(res, status, { ok: false, code, error })
+        json(res, status, { ok: false, code, error, next })
       }
-      if (caller === '') { refuse(403, 'untrusted-origin', 'caller_session is required'); return }
+      if (caller === '') { refuse(403, 'untrusted-origin', 'caller_session is required', 'pass ?caller_session=<handle> together with a signed, audience-bound OriginClaim'); return }
       const claim = await verifyOriginClaim(req, { cli: true })
       if (!claim.ok) { refuse(403, 'untrusted-origin', `OriginClaim verification failed (${claim.reason}) — a file is pulled only with a signed envelope`); return }
       // A deposited CLI handle proves exactly itself (R1: `H/child` is not H); a host proves its zone.
@@ -140,7 +172,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     kind: 'exact',
     path: '/__dsh_a2a/blob',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST raw bytes with ?to=<team>&name=<file>' }); return }
+      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST raw bytes with ?to=<team>&name=<file>', next: 'send POST /__dsh_a2a/blob?to=<team>&name=<file> with raw file bytes' }); return }
       const url = new URL(req.url ?? '/', 'http://x')
       const to = url.searchParams.get('to') ?? ''
       const name = url.searchParams.get('name') ?? 'file'
@@ -148,7 +180,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
       const by = 'control'
       const taskId = url.searchParams.get('task_id') ?? undefined
       const declared = Number(req.headers['content-length'] ?? NaN)
-      if (Number.isFinite(declared) && declared > BLOB_FILE_MAX) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); req.resume(); return }
+      if (Number.isFinite(declared) && declared > BLOB_FILE_MAX) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); req.resume(); return }
       const chunks: Buffer[] = []
       let size = 0
       let over = false
@@ -158,11 +190,11 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
         if (!over) chunks.push(chunk)
       })
       req.on('end', () => {
-        if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); return }
+        if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); return }
         const staged = blobStore.stage(Buffer.concat(chunks), { name, to, by, ...(taskId !== undefined ? { taskId } : {}) })
         // The reference names this host as its card does, which a page reached by another address cannot know.
         const from = d.ownOrigin?.() ?? ''
-        json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(staged.ok && from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
+        json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
       })
     }),
   }), 'a2a: file-channel stage face')
@@ -171,37 +203,37 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     kind: 'exact',
     path: '/a2a/blob-stage',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST one JSON line { to, name, task_id? }, a newline, then the bytes' }); return }
+      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST one JSON line { to, name, task_id? }, a newline, then the bytes', next: 'send POST /a2a/blob-stage with one JSON header line, a newline, and raw bytes' }); return }
       const declared = Number(req.headers['content-length'] ?? NaN)
       const cap = BLOB_FILE_MAX + 4096
-      if (Number.isFinite(declared) && declared > cap) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); req.resume(); return }
+      if (Number.isFinite(declared) && declared > cap) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); req.resume(); return }
       const chunks: Buffer[] = []
       let size = 0
       let over = false
       req.on('data', (chunk: Buffer) => { size += chunk.byteLength; if (size > cap) { over = true; return } chunks.push(chunk) })
       req.on('end', () => {
         void (async () => {
-          if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); return }
+          if (over) { json(res, 413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes`, next: fileRefusalNext('too-large') }); return }
           const rawBody = Buffer.concat(chunks)
-          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)' }); return }
+          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: fileRefusalNext('unauthorized') }); return }
           const claim = await verifyOriginClaim(req, { cli: true, rawBody })
           if (!claim.ok || claim.cli !== true || claim.bodyBound !== true) {
             recordActivity('in', 'blob-stage', String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
-            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})` })
+            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin') })
             return
           }
           const newline = rawBody.indexOf(0x0a)
           let meta: { to?: unknown; name?: unknown; task_id?: unknown }
           try { meta = JSON.parse(rawBody.subarray(0, newline < 0 ? 0 : newline).toString('utf8')) as typeof meta } catch { meta = {} }
           if (newline < 0 || newline > 4096 || typeof meta.to !== 'string' || meta.to === '' || (meta.name !== undefined && typeof meta.name !== 'string') || (meta.task_id !== undefined && typeof meta.task_id !== 'string')) {
-            json(res, 400, { ok: false, code: 'bad-request', error: 'the body starts with one JSON line { to, name, task_id? } and a newline' })
+            json(res, 400, { ok: false, code: 'bad-request', error: 'the body starts with one JSON line { to, name, task_id? } and a newline', next: 'format the body as JSON { "to": "<team>", "name": "<file>" } + "\\n" + file bytes (or use `a2a-net file send`)' })
             return
           }
           const staged = blobStore.stage(rawBody.subarray(newline + 1), { name: meta.name ?? 'file', to: meta.to, by: claim.caller, ...(meta.task_id !== undefined ? { taskId: meta.task_id } : {}) })
           recordActivity('in', 'blob-stage', claim.caller, staged.ok)
           const from = d.ownOrigin?.() ?? ''
-          json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(staged.ok && from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
-        })().catch(error => { json(res, 500, { ok: false, error: String(error) }) })
+          json(res, staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, { ...staged, ...(!staged.ok ? { next: fileRefusalNext(staged.code) } : from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}) })
+        })().catch(error => { json(res, 500, { ok: false, error: String(error), next: 'retry staging or check host logs for storage errors' }) })
       })
     },
   }), 'a2a: file-channel signed stage face')
@@ -210,22 +242,22 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     kind: 'exact',
     path: '/a2a/blob-grants',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST { op: "list" } or { op: "revoke", sha256, to }' }); return }
+      if (req.method !== 'POST') { json(res, 405, { ok: false, error: 'POST { op: "list" } or { op: "revoke", sha256, to }', next: 'send POST /a2a/blob-grants with JSON { "op": "list" } or { "op": "revoke", "sha256": "...", "to": "..." }' }); return }
       const chunks: Buffer[] = []
       let size = 0
       req.on('data', (chunk: Buffer) => { size += chunk.byteLength; if (size <= 4096) chunks.push(chunk) })
       req.on('end', () => {
         void (async () => {
-          if (size > 4096) { json(res, 413, { ok: false, error: 'payload too large' }); return }
+          if (size > 4096) { json(res, 413, { ok: false, error: 'payload too large', next: 'send a JSON control payload of at most 4096 bytes' }); return }
           const rawBody = Buffer.concat(chunks)
-          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)' }); return }
+          if (!await peerKeyAdmits(req, rawBody)) { json(res, 401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', next: fileRefusalNext('unauthorized') }); return }
           let body: { op?: unknown; sha256?: unknown; to?: unknown }
-          try { body = JSON.parse(rawBody.toString('utf8')) as typeof body } catch { json(res, 400, { ok: false, code: 'bad-request', error: 'not JSON' }); return }
+          try { body = JSON.parse(rawBody.toString('utf8')) as typeof body } catch { json(res, 400, { ok: false, code: 'bad-request', error: 'not JSON', next: 'send valid JSON { "op": "list" } or { "op": "revoke", "sha256": "<64hex>", "to": "<team>" }' }); return }
           // The sender is who the signature proves: a deposited CLI identity, body-bound so a captured envelope cannot carry another op.
           const claim = await verifyOriginClaim(req, { cli: true, rawBody })
           if (!claim.ok || claim.cli !== true || claim.bodyBound !== true) {
             recordActivity('in', 'blob-grants', String(req.headers['x-a2a-caller'] ?? 'unknown'), false)
-            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})` })
+            json(res, 403, { ok: false, code: 'untrusted-origin', error: `a deposited CLI identity's signed, body-bound OriginClaim is required (${claim.ok ? 'not a body-bound CLI claim' : claim.reason})`, next: fileRefusalNext('untrusted-origin') })
             return
           }
           const by = claim.caller
@@ -237,11 +269,11 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
           if (body.op === 'revoke') {
             const out = blobStore.revoke(String(body.sha256 ?? ''), String(body.to ?? ''), by)
             recordActivity('in', 'blob-grants', by, out.ok)
-            json(res, out.ok ? 200 : out.code === 'not-found' ? 404 : 400, out)
+            json(res, out.ok ? 200 : out.code === 'not-found' ? 404 : 400, out.ok ? out : { ...out, next: fileRefusalNext(out.code) })
             return
           }
-          json(res, 400, { ok: false, code: 'bad-request', error: 'op is list or revoke' })
-        })().catch(error => { json(res, 500, { ok: false, error: String(error) }) })
+          json(res, 400, { ok: false, code: 'bad-request', error: 'op is list or revoke', next: 'pass op: "list" or op: "revoke" with sha256 and to' })
+        })().catch(error => { json(res, 500, { ok: false, error: String(error), next: 'retry or check host logs' }) })
       })
     },
   }), 'a2a: file-channel grants face')

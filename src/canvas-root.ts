@@ -7,6 +7,7 @@
 import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { splitTeamRef, validTeamOwner } from './canvas-member.ts'
 import { CHILD_SLOTS_DEFAULT, type CanvasStore } from './canvas-store.ts'
+import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { cliHomeOrigin } from './cli-home.ts'
 
 export const ROOT_ACTIONS = ['set-root', 'add-team', 'remove-team', 'set-team-slots'] as const
@@ -119,18 +120,58 @@ export async function rootAction(action: RootAction, body: Record<string, unknow
   return { ...added, ...(linked !== undefined ? { identity: proof.identity, identityLinked: linked } : {}), ...view() }
 }
 
+export interface RequesterLinkDeps {
+  readonly store: Pick<CanvasStore, 'addRequester'>
+  readonly deposited: (handle: string) => boolean
+  readonly pinHome: (handle: string, requested?: unknown) => Promise<{ ok: true; home?: string } | { ok: false; error: string }>
+  /** #856: synchronous target ownership check re-verified AFTER async `pinHome` immediately before `store.addRequester`. */
+  readonly verifyTarget?: () => { ok: true } | { ok: false; error: string }
+}
+
+async function pinAndAddRequester(
+  d: Pick<RequesterLinkDeps, 'store' | 'pinHome' | 'verifyTarget'>,
+  canvas: string, handle: string, home: unknown, label: string,
+): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
+  if (!CLI_HANDLE_RE.test(handle)) return { ok: false, error: `${handle} is not a CLI handle (<name>/<16 hex>)` }
+  if (d.verifyTarget !== undefined) {
+    const before = d.verifyTarget()
+    if (!before.ok) return before
+  }
+  const pin = await d.pinHome(handle, home)
+  if (!pin.ok) return pin
+  if (pin.home === undefined) return { ok: false, error: `no single linked host lists this ${label}: pass home (the host it is deposited on)` }
+  if (d.verifyTarget !== undefined) {
+    const atCommit = d.verifyTarget()
+    if (!atCommit.ok) return atCommit
+  }
+  return d.store.addRequester(canvas, handle, pin.home)
+    ? { ok: true, home: pin.home }
+    : { ok: false, error: `the ${label} cannot be linked to ${canvas}: it is a member there, pinned to another home, or the requester cap is reached` }
+}
+
 /**
  * superagent-root-team S5: the wire's half of admitting a root team on another host. Its identity becomes a requester of
  * the child team's canvas, pinned to its home host (a requested home must be a linked host listing it; without one, the
  * only such host). An identity deposited on this host is admitted as a deposit and needs no link.
  */
 export async function linkRootRequester(
-  d: { readonly store: Pick<CanvasStore, 'addRequester'>; readonly deposited: (handle: string) => boolean; readonly pinHome: (handle: string, requested?: unknown) => Promise<{ ok: true; home?: string } | { ok: false; error: string }> },
+  d: RequesterLinkDeps,
   canvas: string, handle: string, home: unknown,
 ): Promise<{ ok: true; home?: string } | { ok: false; error: string }> {
   if (d.deposited(handle)) return home === undefined ? { ok: true } : { ok: false, error: 'the root identity is deposited on this host: it needs no home' }
-  const pin = await d.pinHome(handle, home)
-  if (!pin.ok) return pin
-  if (pin.home === undefined) return { ok: false, error: 'no single linked host lists this root identity: pass home (the root host it is deposited on)' }
-  return d.store.addRequester(canvas, handle, pin.home) ? { ok: true, home: pin.home } : { ok: false, error: `the root identity cannot be linked to ${canvas}: it is a member there, or pinned to another home` }
+  return pinAndAddRequester(d, canvas, handle, home, 'root identity')
+}
+
+/**
+ * #856: register a remote CLI identity as an external requester of a superagent team's canvas through the same home-pinning
+ * and store gate as admitting a remote root. Local deposits are refused (they are admitted locally, not as external requesters);
+ * members, bots, and team rules are never touched.
+ */
+export async function linkCanvasRequester(
+  d: RequesterLinkDeps,
+  canvas: string, handle: string, home: unknown,
+): Promise<{ ok: true; home: string } | { ok: false; error: string }> {
+  if (typeof d.verifyTarget !== 'function') return { ok: false, error: 'the approved requester target check is required' }
+  if (d.deposited(handle)) return { ok: false, error: `${handle} is deposited on this host: external canvas requesters are remote CLI identities on another host` }
+  return pinAndAddRequester(d, canvas, handle, home, 'requester identity')
 }

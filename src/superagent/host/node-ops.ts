@@ -21,6 +21,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { declarationStatus, integrityOf, planDeclaration, profileDirOf, type DeclareAs } from './node-declaration.ts'
+import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { dirname, join, resolve, sep } from 'node:path'
 
 /** This package's name: the only package node operations replace. */
@@ -200,8 +201,14 @@ export class NodeOps {
   status(): Record<string, unknown> {
     let version = '?'
     try { version = readPackage(this.paths.root).version } catch { /* reported as '?' */ }
-    let last: unknown[] = []
-    try { last = readFileSync(join(this.paths.dir, 'log.jsonl'), 'utf8').trim().split('\n').slice(-5).map(line => JSON.parse(line) as unknown) } catch { /* no log yet */ }
+    const recentReversed: unknown[] = []
+    forEachJsonlTailLine(join(this.paths.dir, 'log.jsonl'), (line) => {
+      try {
+        recentReversed.push(JSON.parse(line) as unknown)
+      } catch { /* skip malformed line */ }
+      return recentReversed.length < 5
+    })
+    const last = recentReversed.reverse()
     return {
       ok: true, package: OWN_PACKAGE, version, installed: this.refusal() === undefined, pid: process.pid,
       startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(), node: process.version, platform: process.platform,
