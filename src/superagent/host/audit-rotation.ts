@@ -29,23 +29,37 @@ export interface RotationOutcome {
   readonly archivePath?: string
 }
 
-/** `owner-delegates-audit.jsonl.20261205T194000123Z.jsonl` — same directory, sortable, never reused. */
-export function auditArchiveName(auditPath: string, at: Date): string {
+/**
+ * `owner-delegates-audit.jsonl.20261205T194000123Z.jsonl` — same directory, never reused.
+ * A second rotation inside the same millisecond takes `seq` 2, `…123Z-2.jsonl`, and so on.
+ */
+export function auditArchiveName(auditPath: string, at: Date, seq = 1): string {
   const stamp = at.toISOString().replace(/[-:.]/g, '')
-  return `${basename(auditPath)}.${stamp}.jsonl`
+  return `${basename(auditPath)}.${stamp}${seq > 1 ? `-${seq}` : ''}.jsonl`
 }
 
-/** Archive segments of that audit file, newest first (the stamp sorts as text). */
+/** Stamp (UTC, millisecond) and sequence of a segment name, or null for a file that is not one of ours. */
+function parseArchiveName(auditPath: string, name: string): { stamp: string; seq: number } | null {
+  const prefix = `${basename(auditPath)}.`
+  if (!name.startsWith(prefix)) return null
+  const match = /^(\d{8}T\d{9}Z)(?:-(\d+))?\.jsonl$/.exec(name.slice(prefix.length))
+  return match ? { stamp: match[1]!, seq: match[2] ? Number(match[2]) : 1 } : null
+}
+
+/**
+ * Archive segments of that audit file, newest first: by stamp, then by sequence within one
+ * millisecond (compared as numbers, so `…Z-10` is newer than `…Z-2`, and `…Z-2` newer than `…Z`).
+ * Files in the directory that do not match the segment name are not listed.
+ */
 export function listAuditArchives(auditPath: string): string[] {
   const dir = dirname(auditPath)
-  const prefix = `${basename(auditPath)}.`
   let names: string[]
   try { names = readdirSync(dir) } catch { return [] }
   return names
-    .filter(name => name.startsWith(prefix) && name.endsWith('.jsonl') && name !== basename(auditPath))
-    .sort()
-    .reverse()
-    .map(name => join(dir, name))
+    .map(name => ({ name, parsed: parseArchiveName(auditPath, name) }))
+    .filter((entry): entry is { name: string; parsed: { stamp: string; seq: number } } => entry.parsed !== null)
+    .sort((a, b) => (a.parsed.stamp === b.parsed.stamp ? b.parsed.seq - a.parsed.seq : a.parsed.stamp < b.parsed.stamp ? 1 : -1))
+    .map(entry => join(dir, entry.name))
 }
 
 /**
@@ -64,9 +78,9 @@ export function rotateAuditIfNeeded(auditPath: string, now: Date, limits: AuditL
   const tooBig = info.size >= maxBytes
   const tooOld = now.getTime() - info.mtimeMs >= maxAgeMs
   if (!tooBig && !tooOld) return { rotated: false }
+  // Two rotations inside the same millisecond would collide; keep the first and take the next sequence number.
   let archivePath = join(dirname(auditPath), auditArchiveName(auditPath, now))
-  // Two rotations inside the same millisecond would collide; keep the first and step forward.
-  for (let n = 2; exists(archivePath) && n < 1000; n += 1) archivePath = `${archivePath.replace(/\.jsonl$/, '')}-${n}.jsonl`
+  for (let seq = 2; exists(archivePath) && seq < 1000; seq += 1) archivePath = join(dirname(auditPath), auditArchiveName(auditPath, now, seq))
   try { renameSync(auditPath, archivePath); return { rotated: true, archivePath } } catch { return { rotated: false } }
 }
 

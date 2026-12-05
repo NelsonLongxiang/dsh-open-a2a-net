@@ -52,6 +52,14 @@ describe('audit retention thresholds (#1092 follow-up)', () => {
     expect(rows()).toHaveLength(1)
   })
 
+  it('leaves an empty live file alone, however old', () => {
+    write('')
+    const stale = new Date(NOW.getTime() - 90 * 86_400_000)
+    utimesSync(audit, stale, stale)
+    expect(rotateAuditIfNeeded(audit, NOW, { maxBytes: 1 })).toEqual({ rotated: false })
+    expect(archives()).toHaveLength(0)
+  })
+
   it('does nothing when there is no live file yet', () => {
     expect(rotateAuditIfNeeded(audit, NOW)).toEqual({ rotated: false })
   })
@@ -76,6 +84,50 @@ describe('audit retention thresholds (#1092 follow-up)', () => {
     expect(archives()).toHaveLength(2)
     expect(readFileSync(first.archivePath!, 'utf8')).toBe(line('one'))
     expect(readFileSync(second.archivePath!, 'utf8')).toBe(line('two'))
+  })
+})
+
+describe('segment order inside one millisecond (#1093 review)', () => {
+  const stamp = '20261205T200000000Z'
+  const segment = (suffix: string): string => join(dir, `owner-delegates-audit.jsonl.${stamp}${suffix}.jsonl`)
+
+  it('lists newest first by stamp, then by sequence as a number: -10 > -3 > -2 > the first', () => {
+    for (const suffix of ['', '-2', '-3', '-10']) writeFileSync(segment(suffix), line(suffix || 'first'), 'utf8')
+    writeFileSync(join(dir, `owner-delegates-audit.jsonl.20261205T190000000Z.jsonl`), line('earlier'), 'utf8')
+    expect(listAuditArchives(audit)).toEqual([segment('-10'), segment('-3'), segment('-2'), segment(''), join(dir, 'owner-delegates-audit.jsonl.20261205T190000000Z.jsonl')])
+  })
+
+  it('does not list files that are not segments of this audit file', () => {
+    writeFileSync(segment(''), line('mine'), 'utf8')
+    writeFileSync(join(dir, 'owner-delegates-audit.jsonl.bak.jsonl'), 'x', 'utf8')
+    writeFileSync(join(dir, 'owner-delegates-audit.jsonl.20261205T200000000Z-2-3.jsonl'), 'x', 'utf8')
+    writeFileSync(join(dir, 'other-audit.jsonl.20261205T200000000Z.jsonl'), 'x', 'utf8')
+    expect(listAuditArchives(audit)).toEqual([segment('')])
+  })
+
+  it('a rotation in the same millisecond takes the next sequence, never a chained suffix', () => {
+    const paths: string[] = []
+    for (let i = 0; i < 4; i += 1) {
+      write(line('r' + String(i)))
+      const out = rotateAuditIfNeeded(audit, new Date('2026-12-05T20:00:00.000Z'), { maxBytes: 1 })
+      paths.push(out.archivePath!)
+    }
+    expect(paths.map(path => path.slice(dir.length + 1))).toEqual([
+      `owner-delegates-audit.jsonl.${stamp}.jsonl`,
+      `owner-delegates-audit.jsonl.${stamp}-2.jsonl`,
+      `owner-delegates-audit.jsonl.${stamp}-3.jsonl`,
+      `owner-delegates-audit.jsonl.${stamp}-4.jsonl`,
+    ])
+  })
+
+  it('reads the newest rows first across segments rotated inside one millisecond', () => {
+    // Fixed clock and a 1-byte limit: every append rotates the previous row, so 12 rows are 11 segments of one stamp plus the live file.
+    const b = new OwnerDelegates(join(dir, 'owner-delegates.json'), audit, () => NOW, { maxBytes: 1 })
+    for (let i = 0; i < 12; i += 1) b.audit({ id: 'id-6', name: 'n' + String(i) }, { method: 'GET', url: '/x' })
+    expect(archives()).toHaveLength(11)
+    const newest = Array.from({ length: 12 }, (_, i) => 'n' + String(11 - i))
+    expect(readOwnerDelegateAudit(audit, { limit: 3 }).map(row => row.name)).toEqual(newest.slice(0, 3))
+    expect(readOwnerDelegateAudit(audit, { limit: 200 }).map(row => row.name)).toEqual(newest)
   })
 })
 
@@ -114,6 +166,15 @@ describe('the audit writer rolls by itself and history stays readable (#1092 fol
     expect(names(200)).toEqual(newest)
     const times = readOwnerDelegateAudit(audit, { limit: 200 }).map(row => row.at)
     for (let i = 1; i < times.length; i += 1) expect(times[i - 1]! > times[i]!).toBe(true)
+  })
+
+  it('reads the live file and the 11 newest segments only: older segments stay on disk, unread', () => {
+    const b = new OwnerDelegates(join(dir, 'owner-delegates.json'), audit, () => NOW, { maxBytes: 1 })
+    for (let i = 0; i < 15; i += 1) b.audit({ id: 'id-7', name: 'n' + String(i) }, { method: 'GET', url: '/x' })
+    expect(archives()).toHaveLength(14) // nothing is deleted
+    const names = readOwnerDelegateAudit(audit, { limit: 200 }).map(row => row.name)
+    expect(names).toEqual(Array.from({ length: 12 }, (_, i) => 'n' + String(14 - i)))
+    expect(readOwnerDelegateAudit(audit, { limit: 200, maxSegments: 15 })).toHaveLength(15)
   })
 
   it('filters by delegate across segments', () => {
