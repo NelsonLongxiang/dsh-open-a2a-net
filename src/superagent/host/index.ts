@@ -26,7 +26,7 @@ import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
 import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type MemberTurn, type PrepareRunner, type QueuedAssignment, type TicketPriority } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -40,6 +40,7 @@ import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
@@ -289,8 +290,8 @@ export class SuperagentHost {
       resolve: value => this.resolvePeer(value), assignment: (member, ticket) => this.peerAssignment(member, ticket),
       workspace: (id, ticket) => this.executor.workspaceFor(id, ticket), cwd: id => d.workspaceOf?.(id), repo: ticket => this.executor.repoOfTicket(ticket),
       receipt: (ticket, assignment) => this.store.tickets.get(ticket)?.assignments.find(a => a.id === assignment)?.report,
-      report: (member, report, ticket, pull) => this.report(member, report, ticket, pull), assign: (ticket, member) => this.assignTicket(ticket, member),
-      notify: (member, text) => d.deliverToSession(member, text),
+      report: (member, report, ticket, pull, run) => this.report(member, report, ticket, pull, run), assign: (ticket, member) => this.assignTicket(ticket, member),
+      notify: (member, text) => { const out = d.deliverToSession(member, text); return typeof out === 'boolean' ? out : out.ok },
     })
     this.settingsPath = join(dir, 'settings.json')
     this.settingsValue = this.loadSettings()
@@ -386,6 +387,7 @@ export class SuperagentHost {
       path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.list(), engine: () => this.engine, gh: d.gh ?? defaultGh,
       allowed: () => this.settingsValue.allowed.github, paused: () => this.settingsValue.paused, logger: d.logger,
       onOpen: (thread, head, url, ticketId) => this.reviews.opened(thread, head, url, ticketId),
+      onPullObserved: obs => this.executor.recordHostPrObservation({ ...obs, observedAt: obs.at }),
     })
     this.issues = new IssueSource({
       path: join(dir, 'github-issues.json'), engine: () => this.engine, gh: d.gh ?? defaultGh, logger: d.logger,
@@ -406,7 +408,7 @@ export class SuperagentHost {
       () => this.now(),
       // R7a (workbench-market 18 §八): a loaded observer the problem is not about sees it first.
       { pick: problem => this.settings.observers.find(id => id !== problem.session && (d.sessionLoaded?.(id) ?? true)),
-        tell: (observer, text) => d.deliverToSession(observer, text),
+        tell: (observer, text) => { const out = d.deliverToSession(observer, text); return typeof out === 'boolean' ? out : out.ok },
         // #754 review: the observer's hour survives a restart (written whole, then renamed into place).
         persist: { load: () => { const path = join(dir, 'observer-health.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as Array<{ key: string; observer: string; since: number }> : [] },
           save: rows => { const path = join(dir, 'observer-health.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } } },
@@ -419,7 +421,7 @@ export class SuperagentHost {
     this.questionGate = new QuestionGate({
       pick: reporter => this.settings.observers.find(id => id !== reporter && (d.sessionLoaded?.(id) ?? true)),
       loaded: id => d.sessionLoaded?.(id) ?? true,
-      tell: (observer, text) => d.deliverToSession(observer, text),
+      tell: (observer, text) => { const out = d.deliverToSession(observer, text); return typeof out === 'boolean' ? out : out.ok },
       persist: { load: () => { const path = join(dir, 'observer-questions.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as unknown : undefined },
         save: kept => { const path = join(dir, 'observer-questions.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(kept), { mode: 0o600 }); renameSync(temporary, path) } },
     })
@@ -516,9 +518,17 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
-    for (const ticket of this.store.tickets.open()) {
-      const latest = ticket.assignments.at(-1)
-      if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+    // #965 T08 Rule B recovery: align any committed supersede records before orphaned-running reconciliation or ticket scheduling.
+    const supersedeRecovery = this.reconcilePendingSupersedes({ launchPending: false })
+    if (!this.executor.hasPendingReconcile()) {
+      // #1051: reconcile persisted open `running` assignments that lost their executor binding across restart
+      // (either rebind to the known eligible member, or mark deliveryFailed + note so retry can immediately recover).
+      this.reconcileOrphanedRunningAssignments()
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+      }
+      if (supersedeRecovery.reconciled > 0) this.executor.launch()
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
@@ -623,13 +633,123 @@ export class SuperagentHost {
     return { ...turn, text, person: this.d.personMessage?.(sessionId) !== undefined }
   }
 
+  /** #965 T08: host-issued local message ids bound to the exact `{ ticketId, run }` delivered by the host (consumed once on inbox claim). */
+  private readonly deliveredMessageRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
+  /** #965 T08: per-turn execution runs bound strictly by `(sessionId, turn)` from host-recognized inbox claims (never crosses turns). */
+  private readonly turnRuns = new Map<string, Map<number, { readonly ticketId: string; readonly run: string }>>()
+  /** #965 T08: latest claimed runtime turn number per session (cleared only when that exact turn settles). */
+  private readonly openTurns = new Map<string, number>()
+  /** #965 T08: turns announced by `agent/turn-stopping` awaiting their paired `agent/status(idle)`. */
+  private readonly stoppingTurns = new Map<string, number[]>()
+  /** Legacy unnumbered fallback ONLY when a caller never supplies runtime turn numbers. */
+  private readonly unnumberedTurnRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
+
+  private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string }> {
+    let map = this.turnRuns.get(sessionId)
+    if (map === undefined) { map = new Map(); this.turnRuns.set(sessionId, map) }
+    return map
+  }
+
+  private recordDeliveredSessionMessage(sessionId: string, messageId: string, ticketId: string, run: string): void {
+    const key = `${sessionId}\u0000${messageId}`
+    this.deliveredMessageRuns.set(key, { ticketId, run })
+    if (this.deliveredMessageRuns.size > 2048) {
+      this.deliveredMessageRuns.delete(this.deliveredMessageRuns.keys().next().value!)
+    }
+  }
+
+  /** #965 T08: record the exact runtime turn number announced by `agent/turn-stopping` before `agent/status(idle)`. */
+  memberTurnStopping(sessionId: string, turn: number): void {
+    if (!Number.isInteger(turn) || turn < 0) return
+    const q = this.stoppingTurns.get(sessionId) ?? []
+    q.push(turn)
+    if (q.length > 64) q.shift()
+    this.stoppingTurns.set(sessionId, q)
+  }
+
+  /** #965 T08: read the host-recognized execution run bound to `sessionId`'s turn (never guesses from session history or crosses turns). */
+  activeTurnRunOf(sessionId: string, ticketId?: string, turn?: number): string | undefined {
+    let entry: { readonly ticketId: string; readonly run: string } | undefined
+    if (typeof turn === 'number' && Number.isInteger(turn) && turn >= 0) {
+      entry = this.turnRuns.get(sessionId)?.get(turn)
+    } else if (this.openTurns.has(sessionId)) {
+      entry = this.turnRuns.get(sessionId)?.get(this.openTurns.get(sessionId)!)
+    } else if (this.turnRuns.has(sessionId)) {
+      entry = undefined
+    } else {
+      entry = this.unnumberedTurnRuns.get(sessionId)
+    }
+    if (entry === undefined) return undefined
+    if (ticketId !== undefined && entry.ticketId !== '' && entry.ticketId !== ticketId) return undefined
+    return entry.run
+  }
+
+  /**
+   * #965 T08: resolve and consume ONLY the exact lifecycle event's own turn identity.
+   * Returns `{ kind: 'run', run }` when bound to a host-recognized execution run,
+   * `{ kind: 'unattributed' }` when no verifiable turn/run binding exists (reconcile-only: MUST NOT consume any newer active turn),
+   * or `{ kind: 'legacy' }` ONLY for callers that never used turn-numbered claims.
+   */
+  private consumeLifecycleTurnRun(sessionId: string, explicitRun?: string, explicitTurn?: number): { readonly kind: 'run'; readonly run: string } | { readonly kind: 'unattributed' } | { readonly kind: 'legacy' } {
+    let turn = typeof explicitTurn === 'number' && Number.isInteger(explicitTurn) && explicitTurn >= 0 ? explicitTurn : undefined
+    const stoppingQueue = this.stoppingTurns.get(sessionId)
+    if (turn !== undefined && stoppingQueue !== undefined) {
+      const idx = stoppingQueue.indexOf(turn)
+      if (idx !== -1) stoppingQueue.splice(idx, 1)
+      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+    } else if (turn === undefined && stoppingQueue !== undefined && stoppingQueue.length > 0) {
+      turn = stoppingQueue.shift()
+      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+    }
+    if (explicitRun !== undefined) {
+      if (turn !== undefined) {
+        this.turnRuns.get(sessionId)?.delete(turn)
+        if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      }
+      return { kind: 'run', run: explicitRun }
+    }
+    if (turn !== undefined) {
+      const map = this.turnRuns.get(sessionId)
+      const entry = map?.get(turn)
+      map?.delete(turn)
+      if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'unattributed' }
+    }
+    // No explicit turn or stopping turn: after any slot release/supersede (`requiresRunAttribution`) an unattributed
+    // lifecycle event MUST reconcile-only and NEVER consume or fail an active newer turn.
+    if (this.executor.requiresRunAttribution(sessionId)) {
+      return { kind: 'unattributed' }
+    }
+    const open = this.openTurns.get(sessionId)
+    if (open !== undefined) {
+      const map = this.turnRuns.get(sessionId)
+      const entry = map?.get(open)
+      map?.delete(open)
+      this.openTurns.delete(sessionId)
+      return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'legacy' }
+    }
+    if (this.turnRuns.has(sessionId)) {
+      return { kind: 'unattributed' }
+    }
+    const legacy = this.unnumberedTurnRuns.get(sessionId)
+    this.unnumberedTurnRuns.delete(sessionId)
+    return legacy !== undefined ? { kind: 'run', run: legacy.run } : { kind: 'legacy' }
+  }
+
   /** A member's turn ended (agent idle): the executor's turn-end fact — told to the served team host when it is theirs. */
-  memberIdle(sessionId: string): void { this.memberEvent(sessionId, 'idle') }
+  memberIdle(sessionId: string, run?: string, turn?: number): void {
+    const resolved = this.consumeLifecycleTurnRun(sessionId, run, turn)
+    if (resolved.kind === 'unattributed') return
+    this.memberEvent(sessionId, 'idle', resolved.kind === 'run' ? resolved.run : undefined)
+  }
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
-  memberFailed(sessionId: string, error: unknown): void {
-    if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error); return }
+  memberFailed(sessionId: string, error: unknown, run?: string, turn?: number): void {
+    const resolved = this.consumeLifecycleTurnRun(sessionId, run, turn)
+    if (resolved.kind === 'unattributed') return
+    const turnRun = resolved.kind === 'run' ? resolved.run : undefined
+    if (this.settings.members.includes(sessionId)) { this.executor.memberError(sessionId, error, turnRun); return }
     // The router's failed turn judged nothing: requests wait for it, and only the team's health says why.
     if (sessionId === this.settingsValue.router) {
       this.routerFailure = { at: this.now(), error: clip(String((error as { message?: unknown } | undefined)?.message ?? error), 300) }
@@ -638,9 +758,53 @@ export class SuperagentHost {
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error) } })
+      // #965 T08: NEVER backfill run_id from "last received assignment" or session history; transmit ONLY the host-bound turn run.
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'error', member: this.d.handleOf(sessionId), report: { error: String(error).slice(0, 500), transient: transientError(error), ...(turnRun !== undefined ? { run_id: turnRun } : {}) } })
         .catch(failure => { this.d.logger.warn('superagent: failed turn not told to the team host: %s', String(failure)) })
     }
+  }
+
+  /**
+   * #965 T08: a local member session claimed `messageId` from its inbox into runtime `turn`.
+   * Only a host-issued `messageId` recorded at delivery time binds `(sessionId, turn)`; any unrecognized or non-superagent
+   * message leaves that turn unbound without disturbing other turns, so an unattributed turn can never inherit an earlier run.
+   */
+  memberInboxClaimed(sessionId: string, messageId?: string, turn?: number): void {
+    const key = typeof messageId === 'string' && messageId !== '' ? `${sessionId}\u0000${messageId}` : undefined
+    const delivered = key !== undefined ? this.deliveredMessageRuns.get(key) : undefined
+    const numbered = typeof turn === 'number' && Number.isInteger(turn) && turn >= 0 ? turn : undefined
+    if (numbered !== undefined) {
+      this.unnumberedTurnRuns.delete(sessionId)
+      const map = this.turnMapOf(sessionId)
+      this.openTurns.set(sessionId, numbered)
+      if (key !== undefined && delivered !== undefined) {
+        this.deliveredMessageRuns.delete(key)
+        map.set(numbered, delivered)
+        if (map.size > 64) map.delete(map.keys().next().value!)
+        this.memberEvent(sessionId, 'read', delivered.run)
+        return
+      }
+      map.delete(numbered)
+      this.memberEvent(sessionId, 'read', undefined)
+      return
+    }
+    if (this.turnRuns.has(sessionId) || this.openTurns.has(sessionId)) {
+      if (key !== undefined && delivered !== undefined) {
+        this.deliveredMessageRuns.delete(key)
+        this.memberEvent(sessionId, 'read', delivered.run)
+        return
+      }
+      this.memberEvent(sessionId, 'read', undefined)
+      return
+    }
+    if (key !== undefined && delivered !== undefined) {
+      this.deliveredMessageRuns.delete(key)
+      this.unnumberedTurnRuns.set(sessionId, delivered)
+      this.memberEvent(sessionId, 'read', delivered.run)
+      return
+    }
+    this.unnumberedTurnRuns.delete(sessionId)
+    this.memberEvent(sessionId, 'read', undefined)
   }
 
   /**
@@ -648,17 +812,20 @@ export class SuperagentHost {
    * from then on — as upstream's executor marks them when the message enters the session — not only once the turn ends:
    * a member that answers and reports in the same turn has read the person's message before its report.
    */
-  memberClaimed(sessionId: string): void { this.memberEvent(sessionId, 'read') }
+  memberClaimed(sessionId: string, run?: string): void {
+    this.memberEvent(sessionId, 'read', run)
+  }
 
-  private memberEvent(sessionId: string, op: 'idle' | 'read'): void {
+  private memberEvent(sessionId: string, op: 'idle' | 'read', run?: string): void {
     if (this.settings.members.includes(sessionId)) {
-      if (op === 'idle') this.executor.memberIdle(sessionId, this.turnOf(sessionId))
-      else this.executor.memberRead(sessionId)
+      if (op === 'idle') this.executor.memberIdle(sessionId, this.turnOf(sessionId), run)
+      else this.executor.memberRead(sessionId, run)
       return
     }
     const serves = this.settingsValue.serves
     if (serves?.members.includes(sessionId) === true && this.d.signedPost !== undefined && this.d.handleOf !== undefined) {
-      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: this.turnOf(sessionId) ?? { quiet: true, text: '' } } : {}) })
+      // #965 T08: NEVER backfill run_id from "last received assignment"; transmit ONLY a run bound at event generation time.
+      void this.d.signedPost(serves.url, '/a2a/superagent-team', { op, member: this.d.handleOf(sessionId), ...(op === 'idle' ? { report: { ...(this.turnOf(sessionId) ?? { quiet: true, text: '' }), ...(run !== undefined ? { run_id: run } : {}) } } : run !== undefined ? { report: { run_id: run } } : {}) })
         .catch(error => { this.d.logger.warn('superagent: %s not told to the team host: %s', op, String(error)) })
     }
   }
@@ -687,7 +854,14 @@ export class SuperagentHost {
       const pinned = kind === 'stop' ? this.piPins.get(member) : undefined
       return pinned !== undefined ? this.d.piDeliver?.(member, pinned, piCardText(text, kind, ticketId), ticketId, context) ?? false : false
     }
-    if (remote === undefined) return this.d.deliverToSession(member, text)
+    if (remote === undefined) {
+      const out = await this.d.deliverToSession(member, text, { ticketId, ...(run !== undefined ? { run } : {}), kind })
+      const ok = typeof out === 'boolean' ? out : out.ok
+      if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && run !== undefined && kind !== 'stop') {
+        this.recordDeliveredSessionMessage(member, out.messageId, ticketId, run)
+      }
+      return ok
+    }
     // Pi platform P3: a Pi seat's work goes to its CLI mailbox on this host, as the Pi variant of the card.
     if (remote.platform === PI_PLATFORM) {
       const delivered = this.d.piDeliver?.(remote.ref, remote.key, piCardText(text, kind, ticketId), ticketId, context) ?? false
@@ -696,7 +870,7 @@ export class SuperagentHost {
       return delivered
     }
     if (this.d.signedPost === undefined || remote.url === '') return false
-    const out = await this.d.signedPost(remote.url, '/a2a/superagent-member', { op: kind, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), ticket: ticketId, text })
+    const out = await this.d.signedPost(remote.url, '/a2a/superagent-member', { op: kind, member: remote.ref.replace(/@[0-9a-f]{8}$/, ''), ticket: ticketId, text, ...(run !== undefined ? { run } : {}) })
     return out.ok === true
   }
 
@@ -746,15 +920,22 @@ export class SuperagentHost {
     }
     if (op === 'idle') {
       const turn = (report ?? {}) as Record<string, unknown>
-      this.executor.memberIdle(entry.ref, { quiet: turn.quiet !== false, text: typeof turn.text === 'string' ? clip(turn.text, 2_000) : '', ...(turn.person === true && !pi ? { person: true } : {}) })
+      const runId = typeof turn.run_id === 'string' && turn.run_id.trim() !== '' ? turn.run_id.trim() : undefined
+      this.executor.memberIdle(entry.ref, { quiet: turn.quiet !== false, text: typeof turn.text === 'string' ? clip(turn.text, 2_000) : '', ...(turn.person === true && !pi ? { person: true } : {}) }, runId)
       return { ok: true }
     }
     if (op === 'error') {
       const r = (report ?? {}) as Record<string, unknown>
-      this.executor.memberError(entry.ref, Object.assign(new Error(typeof r.error === 'string' ? r.error : 'failed'), r.transient === true ? {} : { status: 400 }))
+      const runId = typeof r.run_id === 'string' && r.run_id.trim() !== '' ? r.run_id.trim() : undefined
+      this.executor.memberError(entry.ref, Object.assign(new Error(typeof r.error === 'string' ? r.error : 'failed'), r.transient === true ? {} : { status: 400 }), runId)
       return { ok: true }
     }
-    if (op === 'read') { this.executor.memberRead(entry.ref); return { ok: true } }
+    if (op === 'read') {
+      const r = (report ?? {}) as Record<string, unknown>
+      const runId = typeof r.run_id === 'string' && r.run_id.trim() !== '' ? r.run_id.trim() : undefined
+      this.executor.memberRead(entry.ref, runId)
+      return { ok: true }
+    }
     if (op === 'rules-propose') { const r = (report ?? {}) as Record<string, unknown>; return this.proposeRules(memberScope(entry.ref), entry.ref, r.value, typeof r.reason === 'string' ? r.reason : '') }
     if (op === 'rules-apply') { const r = (report ?? {}) as { person?: PersonMessage }; return this.applyRules(memberScope(entry.ref), entry.ref, r.person) }
     if (op === 'ticket-request') { const r = (report ?? {}) as Record<string, unknown>; return this.requestForMember(entry.ref, typeof r.text === 'string' ? r.text : '', true) }
@@ -769,19 +950,24 @@ export class SuperagentHost {
     // the whole report instead of falling back to a bare card. Inputs without a question are refused too.
     if (typeof r.question === 'string') { const decision = parseDecision(r); if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}` } }
     else if (r.inputs !== undefined && r.inputs !== null) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner' }
-    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(r.deliverable !== undefined ? { deliverable: r.deliverable } : {}), ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined)
+    const deliveryEvidence = r.delivery_evidence !== undefined && r.delivery_evidence !== null && typeof r.delivery_evidence === 'object' && !Array.isArray(r.delivery_evidence)
+      ? r.delivery_evidence as { head?: string; base?: string; tree?: string; verdict?: string }
+      : r.delivery_evidence !== undefined ? 'invalid' : undefined
+    if (deliveryEvidence === 'invalid') return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree and verdict' }
+    return this.report(entry.ref, { state: r.state as ReportState, summary: r.summary, ...(r.deliverable !== undefined ? { deliverable: r.deliverable } : {}), ...(deliveryEvidence !== undefined ? { deliveryEvidence } : {}), ...(typeof r.question === 'string' || r.question === null ? { question: r.question as string | null } : {}), ...(typeof r.answers === 'string' ? { answers: r.answers } : {}), ...(typeof r.question === 'string' && typeof parseDecision(r) !== 'string' ? { decision: parseDecision(r) as DecisionSpec } : {}) }, typeof r.ticket_id === 'string' ? r.ticket_id : undefined, typeof r.pull_request === 'string' ? r.pull_request : undefined, typeof r.run_id === 'string' && r.run_id.trim() !== '' ? r.run_id.trim() : undefined)
   }
 
   /** A Pi seat's turn fact for its current run (#688): the executor hears it. */
   private piFact(ref: string, op: 'idle' | 'read' | 'error', fact: Record<string, unknown>): Record<string, unknown> {
-    if (op === 'idle') this.executor.memberIdle(ref, { quiet: fact.quiet !== false, text: typeof fact.text === 'string' ? clip(fact.text, 2_000) : '' })
-    else if (op === 'error') this.executor.memberError(ref, Object.assign(new Error(typeof fact.error === 'string' ? fact.error : 'failed'), fact.transient === true ? {} : { status: 400 }))
-    else this.executor.memberRead(ref)
+    const runId = typeof fact.run_id === 'string' && fact.run_id.trim() !== '' ? fact.run_id.trim() : undefined
+    if (op === 'idle') this.executor.memberIdle(ref, { quiet: fact.quiet !== false, text: typeof fact.text === 'string' ? clip(fact.text, 2_000) : '' }, runId)
+    else if (op === 'error') this.executor.memberError(ref, Object.assign(new Error(typeof fact.error === 'string' ? fact.error : 'failed'), fact.transient === true ? {} : { status: 400 }), runId)
+    else this.executor.memberRead(ref, runId)
     return { ok: true }
   }
 
   /** PR-C2, member host side: work the served team host sends one of this host's member sessions, signed by its pinned key. */
-  assignedWork(op: unknown, memberHandle: unknown, signerKey: string, text: unknown): Record<string, unknown> {
+  assignedWork(op: unknown, memberHandle: unknown, signerKey: string, text: unknown, run?: unknown, ticketId?: unknown): Record<string, unknown> {
     const serves = this.settingsValue.serves
     if (serves === undefined || serves.key !== signerKey) return { ok: false, code: 'not-team', error: 'this host serves no team under that key' }
     const local = typeof memberHandle === 'string' ? this.d.localSessionOf?.(memberHandle) : undefined
@@ -792,14 +978,26 @@ export class SuperagentHost {
     const wrongPreset = op === 'stop' ? undefined : presetRefusal(undefined, [local], this.d.presetOf ?? (() => undefined), true)
     if (wrongPreset !== undefined) { this.noteRefusal('superagent-member-preset', { target: local }); return { ok: false, code: 'preset', error: wrongPreset } }
     if (typeof text !== 'string' || text === '') return { ok: false, code: 'text', error: 'text is required' }
-    if (op === 'stop') this.d.cancelTurn?.(local)
-    return { ok: this.d.deliverToSession(local, text) }
+    const runId = typeof run === 'string' && run.trim() !== '' ? run.trim() : undefined
+    const tid = typeof ticketId === 'string' ? ticketId.trim() : ''
+    if (op === 'stop') {
+      this.d.cancelTurn?.(local)
+      const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
+      return { ok: typeof out === 'boolean' ? out : out.ok }
+    }
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    const ok = typeof out === 'boolean' ? out : out.ok
+    if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
+      this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
+    }
+    return { ok }
   }
 
   /** PR-C2, member host side: a served member's report goes to the team host (it answers whether it took it). */
-  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; ticket_id?: string; pull_request?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
+  async forwardReport(member: string, report: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; delivery_evidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; ticket_id?: string; pull_request?: string; run_id?: string; options?: readonly string[]; recommended?: string; level?: string; inputs?: Readonly<Record<string, unknown>> }): Promise<Record<string, unknown>> {
     const serves = this.settingsValue.serves
     if (serves === undefined || !serves.members.includes(member) || this.d.signedPost === undefined || this.d.handleOf === undefined) return { ok: false, code: 'not-member', error: 'this session serves no team' }
+    // #965 T08: NEVER backfill run_id from last received assignment; transmit ONLY a run bound at event generation time.
     try { return await this.d.signedPost(serves.url, '/a2a/superagent-team', { op: 'report', member: this.d.handleOf(member), report }) } catch (error) { return { ok: false, code: 'unreachable', error: String(error) } }
   }
 
@@ -1049,17 +1247,32 @@ export class SuperagentHost {
     return { tickets, ...(outcome !== undefined ? { outcome } : {}) }
   }
 
-  /** #888 D4: whether a ticket's open question is a card with an option that needs input (decided on the decision page). */
-  private questionNeedsInput(ticketId: string, question: string): boolean {
-    const card = this.decisions.get(ticketCardId(ticketId, question))
-    return card !== undefined && card.decided === undefined && needsInput(card)
+  /**
+   * #1013: single source of truth for whether an open ticket's current `attention` has a live, version-matching decision card.
+   * Shared by `questionNeedsInput`, `choicesOf`, `decisionCards` and `answer` so `user state`, `user decisions`, `user decide`
+   * and `user answer` never disagree about whether a card exists or requires input.
+   */
+  private openTicketCard(ticket: Ticket): StoredCard | undefined {
+    if (ticket.ended !== undefined || ticket.attention === undefined) return undefined
+    const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+    if (card === undefined || card.source !== 'ticket' || card.ticketId !== ticket.id) return undefined
+    if (card.decided !== undefined || card.ownerDecisionAttempt !== undefined) return undefined
+    const target = card.observerBinding?.target
+    if (target?.kind === 'ticket-answer' && (target.ticketId !== ticket.id || target.questionVersion !== ticket.attention.id)) return undefined
+    return card
+  }
+
+  /** #888 D4 / #1013: whether a ticket's open question has a live card with an option that needs input. */
+  private questionNeedsInput(ticket: Ticket): boolean {
+    const card = this.openTicketCard(ticket)
+    return card !== undefined && needsInput(card)
   }
 
   /** market N1d: the answers the ticket's open question offers, from the card the member's question report raised. */
   choicesOf(ticketId: string): { options: string[]; recommended?: string } | undefined {
     const ticket = this.store.tickets.get(ticketId)
     if (ticket?.attention === undefined) return undefined
-    const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
+    const card = this.openTicketCard(ticket)
     // #888 D4: a question with an option that needs input is decided on this host only in phase one; no choices go out.
     if (card === undefined || card.options.length === 0 || needsInput(card)) return undefined
     return { options: [...card.options], ...(card.recommended !== '' ? { recommended: card.recommended } : {}) }
@@ -1227,6 +1440,88 @@ export class SuperagentHost {
     return [head + ':', clip(text, PROMPT_MAX)]
   }
 
+  /**
+   * #1051: reconcile open tickets whose persisted latest assignment is `running` yet has no active or parked binding in
+   * `executor.json` after a host restart.
+   * - When the prior holder (`ticketMembers` / `lastMembers`) is still an eligible member of the pool, rebind it using
+   *   the exact same `settled` predicate as upstream `Assignments.interrupted` (`report.state` in
+   *   `waiting|ready|blocked|failed` with no delivery at or after `report.at`): settled assignments rebind as `parked`
+   *   so their next report/ack succeeds; unsettled assignments rebind as `active` and feed upstream's
+   *   `assignmentInterrupted` so restart recovery matches the kept-binding path.
+   * - Otherwise (holder unknown, left the team, or excluded), record `deliveryFailed` and a host note so `ticketStage`
+   *   and `retry` immediately reflect that the assignment has no live holder and can be retried.
+   */
+  private reconcileOrphanedRunningAssignments(): void {
+    let pool: readonly string[] = []
+    try { pool = this.pool() } catch { pool = [] }
+    for (const ticket of this.store.tickets.open()) {
+      const latest = ticket.assignments.at(-1)
+      if (latest === undefined || latest.state !== 'running') continue
+      if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
+      const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
+      if (eligible) {
+        const report = latest.report
+        const busy = !!latest.deliveredAt && !!report && latest.deliveredAt >= report.at
+        const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+        if (settled) {
+          this.executor.rebindRunning(ticket, latest, candidate, 'parked')
+          this.d.logger.info('superagent: #1051 rebound orphaned parked running assignment %s of %s to %s', latest.id, ticket.id, candidate)
+          if (ticket.undelivered.length > 0) this.executor.deliver(ticket, latest)
+          continue
+        }
+        const binding = this.executor.rebindRunning(ticket, latest, candidate, 'active')
+        this.d.logger.info('superagent: #1051 rebound orphaned active running assignment %s of %s to %s; running restart recovery', latest.id, ticket.id, candidate)
+        if (!isChildTeam(candidate)) {
+          try { this.engine.assignmentInterrupted(ticket.id, latest.id) } catch (error) { this.d.logger.warn('superagent: interrupted %s not recorded: %s', latest.id, String(error)) }
+          const after = this.store.tickets.get(ticket.id)
+          const current = after?.assignments.find(a => a.id === latest.id)
+          if (after === undefined || after.ended !== undefined || current === undefined || current.state === 'ended') {
+            this.executor.dropBinding(binding.assignmentId)
+          }
+        }
+        continue
+      }
+      if (candidate !== undefined && !pool.includes(candidate) && this.executor.memberOfTicket(ticket.id)?.named === false) {
+        this.executor.clearMember(ticket.id)
+      }
+      if (ticket.delivery === undefined) {
+        const reason = 'Host restarted without an executor binding for this running assignment; retry to re-dispatch.'
+        try {
+          this.engine.deliveryFailed(ticket.id, latest.id, reason)
+          this.noteAs(ticket.id, `${reason} (assignment ${latest.id} had no active or parked seat binding after restart.)`, 'host')
+          this.d.logger.warn('superagent: #1051 orphaned running assignment %s of %s marked retryable (%s)', latest.id, ticket.id, candidate ?? 'unknown-member')
+        } catch (error) {
+          this.d.logger.warn('superagent: orphaned running assignment %s of %s not marked retryable: %s', latest.id, ticket.id, String(error))
+        }
+      }
+    }
+  }
+
+  /**
+   * Retry a stalled open ticket. Besides upstream's failed/blocked/delivery-failed tickets, #1051 also transitions an
+   * open ticket whose latest assignment is `running` yet has no active or parked binding in the executor into a retryable
+   * state with a host note so `retry` never deadlocks on an unbound running assignment. A healthy `running` assignment
+   * still bound to a seat keeps upstream's `notRetryable` refusal.
+   */
+  retryTicket(ticketId: string): Ticket {
+    const ticket = this.store.tickets.get(ticketId)
+    const latest = ticket?.assignments.at(-1)
+    if (
+      ticket !== undefined
+      && ticket.ended === undefined
+      && latest !== undefined
+      && latest.state === 'running'
+      && !this.executor.list().some(b => b.assignmentId === latest.id)
+      && ticket.delivery === undefined
+    ) {
+      const reason = 'Running assignment has no active or parked seat binding; marked retryable.'
+      this.engine.deliveryFailed(ticket.id, latest.id, reason)
+      this.noteAs(ticket.id, `${reason} (assignment ${latest.id} was unbound when retry was requested.)`, 'host')
+    }
+    return this.engine.retryTicket(ticketId)
+  }
+
   /** Give a ticket to another member: one still waiting for its first, or one whose member reported it cannot go on (design D6, D7a). */
   assignTicket(ticketId: string, value: string): Record<string, unknown> {
     const ticket = this.store.tickets.get(ticketId)
@@ -1243,7 +1538,7 @@ export class SuperagentHost {
     // A refused reassignment leaves nothing changed (#690 F1): the running member keeps the ticket, its name and its hold.
     const before = this.executor.memberOfTicket(ticketId)
     this.executor.setMember(ticketId, member)
-    try { this.engine.retryTicket(ticketId) } catch (error) {
+    try { this.retryTicket(ticketId) } catch (error) {
       this.executor.restoreMember(ticketId, before)
       return { ok: false, code: error instanceof UserError ? error.code : 'refused', error: `the ticket is running and its member has not reported it cannot go on: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -1337,6 +1632,462 @@ export class SuperagentHost {
     }
   }
 
+  /**
+   * #965 T08 Rule A: release an active execution slot after host-verifiable formal technical delivery (PR review/merge turn),
+   * requiring exact `(ticketId, assignmentId, run)` binding, persisted same-run ready report + PR follow witness, and
+   * fail-closed quietness (unknown turn state is refused). Keeps business ticket / PR follow / approvals open.
+   */
+  releaseDeliveredSlot(input: {
+    readonly operationId: unknown
+    readonly ticketId: unknown
+    readonly assignmentId: unknown
+    readonly run: unknown
+    readonly reason: unknown
+    readonly actor: string
+    readonly approval?: unknown
+    readonly evidence: unknown
+  }): Record<string, unknown> {
+    const operationId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
+    if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent delivery slot release' }
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const assignmentId = typeof input.assignmentId === 'string' ? input.assignmentId.trim() : ''
+    if (assignmentId === '') return { ok: false, code: 'assignment-required', error: 'assignment_id is required to bind delivery release to the exact assignment' }
+    const run = typeof input.run === 'string' ? input.run.trim() : ''
+    if (run === '') return { ok: false, code: 'run-required', error: 'run is required to bind delivery release to the exact execution generation' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable delivery slot release' }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const existing = this.executor.slotReleaseByOperation(operationId)
+    if (existing !== undefined) {
+      if (existing.kind === 'delivery-release' && existing.ticketId === ticketId && existing.run === run && existing.assignmentId === assignmentId) {
+        return { ok: true, ticket_id: ticketId, released: false, idempotent: true, record: existing, slot: this.executor.slotStateOf(existing.member) }
+      }
+      return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (input.evidence === null || typeof input.evidence !== 'object' || Array.isArray(input.evidence)) {
+      return { ok: false, code: 'incomplete-evidence', missing: ['pr', 'head', 'base', 'tree', 'verdict', 'cleanup'], error: 'evidence object with pr, head, base, tree, verdict and cleanup=true is required' }
+    }
+    const ev = input.evidence as Record<string, unknown>
+    const SHA_RE = /^[0-9a-f]{40}$/i
+    const prRaw = typeof ev.pr === 'string' ? ev.pr.trim() : ''
+    const pull = prRaw !== '' ? parsePullRequest(prRaw) : undefined
+    const head = typeof ev.head === 'string' ? ev.head.trim() : ''
+    const base = typeof ev.base === 'string' ? ev.base.trim() : ''
+    const tree = typeof ev.tree === 'string' ? ev.tree.trim() : ''
+    const verdict = typeof ev.verdict === 'string' ? ev.verdict.trim() : ''
+    const cleanup = ev.cleanup === true
+    const missing: string[] = []
+    if (pull === undefined) missing.push('pr')
+    if (!SHA_RE.test(head)) missing.push('head')
+    if (!SHA_RE.test(base)) missing.push('base')
+    if (!SHA_RE.test(tree)) missing.push('tree')
+    if (verdict === '') missing.push('verdict')
+    if (!cleanup) missing.push('cleanup')
+    if (missing.length > 0) {
+      return { ok: false, code: 'incomplete-evidence', missing, error: `verifiable delivery evidence is incomplete or malformed (missing/invalid: ${missing.join(', ')}); execution slot not released` }
+    }
+    if (this.executor.isRunConsumed(run) !== undefined) {
+      return { ok: false, code: 'run-already-consumed', error: `run ${run} was already consumed (${this.executor.isRunConsumed(run)!.kind}); cannot release slot twice` }
+    }
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) {
+      return { ok: false, code: 'ticket-not-open', error: `ticket ${ticketId} is unknown or already ended` }
+    }
+    const active = this.executor.list().find(b => b.ticketId === ticketId && b.assignmentId === assignmentId && this.executor.bindingOf(b.member) === b)
+    if (active === undefined) {
+      return { ok: false, code: 'not-running', error: `ticket ${ticketId} assignment ${assignmentId} does not hold an active execution slot` }
+    }
+    if (runOf(active) !== run) {
+      return { ok: false, code: 'stale-run', error: `expected run ${run} does not match active run ${runOf(active)} of ticket ${ticketId}` }
+    }
+    const assignment = ticket.assignments.find(a => a.id === assignmentId && a.state === 'running')
+    if (assignment === undefined) {
+      return { ok: false, code: 'not-running', error: `assignment ${assignmentId} is not running on ticket ${ticketId}` }
+    }
+    // Host-verifiable formal delivery record bound to this exact (ticket, assignment, run) and followed PR.
+    const report = assignment.report
+    if (report === undefined || report.state !== 'ready') {
+      return { ok: false, code: 'unverified-delivery', error: `assignment ${assignmentId} has no persisted formal ready report; slot cannot be released` }
+    }
+    if (assignment.deliveredAt !== undefined && assignment.deliveredAt > report.at) {
+      return { ok: false, code: 'inputs-in-flight', error: 'newer inputs were delivered after the last ready report; slot cannot be released' }
+    }
+    const witness = this.executor.runDeliveryWitnessOf(run)
+    if (witness === undefined || witness.ticketId !== ticketId || witness.assignmentId !== assignmentId || witness.run !== run || witness.reportState !== 'ready') {
+      return { ok: false, code: 'unverified-delivery', error: `no host-persisted formal delivery witness matches run ${run} of assignment ${assignmentId}` }
+    }
+    // Verify task source / origin trigger binding against persisted store records.
+    const originTrigger = this.store.triggers.get(ticket.origin.triggerId)
+    if (originTrigger === undefined || witness.originTriggerId !== ticket.origin.triggerId || witness.originSource !== originTrigger.source) {
+      return { ok: false, code: 'unverified-delivery', error: `task origin ${ticket.origin.triggerId} does not match persisted delivery witness; slot cannot be released` }
+    }
+    const expectedThread = `${GITHUB_SOURCE}:${pull!.id}`
+    const followedPr = (ticket.follows ?? []).some(f => !f.closed && f.own === true && f.thread === expectedThread)
+    if (!followedPr || witness.pullId === undefined || witness.pullId !== pull!.id) {
+      return { ok: false, code: 'unverified-delivery', error: `PR ${pull!.id} is not bound to this ticket/run's persisted PR follow witness` }
+    }
+    const ticketRepo = this.executor.repoOfTicket(ticketId)
+    if (ticketRepo !== undefined && ticketRepo.toLowerCase() !== pull!.repo.toLowerCase()) {
+      return { ok: false, code: 'unverified-delivery', error: `PR repository ${pull!.repo} does not match ticket repository ${ticketRepo}` }
+    }
+    // Mandatory complete same-run commit coordinates in the persisted report witness — missing any field fails closed!
+    const missingWitness: string[] = []
+    if (witness.head === undefined || !SHA_RE.test(witness.head)) missingWitness.push('head')
+    if (witness.base === undefined || !SHA_RE.test(witness.base)) missingWitness.push('base')
+    if (witness.tree === undefined || !SHA_RE.test(witness.tree)) missingWitness.push('tree')
+    if (witness.verdict === undefined || witness.verdict === '') missingWitness.push('verdict')
+    if (missingWitness.length > 0) {
+      return { ok: false, code: 'unverified-delivery', missing: missingWitness, error: `host-persisted same-run delivery witness is incomplete (missing: ${missingWitness.join(', ')}); execution slot not released` }
+    }
+    if (
+      witness.head!.toLowerCase() !== head.toLowerCase()
+      || witness.base!.toLowerCase() !== base.toLowerCase()
+      || witness.tree!.toLowerCase() !== tree.toLowerCase()
+      || witness.verdict!.trim().toUpperCase() !== verdict.trim().toUpperCase()
+    ) {
+      return { ok: false, code: 'evidence-mismatch', error: 'submitted delivery evidence does not match host-persisted same-run delivery record' }
+    }
+    // #965 T08 Rule A: UNCONDITIONAL host-observed PR coordinates (full head, base, AND tree) MUST exist and match.
+    // Missing or mismatched host observation ALWAYS refuses and keeps the old binding.
+    const prObs = this.executor.hostPrObservationOf(ticketId, expectedThread)
+    if (prObs === undefined) {
+      return { ok: false, code: 'unverified-delivery', missing: ['head', 'base', 'tree'], error: 'no host-observed PR head/base/tree record exists for this ticket/PR; execution slot not released' }
+    }
+    const missingObs: string[] = []
+    if (!SHA_RE.test(prObs.head)) missingObs.push('head')
+    if (prObs.base === undefined || !SHA_RE.test(prObs.base)) missingObs.push('base')
+    if (prObs.tree === undefined || !SHA_RE.test(prObs.tree)) missingObs.push('tree')
+    if (missingObs.length > 0) {
+      return { ok: false, code: 'unverified-delivery', missing: missingObs, error: `host-observed PR record is incomplete (missing: ${missingObs.join(', ')}); execution slot not released` }
+    }
+    if (prObs.head.toLowerCase() !== head.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR head ${prObs.head} does not match submitted head ${head}` }
+    }
+    if (prObs.base!.toLowerCase() !== base.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR base ${prObs.base} does not match submitted base ${base}` }
+    }
+    if (prObs.tree!.toLowerCase() !== tree.toLowerCase()) {
+      return { ok: false, code: 'evidence-mismatch', error: `host-observed PR tree ${prObs.tree} does not match submitted tree ${tree}` }
+    }
+    // #965 T08 Rule A: UNCONDITIONAL host-verified formal review/merge result gate (NEVER trusted from member self-report).
+    // Distinguishes a host-verified FAIL verdict (valid formal delivery when verdict === 'FAIL') from missing/unverified results (refused).
+    const reviewRecord = this.reviews.list().find(rev => rev.ticketId === ticketId && rev.thread === expectedThread)
+    const normalizedVerdict = verdict.trim().toUpperCase()
+    let verifiedRoundKind: 'review' | 'merge' | undefined
+    let verifiedReviewTask: string | undefined
+    let verifiedMergeSha: string | undefined
+    if (reviewRecord !== undefined && reviewRecord.verdict?.checked === 'verified') {
+      if (reviewRecord.head.toLowerCase() !== head.toLowerCase()) {
+        return { ok: false, code: 'evidence-mismatch', error: `host-verified review head ${reviewRecord.head} does not match submitted head ${head}` }
+      }
+      if (this.executor.isReviewTaskConsumed(reviewRecord.task, run)) {
+        return { ok: false, code: 'result-already-consumed', error: `host review task ${reviewRecord.task} was already used by an earlier slot release` }
+      }
+      const hostVerdict = reviewRecord.verdict.pass ? 'PASS' : 'FAIL'
+      if (normalizedVerdict !== hostVerdict) {
+        return { ok: false, code: 'evidence-mismatch', error: `host-verified review verdict is ${hostVerdict}, which does not match submitted verdict ${verdict}` }
+      }
+      verifiedRoundKind = 'review'
+      verifiedReviewTask = reviewRecord.task
+    } else if (prObs.merged === true) {
+      if (normalizedVerdict !== 'MERGED') {
+        return { ok: false, code: 'evidence-mismatch', error: `host-observed PR merge requires verdict MERGED, got ${verdict}` }
+      }
+      verifiedRoundKind = 'merge'
+      verifiedMergeSha = prObs.mergeCommitSha
+    } else {
+      const detail = reviewRecord === undefined
+        ? 'no host-persisted formal review or merge record exists for this ticket/PR'
+        : reviewRecord.verdict === undefined
+          ? 'formal review request has no persisted verdict yet'
+          : `formal review verdict is ${reviewRecord.verdict.checked} (not host-verified)`
+      return { ok: false, code: 'unverified-result', missing: ['verdict'], error: `${detail}; execution slot not released` }
+    }
+    // #965 T08 Rule A: UNCONDITIONAL host-verified cleanup gate (NEVER trusted from member self-report).
+    const worktreeName = ticket.execution?.name ?? ticket.id
+    const workspace = this.executor.workspaceFor(active.member, ticketId)
+    let cleanupVerifiedAt: string | undefined
+    if (this.d.verifyCleanup !== undefined) {
+      const check = this.d.verifyCleanup({ ticketId, assignmentId, run, member: active.member, ...(workspace !== undefined ? { workspace } : {}), worktreeName })
+      if (!check?.verified) {
+        return { ok: false, code: 'cleanup-unverified', missing: ['cleanup'], error: `host cleanup verification failed (${check?.reason ?? 'worktree cleanup not confirmed'}); execution slot not released` }
+      }
+      cleanupVerifiedAt = check.checkedAt ?? this.now()
+    } else if (workspace !== undefined) {
+      const wsExists = existsSync(workspace)
+      const wtDirExists = existsSync(join(workspace, '.worktrees', worktreeName))
+      const gitWtMetaExists = existsSync(join(workspace, '.git', 'worktrees', worktreeName))
+      if (!wsExists || wtDirExists || gitWtMetaExists) {
+        return { ok: false, code: 'cleanup-unverified', missing: ['cleanup'], error: `host workspace cleanup check failed for ${worktreeName} (workspace=${String(wsExists)}, worktree=${String(wtDirExists)}, gitMeta=${String(gitWtMetaExists)}); execution slot not released` }
+      }
+      cleanupVerifiedAt = this.now()
+    } else {
+      return { ok: false, code: 'cleanup-unverified', missing: ['cleanup'], error: 'no host-verifiable workspace or cleanup record is available; execution slot not released' }
+    }
+    if (this.deliverables.hasPendingTicket(ticketId)) {
+      return { ok: false, code: 'delivery-unconfirmed', error: 'unconfirmed deliverable intent exists for this ticket; execution slot cannot be released yet' }
+    }
+    // Fail-closed quietness check: unknown turn state is NEVER treated as quiet.
+    const turn = this.turnOf(active.member)
+    if (turn === undefined) {
+      return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(active.member)} turn state is unknown; execution slot cannot be released` }
+    }
+    if (!turn.quiet) {
+      return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(active.member)} still has background jobs running; execution slot cannot be released` }
+    }
+    const result = this.executor.releaseDeliveredSlot({
+      operationId,
+      ticketId,
+      assignmentId,
+      run,
+      reason: clip(reason, 1_000),
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      at: this.now(),
+      evidence: {
+        pr: prRaw,
+        head,
+        base,
+        tree,
+        verdict: normalizedVerdict,
+        cleanup: true,
+        roundKind: verifiedRoundKind,
+        ...(verifiedReviewTask !== undefined ? { reviewTask: verifiedReviewTask } : {}),
+        ...(verifiedMergeSha !== undefined ? { mergeCommitSha: verifiedMergeSha } : {}),
+        ...(cleanupVerifiedAt !== undefined ? { cleanupVerifiedAt } : {}),
+      },
+    })
+    if (!result.ok) return result
+    return {
+      ok: true,
+      ticket_id: ticketId,
+      released: result.released,
+      idempotent: result.idempotent,
+      record: result.record,
+      slot: this.executor.slotStateOf(result.record.member),
+      queued: this.executor.queued(),
+    }
+  }
+
+  /**
+   * #965 T08 Rule B: idempotently align every committed supersede record (`committed-pending-reconcile`) with the ticket
+   * store before allowing scheduling to proceed. Returns `{ reconciled, pending }`.
+   */
+  reconcilePendingSupersedes(options: { readonly launchPending?: boolean } = {}): { readonly reconciled: number; readonly pending: number } {
+    let reconciled = 0
+    for (const rec of this.executor.pendingSupersedes()) {
+      if (rec.supersededBy === undefined) continue
+      const noticeId = `supersede-notice:${rec.operationId}`
+      const noticeText = `Superseded by ticket ${rec.supersededBy.ticketId} (${rec.supersededBy.sharedRef}) by ${rec.actor}: ${rec.reason}`
+      const stopReason = `superseded by ${rec.supersededBy.ticketId} (${rec.supersededBy.sharedRef}): ${rec.reason}`
+      try {
+        const oldTicket = this.store.tickets.get(rec.ticketId)
+        if (oldTicket !== undefined && oldTicket.ended === undefined) {
+          this.store.atomic(() => {
+            const live = this.store.tickets.get(rec.ticketId)
+            if (live === undefined || live.ended !== undefined) return
+            if (!live.inputs.some(i => i.id === noticeId)) {
+              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at: rec.at }, 'host'))
+              this.store.tickets.save(live)
+            }
+            this.engine.stopTicket(rec.ticketId, stopReason)
+          })
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        this.executor.recordSupersedeReconcileError(rec.operationId, msg)
+        this.d.logger.warn('superagent: supersede alignment for %s pending: %s', rec.operationId, msg)
+        continue
+      }
+      const done = this.executor.markSupersedeCompleted(rec.operationId, this.now())
+      if (!done.ok) {
+        this.d.logger.warn('superagent: supersede completion mark for %s failed: %s', rec.operationId, done.error)
+        continue
+      }
+      if (rec.supersededBy.member !== undefined) this.named.assigned(rec.supersededBy.ticketId)
+      reconciled += 1
+    }
+    const pending = this.executor.pendingSupersedes().length
+    if (options.launchPending !== false && pending === 0 && reconciled > 0) {
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+      }
+      this.executor.launch()
+    }
+    return { reconciled, pending }
+  }
+
+  /**
+   * #965 T08 Rule B: owner-authorized supersede with a single authoritative commit point (`executor.json` record written
+   * as `committed-pending-reconcile`) followed by idempotent forward alignment (`reconcilePendingSupersedes`). Pre-commit
+   * failures preserve original state; post-commit alignment blocks all scheduling until converged to `completed`.
+   */
+  supersedeTicket(input: {
+    readonly operationId: unknown
+    readonly oldTicketId: unknown
+    readonly oldRun: unknown
+    readonly newTicketId: unknown
+    readonly sharedRef: unknown
+    readonly reason: unknown
+    readonly actor: string
+    readonly approval?: unknown
+    readonly member?: unknown
+    readonly priority?: unknown
+  }): Record<string, unknown> {
+    const operationId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
+    if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent supersede' }
+    const oldTicketId = typeof input.oldTicketId === 'string' ? input.oldTicketId.trim() : ''
+    const newTicketId = typeof input.newTicketId === 'string' ? input.newTicketId.trim() : ''
+    if (oldTicketId === '' || newTicketId === '') return { ok: false, code: 'ticket', error: 'old_ticket_id and new_ticket_id are required' }
+    if (oldTicketId === newTicketId) return { ok: false, code: 'same-ticket', error: 'old_ticket_id and new_ticket_id must be distinct tickets' }
+    const oldRun = typeof input.oldRun === 'string' ? input.oldRun.trim() : ''
+    if (oldRun === '') return { ok: false, code: 'old-run-required', error: 'old_run is required to bind supersede to the exact execution generation' }
+    const sharedRef = typeof input.sharedRef === 'string' ? input.sharedRef.trim() : ''
+    if (sharedRef === '') return { ok: false, code: 'shared-ref', error: 'shared_ref (shared PR/issue/branch reference) is required' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable supersede' }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    let priority: TicketPriority | undefined
+    if (input.priority !== undefined) {
+      if (input.priority !== 'normal' && input.priority !== 'priority') {
+        return { ok: false, code: 'priority', error: 'priority must be "normal" or "priority"' }
+      }
+      priority = input.priority
+    }
+    const existing = this.executor.slotReleaseByOperation(operationId)
+    if (existing !== undefined) {
+      if (
+        existing.kind === 'supersede'
+        && existing.ticketId === oldTicketId
+        && existing.supersededBy?.ticketId === newTicketId
+        && existing.supersededBy?.sharedRef === sharedRef
+        && existing.run === oldRun
+      ) {
+        if (existing.status === 'committed-pending-reconcile') {
+          this.reconcilePendingSupersedes()
+        }
+        const refreshed = this.executor.slotReleaseByOperation(operationId) ?? existing
+        return {
+          ok: true,
+          idempotent: true,
+          committed: true,
+          status: refreshed.status,
+          reconciled: refreshed.status === 'completed',
+          superseded: false,
+          released_slot: false,
+          old_ticket_id: oldTicketId,
+          new_ticket_id: newTicketId,
+          record: refreshed,
+          slot: this.executor.slotStateOf(refreshed.member),
+        }
+      }
+      return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (this.executor.hasPendingReconcile()) {
+      return { ok: false, code: 'reconcile-blocked', error: 'an earlier committed supersede is still awaiting reconciliation; align it before starting another' }
+    }
+    const oldTicket = this.store.tickets.get(oldTicketId)
+    if (oldTicket === undefined || oldTicket.ended !== undefined) {
+      return { ok: false, code: 'old-ticket-not-open', error: `old ticket ${oldTicketId} is unknown or already ended` }
+    }
+    const newTicket = this.store.tickets.get(newTicketId)
+    if (newTicket === undefined || newTicket.ended !== undefined) {
+      return { ok: false, code: 'new-ticket-not-open', error: `new ticket ${newTicketId} is unknown or already ended` }
+    }
+    const newLatest = newTicket.assignments.at(-1)
+    const newBindings = this.executor.list().filter(b => b.ticketId === newTicketId)
+    if (newBindings.some(b => b.card === 'sending' || b.card === 'unknown')) {
+      return { ok: false, code: 'assignment-in-flight', error: 'new ticket assignment card is already in flight' }
+    }
+    if (newLatest === undefined || newLatest.state !== 'pending' || newBindings.length > 0) {
+      return { ok: false, code: 'new-ticket-not-queued', error: 'replacement ticket must be waiting (pre-dispatch queued) before supersede' }
+    }
+    if (this.deliverables.hasPendingTicket(oldTicketId)) {
+      return { ok: false, code: 'delivery-unconfirmed', error: 'old ticket has an unconfirmed deliverable intent; reconcile before superseding' }
+    }
+    const activeOld = this.executor.list().find(b => b.ticketId === oldTicketId && this.executor.bindingOf(b.member) === b)
+    if (activeOld !== undefined) {
+      const turn = this.turnOf(activeOld.member)
+      if (turn === undefined) {
+        return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(activeOld.member)} turn state is unknown on old ticket ${oldTicketId}` }
+      }
+      if (!turn.quiet) {
+        return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(activeOld.member)} still has background jobs running on old ticket ${oldTicketId}` }
+      }
+    }
+    let member: string | undefined
+    const newRepo = this.executor.repoOfTicket(newTicketId)
+    const newExcluded = this.credentialExcluded(newTicketId)
+    if (input.member !== undefined) {
+      if (typeof input.member !== 'string' || input.member.trim() === '') {
+        return { ok: false, code: 'member', error: 'member must be a non-empty qualified seat identifier/name' }
+      }
+      const resolved = this.resolveMember(input.member)
+      if (resolved === undefined) return { ok: false, code: 'member', error: `no such qualified member: ${input.member}. ${this.memberListLine()}` }
+      if (newExcluded.includes(resolved)) {
+        return { ok: false, code: 'excluded', error: `${this.displayName(resolved)} is excluded from replacement ticket ${newTicketId}` }
+      }
+      if (newRepo !== undefined && this.settingsValue.repos[resolved] !== newRepo) {
+        return { ok: false, code: 'member-repo-mismatch', error: `${this.displayName(resolved)} is not qualified for repository ${newRepo}` }
+      }
+      member = resolved
+    } else {
+      const existingNamed = this.executor.memberOfTicket(newTicketId)
+      if (existingNamed?.named === true) {
+        if (!this.settings.members.includes(existingNamed.member) || newExcluded.includes(existingNamed.member) || (newRepo !== undefined && this.settingsValue.repos[existingNamed.member] !== newRepo)) {
+          return { ok: false, code: 'no-qualified-seat', error: `named seat ${this.displayName(existingNamed.member)} is not qualified for replacement ticket ${newTicketId}` }
+        }
+      } else {
+        const eligible = this.settings.members.filter(m => !newExcluded.includes(m) && (newRepo === undefined || this.settingsValue.repos[m] === newRepo))
+        if (eligible.length === 0) {
+          return { ok: false, code: 'no-qualified-seat', error: `no qualified seat is available in the team for replacement ticket ${newTicketId}` }
+        }
+      }
+    }
+    const clippedReason = clip(reason, 1_000)
+    const applied = this.executor.applySupersede({
+      operationId,
+      oldTicketId,
+      oldRun,
+      newTicketId,
+      sharedRef: clip(sharedRef, 300),
+      reason: clippedReason,
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      ...(member !== undefined ? { member } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      at: this.now(),
+    })
+    if (!applied.ok) return applied
+    // Forward idempotent alignment: until status reaches 'completed', scheduling stays strictly blocked.
+    this.reconcilePendingSupersedes()
+    const finalRecord = this.executor.slotReleaseByOperation(operationId) ?? applied.record
+    const aligned = finalRecord.status === 'completed'
+    if (aligned) {
+      if (member !== undefined) this.named.assigned(newTicketId)
+      this.executor.launch()
+    }
+    return {
+      ok: true,
+      committed: true,
+      status: finalRecord.status,
+      reconciled: aligned,
+      ...(aligned ? {} : { retry_reconcile: true }),
+      superseded: true,
+      idempotent: false,
+      released_slot: applied.releasedSlot,
+      old_ticket_id: oldTicketId,
+      new_ticket_id: newTicketId,
+      record: finalRecord,
+      ...(applied.audit !== undefined ? { audit: applied.audit } : {}),
+      slot: this.executor.slotStateOf(finalRecord.member),
+      queue: this.queueOf(newTicketId) ?? null,
+      queue_ahead: this.executor.queueAhead(newTicketId) ?? null,
+    }
+  }
+
   /** What a rule set holds now, in the shape a proposal for it takes. */
   private rulePatch(scope: RuleScope, value: unknown): Record<string, unknown> {
     if (scope === 'team') return { rules: value }
@@ -1412,7 +2163,7 @@ export class SuperagentHost {
     }
     if (useStructured) this.d.consentGate!.complete(consentKind, proposal.id)
     const after = policyVersion(parsed.settings)
-    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
+    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.open()))
     this.pass()
     return { ok: true, scope, revision: this.ruleChanges.revision(scope) }
   }
@@ -1430,8 +2181,8 @@ export class SuperagentHost {
   /** What an observer or a member filed that is still undecided or on an open ticket. */
   private proposerOpen(actor: string): Trigger[] {
     const ids = new Set<string>()
-    for (const thread of this.store.threads.list()) for (const id of [...thread.pending, ...(thread.evaluating?.triggerIds ?? [])]) ids.add(id)
-    for (const ticket of this.store.tickets.list()) if (ticket.ended === undefined && ticket.mandate?.actor.id === actor) for (const id of ticket.origin?.triggerIds ?? []) ids.add(id)
+    for (const thread of this.store.threads.active()) for (const id of [...thread.pending, ...(thread.evaluating?.triggerIds ?? [])]) ids.add(id)
+    for (const ticket of this.store.tickets.where(t => t.ended === undefined && t.mandate?.actor.id === actor)) for (const id of ticket.origin?.triggerIds ?? []) ids.add(id)
     return [...ids].flatMap(id => { const t = this.store.triggers.get(id); return t !== undefined && t.actor.source === 'workbench' && t.actor.id === actor ? [t] : [] })
   }
 
@@ -1515,7 +2266,29 @@ export class SuperagentHost {
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
     return this.store.atomic(() => {
-      const known = new Set((this.store.tickets.get(ticketId)?.inputs ?? []).map(input => input.id))
+      const current = this.store.tickets.get(ticketId)
+      // #929 gap 1b: an owner recovery note on a blocked/failed ticket with no open question must lift
+      // `waitsForPerson` and reach the parked holder as a new delivery. Upstream `engine.note()` writes an
+      // automatic `kind: 'note'` input that `Tickets.addInput` holds back while `waitsForPerson(ticket)` is true;
+      // attaching a human workbench trigger delivers directly to the ticket (bypassing the router) and lifts the wait.
+      if (author === 'owner' && current !== undefined && !current.ended && waitsForPerson(current)) {
+        const trigger = this.workbenchTrigger(text)
+        this.engine.receive(trigger)
+        this.engine.attach(ticketId, trigger.id)
+        const updated = this.store.tickets.get(ticketId)!
+        const reportAt = updated.assignments.at(-1)?.report?.at
+        if (reportAt !== undefined) {
+          const attached = updated.inputs.findLast(input => input.kind === 'trigger' && input.triggerId === trigger.id)
+          if (attached !== undefined && attached.at <= reportAt) {
+            const afterReport = new Date(Date.parse(reportAt) + 1).toISOString()
+            const inputs = updated.inputs.map(input => input.id === attached.id ? { ...attached, at: afterReport } : input)
+            this.store.tickets.save({ ...updated, inputs, updatedAt: updated.updatedAt > afterReport ? updated.updatedAt : afterReport })
+            return this.store.tickets.get(ticketId)!
+          }
+        }
+        return updated
+      }
+      const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
       if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
       return ticket
@@ -2760,13 +3533,22 @@ export class SuperagentHost {
       // R7b: while the observer holds the question it has not reached the person.
       if (this.questionGate.held(ticket.id)) return []
       const id = ticketCardId(ticket.id, ticket.attention.question)
-      const card = this.decisions.get(id)
-      if (card?.decided !== undefined || card?.ownerDecisionAttempt !== undefined) return []
+      const stored = this.decisions.get(id)
+      if (stored?.ownerDecisionAttempt !== undefined) return []
+      const openCard = this.openTicketCard(ticket)
+      // #1013: only suppress the ticket's open question when the stored decision actually matches THIS attention version;
+      // a stale earlier decision or mismatched questionVersion falls back to a ticket-derived card so the owner is never stranded.
+      if (openCard === undefined && stored?.decided !== undefined
+        && stored.observerBinding?.target.kind === 'ticket-answer'
+        && stored.observerBinding.target.ticketId === ticket.id
+        && stored.observerBinding.target.questionVersion === ticket.attention.id) {
+        return []
+      }
       // The person's clock (workbench-market 15) starts when the question reached them, not when the member asked.
       const reached = this.questionGate.reachedAt(ticket.id)
       const since = reached !== undefined ? { at: new Date(reached).toISOString() } : {}
-      // A question asked before cards, or by an older member: it has no recommendation, so it is the strictest kind.
-      return [{ ...(card ?? { id, question: ticket.attention.question, source: 'ticket' as const, by: '', ticketId: ticket.id, at: ticket.updatedAt, level: 'P1' as const, options: [], recommended: '' }), ...since, title: ticket.title }]
+      // A question asked before cards, or whose stored card is missing/stale: it has no recommendation, so it is the strictest kind.
+      return [{ ...(openCard ?? { id, question: ticket.attention.question, source: 'ticket' as const, by: '', ticketId: ticket.id, at: ticket.updatedAt, level: 'P1' as const, options: [], recommended: '' }), ...since, title: ticket.title }]
     })
     // Owner 2026-11-23: credential cards the host closed on a timeout stay a day, so the owner sees them and may decide again.
     const autoAcked = this.decisions.autoAcked(Date.parse(this.now()) - AUTO_ACK_SHOWN_MS)
@@ -3023,8 +3805,8 @@ export class SuperagentHost {
   /** #1019: flush any pending workbench replies queued for one newly loaded local session. */
   private flushWorkbenchRepliesFor(session: string): void {
     if (this.store.loadError !== undefined || this.settingsValue.paused) return
-    for (const row of this.store.messages.list()) {
-      if (row.status !== 'pending' || row.message.channel.source !== 'workbench' || this.sending.has(row.message.id)) continue
+    for (const row of this.store.messages.where(r => r.status === 'pending' && r.message.channel.source === 'workbench')) {
+      if (this.sending.has(row.message.id)) continue
       if (this.workbenchProposerOf(row.message)?.target === session) this.deliverWorkbenchProposerReply(row)
     }
   }
@@ -3126,15 +3908,57 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, deliverable, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
-    const binding = ticketId === undefined ? this.executor.bindingOf(member) : this.executor.bindingFor(member, ticketId)
-    if (binding === undefined) return ticketId === undefined ? { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' } : this.notYours(member, ticketId)
+    if (deliveryEvidence !== undefined) {
+      const SHA_RE = /^[0-9a-f]{7,40}$/i
+      if (report.state !== 'ready') return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence is only accepted with state=ready' }
+      if (typeof deliveryEvidence.head !== 'string' || !SHA_RE.test(deliveryEvidence.head.trim())
+        || typeof deliveryEvidence.base !== 'string' || deliveryEvidence.base.trim() === ''
+        || typeof deliveryEvidence.tree !== 'string' || !SHA_RE.test(deliveryEvidence.tree.trim())
+        || typeof deliveryEvidence.verdict !== 'string' || deliveryEvidence.verdict.trim() === '') {
+        return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence requires valid head SHA, base, tree SHA, and verdict' }
+      }
+    }
+    let binding
+    if (run !== undefined) {
+      const checked = this.executor.checkRun(member, ticketId, run)
+      if (!checked.ok) {
+        return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
+      }
+      binding = checked.binding
+    } else if (ticketId !== undefined) {
+      binding = this.executor.bindingFor(member, ticketId)
+      if (binding === undefined) return this.notYours(member, ticketId)
+      if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+        return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
+      }
+    } else {
+      const active = this.executor.bindingOf(member)
+      if (active !== undefined) {
+        if (this.executor.isRunConsumed(runOf(active)) !== undefined || this.executor.requiresRunAttribution(member, active.ticketId)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: active.ticketId, stage: undefined }
+        }
+        binding = active
+      } else if (this.executor.requiresRunAttribution(member)) {
+        // #965 T08: once run attribution is required for this member, unattributed reports must reconcile-only
+        // instead of falling back to soleParkedOf().
+        return { ok: true, stale: true, reconciled: true, ticketId: '', stage: undefined }
+      } else {
+        // #1051: no run context and attribution not required — allow sole parked fallback after restart.
+        binding = this.executor.soleParkedOf(member)
+        if (binding === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
+        if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
+        }
+      }
+    }
     const current = this.store.tickets.get(binding.ticketId)
     if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
       return { ok: false, code: 'agent-cannot-end', error: 'an agent\'s message cannot end this ticket: only a person (or the owner\'s stop) can. Keep working within the scope, or report blocked with a question for the person.' }
     }
+    const parsedPull = pullRequest !== undefined ? parsePullRequest(pullRequest) : undefined
     if (pullRequest !== undefined) {
       const refused = this.followPullRequest(binding.ticketId, pullRequest)
       if (refused !== undefined) return refused
@@ -3160,6 +3984,30 @@ export class SuperagentHost {
     } catch (error) {
       if (intent !== undefined) { try { this.deliverables.discard(intent) } catch { /* unmatched intent is never a row */ } }
       return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
+    }
+    if (report.state === 'ready' || parsedPull !== undefined || deliveryEvidence !== undefined) {
+      const assigned = ticket.assignments.find(a => a.id === binding.assignmentId)
+      const ghPrefix = `${GITHUB_SOURCE}:`
+      const ownedFollow = (ticket.follows ?? []).find(f => !f.closed && f.own === true && f.thread.startsWith(ghPrefix))
+      const activePullId = parsedPull?.id ?? (ownedFollow !== undefined ? ownedFollow.thread.slice(ghPrefix.length) : undefined)
+      const originTrigger = this.store.triggers.get(ticket.origin.triggerId)
+      this.executor.recordRunDeliveryWitness({
+        ticketId: binding.ticketId,
+        assignmentId: binding.assignmentId,
+        run: runOf(binding),
+        member,
+        reportAt: assigned?.report?.at ?? this.now(),
+        reportState: report.state,
+        summary: report.summary,
+        originTriggerId: ticket.origin.triggerId,
+        originSource: originTrigger?.source ?? ticket.mandate.actor.source,
+        mandateActor: `${ticket.mandate.actor.source}:${ticket.mandate.actor.id}`,
+        ...(activePullId !== undefined ? { pullId: activePullId } : {}),
+        ...(typeof deliveryEvidence?.head === 'string' && deliveryEvidence.head.trim() !== '' ? { head: deliveryEvidence.head.trim() } : {}),
+        ...(typeof deliveryEvidence?.base === 'string' && deliveryEvidence.base.trim() !== '' ? { base: deliveryEvidence.base.trim() } : {}),
+        ...(typeof deliveryEvidence?.tree === 'string' && deliveryEvidence.tree.trim() !== '' ? { tree: deliveryEvidence.tree.trim() } : {}),
+        ...(typeof deliveryEvidence?.verdict === 'string' && deliveryEvidence.verdict.trim() !== '' ? { verdict: deliveryEvidence.verdict.trim() } : {}),
+      })
     }
     let delivery: DeliverableRow | undefined, deliveryUnconfirmed = false, deliveryPending = false
     if (intent !== undefined) {
@@ -3241,7 +4089,7 @@ export class SuperagentHost {
     }
     // Workbench result messages commit as sent in this store. An exact integration witness
     // may exclude its own reply, but not another reply or an unattributed A2A settlement.
-    return this.store.messages.list().some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent' && r.message.id !== ownReplyId)
+    return this.store.messages.some(r => r.message.ticketId === parent.id && r.message.kind === 'reply' && r.status === 'sent' && r.message.id !== ownReplyId)
   }
   private acceptedDeliveryGroup(root: string): PendingDelivery[] | undefined {
     const group = this.deliverables.pendingFor(root)
@@ -3526,29 +4374,30 @@ export class SuperagentHost {
   private receiptEndedWorkbenchRequests(): boolean {
     const now = Date.parse(this.now())
     if (!Number.isFinite(now)) return false
-    const messages = this.store.messages.list()
     let queued = false
-    for (const ticket of this.store.tickets.list()) {
-      if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) continue
+    const recentEnded = this.store.tickets.where((ticket) => {
+      if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) return false
+      const endedMs = Date.parse(ticket.ended.at)
+      return Number.isFinite(endedMs) && (now - endedMs) <= END_RECEIPT_HORIZON_MS
+    })
+    for (const ticket of recentEnded) {
       const trigger = this.store.triggers.get(ticket.origin.triggerId)
       if (trigger?.source !== 'workbench' || trigger.channel === undefined) continue
       if (this.workbenchProposerOfTrigger(trigger) === undefined) continue
-      const endedMs = Date.parse(ticket.ended.at)
-      if (!Number.isFinite(endedMs)) continue
+      const endedMs = Date.parse(ticket.ended!.at)
       const since = now - endedMs
-      if (since > END_RECEIPT_HORIZON_MS) continue
-      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      const grace = ticket.ended!.outcome === 'stopped' || ticket.ended!.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
       if (since < grace) continue
       const id = `wb-end:${ticket.id}`
       if (this.store.messages.get(id) !== undefined) continue
       const readyAt = [...ticket.assignments].reverse().find(a => a.report?.state === 'ready')?.report?.at
-      const sinceReply = readyAt !== undefined && readyAt < ticket.ended.at ? readyAt : ticket.ended.at
-      const replied = messages.some(row => row.message.ticketId === ticket.id && row.message.channel.source === 'workbench' && row.status !== 'dropped'
+      const sinceReply = readyAt !== undefined && readyAt < ticket.ended!.at ? readyAt : ticket.ended!.at
+      const replied = this.store.messages.some(row => row.message.ticketId === ticket.id && row.message.channel.source === 'workbench' && row.status !== 'dropped'
         && (row.message.kind === 'notice' || (row.message.kind === 'reply' && row.queuedAt >= sinceReply)))
       if (replied) continue
       const summary = [...ticket.assignments].reverse().find(a => a.report !== undefined)?.report?.summary
       const split = this.splitView(ticket.id)
-      const ended = split?.outcome ?? ticket.ended.outcome
+      const ended = split?.outcome ?? ticket.ended!.outcome
       const text = clip(`工单「${ticket.title}」已结束（${ended}）${summary !== undefined ? `：${summary}` : '。'} Ticket «${ticket.title}» ended (${ended}).`, split !== undefined ? 3_500 : 1_000)
       this.store.atomic(() => {
         if (this.store.messages.get(id) !== undefined) return
@@ -3561,8 +4410,8 @@ export class SuperagentHost {
 
   /** Send pending Channel messages (workbench proposer replies, a2a, github); failed sends stay pending for retry. */
   private flushOutbox(): void {
-    for (const row of this.store.messages.list()) {
-      if (row.status !== 'pending' || this.sending.has(row.message.id)) continue
+    for (const row of this.store.messages.pending()) {
+      if (this.sending.has(row.message.id)) continue
       if (row.message.channel.source === 'workbench') {
         if (!this.settingsValue.paused) this.deliverWorkbenchProposerReply(row)
         continue
@@ -3706,10 +4555,14 @@ export class SuperagentHost {
       if (ticket.ended !== undefined || ticket.attention === undefined) return false
       const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
       const decision = card?.decided, target = card?.observerBinding?.target
-      return decision?.triggerId !== undefined && decision.by === undefined && target?.kind === 'ticket-answer'
-        && target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
-        && this.store.triggers.get(decision.triggerId)?.human === true
-        && ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)
+      if (decision?.triggerId === undefined || decision.by !== undefined) return false
+      if (this.store.triggers.get(decision.triggerId)?.human !== true) return false
+      if (!ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) return false
+      if (target?.kind === 'ticket-answer') return target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
+      // #1013: legacy pre-#1018 decided ticket cards carry no observerBinding; consume the lingering attention only when
+      // the owner's decided trigger landed at or after the latest report that raised this question.
+      const latestReportAt = ticket.assignments.findLast(a => a.report !== undefined)?.report?.at
+      return target === undefined && (latestReportAt === undefined || Date.parse(decision.at) >= Date.parse(latestReportAt))
     }
     // atomic() persists the whole state even without writes: keep idle passes outside it.
     const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
@@ -3772,7 +4625,7 @@ export class SuperagentHost {
     if (router === undefined || this.settingsValue.paused || !this.yglReady()) return
     for (const [evalId, entry] of this.candidates) {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
-      const open = this.store.tickets.list().filter(t => !t.ended)
+      const open = this.store.tickets.open()
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
       if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
       entry.delivered = true
@@ -3793,7 +4646,7 @@ export class SuperagentHost {
     this.noteRefusal('superagent-wrong-id', { target: given })
     const open = kind === 'trigger'
       ? [...new Set([...this.candidates.values()].flatMap(entry => entry.candidate.triggers.map(t => t.id)))]
-      : this.store.tickets.list().filter(t => !t.ended).map(t => t.id)
+      : this.store.tickets.open().map(t => t.id)
     const lead = `No ${kind} has the id ${given}, and nothing was changed.`
     if (open.length === 0) return `${lead} Nothing is open for you now.`
     const distance = (id: string): number => id.length !== given.length ? Number.MAX_SAFE_INTEGER : [...id].filter((c, n) => c !== given[n]).length
@@ -4004,7 +4857,7 @@ export class SuperagentHost {
     if (auto === undefined || auto.deliveredAt !== undefined) return
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
     let delivered = false
-    try { delivered = this.d.deliverToSession(card.by, text) } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }
+    try { const out = this.d.deliverToSession(card.by, text); delivered = typeof out === 'boolean' ? out : out.ok } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }
     if (delivered) this.decisions.autoApproveDelivered(card.id, this.now())
   }
 
@@ -4114,7 +4967,7 @@ export class SuperagentHost {
     this.poolChanged()
     const after = policyVersion(parsed.settings)
     // Open tickets hear what the change means to them (upstream PolicyEffect): their rule, proactive work, their requester.
-    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.list().filter(t => !t.ended)))
+    if (before !== after) this.engine.policyChanged(before, after, policyEffects(previous, this.settings, this.store.tickets.open()))
     // A new router receives whatever the old one had not decided yet.
     if (routerChanged) for (const entry of this.candidates.values()) entry.delivered = false
     this.d.logger.info('superagent: team settings saved (policy %s)', after)
@@ -4159,15 +5012,23 @@ export class SuperagentHost {
     }
     const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
     if (card?.ownerDecisionAttempt !== undefined) return this.staleDecision(card.id)
-    const target = card?.observerBinding?.target
-    const open = card?.source === 'ticket' && card.ticketId === ticket.id && card.decided === undefined
-      && (target?.kind !== 'ticket-answer' || target.ticketId === ticket.id && target.questionVersion === ticket.attention.id) ? card : undefined
+    const open = this.openTicketCard(ticket)
     if (option !== undefined && option !== '') {
       if (open === undefined) return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
       return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body), card: open.id }
     }
-    // #888 D3: a question with an option that needs input is answered on the decision page, not in plain text here.
-    if (open !== undefined && needsInput(open)) return { ok: false, code: 'needs-input', card: open.id, options: open.options, error: `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答` }
+    // #888 D3 / #1013: a question with an option that needs input is answered with --option (while observer-held it is not
+    // in `user decisions`, so point directly to `user answer <ticket> --option` rather than a `user decide` that would fail).
+    if (open !== undefined && needsInput(open)) {
+      const held = this.questionGate.held(ticket.id)
+      return {
+        ok: false, code: 'needs-input', card: open.id, options: open.options,
+        ...(held ? { observerHeld: true } : {}),
+        error: held
+          ? `这个问题正由观察者暂留且有需要填写的选项：直接用 user answer ${ticket.id} --option <选项文字|o2|2> <说明> 作答（暂留期间尚未出现在 user decisions）`
+          : `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> --note <说明>（或 user answer … --option）作答，也可到决策页作答`,
+      }
+    }
     return open === undefined ? this.attachAnswer(ticketId, body, ticket.attention.id) : this.decideCard(open.id, open, 'choose', undefined, body)
   }
 
@@ -4336,20 +5197,8 @@ export class SuperagentHost {
       let rows: ReadonlyArray<{ kind: string; conclusion: string | null; deadline: string | null; at: string }> | undefined
       try { rows = this.d.selfChecksOf(member) } catch { continue }
       if (rows === undefined) return out
-      const ref = { session: member, ticketId: ticket.id, title: ticket.title }
-      const current = rows.filter(row => Date.parse(row.at) >= since)
-      if (current.length === 0) {
-        const minutes = Math.floor((now - since) / 60_000)
-        if (minutes >= QUIET_MINUTES) out.push({ code: 'session-no-selfcheck', ...ref, minutes })
-        continue
-      }
-      const last = current.filter(row => row.kind === 'orphan' || row.kind === 'concluded').at(-1)
-      if (last === undefined) continue
-      if (last.kind === 'orphan' || last.conclusion === 'orphan') { out.push({ code: 'session-orphan-stop', ...ref }); continue }
-      if (last.conclusion === 'waiting' && last.deadline !== null) {
-        const due = Date.parse(last.deadline)
-        if (Number.isFinite(due) && now > due) out.push({ code: 'session-wait-overdue', ...ref, minutes: Math.floor((now - due) / 60_000), detail: last.deadline })
-      }
+      const problem = selfCheckIdle(rows, since, now, QUIET_MINUTES)
+      if (problem !== undefined) out.push({ ...problem, session: member, ticketId: ticket.id, title: ticket.title })
     }
     return out
   }
@@ -4416,14 +5265,14 @@ export class SuperagentHost {
       ...(this.prs.problem !== undefined ? { pullRequestProblem: this.prs.problem } : {}),
       ...(this.issues.problem !== undefined ? { githubIssuesProblem: this.issues.problem } : {}),
       // #918: metadata only; neither the reply body nor command errors belong in this retry view.
-      replyRetries: this.store.messages.list().filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
+      replyRetries: messages.filter(row => row.status === 'pending' && row.message.channel.source === 'a2a' && row.retry !== undefined)
         .map(row => ({ id: row.message.id, task: row.message.channel.address.task, retry: row.retry, valid: validReplyRetry(row.retry!) })),
       deliverables: this.deliverableRows(),
       deliverablesReady: this.deliverables.ready,
       deliverableConflicts: [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))],
       reviews: this.reviews.list(),
       outbound: this.outbound.list(),
-      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
+      executor: { canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) },
       ...(this.settingsValue.serves !== undefined ? { serves: this.settingsValue.serves } : {}),
       ...(this.store.loadError !== undefined ? { error: this.store.loadError } : {}),
       threads: this.store.threads.list().map(thread => ({
@@ -4437,7 +5286,7 @@ export class SuperagentHost {
         replies: thread.ref.source === 'workbench' ? repliesOf(thread.ref.id) : [],
       })),
       // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
-      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket.id, ticket.attention.question) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
+      tickets: this.store.tickets.list().map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) })),
     }
   }
 

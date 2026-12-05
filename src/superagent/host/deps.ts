@@ -86,8 +86,10 @@ export interface SuperagentHostDeps {
   /** Whether another team on this instance holds a canvas: one canvas is one team. */
   readonly canvasTaken?: (canvas: string, self: SuperagentHost) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
-  /** Put text into a live local session as a follow-up; false when the session is not live here. */
-  readonly deliverToSession: (sessionId: string, text: string) => boolean
+  /** Put text into a live local session as a follow-up; false when the session is not live here. Returning `{ ok, messageId }` binds the host-issued message id to the run at claim time (#965 T08). */
+  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }) => boolean | { readonly ok: boolean; readonly messageId?: string }
+  /** #965 T08 Rule A: optional host-side cleanup verifier (overrides default local worktree inspection; fail-closed when false or absent with no captured local workspace). */
+  readonly verifyCleanup?: (input: { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly member: string; readonly workspace?: string; readonly worktreeName: string }) => { readonly verified: boolean; readonly reason?: string; readonly checkedAt?: string }
   readonly peerTeamAddress?: (canvas: string) => string
   readonly peerHostMatches?: (url: string, key: string) => Promise<boolean>
   readonly peerSharedFiles?: (sender: string, recipient: string) => boolean
