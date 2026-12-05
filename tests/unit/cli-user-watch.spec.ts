@@ -22,7 +22,10 @@ async function fixture(answer: (count: number, req: import('node:http').Incoming
   const server = createServer((req, res) => { requests.push({ method: req.method, url: req.url, delegate: req.headers['x-dsh-owner-delegate'] }); answer(++count, req, res) })
   server.listen(0, '127.0.0.1'); await once(server, 'listening')
   const base = 'http://127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port
-  const home = mkdtempSync(join(new URL('../../tmp/', import.meta.url).pathname, 'cli-watch-'))
+  // tmp/ is git-ignored, so a fresh checkout does not have it yet: make it before taking a directory from it.
+  const scratchRoot = new URL('../../tmp/', import.meta.url).pathname
+  mkdirSync(scratchRoot, { recursive: true })
+  const home = mkdtempSync(join(scratchRoot, 'cli-watch-'))
   mkdirSync(home, { recursive: true })
   writeFileSync(join(home, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: TOKEN } } }), { mode: 0o600 })
   const original = readFileSync(join(home, 'owner-delegates.json'), 'utf8')
