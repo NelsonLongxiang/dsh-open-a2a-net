@@ -12,6 +12,7 @@
  */
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, readFileSync } from 'node:fs'
+import { listAuditArchives, rotateAuditIfNeeded, type AuditLimits } from './audit-rotation.ts'
 import type { IncomingMessage } from 'node:http'
 import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { validOwnerScope, type OwnerAction } from './owner-delegate-scope.ts'
@@ -49,34 +50,41 @@ export interface OwnerDelegateAuditEntry {
 
 /**
  * Read recent owner-delegate audit lines, optionally filtered to one delegate (#951 S3, #990 bounded tail).
- * Walks backwards from EOF in bounded chunks instead of loading the entire audit file into V8 heap.
+ * Walks backwards from EOF in bounded chunks instead of loading the entire audit file into V8 heap,
+ * segment by segment: the live file first, then its archive segments newest first (#1092 follow-up),
+ * so a rotated history stays readable without ever loading a whole segment into heap.
  * Returns newest entries first; absent files or malformed lines fail safe as skipped/empty.
  */
 export function readOwnerDelegateAudit(
   auditPath: string,
-  options: { readonly delegateId?: string; readonly limit?: number; readonly maxScanBytes?: number } = {},
+  options: { readonly delegateId?: string; readonly limit?: number; readonly maxScanBytes?: number; readonly maxSegments?: number } = {},
 ): OwnerDelegateAuditEntry[] {
   const rawLimit = options.limit ?? OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
   const limit = Number.isInteger(rawLimit) ? Math.min(OWNER_DELEGATE_AUDIT_LIMIT_MAX, Math.max(1, rawLimit)) : OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
   const filterId = typeof options.delegateId === 'string' && options.delegateId.trim() !== '' ? options.delegateId.trim() : undefined
   const matched: OwnerDelegateAuditEntry[] = []
-  forEachJsonlTailLine(
-    auditPath,
-    (raw) => {
-      let parsed: unknown
-      try { parsed = JSON.parse(raw) } catch { return true }
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return true
-      const row = parsed as Record<string, unknown>
-      if (typeof row.at !== 'string' || (row.id !== null && typeof row.id !== 'string') || typeof row.name !== 'string' || typeof row.method !== 'string' || typeof row.path !== 'string') return true
-      if (filterId !== undefined) {
-        const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
-        if (!hit) return true
-      }
-      matched.push(row as OwnerDelegateAuditEntry)
-      return matched.length < limit
-    },
-    options.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : undefined,
-  )
+  const segments = [auditPath, ...listAuditArchives(auditPath)].slice(0, Math.max(1, options.maxSegments ?? 12))
+  const scan = options.maxScanBytes !== undefined ? { maxScanBytes: options.maxScanBytes } : undefined
+  for (const segment of segments) {
+    if (matched.length >= limit) break
+    forEachJsonlTailLine(
+      segment,
+      (raw) => {
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) } catch { return true }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+        const row = parsed as Record<string, unknown>
+        if (typeof row.at !== 'string' || (row.id !== null && typeof row.id !== 'string') || typeof row.name !== 'string' || typeof row.method !== 'string' || typeof row.path !== 'string') return true
+        if (filterId !== undefined) {
+          const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
+          if (!hit) return true
+        }
+        matched.push(row as OwnerDelegateAuditEntry)
+        return matched.length < limit
+      },
+      scan,
+    )
+  }
   return matched
 }
 
@@ -121,11 +129,13 @@ export class OwnerDelegates {
    * @param storePath - `<dsh-home>/a2a/owner-delegates.json`.
    * @param auditPath - `<dsh-home>/a2a/owner-delegates-audit.jsonl`.
    * @param now - the clock.
+   * @param limits - audit retention thresholds (default: 50 MiB or 30 days, whichever comes first).
    */
   constructor(
     private readonly storePath: string,
     private readonly auditPath: string,
     private readonly now: () => Date = () => new Date(),
+    private readonly limits: AuditLimits = {},
   ) {}
 
   /**
@@ -173,6 +183,10 @@ export class OwnerDelegates {
     // Extra fields (#951: action, target, sizes, digest) follow the fixed ones and can never replace them; no extra = the old line byte for byte.
     const more = Object.fromEntries(Object.entries(extra ?? {}).filter(([key]) => !['at', 'id', 'name', 'method', 'path'].includes(key)))
     try {
+      // Retention (#1092 follow-up): roll a full or stale live file aside before appending, so the
+      // segment that crossed the threshold is archived rather than grown further. A rotation that
+      // cannot happen leaves this write unaffected; a write that fails still reports false.
+      rotateAuditIfNeeded(this.auditPath, this.now(), this.limits)
       appendFileSync(this.auditPath, `${JSON.stringify({ at: this.now().toISOString(), id: who.id, name: who.name, method: request.method ?? '', path, ...more })}\n`, { encoding: 'utf8', mode: 0o600 })
       return true
     } catch { return false }
