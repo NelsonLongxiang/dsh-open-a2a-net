@@ -101,6 +101,21 @@ describe('the audit writer rolls by itself and history stays readable (#1092 fol
     expect(readOwnerDelegateAudit(audit, { limit: 200 })).toHaveLength(30)
   })
 
+  it('returns the newest rows first across segments: limit N is exactly the latest N, strictly newest to oldest', () => {
+    // A clock that moves on every write, so the rows differ in time and the order is checkable (a fixed clock proves nothing).
+    let t = NOW.getTime()
+    const b = new OwnerDelegates(join(dir, 'owner-delegates.json'), audit, () => new Date(t), { maxBytes: 200 })
+    for (let i = 0; i < 30; i += 1) { t += 1000; b.audit({ id: 'id-5', name: 'n' + String(i) }, { method: 'GET', url: '/x' }) }
+    expect(archives().length).toBeGreaterThanOrEqual(3)
+    const names = (limit: number) => readOwnerDelegateAudit(audit, { limit }).map(row => row.name)
+    const newest = Array.from({ length: 30 }, (_, i) => 'n' + String(29 - i))
+    expect(names(5)).toEqual(newest.slice(0, 5))
+    expect(names(12)).toEqual(newest.slice(0, 12)) // reaches back over a segment boundary
+    expect(names(200)).toEqual(newest)
+    const times = readOwnerDelegateAudit(audit, { limit: 200 }).map(row => row.at)
+    for (let i = 1; i < times.length; i += 1) expect(times[i - 1]! > times[i]!).toBe(true)
+  })
+
   it('filters by delegate across segments', () => {
     const b = book({ maxBytes: 200 })
     for (let i = 0; i < 10; i += 1) b.audit({ id: 'id-a', name: 'a' }, { method: 'GET', url: '/x' })
