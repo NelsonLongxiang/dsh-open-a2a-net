@@ -533,7 +533,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const me = callerOf(exec)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_member_rules_apply serves only the superagent team members the owner named' }
       const person = h.personMessageOf(me)
-      if (person === undefined) return { ...notOwner }
+      if (person === undefined && !h.structuredConsentEnabled) return { ...notOwner }
       const out = h.settings.serves?.members.includes(me) === true ? await h.forwardRules(me, 'rules-apply', { person }) : h.applyRules(`member:${me}`, me, person)
       return json(out) as Record<string, JsonValue>
     },

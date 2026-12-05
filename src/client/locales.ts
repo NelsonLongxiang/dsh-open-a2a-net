@@ -102,6 +102,14 @@ export type A2aNetKey =
   | 'team.unreadable'
   | 'team.loading'
   | 'team.open'
+  | 'team.consentTitle'
+  | 'team.consentApprove'
+  | 'team.consentReject'
+  | 'team.consentHash'
+  | 'team.consentKind.blueprint'
+  | 'team.consentKind.issue'
+  | 'team.consentKind.router-rules'
+  | 'team.consentKind.member-rules'
 
 /** Simplified Chinese dictionary. */
 export const zh: Record<A2aNetKey, string> = {
@@ -193,6 +201,14 @@ export const zh: Record<A2aNetKey, string> = {
   'team.unreadable': '暂时读不到团队，稍后再打开试试。',
   'team.loading': '正在读取团队…',
   'team.open': '打开团队页',
+  'team.consentTitle': '待你确认执行（{count}）',
+  'team.consentApprove': '同意执行',
+  'team.consentReject': '拒绝',
+  'team.consentHash': '内容哈希：{hash}',
+  'team.consentKind.blueprint': '蓝图执行',
+  'team.consentKind.issue': '提报 Issue',
+  'team.consentKind.router-rules': '总工规则',
+  'team.consentKind.member-rules': '成员规则',
   'a2a.label': 'A2A 网络',
   'a2a.title': 'A2A 网络动态',
   'a2a.activity': '最近动态',
@@ -297,6 +313,14 @@ export const en: Record<A2aNetKey, string> = {
   'team.unreadable': 'The team cannot be read right now. Try opening this again later.',
   'team.loading': 'Reading the teams…',
   'team.open': 'Open the team page',
+  'team.consentTitle': 'Pending owner confirmations ({count})',
+  'team.consentApprove': 'Approve execution',
+  'team.consentReject': 'Reject',
+  'team.consentHash': 'Content hash: {hash}',
+  'team.consentKind.blueprint': 'Blueprint apply',
+  'team.consentKind.issue': 'File issue',
+  'team.consentKind.router-rules': 'Router rules',
+  'team.consentKind.member-rules': 'Member rules',
   'a2a.label': 'A2A network',
   'a2a.title': 'A2A network activity',
   'a2a.activity': 'Recent activity',

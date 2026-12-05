@@ -64,6 +64,12 @@ export interface Config {
    * and omit those repeated definition lines from ticket cards. Default false (opt-in).
    */
   readonly superagentTeamRoleInPrompt: boolean
+  /**
+   * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
+   * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
+   * Off by default (`false`) so existing timestamp-gate deployments keep their current behavior.
+   */
+  readonly superagentStructuredConsent?: boolean
   /** Human-facing name published on the agent card. */
   readonly agentName: string
   /**
@@ -306,6 +312,7 @@ export const Config: s<Config> = s.object({
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
   superagentTeamRoleInPrompt: s.boolean().default(false),
+  superagentStructuredConsent: s.boolean().default(false),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),
