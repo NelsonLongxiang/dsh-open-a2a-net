@@ -169,6 +169,7 @@ import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
 import { registerTaskRead } from './tools/task-read.ts'
+import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
@@ -5411,6 +5412,20 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
+  // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
+  registerHostQuiet({
+    ctx,
+    liveRoots,
+    isArchived: id => archivedSessionFilter()?.(id) === true,
+    id8,
+    sessionTeamOf: agent => sessionTeamOf(agent as Agent),
+    ledgerRows: () => taskLedger.peek(),
+    inFlightCount: () => inFlightRoutes.size,
+    extraQueued: () => superagentTeams?.all().reduce((sum, team) => sum + team.executor.queued().length, 0) ?? 0,
+    isTeamMember: id => superagentTeams?.ofSession(id)?.roleOf(id) === 'member',
+    a2aJoinGateRefusal,
+  })
 
   /**
    * Steering targets awaiting a final reply, keyed by agent session id. Each
