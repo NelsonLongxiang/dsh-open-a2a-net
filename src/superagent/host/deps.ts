@@ -101,6 +101,9 @@ export interface SuperagentHostDeps {
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
   /** The person's own message a session's turn answers, if that is what it answers (design D11). */
   readonly personMessage?: (sessionId: string) => PersonMessage | undefined
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: import('./consent-gate.ts').StructuredConsentGate
   /** A local session's name, for the router's list of members. */
   readonly sessionName?: (sessionId: string) => string | undefined
   /** `gh` for reading pull requests; the operator's by default, tests stub it. */
