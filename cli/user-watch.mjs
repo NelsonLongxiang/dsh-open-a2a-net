@@ -2,6 +2,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { watchState, watchChanges, watchLine } from '../lib/superagent/idle-watch.js'
 
+const WATCH_SECTIONS = 'settings,executor,tickets,health,memberTools'
+
 export function watchOptions(team, interval = '60', expression) {
   const seconds = Number(interval)
   if (typeof team !== 'string' || (team !== '' && team.trim() === '') || !Number.isFinite(seconds) || seconds < 1 || seconds > 86400) {
@@ -19,7 +21,8 @@ export async function userWatch(read, options, json, emit = console.log) {
   try {
     while (!stop.signal.aborted) {
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)])
-      const snapshot = await read('/__dsh_a2a/superagent?teamId=' + encodeURIComponent(options.team), signal)
+      // #1088: it reads only these sections; a host without `only` returns the whole state, which it ignores.
+      const snapshot = await read('/__dsh_a2a/superagent?teamId=' + encodeURIComponent(options.team) + '&only=' + WATCH_SECTIONS, signal)
       const current = watchState(snapshot, options.focus)
       for (const event of watchChanges(previous, current)) emit(json ? JSON.stringify(event) : watchLine(event))
       previous = current
