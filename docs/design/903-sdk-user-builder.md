@@ -20,14 +20,14 @@
 
 ### 0.3 推荐及理由
 
-**推荐方案 B，下一片先落 SDK 的只读与请求方法，P0 编制卡随后，plan 汇总最后。** 理由：SDK 只读与请求不产生执行效果，风险最低，可独立评审；P0 卡与执行回退涉及宿主独占认领与回退对账，且相邻的通用结构化确认 #1043 尚未合入，页面已要求不依赖它默认开启；plan 只是相关性，不是权限，可在前两片之后只读聚合。
+**推荐方案 B，下一片先落 SDK 的只读与请求方法，P0 编制卡随后，plan 汇总最后。** 理由：SDK 只读与请求不产生执行效果，风险最低，可独立评审；P0 卡与执行回退涉及宿主独占认领与回退对账，且相邻的通用结构化确认 [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) 虽已合入，但需显式开启（代码要求 structuredConsent 为真且有 consentGate 才启用），页面仍要求不依赖它默认开启；plan 只是相关性，不是权限，可在前两片之后只读聚合。
 
 ### 0.4 待属主决定
 
 1. 是否确认方案 B，以及 scoped builder 动作范围的粒度（读取、提交需求、评审、撤回分开）。
 2. 旧的无范围 CLI 路径是否保持不变；若要收紧，须单列为破坏性变更并另裁定。
 3. 下一片顺序：SDK 只读与请求、P0 编制卡、plan 汇总，是否按推荐排序。
-4. P0 编制卡是否等 #1043 的结构化确认合入后再做，还是各自独立（本页默认不依赖）。
+4. #1043 的结构化确认已合入且需显式开启；P0 编制卡是复用它的确认卡，还是保持独立（本页默认不依赖）。
 5. plan 汇总是否只读聚合，还是暂缓。
 
 ## 上下文
@@ -40,7 +40,7 @@
 | [#906](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/906)、[#913](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/913)、[#1034](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1034) | user 范畴节点清单、顾问列表、请求/线程/回答；请求只起草。 |
 | [#982](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/982) | SDK 已有委托配对与 scope echo 核对、会话与团队接口；没有专用 builder 方法，SDK 目标地址不代表节点权限。 |
 | [#1042](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1042) | 已合蓝图差异、哈希绑定评审、待批撤回；评审不执行。旧头的撤回归属 FAIL 已有新头独评，目标代码已使用持久绑定，不重做。 |
-| [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) | 相邻通用结构化确认仍未合，已见同头代码复评 PASS 与另一合成树的整链 exit 1；不把其接口当已可用或 #903 P0 集成已完成。 |
+| [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043) | 相邻通用结构化确认已于 2026-12-05 合入 next/0.8（合并提交 b4c25d5d），需显式开启；是否承载 #903 的 P0 编制卡未核，不把它当 #903 P0 集成已完成。 |
 
 ## 决策（提议）
 
