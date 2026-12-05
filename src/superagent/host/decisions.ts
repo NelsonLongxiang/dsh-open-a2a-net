@@ -376,7 +376,7 @@ export class DecisionBook {
       if (input.archivePreviousWithdrawn !== undefined) {
         const { ownerDecisionAttempt: _claim, ...rest } = card
         const archiveId = `${card.id}@${input.archivePreviousWithdrawn.questionVersion}`
-        return [{ ...rest, id: archiveId, withdrawn: { at: input.archivePreviousWithdrawn.at, reason: input.archivePreviousWithdrawn.reason, by: input.archivePreviousWithdrawn.by } }]
+        return [{ ...rest, id: archiveId, withdrawn: { at: input.archivePreviousWithdrawn.at, reason: input.archivePreviousWithdrawn.reason, by: input.archivePreviousWithdrawn.by, questionVersion: input.archivePreviousWithdrawn.questionVersion } }]
       }
       return []
     })
