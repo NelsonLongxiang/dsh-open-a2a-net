@@ -738,7 +738,10 @@ describe('superagent engine in the a2a host', () => {
       const lines = readFileSync(join(home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
       expect(lines.at(-1)).toMatchObject({ id: record.id, action: 'lesson.read', target: 'session-x' })
       expect(revokeOwnerDelegate(store, record.id, { read: p => readFileSync(p, 'utf8'), write: (p, t) => { writeFileSync(p, t, 'utf8') }, now: () => new Date() })).toBe(true)
-      expect(svc.verify(request, { action: 'lesson.read', sessionId: 'session-x' })).toMatchObject({ ok: false, status: 403, code: 'owner-delegate' })
+      expect(svc.verify(request, { action: 'lesson.read', sessionId: 'session-x' })).toMatchObject({ ok: false, status: 403, code: 'owner-delegate', error: '属主代理凭证无效，未执行操作。' })
+      const after = readFileSync(join(home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(after.at(-1)).toMatchObject({ id: null, name: 'owner-delegate-refused', action: 'lesson.read', target: 'session-x', outcome: 'refused', reason: 'revoked' })
+      expect(JSON.stringify(after)).not.toContain(token)
     } finally { await m.dispose() }
   })
 
