@@ -106,6 +106,12 @@ export type A2aNetKey =
   | 'team.consentApprove'
   | 'team.consentReject'
   | 'team.consentHash'
+  | 'team.consentGroup'
+  | 'team.consentApproveGroup'
+  | 'team.consentGroupConfirm'
+  | 'team.consentGroupCancel'
+  | 'team.consentGroupGo'
+  | 'team.consentGroupDone'
   | 'team.consentKind.blueprint'
   | 'team.consentKind.issue'
   | 'team.consentKind.router-rules'
@@ -205,6 +211,12 @@ export const zh: Record<A2aNetKey, string> = {
   'team.consentApprove': '同意执行',
   'team.consentReject': '拒绝',
   'team.consentHash': '内容哈希：{hash}',
+  'team.consentGroup': '会话 {session}：{count} 项待确认',
+  'team.consentApproveGroup': '逐项同意本组 {count} 项…',
+  'team.consentGroupConfirm': '确认逐项同意以下 {count} 项（每项按各自的内容哈希提交，只含这里列出的）',
+  'team.consentGroupCancel': '取消',
+  'team.consentGroupGo': '同意这 {count} 项',
+  'team.consentGroupDone': '本组 {ok} 项已同意，{failed} 项未成功（见对应卡片）',
   'team.consentKind.blueprint': '蓝图执行',
   'team.consentKind.issue': '提报 Issue',
   'team.consentKind.router-rules': '总工规则',
@@ -317,6 +329,12 @@ export const en: Record<A2aNetKey, string> = {
   'team.consentApprove': 'Approve execution',
   'team.consentReject': 'Reject',
   'team.consentHash': 'Content hash: {hash}',
+  'team.consentGroup': 'Session {session}: {count} pending',
+  'team.consentApproveGroup': 'Approve these {count} one by one…',
+  'team.consentGroupConfirm': 'Confirm approving the {count} items below (each is sent with its own content hash; only the items listed here)',
+  'team.consentGroupCancel': 'Cancel',
+  'team.consentGroupGo': 'Approve these {count}',
+  'team.consentGroupDone': '{ok} approved in this group, {failed} not (see their cards)',
   'team.consentKind.blueprint': 'Blueprint apply',
   'team.consentKind.issue': 'File issue',
   'team.consentKind.router-rules': 'Router rules',

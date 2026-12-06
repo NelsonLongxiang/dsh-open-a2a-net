@@ -5,6 +5,12 @@
  * Displays the exact proposed content and its SHA-256 contentHash, and posts explicit owner Approve / Reject
  * decisions to `/__dsh_a2a/superagent/consent`. Renders nothing when `superagentStructuredConsent` is disabled
  * or when no pending proposals wait. All records are rendered strictly as text nodes.
+ *
+ * #852 plan D (D-1): pending cards are grouped by proposing session. A group of two or more offers one
+ * "approve these one by one" action that first lists exactly the cards shown (kind, id, summary, hash prefix)
+ * and, on a second click, posts the existing per-record decision for each of them with its own contentHash.
+ * Nothing new is authorised: the server face, owner-ui-only rule and hash binding are unchanged, a refusal
+ * stays on its own card, cards not shown are never sent, and Reject stays per card.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
@@ -71,9 +77,40 @@ function kindKey(kind: StructuredConsentKind): 'team.consentKind.blueprint' | 't
   return 'team.consentKind.member-rules'
 }
 
-function ConsentCard({ row, t, done }: { readonly row: StructuredConsentRow; readonly done: () => void } & PropsLocale<'a2aNet'>) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | undefined>(undefined)
+/** A stable key for one record: the same proposal with new content is a different card. */
+export function consentRowKey(row: StructuredConsentRow): string {
+  return `${row.kind}:${row.proposalId}:${row.contentHash}`
+}
+
+/** Pending rows grouped by proposing session, in first-seen order, keeping each group's row order. */
+export function groupConsentRows(rows: readonly StructuredConsentRow[]): ReadonlyArray<{ readonly session: string; readonly rows: readonly StructuredConsentRow[] }> {
+  const groups = new Map<string, StructuredConsentRow[]>()
+  for (const row of rows) {
+    const list = groups.get(row.session)
+    if (list === undefined) groups.set(row.session, [row])
+    else list.push(row)
+  }
+  return [...groups.entries()].map(([session, list]) => ({ session, rows: list }))
+}
+
+/**
+ * Approve each listed row in turn with its own contentHash through the existing per-record route. A refusal is
+ * kept against that row only; the rest still go. Returns the refusals by row key.
+ */
+export async function approveConsentRows(rows: readonly StructuredConsentRow[]): Promise<ReadonlyMap<string, string>> {
+  const failed = new Map<string, string>()
+  for (const row of rows) {
+    const refused = await postConsentDecision(row, 'approve')
+    if (refused !== undefined) failed.set(consentRowKey(row), refused)
+  }
+  return failed
+}
+
+function ConsentCard({ row, t, done, groupError, groupBusy = false }: { readonly row: StructuredConsentRow; readonly done: () => void; readonly groupError?: string; readonly groupBusy?: boolean } & PropsLocale<'a2aNet'>) {
+  const [ownBusy, setBusy] = useState(false)
+  const [ownError, setError] = useState<string | undefined>(undefined)
+  const busy = ownBusy || groupBusy
+  const error = ownError ?? (groupError !== undefined ? t('team.failed', { reason: groupError }) : undefined)
 
   const decide = async (decision: 'approve' | 'reject'): Promise<void> => {
     setBusy(true)
@@ -109,6 +146,65 @@ function ConsentCard({ row, t, done }: { readonly row: StructuredConsentRow; rea
   )
 }
 
+function ConsentGroup({ session, rows, t, done }: { readonly session: string; readonly rows: readonly StructuredConsentRow[]; readonly done: () => void } & PropsLocale<'a2aNet'>) {
+  const [confirming, setConfirming] = useState<readonly StructuredConsentRow[] | undefined>(undefined)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState<ReadonlyMap<string, string>>(new Map())
+  const [summary, setSummary] = useState<string | undefined>(undefined)
+
+  const approveListed = async (listed: readonly StructuredConsentRow[]): Promise<void> => {
+    setBusy(true)
+    setSummary(undefined)
+    const refused = await approveConsentRows(listed)
+    setBusy(false)
+    setConfirming(undefined)
+    setFailed(refused)
+    setSummary(t('team.consentGroupDone', { ok: String(listed.length - refused.size), failed: String(refused.size) }))
+    done()
+  }
+
+  const cards = rows.map(row => (
+    <ConsentCard key={consentRowKey(row)} row={row} t={t} done={done} groupBusy={busy} groupError={failed.get(consentRowKey(row))} />
+  ))
+  const done_ = summary !== undefined && <p role="status" className={styles.hint}>{summary}</p>
+  if (rows.length < 2 && confirming === undefined) return <>{done_}{cards}</>
+  return (
+    <div data-consent-session={session}>
+      <span className={styles.hint}>{t('team.consentGroup', { session, count: String(rows.length) })}</span>
+      {confirming === undefined
+        ? (
+          <div className={styles.actions}>
+            <button type="button" className={styles.send} disabled={busy} onClick={() => { setConfirming(rows) }}>
+              {t('team.consentApproveGroup', { count: String(rows.length) })}
+            </button>
+          </div>
+        )
+        : (
+          <div role="group" aria-label={t('team.consentGroupConfirm', { count: String(confirming.length) })}>
+            <p className={styles.question}>{t('team.consentGroupConfirm', { count: String(confirming.length) })}</p>
+            <ul>
+              {confirming.map(row => (
+                <li key={consentRowKey(row)} className={styles.hint}>
+                  {`${t(kindKey(row.kind))} · ${row.proposalId}${row.summary !== undefined ? ' · ' + row.summary : ''} · ${row.contentHash.slice(0, 12)}`}
+                </li>
+              ))}
+            </ul>
+            <div className={styles.actions}>
+              <button type="button" className={styles.send} disabled={busy} onClick={() => { void approveListed(confirming) }}>
+                {t('team.consentGroupGo', { count: String(confirming.length) })}
+              </button>
+              <button type="button" className={styles.attach} disabled={busy} onClick={() => { setConfirming(undefined) }}>
+                {t('team.consentGroupCancel')}
+              </button>
+            </div>
+          </div>
+        )}
+      {done_}
+      {cards}
+    </div>
+  )
+}
+
 export function StructuredConsentList({ t, sessionId }: StructuredConsentListProps) {
   const [enabled, setEnabled] = useState(false)
   const [rows, setRows] = useState<readonly StructuredConsentRow[]>([])
@@ -133,8 +229,8 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
   return (
     <section className={styles.decisions} aria-label={t('team.consentTitle', { count: String(rows.length) })}>
       <span className={styles.label}>{t('team.consentTitle', { count: String(rows.length) })}</span>
-      {rows.map(row => (
-        <ConsentCard key={`${row.kind}:${row.proposalId}:${row.contentHash}`} row={row} t={t} done={() => { void load() }} />
+      {groupConsentRows(rows).map(group => (
+        <ConsentGroup key={group.session} session={group.session} rows={group.rows} t={t} done={() => { void load() }} />
       ))}
     </section>
   )
