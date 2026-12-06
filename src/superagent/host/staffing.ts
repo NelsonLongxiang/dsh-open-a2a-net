@@ -34,18 +34,18 @@ import { parseSeatNames } from '../../owner-settings.ts'
  */
 export const TEAM_SETTING_KEYS = ['sources', 'progressOff', 'decisionPush', 'reviewer'] as const
 
-export const STAFFING_OPS = ['team.create', 'team.retire', 'member.add', 'member.retire', 'member.retemplate', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'] as const
+export const STAFFING_OPS = ['team.create', 'team.retire', 'member.add', 'member.retire', 'member.retemplate', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'network.audience.add', 'network.audience.remove', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'] as const
 export type StaffingOp = typeof STAFFING_OPS[number]
 export type StaffingSource = 'owner-local' | `market:${string}`
 export type PolicyMode = 'auto' | 'confirm' | 'off'
 
 /** What this version carries out; the rest is refused as `not-yet`. */
-const BUILT: ReadonlySet<StaffingOp> = new Set(['team.create', 'member.add', 'member.retire', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'])
+const BUILT: ReadonlySet<StaffingOp> = new Set(['team.create', 'member.add', 'member.retire', 'team.rules.set', 'team.github.set', 'canvas.create', 'canvas.member.add', 'canvas.member.remove', 'canvas.requester.add', 'canvas.requester.remove', 'network.set', 'network.peer.add', 'network.peer.remove', 'network.originClaimByPeer.set', 'network.audience.add', 'network.audience.remove', 'team.approvers.set', 'session.join', 'session.seatName.set', 'session.title.set', 'team.settings.set'])
 
 /** #626 W2 defaults for the market; `owner-local` (a blueprint, agreed as a whole) is `confirm`, retiring is `off`. */
 export const DEFAULT_POLICY: Readonly<Record<'owner-local' | 'market', Readonly<Record<StaffingOp, PolicyMode>>>> = {
-  'owner-local': { 'team.create': 'confirm', 'team.retire': 'off', 'member.add': 'confirm', 'member.retire': 'confirm', 'member.retemplate': 'off', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'confirm', 'canvas.member.add': 'confirm', 'canvas.member.remove': 'confirm', 'canvas.requester.add': 'confirm', 'canvas.requester.remove': 'confirm', 'network.set': 'confirm', 'network.peer.add': 'confirm', 'network.peer.remove': 'confirm', 'network.originClaimByPeer.set': 'confirm', 'team.approvers.set': 'confirm', 'session.join': 'confirm', 'session.seatName.set': 'confirm', 'session.title.set': 'confirm', 'team.settings.set': 'confirm' },
-  market: { 'team.create': 'confirm', 'team.retire': 'confirm', 'member.add': 'auto', 'member.retire': 'auto', 'member.retemplate': 'confirm', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'off', 'canvas.member.add': 'off', 'canvas.member.remove': 'off', 'canvas.requester.add': 'off', 'canvas.requester.remove': 'off', 'network.set': 'off', 'network.peer.add': 'off', 'network.peer.remove': 'off', 'network.originClaimByPeer.set': 'off', 'team.approvers.set': 'off', 'session.join': 'off', 'session.seatName.set': 'off', 'session.title.set': 'off', 'team.settings.set': 'off' },
+  'owner-local': { 'team.create': 'confirm', 'team.retire': 'off', 'member.add': 'confirm', 'member.retire': 'confirm', 'member.retemplate': 'off', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'confirm', 'canvas.member.add': 'confirm', 'canvas.member.remove': 'confirm', 'canvas.requester.add': 'confirm', 'canvas.requester.remove': 'confirm', 'network.set': 'confirm', 'network.peer.add': 'confirm', 'network.peer.remove': 'confirm', 'network.originClaimByPeer.set': 'confirm', 'network.audience.add': 'confirm', 'network.audience.remove': 'confirm', 'team.approvers.set': 'confirm', 'session.join': 'confirm', 'session.seatName.set': 'confirm', 'session.title.set': 'confirm', 'team.settings.set': 'confirm' },
+  market: { 'team.create': 'confirm', 'team.retire': 'confirm', 'member.add': 'auto', 'member.retire': 'auto', 'member.retemplate': 'confirm', 'team.rules.set': 'confirm', 'team.github.set': 'confirm', 'canvas.create': 'off', 'canvas.member.add': 'off', 'canvas.member.remove': 'off', 'canvas.requester.add': 'off', 'canvas.requester.remove': 'off', 'network.set': 'off', 'network.peer.add': 'off', 'network.peer.remove': 'off', 'network.originClaimByPeer.set': 'off', 'network.audience.add': 'off', 'network.audience.remove': 'off', 'team.approvers.set': 'off', 'session.join': 'off', 'session.seatName.set': 'off', 'session.title.set': 'off', 'team.settings.set': 'off' },
 }
 
 /** The parameters each operation takes; any other key is refused (`not-allowed`, #626 W3: nothing outside these). */
@@ -66,6 +66,8 @@ const PARAMS: Readonly<Record<StaffingOp, readonly string[]>> = {
   'network.peer.add': ['url'],
   'network.peer.remove': ['url'],
   'network.originClaimByPeer.set': ['peer', 'url'],
+  'network.audience.add': ['url'],
+  'network.audience.remove': ['url'],
   'team.approvers.set': ['team', 'approvers'],
   'session.join': ['session'],
   'session.seatName.set': ['session', 'name'],
@@ -80,6 +82,8 @@ export interface StaffingChange {
   /** Recorded, never trusted (#626 W1): who asked. */
   readonly by: { readonly session?: string; readonly person?: string; readonly name?: string; readonly role?: string }
   readonly summary?: string
+  /** #838 E: the host this blueprint was written for (`<team>@<fp8>`); a host that is not it refuses the change (`wrong-host`). */
+  readonly targetHost?: string
   readonly ops: readonly StaffingOpInput[]
 }
 
@@ -90,6 +94,7 @@ export interface StaffingEntry {
   readonly source: StaffingSource
   readonly by: StaffingChange['by']
   readonly summary?: string
+  readonly targetHost?: string
   readonly ops: readonly StaffingOpInput[]
   readonly hash: string
   readonly at: string
@@ -154,6 +159,8 @@ export interface StaffingDeps {
    * re-checks exact approved team ownership synchronously at the commit point after any async home-pinning. Absent: requester ops fail.
    */
   readonly canvasAddRequester?: (name: string, handle: string, home?: string, verifyTarget?: () => { ok: true } | { ok: false; error: string }) => Promise<{ ok: true; home: string } | { ok: false; error: string }>
+  /** #838 E: this host's id as a blueprint's `targetHost` names it (`<team>@<fp8>`). Absent: a blueprint with a `targetHost` is refused. */
+  readonly hostId?: () => string
   readonly canvasRemoveRequester?: (name: string, handle: string, verifyTarget?: () => { ok: true } | { ok: false; error: string }) => boolean
   readonly canvasRequesters?: (name: string) => readonly string[]
   /**
@@ -191,10 +198,10 @@ const SESSION = /^session-[0-9a-f-]{8,64}$/
 const SCOPE = /^(team|dispatch|member:seat-[0-9a-f]{8})$/
 const RULE_TEXT_MAX = 4_000
 
-type Refusal = { ok: false; code: 'not-allowed' | 'not-yet' | 'off' | 'conflict' | 'invalid' | 'unknown-team'; error: string }
+type Refusal = { ok: false; code: 'not-allowed' | 'not-yet' | 'off' | 'conflict' | 'invalid' | 'unknown-team' | 'wrong-host'; error: string }
 
 const sourceKind = (source: StaffingSource): 'owner-local' | 'market' => source === 'owner-local' ? 'owner-local' : 'market'
-const hashOf = (change: StaffingChange): string => createHash('sha256').update(JSON.stringify({ source: change.source, by: change.by, summary: change.summary ?? '', ops: change.ops })).digest('hex')
+const hashOf = (change: StaffingChange): string => createHash('sha256').update(JSON.stringify({ source: change.source, by: change.by, summary: change.summary ?? '', ops: change.ops, ...(change.targetHost !== undefined ? { targetHost: change.targetHost } : {}) })).digest('hex')
 
 /** A rule list as a rule set takes it: 1–40 rules of { name, text, enabled? }. */
 function parseRuleList(value: unknown): Array<{ name: string; text: string; enabled: boolean }> | string {
@@ -253,16 +260,29 @@ function httpUrl(value: unknown): boolean {
   try { const u = new URL(value); return (u.protocol === 'http:' || u.protocol === 'https:') && u.username === '' && u.password === '' } catch { return false }
 }
 
+/** The blueprint ops that write this host's network settings (#808 P2, #838 E). */
+export const isNetworkOp = (op: StaffingOp): boolean => op === 'network.set' || op === 'network.peer.add' || op === 'network.peer.remove' || op === 'network.originClaimByPeer.set' || op === 'network.audience.add' || op === 'network.audience.remove'
+
+/** #838 H: keys the home-layer writer hot-loads (the next request sees them); `announce` starts a discovery announcer and waits for a restart. */
+export const RESTART_ONLY_NETWORK_KEYS: readonly string[] = ['announce']
+const AUDIENCE_MAX = 16
+
+/** When the keys a network op wrote reach the running host: hot-loaded ones at once, `announce` after a restart. */
+export function networkEffect(keys: readonly string[]): 'at once' | 'after a restart' | 'announce after a restart, the other keys at once' {
+  const restart = keys.filter(k => RESTART_ONLY_NETWORK_KEYS.includes(k)).length
+  return restart === 0 ? 'at once' : restart === keys.length ? 'after a restart' : 'announce after a restart, the other keys at once'
+}
+
 function networkOpRefusal(op: StaffingOp, p: Readonly<Record<string, unknown>>): string | undefined {
   if (op === 'network.set') {
     if (Object.keys(p).length === 0) return 'params: name at least one of announce, teamScope, originClaimUrl, originClaimAudiences'
     if ('announce' in p && typeof p.announce !== 'boolean') return 'announce is true or false'
     if ('teamScope' in p && typeof p.teamScope !== 'boolean') return 'teamScope is true or false'
     if ('originClaimUrl' in p && p.originClaimUrl !== '' && !httpUrl(p.originClaimUrl)) return 'originClaimUrl is an http(s) URL, or empty for the card URL'
-    if ('originClaimAudiences' in p && (!Array.isArray(p.originClaimAudiences) || p.originClaimAudiences.length > 16 || !p.originClaimAudiences.every(httpUrl))) return 'originClaimAudiences is a list of up to 16 http(s) URLs'
+    if ('originClaimAudiences' in p && (!Array.isArray(p.originClaimAudiences) || p.originClaimAudiences.length > AUDIENCE_MAX || !p.originClaimAudiences.every(httpUrl))) return 'originClaimAudiences is a list of up to 16 http(s) URLs'
     return undefined
   }
-  if (op === 'network.peer.add' || op === 'network.peer.remove') return httpUrl(p.url) ? undefined : 'url is the peer\'s http(s) URL'
+  if (op === 'network.peer.add' || op === 'network.peer.remove' || op === 'network.audience.add' || op === 'network.audience.remove') return httpUrl(p.url) ? undefined : 'url is the peer\'s http(s) URL'
   if (!httpUrl(p.peer)) return 'peer is a peer URL exactly as written in peers'
   if (p.url !== '' && !httpUrl(p.url)) return 'url is the http(s) claim URL for that peer, or empty to remove it'
   if (p.url !== '' && normalizeOriginClaimByPeer({ [p.peer as string]: p.url }).ignored.length > 0) return 'peer and url do not form a usable originClaimByPeer entry'
@@ -276,6 +296,15 @@ export function applyNetworkOp(op: StaffingOp, p: Readonly<Record<string, unknow
     return { ok: true, next, keys: Object.keys(p) as Array<keyof NetworkSettings> }
   }
   const url = p.url as string
+  if (op === 'network.audience.add') {
+    if (s.originClaimAudiences.includes(url)) return { ok: false, error: `originClaimAudiences has ${url} already` }
+    if (s.originClaimAudiences.length >= AUDIENCE_MAX) return { ok: false, error: `originClaimAudiences already has ${String(AUDIENCE_MAX)} entries` }
+    return { ok: true, next: { ...s, originClaimAudiences: [...s.originClaimAudiences, url] }, keys: ['originClaimAudiences'] }
+  }
+  if (op === 'network.audience.remove') {
+    if (!s.originClaimAudiences.includes(url)) return { ok: false, error: `originClaimAudiences has no ${url}` }
+    return { ok: true, next: { ...s, originClaimAudiences: s.originClaimAudiences.filter(x => x !== url) }, keys: ['originClaimAudiences'] }
+  }
   if (op === 'network.peer.add') return s.peers.includes(url) ? { ok: false, error: `peers has ${url} already` } : { ok: true, next: { ...s, peers: [...s.peers, url] }, keys: ['peers'] }
   if (op === 'network.peer.remove') {
     if (!s.peers.includes(url)) return { ok: false, error: `peers has no ${url}` }
@@ -342,6 +371,8 @@ export class StaffingExecutor {
     if (!CHANGE_ID.test(String(change.id))) return { ok: false, code: 'invalid', error: 'id is 1–80 of letters, digits and . _ : -' }
     if (!SOURCE.test(String(change.source))) return { ok: false, code: 'invalid', error: 'source is owner-local or market:<handle>' }
     if (!Array.isArray(change.ops) || change.ops.length === 0 || change.ops.length > 32) return { ok: false, code: 'invalid', error: 'ops is 1–32 operations' }
+    const wrong = this.wrongHost(change.targetHost)
+    if (wrong !== undefined) return wrong
     // #809 R1: teams and plain canvases this change creates are kept apart, so a canvas op never reaches a team's canvas
     // and a plain canvas is never taken for a team (teamRef).
     const created = new Set<string>()
@@ -403,7 +434,7 @@ export class StaffingExecutor {
         // #856: only a superagent team's canvas (existing or created by an earlier team.create in this change);
         // plain canvases use canvas.member.add/remove. Owner agrees directly in the builder session (D10), so no team card is added.
         if (this.d.teamOfCanvas(canvas) === undefined && !created.has(canvas)) return { ok: false, code: 'invalid', error: `${where}: canvas ${canvas} is not a superagent team's canvas (for a plain canvas use canvas.member.add or canvas.member.remove)` }
-      } else if (input.op === 'network.set' || input.op === 'network.peer.add' || input.op === 'network.peer.remove' || input.op === 'network.originClaimByPeer.set') {
+      } else if (isNetworkOp(input.op)) {
         const bad = networkOpRefusal(input.op, params)
         if (bad !== undefined) return { ok: false, code: 'invalid', error: `${where}.${bad}` }
         if (this.d.networkRead === undefined || this.d.networkWrite === undefined) return { ok: false, code: 'not-yet', error: `${where}: this host does not carry network settings writes` }
@@ -464,7 +495,7 @@ export class StaffingExecutor {
     const checked = this.check(change)
     if (!checked.ok) return checked
     const allAuto = change.ops.every(input => this.mode(change.source, input.op) === 'auto')
-    const entry: StaffingEntry = { id: change.id, source: change.source, by: change.by, ...(change.summary !== undefined ? { summary: change.summary.slice(0, 500) } : {}), ops: change.ops, hash, at: this.d.now(), state: 'awaiting', cards: {}, steps: change.ops.map(input => ({ op: input.op, state: 'pending' as const })) }
+    const entry: StaffingEntry = { id: change.id, source: change.source, by: change.by, ...(change.summary !== undefined ? { summary: change.summary.slice(0, 500) } : {}), ...(change.targetHost !== undefined ? { targetHost: change.targetHost } : {}), ops: change.ops, hash, at: this.d.now(), state: 'awaiting', cards: {}, steps: change.ops.map(input => ({ op: input.op, state: 'pending' as const })) }
     // BS2: the revisions the change was drafted against; it is refused at run time if one moved (read again, propose afresh).
     const bases: Record<string, number> = {}
     for (const input of change.ops) {
@@ -504,6 +535,11 @@ export class StaffingExecutor {
     const entry = this.get(id)
     if (entry === undefined) return { ok: false, code: 'unknown', error: `no staffing change ${id}` }
     if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `change ${id} is ${entry.state}` }
+    const wrong = this.wrongHost(entry.targetHost)
+    if (wrong !== undefined) {
+      entry.state = 'refused'; entry.reason = wrong.error; entry.finished = this.d.now(); this.save()
+      return { ok: false, code: wrong.code, error: wrong.error }
+    }
     entry.agreed = { at: this.d.now(), via }
     this.save()
     if (this.ready(entry)) await this.run(entry)
@@ -563,7 +599,23 @@ export class StaffingExecutor {
   }
 
   /** Carry the change out in order; on a failure, undo the completed steps in reverse. */
+  /** #838 E: a blueprint written for another host never runs here, however it came to be agreed. */
+  private wrongHost(targetHost: string | undefined): Refusal | undefined {
+    if (targetHost === undefined) return undefined
+    if (typeof targetHost !== 'string' || targetHost === '' || targetHost.length > 120) return { ok: false, code: 'invalid', error: 'targetHost is the host id <team>@<fingerprint>' }
+    const own = this.d.hostId?.()
+    if (own === undefined) return { ok: false, code: 'not-yet', error: 'this host cannot tell its own id, so it cannot check the blueprint\'s targetHost' }
+    return own === targetHost ? undefined : { ok: false, code: 'wrong-host', error: `this blueprint is for host ${targetHost}, this host is ${own}: it is not run here` }
+  }
+
   private async run(entry: StaffingEntry): Promise<void> {
+    const wrong = this.wrongHost(entry.targetHost)
+    if (wrong !== undefined) {
+      entry.state = 'failed'; entry.reason = wrong.error; entry.finished = this.d.now()
+      for (const step of entry.steps) step.state = 'skipped'
+      this.save()
+      return
+    }
     // A rule set that moved since the change was drafted: nothing runs (BS2, as superagent_rules_apply's stale check).
     for (const [key, base] of Object.entries(entry.bases ?? {})) {
       const [teamId, scope] = key.split('|') as [string, string]
@@ -677,7 +729,7 @@ export class StaffingExecutor {
       return { ok: true, result: { session, title: renamed.title, by: `builder-blueprint ${entry.id}` } }
     }
     // #808 P2: network settings, merged key by key into the home layer's a2a config; they take effect on restart.
-    if (input.op === 'network.set' || input.op === 'network.peer.add' || input.op === 'network.peer.remove' || input.op === 'network.originClaimByPeer.set') {
+    if (isNetworkOp(input.op)) {
       if (this.d.networkRead === undefined || this.d.networkWrite === undefined) return { ok: false, error: 'this host does not carry network settings writes' }
       const before = this.d.networkRead()
       const applied = applyNetworkOp(input.op, p, before)
@@ -687,7 +739,7 @@ export class StaffingExecutor {
       if (!wrote.ok) return wrote
       const previous = Object.fromEntries(applied.keys.map(k => [k, before[k]])) as Partial<NetworkSettings>
       onUndo(() => this.d.networkWrite!(previous).ok)
-      return { ok: true, result: { keys: applied.keys.join(','), takesEffect: 'after a restart', by: `builder-blueprint ${entry.id}` } }
+      return { ok: true, result: { keys: applied.keys.join(','), takesEffect: networkEffect(applied.keys), by: `builder-blueprint ${entry.id}` } }
     }
     // #809 R1: checked again at run time: a canvas bound to a superagent team since submit (or by an earlier step) is refused.
     if ((input.op === 'canvas.create' || input.op === 'canvas.member.add' || input.op === 'canvas.member.remove') && (this.d.teamOfCanvas(p.canvas as string) !== undefined || created.has(p.canvas as string))) {
