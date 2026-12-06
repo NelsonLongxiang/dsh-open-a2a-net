@@ -1,7 +1,12 @@
 // @vitest-environment node
 /** #64 S1: the read-only evidence pack for closing the OriginClaim unbound window. UNKNOWN is never counted as zero. */
 import { describe, expect, it, vi } from 'vitest'
-import { WINDOW_DAYS_REQUIRED, WINDOW_NOTICE, WINDOW_STATE_PATH, collectWindow, judgeFleet, judgeHost, parseExpected, windowLines } from '../../cli/user-window.mjs'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { WINDOW_KEEP_DAYS as SRC_KEEP, WINDOW_VIEW_DAYS as SRC_VIEW, WindowMeasure } from '../../src/window-measure.ts'
+import { WINDOW_DAYS_REQUIRED, WINDOW_KEEP_DAYS, WINDOW_VIEW_DAYS, WINDOW_NOTICE, WINDOW_STATE_PATH, collectWindow, judgeFleet, judgeHost, parseExpected, windowLines } from '../../cli/user-window.mjs'
 
 const NOW = Date.parse('2026-12-10T12:00:00Z')
 const dayAgo = (k: number) => new Date(NOW - k * 86_400_000).toISOString().slice(0, 10)
@@ -158,5 +163,78 @@ describe('windowLines and parseExpected', () => {
     expect(parseExpected(JSON.stringify([A, B + '/']))).toEqual([A, B])
     expect(() => parseExpected('[1,2]')).toThrow(/array of strings/)
     expect(parseExpected('   \n# nothing\n')).toEqual([])
+  })
+})
+
+/** A real WindowMeasure that has run `wholeDays` clean days up to the day before 2026-12-10T12:00Z. */
+function realView(wholeDays: number) {
+  const path = join(mkdtempSync(join(tmpdir(), 'window-evidence-')), 'a2a', 'origin-claim-window.json')
+  mkdirSync(dirname(path), { recursive: true })
+  const days = Array.from({ length: wholeDays }, (_, i) => ({ day: dayAgo(wholeDays - i), legacy: 0, unbound: 0, boundMiss: 0 }))
+  writeFileSync(path, JSON.stringify({ run: { since: dayAgo(wholeDays), clean: true, lastSeenAt: NOW - 2 * 60_000 }, days }))
+  return new WindowMeasure(path, () => NOW).view()
+}
+
+describe('a node that ran longer than the state face shows (review P0)', () => {
+  it('pins the view and keep limits to the measure', () => {
+    expect([WINDOW_VIEW_DAYS, WINDOW_KEEP_DAYS]).toEqual([SRC_VIEW, SRC_KEEP])
+  })
+  it.each([7, 13, 14, 15, 19, 29])('a real measure after %i clean whole days is ZERO', wholeDays => {
+    const view = realView(wholeDays)
+    expect(view.zeroStreakDays).toBe(wholeDays)
+    expect(judge(ok(A, view))).toMatchObject({ verdict: 'ZERO', reasons: [] })
+  })
+  it('a node that ran 14 days shows 14 buckets of which 13 are whole days, and is still ZERO', () => {
+    const view = realView(19)
+    expect(view.days).toHaveLength(WINDOW_VIEW_DAYS)
+    expect(judge(ok(A, view)).verdict).toBe('ZERO')
+  })
+  it('a cut view still refuses a streak below what its buckets show, or above what the node keeps', () => {
+    const view = realView(19)
+    expect(judge(ok(A, { ...view, zeroStreakDays: 5 })).reasons.join()).toMatch(/^streak-mismatch.*view is cut/)
+    expect(judge(ok(A, { ...view, zeroStreakDays: WINDOW_KEEP_DAYS + 1 })).verdict).toBe('UNKNOWN')
+  })
+  it('a view that is not cut keeps the exact match: 10 buckets saying 12 days is still a mismatch', () => {
+    expect(judge(ok(A, win(zeros(10), 12, { since: dayAgo(10) }))).reasons.join()).toMatch(/^streak-mismatch/)
+  })
+})
+
+describe('the evidence rows (review P1)', () => {
+  it('a ZERO host carries the last 7 whole days as the node reports them and the sum of the three counters', () => {
+    const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days: [{ ...zero(0), secret: 'SECRET-DAY-FIELD' }, ...zeros(10)] }))
+    expect(row.verdict).toBe('ZERO')
+    expect(row.days).toEqual(Array.from({ length: 7 }, (_, i) => zero(i + 1)))
+    expect(row.totals).toEqual({ legacy: 0, unbound: 0, boundMiss: 0 })
+    expect(JSON.stringify(row)).not.toContain('SECRET')
+  })
+  it('a DRAINING host sums the counters over the 7 days; an invalid or malformed bucket is shown but not summed', () => {
+    const d = zeros(10); d[1] = { ...zero(2), legacy: 3, unbound: 1 }; d[4] = { ...zero(5), boundMiss: 2 }
+    expect(judge(ok(A, win(d, 1))).totals).toEqual({ legacy: 3, unbound: 1, boundMiss: 2 })
+    const inv = zeros(10); inv[2] = { ...zero(3), invalid: true, legacy: 99 }
+    const row = judge(ok(A, win(inv, 2, { since: dayAgo(10) })))
+    expect(row.totals).toEqual({ legacy: 0, unbound: 0, boundMiss: 0 })
+    expect(row.days.find((x: { day: string }) => x.day === dayAgo(3))).toEqual({ day: dayAgo(3), invalid: true })
+  })
+  it('a host that did not answer has no days and no totals, and the lines print the sums', () => {
+    expect(judge({ ok: false, home: A, code: 'unreachable', error: 'x' })).toMatchObject({ days: [], totals: null })
+    const lines = windowLines({ hosts: [judge(ok(A, win(zeros(10), 10)))], unlisted: [], expected: null, verdict: 'UNVERIFIED', summary: { hosts: 1, ZERO: 1, DRAINING: 0, UNKNOWN: 0 } }).join('\n')
+    expect(lines).toContain('last 7 whole days (7 buckets read): legacy 0, unbound 0, boundMiss 0')
+  })
+})
+
+describe('a window that contradicts itself is UNKNOWN (review P1)', () => {
+  it.each([
+    ['an invalid bucket first, a clean one for the same day after', () => [{ ...zero(1), legacy: 99, invalid: true }, ...zeros(10)]],
+    ['a non-zero bucket first, a clean one for the same day after', () => [{ ...zero(2), unbound: 4 }, ...zeros(10)]],
+    ['a clean bucket first, a non-zero one for the same day after', () => [...zeros(10), { ...zero(3), boundMiss: 1 }]],
+  ])('%s', (_label, make) => {
+    const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days: make() }))
+    expect(row.verdict).toBe('UNKNOWN')
+    expect(row.reasons.join()).toMatch(/duplicate bucket/)
+  })
+  it('a since in the future is UNKNOWN, not a measuring node', () => {
+    const row = judge(ok(A, win(zeros(3), 3, { since: dayAgo(-2) })))
+    expect(row.verdict).toBe('UNKNOWN')
+    expect(row.reasons.join()).toMatch(/since is in the future/)
   })
 })

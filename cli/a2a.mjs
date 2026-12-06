@@ -944,7 +944,7 @@ function npmDeclaration(path, tgz) {
 // Every saved node is read once with GET; a node that cannot answer is a row of its own. READY needs --expect (the owner's host list).
 async function cmdUserWindow(words) {
   if (words.length !== 0) usage('usage: a2a user window [--all] [--expect <host list file>] [--json]')
-  const { collectWindow, windowLines, parseExpected } = await import('./user-window.mjs')
+  const { collectWindow, windowLines, parseExpected, normalizeHome } = await import('./user-window.mjs')
   const expectFile = flag('--expect')
   let expected = null
   if (expectFile !== undefined) {
@@ -952,7 +952,10 @@ async function cmdUserWindow(words) {
     if (expected.length === 0) die(`[user] the host list ${expectFile} names no host`)
   }
   const saved = Object.keys(readDelegates().homes)
-  const bases = expected !== null || has('--all') ? [...new Set([...saved, ...(expected ?? [])])] : [homeKey()]
+  // One row per host: a saved home and a listed one that differ only by a trailing slash are the same host; the saved spelling wins (the delegate store is keyed by it).
+  const byHome = new Map()
+  for (const home of [...saved, ...(expected ?? [])]) if (!byHome.has(normalizeHome(home))) byHome.set(normalizeHome(home), home)
+  const bases = expected !== null || has('--all') ? [...byHome.values()] : [homeKey()]
   if (bases.length === 0) die('[user] no owner delegate saved for any node')
   const report = await collectWindow({ bases, expected, read: (path, base) => userReadNode(path, base, { bare: true }) })
   if (!report.ok) process.exitCode = 1

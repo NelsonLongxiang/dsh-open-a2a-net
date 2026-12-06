@@ -18,6 +18,9 @@
 
 export const WINDOW_DAYS_REQUIRED = 7
 export const WINDOW_STATE_PATH = '/__dsh_a2a/state'
+/** The measure keeps 30 day buckets and the state face shows the newest 14 (src/window-measure.ts WINDOW_KEEP_DAYS, WINDOW_VIEW_DAYS; a unit test pins them). */
+export const WINDOW_KEEP_DAYS = 30
+export const WINDOW_VIEW_DAYS = 14
 export const WINDOW_NOTICE = 'A reading proves only the days before it was taken: READY means satisfied now. This command flips nothing; read again inside the change window and make sure no host restarted since. UNKNOWN is never counted as zero.'
 
 const DAY_MS = 86_400_000
@@ -34,7 +37,7 @@ export const normalizeHome = home => String(home).trim().replace(/\/+$/, '')
  */
 export function judgeHost(read, nowMs) {
   const home = normalizeHome(read?.home ?? '')
-  const row = { home, verdict: 'UNKNOWN', reasons: [], version: null, readAt: new Date(nowMs).toISOString(), window: null, nonZero: [] }
+  const row = { home, verdict: 'UNKNOWN', reasons: [], version: null, readAt: new Date(nowMs).toISOString(), window: null, days: [], totals: null, nonZero: [] }
   const unknown = reason => { row.reasons.push(reason); row.verdict = 'UNKNOWN'; return row }
   if (read?.ok !== true) return unknown(`${String(read?.code ?? 'failed')}: ${String(read?.error ?? 'the node did not answer')}`)
   const body = read.body
@@ -43,23 +46,42 @@ export function judgeHost(read, nowMs) {
   const w = body.originClaimWindow
   if (w === null || typeof w !== 'object' || Array.isArray(w)) return unknown('no-window: no originClaimWindow in the state (a build older than #727)')
   if (!count(w.zeroStreakDays) || typeof w.persisted !== 'boolean' || !Array.isArray(w.days) || typeof w.since !== 'string' || !DAY_SHAPE.test(w.since)) return unknown('bad-window-shape: originClaimWindow is not { since, zeroStreakDays, persisted, days[] }')
+  if (w.since > utcDay(nowMs)) return unknown('bad-window-shape: since is in the future')
   row.window = { since: w.since, zeroStreakDays: w.zeroStreakDays, persisted: w.persisted }
   if (w.persisted !== true) return unknown('not-persisted: a change of the measure is not on disk yet')
   const buckets = new Map()
   for (const d of w.days) {
     if (d === null || typeof d !== 'object' || typeof d.day !== 'string' || !DAY_SHAPE.test(d.day)) return unknown('bad-window-shape: a day bucket has no valid day')
+    if (buckets.has(d.day)) return unknown(`bad-window-shape: duplicate bucket for ${d.day}`)
     buckets.set(d.day, d)
   }
   const bucketOf = k => buckets.get(utcDay(nowMs - k * DAY_MS))
   const countsOk = b => COUNTERS.every(c => count(b[c]))
-  // The node's own streak must agree with its buckets, or the node says something its buckets do not show.
-  let own = 0
-  for (let k = 1; k <= buckets.size + 1 && k <= 14; k++) {
+  // The evidence rows: the last 7 whole days as the node reports them (whitelisted fields only) and the sum of the three counters.
+  // A bucket marked invalid, or whose counts are not integers, is shown without counting toward the sum.
+  const totals = { legacy: 0, unbound: 0, boundMiss: 0 }
+  for (let k = 1; k <= WINDOW_DAYS_REQUIRED; k++) {
     const b = bucketOf(k)
-    if (b === undefined || b.invalid === true || !countsOk(b) || COUNTERS.some(c => b[c] > 0)) break
+    if (b === undefined) continue
+    if (b.invalid === true || !countsOk(b)) { row.days.push({ day: b.day, invalid: true }); continue }
+    row.days.push({ day: b.day, legacy: b.legacy, unbound: b.unbound, boundMiss: b.boundMiss })
+    for (const c of COUNTERS) totals[c] += b[c]
+  }
+  row.totals = totals
+  // The node's own streak must agree with its buckets, or the node says something its buckets do not show. The state face
+  // shows only the newest WINDOW_VIEW_DAYS buckets (today included), so a node that has run longer shows fewer whole days
+  // than it counts: then the node may say more than the buckets show, never less, and never more than it keeps.
+  let own = 0, stopped = 'cap'
+  for (let k = 1; k <= WINDOW_KEEP_DAYS; k++) {
+    const b = bucketOf(k)
+    if (b === undefined) { stopped = 'missing'; break }
+    if (b.invalid === true || !countsOk(b) || COUNTERS.some(c => b[c] > 0)) { stopped = 'bad'; break }
     own++
   }
-  if (w.zeroStreakDays !== own && !(own >= 14 && w.zeroStreakDays >= 14)) return unknown(`streak-mismatch: the node says ${String(w.zeroStreakDays)} zero days, its buckets show ${String(own)}`)
+  const oldestShown = [...buckets.keys()].sort()[0]
+  const viewCut = stopped === 'cap' || (stopped === 'missing' && buckets.size >= WINDOW_VIEW_DAYS && oldestShown !== undefined && utcDay(nowMs - (own + 1) * DAY_MS) < oldestShown)
+  const agrees = viewCut ? w.zeroStreakDays >= own && w.zeroStreakDays <= WINDOW_KEEP_DAYS : w.zeroStreakDays === own
+  if (!agrees) return unknown(`streak-mismatch: the node says ${String(w.zeroStreakDays)} zero days, its buckets show ${String(own)}${viewCut ? ' (the view is cut at ' + String(WINDOW_VIEW_DAYS) + ' buckets)' : ''}`)
   let before = 0
   for (let k = 1; k <= WINDOW_DAYS_REQUIRED; k++) {
     const day = utcDay(nowMs - k * DAY_MS)
@@ -91,7 +113,7 @@ export function judgeFleet(rows, expected) {
     for (const home of list) {
       if (byHome.has(home)) continue
       missing.push(home)
-      hosts.push({ home, verdict: 'UNKNOWN', reasons: ['not-read: listed by the owner but not read by this command'], version: null, readAt: null, window: null, nonZero: [] })
+      hosts.push({ home, verdict: 'UNKNOWN', reasons: ['not-read: listed by the owner but not read by this command'], version: null, readAt: null, window: null, days: [], totals: null, nonZero: [] })
     }
   }
   const unlisted = list === null ? [] : rows.filter(r => !list.includes(r.home)).map(r => r.home)
@@ -125,6 +147,7 @@ export function windowLines(report) {
     const w = r.window === null ? '' : `  zero-days ${String(r.window.zeroStreakDays)}  since ${r.window.since}  persisted ${String(r.window.persisted)}`
     lines.push(`${r.home}  ${r.verdict}${r.version === null ? '' : '  v' + r.version}${w}`)
     for (const reason of r.reasons) lines.push(`    ${reason}`)
+    if (r.totals !== null) lines.push(`    last 7 whole days (${String(r.days.length)} buckets read): legacy ${String(r.totals.legacy)}, unbound ${String(r.totals.unbound)}, boundMiss ${String(r.totals.boundMiss)}`)
     for (const d of r.nonZero) lines.push(`    non-zero ${d.day}: legacy ${String(d.legacy)}, unbound ${String(d.unbound)}, boundMiss ${String(d.boundMiss)}`)
   }
   for (const home of report.unlisted) lines.push(`${home}  read but not on the owner's list (the list may be incomplete)`)

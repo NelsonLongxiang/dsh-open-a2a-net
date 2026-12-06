@@ -46,6 +46,8 @@ describe('a2a user window on a real node', () => {
       expect(one).toMatchObject({ ok: false, verdict: 'NOT_READY', expected: null, summary: { hosts: 1, ZERO: 0, DRAINING: 1, UNKNOWN: 0 } })
       expect(one.hosts[0]).toMatchObject({ home: a.baseUrl, verdict: 'DRAINING', window: { zeroStreakDays: 0, persisted: true }, nonZero: [] })
       expect(typeof one.hosts[0].version).toBe('string')
+      // A node that started today has no whole day yet: no day rows, and the sums are zero.
+      expect(one.hosts[0]).toMatchObject({ days: [], totals: { legacy: 0, unbound: 0, boundMiss: 0 } })
       expect(single.stdout).not.toMatch(/fixture-delegate|apiKey/)
 
       // Two saved nodes and an owner list that names a third nobody read: the dead node and the one with no delegate are rows of their own, both UNKNOWN.
@@ -59,6 +61,13 @@ describe('a2a user window on a real node', () => {
       expect(by[dead].reasons[0]).toMatch(/^unreachable/)
       // A listed host with no saved delegate is read too, and answers no-delegate: a row, never a silent omission.
       expect(by[absent]).toMatchObject({ verdict: 'UNKNOWN', reasons: [expect.stringMatching(/^no-delegate/)] })
+
+      // The owner's list may spell a saved host with a trailing slash: still one row for it, and the other saved host is named as unlisted.
+      const slash = join(cliHome, 'fleet-slash.txt')
+      writeFileSync(slash, a.baseUrl + '/\n')
+      const dup = JSON.parse((await cli(cliHome, ['user', 'window', '--expect', slash, '--json'])).stdout)
+      expect(dup.hosts.map((h: { home: string }) => h.home).sort()).toEqual([a.baseUrl, dead].sort())
+      expect(dup).toMatchObject({ expected: [a.baseUrl], unlisted: [dead], missing: [] })
 
       // Human lines name each host and the fleet verdict.
       const text = await cli(cliHome, ['user', 'window', '--expect', list])
