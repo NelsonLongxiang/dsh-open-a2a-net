@@ -52,7 +52,7 @@ describe('a2a user window on a real node', () => {
       const fleet = await cli(cliHome, ['user', 'window', '--expect', list, '--json'])
       expect(fleet.code).toBe(1)
       const all = JSON.parse(fleet.stdout)
-      expect(all).toMatchObject({ ok: false, verdict: 'NOT_READY', missing: [], unlisted: [], summary: { hosts: 3, ZERO: 0, DRAINING: 1, UNKNOWN: 2 } })
+      expect(all).toMatchObject({ ok: false, verdict: 'NOT_READY', expected: [a.baseUrl, dead, absent], missing: [], unlisted: [], summary: { hosts: 3, ZERO: 0, DRAINING: 1, UNKNOWN: 2 } })
       const by = Object.fromEntries(all.hosts.map((h: { home: string }) => [h.home, h]))
       expect(by[a.baseUrl].verdict).toBe('DRAINING')
       expect(by[dead]).toMatchObject({ verdict: 'UNKNOWN' })
