@@ -154,7 +154,7 @@ import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
-import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BuilderRequestStore, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { readSeatStatus } from './user-sessions.ts'
+import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
@@ -2302,6 +2302,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // superagent design v4, PR-B: superagent's domain engine in this host (on by default, idle until a team is bound). The router gets
   // candidate cards in its own session (host relay, not A2A) and decides only through the superagent_* tools.
   let staffing: StaffingExecutor | undefined
+    // #903 P0 card: the node's blueprint cards, built with the builder face below (the teams' deps reach them lazily).
+    let blueprintCards: BlueprintCards | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
   const structuredConsent = config.superagentStructuredConsent === true
@@ -2415,6 +2417,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // A session not loaded yet is skipped; the next start or pool change applies it.
     selectModel: (sessionId, pick) => selectSessionModel(sessionNodes.has(sessionId), ctx.get('sessionController' as never), sessionId, pick),
     staffingDecided: (changeId, team, confirmed) => { const ref = staffingTeamRef(superagentTeams!, team); if (ref !== undefined) void staffing?.cardDecided(changeId, ref, confirmed) },
+    blueprintCards: {
+      claim: (blueprint, card) => blueprintCards?.claim(blueprint, card) ?? { ok: false, code: 'unavailable', error: 'blueprint cards are not ready on this host' },
+      release: (blueprint, card) => { blueprintCards?.release(blueprint, card) },
+      run: async (blueprint, card, via) => { await blueprintCards?.run(blueprint, card, via) },
+      declined: (blueprint, card) => { blueprintCards?.declined(blueprint, card) },
+    },
     mcpToolsChanged: () => teamMcpTools?.refresh(),
     registeredTools: () => {
       const registry = ctx.get('tools') as { schemas?(scope?: object): ReadonlyArray<{ name: string }> } | undefined
@@ -2645,7 +2653,19 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
     const builderDiffContext = () => ({ hostId: `${config.team}@${ownCanvasFingerprint}`, teamOfCanvas: (canvas: string) => { const team = superagentTeams!.ofCanvas(canvas); const id = team === undefined ? undefined : superagentTeams!.idOf(team); return id === undefined ? undefined : id === '' ? 'primary' : id }, canvasRequesters: (canvas: string) => canvasStore.requestersOf(canvas), canvasesOfHandle: (handle: string) => canvasStore.list().filter(name => canvasStore.requestersOf(name).includes(handle) || canvasStore.membersOf(name).includes(handle)), cliHomeOf: (handle: string) => canvasStore.cliHomeOf(handle) })
     const combinedBuilderDiff = { ...builderDiff, diffContext: () => ({ ...builderDiff.diffContext(), ...builderDiffContext() }) }
-    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason) } }))
+    const blueprintRuleRevision = (teamId: string, scope: string): number | undefined => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never)
+    blueprintCards = new BlueprintCards({
+      staffing: () => staffing,
+      reviewOf: id => builderRequests.reviewOf(id),
+      threadOf: entry => builderRequests.boundThreadForBlueprint(entry.id, entry.by.session),
+      ruleRevision: blueprintRuleRevision,
+      diff: entry => buildBlueprintView(entry, { teamRules: combinedBuilderDiff.teamRules, diffContext: combinedBuilderDiff.diffContext(), ruleRevision: blueprintRuleRevision, review: undefined, thread: undefined, nowMs: Date.now() }).diff,
+      now: () => Date.now(),
+      ttlHours: BLUEPRINT_REVIEW_TTL_MS / 3_600_000,
+      propose: (blueprint, question, reason) => superagentTeams!.get(undefined)?.proposeBlueprintCard(blueprint, question, reason),
+      log: message => { logger.warn('a2a: blueprint card: %s', message) },
+    }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
+    whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), withdraw: (id, reason) => staffing === undefined ? { ok: false, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : { card: row.card, state: row.state } } } }))
     whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,

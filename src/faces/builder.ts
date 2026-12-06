@@ -122,6 +122,10 @@ export interface BuilderBlueprintFaceDeps {
   readonly diffContext?: () => DiffContext
   readonly ruleRevision: (teamId: string, scope: string) => number | undefined
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
+  /** #903 P0 card: raise (or find) the node-local card of a blueprint that now holds a pass review. */
+  readonly raiseCard?: (id: string) => { ok: true; card: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string }
+  /** #903 P0 card: the card a blueprint has, and where it stands. */
+  readonly cardOf?: (id: string) => { card: string; state: string } | undefined
   readonly now?: () => number
   /** #852 B0: this host's id (`<team>@<fingerprint>`) and, when it has one, a generation, for the read-only standing-authorization preview. Absent: the host binding is unprovable. */
   readonly hostIdentity?: () => { readonly id: string; readonly generation?: string }
@@ -207,6 +211,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
               thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
               nowMs,
             }),
+            ...(d.blueprints.cardOf?.(entry.id) !== undefined ? { p0Card: d.blueprints.cardOf(entry.id) } : {}),
           })
           return
         }
@@ -334,7 +339,10 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
             notes: checked.notes,
             reviewer: requester,
           })
-          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash } })
+          // #903 P0 card: a pass review is what lets the node raise the card for the browser owner; any other verdict raises none.
+          const raised = checked.verdict === 'pass' ? d.blueprints.raiseCard?.(entry.id) : undefined
+          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash },
+            ...(raised !== undefined ? { p0Card: raised.ok ? { ok: true, card: raised.card, ...(raised.reused === true ? { reused: true } : {}), ...(raised.superseded !== undefined ? { superseded: raised.superseded } : {}) } : { ok: false, code: raised.code, error: raised.error } } : {}) })
           return
         }
         if (fields.action === 'withdraw') {
