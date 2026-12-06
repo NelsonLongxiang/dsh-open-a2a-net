@@ -976,7 +976,8 @@ async function userReadNode(path, base, opts = {}) {
   let res
   try {
     const key = typeof saved.key === 'string' && flag('--key') === undefined && envValue('A2A_KEY') === undefined ? { 'X-API-Key': saved.key } : {}
-    res = await homeFetch(`${base}${path}`, { method: 'GET', headers: { ...keyHeaders(), ...key, 'X-DSH-Owner-Delegate': saved.token } })
+    // The delegate is looked up by the saved spelling of the home; the URL is built without its trailing slash (`//__dsh_a2a/...` is not a route).
+    res = await homeFetch(`${String(base).replace(/\/+$/, '')}${path}`, { method: 'GET', headers: { ...keyHeaders(), ...key, 'X-DSH-Owner-Delegate': saved.token } })
   } catch (error) { return { ok: false, home: base, code: 'unreachable', error: `unreachable: ${String(error?.message ?? error)}` } }
   let out
   try { out = await res.json() } catch { return { ok: false, home: base, code: 'bad-reply', status: res.status, error: `HTTP ${String(res.status)}: not a JSON reply` } }

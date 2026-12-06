@@ -76,6 +76,21 @@ describe('a2a user window on a real node', () => {
     } finally { await a.dispose() }
   })
 
+  it('reads a host saved with a trailing slash once, under its saved spelling, even when the owner\'s list spells it without one', async () => {
+    const a = await bootNode({ name: 'S', session: 'mesh-window-slash', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    try {
+      const cliHome = tmpHome()
+      saveDelegates(cliHome, [a.baseUrl + '/'])
+      const list = join(cliHome, 'fleet.txt')
+      writeFileSync(list, a.baseUrl + '\n')
+      const out = await cli(cliHome, ['user', 'window', '--expect', list, '--json'])
+      const report = JSON.parse(out.stdout)
+      expect(report.hosts).toHaveLength(1)
+      expect(report.hosts[0]).toMatchObject({ home: a.baseUrl, verdict: 'DRAINING' })
+      expect(report).toMatchObject({ expected: [a.baseUrl], unlisted: [], missing: [] })
+    } finally { await a.dispose() }
+  })
+
   it('refuses to run with no saved delegate, and reads nothing', async () => {
     const cliHome = tmpHome()
     const out = await cli(cliHome, ['user', 'window', '--all', '--json'])

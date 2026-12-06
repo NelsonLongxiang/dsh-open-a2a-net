@@ -201,7 +201,7 @@ describe('a node that ran longer than the state face shows (review P0)', () => {
 
 describe('the evidence rows (review P1)', () => {
   it('a ZERO host carries the last 7 whole days as the node reports them and the sum of the three counters', () => {
-    const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days: [{ ...zero(0), secret: 'SECRET-DAY-FIELD' }, ...zeros(10)] }))
+    const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days: [zero(0), ...zeros(10).map((d, i) => i === 2 ? { ...d, secret: 'SECRET-DAY-FIELD' } : d)] }))
     expect(row.verdict).toBe('ZERO')
     expect(row.days).toEqual(Array.from({ length: 7 }, (_, i) => zero(i + 1)))
     expect(row.totals).toEqual({ legacy: 0, unbound: 0, boundMiss: 0 })
