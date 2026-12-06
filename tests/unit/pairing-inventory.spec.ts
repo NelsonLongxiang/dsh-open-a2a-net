@@ -40,6 +40,11 @@ describe('pairingInventory', () => {
     expect(inv.summary.links).toBe(1)
   })
 
+  it('finds the cached card when the cache key is spelled differently from peers (trailing slash either way)', () => {
+    expect(pairingInventory({ ...base, peers: [A], cards: [{ url: A + '/', card: card(KA, 'zone-a') }] }).edges[0]).toMatchObject({ cardState: 'cached', team: 'zone-a', fingerprint: canvasOwnerFingerprint(KA) })
+    expect(pairingInventory({ ...base, peers: [A + '/'], cards: [{ url: A, card: card(KA) }] }).edges[0]).toMatchObject({ cardState: 'cached', fingerprint: canvasOwnerFingerprint(KA) })
+  })
+
   it('shows the per-peer claim URL that only serves this link, matched whatever the key\'s spelling', () => {
     const inv = pairingInventory({ ...base, peers: [A, B], originClaimByPeer: { [A + '/']: 'http://self.tailnet:3081' } })
     expect(inv.edges[0]).toMatchObject({ claimOverride: 'http://self.tailnet:3081' })
