@@ -15,7 +15,7 @@ import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
 import { consentPayloadHash, type StructuredConsentGate } from './consent-gate.ts'
 import { ASSISTANT_PRESET } from './role-tools.ts'
-import type { StaffingChange, StaffingEntry, StaffingExecutor } from './staffing.ts'
+import { networkEffect, type StaffingChange, type StaffingEntry, type StaffingExecutor } from './staffing.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -186,6 +186,8 @@ export interface DiffTeamState {
 
 /** Optional current host state for canvas and session operations in `blueprintDiff` (#968 I2). */
 export interface DiffContext extends BlueprintDiffContext {
+  /** #838 E: the host the blueprint names as its target; shown as the first line of the diff. */
+  readonly targetHost?: string
   readonly canvases?: Readonly<Record<string, readonly string[]>>
   readonly sessions?: Readonly<Record<string, { readonly joined?: boolean; readonly title?: string; readonly titlePinned?: boolean; readonly seatName?: string }>>
   readonly nameOf?: (session: string) => string
@@ -201,6 +203,17 @@ const formatSettingValue = (key: string, s: NonNullable<DiffTeamState['settings'
 
 /** What a blueprint changes, in lines the owner reads before agreeing (TB3, #968 I2: current and proposed values). */
 export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string) => DiffTeamState | undefined, context?: DiffContext): string[] {
+  const lines = blueprintOpLines(ops, current, context)
+  return context?.targetHost !== undefined ? [`目标主机：${context.targetHost}（不是这台主机就不会执行）`, ...lines] : lines
+}
+
+/** The diff's wording for when a network op's keys take effect (`networkEffect` is what the executor reports). */
+const networkEffectText = (keys: readonly string[]): string => {
+  const effect = networkEffect(keys)
+  return effect === 'at once' ? '热加载，立即生效，无需重启' : effect === 'after a restart' ? '重启后生效，重启由你做' : '其中 announce 重启后生效，其余热加载立即生效'
+}
+
+function blueprintOpLines(ops: StaffingChange['ops'], current: (team: string) => DiffTeamState | undefined, context?: DiffContext): string[] {
   const rules = (value: unknown): string => Array.isArray(value) ? value.map(r => `「${String((r as { name?: unknown }).name)}」${String((r as { text?: unknown }).text)}`).join('；') : String(value)
   const labelSession = (id: string): string => {
     const raw = context?.nameOf?.(id)
@@ -273,10 +286,12 @@ export function blueprintDiff(ops: StaffingChange['ops'], current: (team: string
       }
       return head
     }
-    if (input.op === 'network.set') return `${n} 本机网络设置改为：${Object.entries(p).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('；')}（重启后生效，重启由你做）`
-    if (input.op === 'network.peer.add') return `${n} 本机对等方加 ${String(p.url)}（重启后生效）`
-    if (input.op === 'network.peer.remove') return `${n} 本机对等方去掉 ${String(p.url)}（重启后生效）`
-    if (input.op === 'network.originClaimByPeer.set') return p.url === '' ? `${n} 去掉对 ${String(p.peer)} 的单独回拨地址（重启后生效）` : `${n} 对 ${String(p.peer)} 单独声明回拨地址 ${String(p.url)}（重启后生效；键须与 peers 写法一致）`
+    if (input.op === 'network.set') return `${n} 本机网络设置改为：${Object.entries(p).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('；')}（${networkEffectText(Object.keys(p))}${'originClaimAudiences' in p ? '；整表替换会冲掉本机已有受众，请改用 network.audience.add / network.audience.remove，整表写入将在后续版本移除' : ''}）`
+    if (input.op === 'network.peer.add') return `${n} 本机对等方加 ${String(p.url)}（${networkEffectText(['peers'])}）`
+    if (input.op === 'network.peer.remove') return `${n} 本机对等方去掉 ${String(p.url)}（${networkEffectText(['peers'])}；已缓存的名片与签名发现项一并清掉）`
+    if (input.op === 'network.originClaimByPeer.set') return p.url === '' ? `${n} 去掉对 ${String(p.peer)} 的单独回拨地址（${networkEffectText(['originClaimByPeer'])}）` : `${n} 对 ${String(p.peer)} 单独声明回拨地址 ${String(p.url)}（${networkEffectText(['originClaimByPeer'])}；键须与 peers 写法一致）`
+    if (input.op === 'network.audience.add') return `${n} 本机受众加 ${String(p.url)}（${networkEffectText(['originClaimAudiences'])}；只加这一项，其余受众不动）`
+    if (input.op === 'network.audience.remove') return `${n} 本机受众去掉 ${String(p.url)}（${networkEffectText(['originClaimAudiences'])}；只去这一项，其余受众不动）`
     if (input.op === 'canvas.create') {
       const canvas = String(p.canvas)
       const head = `${n} 新建普通画布 ${canvas}`
@@ -413,26 +428,28 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const noExecutor = { ok: false, code: 'no-staffing', error: 'this host has no staffing executor' }
   ctx.tools.register(defineTool({
     name: 'superagent_blueprint_propose',
-    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. External requesters on a superagent team canvas (#856, superagent team canvas only, CLI handles only, add/remove one at a time): canvas.requester.add {canvas, handle: <name>/<16 hex>, home?}, canvas.requester.remove {canvas, handle}; registers wire-level admission only, never adds a team member and never touches bots or rules. Network settings of this host (#808 P2, take effect on restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}; an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
+    description: 'Team builder only: record a blueprint — one batch of staffing changes — as pending. Nothing changes yet. ops: team.create {canvas, router}, member.add {team, session, profile?: {role, rules[], repo}}, member.retire {team, seatId} (a local member leaves the team; not the router, not one working on a ticket), team.rules.set {team, scope: team | dispatch | member:<seatId>, value}, team.github.set {team, enabled?, allowed?: GitHub logins of people whose comments count, repos?: owner/name[], intake?: mention | all} (the GitHub Source of the team; keys left out stay). An observer is a member: member.add a session created under the superagent-observer preset. Plain canvases (#808, not a superagent team canvas): canvas.create {canvas}, canvas.member.add {canvas, member: a local session id, a zone-qualified remote session or a CLI handle such as superagent-team/<16 hex>, home?}, canvas.member.remove {canvas, member}; a remote member is the explicit record cross-host admission reads. External requesters on a superagent team canvas (#856, superagent team canvas only, CLI handles only, add/remove one at a time): canvas.requester.add {canvas, handle: <name>/<16 hex>, home?}, canvas.requester.remove {canvas, handle}; registers wire-level admission only, never adds a team member and never touches bots or rules. Network settings of this host (#808 P2; peers, originClaimUrl, originClaimAudiences, originClaimByPeer and teamScope are hot-loaded and take effect at once, #838 H; only announce waits for a restart): network.set {announce?, teamScope?, originClaimUrl?, originClaimAudiences?}, network.peer.add {url}, network.peer.remove {url}, network.originClaimByPeer.set {peer, url (an empty url removes it)}, network.audience.add {url} and network.audience.remove {url} (one audience at a time; prefer them to a whole-list originClaimAudiences in network.set, which will be removed); an originClaimByPeer key must be written exactly as in peers. Never apiKey, linkKeys or teamJoinAllowlist. Approvers, joins and seat names (#808 P3): team.approvers.set {team, approvers: session ids, [] clears}, session.join {session: a live local session}, session.seatName.set {session, name (an empty name clears it)}, session.title.set {session, title} (the title shown in the session list; a live local session only; the host then keeps it fixed instead of generating one). A2A settings of a team (#808 P4; owner 2026-11-23: the A2A ones only): team.settings.set {team, sources?: {a2a}, progressOff?, decisionPush?, reviewer?: an A2A address or null}. Every other team setting (intake, models, prompts, limits, pause, tools, MCP, prepare, repos) stays in the workbench GUI; never allowed or bots. Changes on the other host belong to the blueprint of the builder there: list them for the owner. A new team is named by its canvas; an existing team by its id from superagent_org_read. Only existing sessions. Show the owner the returned diff and wait for their own reply; then call superagent_blueprint_apply.',
     parameters: {
       summary: { type: 'string', required: true, description: 'What the blueprint does, in the owner\'s language.' },
+      targetHost: { type: 'string', description: 'Optional (#838 E): the host id this blueprint is written for, `<team>@<fingerprint>` as the host and the owner page show it. A host that is not it refuses the blueprint (`wrong-host`), at proposal and again when it would run. Name it whenever the blueprint changes the network settings of a host.' },
       ops: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The operations, in order: { op, params }.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('blueprint', value) },
     presentCall: () => ({ card: 'generic', title: 'blueprint (propose)', kind: 'other', rawInput: {} }),
-    execute: async (args: { summary?: string; ops?: unknown }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { summary?: string; ops?: unknown; targetHost?: unknown }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const staffing = blueprints.staffing(); if (staffing === undefined) return noExecutor
+      const targetHost = typeof args.targetHost === 'string' && args.targetHost.trim() !== '' ? args.targetHost.trim() : undefined
       const ops = (Array.isArray(args.ops) ? args.ops : []) as StaffingChange['ops']
-      const change: StaffingChange = { id: `bp-${randomBytes(4).toString('hex')}`, source: 'owner-local', by: { session, name: '组队顾问' }, summary: String(args.summary ?? '').slice(0, 500), ops }
+      const change: StaffingChange = { id: `bp-${randomBytes(4).toString('hex')}`, source: 'owner-local', by: { session, name: '组队顾问' }, summary: String(args.summary ?? '').slice(0, 500), ...(targetHost !== undefined ? { targetHost } : {}), ops }
       const out = await staffing.submit(change)
       if (!out.ok) return { ok: false, code: out.code, error: out.error }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
-      const diffText = blueprintDiff(ops, blueprints.teamRules, blueprints.diffContext?.()).join('\n')
+      const diffText = blueprintDiff(ops, blueprints.teamRules, targetHost !== undefined ? { ...blueprints.diffContext?.(), targetHost } : blueprints.diffContext?.()).join('\n')
       let consentHash: string | undefined
       if (blueprints.structuredConsent === true && blueprints.consentGate !== undefined) {
-        consentHash = consentPayloadHash('blueprint', out.entry.id, { summary: out.entry.summary ?? '', ops: out.entry.ops })
+        consentHash = consentPayloadHash('blueprint', out.entry.id, { summary: out.entry.summary ?? '', ops: out.entry.ops, ...(out.entry.targetHost !== undefined ? { targetHost: out.entry.targetHost } : {}) })
         blueprints.consentGate.register({ kind: 'blueprint', proposalId: out.entry.id, contentHash: consentHash, session, summary: out.entry.summary ?? out.entry.id, preview: diffText })
       }
       return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: diffText,
@@ -456,7 +473,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
       let agreedVia: string
       const useStructured = blueprints.structuredConsent === true && blueprints.consentGate !== undefined
       if (useStructured) {
-        const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops })
+        const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops, ...(entry.targetHost !== undefined ? { targetHost: entry.targetHost } : {}) })
         const claimed = blueprints.consentGate!.claim('blueprint', entry.id, currentHash)
         if (!claimed.ok) {
           if (claimed.code === 'rejected') staffing.withdraw(entry.id, session)
