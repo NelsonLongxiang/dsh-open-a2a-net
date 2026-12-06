@@ -192,6 +192,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
 | Node operations | `user node status`, `install`, `rollback`, `restart` |
 | Builder | `user builder inventory`, `list`, `plan`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
+| OriginClaim window (#64) | `user window [--all] [--expect <host list>]`: read-only evidence pack, per host `ZERO` / `DRAINING` / `UNKNOWN`, fleet `READY` only against an owner-supplied host list |
 
 Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 

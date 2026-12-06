@@ -61,6 +61,7 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
+          · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
 pi 席位:  publish --pi-seat · publish --renew (keeps the last publish's declarations) · ticket read|idle [--text T] [--ticket ID --event ID] · ticket ack|handback --trigger ID -- <text> · ticket report --ticket ID --state S [--question Q --options A|B --recommended A [--level P1]] -- <summary>
           · ticket error [--transient] -- <what failed> · pi install [--dir DIR] [--force]   (docs/design/superagent-pi-platform.md)
@@ -122,7 +123,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
+const VALUE_FLAGS = new Set(['--expect', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--open-only', '--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 
@@ -939,6 +940,26 @@ function npmDeclaration(path, tgz) {
   }
 }
 
+// #64 S1: the read-only evidence pack for closing the OriginClaim unbound window (docs/design/64-origin-claim-window-close.md §2).
+// Every saved node is read once with GET; a node that cannot answer is a row of its own. READY needs --expect (the owner's host list).
+async function cmdUserWindow(words) {
+  if (words.length !== 0) usage('usage: a2a user window [--all] [--expect <host list file>] [--json]')
+  const { collectWindow, windowLines, parseExpected } = await import('./user-window.mjs')
+  const expectFile = flag('--expect')
+  let expected = null
+  if (expectFile !== undefined) {
+    try { expected = parseExpected(readFileSync(expectFile, 'utf8')) } catch (error) { die(`[user] cannot read the host list ${expectFile}: ${String(error?.message ?? error)}`) }
+    if (expected.length === 0) die(`[user] the host list ${expectFile} names no host`)
+  }
+  const saved = Object.keys(readDelegates().homes)
+  const bases = expected !== null || has('--all') ? [...new Set([...saved, ...(expected ?? [])])] : [homeKey()]
+  if (bases.length === 0) die('[user] no owner delegate saved for any node')
+  const report = await collectWindow({ bases, expected, read: (path, base) => userReadNode(path, base, { bare: true }) })
+  if (!report.ok) process.exitCode = 1
+  if (has('--json')) { console.log(JSON.stringify(report)); return }
+  for (const line of windowLines(report)) console.log(line)
+}
+
 // #903 S1: the team builders of a node, read-only — the inventory a builder sees and the builder sessions. --all reads
 // every home that has a saved owner delegate; a home that cannot answer is named with why, never left out.
 /**
@@ -946,7 +967,7 @@ function npmDeclaration(path, tgz) {
  * with no saved delegate, a network failure or a body that is not JSON each become `{ ok: false, home, code, error }`,
  * so the remaining nodes are still read.
  */
-async function userReadNode(path, base) {
+async function userReadNode(path, base, opts = {}) {
   const saved = readDelegates().homes[base]
   if (saved === undefined || typeof saved.token !== 'string') return { ok: false, home: base, code: 'no-delegate', error: `no owner delegate saved for ${base}` }
   let res
@@ -957,6 +978,11 @@ async function userReadNode(path, base) {
   let out
   try { out = await res.json() } catch { return { ok: false, home: base, code: 'bad-reply', status: res.status, error: `HTTP ${String(res.status)}: not a JSON reply` } }
   if (res.status === 401) return { ok: false, home: base, code: 'unauthorized', status: 401, error: String(out?.error ?? 'the node refused the delegate (401): issue or import a fresh one') }
+  // #64 S1: the state face answers a bare object (no `ok`); `bare` keeps its body apart from the row instead of spreading it.
+  if (opts.bare === true) {
+    if (res.status !== 200) return { ok: false, home: base, code: `http-${String(res.status)}`, status: res.status, error: String(out?.error ?? `HTTP ${String(res.status)}`) }
+    return { ok: true, home: base, body: out }
+  }
   if (res.status >= 400 || out?.ok !== true) return { ok: false, home: base, code: String(out?.code ?? `http-${String(res.status)}`), status: res.status, error: String(out?.error ?? `HTTP ${String(res.status)}`) }
   return { home: base, ...out, ok: true }
 }
@@ -1186,6 +1212,7 @@ async function cmdUser() {
   if (sub === 'revoke') { const [id] = words; if (id === undefined) usage('usage: a2a user revoke <id>'); printOut(await userCall('POST', '/__dsh_a2a/owner-delegates', { action: 'revoke', id }), out => console.log(out.ok ? `[user] ${id} revoked` : `[user] no live delegate ${id}`)); return }
   if (sub === 'node') { await cmdUserNode(words); return }
   if (sub === 'builder') { await cmdUserBuilder(words); return }
+  if (sub === 'window') { await cmdUserWindow(words); return }
   if (sub === 'teams') { printOut(await userCall('GET', '/__dsh_a2a/superagent/teams'), out => { for (const t of out.teams ?? []) console.log(`${String(t.id || '(primary)').padEnd(24)} ${String(t.address ?? '')}  ${t.open ? 'open' : 'closed'}${typeof t.label === 'string' ? `  ${t.label}` : ''}`) }); return }
   const team = flag('--team')
   if (sub === 'watch') {
