@@ -499,7 +499,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           const otherTeamId = waitingOnOtherTeam !== undefined ? (typeof waitingOnOtherTeam.teamId === 'string' ? waitingOnOtherTeam.teamId : '') : undefined
           const peerCard = (team?.isPeerChannelCard(id) ?? false) || waitingOnOtherTeam?.source === 'peer-channel'
             || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isPeerChannelCard(id) ?? false))
-          if (!requireBrowserOwner(req, send, !peerCard)) return
+          // #903 P0 card: a blueprint card is the browser owner's alone, like a peer-channel one: no owner delegate, whatever its scope.
+          const blueprintCard = (team?.isBlueprintCard(id) ?? false) || waitingOnOtherTeam?.source === 'blueprint'
+            || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isBlueprintCard(id) ?? false))
+          if (!requireBrowserOwner(req, send, !peerCard && !blueprintCard)) return
           if (waitingOnOtherTeam !== undefined && otherTeamId !== undefined) {
             const error = otherTeamId === '' ? '这张卡属于主团队（teamId 为空），请不要传错 teamId' : `这张卡属于团队 ${otherTeamId}，请带 teamId`
             send(200, { ok: false, code: 'team', teamId: otherTeamId, error })
@@ -516,7 +519,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             }).catch(() => send(503, { ok: false, code: 'unavailable' }))
             return
           }
-          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, false, questionVersion))
+          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, blueprintCard, questionVersion))
         })
       }),
     }), 'a2a: superagent decisions face')

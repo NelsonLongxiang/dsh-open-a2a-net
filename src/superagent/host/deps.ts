@@ -57,6 +57,13 @@ export interface SuperagentHostDeps {
   readonly hasTool?: (sessionId: string, name: string) => boolean
   /** Staffing changes (S1a): a team's confirmation card for a change was decided. */
   readonly staffingDecided?: (changeId: string, team: import('./index.ts').SuperagentHost, confirmed: boolean) => void
+  /** #903 P0 card: what the host asks of the node's blueprint cards when the browser owner decides one. */
+  readonly blueprintCards?: {
+    claim(blueprint: string, card: string): { readonly ok: true; readonly entry: { readonly hash: string } } | { readonly ok: false; readonly code: string; readonly error: string }
+    release(blueprint: string, card: string): void
+    run(blueprint: string, card: string, via: string): Promise<void>
+    declined(blueprint: string, card: string): void
+  }
   /** superagent-team-mcp: the HTTP exchange with a team's MCP server (fetch by default; a stub in tests). */
   readonly mcpTransport?: import('./team-mcp.ts').McpTransport
   /** The node's identity at the market, for seat-token exchanges signed with the node key (owner 2026-11-13). */
