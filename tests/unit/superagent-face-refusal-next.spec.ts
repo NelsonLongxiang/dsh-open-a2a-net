@@ -73,12 +73,12 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
  * Every code this face can send that has no next step of its own, so it leaves with the honest fallback.
  *
  * How this list was drawn (#282 review round 3, must-fix 2: the earlier list started from seven service methods and
- * missed whole families). From every one of the face's 133 `send(...)` calls, following what each sends: an object
- * written there, or a service return value, a local, a spread, a conditional, a helper of this face, or a method of the
- * receiver's declared type (SuperagentHost, StaffingExecutor, SuperagentTeams, OwnerPairings). Three codes were closed
- * by reading the source, where the walk could not follow the value: two come in through an injected dependency (`files`,
- * `file-not-granted`), and `already-decided` sits in a branch of `decide()` the walk does not reach. That gives 113 codes
- * this face sends: 38 of them now have a next step in the table above, and the `PASSTHROUGH_FALLBACK` list below is the rest.
+ * missed whole families). From every `send(...)` call of the face, following what each sends: an object written there, or a
+ * service return value, a local, a spread, a conditional, a helper of this face (with its arguments bound), or a
+ * method of the receiver's declared type (SuperagentHost, StaffingExecutor, SuperagentTeams, OwnerPairings).
+ * Three codes were closed by reading the source, where that walk cannot follow the value: two come in through an
+ * injected dependency (`files`, `file-not-granted`), and `already-decided` sits in a branch of `decide()` the walk does
+ * not reach. The counts are not written here on purpose: they go stale, and the array below is the fact.
  *
  * These are the caller's own refusals and their error text already names the input or precondition, so the fallback
  * (read the error in this reply, correct it and resend) is the truth for them. When one gets a next step of its own it moves
