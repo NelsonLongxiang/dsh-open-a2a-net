@@ -19,7 +19,7 @@ const ORIGIN = 'https://dsh.example.test:18443'
 const contexts: Context[] = []
 afterEach(async () => { for (const ctx of contexts.splice(0)) await ctx.fiber.dispose() })
 
-async function fixture() {
+async function fixture(extra: Record<string, unknown> = {}) {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
@@ -39,6 +39,7 @@ async function fixture() {
     blobStore: { list: () => [], read: () => undefined },
     staffing: { list: () => [] },
     joinedSessions: { has: () => false },
+    ...extra,
   } as unknown as SuperagentFaceDeps
   registerSuperagentFaces(ctx.webServer, deps)
   const send = (path: string, body?: Record<string, unknown>) => new Promise<{ status: number; data: Record<string, unknown> }>(
@@ -137,4 +138,12 @@ describe('#282 S1 superagent face: refusals reach the socket with next (real HTT
     }
   })
 
+  // #282 review round 3 (the suggested item, pinned): the root-team link check is an injected dependency whose words cannot be
+  // derived from, so `admit-root` names its code. Dropping that code made this read as a fault of this host.
+  it('a root team whose link cannot be made keeps its explicit code team and its own words', async () => {
+    const f = await fixture({ linkRequester: async () => ({ ok: false, error: 'link check did not finish in time' }) })
+    const reply = await f.send('/__dsh_a2a/superagent', { action: 'admit-root', teamId: 'ops', handle: 'root/0123456789abcdef' })
+    expectRefusal(reply, 200, 'team')
+    expect(reply.data.error).toBe('link check did not finish in time')
+  })
 })
