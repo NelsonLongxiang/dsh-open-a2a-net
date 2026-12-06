@@ -60,8 +60,17 @@ export interface TeamRolePromptDeps {
   readonly warn?: (message: string) => void
 }
 
+/**
+ * What the resident section holds for one session right now. `resident`: text to show. `empty`: the session is a team session and
+ * its definitions render to nothing (nothing is dropped from a ticket card either). `unavailable`: the section is off, the session
+ * has no team or no team role here, or rendering failed: the section cannot be relied on, so a ticket card must keep its own lines.
+ */
+export type TeamRoleSectionStatus = 'resident' | 'empty' | 'unavailable'
+
 export interface TeamRolePromptResolver {
   readonly resolve: (sessionId: string | undefined) => string
+  /** Read-only probe for the host (#961 S2): does not touch the hit and miss counters. */
+  readonly status: (sessionId: string | undefined) => TeamRoleSectionStatus
   readonly clearCache: () => void
   readonly stats: () => { readonly hits: number; readonly misses: number }
 }
@@ -159,40 +168,48 @@ export function createTeamRolePromptResolver(deps: TeamRolePromptDeps): TeamRole
   const cache = new Map<string, { key: string; text: string }>()
   let hits = 0
   let misses = 0
-  const resolve = (sessionId: string | undefined): string => {
+  const compute = (sessionId: string | undefined, count: boolean): { readonly text: string; readonly status: TeamRoleSectionStatus } => {
     try {
-      if (!deps.enabled() || typeof sessionId !== 'string' || sessionId === '') return ''
+      if (!deps.enabled() || typeof sessionId !== 'string' || sessionId === '') return { text: '', status: 'unavailable' }
       const team = deps.teamOfSession(sessionId)
       if (team === undefined) {
         cache.delete(sessionId)
-        return ''
+        return { text: '', status: 'unavailable' }
       }
       const role = team.roleOf(sessionId)
       // Only team roles ('router' | 'member' | 'observer') get the section; builder, personal-assistant ('assistant'), and others always get ''.
       if (role !== 'router' && role !== 'member' && role !== 'observer') {
         cache.delete(sessionId)
-        return ''
+        return { text: '', status: 'unavailable' }
       }
       const key = cacheFingerprint(team, sessionId, role)
       const cached = cache.get(sessionId)
       if (cached !== undefined && cached.key === key) {
-        hits += 1
-        return cached.text
+        if (count) hits += 1
+        return { text: cached.text, status: cached.text === '' ? 'empty' : 'resident' }
       }
-      misses += 1
+      if (count) misses += 1
       const text = role === 'router' ? renderRouterBody(team) : renderMemberBody(team, sessionId)
-      cache.set(sessionId, { key, text })
-      return text
+      // A probe renders but never stores: the cache and the counters stay exactly what real prompt assemblies made them.
+      if (count) cache.set(sessionId, { key, text })
+      return { text, status: text === '' ? 'empty' : 'resident' }
     } catch (error) {
       deps.warn?.(`superagent: team-role prompt render failed: ${error instanceof Error ? error.message : String(error)}`)
-      return ''
+      return { text: '', status: 'unavailable' }
     }
   }
+  const resolve = (sessionId: string | undefined): string => compute(sessionId, true).text
   return {
     resolve,
+    status: sessionId => compute(sessionId, false).status,
     clearCache: () => { cache.clear() },
     stats: () => ({ hits, misses }),
   }
+}
+
+/** #961 S2: the host's probe — true only while a resolver exists and its section is not `unavailable` for the session. */
+export function teamRoleResidentProbe(resolver: () => Pick<TeamRolePromptResolver, 'status'> | undefined): (sessionId: string) => boolean {
+  return sessionId => { const r = resolver(); return r !== undefined && r.status(sessionId) !== 'unavailable' }
 }
 
 /** Register `a2a:team-role` (order 8900) and `a2a_team_role` when enabled; returns disposers. */
