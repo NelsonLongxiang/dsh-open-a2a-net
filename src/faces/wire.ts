@@ -42,6 +42,53 @@ import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 
 /**
+ * #282 S1 (peer wire face): one concrete next step for each refusal the peer routes give
+ * (`/a2a/canvas-op`, `/a2a/log`, `/a2a/query`, `/a2a/direct` before delivery). The wire keeps its numeric
+ * JSON-RPC `code` (the frozen -320xx vocabulary), so the key below is internal and only `next` is added.
+ * The idempotency 409 (replay / conflict) is a byte-pinned frozen body and is deliberately left unchanged.
+ * Never names keys, tokens, or local file paths.
+ */
+export type WireRefusalKey =
+  | 'canvas-method' | 'too-large' | 'malformed' | 'untrusted-origin' | 'self-envelope' | 'not-linked'
+  | 'superagent-team' | 'canvas-create' | 'canvas-reserved' | 'canvas-member' | 'home-pin' | 'member-refused'
+  | 'canvas-name' | 'canvas-op' | 'internal' | 'log-method' | 'unauthorized' | 'caller' | 'log-id'
+  | 'session-unavailable' | 'team-message' | 'task-id' | 'recovery-consent' | 'recovery-fence' | 'router'
+  | 'acceptance-unknown' | 'cancel'
+
+export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string {
+  switch (key) {
+    case 'canvas-method': return 'send POST /a2a/canvas-op with a signed JSON body { op, name, id }'
+    case 'too-large': return 'shrink the request body below this route\'s size cap (or send the file over the file channel) and retry'
+    case 'malformed': return 'send the request body as one JSON object and retry'
+    case 'untrusted-origin': return 'sign the request with your node card key (X-A2A-Caller, -Url, -Ts, -Sig headers) and retry'
+    case 'self-envelope': return 'change this host\'s own canvas through its local control route, not the peer face'
+    case 'not-linked': return 'ask this host\'s owner to link your host (bilateral seed, canvas ref, or same-host membership), then retry'
+    case 'superagent-team': return 'ask the owner of the host that runs this superagent team to make the change there'
+    case 'canvas-create': return 'pick a canvas name the roster does not reserve, or remove an unused team, then retry create'
+    case 'canvas-reserved': return 'pick a canvas name the roster does not reserve and retry'
+    case 'canvas-member': return 'pass name and id (a joined session id, or a zone-qualified remote team handle) and retry'
+    case 'home-pin': return 'drop home from the body; ask this host\'s owner to set a CLI home pin on their local control route'
+    case 'member-refused': return 'fix the member named in error (it must resolve to a live member this host accepts) and retry'
+    case 'canvas-name': return 'pass the canvas name and retry'
+    case 'canvas-op': return 'pass op as create, add-member, remove-member, or remove and retry'
+    case 'internal': return 'retry later; if it keeps failing, ask this host\'s owner to check the host log'
+    case 'log-method': return 'send GET /a2a/log?caller_session=<your session> (add &id=<session> for one transcript)'
+    case 'unauthorized': return 'pass this host\'s apiKey (or your link key) in the X-API-Key header and retry'
+    case 'caller': return 'pass caller_session as your session handle on a team this host shares with you, then retry'
+    case 'log-id': return 'send GET /a2a/log without id to list readable sessions, then retry with one listed id'
+    case 'session-unavailable': return 'send GET /a2a/log without id to list readable sessions and pick one listed there'
+    case 'team-message': return 'pass both team and message as non-empty strings and retry'
+    case 'task-id': return 'use a task_id of header-safe characters within the length limit (or omit it) and retry'
+    case 'recovery-consent': return 'ask the receiver\'s owner for a fresh one-request recovery consent, then resend it signed with wait: false'
+    case 'recovery-fence': return 'do not resend; POST /a2a/query with task_id and fingerprint to reconcile the original request'
+    case 'router': return 'send to the address named in error, or ask that team\'s owner, then retry'
+    case 'acceptance-unknown': return 'do not resend yet; POST /a2a/query with task_id and fingerprint to learn whether it was accepted'
+    case 'cancel': return 'send the cancellation from the original caller with a body-bound signed envelope'
+    default: return 'read error, fix the request it names, then retry'
+  }
+}
+
+/**
  * #139 (design §4.4): add `settlement: {status:'refused', reason, task_id}`
  * to whatever JSON object this response ends with. The delivery face has
  * many exits (mailbox, no-wait, waiting, refusals); deferring the head until
@@ -327,20 +374,20 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
         res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       }
-      if (req.method !== 'POST') { send(200, JSON.stringify({ ok: false, error: 'POST required' })); return }
+      if (req.method !== 'POST') { send(200, JSON.stringify({ ok: false, error: 'POST required', next: wireFaceRefusalNext('canvas-method') })); return }
       const chunks: Buffer[] = []
       let size = 0
       req.on('data', (chunk: Buffer) => { size += chunk.length; if (size > 16 * 1024) { chunks.length = 0; return } chunks.push(chunk) })
       req.on('end', () => {
         void (async () => {
           try {
-            if (size > 16 * 1024) { send(413, JSON.stringify({ ok: false, error: 'payload too large' })); return }
+            if (size > 16 * 1024) { send(413, JSON.stringify({ ok: false, error: 'payload too large', next: wireFaceRefusalNext('too-large') })); return }
             const rawBody = Buffer.concat(chunks)
             const body = JSON.parse(rawBody.toString('utf8')) as { op?: unknown; name?: unknown; id?: unknown; home?: unknown }
             const claim = await verifyOriginClaim(req, { rawBody })
             if (!claim.ok) {
               logger.warn(`a2a: canvas-op claim failed (${claim.reason}) — caller=${String(req.headers['x-a2a-caller'] ?? '')} url=${String(req.headers['x-a2a-caller-url'] ?? '')} ts=${String(req.headers['x-a2a-caller-ts'] ?? '')}`)
-              send(200, JSON.stringify({ ok: false, error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — canvas regulation requires a signed envelope`, code: -32000 }))
+              send(200, JSON.stringify({ ok: false, error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — canvas regulation requires a signed envelope`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') }))
               return
             }
             // This host edits its own canvas through the local control, never
@@ -350,12 +397,12 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             // and binds no target, so the same-host basis must not admit it here.
             if (sameOrigin(claim.callerUrl, d.ownCardUrl)) {
               recordActivity('in', 'fleet-canvas', claim.caller, false)
-              send(200, JSON.stringify({ ok: false, error: 'a host does not regulate its own canvas through the peer face (replayed self envelope refused)' }))
+              send(200, JSON.stringify({ ok: false, error: 'a host does not regulate its own canvas through the peer face (replayed self envelope refused)', next: wireFaceRefusalNext('self-envelope') }))
               return
             }
             if (!callerLinkedToThisHost(claim.caller, claim.callerUrl, claim.card)) {
               recordActivity('in', 'fleet-canvas', claim.caller, false)
-              send(200, JSON.stringify({ ok: false, error: `caller "${claim.caller}" is not linked to this host — canvas regulation requires the operator link (bilateral seed, canvas ref, or same-host membership)` }))
+              send(200, JSON.stringify({ ok: false, error: `caller "${claim.caller}" is not linked to this host — canvas regulation requires the operator link (bilateral seed, canvas ref, or same-host membership)`, next: wireFaceRefusalNext('not-linked') }))
               return
             }
             const op = body.op
@@ -363,31 +410,31 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             const rawId = typeof body.id === 'string' ? body.id : ''
             if (d.teamCanvasBound?.(name) === true) {
               recordActivity('in', 'fleet-canvas', claim.caller, false)
-              send(200, JSON.stringify({ ok: false, error: '[superagent-team-canvas] a superagent team is changed only by its own host\'s owner' }))
+              send(200, JSON.stringify({ ok: false, error: '[superagent-team-canvas] a superagent team is changed only by its own host\'s owner', next: wireFaceRefusalNext('superagent-team') }))
               return
             }
             // gh#131: a peer names our sessions by handle — the session it names, for removal.
             // A bare handle may still infer for routing, never for deleting another stored slot.
             const provenOwn = rawId.endsWith('@' + d.ownCanvasFingerprint)
             const id = (provenOwn ? localSessionOfHandle(rawId) : undefined) ?? rawId
-            let payload: { ok: boolean; members?: readonly string[]; removed?: boolean; error?: string }
+            let payload: { ok: boolean; members?: readonly string[]; removed?: boolean; error?: string; next?: string }
             if (op === 'create') {
               const stored = canvasNameReserved(name) ? undefined : canvasStore.create(name)
-              payload = stored === undefined ? { ok: false, error: 'invalid, roster-reserved name or team cap reached' } : { ok: true, members: canvasStore.membersOf(stored) }
+              payload = stored === undefined ? { ok: false, error: 'invalid, roster-reserved name or team cap reached', next: wireFaceRefusalNext('canvas-create') } : { ok: true, members: canvasStore.membersOf(stored) }
             } else if (op === 'add-member') {
               // gh#131: a handle is stored as sent, even one of this host's own — the
               // local tiers read it as the session it names at route time.
               const memberValid = isRemoteMemberRef(rawId) ? validRemoteMemberRef(rawId) : rawId !== '' && (sessionNodes.has(rawId) || joinedSessions.has(rawId))
-              if (!canvasStore.hasTeam(name) && canvasNameReserved(name)) payload = { ok: false, error: 'roster reserves this canvas name' }
-              else if (name === '' || !memberValid) payload = { ok: false, error: 'name and a member (joined session id, or a zone-qualified remote team handle) are required' }
+              if (!canvasStore.hasTeam(name) && canvasNameReserved(name)) payload = { ok: false, error: 'roster reserves this canvas name', next: wireFaceRefusalNext('canvas-reserved') }
+              else if (name === '' || !memberValid) payload = { ok: false, error: 'name and a member (joined session id, or a zone-qualified remote team handle) are required', next: wireFaceRefusalNext('canvas-member') }
               else {
                 // A peer may compose references, never decide this operator's CLI home pin.
-                if (body.home !== undefined) payload = { ok: false, error: 'CLI home pins may only be set by this host local control route' }
+                if (body.home !== undefined) payload = { ok: false, error: 'CLI home pins may only be set by this host local control route', next: wireFaceRefusalNext('home-pin') }
                 else {
                   const proof = await d.canvasMemberForWrite(rawId, undefined, claim.card)
                   const teamRefusal = proof.ok ? d.teamCanvasRefusal?.(name, proof.member) : undefined
-                  if (!proof.ok) payload = proof
-                  else if (teamRefusal !== undefined) payload = { ok: false, error: teamRefusal }
+                  if (!proof.ok) payload = { ...proof, next: wireFaceRefusalNext('member-refused') }
+                  else if (teamRefusal !== undefined) payload = { ok: false, error: teamRefusal, next: wireFaceRefusalNext('member-refused') }
                   else { canvasStore.create(name); payload = { ok: canvasStore.addMember(name, proof.member, undefined, { ownerKey: proof.ownerKey }), members: canvasStore.membersOf(name) } }
                 }
               }
@@ -399,15 +446,15 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
               // Dissolve. Idempotent: a team that is not here (another peer got
               // there first) is the outcome the caller asked for — `removed`
               // says which it was.
-              payload = name === '' ? { ok: false, error: 'name is required' } : { ok: true, removed: canvasStore.remove(name) }
+              payload = name === '' ? { ok: false, error: 'name is required', next: wireFaceRefusalNext('canvas-name') } : { ok: true, removed: canvasStore.remove(name) }
             } else {
-              payload = { ok: false, error: 'op must be create | add-member | remove-member | remove' }
+              payload = { ok: false, error: 'op must be create | add-member | remove-member | remove', next: wireFaceRefusalNext('canvas-op') }
             }
             recordActivity('in', 'fleet-canvas', `${claim.caller}:${String(op)}`, payload.ok)
             logger.info(`a2a: fleet canvas op from ${claim.caller} (${String(op)} ${name}${id !== '' ? ` ${id}` : ''}) -> ${payload.ok ? 'applied' : `refused: ${payload.error ?? '?'}`}`)
             send(200, JSON.stringify(payload))
           } catch (error) {
-            send(200, JSON.stringify({ ok: false, error: `canvas-op failed: ${error instanceof Error ? error.message : String(error)}` }))
+            send(200, JSON.stringify({ ok: false, error: `canvas-op failed: ${error instanceof Error ? error.message : String(error)}`, next: wireFaceRefusalNext('internal') }))
           }
         })()
       })
@@ -436,13 +483,13 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
         res.end(payload)
       }
       if (req.method !== 'GET') {
-        send(405, { ok: false, error: 'GET is the only method on this face' })
+        send(405, { ok: false, error: 'GET is the only method on this face', next: wireFaceRefusalNext('log-method') })
         return
       }
       // V2 (gh#7, S1): the read-only log face rides the same apiKey gate
       // as delivery — a configured key (or #317 link key) must be presented here too.
       if (!await peerKeyAdmits(req)) {
-        send(401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', code: -32000 })
+        send(401, { ok: false, error: 'unauthorized: X-API-Key required (apiKey is configured)', code: -32000, next: wireFaceRefusalNext('unauthorized') })
         return
       }
       const url = new URL(req.url ?? '/', 'http://x')
@@ -453,7 +500,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
       const refusal = a2aCallerRefusal(caller)
       if (refusal !== undefined) {
         recordActivity('in', 'log', caller === '' ? 'anonymous' : caller, false)
-        send(200, { ok: false, error: refusal, code: -32000 })
+        send(200, { ok: false, error: refusal, code: -32000, next: nextOf(a2aCallerAdmission(caller)) ?? wireFaceRefusalNext('caller') })
         return
       }
       // gh#9+gh#10: the log face reuses the exact OriginClaim
@@ -462,14 +509,14 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
       if (!logClaim.ok) {
         if (logClaim.reason !== 'absent' || config.originClaimWindow !== true) {
           recordActivity('in', 'log', caller, false)
-          send(200, { ok: false, error: `untrusted-origin: OriginClaim verification failed (${logClaim.reason}) — present a signed envelope or upgrade your node`, code: -32000 })
+          send(200, { ok: false, error: `untrusted-origin: OriginClaim verification failed (${logClaim.reason}) — present a signed envelope or upgrade your node`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') })
           return
         }
         d.bumpLegacyInbound()
       }
       recordActivity('in', 'log', caller, true)
       if (id.includes('/') || id.includes('\\') || id.includes('..')) {
-        send(200, { ok: false, error: 'id is required' })
+        send(200, { ok: false, error: 'id is required', next: wireFaceRefusalNext('log-id') })
         return
       }
       if (id === '') {
@@ -477,20 +524,20 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const rows = scanSessionLogList().filter(row => d.restrictedSession?.(row.id) !== true)
           send(200, { ok: true, count: rows.length, sessions: rows.slice(0, 50) })
         } catch (error) {
-          send(200, { ok: false, error: `transcript list failed: ${error instanceof Error ? error.message : String(error)}` })
+          send(200, { ok: false, error: `transcript list failed: ${error instanceof Error ? error.message : String(error)}`, next: wireFaceRefusalNext('internal') })
         }
         return
       }
       if (d.restrictedSession?.(id) === true) {
-        send(200, { ok: false, error: 'session unavailable' })
+        send(200, { ok: false, error: 'session unavailable', next: wireFaceRefusalNext('session-unavailable') })
         return
       }
       try {
         const tail = readSessionLogTail(id, limit)
-        if (!tail.ok) send(200, { ok: false, error: tail.error })
+        if (!tail.ok) send(200, { ok: false, error: tail.error, next: wireFaceRefusalNext('session-unavailable') })
         else send(200, { ok: true, id: tail.id, count: tail.messages.length, messages: tail.messages })
       } catch (error) {
-        send(200, { ok: false, error: `transcript failed: ${error instanceof Error ? error.message : String(error)}` })
+        send(200, { ok: false, error: `transcript failed: ${error instanceof Error ? error.message : String(error)}`, next: wireFaceRefusalNext('internal') })
       }
     },
   }), 'a2a: peer log face endpoint')
@@ -563,7 +610,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
       req.on('end', () => {
         if (overflowed) {
           if (!res.writableEnded && !res.headersSent) {
-            const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE })
+            const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: wireFaceRefusalNext('too-large') })
             res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
           }
@@ -576,7 +623,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('query body must be a JSON object') // #168: `null` read body.task_id in this 'end' callback → uncaught → host exit, no auth needed
         } catch {
-          const payload = JSON.stringify({ error: 'malformed body', code: -32000 })
+          const payload = JSON.stringify({ error: 'malformed body', code: -32000, next: wireFaceRefusalNext('malformed') })
           res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
@@ -676,7 +723,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           void (async () => {
           if (overflowed) {
             if (!res.writableEnded && !res.headersSent) {
-              const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE })
+              const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: wireFaceRefusalNext('too-large') })
               res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
               res.end(payload)
             }
@@ -697,7 +744,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           try {
             body = JSON.parse(rawBody.toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('direct body must be a JSON object') // #168: `null` read body.team in this async 'end' callback → unhandled rejection → host exit
           } catch {
-            const payload = JSON.stringify({ error: 'malformed body', code: -32000 })
+            const payload = JSON.stringify({ error: 'malformed body', code: -32000, next: wireFaceRefusalNext('malformed') })
             res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -709,7 +756,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // Empty-key deployments keep the documented open posture.
           // #317: a link key admits only its own verified, body-bound peer.
           if (!await peerKeyAdmits(req, rawBody)) {
-            const payload = JSON.stringify({ error: 'unauthorized: X-API-Key required on the delivery face (apiKey is configured)', code: -32000 })
+            const payload = JSON.stringify({ error: 'unauthorized: X-API-Key required on the delivery face (apiKey is configured)', code: -32000, next: wireFaceRefusalNext('unauthorized') })
             res.writeHead(401, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -735,7 +782,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // pre-0.5.3 callers carry none and this node mints one.
           const taskId = typeof body.task_id === 'string' && body.task_id !== '' ? body.task_id : `direct-${Math.random().toString(16).slice(2, 10)}`
           if (team === '' || message === '') {
-            const payload = JSON.stringify({ error: 'team and message are required', code: -32000 })
+            const payload = JSON.stringify({ error: 'team and message are required', code: -32000, next: wireFaceRefusalNext('team-message') })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -744,7 +791,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // admission, claim or steer, so nothing is booked under it.
           const idRefusal = taskIdRefusal(taskId)
           if (idRefusal !== undefined) {
-            const payload = JSON.stringify({ error: idRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED' })
+            const payload = JSON.stringify({ error: idRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('task-id') })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -771,7 +818,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const gate=verifiedInboundAdmission(earlyClaim,envelopePresent,memberClaim,key=>a2aCallerAdmission(caller,mailTeam,undefined,key))
           if(!gate.ok) {
             recordActivity('in',team,caller,false)
-            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+gate.reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason:gate.reason,team,task_status:'TASK_STATE_FAILED',delivered:false})
+            const payload=JSON.stringify({error:'untrusted-origin: OriginClaim verification failed ('+gate.reason+')',code:WIRE_ERROR_INBOUND_VERIFICATION,reason:gate.reason,team,task_status:'TASK_STATE_FAILED',delivered:false,next:wireFaceRefusalNext('untrusted-origin')})
             res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
           }
           let narrow:{binding:RecoveryBinding;claim:RecoveryClaim}|undefined
@@ -779,10 +826,10 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             try{
               if(!d.requestRecovery||!earlyClaim.ok||!earlyClaim.bound||earlyClaim.bodyBound!==true||!isRootOriginUrl(earlyClaim.callerUrl)||earlyClaim.cli===true||!noWait||body.cancel_task_id!==undefined||parseReceipt(message)!==null)throw Error('verified original host and request required')
               narrow=await d.requestRecovery.inspect(body.request_recovery,{caller,hostKey:earlyClaim.card.publicKey,home:originOf(earlyClaim.callerUrl),team,message,taskId,contextId,noWait,callback})
-            }catch{const payload=JSON.stringify({error:'one-request recovery consent unavailable or mismatched; no delivery',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000});res.writeHead(403,{'Content-Type':'application/json'});res.end(payload);return}
+            }catch{const payload=JSON.stringify({error:'one-request recovery consent unavailable or mismatched; no delivery',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-consent')});res.writeHead(403,{'Content-Type':'application/json'});res.end(payload);return}
           }else if(d.requestRecovery){
             try{if(d.requestRecovery.fences(caller,team,message,taskId))throw Error('original request is fenced')}
-            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request has a recovery fence or corrupt recovery journal; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000}));return}
+            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request has a recovery fence or corrupt recovery journal; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-fence')}));return}
           }
           const priorFingerprint=peerPayloadFingerprint({caller,message,noWait,team})
           const priorTransport=idempotencyStore.query(taskId,priorFingerprint)
@@ -821,7 +868,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           if (callerRefusal !== undefined || !admission.ok) {
             recordActivity('in', team, caller === '' ? 'anonymous' : caller, false)
             const next = nextOf(admission)
-            const payload = JSON.stringify({ error: callerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', ...(next !== undefined ? { next } : {}) })
+            const payload = JSON.stringify({ error: callerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: next ?? wireFaceRefusalNext('caller') })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -829,7 +876,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const routerRefusal = d.superagentInbound(team) ?? d.teamAddressRefusal?.(team, message)
           if (routerRefusal !== undefined) {
             recordActivity('in', team, caller, false)
-            const payload = JSON.stringify({ error: routerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED' })
+            const payload = JSON.stringify({ error: routerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('router') })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
             res.end(payload)
             return
@@ -849,7 +896,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           if (!claim.ok) {
             if (claim.reason !== 'absent' || config.originClaimWindow !== true) {
               recordActivity('in', team, caller, false)
-              const payload = JSON.stringify({ error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — present a signed envelope (X-A2A-Caller/-Url/-Ts/-Sig with your card key) or upgrade your node`, code: -32000, team, task_status: 'TASK_STATE_FAILED' })
+              const payload = JSON.stringify({ error: `untrusted-origin: OriginClaim verification failed (${claim.reason}) — present a signed envelope (X-A2A-Caller/-Url/-Ts/-Sig with your card key) or upgrade your node`, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: wireFaceRefusalNext('untrusted-origin') })
               res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
               res.end(payload)
               return
@@ -878,7 +925,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // or the existing grant fences this old request before any correspondence/effect.
           if(!narrow&&d.requestRecovery){
             try{if(d.requestRecovery.fences(caller,team,message,taskId))throw Error('original request is fenced')}
-            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request acquired a recovery fence during verification; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000}));return}
+            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request acquired a recovery fence during verification; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-fence')}));return}
           }
           const idemFingerprint = peerPayloadFingerprint({ caller, message, noWait, team })
           const priorDelivery=taskLedger.deliveryFor(taskId)
@@ -887,7 +934,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
           }
           if(priorDelivery?.state==='reserved'&&priorDelivery.callerKey===(claim.ok?claim.card.publicKey:undefined)&&idempotencyStore.query(taskId,idemFingerprint).found){
-            const payload=JSON.stringify({error:ACCEPTANCE_UNKNOWN_NOTE,acceptance:'unknown',task_id:taskId,task_status:'TASK_STATE_FAILED',code:-32000})
+            const payload=JSON.stringify({error:ACCEPTANCE_UNKNOWN_NOTE,acceptance:'unknown',task_id:taskId,task_status:'TASK_STATE_FAILED',code:-32000,next:wireFaceRefusalNext('acceptance-unknown')})
             res.writeHead(200,{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)});res.end(payload);return
           }
           const idemVerdict = idempotencyStore.claim(taskId, idemFingerprint)
@@ -920,7 +967,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             const cancelledId=typeof body.cancel_task_id==='string'?body.cancel_task_id:''
             const original=taskLedger.find(cancelledId),originalClaim=original?.auth?.claim
             const allowed=claim.ok&&claim.bodyBound===true&&callerProof==='origin-claim'&&original?.direction==='inbound'&&original.auth?.caller===caller&&originalClaim?.caller===claim.caller&&originalClaim.origin===originOf(claim.callerUrl)&&taskLedger.deliveryFor(cancelledId)?.callerKey===claim.card.publicKey
-            if(!allowed) {res.writeHead(403,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'cancellation does not match the original authenticated caller',task_status:'TASK_STATE_FAILED'}));return}
+            if(!allowed) {res.writeHead(403,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'cancellation does not match the original authenticated caller',task_status:'TASK_STATE_FAILED',next:wireFaceRefusalNext('cancel')}));return}
             taskLedger.cancel(cancelledId,'authenticated caller stop notice')
             let removed=false,steered=false
             try {const notification=await cancelQueuedTask(cancelledId,message,caller,original);removed=notification.removed;steered=notification.steered}catch(error){logger.warn('a2a: cancellation committed; stop notice was best-effort: %s',String(error))}
