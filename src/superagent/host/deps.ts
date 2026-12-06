@@ -36,6 +36,13 @@ export interface SuperagentHostDeps {
   readonly bootSettled?: () => boolean
   /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
   readonly teamRoleInPrompt?: boolean
+  /**
+   * #961 S2: whether the resident section can be relied on for this session right now (the resolver's status is not `unavailable`).
+   * A ticket card drops its role/rule lines only when `teamRoleInPrompt` is true AND this says true; absent, or false (the section
+   * failed to render, the session has no team role there), the card keeps its own lines. It proves the host can render the section,
+   * not that a given model step received it: that is the S2a measurement.
+   */
+  readonly teamRoleResident?: (sessionId: string) => boolean
   /** A local session's workspace directory, where a ticket's prepare command runs (reliability R1). */
   readonly workspaceOf?: (sessionId: string) => string | undefined
   /** Runs a prepare command; tests replace it. */

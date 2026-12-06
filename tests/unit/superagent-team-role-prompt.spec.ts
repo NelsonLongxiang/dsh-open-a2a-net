@@ -250,7 +250,7 @@ describe('#1041 review rework: the router sees every candidate its card lists, a
     const run = async (teamRoleInPrompt: boolean) => {
       const delivered: Array<{ to: string; text: string }> = []
       const host = new SuperagentHost({
-        home: mkdtempSync(join(tmpdir(), 'sa-role-remote-')), logger: { info: () => {}, warn: () => {} }, teamRoleInPrompt,
+        home: mkdtempSync(join(tmpdir(), 'sa-role-remote-')), logger: { info: () => {}, warn: () => {} }, teamRoleInPrompt, teamRoleResident: () => true,
         deliverToSession: (sessionId, text) => { delivered.push({ to: sessionId, text }); return true },
         canvasTeam: name => (name === 'team' ? { local: [R, M], remote: [{ ref: REMOTE, slots: 1 }] } : undefined),
         sessionName: id => (id === R ? 'Router' : id === M ? 'Alice' : id), interval: () => () => {},
@@ -281,13 +281,14 @@ describe('#1041 review rework: the router sees every candidate its card lists, a
 })
 
 describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when teamRoleInPrompt is true', () => {
-  async function runDelivery(teamRoleInPrompt: boolean): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
+  async function runDelivery(teamRoleInPrompt: boolean, resident: ((id: string) => boolean) | null = () => true, warns: string[] = []): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
     const home = mkdtempSync(join(tmpdir(), 'sa-role-prompt-'))
     const delivered: Array<{ to: string; text: string }> = []
     const host = new SuperagentHost({
       home,
-      logger: { info: () => {}, warn: () => {} },
+      logger: { info: () => {}, warn: (format: string, ...args: unknown[]) => { warns.push([format, ...args.map(String)].join(' ')) } },
       teamRoleInPrompt,
+      ...(resident !== null ? { teamRoleResident: resident } : {}),
       deliverToSession: (sessionId, text) => { delivered.push({ to: sessionId, text }); return true },
       canvasTeam: name => (name === 'team' ? { local: [R, M], remote: [] } : undefined),
       sessionName: id => (id === R ? 'Router' : id === M ? 'Alice' : id),
@@ -365,5 +366,95 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
     expect(memberMsg).toContain('accepted on team rule take-docs: Accept docs work')
     expect(memberMsg).toContain('Keep replies brief')
     expect(memberMsg).toContain('Include test output')
+  })
+
+  const KEPT = (routerMsg: string, memberMsg: string): void => {
+    expect(routerMsg).toContain('Alice · free · repository acme/docs · role: Docs engineer')
+    expect(routerMsg).toContain('takes (docs-only): Only docs repo')
+    expect(routerMsg).toContain('Dispatch rules:')
+    expect(memberMsg).toContain('your role: Docs engineer')
+    expect(memberMsg).toContain('your rule docs-only: Only docs repo')
+  }
+
+  it('#961 S2: with the flag on but the section not reliable for any session, both cards keep their definitions (same as off), and the host says so once per session', async () => {
+    const warns: string[] = []
+    const out = await runDelivery(true, () => false, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    const lines = warns.filter(w => w.includes('cannot be relied on'))
+    expect(lines.filter(w => w.includes(R))).toHaveLength(1)
+    expect(lines.filter(w => w.includes(M))).toHaveLength(1)
+    // still retains the ticket-specific notes, so nothing else changed
+    expect(out.memberMessages.join('\n')).toContain('accepted on team rule take-docs: Accept docs work')
+  })
+
+  it('#961 S2: a host with no probe at all fails closed — the flag alone never drops a definition', async () => {
+    const warns: string[] = []
+    const out = await runDelivery(true, null, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    expect(warns.some(w => w.includes('cannot be relied on'))).toBe(true)
+  })
+
+  it('#961 S2: the decision is per session — a router whose section is fine is trimmed while a member whose section is not keeps its lines', async () => {
+    const out = await runDelivery(true, id => id === R)
+    const routerMsg = out.routerMessages.join('\n'), memberMsg = out.memberMessages.join('\n')
+    expect(routerMsg).not.toContain('role: Docs engineer')
+    expect(routerMsg).not.toContain('Dispatch rules:')
+    expect(memberMsg).toContain('your role: Docs engineer')
+    expect(memberMsg).toContain('your rule docs-only: Only docs repo')
+    const flipped = await runDelivery(true, id => id === M)
+    expect(flipped.routerMessages.join('\n')).toContain('role: Docs engineer')
+    expect(flipped.memberMessages.join('\n')).not.toContain('your role: Docs engineer')
+  })
+
+  it('#961 S2: with the flag off the probe is never asked and nothing is said', async () => {
+    const asked: string[] = []
+    const warns: string[] = []
+    const out = await runDelivery(false, id => { asked.push(id); return true }, warns)
+    KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
+    expect(asked).toEqual([])
+    expect(warns.filter(w => w.includes('cannot be relied on'))).toEqual([])
+  })
+})
+
+describe('#961 S2: resolver.status', () => {
+  const team = (over: Record<string, unknown> = {}) => ({
+    teamKey: 'primary', roleOf: (id: string) => (id === 'r' ? 'router' : id === 'm' ? 'member' : id === 'o' ? 'observer' : undefined), displayName: (id: string) => id,
+    settings: { canvas: 'c', members: ['m'], observers: ['o'], rules: [], dispatch: '', profiles: { m: { role: 'Docs engineer' } }, repos: {} }, revisions: { team: 1 }, ...over,
+  }) as never
+
+  it('reads resident, empty and unavailable apart, and never counts as a hit or a miss', () => {
+    const resolver = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: id => (id === 'nobody' ? undefined : team()) })
+    expect(resolver.status('m')).toBe('resident')
+    expect(resolver.status('o')).toBe('empty')
+    expect(resolver.status('r')).toBe('resident')
+    expect(resolver.status('nobody')).toBe('unavailable')
+    expect(resolver.status('someone-without-a-role')).toBe('unavailable')
+    expect(resolver.status(undefined)).toBe('unavailable')
+    expect(resolver.status('')).toBe('unavailable')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 0 })
+    // a probe stores nothing: the first real assembly is still a miss, the second a hit
+    resolver.resolve('m')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 1 })
+    expect(resolver.status('m')).toBe('resident')
+    expect(resolver.stats()).toEqual({ hits: 0, misses: 1 })
+    resolver.resolve('m')
+    expect(resolver.stats()).toEqual({ hits: 1, misses: 1 })
+  })
+
+  it('is unavailable when the section is off or a render throws, and the throw is reported, not raised', () => {
+    expect(createTeamRolePromptResolver({ enabled: () => false, teamOfSession: () => team() }).status('m')).toBe('unavailable')
+    const warns: string[] = []
+    const broken = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => { throw new Error('team read failed') }, warn: m => warns.push(m) })
+    expect(broken.status('m')).toBe('unavailable')
+    expect(warns.join(' ')).toContain('team read failed')
+    expect(broken.resolve('m')).toBe('')
+  })
+
+  it('follows an edit: a role removed turns resident into empty', () => {
+    let current = team()
+    const resolver = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => current })
+    expect(resolver.status('m')).toBe('resident')
+    current = team({ settings: { canvas: 'c', members: ['m'], observers: ['o'], rules: [], dispatch: '', profiles: {}, repos: {} }, revisions: { team: 2 } })
+    expect(resolver.status('m')).toBe('empty')
   })
 })
