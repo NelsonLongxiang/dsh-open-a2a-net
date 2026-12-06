@@ -46,6 +46,11 @@ export const ALLOWED_BINDINGS: ReadonlyArray<{ file: string; startsWith: string;
   { file: 'src/index.ts', startsWith: 'const peerUrl = config.peers.find(sameOrigin) ?? origin', count: 1, reason: 'computed per call inside intakeHostLinked' },
 ]
 
+/** Every destructuring of a hot key out of a config, as `file:line text`. None is allowed. */
+export function destructuresIn(sources: Readonly<Record<string, string>>): string[] {
+  return Object.entries(sources).flatMap(([rel, source]) => findHotKeyReads(source).filter(f => f.kind === 'destructure').map(f => rel + ':' + String(f.line) + ' ' + f.text))
+}
+
 type Allowed = ReadonlyArray<{ file: string; startsWith: string; count: number; reason: string }>
 
 /** Check named bindings against an allowed list: what is not listed, and each entry whose count is not what the source has. */
@@ -85,6 +90,8 @@ describe('#838 H: hot network keys are read where they are used', () => {
     expect(findHotKeyReads('foo(config.peers)')).toEqual([])
     expect(findHotKeyReads('// const { peers } = config')).toEqual([])
     expect(findHotKeyReads(' * const seeds = config.peers')).toEqual([])
+    expect(findHotKeyReads(' * const { peers } = config')).toEqual([])
+    expect(findHotKeyReads('/* const { peers } = config */')).toEqual([])
     expect(findHotKeyReads('const { announce, teamScope } = config')).toEqual([])
     expect(findHotKeyReads('const seeds = other.peers')).toEqual([])
     expect(findHotKeyReads('const { peers } = state')).toEqual([])
@@ -98,10 +105,15 @@ describe('#838 H: hot network keys are read where they are used', () => {
     expect(auditBindings({ 'b.ts': two }, allowed).unlisted).toHaveLength(2)
     expect(auditBindings({ 'a.ts': 'const n = config.peers.length\n' }, allowed).mismatched).toEqual(['const n = config.peers.length (wanted 2, found 1)'])
     expect(auditBindings({ 'a.ts': 'const x = 1\n' }, allowed).mismatched).toEqual(['const n = config.peers.length (wanted 2, found 0)'])
+    expect(auditBindings({ 'a.ts': two + 'const n = config.peers.length\n' }, allowed).mismatched).toEqual(['const n = config.peers.length (wanted 2, found 3)'])
+  })
+
+  it('lists every destructuring, per file and line', () => {
+    expect(destructuresIn({ 'a.ts': 'const x = 1\nconst { peers } = config\n', 'b.ts': 'const { originClaimUrl } = this.config\n', 'c.ts': 'const seeds = config.peers\n' })).toEqual(['a.ts:2 const { peers } = config', 'b.ts:1 const { originClaimUrl } = this.config'])
   })
 
   it('no source file destructures a hot key out of a config', () => {
-    const found = sourceFiles(SRC).flatMap(file => findHotKeyReads(readFileSync(file, 'utf8')).filter(f => f.kind === 'destructure').map(f => relative(ROOT, file) + ':' + String(f.line) + ' ' + f.text))
+    const found = destructuresIn(Object.fromEntries(sourceFiles(SRC).map(file => [relative(ROOT, file), readFileSync(file, 'utf8')])))
     expect(found).toEqual([])
   })
 
