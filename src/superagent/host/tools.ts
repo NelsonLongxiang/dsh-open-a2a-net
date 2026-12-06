@@ -228,21 +228,23 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_read',
-    description: 'Team router only: read the candidate holding a trigger (kind candidate, trigger_id), one ticket (kind ticket, ticket_id) or the open and recent tickets (kind tickets), or recent decisions and the rules they named (kind decisions).',
+    description: 'Team router only: read the candidate holding a trigger (kind candidate, trigger_id), one ticket (kind ticket, ticket_id) or the open and recent tickets (kind tickets), one decision card\'s current status (kind card, card_id), or recent decisions and the rules they named (kind decisions).',
     parameters: {
-      kind: { type: 'string', required: true, description: 'candidate | ticket | tickets | decisions | decision-receipts | outbound_result' },
+      kind: { type: 'string', required: true, description: 'candidate | ticket | tickets | card | decisions | decision-receipts | outbound_result' },
       trigger_id: { type: 'string', description: 'For kind candidate.' },
       ticket_id: { type: 'string', description: 'For kind ticket and outbound_result.' },
+      card_id: { type: 'string', description: 'For kind card: the decision card ID to inspect (read-only status, decided option, and supersededBy).' },
       task_id: { type: 'string', description: 'For kind outbound_result: the outbound request task.' },
     },
     // #881 v2: the host-written mark that this result carried an outbound result body (the log backstop of the taint).
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent read', value), presentationMeta: outboundBodyMeta },
     presentCall: args => ({ card: 'generic', title: `superagent read ${String(args.kind)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { kind: string; trigger_id?: string; ticket_id?: string; task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { kind: string; trigger_id?: string; ticket_id?: string; card_id?: string; task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       if (args.kind === 'peer-channel-audit') return json(h.peerChannelAdmin(callerOf(exec), 'audit', args.ticket_id)) as Record<string, JsonValue>
       if (args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(String((exec.agent as { id: unknown } | undefined)?.id ?? ''))) as Record<string, JsonValue>
+      if (args.kind === 'card') return json(h.decisionCardStatus(String((exec.agent as { id: unknown } | undefined)?.id ?? ''), args.card_id)) as Record<string, JsonValue>
       // #881 v2 B1: before every other branch, never wrongId, no similar or available ids.
       if (args.kind === 'outbound_result') return json(h.outboundResult(String((exec.agent as { id: unknown } | undefined)?.id ?? ''), String(args.ticket_id ?? ''), String(args.task_id ?? ''))) as Record<string, JsonValue>
       if (args.kind === 'candidate') {
@@ -547,8 +549,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     reason: { type: 'string', required: true, description: 'Why you recommend it, in a sentence or two (required: design owner-reporting R3).' },
     inputs: { type: 'object', additionalProperties: true, description: '#888: Per option, what the owner must fill in to choose it: { "<option, copied exactly>": { kind: text | file | text+file, prompt: what to write or attach } }. Use it whenever an answer needs the owner\'s words or files, instead of an unmarked 「其他（请说明）」 option.' },
     files: { type: 'array', items: { type: 'string' }, description: 'Up to 16 files from your workspace the owner should look at to decide (paths relative to it). They show on the card for the owner to download.' },
+    supersedes: { type: 'string', description: '#1125: Optional earlier router/observer card ID that this new card supersedes; marks the old card superseded and pushes a stop-hand note to holding seats referencing it.' },
+    ticket_id: { type: 'string', description: '#1125: Optional open ticket ID this card relates to, so its holder receives a stop-hand note when the card is decided, withdrawn, or superseded.' },
   } as const
-  type CardArgs = { question?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; reason?: string; files?: string[] }
+  type CardArgs = { question?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; reason?: string; files?: string[]; supersedes?: string; ticket_id?: string }
   const raise = (h: SuperagentHost, source: 'router' | 'observer', by: string, args: CardArgs): Record<string, JsonValue> => {
     const spec = parseDecision(args)
     if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec }
@@ -556,7 +560,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a decision card needs reason: why you recommend that option, in a sentence or two' }
     const staged = h.stageCardFiles(by, args.files)
     if (!staged.ok) return json(staged) as Record<string, JsonValue>
-    return json(h.proposeDecision(source, by, String(args.question ?? ''), spec, args.reason, staged.files)) as Record<string, JsonValue>
+    return json(h.proposeDecision(source, by, String(args.question ?? ''), spec, args.reason, staged.files, {
+      ...(args.supersedes !== undefined ? { supersedes: String(args.supersedes) } : {}),
+      ...(args.ticket_id !== undefined ? { relatedTicketId: String(args.ticket_id) } : {}),
+    })) as Record<string, JsonValue>
   }
   ctx.tools.register(defineTool({
     name: 'superagent_decision_propose',
@@ -781,23 +788,25 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // acts on tickets through this (owner 2026-11-10: a scheduled turn reads where things stand before it acts).
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_read',
-    description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.',
+    description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.',
     parameters: {
-      kind: { type: 'string', required: true, description: 'mine | ticket | team | decisions | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
+      kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session.' },
       since: { type: 'string', description: 'For kind interventions: only rows at or after this ISO time.' },
       source: { type: 'string', description: 'For kind interventions: schedule | event | manual | plugin (manual = the owner sending a card by hand).' },
       limit: { type: 'number', description: 'For kind interventions: at most this many rows (newest kept).' },
       ticket_id: { type: 'string', description: 'For kind ticket and outbound_result.' },
+      card_id: { type: 'string', description: 'For kind card: the decision card ID to inspect (read-only status, decided option, and supersededBy).' },
       task_id: { type: 'string', description: 'For kind outbound_result: the outbound request task.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_ticket_read', value), presentationMeta: outboundBodyMeta },
     presentCall: args => ({ card: 'generic', title: `a2a_ticket_read ${String(args.kind)}`, kind: 'read', rawInput: args }),
-    execute: async (args: { kind?: string; ticket_id?: string; task_id?: string; session_id?: string; since?: string; source?: string; limit?: number }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { kind?: string; ticket_id?: string; card_id?: string; task_id?: string; session_id?: string; since?: string; source?: string; limit?: number }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h !== undefined && me !== undefined && args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(me, args.ticket_id)) as Record<string, JsonValue>
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member' || !h.settings.members.includes(me)) return { ok: false, code: 'not-member', error: 'a2a_ticket_read serves only the members on this host of a superagent team' }
+      if (args.kind === 'card') return json(h.decisionCardStatus(me, args.card_id)) as Record<string, JsonValue>
       if (args.kind === 'peer-channels' || args.kind === 'peer-channel-audit') return json(h.peerChannelAdmin(me, args.kind === 'peer-channels' ? 'list' : 'audit', args.ticket_id)) as Record<string, JsonValue>
       if (args.kind === 'cards') return json(h.observerDecisionCards(me)) as Record<string, JsonValue>
       // #881 v2 B1: the outbound result status, before every other branch; the host decides who may see what.
