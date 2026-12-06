@@ -60,11 +60,14 @@ describe('#808 P2 network ops', () => {
     expect(w.net()).toMatchObject({ originClaimUrl: 'http://old.example:3080', teamScope: true, peers: [] })
   })
 
-  it('the owner reads the change only, and that it takes effect on restart', () => {
-    const lines = blueprintDiff([{ op: 'network.peer.add', params: { url: PEER } }, { op: 'network.set', params: { teamScope: false } }], () => undefined)
-    expect(lines[0]).toBe('1. 本机对等方加 ' + PEER + '（重启后生效）')
+  it('the owner reads the change only, and that the hot-loaded keys take effect at once while announce waits for a restart (#838 H)', () => {
+    const lines = blueprintDiff([{ op: 'network.peer.add', params: { url: PEER } }, { op: 'network.set', params: { teamScope: false } }, { op: 'network.set', params: { announce: true } }, { op: 'network.set', params: { announce: true, originClaimUrl: CLAIM } }], () => undefined)
+    expect(lines[0]).toBe('1. 本机对等方加 ' + PEER + '（热加载，立即生效，无需重启）')
     expect(lines[1]).toContain('teamScope = false')
-    expect(lines[1]).toContain('重启后生效')
+    expect(lines[1]).toContain('热加载，立即生效')
+    expect(lines[1]).not.toContain('重启后生效')
+    expect(lines[2]).toContain('重启后生效，重启由你做')
+    expect(lines[3]).toContain('其中 announce 重启后生效，其余热加载立即生效')
   })
 })
 
