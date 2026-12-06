@@ -20,7 +20,7 @@ const wb = (id: string): Trigger => ({ id, source: 'workbench', threads: [{ sour
   at: '2026-11-24T00:00:01Z', text: 'request ' + id, channel: { source: 'workbench', thread: 't1', address: { trigger: id } }, meta: {} })
 
 /** A team with one unsettled outbound request and one unsettled review, and a ledger whose standing per task the test moves. */
-async function team(initial: Record<string, Standing>) {
+async function team(initial: Record<string, Standing>, withLookup = true) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const home = mkdtempSync(join(tmpdir(), 'sa-quiet-'))
@@ -40,7 +40,7 @@ async function team(initial: Record<string, Standing>) {
   writeFileSync(join(home, 'superagent', 'reviews.json'), JSON.stringify({ 'o/net#7': { thread: 'o/net#7', ticketId, head: 'abcdef1234567890', task: REVIEW, reviewer: 'dsh/f49961b0',
     at: '2026-11-24T00:00:02Z', unsettled: [{ key: 'v-1', at: '2026-11-24T00:00:05Z', settlement: 'none', reason: 'not-payer' }] } }))
   const fresh = new SuperagentHost({ canvasTeam: canvasOf(['session-r', 'session-m']), home, logger: { info: () => {}, warn: () => {} },
-    deliverToSession: () => true, interval: () => () => {}, sessionLoaded: () => true, outboundStanding } as never)
+    deliverToSession: () => true, interval: () => () => {}, sessionLoaded: () => true, ...(withLookup ? { outboundStanding } : {}) } as never)
   const unsettled = () => fresh.health().filter(p => p.code === 'receipt-unsettled')
   return { fresh, standing, calls, unsettled, breakLedger: () => { broken = true } }
 }
@@ -66,12 +66,10 @@ describe('receipt-unsettled and the ledger standing of the request', () => {
     expect(t.unsettled().map(p => p.task).sort()).toEqual([OUT, REVIEW])
   })
 
-  it('a host without the ledger lookup behaves as before', async () => {
-    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
-    const home = mkdtempSync(join(tmpdir(), 'sa-quiet-none-'))
-    mkdirSync(join(home, 'superagent'), { recursive: true })
-    const host = new SuperagentHost({ canvasTeam: canvasOf(['session-r']), home, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {}, sessionLoaded: () => true } as never)
-    expect(host.health().filter(p => p.code === 'receipt-unsettled')).toEqual([])
+  it('a host without the ledger lookup behaves as before: both problems are reported', async () => {
+    const t = await team({ [OUT]: 'archived', [REVIEW]: 'archived' }, false)
+    expect(t.unsettled().map(p => p.task).sort()).toEqual([OUT, REVIEW])
+    expect(t.calls).toEqual([])
   })
 
   it('over the timer: owed is told once, archived and dead say nothing for days, owed again is told again', async () => {
