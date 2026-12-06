@@ -30,6 +30,8 @@ export interface StaffingWiring {
   /** #856: whether a CLI handle is deposited locally on this host (local deposits are never registered as external requesters). */
   readonly cliDeposited?: (handle: string) => boolean
   /** #808 P2: the DSH home whose cordis.patch.yml holds the home-layer a2a config, and the running a2a config. */
+  /** #838 E: this host's id (`<team>@<fingerprint>`) for a blueprint's `targetHost`. */
+  readonly hostId?: () => string
   readonly a2aHome?: string
   /** #808 P3: session joins and seat names, from the host (the join/leave routes' and the owner panel's own steps). */
   readonly sessionOps?: { join(id: string): { ok: true } | { ok: false; error: string }; leave(id: string): boolean; joined(id: string): boolean }
@@ -99,6 +101,7 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
       return w.canvasStore.removeRequester(name, handle)
     },
     canvasRequesters: name => w.canvasStore.requestersOf(name),
+    ...(w.hostId !== undefined ? { hostId: w.hostId } : {}),
     ...(w.a2aHome !== undefined && w.a2aConfig !== undefined ? networkDeps(w.a2aHome, w.a2aConfig) : {}),
     ...(w.sessionOps !== undefined ? { sessionJoin: w.sessionOps.join, sessionLeave: w.sessionOps.leave, sessionJoined: w.sessionOps.joined } : {}),
     ...(w.seatNames !== undefined ? { seatNamesRead: w.seatNames.read, seatNamesWrite: w.seatNames.write } : {}),

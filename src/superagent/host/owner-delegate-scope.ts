@@ -1,8 +1,11 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read'] as const
+const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
+// #903 S1: 'builder.read' opens the team builder's read views (inventory, builders, thread, blueprint) and 'builder.request' its
+// request and answer posts. Review and withdraw have no scope name yet: a scoped delegate is refused there (the builder face
+// checks the body's action, which a path table cannot see), and an unscoped legacy delegate keeps its authority.
 // 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
@@ -17,6 +20,8 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/superagent/decisions', 'team.read'],
   ['POST /__dsh_a2a/superagent/decisions', 'decision.decide'],
   ['POST /__dsh_a2a/superagent/decisions/file', 'decision.decide'],
+  ['GET /__dsh_a2a/superagent/builder', 'builder.read'],
+  ['POST /__dsh_a2a/superagent/builder', 'builder.request'],
   ['GET /__dsh_a2a/superagent/deliverables', 'team.read'],
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])
