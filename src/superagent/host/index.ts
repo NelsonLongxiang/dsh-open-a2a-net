@@ -3580,6 +3580,17 @@ export class SuperagentHost {
     return out.ok ? out.id : undefined
   }
 
+  /**
+   * #903 P1: the blueprint was withdrawn, so take its undecided card off the owner's desk. A card that was already
+   * decided, or already taken back, is left alone. Returns whether a card was taken back.
+   */
+  voidBlueprintCard(blueprint: string): boolean {
+    const card = this.decisions.open().find(c => c.source === 'blueprint' && c.by === blueprint)
+    if (card === undefined) return false
+    this.decisions.withdraw(card.id)
+    return true
+  }
+
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
   /** The cards waiting for the owner: those raised on their own, and every open question on a ticket. */

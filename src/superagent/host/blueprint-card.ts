@@ -261,4 +261,15 @@ export class BlueprintCards {
 
   declined(blueprint: string, card: string): void { this.ledger.decline(blueprint, card) }
   release(blueprint: string, card: string): void { this.ledger.release(blueprint, card) }
+
+  /**
+   * #903 P1: the blueprint was withdrawn, so what the owner is being asked to approve no longer exists. The card is void
+   * from this moment, not from the moment the owner tries to approve it. Returns the card that was void, if one was open.
+   */
+  withdrawn(blueprint: string, reason?: string): string | undefined {
+    const row = this.ledger.get(blueprint)
+    if (row === undefined || row.state !== 'open') return undefined
+    this.ledger.void(blueprint, row.card, reason === undefined ? 'the blueprint was withdrawn' : `the blueprint was withdrawn: ${reason}`)
+    return row.card
+  }
 }
