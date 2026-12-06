@@ -19,6 +19,7 @@ export type TeamDecisionsTabProps = PropsLocale<'a2aNet'>
 
 export interface DecisionRow {
   readonly id: string; readonly teamId: string; readonly team: string; readonly question: string; readonly level: string
+  readonly questionVersion?: string
   readonly options: readonly string[]; readonly recommended: string; readonly reason?: string; readonly source: string; readonly title?: string
   /** The team's canvas address: the owner's files are granted to it (C8). */
   readonly address?: string
@@ -60,7 +61,7 @@ export const canApprove = (row: DecisionRow): boolean => (row.level === 'P2' || 
 
 async function postDecision(row: DecisionRow, body: Record<string, unknown>): Promise<string | undefined> {
   try {
-    const response = await fetch(ROUTE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: row.id, ...(row.teamId !== '' ? { teamId: row.teamId } : {}), ...body }) })
+    const response = await fetch(ROUTE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: row.id, ...(row.teamId !== '' ? { teamId: row.teamId } : {}), ...(row.questionVersion !== undefined ? { questionVersion: row.questionVersion } : {}), ...body }) })
     const out = await response.json() as { ok?: boolean; error?: string }
     return response.ok && out.ok === true ? undefined : out.error ?? `HTTP ${String(response.status)}`
   } catch (error) { return String(error) }
@@ -194,15 +195,19 @@ export async function readDecisions(): Promise<DecisionsRead> {
 export function DecisionList({ t }: TeamDecisionsTabProps) {
   const [rows, setRows] = useState<readonly DecisionRow[]>([])
   const [problem, setProblem] = useState<'denied' | 'failed' | undefined>(undefined)
+  const reading = useRef({ next: 0, applied: 0 })
   const load = useCallback(async (): Promise<void> => {
+    const version = ++reading.current.next
     const read = await readDecisions()
+    if (version < reading.current.applied) return
+    reading.current.applied = version
     if (read.state === 'ready') { setRows(read.rows); setProblem(undefined); return }
     setProblem(read.state)
   }, [])
   useEffect(() => {
     void load()
     const timer = setInterval(() => { void load() }, POLL_MS)
-    return () => { clearInterval(timer) }
+    return () => { clearInterval(timer); reading.current.applied = ++reading.current.next }
   }, [load])
   if (rows.length === 0 && problem === undefined) return null
   // #894 review B3: cards the host already closed (timeout) or took (#888 D5) are shown but not waiting.

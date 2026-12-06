@@ -245,6 +245,27 @@ export class TaskLedger {
     return [...this.tasks]
   }
 
+  /**
+   * Pure read-only view of unsettled tasks (pending + dead-lettered), most recently tracked first.
+   * Unlike {@link list}, never mutates in-memory rows or writes to disk: overdue pending rows are
+   * projected as dead in the returned copies using the exact same TTL rules as {@link sweep}.
+   * @returns read-only copies of the owed-book records.
+   */
+  peek(): readonly TaskRecord[] {
+    const now = this.now()
+    return this.tasks.map(entry => {
+      if (entry.status === 'pending' && this.isOverdue(entry, now)) {
+        return {
+          ...entry,
+          status: 'dead' as const,
+          deadAt: now,
+          reason: entry.receiptExpected === false ? 'fire-forget' : 'unconsumed',
+        }
+      }
+      return { ...entry }
+    })
+  }
+
   /** #275: old forwarded canvas debts cannot be safely upgraded by inventing receiver authority. */
   settlementEnforceBlockers(): string[] {
     return this.list().filter(row => row.direction === 'outbound' && row.forwarded === true && row.receiptExpected !== false && row.team.includes('/canvas/') && (row.deliveredTo === row.team || (row.deliveredTo === undefined && (row.receiverMembers === undefined || row.receiverMembers.length === 0)))).map(row => row.taskId)
@@ -775,6 +796,17 @@ export class TaskLedger {
     return settled
   }
 
+  /**
+   * Where a request this host sent stands in the book, read-only: `pending` while it is still owed, `dead` once it was
+   * dead-lettered (an overdue pending row counts as dead, as {@link peek} shows it), `archived` once it ended (a receipt,
+   * a refusal answer, an echo, an abandon or a cancel). undefined when the book has no outbound row for it.
+   */
+  outboundStanding(taskId: string): 'pending' | 'dead' | 'archived' | undefined {
+    const row = this.tasks.find(entry => entry.taskId === taskId && entry.direction !== 'inbound')
+    if (row !== undefined) return row.status === 'dead' || this.isOverdue(row, this.now()) ? 'dead' : 'pending'
+    return this.archived.some(entry => entry.taskId === taskId && entry.direction !== 'inbound') ? 'archived' : undefined
+  }
+
   /** #114 S4: the owed row for a task id, if any (read-only; for the settlement gate). */
   find(taskId: string): TaskRecord | undefined {
     return this.tasks.find(entry => entry.taskId === taskId)
@@ -893,13 +925,18 @@ export class TaskLedger {
     }
   }
 
+  private isOverdue(entry: TaskRecord, now: number): boolean {
+    // A row its target acknowledged stays owed for the acknowledged TTL counted from the acknowledgement.
+    return entry.acknowledgedAt !== undefined
+      ? now - entry.acknowledgedAt > this.acknowledgedTtlMs
+      : now - entry.startedAt > this.staleTtlMs
+  }
+
   /** Lazy dead-letter sweep: overdue pending rows flip status, at most once. */
   private sweep(now: number): void {
     let changed = false
     for (const entry of this.tasks) {
-      // A row its target acknowledged stays owed for the acknowledged TTL counted from the acknowledgement.
-      const overdue = entry.acknowledgedAt !== undefined ? now - entry.acknowledgedAt > this.acknowledgedTtlMs : now - entry.startedAt > this.staleTtlMs
-      if (entry.status === 'pending' && overdue) {
+      if (entry.status === 'pending' && this.isOverdue(entry, now)) {
         entry.status = 'dead'
         entry.deadAt = now
         // F5 layer-3: stamp WHY the row aged — a fire-and-forget row

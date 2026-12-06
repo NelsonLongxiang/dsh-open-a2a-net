@@ -1,7 +1,10 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score'] as const
+const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read'] as const
 export type OwnerAction = typeof ACTIONS[number]
+
+// 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
+// a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
 const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/user/sessions', 'session.list'],
@@ -13,6 +16,7 @@ const routes = new Map<string, OwnerAction>([
   ['GET /__dsh_a2a/superagent/teams', 'team.read'],
   ['GET /__dsh_a2a/superagent/decisions', 'team.read'],
   ['POST /__dsh_a2a/superagent/decisions', 'decision.decide'],
+  ['POST /__dsh_a2a/superagent/decisions/file', 'decision.decide'],
   ['GET /__dsh_a2a/superagent/deliverables', 'team.read'],
   ['POST /__dsh_a2a/superagent/deliverables', 'deliverable.score'],
 ])

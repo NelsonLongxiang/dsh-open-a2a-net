@@ -63,9 +63,9 @@ export class ProgressReceipts {
     if (this.sending || !this.d.on()) return
     const now = this.d.nowMs()
     const due: Array<{ task: string; address: Record<string, string>; step: Parameters<A2aSource['progress']>[1]; record: Sent }> = []
-    const tickets = this.d.store.tickets.list()
+    const tickets = this.d.store.tickets.open()
     for (const ticket of tickets) {
-      if (ticket.ended || this.d.parentOf?.(ticket.id) !== undefined) continue
+      if (this.d.parentOf?.(ticket.id) !== undefined) continue
       const trigger = this.d.store.triggers.get(ticket.origin.triggerId)
       const address = trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address : undefined
       const task = address?.task
@@ -81,7 +81,7 @@ export class ProgressReceipts {
       const summary = (report?.summary ?? ticket.title).replace(/\s+/g, ' ').trim().slice(0, 400)
       const ahead = state === 'queued' ? this.d.queueAhead(ticket.id) : undefined
       // N2b: the tickets this request became — every ticket accepted from its trigger.
-      const became: ProgressTicket[] = parts !== undefined ? parts.slice(0, 16) : tickets.filter(t => t.origin.triggerIds.includes(ticket.origin.triggerId)).slice(0, 16).map(t => {
+      const became: ProgressTicket[] = parts !== undefined ? parts.slice(0, 16) : this.d.store.tickets.where(t => t.origin.triggerIds.includes(ticket.origin.triggerId), 16).map(t => {
         const s = t.ended ? 'ended' as const : (progressState(t) ?? 'working')
         const seat = this.d.seatOf(t.id)?.seat
         return { id: t.id, title: t.title.slice(0, 200), ...(seat !== undefined ? { seat } : {}), state: s, ...(t.ended ? { outcome: t.ended.outcome } : {}) }
@@ -116,7 +116,7 @@ export class ProgressReceipts {
 
   /** Keeps the newest records of tasks whose ticket is still open, at most PROGRESS_RECORD_CAP. */
   private prune(): void {
-    const open = new Set(this.d.store.tickets.list().filter(t => !t.ended).flatMap(t => {
+    const open = new Set(this.d.store.tickets.open().flatMap(t => {
       const task = this.d.store.triggers.get(t.origin.triggerId)?.channel?.address?.task
       return task === undefined ? [] : [task]
     }))

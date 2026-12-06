@@ -39,6 +39,8 @@ describe('delivery integration uses actual accepted engine reports', () => {
     expect(f.h.store.tickets.get(id)).toEqual(before)
     expect(f.h.report('stranger', { state: 'ready', summary: 'not mine', deliverable: delivery }, id)).toMatchObject({ ok: false })
     expect(f.h.report('member', { state: 'ready', summary: 'usable final result', deliverable: delivery }, id)).toMatchObject({ ok: true, deliverable: { deliverableId: id, rework: 0 } })
+    // #1049 review: the host's own witness note is stamped host (never read as the owner's words).
+    expect(f.h.store.tickets.get(id)!.inputs.filter(i => i.id.startsWith('deliverable-intent:')).map(i => (i as { author?: string }).author)).toEqual(['host'])
     expect(f.h.deliverableRows()).toMatchObject([{ deliverableId: id, displayId: 'TeamLabel-' + id.slice(0, 8), memberSession: 'member', team: 'fixture/canvas/team', windowScope: 'delivery-lifecycle' }])
     expect(JSON.parse(readFileSync(join(f.home, 'superagent', 'deliverables.json'), 'utf8')).rows).toHaveLength(1)
     expect(f.h.report('member', { state: 'ready', summary: 'replayed result', deliverable: delivery }, id)).toMatchObject({ ok: false })
@@ -175,6 +177,8 @@ describe('delivery integration uses actual accepted engine reports', () => {
     expect(await reply('router', args)).toMatchObject({ ok: true, integrationPending: true, code: 'member-attribution-pending' })
     expect(f.h.deliverableRows()).toEqual([])
     expect(f.h.deliverables.hasPendingTicket(parent)).toBe(true)
+    // #1049 review: the integration witness is the host's, stamped host.
+    expect(f.h.store.tickets.get(parent)!.inputs.filter(i => i.id.startsWith('deliverable-integration:')).map(i => (i as { author?: string }).author)).toEqual(['host'])
     expect(await reply('router', { ...args, deliverable: { result: 'different.md', to: 'owner' } })).toMatchObject({ ok: false, code: 'integration-locked' })
     expect(f.h.store.messages.list().filter(r => r.message.ticketId === parent)).toHaveLength(1)
     expect(await reply('router', args)).toMatchObject({ ok: true, duplicate: true, integrationPending: true, code: 'member-attribution-pending' })

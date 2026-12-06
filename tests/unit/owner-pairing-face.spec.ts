@@ -1,6 +1,6 @@
 // @vitest-environment node
 /** #933: the pairing routes — a terminal starts and polls openly; only the browser owner allows or refuses. */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -26,9 +26,10 @@ beforeEach(() => {
 })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
-const call = (path: string, method: string, body?: Record<string, unknown>, headers: Record<string, string> = {}) => new Promise<{ status: number; body: Record<string, unknown>; text: string; headers: Record<string, unknown> }>((resolve) => {
+const call = (url: string, method: string, body?: Record<string, unknown>, headers: Record<string, string> = {}) => new Promise<{ status: number; body: Record<string, unknown>; text: string; headers: Record<string, unknown> }>((resolve) => {
+  const path = url.split('?')[0]!
   let status = 0, sent: Record<string, unknown> = {}
-  routes[path]!({ method, url: path, headers, body, socket: { remoteAddress: 'client-a', localPort: 3080 } }, {
+  routes[path]!({ method, url, headers, body, socket: { remoteAddress: 'client-a', localPort: 3080 } }, {
     writeHead: (s: number, h: Record<string, unknown>) => { status = s; sent = h ?? {} },
     end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown>, text, headers: sent }) },
   })
@@ -90,5 +91,29 @@ describe('#933 pairing routes', () => {
     expect((await call(PAIR, 'GET')).status).toBe(405)
     expect((await call(PAIR, 'POST', { action: 'approve', id: 'x' })).status).toBe(400)
     expect((await call(PAIR, 'POST', { action: 'start', name: '', days: 1 })).status).toBe(400)
+  })
+  it('#951 S3: GET /__dsh_a2a/owner-delegates serves per-delegate audit rows when audit or delegate is queried', async () => {
+    const auditFile = join(dir, 'owner-delegates-audit.jsonl')
+    writeFileSync(auditFile, [
+      JSON.stringify({ at: '2026-11-26T00:00:01Z', id: 'del-1', name: 'coach', method: 'GET', path: '/__dsh_a2a/user/session', action: 'session.read', target: 'session-a', caller: 'user-serve:1' }),
+      JSON.stringify({ at: '2026-11-26T00:00:02Z', id: 'del-2', name: 'ops', method: 'POST', path: '/__dsh_a2a/superagent/decisions', action: 'decision.decide', caller: 'cli' }),
+      JSON.stringify({ at: '2026-11-26T00:00:03Z', id: 'del-1', name: 'coach', method: 'POST', path: '/__dsh_a2a/user/session/prompt', action: 'prompt-steer', target: 'session-b', caller: 'user-serve:1' }),
+    ].join('\n') + '\n')
+    // Default GET without audit/delegate omits audit key for backward compatibility.
+    const plain = await call(DELEGATES, 'GET')
+    expect(plain.status).toBe(200)
+    expect(plain.body.audit).toBeUndefined()
+    // audit=1 returns all recent entries newest-first.
+    const all = await call(`${DELEGATES}?audit=1`, 'GET')
+    expect(all.status).toBe(200)
+    expect((all.body.audit as Array<Record<string, unknown>>).map(r => r.action)).toEqual(['prompt-steer', 'decision.decide', 'session.read'])
+    // delegate=<id>&limit=1 filters to that delegate and caps length.
+    const one = await call(`${DELEGATES}?delegate=del-1&limit=1`, 'GET')
+    expect(one.status).toBe(200)
+    expect(one.body.audit).toEqual([expect.objectContaining({ id: 'del-1', action: 'prompt-steer', target: 'session-b', caller: 'user-serve:1' })])
+    // Invalid limit fails closed with 400.
+    expect((await call(`${DELEGATES}?audit=1&limit=0`, 'GET')).status).toBe(400)
+    expect((await call(`${DELEGATES}?audit=1&limit=201`, 'GET')).status).toBe(400)
+    expect((await call(`${DELEGATES}?audit=1&limit=abc`, 'GET')).status).toBe(400)
   })
 })

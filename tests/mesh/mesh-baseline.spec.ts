@@ -90,14 +90,15 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       expect(cargo.steered).toHaveLength(0)
       await alpha.dispose()
 
-      // The migration flag restores the legacy whole-store basis (the
-      // sweep first learns cargo through relay's referral, as originally).
-      const alphaLegacy = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl], referralTeamResolution: true })
+      // #282 S4: the retired referralTeamResolution migration flag is removed —
+      // even if a legacy config still carries `referralTeamResolution: true`,
+      // gossip-learned peers never bind team names; only seeds/delegates do.
+      const alphaLegacy = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl], referralTeamResolution: true } as Parameters<typeof bootNode>[0])
       await alphaLegacy.ctx.tools.get('a2a_teams')?.execute({ query: 'cargo' }, runContext())
-      const legacy = await alphaLegacy.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'via gossip' }, runContext()) as { ok: boolean; reply?: string }
-      expect(legacy.ok).toBe(true)
-      expect(legacy.reply).toContain('ok from cargo:')
-      expect(cargo.steered).toHaveLength(1)
+      const legacy = await alphaLegacy.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'via gossip' }, runContext()) as { ok: boolean; error?: string }
+      expect(legacy.ok).toBe(false)
+      expect(legacy.error).toContain('not published by any configured peer')
+      expect(cargo.steered).toHaveLength(0)
       await alphaLegacy.dispose()
 
       // And the operator-linked basis: seed cargo directly.
@@ -105,6 +106,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       const seeded = await alphaSeeded.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'seeded basis' }, runContext()) as { ok: boolean; reply?: string }
       expect(seeded.ok).toBe(true)
       expect(seeded.reply).toContain('ok from cargo:')
+      expect(cargo.steered).toHaveLength(1)
       await alphaSeeded.dispose()
     } finally {
       await relay.dispose()

@@ -19,8 +19,8 @@ const textOf = (blocks: TextBlocks | undefined): string => (blocks ?? []).filter
  * @returns the person's message, or undefined when the latest such message was not a person's.
  */
 export function personMessageFrom(events: readonly unknown[]): { id: string; atMs: number; text: string } | undefined {
-  for (const event of [...events].reverse()) {
-    const e = event as { type?: string; time?: number; data?: { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: TextBlocks } } | undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events[i] as { type?: string; time?: number; data?: { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: TextBlocks } } | undefined
     if (e?.type !== 'user/message') continue
     const kind = e.data?.source?.kind
     // A scheduled prompt is the session's own text: it closes the door as a relayed message does (D11).
@@ -50,7 +50,11 @@ export function memberTurnFrom(id: string, events: readonly unknown[], jobs: unk
     warn?.(`superagent: jobs of ${id} could not be read (${String(error).slice(0, 200)}); the turn end waits for the background limit`)
     quiet = false
   }
-  const last = [...events].reverse().find(event => (event as { type?: string } | undefined)?.type === 'assistant/message') as { data?: { message?: { content?: TextBlocks } } } | undefined
+  let last: { data?: { message?: { content?: TextBlocks } } } | undefined
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i] as { type?: string; data?: { message?: { content?: TextBlocks } } } | undefined
+    if (event?.type === 'assistant/message') { last = event; break }
+  }
   return { quiet, text: textOf(last?.data?.message?.content) }
 }
 

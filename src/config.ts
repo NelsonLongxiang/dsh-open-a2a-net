@@ -59,6 +59,17 @@ export interface Config {
    * until the owner binds a canvas team and names its router in the workbench; `false` turns it off.
    */
   readonly superagent?: boolean
+  /**
+   * #961 S1: keep team role and rule definitions in a resident system-prompt section (`a2a:team-role`, order 8900)
+   * and omit those repeated definition lines from ticket cards. Default false (opt-in).
+   */
+  readonly superagentTeamRoleInPrompt: boolean
+  /**
+   * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
+   * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
+   * Off by default (`false`) so existing timestamp-gate deployments keep their current behavior.
+   */
+  readonly superagentStructuredConsent?: boolean
   /** Human-facing name published on the agent card. */
   readonly agentName: string
   /**
@@ -126,14 +137,6 @@ export interface Config {
    * derived ownCardUrl for every peer. See src/origin-claim-by-peer.ts.
    */
   readonly originClaimByPeer: Record<string, string>
-  /**
-   * gh#8 (N9) escape hatch: when true, team-name resolution also considers
-   * the referral-learned peer tail (the legacy whole-store basis) instead
-   * of the seeded/delegate subset only. Default false — a team name binds
-   * to hosts the operator linked; fleets relying on referral discovery for
-   * routing migrate by adding explicit seeds, then leave this off.
-   */
-  readonly referralTeamResolution: boolean
   /**
    * Harness home slice for the node keypair and peer store; `''` (the
    * default) uses the process DSH home. The Ed25519 key lives at
@@ -308,6 +311,8 @@ export const Config: s<Config> = s.object({
   receiptBypassProgressIntervalMs: s.number().default(60_000),
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
+  superagentTeamRoleInPrompt: s.boolean().default(false),
+  superagentStructuredConsent: s.boolean().default(false),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),
@@ -373,14 +378,6 @@ export const Config: s<Config> = s.object({
    * set for the lifetime of the config that named them.
    */
   referralLearning: s.boolean().default(true),
-
-  /**
-   * gh#8 (N9): team-name resolution rides the operator-established peer
-   * basis (config seeds + delegates) only; the referral-learned tail's
-   * self-published card claims do not bind team names. Set true to restore
-   * the legacy whole-store basis (fleet migration window).
-   */
-  referralTeamResolution: s.boolean().default(false),
 
   /**
    * #19 D2 (ruling final, owner-level knob): how much of a session team's

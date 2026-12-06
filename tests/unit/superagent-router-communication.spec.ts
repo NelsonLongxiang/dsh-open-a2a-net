@@ -19,7 +19,7 @@ const root = new URL('../../', import.meta.url)
 const patch = readFileSync(new URL('cordis.patch.yml', root), 'utf8')
 const template = readFileSync(new URL('src/superagent/presets.patch.yml', root), 'utf8')
 const rows = (text: string): Row[] => applyEntryPatches([], load(text, { schema: entryListSchema }), (warning: string) => { throw Error(warning) })
-const presets = rows(patch).filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
+const presets = rows(patch).filter(row => row.name === '@deepseek-ai/dsh-agent-preset' && row.config?.id !== 'a2a-net-ptc')
 const router = presets.find(row => row.config?.id === 'superagent-router')!
 const persona = (row: Row) => row.config!.plugins.find((plugin: Row) => plugin.id === 'persona').config
 const prompt: string = persona(router).prefix
@@ -27,8 +27,8 @@ const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 
 it('ships generated inline router text without changing preset ids or composition', () => {
   expect(patch).toBe(renderPresetPatch())
-  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], 'member-work': ['member', 'member-work', 'team-transport'], observer: ['observer', 'team-transport'] })
-  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder'])
+  expect(PRESET_PROMPT_PARTS).toEqual({ router: ['router', 'team-transport'], member: ['member', 'team-transport'], 'member-work': ['member', 'member-work', 'team-transport'], observer: ['observer', 'team-transport'], 'personal-assistant': ['personal-assistant'] })
+  expect(presets.map(row => row.config!.id)).toEqual(['superagent-router', 'superagent-member', 'superagent-member-work', 'superagent-observer', 'superagent-builder', 'personal-assistant'])
   expect(prompt).toBe(presetPrompt('router'))
   const expectedComposition = {
     // #900: the Windows ygl MCP row runs this node on the resolved entry script (router, member, observer).
@@ -39,6 +39,8 @@ it('ships generated inline router text without changing preset ids or compositio
     'superagent-observer': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
     // #83: the builder gains the read-only search and skill rows, so its composition digest moves with them.
     'superagent-builder': '4e36bbf212a2b60b8f677618d92f2b3450d48a6e61f328d3d2d25d6f1c961775',
+    // #971: personal assistant uses read-only fs, search, skills, self-schedule, todo, present, compaction (no shell/ygl).
+    'personal-assistant': '9088963ac045494ceb5b5116e9ec528db2834c6d15c377def31397bb799c731a',
   }
   for (const row of presets) {
     expect(digest(JSON.stringify(row.config!.plugins.filter((p: Row) => p.id !== 'persona')))).toBe(expectedComposition[row.config!.id as keyof typeof expectedComposition])
@@ -69,8 +71,10 @@ it('adds only the shared boundary to original worker personas and leaves the bui
   // #83 (owner-approved minimal fix) added one sentence to the builder's persona: a loaded skill is guidance to read and
   // grants no tool. Pin the new text as #791 did.
   expect(builder).toContain('A skill is guidance you read: it gives you no tool')
-  // Owner 2026-11-25 (forward personas): the builder's rules lead with the allowed path; the pinned clauses above are unchanged.
-  expect(digest(builder)).toBe('5ac7ace8c82506d373d1576312b5fc7a1d9156677469f347e23990f9866dd2a6')
+  // #903 S2 (owner ruling 2026-11-25): builder treats host-marked owner-delegate messages as authorised drafting requests, never consent.
+  expect(builder).toContain('host source owner-delegate')
+  expect(builder).toContain('never call superagent_blueprint_apply or superagent_issue_file from it')
+  expect(digest(builder)).toBe('23ea9ec0505642cd6f8682b45218fed87d2d79b6147bef0a1b7ca1f6166d9118')
 })
 
 it('adds office rules to the member persona without changing its tool composition', () => {
@@ -94,6 +98,31 @@ it('retains upstream member initiative as a proposal, never a self-assignment or
   expect(member).toContain('including what you propose')
   expect(member).toContain('a2a_outbound_request')
   expect(member).toContain('not your permission to run a2a-net route')
+})
+
+it('ships personal-assistant preset outside team ticket dispatch with market-MCP and confirmation-card boundaries (#971)', () => {
+  const pa = presets.find(row => row.config?.id === 'personal-assistant')!
+  expect(pa).toBeDefined()
+  const pluginIds = pa.config!.plugins.map((p: Row) => p.id)
+  expect(pluginIds).not.toContain('shell')
+  expect(pluginIds).not.toContain('mcp-ygl')
+  expect(pluginIds).not.toContain('mcp-ygl-win')
+  const fsPlugin = pa.config!.plugins.find((p: Row) => p.id === 'tool-fs')
+  expect(fsPlugin?.config).toEqual({ write: false, edit: false })
+  const paPrompt = persona(pa).prefix as string
+  expect(paPrompt).toBe(presetPrompt('personal-assistant'))
+  for (const clause of [
+    'outside that team\'s ticket dispatch and execution flow',
+    'workbench market\'s personal MCP tools',
+    'confirmation card',
+    '等你拍板',
+    'never executed directly from chat',
+    're-checked against their current permissions',
+  ]) {
+    expect(paPrompt).toContain(clause)
+  }
+  const rendered = renderPrompt({ sections: [{ name: 'a2a:personal-assistant', text: paPrompt }], contexts: [], tools: [], variables: { model: 'test-model' } })
+  expect(rendered).not.toContain('{{')
 })
 
 describe.each(['router', 'member', 'observer'])('%s host-managed transport contract', role => {
@@ -170,6 +199,7 @@ it('checks drift before build and keeps generation fail-closed', () => {
   mkdirSync(join(home, 'src/superagent'), { recursive: true })
   cpSync(new URL('scripts/build-agent-presets.mjs', root), join(home, 'scripts/build-agent-presets.mjs'))
   cpSync(new URL('src/superagent/prompts', root), join(home, 'src/superagent/prompts'), { recursive: true })
+  cpSync(new URL('src/presets', root), join(home, 'src/presets'), { recursive: true })
   writeFileSync(join(home, 'src/superagent/presets.patch.yml'), template)
   const output = join(home, 'cordis.patch.yml')
   writeFileSync(output, 'stale\n')

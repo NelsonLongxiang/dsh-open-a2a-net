@@ -1,25 +1,140 @@
 /**
- * `/__dsh_a2a/superagent/builder` (#903 S1): the owner's user scope reaches this host's team builders. S1 is read-only:
- * `view=inventory` is the builder's own inventory (`orgInventory`: named fields only, never credentials, admission lists,
- * MCP servers, tool grants, GitHub settings or file paths), `view=builders` lists the builder sessions. Both need the
- * control key and the browser owner or a live owner delegate, like every user-scope read that shows rule text.
+ * `/__dsh_a2a/superagent/builder` (#903 S1 + S2): the owner's user scope reaches this host's team builders.
+ * - S1 (read-only): `GET ?view=inventory` is the builder's own inventory (`orgInventory`: named fields only, never
+ *   credentials, admission lists, MCP servers, tool grants, GitHub settings or file paths); `GET ?view=builders` lists
+ *   the builder sessions.
+ * - S2 (drafting requests, no execution): `POST { action: 'request', builder, scene, text, plan? }` delivers a host-marked
+ *   `owner-delegate` message into a live builder session to draft a blueprint; `POST { action: 'answer', id, text }`
+ *   follows up on the same thread; `GET ?view=thread&id=<id>` reads the thread's messages, builder replies, and drafted
+ *   blueprints synchronously. None of these ever count as owner consent under TB4/D10.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/builder
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
-import { builderSessions, orgInventory, type InventoryInput } from '../superagent/host/builder-tools.ts'
+import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
+import {
+  buildBlueprintView,
+  buildBuilderDelegateMessage,
+  buildThreadView,
+  evaluateBlueprintValidity,
+  validateBlueprintReviewInput,
+  validateBlueprintWithdrawInput,
+  validateBuilderAnswerInput,
+  validateBuilderRequestInput,
+  type BuilderRequestStore,
+} from '../superagent/host/builder-requests.ts'
+import type { StaffingEntry } from '../superagent/host/staffing.ts'
+
+const BUILDER_BODY_MAX_BYTES = 100_000
+
+/**
+ * #282 S1: map a builder-face refusal code to one concrete next step the caller can take.
+ * Never leaks tokens, credentials, or internal file paths.
+ */
+export function builderRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'send GET /__dsh_a2a/superagent/builder?view=inventory|builders|thread|blueprint or POST with action request|answer|review|withdraw'
+    case 'read-only':
+      return 'use GET /__dsh_a2a/superagent/builder?view=inventory or ?view=builders (or enable builder request handling on this host)'
+    case 'owner-auth-unavailable':
+      return 'restore or upgrade the host DSH browser owner auth service, then retry'
+    case 'owner-delegate':
+      return 'pass a valid owner delegate token (or retry as the logged-in DSH browser owner) and ensure delegate audit storage is writable'
+    case 'owner-delegate-scope':
+      return 'use an owner-delegate token whose scope allows this builder action, or retry from a logged-in DSH browser owner session'
+    case 'on-behalf-of':
+      return 'pass a valid on-behalf-of header containing both id and name, then retry'
+    case 'owner-proof':
+      return 'retry from a logged-in DSH browser owner session (or configure an authorized owner delegate token)'
+    case 'view':
+      return 'pass view=inventory, view=builders, view=thread, or view=blueprint'
+    case 'id':
+      return 'pass a non-empty id parameter and retry'
+    case 'unavailable':
+      return 'ensure builder request threads, blueprint review, and the host staffing executor are enabled and ready, then retry'
+    case 'no-thread':
+      return 'check the thread id or start a new thread via POST { action: "request", builder, scene, text }'
+    case 'no-blueprint':
+      return 'run GET /__dsh_a2a/superagent/builder?view=inventory to list current blueprint ids and retry'
+    case 'action':
+      return 'pass action: "request", "answer", "review", or "withdraw" in the JSON body'
+    case 'builder':
+      return 'run GET /__dsh_a2a/superagent/builder?view=builders and pass a live builder session id'
+    case 'scene':
+      return 'pass a non-empty scene summary within the allowed character limit and retry'
+    case 'text':
+      return 'pass non-empty request or answer text within the allowed character limit and retry'
+    case 'plan':
+      return 'pass plan matching /^[A-Za-z0-9._:-]{1,64}$/ (or omit plan) and retry'
+    case 'blueprint':
+      return 'run GET /__dsh_a2a/superagent/builder?view=inventory and pass a valid blueprint id'
+    case 'sha256':
+      return 'fetch GET /__dsh_a2a/superagent/builder?view=blueprint&id=<id> and pass its 64-character lowercase hex sha256'
+    case 'verdict':
+      return 'pass verdict: "pass", "changes", or "reject" and retry'
+    case 'notes':
+      return 'pass notes as a string within the allowed character limit (or omit notes) and retry'
+    case 'reason':
+      return 'pass reason as a string within the allowed character limit (or omit reason) and retry'
+    case 'not-builder':
+      return 'run GET /__dsh_a2a/superagent/builder?view=builders and target a live team builder session'
+    case 'audit-unavailable':
+      return 'check host delegate audit storage permissions and disk space, then retry'
+    case 'not-awaiting':
+      return 'inspect GET /__dsh_a2a/superagent/builder?view=blueprint&id=<id> — only blueprints in state "awaiting" can be reviewed or withdrawn'
+    case 'hash-mismatch':
+      return 'fetch GET /__dsh_a2a/superagent/builder?view=blueprint&id=<id> and retry with the returned currentSha256'
+    case 'expired':
+      return 'ask the team builder to draft a fresh blueprint via POST { action: "request" | "answer" }'
+    case 'stale-rules':
+      return 'ask the team builder to re-draft the blueprint against the current team rules'
+    case 'not-requester':
+      return 'have the original requester delegate (or the DSH browser owner) withdraw this blueprint'
+    case 'unknown':
+      return 'run GET /__dsh_a2a/superagent/builder?view=inventory to verify the blueprint id still exists on this host, then retry'
+    case 'not-live':
+      return 'run GET /__dsh_a2a/superagent/builder?view=builders to confirm the builder session is loaded and live, then retry'
+    case 'deliver-failed':
+      return 'check builder session health via GET /__dsh_a2a/superagent/builder?view=builders and retry delivery'
+    default:
+      return 'inspect the error above and retry with valid builder face parameters'
+  }
+}
+
+export interface BuilderRequestFaceDeps {
+  readonly store: BuilderRequestStore
+  readonly isBuilder: (sessionId: string) => boolean
+  readonly deliver: (sessionId: string, message: UserMessage) => { ok: true } | { ok: false; status: number; code: string; error: string }
+  readonly eventsOf: (sessionId: string) => readonly unknown[]
+  readonly statusOf: (sessionId: string) => 'running' | 'idle' | 'offline'
+}
+
+export interface BuilderBlueprintFaceDeps {
+  readonly getEntry: (id: string) => StaffingEntry | undefined
+  readonly teamRules: (team: string) => DiffTeamState | undefined
+  /** #968 I2: the host's current canvases and session state, so the page shows the same "现在" lines as the builder's tool. */
+  readonly diffContext?: () => DiffContext
+  readonly ruleRevision: (teamId: string, scope: string) => number | undefined
+  readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
+  readonly now?: () => number
+}
 
 interface BuilderFaceDeps {
   readonly ctx: Context
   readonly controlRoute: (fn: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
+  readonly readJsonBody?: (req: IncomingMessage, res: ServerResponse, use: (body: Record<string, unknown>) => void, maxBytes?: number) => void
   readonly inventory: () => InventoryInput
   /**
    * #906 review B2: the builder sessions — loaded ones running the builder preset, and the ones the host noted earlier
    * that are not loaded now (`live: false`); a session holding a team role is never one.
    */
   readonly roster: () => ReadonlyArray<{ readonly id: string; readonly live: boolean; readonly joined: boolean; readonly seenAt?: string }>
+  readonly requests?: BuilderRequestFaceDeps
+  readonly blueprints?: BuilderBlueprintFaceDeps
 }
 
 /**
@@ -33,21 +148,190 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
     path: '/__dsh_a2a/superagent/builder',
     handler: d.controlRoute((req, res) => {
       const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
-      if (req.method !== 'GET') { send(405, { ok: false, error: 'S1 is read-only: GET ?view=inventory or ?view=builders' }); return }
+      const refuse = (status: number, code: string, error: string, extra?: Record<string, unknown>): void => {
+        send(status, { ok: false, code, error, next: builderRefusalNext(code), ...(extra ?? {}) })
+      }
+      if (req.method !== 'GET' && req.method !== 'POST') { refuse(405, 'method', 'method must be GET or POST'); return }
       let connection: unknown
       try { connection = d.ctx.get('connection') } catch { /* refused below */ }
-      const proof = browserOwnerProof(connection, req)
-      if (!proof.ok) { send(proof.status, proof); return }
-      const view = new URL(req.url ?? '/', 'http://x').searchParams.get('view') ?? 'inventory'
-      if (view === 'inventory') { send(200, { ok: true, ...orgInventory(d.inventory()) }); return }
-      if (view === 'builders') {
-        const inventory = d.inventory()
-        const roster = d.roster()
-        const seen = new Map(roster.map(row => [row.id, row.seenAt]))
-        send(200, { ok: true, builders: builderSessions({ sessions: roster, isBuilder: () => true, nameOf: inventory.nameOf, staffing: inventory.staffing as never }).map(row => ({ ...row, ...(seen.get(row.session) !== undefined ? { seenAt: seen.get(row.session) } : {}) })) })
+
+      if (req.method === 'GET') {
+        const proof = browserOwnerProof(connection, req)
+        if (!proof.ok) { send(proof.status, { ...proof, next: builderRefusalNext(proof.code) }); return }
+        const params = new URL(req.url ?? '/', 'http://x').searchParams
+        const view = params.get('view') ?? 'inventory'
+        if (view === 'inventory') { send(200, { ok: true, ...orgInventory(d.inventory()) }); return }
+        if (view === 'builders') {
+          const inventory = d.inventory()
+          const roster = d.roster()
+          const seen = new Map(roster.map(row => [row.id, row.seenAt]))
+          send(200, { ok: true, builders: builderSessions({ sessions: roster, isBuilder: () => true, nameOf: inventory.nameOf, staffing: inventory.staffing as never }).map(row => ({ ...row, ...(seen.get(row.session) !== undefined ? { seenAt: seen.get(row.session) } : {}) })) })
+          return
+        }
+        if (view === 'thread') {
+          if (d.requests === undefined) { refuse(404, 'unavailable', 'builder request threads are not enabled on this host'); return }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          const thread = d.requests.store.get(id)
+          if (thread === undefined) { refuse(404, 'no-thread', `no builder request thread ${id}`); return }
+          const inventory = d.inventory()
+          send(200, {
+            ok: true,
+            thread: buildThreadView(
+              thread,
+              d.requests.eventsOf(thread.builder),
+              inventory.staffing as ReadonlyArray<{ id: string; state: string; summary?: string; at: string; ops?: readonly unknown[]; by?: { session?: string } }>,
+              d.requests.statusOf(thread.builder),
+            ),
+          })
+          return
+        }
+        if (view === 'blueprint') {
+          if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint review view is not enabled on this host'); return }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          const entry = d.blueprints.getEntry(id)
+          if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
+          const nowMs = d.blueprints.now?.() ?? Date.now()
+          send(200, {
+            ok: true,
+            blueprint: buildBlueprintView(entry, {
+              teamRules: d.blueprints.teamRules,
+              ...(d.blueprints.diffContext !== undefined ? { diffContext: d.blueprints.diffContext() } : {}),
+              ruleRevision: d.blueprints.ruleRevision,
+              review: d.requests?.store.reviewOf(entry.id),
+              thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
+              nowMs,
+            }),
+          })
+          return
+        }
+        refuse(400, 'view', 'view must be inventory, builders, thread, or blueprint')
         return
       }
-      send(400, { ok: false, code: 'view', error: 'view must be inventory or builders' })
+
+      const proof = browserOwnerProof(connection, req, { deferAudit: true })
+      if (!proof.ok) { send(proof.status, { ...proof, next: builderRefusalNext(proof.code) }); return }
+      if (d.requests === undefined || d.readJsonBody === undefined) {
+        refuse(405, 'read-only', 'S1 is read-only: GET ?view=inventory or ?view=builders')
+        return
+      }
+      const requester = proof.delegate !== undefined ? { id: proof.delegate.id, name: proof.delegate.name } : { id: null, name: 'browser-owner' }
+      const requests = d.requests
+      d.readJsonBody(req, res, (body) => {
+        const fields = (body ?? {}) as Record<string, unknown>
+        if (fields.action === 'request') {
+          const checked = validateBuilderRequestInput({ builder: fields.builder, scene: fields.scene, text: fields.text, plan: fields.plan })
+          if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
+          if (!requests.isBuilder(checked.builder)) {
+            refuse(409, 'not-builder', 'target session is not a live team builder session')
+            return
+          }
+          const { thread, entry } = requests.store.prepareRequest({
+            builder: checked.builder,
+            scene: checked.scene,
+            text: checked.text,
+            ...(checked.plan !== undefined ? { plan: checked.plan } : {}),
+            requester,
+          })
+          if (!proof.commit({ action: 'builder.request', target: thread.builder, requestId: thread.id, scene: thread.scene, ...(thread.plan !== undefined ? { plan: thread.plan } : {}) })) {
+            refuse(503, 'audit-unavailable', 'could not write delegate audit record; nothing delivered')
+            return
+          }
+          const delivered = requests.deliver(checked.builder, buildBuilderDelegateMessage(thread, entry))
+          if (!delivered.ok) { refuse(delivered.status, delivered.code, delivered.error); return }
+          requests.store.commitRequest(thread)
+          send(200, {
+            ok: true,
+            id: thread.id,
+            builder: thread.builder,
+            scene: thread.scene,
+            ...(thread.plan !== undefined ? { plan: thread.plan } : {}),
+            delivered: true,
+            at: entry.at,
+          })
+          return
+        }
+        if (fields.action === 'answer') {
+          const checked = validateBuilderAnswerInput({ id: fields.id, text: fields.text })
+          if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
+          const prepared = requests.store.prepareAnswer(checked.id, { text: checked.text, requester })
+          if (prepared === undefined) { refuse(404, 'no-thread', `no builder request thread ${checked.id}`); return }
+          if (!requests.isBuilder(prepared.thread.builder)) {
+            refuse(409, 'not-builder', 'target session is no longer a live team builder session')
+            return
+          }
+          if (!proof.commit({ action: 'builder.answer', target: prepared.thread.builder, requestId: prepared.thread.id })) {
+            refuse(503, 'audit-unavailable', 'could not write delegate audit record; nothing delivered')
+            return
+          }
+          const delivered = requests.deliver(prepared.thread.builder, buildBuilderDelegateMessage(prepared.thread, prepared.entry))
+          if (!delivered.ok) { refuse(delivered.status, delivered.code, delivered.error); return }
+          requests.store.commitAnswer(prepared.thread)
+          send(200, {
+            ok: true,
+            id: prepared.thread.id,
+            builder: prepared.thread.builder,
+            delivered: true,
+            at: prepared.entry.at,
+          })
+          return
+        }
+        if (fields.action === 'review') {
+          if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint review is not enabled on this host'); return }
+          const checked = validateBlueprintReviewInput({ blueprint: fields.blueprint, sha256: fields.sha256, verdict: fields.verdict, notes: fields.notes })
+          if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
+          const entry = d.blueprints.getEntry(checked.blueprint)
+          if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${checked.blueprint}`); return }
+          if (entry.state !== 'awaiting') { refuse(409, 'not-awaiting', `blueprint ${entry.id} is ${entry.state}`); return }
+          if (checked.sha256 !== entry.hash) {
+            refuse(409, 'hash-mismatch', `blueprint ${entry.id} hash mismatch (current ${entry.hash})`, { currentSha256: entry.hash })
+            return
+          }
+          const validity = evaluateBlueprintValidity(entry, d.blueprints.ruleRevision, d.blueprints.now?.() ?? Date.now())
+          if (!validity.valid) {
+            refuse(409, validity.expired ? 'expired' : 'stale-rules', validity.reasons.join('; '), { validity })
+            return
+          }
+          if (!proof.commit({ action: 'builder.review', target: entry.id, verdict: checked.verdict, sha256: checked.sha256 })) {
+            refuse(503, 'audit-unavailable', 'could not write delegate audit record; review not recorded')
+            return
+          }
+          const review = requests.store.recordReview({
+            blueprint: entry.id,
+            sha256: checked.sha256,
+            verdict: checked.verdict,
+            notes: checked.notes,
+            reviewer: requester,
+          })
+          send(200, { ok: true, review, blueprint: { id: entry.id, state: entry.state, sha256: entry.hash } })
+          return
+        }
+        if (fields.action === 'withdraw') {
+          if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint withdraw is not enabled on this host'); return }
+          const checked = validateBlueprintWithdrawInput({ blueprint: fields.blueprint, reason: fields.reason })
+          if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }
+          const entry = d.blueprints.getEntry(checked.blueprint)
+          if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${checked.blueprint}`); return }
+          if (entry.state !== 'awaiting') { refuse(409, 'not-awaiting', `blueprint ${entry.id} is ${entry.state}`); return }
+          if (proof.delegate !== undefined) {
+            const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
+            if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
+              refuse(403, 'not-requester', `delegate ${proof.delegate.name} did not request blueprint ${entry.id}`)
+              return
+            }
+          }
+          if (!proof.commit({ action: 'builder.withdraw', target: entry.id, ...(checked.reason !== undefined ? { reason: checked.reason } : {}) })) {
+            refuse(503, 'audit-unavailable', 'could not write delegate audit record; blueprint not withdrawn')
+            return
+          }
+          const withdrawn = d.blueprints.withdraw(entry.id, checked.reason)
+          if (!withdrawn.ok) { send(409, { ...withdrawn, next: builderRefusalNext(withdrawn.code) }); return }
+          send(200, { ok: true, id: entry.id, state: withdrawn.entry.state, ...(withdrawn.entry.reason !== undefined ? { reason: withdrawn.entry.reason } : {}) })
+          return
+        }
+        refuse(400, 'action', 'action must be request, answer, review, or withdraw')
+      }, BUILDER_BODY_MAX_BYTES)
     }),
-  }), 'a2a: owner user scope — team builders (read-only)')
+  }), 'a2a: owner user scope — team builders')
 }

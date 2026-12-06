@@ -34,9 +34,9 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Config } from '../index.ts'
-import { BLOB_FILE_MAX, BLOB_TASK_RE, formatFileRef, formatLocalFileRef, parseFileRef, parseLocalFileRef, sanitizeBlobName, type BlobStore } from '../blob-store.ts'
+import { BLOB_FILE_MAX, BLOB_TASK_RE, formatFileRef, formatLocalFileRef, parseFileRef, parseLocalFileRef, sanitizeBlobName, type BlobGrant, type BlobStore } from '../blob-store.ts'
 import { splitTeamRef } from '../canvas-member.ts'
-import { grantAdmits, grantView } from '../faces/files.ts'
+import { fileRefusalNext, grantAdmits, grantView } from '../faces/files.ts'
 import { LOCAL_ROUTE } from '../node-self.ts'
 import { originOf, type OriginClaimTarget } from '../origin-claim.ts'
 import { normalizeLinkKeys, outboundKeyFor } from '../link-keys.ts'
@@ -52,6 +52,8 @@ export interface FileToolsDeps {
   readonly ctx: Context
   readonly config: Pick<Config, 'apiKey' | 'team' | 'linkKeys'>
   readonly blobStore: BlobStore
+  /** #983: only the owning Host may admit an internal ticket grant for this local session. */
+  readonly localTicketGrantAdmits?: (grant: BlobGrant, agent: Agent) => boolean
   readonly canvasMembersOf: (name: string) => readonly string[]
   /** This host's own card URL (live: it is known only once the web server settled). */
   readonly ownCardUrl: () => string
@@ -136,12 +138,12 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         const agent = exec.agent as Agent | undefined
         const team = String(args.team ?? '').trim()
         const paths = Array.isArray(args.paths) ? args.paths.map(p => String(p)) : []
-        if (team === '') return { ok: false, error: 'team is required', peer_content: false }
-        if (paths.length === 0 || paths.length > FILE_SEND_MAX) return { ok: false, error: `paths must name 1–${String(FILE_SEND_MAX)} files`, peer_content: false }
+        if (team === '') return { ok: false, error: 'team is required', next: 'pass a target team handle from a2a_teams (e.g. "<zone>/<id8>" or "<zone>/canvas/<name>")', peer_content: false }
+        if (paths.length === 0 || paths.length > FILE_SEND_MAX) return { ok: false, error: `paths must name 1–${String(FILE_SEND_MAX)} files`, next: `pass between 1 and ${String(FILE_SEND_MAX)} file paths in paths[]`, peer_content: false }
         const taskId = typeof args.task_id === 'string' && args.task_id.trim() !== '' ? args.task_id.trim() : undefined
-        if (taskId !== undefined && !BLOB_TASK_RE.test(taskId)) return { ok: false, error: 'task_id is 1–80 of A-Z a-z 0-9 . _ : -', peer_content: false }
+        if (taskId !== undefined && !BLOB_TASK_RE.test(taskId)) return { ok: false, error: 'task_id is 1–80 of A-Z a-z 0-9 . _ : -', next: 'use 1–80 characters matching [A-Za-z0-9._:-] for task_id, or omit it', peer_content: false }
         const grantOnly = args.grant_only === true
-        if (grantOnly && typeof args.note === 'string' && args.note.trim() !== '') return { ok: false, error: 'grant_only sends no message, so it carries no note: put the note in the channel you hand the reference lines over through', peer_content: false }
+        if (grantOnly && typeof args.note === 'string' && args.note.trim() !== '') return { ok: false, error: 'grant_only sends no message, so it carries no note: put the note in the channel you hand the reference lines over through', next: 'omit note when using grant_only: true, or set grant_only: false to route a message', peer_content: false }
         // #922: same-host target — hash in place and return { local: true, path, sha256 } + local refs, with zero byte copy, no grants, no routed delivery.
         if (d.isSameHostTarget?.(team) === true) {
           d.a2aJoinGateRefusal(agent === undefined ? undefined : { agent })
@@ -149,17 +151,17 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
           const localFiles: Array<{ path: string; sha256: string; size: number; name: string }> = []
           for (const p of paths) {
             const abs = isAbsolute(p) ? resolve(p) : cwd !== '' ? resolve(cwd, p) : ''
-            if (abs === '') return { ok: false, error: `relative path ${p} needs a session workspace`, peer_content: false }
+            if (abs === '') return { ok: false, error: `relative path ${p} needs a session workspace`, next: fileRefusalNext('no-workspace'), peer_content: false }
             let bytes: Uint8Array
             let realPath: string
             try {
               const st = statSync(abs)
-              if (!st.isFile()) return { ok: false, error: `${p} is not a file`, peer_content: false }
-              if (st.size > BLOB_FILE_MAX) return { ok: false, error: `${p} is ${String(st.size)} bytes; the file channel takes at most ${String(BLOB_FILE_MAX)}`, peer_content: false }
+              if (!st.isFile()) return { ok: false, error: `${p} is not a file`, next: fileRefusalNext('not-file'), peer_content: false }
+              if (st.size > BLOB_FILE_MAX) return { ok: false, error: `${p} is ${String(st.size)} bytes; the file channel takes at most ${String(BLOB_FILE_MAX)}`, next: fileRefusalNext('too-large'), peer_content: false }
               realPath = realpathSync(abs)
               bytes = readFileSync(realPath)
             } catch (error) {
-              return { ok: false, error: `cannot read ${p}: ${error instanceof Error ? error.message : String(error)}`, peer_content: false }
+              return { ok: false, error: `cannot read ${p}: ${error instanceof Error ? error.message : String(error)}`, next: fileRefusalNext('read-failed'), peer_content: false }
             }
             const sha256 = createHash('sha256').update(bytes).digest('hex')
             const name = sanitizeBlobName(realPath.split(/[\\/]/).pop() ?? p)
@@ -169,7 +171,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
           // Round-trip guard (#1021 B1): never return ok:true with a local ref that parseLocalFileRef would reject.
           const unparseableIdx = refs.findIndex(r => parseLocalFileRef(r) === undefined)
           if (unparseableIdx >= 0) {
-            return { ok: false, code: 'bad-path', error: `cannot encode local file reference for ${localFiles[unparseableIdx]!.path}`, peer_content: false }
+            return { ok: false, code: 'bad-path', error: `cannot encode local file reference for ${localFiles[unparseableIdx]!.path}`, next: fileRefusalNext('bad-path'), peer_content: false }
           }
           const single = localFiles.length === 1 ? localFiles[0] : undefined
           return {
@@ -185,7 +187,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         }
         // #787: file-channel `from` is still the default ownCardUrl origin, not a per-peer claim URL. A cloud that cannot reach that origin cannot pull the blob; this map does not cover the file channel.
         const from = originOf(d.ownCardUrl())
-        if (from === '') return { ok: false, error: 'this host publishes no card URL yet (announce is off or the web server has not settled): a receiver could not pull from it', peer_content: false }
+        if (from === '') return { ok: false, error: 'this host publishes no card URL yet (announce is off or the web server has not settled): a receiver could not pull from it', next: 'enable announce (or wait for the host web server to settle) and check a2a_status before retrying', peer_content: false }
         // The join gate runs here, before anything is staged: an unjoined session is refused with nothing staged, for a
         // routed send (the trunk would apply it only after staging) and for a grant-only send (which never reaches the trunk).
         d.a2aJoinGateRefusal(agent === undefined ? undefined : { agent })
@@ -211,18 +213,18 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
 
         for (const p of paths) {
           const abs = isAbsolute(p) ? p : cwd !== '' ? resolve(cwd, p) : ''
-          if (abs === '') { const r = rollBackFresh(); return { ok: false, error: `relative path ${p} needs a session workspace`, peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
+          if (abs === '') { const r = rollBackFresh(); return { ok: false, error: `relative path ${p} needs a session workspace`, next: fileRefusalNext('no-workspace'), peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
           let bytes: Uint8Array
           try {
             const st = statSync(abs)
-            if (!st.isFile()) { const r = rollBackFresh(); return { ok: false, error: `${p} is not a file`, peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
-            if (st.size > BLOB_FILE_MAX) { const r = rollBackFresh(); return { ok: false, error: `${p} is ${String(st.size)} bytes; the file channel takes at most ${String(BLOB_FILE_MAX)}`, peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
+            if (!st.isFile()) { const r = rollBackFresh(); return { ok: false, error: `${p} is not a file`, next: fileRefusalNext('not-file'), peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
+            if (st.size > BLOB_FILE_MAX) { const r = rollBackFresh(); return { ok: false, error: `${p} is ${String(st.size)} bytes; the file channel takes at most ${String(BLOB_FILE_MAX)}`, next: fileRefusalNext('too-large'), peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
             bytes = readFileSync(abs)
           } catch (error) {
-            { const r = rollBackFresh(); return { ok: false, error: `cannot read ${p}: ${error instanceof Error ? error.message : String(error)}`, peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
+            { const r = rollBackFresh(); return { ok: false, error: `cannot read ${p}: ${error instanceof Error ? error.message : String(error)}`, next: fileRefusalNext('read-failed'), peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
           }
           const out = blobStore.stage(bytes, { name: abs.split(/[\\/]/).pop() ?? p, to: team, by, ...(taskId !== undefined ? { taskId } : {}) })
-          if (!out.ok) { const r = rollBackFresh(); return { ok: false, error: `${p}: ${out.error}`, code: out.code, peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
+          if (!out.ok) { const r = rollBackFresh(); return { ok: false, error: `${p}: ${out.error}`, code: out.code, next: fileRefusalNext(out.code), peer_content: false, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent } }
           staged.push({ sha256: out.sha256, size: out.size, name: out.name, expiresAt: out.expiresAt })
           { const k = genKey(out.sha256, team, by); const e = stageGens.get(k); const gen = (e?.gen ?? 0) + 1
             stageGens.set(k, { gen, inflight: (e?.inflight ?? 0) + (mine.has(out.sha256) ? 0 : 1) }); mine.set(out.sha256, gen) }
@@ -241,13 +243,14 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
           // A local-route refusal is host-deterministic: nothing left this host, so nothing was delivered.
           // #854 review B1: the trunk also marks an UNKNOWN acceptance as local (the reference may already sit in a local
           // session's queue). Only a refusal that proves nothing left this host rolls back; an unknown outcome stays live.
+          const routedNext = typeof routed.next === 'string' && routed.next.trim() !== '' ? routed.next : undefined
           if (local === true && routed.acceptance !== 'unknown') {
             const r = rollBackFresh()
-            return { ...routed, ok: false, team, files: staged, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent, peer_content: false }
+            return { ...routed, ok: false, team, files: staged, grants: 'rolled-back', rolled_back: r.rolled, kept_pre_existing: r.kept, kept_concurrent: r.concurrent, ...(routedNext === undefined ? { next: 'fix the routing refusal above (grants were rolled back) and retry a2a_file_send' } : {}), peer_content: false }
           }
           // Beyond this host (a peer's refusal, or an outcome we cannot know): a delivered reference may exist,
           // so revoking would break it. The grants stay live and the result says so, with the exact revoke entry.
-          return { ...routed, ok: false, team, files: staged, grants: 'live', revoke: staged.map(f => ({ sha256: f.sha256, to: team })), peer_content: true }
+          return { ...routed, ok: false, team, files: staged, grants: 'live', revoke: staged.map(f => ({ sha256: f.sha256, to: team })), ...(routedNext === undefined ? { next: 'check delivery status before resending, or revoke unwanted grants via a2a_file_revoke { sha256, to }' } : {}), peer_content: true }
         }
         // The grants remember the task they went out in (unless the caller named one).
         if (taskId === undefined && typeof routed.task_id === 'string') for (const f of staged) blobStore.tagTask(f.sha256, team, by, routed.task_id)
@@ -292,33 +295,33 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
           try {
             st = lstatSync(localRef.path)
           } catch (error) {
-            return { ok: false, code: 'not-found', error: `cannot stat ${localRef.path}: ${error instanceof Error ? error.message : String(error)}` }
+            return { ok: false, code: 'not-found', error: `cannot stat ${localRef.path}: ${error instanceof Error ? error.message : String(error)}`, next: fileRefusalNext('not-found') }
           }
-          if (st.isSymbolicLink()) return { ok: false, code: 'unsafe-path', error: `${localRef.path} is a symlink; refusing to read through it` }
-          if (!st.isFile()) return { ok: false, code: 'not-file', error: `${localRef.path} is not a file` }
-          if (st.size > BLOB_FILE_MAX || st.size !== localRef.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(localRef.size)} bytes, got ${String(st.size)}` }
+          if (st.isSymbolicLink()) return { ok: false, code: 'unsafe-path', error: `${localRef.path} is a symlink; refusing to read through it`, next: fileRefusalNext('unsafe-path') }
+          if (!st.isFile()) return { ok: false, code: 'not-file', error: `${localRef.path} is not a file`, next: fileRefusalNext('not-file') }
+          if (st.size > BLOB_FILE_MAX || st.size !== localRef.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(localRef.size)} bytes, got ${String(st.size)}`, next: fileRefusalNext('size-mismatch') }
           let bytes: Uint8Array
           try {
             bytes = readFileSync(localRef.path)
           } catch (error) {
-            return { ok: false, code: 'read-failed', error: `cannot read ${localRef.path}: ${error instanceof Error ? error.message : String(error)}` }
+            return { ok: false, code: 'read-failed', error: `cannot read ${localRef.path}: ${error instanceof Error ? error.message : String(error)}`, next: fileRefusalNext('read-failed') }
           }
-          if (bytes.byteLength !== localRef.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(localRef.size)} bytes, got ${String(bytes.byteLength)}` }
-          if (createHash('sha256').update(bytes).digest('hex') !== localRef.sha256) return { ok: false, code: 'digest-mismatch', error: 'the bytes at the local path do not hash to the referenced sha256' }
+          if (bytes.byteLength !== localRef.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(localRef.size)} bytes, got ${String(bytes.byteLength)}`, next: fileRefusalNext('size-mismatch') }
+          if (createHash('sha256').update(bytes).digest('hex') !== localRef.sha256) return { ok: false, code: 'digest-mismatch', error: 'the bytes at the local path do not hash to the referenced sha256', next: fileRefusalNext('digest-mismatch') }
           return { ok: true, local: true, path: localRef.path, size: bytes.byteLength, sha256: localRef.sha256, name: localRef.name, from: 'local' }
         }
         const ref = parseFileRef(rawRef)
-        if (ref === undefined) return { ok: false, code: 'bad-ref', error: 'not an "[A2A file] v1 sha256=… size=… name=… from=<origin>" or "[A2A file] v1 local …" reference' }
+        if (ref === undefined) return { ok: false, code: 'bad-ref', error: 'not an "[A2A file] v1 sha256=… size=… name=… from=<origin>" or "[A2A file] v1 local …" reference', next: fileRefusalNext('bad-ref') }
         const cwd = workspaceOf(agent)
-        if (cwd === '') return { ok: false, code: 'no-workspace', error: 'this session has no workspace to land the file in' }
+        if (cwd === '') return { ok: false, code: 'no-workspace', error: 'this session has no workspace to land the file in', next: fileRefusalNext('no-workspace') }
         const caller = agent !== undefined ? d.sessionTeamOf(agent) : config.team
         let bytes: Uint8Array
         if (ref.from === originOf(d.ownCardUrl())) {
           // This host's own store: the grant must name THIS session (or a canvas team of this host it is a
           // member of) — the session is its own signer here, never the whole host zone.
-          const grant = blobStore.list().find(g => g.sha256 === ref.sha256 && grantAdmits(g.to, caller, caller, config.team, d.canvasMembersOf))
+          const grant = blobStore.list().find(g => g.sha256 === ref.sha256 && (grantAdmits(g.to, caller, caller, config.team, d.canvasMembersOf) || agent !== undefined && d.localTicketGrantAdmits?.(g, agent) === true))
           const local = grant === undefined ? undefined : blobStore.read(grant)
-          if (local === undefined || grant === undefined) return { ok: false, code: 'not-granted', error: 'no live grant lets this session pull that file' }
+          if (local === undefined || grant === undefined) return { ok: false, code: 'not-granted', error: 'no live grant lets this session pull that file', next: fileRefusalNext('not-granted') }
           blobStore.noteFetch(grant)
           bytes = local
         } else {
@@ -333,14 +336,17 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
             })
           } catch (error) {
             const why = error instanceof Error ? error.message : String(error)
-            return { ok: false, code: why.startsWith('isolated') ? 'isolated' : 'file-origin-unreachable', error: `cannot reach ${ref.from}: ${why}` }
+            const code = why.startsWith('isolated') ? 'isolated' : 'file-origin-unreachable'
+            return { ok: false, code, error: `cannot reach ${ref.from}: ${why}`, next: fileRefusalNext(code) }
           }
           if (response.status !== 200) {
-            const body = await response.json().catch(() => ({})) as { code?: unknown; error?: unknown }
-            return { ok: false, code: typeof body.code === 'string' ? body.code : `http-${String(response.status)}`, error: `${ref.from} refused: ${String(body.error ?? `HTTP ${String(response.status)}`)}` }
+            const body = await response.json().catch(() => ({})) as { code?: unknown; error?: unknown; next?: unknown }
+            const code = typeof body.code === 'string' ? body.code : `http-${String(response.status)}`
+            const next = typeof body.next === 'string' && body.next.trim() !== '' ? body.next : fileRefusalNext(code)
+            return { ok: false, code, error: `${ref.from} refused: ${String(body.error ?? `HTTP ${String(response.status)}`)}`, next }
           }
           const declared = Number(response.headers.get('content-length') ?? NaN)
-          if (Number.isFinite(declared) && declared !== ref.size) { await response.body?.cancel(); return { ok: false, code: 'size-mismatch', error: `the reference says ${String(ref.size)} bytes; ${ref.from} sends ${String(declared)}` } }
+          if (Number.isFinite(declared) && declared !== ref.size) { await response.body?.cancel(); return { ok: false, code: 'size-mismatch', error: `the reference says ${String(ref.size)} bytes; ${ref.from} sends ${String(declared)}`, next: fileRefusalNext('size-mismatch') } }
           // Bounded read: a peer that streams past the referenced size is cut off, never buffered.
           const reader = response.body?.getReader()
           const chunks: Uint8Array[] = []
@@ -349,27 +355,27 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
             const step = reader === undefined ? { done: true as const, value: undefined } : await reader.read()
             if (step.done) break
             got += step.value.byteLength
-            if (got > ref.size) { await reader?.cancel(); return { ok: false, code: 'size-mismatch', error: `${ref.from} sent more than the referenced ${String(ref.size)} bytes` } }
+            if (got > ref.size) { await reader?.cancel(); return { ok: false, code: 'size-mismatch', error: `${ref.from} sent more than the referenced ${String(ref.size)} bytes`, next: fileRefusalNext('size-mismatch') } }
             chunks.push(step.value)
           }
           bytes = Buffer.concat(chunks)
         }
-        if (bytes.byteLength !== ref.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(ref.size)} bytes, got ${String(bytes.byteLength)}` }
-        if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) return { ok: false, code: 'digest-mismatch', error: 'the bytes do not hash to the referenced sha256; nothing was saved' }
+        if (bytes.byteLength !== ref.size) return { ok: false, code: 'size-mismatch', error: `expected ${String(ref.size)} bytes, got ${String(bytes.byteLength)}`, next: fileRefusalNext('size-mismatch') }
+        if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) return { ok: false, code: 'digest-mismatch', error: 'the bytes do not hash to the referenced sha256; nothing was saved', next: fileRefusalNext('digest-mismatch') }
         const dir = join(cwd, FILE_INBOX_DIR)
         try {
-          if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) return { ok: false, code: 'unsafe-inbox', error: `${FILE_INBOX_DIR} is a link; refusing to write through it` }
+          if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) return { ok: false, code: 'unsafe-inbox', error: `${FILE_INBOX_DIR} is a link; refusing to write through it`, next: fileRefusalNext('unsafe-inbox') }
           mkdirSync(dir, { recursive: true })
           const path = join(dir, `${ref.sha256.slice(0, 12)}-${sanitizeBlobName(ref.name)}`)
           if (existsSync(path) || (() => { try { lstatSync(path); return true } catch { return false } })()) {
             // Already landed (same sha prefix + name): reuse only when it IS these bytes and not a link.
-            if (lstatSync(path).isSymbolicLink() || createHash('sha256').update(readFileSync(path)).digest('hex') !== ref.sha256) return { ok: false, code: 'exists', error: `${path} exists with other content` }
+            if (lstatSync(path).isSymbolicLink() || createHash('sha256').update(readFileSync(path)).digest('hex') !== ref.sha256) return { ok: false, code: 'exists', error: `${path} exists with other content`, next: fileRefusalNext('exists') }
           } else {
             writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 })
           }
           return { ok: true, path, size: bytes.byteLength, sha256: ref.sha256, name: sanitizeBlobName(ref.name), from: ref.from }
         } catch (error) {
-          return { ok: false, code: 'write-failed', error: error instanceof Error ? error.message : String(error) }
+          return { ok: false, code: 'write-failed', error: error instanceof Error ? error.message : String(error), next: fileRefusalNext('write-failed') }
         }
       },
     }))
@@ -390,7 +396,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
       presentCall: () => ({ card: 'generic', title: 'A2A file grants', kind: 'other', rawInput: null }),
       execute: async (_args: Record<string, never>, exec): Promise<Record<string, JsonValue>> => {
         const agent = exec.agent as Agent | undefined
-        if (agent === undefined) return { ok: false, error: 'only a session lists its grants' }
+        if (agent === undefined) return { ok: false, error: 'only a session lists its grants', next: 'call a2a_file_grants from a joined session (or use `a2a-net file grants` from a deposited CLI)' }
         return { ok: true, grants: blobStore.grantsBy(String(agent.id)).map(grantView), usage: { ...blobStore.usage() } }
       },
     }))
@@ -414,8 +420,9 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
       presentCall: args => ({ card: 'generic', title: `A2A file revoke → ${String(args.to)}`, kind: 'other', rawInput: args }),
       execute: async (args: { sha256: string; to: string }, exec): Promise<Record<string, JsonValue>> => {
         const agent = exec.agent as Agent | undefined
-        if (agent === undefined) return { ok: false, code: 'bad-request', error: 'only a session revokes its grants' }
-        return { ...blobStore.revoke(String(args.sha256 ?? ''), String(args.to ?? ''), String(agent.id)) }
+        if (agent === undefined) return { ok: false, code: 'bad-request', error: 'only a session revokes its grants', next: 'call a2a_file_revoke from a joined session (or use `a2a-net file revoke` from a deposited CLI)' }
+        const out = blobStore.revoke(String(args.sha256 ?? ''), String(args.to ?? ''), String(agent.id))
+        return out.ok ? { ...out } : { ...out, next: fileRefusalNext(out.code) }
       },
     }))
   }

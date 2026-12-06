@@ -14,7 +14,7 @@ export interface FollowupDeps {
 }
 export class FollowupDelivery {
   constructor(private readonly d: FollowupDeps) {}
-  deliver(agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=false): 'inserted'|void {
+  deliver(agent: Agent, text: string, sender?: string, localFrom?: string, taskId?: string, callerKey?: string, taskExpected=false, onMessageId?: (messageId: string) => void): 'inserted'|void {
     // Missing capability is a refusal, never a reason to call steer.
     if(typeof agent.followup!=='function')throw Error('A2A requires Agent.followup; target runtime lacks sourced next-turn delivery')
     const sessionId=String(agent.id),fingerprint=deliveryFingerprint(sessionId,text,sender,localFrom)
@@ -35,6 +35,7 @@ export class FollowupDelivery {
     const source: UserMessage['source']={kind:'a2a-relay',form:'relay',...(sender===undefined?{}:{senderSessionId:sender}),...(localFrom===undefined?{}:{localSender:localFrom}),...(taskId===undefined?{}:{taskId})}
     const message: UserMessage={id:messageId,role:'user',content:[{type:'text',text}],source}
     this.d.taint(agent,localFrom)
+    onMessageId?.(String(messageId))
     const acceptedSession=agent.session,eventFloor=hostEventCount(agent)
     try {agent.followup(message)} catch(error) {
       // The host may throw after durable insertion; preserve reserved/unknown, never blind replay.

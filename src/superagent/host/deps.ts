@@ -3,6 +3,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/deps
  */
 import type { SuperagentHost } from './index.ts'
+import type { TicketFileChannel } from './ticket-files.ts'
 import type {RecoveryBinding,RecoveryPermit,RecoveryProposal} from '../../request-recovery.ts'
 import type {NarrowIdentity} from './narrow-outbound.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -33,6 +34,8 @@ export interface SuperagentHostDeps {
   readonly sessionLoaded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
   readonly bootSettled?: () => boolean
+  /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
+  readonly teamRoleInPrompt?: boolean
   /** A local session's workspace directory, where a ticket's prepare command runs (reliability R1). */
   readonly workspaceOf?: (sessionId: string) => string | undefined
   /** Runs a prepare command; tests replace it. */
@@ -70,6 +73,10 @@ export interface SuperagentHostDeps {
   readonly yglReady?: () => boolean
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
+  /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
+  readonly outboundStanding?: (task: string) => 'pending' | 'dead' | 'archived' | undefined
+  /** #983 local ticket file channel; missing is a closed capability, never a fallback to card staging. */
+  readonly ticketFileChannel?: TicketFileChannel
   readonly stageFiles?: (sessionId: string, paths: readonly string[], canvas: string) => { ok: true; files: DecisionFile[] } | { ok: false; code: string; error: string }
   /** #952: grant files an approved outbound card holds to the other team's address; the held bytes must still be on the file channel. */
   readonly grantFiles?: (sessionId: string, files: readonly DecisionFile[], canvas: string, to: string) => { ok: true } | { ok: false; error: string }
@@ -81,8 +88,10 @@ export interface SuperagentHostDeps {
   /** Whether another team on this instance holds a canvas: one canvas is one team. */
   readonly canvasTaken?: (canvas: string, self: SuperagentHost) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
-  /** Put text into a live local session as a follow-up; false when the session is not live here. */
-  readonly deliverToSession: (sessionId: string, text: string) => boolean
+  /** Put text into a live local session as a follow-up; false when the session is not live here. Returning `{ ok, messageId }` binds the host-issued message id to the run at claim time (#965 T08). */
+  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }) => boolean | { readonly ok: boolean; readonly messageId?: string }
+  /** #965 T08 Rule A: optional host-side cleanup verifier (overrides default local worktree inspection; fail-closed when false or absent with no captured local workspace). */
+  readonly verifyCleanup?: (input: { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly member: string; readonly workspace?: string; readonly worktreeName: string }) => { readonly verified: boolean; readonly reason?: string; readonly checkedAt?: string }
   readonly peerTeamAddress?: (canvas: string) => string
   readonly peerHostMatches?: (url: string, key: string) => Promise<boolean>
   readonly peerSharedFiles?: (sender: string, recipient: string) => boolean
@@ -94,6 +103,9 @@ export interface SuperagentHostDeps {
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
   /** The person's own message a session's turn answers, if that is what it answers (design D11). */
   readonly personMessage?: (sessionId: string) => PersonMessage | undefined
+  /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */
+  readonly structuredConsent?: boolean
+  readonly consentGate?: import('./consent-gate.ts').StructuredConsentGate
   /** A local session's name, for the router's list of members. */
   readonly sessionName?: (sessionId: string) => string | undefined
   /** `gh` for reading pull requests; the operator's by default, tests stub it. */
@@ -149,6 +161,36 @@ export interface SuperagentHostDeps {
   }
   /** #888 D3: whether a staged file is still on the file channel (an input that is a file must be). */
   readonly blobExists?: (sha256: string) => boolean
+  /**
+   * #929 / #951 S1b: read-only pre-commit verification that every attached file ref belongs to this host and is either
+   * already granted to this team's canvas or pending-staged for this exact `(teamId, cardId, questionVersion)`. Performs
+   * zero writes so a pre-commit refusal or crash never leaves a newly visible canvas grant.
+   */
+  readonly verifyDecisionFiles?: (args: {
+    readonly files: readonly { readonly ref: string; readonly name: string; readonly sha256: string; readonly size: number }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+    readonly canvas: string
+  }) => { readonly ok: true } | { readonly ok: false; readonly code: string; readonly error: string }
+  /**
+   * #929 / #951 S1b: idempotent post-commit promotion of pending decision attachments to this team's canvas grant.
+   * Called only after the ticket answer or decision has durably committed; never rolls back granted attachments.
+   */
+  readonly grantDecisionFiles?: (args: {
+    readonly files: readonly { readonly ref: string; readonly name: string; readonly sha256: string; readonly size: number }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+    readonly canvas: string
+  }) => { readonly ok: true } | { readonly ok: false; readonly code: string; readonly error: string }
+  /** #929 / #951 S1b: revoke un-committed pending decision attachment grants when a submission is rejected or stale. */
+  readonly discardPendingDecisionFiles?: (args: {
+    readonly files: readonly { readonly sha256: string }[]
+    readonly teamId: string
+    readonly cardId: string
+    readonly questionVersion?: string
+  }) => void
   /** #881 v2: the host's disclosure policy for outbound result bodies; absent means deny all. */
   readonly disclosure?: import('./outbound-disclosure.ts').DisclosurePolicy
   /** #881 v2: mark a session restricted before a body reaches it; true only when the mark is on disk. */

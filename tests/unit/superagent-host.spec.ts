@@ -6,7 +6,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 // #782-era ledger (2026-11-22, contended Windows host): full-suite load exceeded the 5s default in these specs; raised ceiling only, assertions unchanged.
 vi.setConfig({ testTimeout: 25_000 })
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, symlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Engine, MemoryRepositories, ticketStage, type Candidate, type EngineOptions, type Repositories, type Trigger } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
@@ -57,12 +57,26 @@ describe('JsonRepositories', () => {
   })
   it('persists every committed unit of work and reloads it', () => {
     const path = tmp()
-    const first = scenario(new JsonRepositories(path))
+    const repo = new JsonRepositories(path)
+    expect(repo.historyFileBytes()).toBe(0)
+    const first = scenario(repo)
+    expect(repo.historyFileBytes()).toBe(statSync(path).size)
     const again = new JsonRepositories(path)
     expect(again.loadError).toBeUndefined()
     expect({ tickets: again.tickets.list(), threads: again.threads.list(), t1: again.decisions.byThread('workbench:t1') })
       .toEqual({ tickets: (first as any).tickets, threads: (first as any).threads, t1: (first as any).t1 })
     expect((JSON.parse(readFileSync(path, 'utf8')) as { v: number }).v).toBe(1)
+  })
+  it('historyFileBytes refuses directories and symlinks instead of reporting their size', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-host-bytes-'))
+    const dirRepo = new JsonRepositories(dir)
+    expect(() => dirRepo.historyFileBytes()).toThrow('team history path is not a regular file')
+    const target = join(dir, 'target.json')
+    writeFileSync(target, '{"v":1}')
+    const link = join(dir, 'link.json')
+    symlinkSync(target, link)
+    const linkRepo = new JsonRepositories(link)
+    expect(() => linkRepo.historyFileBytes()).toThrow('team history path is not a regular file')
   })
   it('rolls back a failed unit of work in memory and on disk, and only the outermost one writes', () => {
     const path = tmp()
@@ -1499,6 +1513,124 @@ describe('design v5: the team is a canvas team', () => {
     // Binding is refused while a team session also sits in another canvas.
     canvases.other = ['session-m']
     expect(h.saveSettings({ canvas: 'ops', router: 'session-r', paused: false }, () => true, of)).toMatchObject({ ok: false, error: expect.stringContaining('also sits in canvas other') })
+  })
+
+  it('personal-assistant seat sits on the team canvas for market assignment yet stays outside dispatch, extraTools.member, outbound, and peer channels (#971)', async () => {
+    const { mkdirSync, writeFileSync } = await import('node:fs')
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const { RoleTools } = await import('../../src/superagent/host/role-tools.ts')
+    const { assistantMcpServersOf } = await import('../../src/superagent/host/assistant-mcp.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const { RESULT_UNAVAILABLE } = await import('../../src/superagent/host/outbound-results.ts')
+    const canvases: Record<string, string[]> = { ops: ['session-r', 'session-m', 'session-pa'] }
+    const presets: Record<string, string> = {
+      'session-r': 'superagent-router',
+      'session-m': 'superagent-member',
+      'session-pa': 'personal-assistant',
+    }
+    const of = (id: string) => presets[id]
+    const home = mkdtempSync(join(tmpdir(), 'sa-pa-'))
+    const makeHost = () => new SuperagentHost({
+      home, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+      canvasTeam: name => canvases[name] !== undefined ? { local: canvases[name]!, remote: [] } : undefined,
+      canvasesOf: id => Object.keys(canvases).filter(name => canvases[name]!.includes(id)),
+      presetOf: of,
+      handleOf: id => ({ 'session-r': 'dsh/11111111', 'session-m': 'dsh/22222222', 'session-pa': 'dsh/33333333' }[id] ?? `dsh/${id}`),
+      peerTeamAddress: canvas => `dsh/canvas/${canvas}`,
+      sessionLoaded: () => true,
+    })
+    const h = makeHost()
+    try {
+      expect(h.saveSettings({
+        canvas: 'ops',
+        router: 'session-r',
+        sources: { a2a: true },
+        extraTools: { member: ['bash', 'write', 'edit', 'web_fetch', 'gitbash'] },
+        mcp: [{ name: 'market', url: 'https://market.example.invalid/mcp' }, { name: 'filesystem', url: 'https://files.example.invalid/mcp' }],
+        approvers: ['session-m', 'session-pa'],
+      }, () => true, of)).toMatchObject({ ok: true })
+      expect(h.canvasMemberRefusal('ops', 'session-pa', of)).toBeUndefined()
+      expect(h.toolRoleOf('session-pa')).toBe('assistant')
+      expect(h.isAssistant('session-pa')).toBe(true)
+      // Excluded from ticket dispatch pool: router cannot resolve or dispatch tickets to the personal assistant.
+      expect(h.resolveMember('session-pa')).toBeUndefined()
+      expect(h.resolveMember('session-m')).toBe('session-m')
+      // Assistant does NOT inherit member extraTools, is excluded from memberTools(), and is never a decision approver.
+      expect(h.grantedTools('session-m')).toEqual(['bash', 'write', 'edit', 'web_fetch', 'gitbash'])
+      expect(h.grantedTools('session-pa')).toEqual([])
+      expect(h.memberTools().some(row => row.session === 'session-pa')).toBe(false)
+      expect(h.isDecisionApprover('session-m')).toBe(true)
+      expect(h.isDecisionApprover('session-pa')).toBe(false)
+      // Exercise the imported production wiring: team/member server names do not grant host MCP access.
+      const teams = { ofSession: () => h }
+      const rt = new RoleTools({
+        roleOf: id => h.toolRoleOf(id),
+        grantedOf: id => h.grantedTools(id),
+        blockedOf: () => h.settings.blockedTools ?? [],
+        assistantMcpServersOf: id => assistantMcpServersOf(teams, id),
+        agentOf: () => undefined,
+        logger: { warn: () => {} },
+      })
+      expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeDefined()
+      expect(rt.guard('mcp__filesystem__write_file', { id: 'session-pa' })).toBeDefined()
+      expect(assistantMcpServersOf(undefined, 'session-pa')).toEqual([])
+      expect(h.saveSettings({ assistantMcpServers: { 'session-pa': ['market', 'market'] } }, () => true, of)).toMatchObject({ ok: true })
+      expect(assistantMcpServersOf(teams, 'session-pa')).toEqual(['market'])
+      expect(assistantMcpServersOf(teams, 'session-m')).toEqual([])
+      expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeUndefined()
+      expect(rt.guard('team__market__arrange_work', { id: 'session-pa' })).toBeDefined()
+      expect(h.saveSettings({ assistantMcpServers: { 'session-pa': ['ygl'] } }, () => true, of)).toMatchObject({ ok: false })
+      expect(h.saveSettings({ paused: false }, () => true, of)).toMatchObject({ ok: true })
+      expect(assistantMcpServersOf(teams, 'session-pa')).toEqual(['market'])
+      expect(rt.guard('mcp__filesystem__write_file', { id: 'session-pa' })).toContain('[superagent-role-tools]')
+      expect(rt.guard('bash', { id: 'session-pa' })).toContain('[superagent-role-tools]')
+      expect(rt.guard('write', { id: 'session-pa' })).toContain('[superagent-role-tools]')
+      expect(rt.guard('web_fetch', { id: 'session-pa' })).toContain('[superagent-role-tools]')
+      expect(h.saveSettings({ assistantMcpServers: null }, () => true, of)).toMatchObject({ ok: true })
+      expect(rt.guard('mcp__market__arrange_work', { id: 'session-pa' })).toBeDefined()
+      // Still gets a stable seatId and appears in membersView so workbench-market can assign it to its person.
+      h.named.syncSeats()
+      expect(h.named.seatIdOf('session-pa')).toMatch(/^seat-/)
+      expect(h.membersView().members.some(m => m.sessionId === 'session-pa' && m.role === 'member')).toBe(true)
+      // Refused for remote serve (personal assistant is local-only, never served as an execution worker).
+      expect(h.serveTeam({ url: 'http://127.0.0.1:8', key: 'MCowBQYDK2VwAyEAabcdefghijklmnopqrstuvwxyz0123456789' }, ['session-pa'], () => true, of)).toMatchObject({ ok: false })
+      // Open a real ticket bound to session-m so we can directly exercise requestOutbound (mutant A4) and outboundResult (mutant A8).
+      h.start()
+      const asked = h.request('check assistant outbound boundaries') as { ok: true; triggerId: string }
+      expect(asked.ok).toBe(true)
+      expect(routeItem(h, { trigger_id: asked.triggerId, kind: 'accept', title: 'Boundary check', scope: 's', reason: 'r' })).toMatchObject({ ok: true })
+      const ticketId = h.store.tickets.list()[0]!.id
+      await vi.waitFor(() => { expect(h.executor.bindingFor('session-m', ticketId)).toBeDefined() }, { timeout: 5000 })
+      expect(h.executor.bindingFor('session-pa', ticketId)).toBeUndefined()
+      // Direct host.requestOutbound refusal (kills mutant A4): assistant has role undefined in outbound.check -> code: not-team.
+      expect(await h.requestOutbound('session-pa', { ticket_id: ticketId, address: 'dsh/canvas/other', text: 'hello' })).toMatchObject({ ok: false, code: 'not-team' })
+      // Assistant handle is part of ownAddresses: router cannot outbound to the assistant's own handle.
+      expect(await h.requestOutbound('session-r', { ticket_id: ticketId, address: 'dsh/33333333', text: 'hello' })).toMatchObject({ ok: false, code: 'own' })
+      // Direct host.outboundResult refusal (kills mutant A8): seed an outbound task on the open ticket and reload.
+      const taskId = 'direct-pa-out-001'
+      mkdirSync(join(home, 'superagent'), { recursive: true })
+      writeFileSync(join(home, 'superagent', 'outbound.json'), JSON.stringify({
+        c1: {
+          card: 'c1', ticketId, address: 'dsh/canvas/other', text: 'ping', by: 'session-r', at: '2026-11-24T00:00:02Z', state: 'sent', task: taskId,
+          approval: { at: '2026-11-24T00:00:02Z', team: 'ops', message: 'ping' },
+          attempts: [{ task: taskId, sender: 'superagent-team/0123456789abcdef', at: '2026-11-24T00:00:02Z', phase: 'dispatching', delivery: 'accepted' }],
+        },
+      }))
+      await h.stop()
+      const h2 = makeHost()
+      try {
+        expect(h2.outboundResult('session-r', ticketId, taskId)).toEqual({ ok: true, status: 'pending' })
+        expect(h2.outboundResult('session-pa', ticketId, taskId)).toEqual(RESULT_UNAVAILABLE)
+        // Even if a bound member later carries the personal-assistant preset, resultRole still refuses it (kills A8).
+        expect(h2.outboundResult('session-m', ticketId, taskId)).toEqual({ ok: true, status: 'pending' })
+        presets['session-m'] = 'personal-assistant'
+        expect(h2.outboundResult('session-m', ticketId, taskId)).toEqual(RESULT_UNAVAILABLE)
+      } finally {
+        await h2.stop()
+      }
+    } finally {
+      await h.stop()
+    }
   })
 })
 

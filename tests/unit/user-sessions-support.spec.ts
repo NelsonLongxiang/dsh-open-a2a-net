@@ -53,10 +53,13 @@ describe('browserOwnerProof deferAudit', () => {
     const none = browserOwnerProof(login, req({ cookie: 'ok' }), { deferAudit: true })
     if (!none.ok) throw new Error('refused'); expect(none.commit({})).toBe(false)
   })
-  it('without the option nothing changes: the delegate line is written at proof time with exactly the old five fields, the answer is { ok: true }', () => {
+  it('without deferAudit, proof-time audit includes the S3 route action and keeps the legacy result', () => {
     const { lines } = book()
     expect(browserOwnerProof(login, req({ [OWNER_DELEGATE_HEADER]: 'tok' }))).toEqual({ ok: true })
-    expect(Object.keys(lines()[0]!)).toEqual(['at', 'id', 'name', 'method', 'path'])
+    expect(lines()).toEqual([{
+      at: expect.any(String), id: 'd-1', name: '带教', method: 'POST',
+      path: '/__dsh_a2a/user/session/prompt', action: 'session.prompt',
+    }])
     expect(browserOwnerProof(login, req({ cookie: 'ok' }))).toEqual({ ok: true }); expect(lines()).toHaveLength(1)
   })
 })
@@ -102,11 +105,18 @@ describe('transcript paging', () => {
     expect(extractTranscript(log, 12).find(e => e.role === 'assistant')!.text.length).toBe(501)
   })
   it('the cache parses once per file state and again when size or mtime changes; at most four files', () => {
-    const cache = new TranscriptCache(); const parse = vi.fn(() => ({ entries: [], decodedBytes: 1 }))
+    const cache = new TranscriptCache()
+    const parse = vi.fn(() => ({ entries: [{ role: 'user' as const, text: '中文' }], decodedBytes: 100 }))
+    expect(cache.parsedBytesEstimate()).toBe(0)
     cache.entries('/a', 1, 1, parse); cache.entries('/a', 1, 1, parse); expect(parse).toHaveBeenCalledTimes(1)
+    expect(cache.parsedBytesEstimate()).toBe(6)
     cache.entries('/a', 2, 1, parse); cache.entries('/a', 2, 2, parse); expect(parse).toHaveBeenCalledTimes(3)
+    expect(cache.parsedBytesEstimate()).toBe(6)
     for (const f of ['/b', '/c', '/d', '/e', '/f']) cache.entries(f, 1, 1, parse)
+    expect(cache.parsedBytesEstimate()).toBe(24)
     const before = parse.mock.calls.length; cache.entries('/b', 1, 1, parse); expect(parse.mock.calls.length).toBe(before + 1)
+    cache.entries('/large', 1, 1, () => ({ entries: [], decodedBytes: 17 * 1024 * 1024 }))
+    expect(cache.parsedBytesEstimate()).toBe(24)
   })
 })
 

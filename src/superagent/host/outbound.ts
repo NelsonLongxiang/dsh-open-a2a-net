@@ -50,6 +50,8 @@ export interface OutboundRecord {
   noteBlocked?: 'ticket-ended'
   /** #881 v2 B2: receipts the network ledger did not settle positively (refused, settled by another, pending, none): kept, never answers. */
   unsettled?: UnsettledReceipt[]
+  /** #1100: the network ledger closed this request (`archived` or `dead`), remembered past the ledger's archive cap and restarts. */
+  ledgerClosed?: 'archived' | 'dead'
 }
 
 /** What writing one ticket note came to. */
@@ -335,7 +337,9 @@ export class OutboundRequests {
     const approval = record.approval!
     const task = 'out-' + randomUUID()
     const attempt: OutboundAttempt = { task, sender: sender ?? '', at: this.d.now(), phase: 'preparing', delivery: 'not-sent' }
-    this.put({ ...record, state: 'failed', task, attempts: [...(record.attempts ?? []), attempt], error: '原批准已保存，正在准备发送身份；尚未执行发送。' })
+    const preparedRecord: OutboundRecord = { ...record, state: 'failed', task, attempts: [...(record.attempts ?? []), attempt], error: '原批准已保存，正在准备发送身份；尚未执行发送。' }
+    delete preparedRecord.ledgerClosed
+    this.put(preparedRecord)
     const prepared = this.records[record.card]!
     let identity: string
     try {
@@ -513,8 +517,18 @@ export class OutboundRequests {
   }
 
   /** #881 v2 B2: requests still waiting for an answer whose receipts so far the ledger did not settle positively. */
-  unsettledProblems(): Array<{ readonly ticketId: string; readonly card: string; readonly task: string; readonly last: UnsettledReceipt }> {
-    return Object.values(this.records).filter(r => r.state !== 'answered' && (r.unsettled?.length ?? 0) > 0).map(r => ({ ticketId: r.ticketId, card: r.card, task: r.task ?? '', last: r.unsettled!.at(-1)! }))
+  unsettledProblems(): Array<{ readonly ticketId: string; readonly card: string; readonly task: string; readonly last: UnsettledReceipt; readonly ledgerClosed?: 'archived' | 'dead' }> {
+    return Object.values(this.records).filter(r => r.state !== 'answered' && (r.unsettled?.length ?? 0) > 0).map(r => ({ ticketId: r.ticketId, card: r.card, task: r.task ?? '', last: r.unsettled!.at(-1)!, ...(r.ledgerClosed !== undefined ? { ledgerClosed: r.ledgerClosed } : {}) }))
+  }
+
+  /** #1100: remember (or clear) that the network ledger closed this request, so archive eviction does not bring back `receipt-unsettled`. */
+  setLedgerClosed(card: string, closed: 'archived' | 'dead' | undefined): void {
+    const record = this.records[card]
+    if (record === undefined || record.ledgerClosed === closed) return
+    const next: OutboundRecord = { ...record }
+    if (closed === undefined) delete next.ledgerClosed
+    else next.ledgerClosed = closed
+    try { this.put(next) } catch (error) { this.d.logger.warn('superagent: outbound ledgerClosed checkpoint for %s not saved: %s', card, String(error)) }
   }
 
   /** Answers still owed a note, and answers that arrived for an ended ticket (both health problems). */

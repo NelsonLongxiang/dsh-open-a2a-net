@@ -80,7 +80,12 @@ const R2_ID = 'session-a2222222aaaa2222'
 const M2_ID = 'session-b2222222bbbb2222'
 const SERVED_ID = 'session-e1111111eeee1111'
 
-/** Seed 50 realistic open tickets (~8 MB total JSON) directly into the primary team's state.json. */
+/**
+ * Seed 50 realistic open tickets (~8 MB total JSON) directly into the primary team's state.json
+ * together with matching parked bindings in executor.json (since #1051 boot reconciliation marks
+ * unbound `running` assignments `deliveryFailed` -> `stage: 'person'`, which counts toward
+ * `teams[].waiting`).
+ */
 function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): void {
   const dir = join(home, 'a2a', 'superagent')
   mkdirSync(dir, { recursive: true })
@@ -95,9 +100,11 @@ function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): vo
   const threads: unknown[] = []
   const tickets: unknown[] = []
   const decisions: unknown[] = []
+  const parked: Array<{ member: string; ticketId: string; assignmentId: string; at: string }> = []
 
   for (let i = 0; i < ticketCount; i++) {
     const id = `tk-heavy-${String(i).padStart(3, '0')}`
+    const asgnId = `asgn-${String(i).padStart(3, '0')}`
     const trigId = `tr-heavy-${String(i).padStart(3, '0')}`
     const threadKey = `workbench:th-heavy-${String(i).padStart(3, '0')}`
     const waiting = i < waitingOnPerson
@@ -141,7 +148,7 @@ function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): vo
       channels: [{ source: 'workbench', thread: `th-heavy-${String(i).padStart(3, '0')}` }],
       ...(waiting ? { attention: { question: `Please confirm option for ticket #${i}`, askedAt: now, from: 'router' } } : {}),
       assignments: [{
-        id: `asgn-${String(i).padStart(3, '0')}`,
+        id: asgnId,
         member: M1_ID,
         state: 'running',
         createdAt: now,
@@ -150,6 +157,7 @@ function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): vo
       inputs: [{ id: `in-${i}`, at: now, actor: { source: 'workbench', id: 'owner' }, text: `${heavyInput}#${i}` }],
       undelivered: [],
     })
+    parked.push({ member: M1_ID, ticketId: id, assignmentId: asgnId, at: now })
   }
 
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
@@ -160,6 +168,11 @@ function seedHeavyStore(home: string, ticketCount = 50, waitingOnPerson = 5): vo
     tickets,
     decisions,
     outbox: [],
+  }))
+  writeFileSync(join(dir, 'executor.json'), JSON.stringify({
+    bindings: [],
+    parked,
+    repos: {},
   }))
 }
 

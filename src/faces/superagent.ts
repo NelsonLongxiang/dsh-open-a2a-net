@@ -21,20 +21,24 @@ import type { CardCacheEntry } from '../runtime.ts'
 import type { OriginClaimVerdict } from '../origin-claim.ts'
 import type { PeerStore } from '../peer-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
-import type { BlobStore } from '../blob-store.ts'
+import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
+import { DECISION_PENDING_BY, decisionPendingAudience } from '../superagent/host/decisions.ts'
 import type { SuperagentHost } from '../superagent/host/index.ts'
+import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.ts'
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
 import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
-import { OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { canvasOwnerFingerprint, splitCanvasOwner } from '../canvas-id.ts'
 import type { StaffingExecutor, StaffingChange } from '../superagent/host/staffing.ts'
 import type { SidebarSends } from '../sidebar-sends.ts'
+import type { TranscriptCache } from '../session-log-page.ts'
 import { readPeerStatusQuery, type PeerStatusQuery } from '../superagent/host/peer-channel.ts'
 
 /** What the superagent faces need from the host's closure. */
@@ -44,6 +48,7 @@ export interface SuperagentFaceDeps {
   readonly config: Config
   readonly superagentHost: SuperagentHost
   readonly superagentTeams: SuperagentTeams
+  readonly transcriptCache: TranscriptCache
   /** #953: a canvas team's display label, when the owner set one. */
   readonly canvasLabel?: (canvas: string) => string | undefined
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
@@ -63,6 +68,8 @@ export interface SuperagentFaceDeps {
   readonly ownCanvasFingerprint: string
   readonly peerAdmissionLinkState: (peerUrl: string) => { link: 'linked' | 'stranger'; verified: boolean }
   readonly blobStore: BlobStore
+  /** This host's own origin (for formatting file references staged via `/__dsh_a2a/superagent/decisions/file`). */
+  readonly ownOrigin?: () => string
   /** Staffing changes (S1a): the host's executor. */
   readonly staffing?: StaffingExecutor
   /** The team tab's own sends to other instances and what came back for them. */
@@ -91,6 +98,28 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     if (!proof.ok) { send(proof.status, proof); return false }
     return true
   }
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: '/__dsh_a2a/superagent/diagnostics',
+    handler: controlRoute((req, res) => {
+      const send = (status: number, value: unknown): void => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(value))
+      }
+      if (!requireBrowserOwner(req, send, false)) return
+      if (req.method !== 'GET') { send(405, { code: 'method' }); return }
+      try {
+        const sessions = ctx.get('sessions')
+        if (sessions === undefined) { send(503, { code: 'diagnostics-unavailable' }); return }
+        const liveSessions = sessions.list().length
+        const parsedTranscriptBytesEstimate = d.transcriptCache.parsedBytesEstimate()
+        const teamHistoryFileBytes = superagentTeams.all().reduce((bytes, team) => bytes + team.store.historyFileBytes(), 0)
+        send(200, { liveSessions, parsedTranscriptBytesEstimate, teamHistoryFileBytes, unreleasedQueryLeases: '未采集' })
+      } catch {
+        send(503, { code: 'diagnostics-unavailable' })
+      }
+    }),
+  }), 'a2a: owner aggregate diagnostics')
   {
     // superagent design v4, PR-B: the owner's workbench face of the engine (owner control route only).
     // GET: the engine state; POST: settings (router, allowed senders, Sources, pause), request (the workbench Source),
@@ -108,7 +137,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           // The team page's 搜索: this team's records only, like the state it reads.
           const search = params.get('search')
           if (search !== null) { send(200, asked.search(search)); return }
-          send(200, asked.state())
+          // #1088: `only`, `open` and `summaryMax` trim the state on this side; with none of them it is all of it, as before.
+          const query = parseStateQuery(params)
+          if ('error' in query) { send(400, { ok: false, error: query.error, sections: STATE_SECTIONS }); return }
+          send(200, asked.state(query))
           return
         }
         readJsonBody(req, res, (body) => {
@@ -164,7 +196,8 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             } else if (fields.action === 'request-status') {
               send(200, sa.requestStatus(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
             } else if (fields.action === 'answer') {
-              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined))
+              if (!requireBrowserOwner(req, send)) return
+              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, typeof fields.questionVersion === 'string' ? fields.questionVersion : undefined))
             } else if (fields.action === 'serve') {
               // Design v5 (D4): serve another host's team — the canvas team `<zone>/canvas/<name>@<fp8>`. The fingerprint picks
               // the linked peer whose signed card key it names and which advertises that canvas; that key is pinned, so only it
@@ -215,14 +248,101 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const moved = sa.named.moveSeat(typeof fields.from === 'string' ? fields.from : '', typeof fields.to === 'string' ? fields.to : '')
               sa.pass()
               send(200, moved)
+            } else if (fields.action === 'priority') {
+              // #965 / #929: auditable pre-dispatch queue priority & qualified seat designation — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.priority', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '', priority: fields.priority, member: fields.member })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.scheduleTicket({
+                ticketId: typeof fields.ticket_id === 'string' ? fields.ticket_id : '',
+                ...(Object.hasOwn(fields, 'priority') ? { priority: fields.priority } : {}),
+                ...(Object.hasOwn(fields, 'member') ? { member: fields.member } : {}),
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+              })
+              if (out.ok === true && out.changed === true) sa.pass()
+              send(200, out)
+            } else if (fields.action === 'release-slot') {
+              // #965 T08 Rule A: verifiable delivery slot release — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.release-slot', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '', operation_id: fields.operation_id })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.releaseDeliveredSlot({
+                operationId: fields.operation_id,
+                ticketId: fields.ticket_id,
+                assignmentId: fields.assignment_id,
+                run: fields.run,
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+                evidence: fields.evidence,
+              })
+              if (out.ok === true && out.released === true) sa.pass()
+              send(200, out)
+            } else if (fields.action === 'supersede') {
+              // #965 T08 Rule B: owner-authorized atomic supersede — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.supersede', old_ticket_id: typeof fields.old_ticket_id === 'string' ? fields.old_ticket_id : '', new_ticket_id: typeof fields.new_ticket_id === 'string' ? fields.new_ticket_id : '', operation_id: fields.operation_id })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.supersedeTicket({
+                operationId: fields.operation_id,
+                oldTicketId: fields.old_ticket_id,
+                oldRun: fields.old_run,
+                newTicketId: fields.new_ticket_id,
+                sharedRef: fields.shared_ref,
+                reason: fields.reason,
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+                ...(Object.hasOwn(fields, 'member') ? { member: fields.member } : {}),
+                ...(Object.hasOwn(fields, 'priority') ? { priority: fields.priority } : {}),
+              })
+              if (out.ok === true && out.reconciled === true) sa.pass()
+              send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               const ticket = fields.action === 'stop'
                 ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
-                : sa.engine.retryTicket(ticketId)
+                : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
-            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
+            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
           } catch (error) { send(200, { ok: false, error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
@@ -271,7 +391,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       return refused
     }
     signedFace('/a2a/superagent-member', (body, claim) => {
-      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text))
+      if (typeof body.op !== 'string' || !body.op.startsWith('peer-channel-')) return firstTeam(team => team.assignedWork(body.op, body.member, claim.key, body.text, body.run, body.ticket))
       const result = firstTeam(team => team.peerMemberDelivery(body.op, body.member, claim.key, body.team, body.message))
       if (body.op !== 'peer-channel-status' || result.ok !== true) return result
       const query = readPeerStatusQuery(body.message)
@@ -350,15 +470,24 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           const owner = browserOwnerProof(connection, req, { delegate: false }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
-          const fields = body as { teamId?: unknown; id?: unknown; how?: unknown; generation?: unknown; option?: unknown; note?: unknown; files?: unknown }
+          const fields = body as { teamId?: unknown; id?: unknown; ticketId?: unknown; ticket_id?: unknown; text?: unknown; how?: unknown; generation?: unknown; questionVersion?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
           const requestedTeamId = typeof fields.teamId === 'string' ? fields.teamId : ''
           const id = typeof fields.id === 'string' ? fields.id : ''
+          const questionVersion = typeof fields.questionVersion === 'string' && fields.questionVersion.trim() !== '' ? fields.questionVersion.trim() : undefined
           const team = superagentTeams.get(requestedTeamId === '' ? undefined : requestedTeamId)
           // A member's shell on this machine passes the control route; deciding is the owner's alone (C5).
           if (fields.how === 'observer-correct' || fields.how === 'credential-control') {
             if (!requireBrowserOwner(req, send, false)) return
             if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
             send(200, team.ownerObserverDecision(id, fields.how, fields.generation, fields.option, fields.note))
+            return
+          }
+          // #929 / #951 S1b: scoped ticket answer via `decision.decide` (bound strictly to the requested team).
+          if (fields.how === 'answer') {
+            if (!requireBrowserOwner(req, send, true)) return
+            if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+            const ticketId = typeof fields.ticketId === 'string' ? fields.ticketId : typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
+            send(200, team.answer(ticketId, typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, questionVersion))
             return
           }
           // #934 (comment 7179965170): check whether a waiting card belongs to another team on this instance,
@@ -377,13 +506,17 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             return
           }
           if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+          if (fields.how === 'withdraw') {
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion))
+            return
+          }
           if (peerCard) {
             void team.checkPeerDecision(id, fields.option).then(current => {
-              send(200, current ? team.decide(id, fields.how, fields.option, fields.note, fields.files, true) : { ok: false, code: 'not-granted' })
+              send(200, current ? team.decide(id, fields.how, fields.option, fields.note, fields.files, true, questionVersion) : { ok: false, code: 'not-granted' })
             }).catch(() => send(503, { ok: false, code: 'unavailable' }))
             return
           }
-          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files))
+          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, false, questionVersion))
         })
       }),
     }), 'a2a: superagent decisions face')
@@ -409,8 +542,78 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         const fail = (status: number, error: string): void => { send(status, { ok: false, error }) }
-        if (req.method !== 'GET') { fail(405, 'GET only'); return }
         const query = new URL(req.url ?? '/', 'http://local').searchParams
+        if (req.method === 'POST') {
+          // #929 / #951 S1b: stage an attachment bound strictly to one waiting card + team + question generation under an
+          // un-routable pending audience; grants become visible to the team's canvas only when the decision/answer commits.
+          const teamId = query.get('teamId') ?? ''
+          const cardId = (query.get('id') ?? '').trim()
+          const ticketId = query.get('ticketId') ?? undefined
+          const requestedVersion = query.get('questionVersion') ?? undefined
+          const name = query.get('name') ?? 'file'
+          const team = superagentTeams.get(teamId === '' ? undefined : teamId)
+          const peerCard = (team?.isPeerChannelCard(cardId) ?? false)
+          if (!requireBrowserOwner(req, send, !peerCard)) { req.resume(); return }
+          if (team === undefined) { send(404, { ok: false, code: 'team', error: 'no such team on this instance' }); req.resume(); return }
+          if (cardId === '') { send(400, { ok: false, code: 'card', error: 'id (waiting decision card id) is required' }); req.resume(); return }
+          if (peerCard) { send(400, { ok: false, code: 'choice', error: 'peer-channel cards do not accept file attachments' }); req.resume(); return }
+          const card = team.decisionCards().find(c => c.id === cardId)
+          if (card === undefined) { send(409, { ok: false, code: 'stale', error: 'no waiting decision card with that id on this team' }); req.resume(); return }
+          if (ticketId !== undefined && ticketId !== '' && card.ticketId !== ticketId) {
+            send(409, { ok: false, code: 'ticket-mismatch', error: 'decision card does not belong to that ticket on this team' }); req.resume(); return
+          }
+          const liveVersion = team.questionVersionOfCard(card)
+          if (card.ticketId !== undefined && (liveVersion === undefined || liveVersion === '')) {
+            send(409, { ok: false, code: 'stale', error: 'ticket card has no live question generation; re-read before staging' }); req.resume(); return
+          }
+          if (requestedVersion !== undefined && requestedVersion !== '' && requestedVersion !== liveVersion) {
+            send(409, { ok: false, code: 'stale', error: 'question generation changed; re-read the card before staging' }); req.resume(); return
+          }
+          if ((team.settings.canvas ?? '') === '') {
+            send(400, { ok: false, code: 'team', error: 'team has no canvas configured for decision attachments' }); req.resume(); return
+          }
+          const declared = Number(req.headers['content-length'] ?? NaN)
+          if (Number.isFinite(declared) && declared > BLOB_FILE_MAX) {
+            send(413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); req.resume(); return
+          }
+          const chunks: Buffer[] = []
+          let size = 0
+          let over = false
+          req.on('data', (chunk: Buffer) => {
+            size += chunk.byteLength
+            if (size > BLOB_FILE_MAX) { over = true; return }
+            if (!over) chunks.push(chunk)
+          })
+          req.on('end', () => {
+            if (over) { send(413, { ok: false, code: 'too-large', error: `the file channel takes at most ${String(BLOB_FILE_MAX)} bytes` }); return }
+            // Re-verify target card, ticket, canvas, and question generation right before persisting to disk so a card
+            // that changed or closed during upload leaves zero staged blobs/grants.
+            const freshCard = team.decisionCards().find(c => c.id === cardId)
+            if (freshCard === undefined) {
+              send(409, { ok: false, code: 'stale', error: 'decision card is no longer waiting; upload discarded' }); return
+            }
+            if (ticketId !== undefined && ticketId !== '' && freshCard.ticketId !== ticketId) {
+              send(409, { ok: false, code: 'ticket-mismatch', error: 'decision card no longer matches that ticket; upload discarded' }); return
+            }
+            const freshVersion = team.questionVersionOfCard(freshCard)
+            if (freshVersion !== liveVersion || (freshCard.ticketId !== undefined && (freshVersion === undefined || freshVersion === '')) || (requestedVersion !== undefined && requestedVersion !== '' && requestedVersion !== freshVersion)) {
+              send(409, { ok: false, code: 'stale', error: 'question generation changed during upload; upload discarded' }); return
+            }
+            if ((team.settings.canvas ?? '') === '') {
+              send(400, { ok: false, code: 'team', error: 'team has no canvas configured for decision attachments' }); return
+            }
+            const pendingTo = decisionPendingAudience(teamId, freshCard.id, freshVersion)
+            const staged = blobStore.stage(Buffer.concat(chunks), { name, to: pendingTo, by: DECISION_PENDING_BY })
+            const from = d.ownOrigin?.() ?? ''
+            send(staged.ok ? 200 : staged.code === 'too-large' ? 413 : staged.code === 'full' ? 507 : 400, {
+              ...staged,
+              ...(staged.ok && from !== '' ? { ref: formatFileRef({ sha256: staged.sha256, size: staged.size, name: staged.name, from }) } : {}),
+              ...(staged.ok ? { cardId: freshCard.id, teamId, ...(freshVersion !== undefined ? { questionVersion: freshVersion } : {}) } : {}),
+            })
+          })
+          return
+        }
+        if (req.method !== 'GET') { fail(405, 'GET or POST only'); return }
         const team = superagentTeams.get(query.get('teamId') ?? undefined)
         const sha256 = query.get('sha256') ?? ''
         if (team === undefined || !/^[0-9a-f]{64}$/.test(sha256)) { fail(404, 'no such file on a card'); return }
@@ -525,9 +728,10 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
  * @param webServer - the host's web server.
  * @param d - the context, the control-route guard, the body reader and the delegate store.
  */
-export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string }): void {
+export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<SuperagentFaceDeps, 'ctx' | 'controlRoute' | 'readJsonBody'> & { readonly ownerDelegatesPath: string; readonly ownerDelegatesAuditPath?: string }): void {
   const { ctx, controlRoute, readJsonBody } = d
   const delegatesPath = d.ownerDelegatesPath
+  const auditPath = d.ownerDelegatesAuditPath ?? join(dirname(delegatesPath), 'owner-delegates-audit.jsonl')
   {
     // The control API's user scope (owner-delegate.ts): list for the control key; issue and revoke for the browser owner
     // only, so a remote node's owner can hand its agent a delegate without a shell on that node.
@@ -548,9 +752,24 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
+          const params = new URL(req.url ?? '/', 'http://local').searchParams
+          const wantAudit = params.get('audit') === '1' || params.get('audit') === 'true' || params.has('delegate')
+          const rawLimit = params.get('limit')
+          let limit: number | undefined
+          if (rawLimit !== null) {
+            if (!/^\d+$/.test(rawLimit)) { send(400, { ok: false, code: 'limit', error: `limit must be an integer 1..${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)}` }); return }
+            const parsed = Number(rawLimit)
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > OWNER_DELEGATE_AUDIT_LIMIT_MAX) { send(400, { ok: false, code: 'limit', error: `limit must be an integer 1..${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)}` }); return }
+            limit = parsed
+          }
+          const delegateId = params.get('delegate') ?? undefined
           const text = read(delegatesPath)
           sweepPairings()
-          send(200, { delegates: (text === undefined ? [] : parseOwnerDelegates(text)).map(({ sha256: _sha, ...row }) => row), pairings: pairings.list() })
+          send(200, {
+            delegates: (text === undefined ? [] : parseOwnerDelegates(text)).map(({ sha256: _sha, ...row }) => row),
+            pairings: pairings.list(),
+            ...(wantAudit ? { audit: readOwnerDelegateAudit(auditPath, { ...(delegateId !== undefined ? { delegateId } : {}), ...(limit !== undefined ? { limit } : {}) }) } : {}),
+          })
           return
         }
         readJsonBody(req, res, (body) => {

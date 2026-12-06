@@ -1,6 +1,6 @@
 {
   "name": "@nelsonlongxiang/dsh-open-a2a-net",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "description": "Open A2A network plugin for DeepSeek Harness: signed agent cards, decentralized peer/zone discovery, direct routing model tools, and joinable session nodes with a sidebar control",
   "type": "module",
   "main": "lib/index.js",
@@ -50,6 +50,10 @@
       "types": "./lib/types/superagent/ptc.d.ts",
       "default": "./lib/superagent/ptc.js"
     },
+    "./general-ptc": {
+      "types": "./lib/types/presets/ptc.d.ts",
+      "default": "./lib/presets/ptc.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -66,6 +70,7 @@
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "docs/licenses",
+    "docs/guides/a2a-ptc.md",
     "nexus-stage/src",
     "nexus-stage/scripts",
     "!nexus-stage/scripts/__pycache__",

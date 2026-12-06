@@ -49,6 +49,10 @@
 | 回答“网络里有哪些会话、消息发给谁、回执到了吗” | 在网络之上回答“需求是否受理、工单给谁、推进到哪、什么需要人决定” |
 | 发现可路由团队，调用方自行组织工作 | 总工受理和分派，既定成员执行，报告与后续输入挂在工单上 |
 
+## 通用 A2A 协作预设
+
+安装补丁另定义 `a2a-net-ptc`（**A2A 协作（PTC）**），独立于四个 Superagent 岗位。它通过宿主 PTC runtime 与 A2A 工具工作，不派生本地子代理或 workflow 委派；不会自动入网、修改默认预设或扩大权限。使用前需安装包含此变更的版本及兼容的 DSH；详见[预设与迁移指南](docs/guides/a2a-ptc.md)。
+
 ## A2A 网络底座仍然重要
 
 - 本机与已链接主机间的会话发现、直连路由与画布组队。
@@ -108,6 +112,7 @@ dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
 | `a2a_exposure` | 本会话有多可见？ | 设置会话自己的暴露档：`linked`（默认下限）或 `fleet`（自愿上调），可随时升降；需会话已加入网络。**目前档位只持久化（`a2a/exposure.json`）并在状态面会话行的 `exposure` 字段展示，尚不改变卡片或目录的可见性**；「组的可见性取最严成员」是已成文的规则，v1 既无组级接口也无执行点。 |
 | `a2a_report` | 不在网时向本宿主监督面报告。 | 唯一能在未入网时向本宿主写入的入口（只读的 `a2a_whoami` 同样不受加入门约束）：单向，落入状态面的 reports 环（保留最近 64 条），不授予在场或路由权。每会话 30s 一次、≤4000 字；同会话同文在 10 分钟内已上报 3 次后，第 4 次起按循环熔断拒绝。 |
 | `a2a_status` | 本节点此刻在做什么？ | 作用域内受跟踪 peers 及质量分、在途路由、近期路由活动，以及幂等窗口汇总（占用 + claim/replay/conflict 计数）。 |
+| `a2a_host_quiet` | 本宿主此刻是否满足“三空”前置（停机/切换/装版前核空）？ | 面向团队成员（含非 observer 成员）与已入网会话开放的只读检查，严格只返回 `{at, sessions, running, queued, inFlight}`（ISO 时间、未归档在线会话数、运行中会话的短 id 前缀列表、排队总数、在途路由数），不含令牌、配置、消息正文或其它团队的会话内容，不改任何写路径。 |
 | `a2a_file_send` | 把文件交给一个团队，又不把文件塞进消息。 | 每个文件（每次 ≤16 个，单个 ≤64 MiB）暂存在本宿主、授权给该团队 24 小时，然后只路由**一条**带 `[A2A file]` 引用行的消息；字节从不随消息走（#91）。需本宿主已发布卡片地址（`announce`），否则拒绝发送。 |
 | `a2a_file_grants` | 查看自己的文件授权和暂存区占用。 | 列出本会话发出、仍有效的文件通道授权：sha256、大小、文件名、目标、授权与到期时间、所属任务、对方是否已取件；另给暂存区占用和上限（256 个文件、1 GiB）。 |
 | `a2a_file_revoke` | 撤回一条文件授权。 | 按 `sha256` 和 `to` 撤销本会话自己发出的一条授权；文件不再被任何授权引用时立即删除、腾出空间。别人的授权按“不存在”答复。CLI 对应 `a2a-net file grants` / `a2a-net file revoke <sha256> <to>`。 |
@@ -133,7 +138,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 代理凭证 | `user issue`、`import`、`list`、`revoke`、`nodes` |
 | 团队控制 | `user teams`、`state`、`decisions`、`decide`、`request`、`answer`、`api` |
 | 节点运维 | `user node status`、`install`、`rollback`、`restart` |
-| 组队顾问（只读） | `user builder inventory`、`list` |
+| 组队顾问 | `user builder inventory`、`list`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
 
 终端配对 `user pair`（#939）和安装/回滚时的 profile 声明同步（#937）已在当前检出，待下一版发布。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
 
@@ -185,6 +190,8 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `receiptBypassProgressIntervalMs` | `60000` | 同一任务两条这类进度回执的最小间隔；更近的按 team-scope 判并记告警。`0` 有效，表示不限间隔（仍受条数约束）；只有非有限或负值才按默认。极大的有限值等于首条之后不再放行进度。 |
 | `receiptBypassAttentionMax` | `20` | 每个欠单任务最多有多少个不同的 attention 问题可作为「已准入任务的回执」免发送方 team-scope；已放行的问题重发是同一条回执。超出的按 team-scope 判并记告警。`0` 有效，表示 attention 回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
 | `superagent` | `true` | superagent（设计 v4，团队模型 v5）：在本主机运行 superagent 自己的领域引擎（原样引入的上游 `src/core`）。绑定团队前保持空闲；`false` 关闭。团队就是一支画布团队：属主在画布上组队（总工与成员，本机或其他主机），再在 `/__dsh_a2a/superagent` 绑定画布、指定总工和允许的发送者；团队的 A2A 地址就是画布地址 `<zone>/canvas/<名字>`。总工与成员分别使用插件自带的 `superagent-router` / `superagent-member` 智能体预设；见 [`superagent.md`](src/skill/references/superagent.md)。 |
+| `superagentTeamRoleInPrompt` | `false` | 可选开关（#961 S1）：开启后通过常驻系统提示词段 `a2a:team-role`（order 8900，`{{a2a_team_role}}`）提供团队角色与规则定义，并在工单消息中省略已常驻的重复角色/规则正文；预设人设保持静态，默认关闭。 |
+| `superagentStructuredConsent` | `false` | 可选的绑定内容哈希的属主结构化确认闸门（#967 G2/G3），覆盖 `superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口。默认关以保持既有时间戳闸门不变；开启后普通对话回复（如「不要做」）永不放行，必须经浏览器属主在 `/__dsh_a2a/superagent/consent` 显式确认。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |
@@ -204,7 +211,6 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `teamScopeInfo` | `true` | 已弃用（2026-11-18）：信息那一半，只在没有 `teamScope` 时读取。请用 `teamScope`。 |
 | `peerAllowlist` | `[]` | 非空时，引荐只有在主机匹配某条目时才被接纳（精确 `host[:port]`、裸域名后缀或完整 URL）。种子从不过滤。 |
 | `referralLearning` | `true` | `false` 把跟踪集冻结为配置的种子：既不学习也不提供引荐。 |
-| `referralTeamResolution` | `false` | gh#8：团队名只在种子 + 委托上解析；`true` 恢复旧的全 store 基础（含引荐学到的 peers）。 |
 | `exposureExcerpt` | `'full'` | 卡片发布会话活动摘录的程度：`full`、`masked`（仅形状前缀）或 `off`。标题与句柄始终保留。 |
 | `originClaimWindow` | `false` | OriginClaim 过渡窗口，自 #64 第一步起默认关闭：不带信封的投递按验签失败拒绝。设为 `true` 重新打开，这类投递重新走调用方门，并计入 `legacyInbound`。 |
 | `originClaimUrl` | `''` | 信封 `callerUrl` 的覆盖值（pocket 隧道宿主用）；`''` 自动推导。 |
@@ -254,6 +260,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `POST /__dsh_a2a/receipt-capacity/void` | 仅登录的浏览器属主可作废占着回执保护名额的孤儿任务投递（`{task_ids, reason}`，taskId 取自状态面 `receiptCapacity.holders`）；只作废此刻仍是孤儿的投递，每条作废留审计。这一关（欠回执 + 保留投递，上限 TASK_CAP 64）不是 `deliveryCapacity`。见[路由记账](docs/protocol/route-bookkeeping-observation.md)。 |
 | `GET`/`POST /__dsh_a2a/superagent` | 未配 `superagent: false` 时：引擎状态（线程、决定、回复、带阶段的工单、绑定的画布及绑定问题），以及属主操作 `settings`（绑定 `canvas` 与 `router`） · `sync-github-allowed`（把仓库有推送权限的协作者加入 `allowed.github`，需要界面登录；`settings` 里的 `sources.github` 与 `github: { repos, intake }` 让 GitHub Issue 成为需求来源，同样需要界面登录）· `request`（工作台 Source）· `serve`（按画布 id 为其他主机的团队服务）· `stop` · `retry`。 |
 | `GET /__dsh_a2a/superagent/members` | 未配 `superagent: false` 时：轻量成员读口（可选 `?teamId=`），只返回本队成员 `{ teamId, canvas, router, members }`（每条含 `sessionId`、`name`、`role`、`loaded`，以及可选 `seatId`、`remote`、`repo`、`tip`），不带工单、报告、线程或活动，也不混入仅在 `serves.members` 中为其他宿主团队服务的本地会话；鉴权与 `GET /__dsh_a2a/superagent` 一致（控制授权及 `team.read` 属主委托）。 |
+| `GET /__dsh_a2a/superagent/diagnostics` | 仅浏览器属主可读。返回宿主活会话数、插件解析转录缓存保留文本的 UTF-8 字节估算和已提交团队历史文件大小之和。查询租约标为 `未采集`。字节估算不含宿主缓存或实际堆大小。 |
 | `GET`/`POST /__dsh_a2a/superagent/decisions` | 未配 `superagent: false` 时：本实例各团队等属主决定的决策卡；POST `{ id, how: 'approve' \| 'choose', option?, note?, files?, teamId? }` 作出决定；`files` 是为该卡团队暂存好的 `[A2A file] v1` 引用行。主机有登录时需要界面登录。 |
 | `GET`/`POST /__dsh_a2a/superagent/deliverables` | 第1步候选：GET `?teamId=` 读本队最终交付台账及未决声明冲突，需控制授权；已呈现的属主代理凭证必须验证（显式 scope 为 `team.read`），无效凭证不回落浏览器授权。POST `{ teamId?, id, score, reason?, feedback? }` 以浏览器属主或有效属主代理证明写入整数 1–5 分（需要显式 scope `deliverable.score`；未限定 scope 的旧代理凭证不能评分，以免智能体给自己的团队打分），写前留审计意图；仅控制密钥不能评分。完整最终工单号是真实编号，也接受当前唯一的显示简称；未知队伍、编号或歧义简称拒绝。成功拆分出现交付声明冲突时，仅当前路由员可通过带 `purpose=result` 和 `deliverable` 的 `superagent_reply` 提交有限整合。单成员整合须等正式结果送达后才可读取与评分；多成员整合在 R5 归属合同裁定前仍待处理。本说明仅描述候选，不代表功能已部署。 |
 | `GET /__dsh_a2a/superagent/models` | 未配 `superagent: false` 时：团队设置用的 DSH 模型目录（读不到时页面允许手填） |
@@ -271,8 +278,9 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `GET /__dsh_a2a/user/session/releases` | 属主鉴权并审计的条件投递列表。支持 `?id=`，只返回元数据。尝试结果未知时不会重投。 |
 | `POST /__dsh_a2a/user/session/stop` | 属主鉴权并审计的单席取消请求（`id`、可选 `request_id`）。保留排队中的消息，空闲时返回 `stopped: false`。 |
 | `GET`/`POST /__dsh_a2a/node-ops` | user 范畴的节点运维。GET 返回本插件版本、进程号、启动时间、保留的备份和最近几次操作。POST（浏览器属主或属主代理）`{ action: 'install', tgz, sha256, restart?, forceDeps? }` 用 `npm pack` 包（base64）替换本插件自己的包目录：摘要必须一致，运行中的包必须在 `node_modules` 下，`dependencies` 有变化的包除非 `forceDeps` 一律拒；包内 `node_modules` 原样移过去，被替换的目录留作备份（保留最新三份）。`{ action: 'rollback', id?, restart? }` 换回备份；`{ action: 'restart' }` 经本机回环调用本节点的 `dsh-simple-restart`。每次操作追加到 `a2a/node-ops/log.jsonl`。 |
-| `GET /__dsh_a2a/superagent/builder` | user 范畴对本机组队顾问的只读视图（#903 S1；浏览器属主或属主代理）。`?view=inventory` 即组队顾问看到的清单：各团队的总工与按席位列出的成员、角色、规则全文与版本号、未入队的会话和最近的编制记录；不含凭证、准入名单、MCP 服务器、工具授予、GitHub 设置和文件路径。`?view=builders` 列出组队顾问会话及其等属主批准的蓝图数。 |
+| `GET`/`POST /__dsh_a2a/superagent/builder` | user 范畴对本机组队顾问的入口（#903 S1+S2；浏览器属主或属主代理）。`GET ?view=inventory` 返回组队顾问清单（不含凭证、准入名单、MCP 服务器、工具授予、GitHub 设置和文件路径）；`GET ?view=builders` 列出组队顾问会话；`GET ?view=thread&id=` 同步读取某条代理需求线程的消息、顾问答复与起草蓝图。`POST { action: 'request', builder, scene, text, plan? }` 与 `POST { action: 'answer', id, text }` 以宿主来源标记 `owner-delegate` 向在线组队顾问投递需求或追答，仅用于起草蓝图，永不当作 TB4/D10 属主同意。 |
 | `GET`/`POST /__dsh_a2a/superagent/staffing` | 编制变更（S1a）：GET 列出账本；POST `{ action: 'submit', change: { id, summary?, ops }, agree?: true }` 或 `{ action: 'agree', id }`，须在已登录的 DSH 界面里操作。操作为 `team.create`、`member.add`（可带 profile）、`team.rules.set`（scope：team / dispatch / member:<seatId>）；只用已有会话，失败时倒序撤销。 |
+| `GET`/`POST /__dsh_a2a/superagent/consent` | 可选的属主结构化确认面（#967 G2/G3，`superagentStructuredConsent: true` 时启用）。`GET` 列出待确认/已决记录；`POST { kind, proposalId, contentHash, decision: 'approve' \| 'reject' }` 仅限浏览器属主界面操作（属主代理返回 403 `owner-ui-only`）。 |
 | `/__dsh_a2a/session-log` · `/remote-session-log` | 供工作台读取会话日志。 |
 | `/__dsh_a2a/owner-settings` | 属主面板：读取（GET）或写入（POST）`teamJoinAllowlist`、`teamScope`、`seatNames` 与 `announce` 到 home patch 层（`announce` 需重启生效，GET 的 `announceRestartPending` 标出；其余即时生效）。home 层的 a2a `config` 块会整段替换 profile 层：键要加进那一个完整的 a2a 块，不要另起只含几行的第二个；生效与否看 `/__dsh_a2a/state` 的 `host.*`，不看文件（[network-operations §六](docs/guides/network-operations.md)，#814）。`seatNames` 为完整映射，删去会话 id 即清除。复用属主鉴权，不提供模型命名工具；本机 shell/配置写入者仍处于既有运营者信任边界内。 |
 | `/__dsh_a2a/fleet-canvas-op` | 把画布操作中继到某 peer 的 `/a2a/canvas-op`，盖上本节点的 OriginClaim；由对端的链接门裁决。 |

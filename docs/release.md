@@ -5,9 +5,101 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
-## 0.8.5（正式版候选，待最终发版树完整门与发布）
+## 0.8.8（发版候选，尚未发布）
 
-- 状态：2026-12-03 切出候选。发布前对最终候选树完整跑一次 `pnpm verify:core`（本机评审线），通过后按[发布闸门](release-gate.md)由 .156 单机打包并发布；npm 读回结果另记「已发布」。
+- 状态：2026-12-06 切出候选。截点取起草时 `next/0.8` 的最新头 `924009482662bf9f1d28a49542cf9acacd40149d`（2026-12-05T23:41:35Z，#1098 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。发布前在发版 PR 的合成树上完整跑一次 `pnpm verify`，原生退出码与汇总见发版 PR；通过后按[发布闸门](release-gate.md)由 .156 单机打包并发布，npm 读回后把本节改为「已发布」。
+- 相对已发布的 `v0.8.7`（`e7c8a85ee9e83f9248cecbed79d50d60fde8e085`）之后合入 `next/0.8` 的 60 个 PR（按祖先关系逐个核对；另有 #1046 把已发布的 0.8.7 `master` 同步回 `next/0.8`，不带来新内容）：#1098、#1095、#1097、#1092、#1089、#1090、#1066、#1087、#1086、#1085、#1084、#1083、#1067、#1043、#1062、#804、#1082、#1081、#1078、#1077、#1068、#1074、#1080、#1050、#1079、#1076、#1075、#1073、#1004、#1072、#1070、#1071、#1069、#1054、#1065、#1064、#1040、#1059、#1058、#1057、#1063、#1053、#1056、#1061、#1055、#1052、#1060、#1047、#1045、#1037、#1036、#1041、#1002、#1039、#1042、#1016、#1018、#1027、#991、#1034。下列条目取 PR 标题原文。
+
+### 能力与行为变化
+
+0.8.8 收进 12-03 晚至 12-05 合入的团队编排、属主确认、用户 CLI、审计留存与诊断改动。其中市场 ygl 试接（#1016）、常驻团队角色提示段（#1041）与结构化确认闸门（#1043）均为显式开启；个人助理预设（#1036）不进团队派单流。
+
+- feat(audit): retention for owner-delegates-audit.jsonl — roll at 50 MiB or 30 days, archive segments [#1095](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1095)
+- feat(user): a2aOwnerDelegate service and lessons route for per-seat lesson counts (#951 S6) [#1092](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1092)
+- feat(#1088): trim the team state on the host — user state --only / --open-only / --summary-max [#1089](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1089)
+- feat(#929): user CLI decide/answer with file inputs and owner card withdrawal (Refs #951) [#1067](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1067)
+- feat(superagent): 可选的绑定内容哈希属主结构化确认闸门 [#1043](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1043)
+- feat(cli): local loopback a2a-net user serve daemon for registered user nodes (#951 S2) [#1062](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1062)
+- feat(presets): ship general a2a-net-ptc collaboration preset [#804](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/804)
+- feat(nodes): add refusal code and actionable next guidance on /__dsh_a2a/nodes [#1082](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1082)
+- feat(faces/user-sessions): include actionable next on all HTTP refusals (Refs #282) [#1081](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1081)
+- feat(superagent): implement #909 S0 progressive-disclosure manifest, ActionIdentity/Journal, and closed dispatcher [#1077](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1077)
+- feat(superagent): T08 verifiable delivery slot release, stale-run isolation, and authorized supersede [#1068](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1068)
+- feat(builder): add actionable next step to builder-face refusals (Refs #282) [#1080](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1080)
+- feat(tools): add member-readable read-only a2a_host_quiet check [#1050](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1050)
+- feat(files): add actionable next step to file-channel refusals [#1079](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1079)
+- feat(cli): watch team idle and free-seat changes [#1004](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1004)
+- perf(superagent): filter before structuredClone on hot JsonRepositories paths [#1072](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1072)
+- feat(superagent): add canvas.requester.add and canvas.requester.remove blueprint ops [#1054](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1054)
+- feat(builder): expose read-only inventory fields and current values in blueprintDiff [#1040](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1040)
+- feat(superagent): 工单 note 加作者字段，executor 按作者渲染 [#1052](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1052)
+- feat(owner-delegate): S3 委托审计补动作/目标席位/调用方字段与按委托查询 [#1037](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1037)
+- feat(presets): 新增个人助理角色预设 personal-assistant [#1036](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1036)
+- feat(superagent): opt-in resident team-role system-prompt section (#961 S1) [#1041](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1041)
+- feat(superagent): scope #983 local ticket artifact handoff [#1002](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1002)
+- feat(builder): user 范畴蓝图差异读取、哈希绑定评审与撤回 (#903 S3) [#1042](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1042)
+- feat(superagent): add opt-in market ygl pilot [#1016](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1016)
+- feat(superagent): auditable ticket priority queue, qualified seat designation, and user ticket priority CLI (#965, #929) [#1027](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1027)
+- Add owner aggregate diagnostics (#990, 0.8.6) [#991](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/991)
+- feat(builder): user-scope builder request, thread, and answer (#903 S2) [#1034](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1034)
+
+### 修复
+
+- fix(audit): never rename a live file over an existing archive segment (#1093 follow-up) [#1098](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1098)
+- fix(#990): stream zstd frame headers via fd on large session.v4.jsonl.zstd instead of full-file readFileSync [#1066](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1066)
+- fix(superagent): read append-only audit and node-ops JSONL logs via bounded reverse tail [#1074](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1074)
+- fix(superagent): wake blocked/failed ticket holder on owner answer note [#1076](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1076)
+- fix(superagent): bound A2aReceipts caches and eliminate steady-state clone scans [#1075](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1075)
+- fix(superagent): reconcile orphaned running assignments after restart for report and retry [#1070](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1070)
+- fix(superagent): unify ticket card matching and clear orphaned needsInput/attention states [#1071](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1071)
+- fix(superagent): a member acknowledges a parked ticket by its own trigger, on that ticket [#1060](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1060)
+- fix(superagent): bound large session-log tail reads and avoid full-history memory spikes [#1039](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1039)
+- fix: retire ticket decision cards and sync owner views [#1018](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1018)
+
+### 文档与设计
+
+- docs(skill): sync the a2a-network reference with a2a_host_quiet and the T08 owner actions [#1090](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1090)
+- docs(design): refresh #838 design page status table and baseline [#1087](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1087)
+- docs(design): #903 设计提案——问题、方案比较、推荐与待属主决定 [#1086](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1086)
+- docs(design): #961 设计提案——问题、方案比较、推荐与待属主决定 [#1085](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1085)
+- docs(design): #852 设计提案——问题、方案比较、推荐与待属主决定 [#1084](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1084)
+- docs: propose S2 admission for resident team roles [#1069](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1069)
+- docs(design): #931 观察者改为团队助理——已合核对与剩余切片设计（含人设提案） [#1064](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1064)
+- docs(design): #838 跨主机建联剩余缺口与分片建议（热加载/体检/成对蓝图/自动准入/中继） [#1059](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1059)
+- docs(design): A2A 工具面渐进式披露 ADR（单入口、角色 help、兼容与收敛指标） [#1058](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1058)
+- docs(builder): 组队顾问属主常设授权设计 (Refs #852) [#1057](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1057)
+- docs(design): #952 跨节点配对迁移步骤、已配对免 OriginClaim 取卡条件与 #64 关窗关系 [#1063](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1063)
+- docs(design): #57 跨主机直投三方案比较（A 已选，附证据与未收齐的验收） [#1053](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1053)
+- docs(design): SDK/user access to node team advisers [#1056](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1056)
+- docs(superagent): deliverable.result 写可直接打开的链接或结果要点 [#1055](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1055)
+
+### 测试与验证
+
+- test(cli): make cli-user-state-trim and cli-user-watch run in a fresh checkout [#1097](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1097)
+- test(decisions): pin the question generation recorded on withdrawal, incl. the archive copy (Refs #1067) [#1083](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1083)
+- test(mesh): add #57 E2 shipped-CLI cross-host direct delivery acceptance suite [#1078](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1078)
+- chore(#282): remove retired referralTeamResolution transition switch (S4) [#1073](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1073)
+- test(#1044): stabilize remaining 4 timing-sensitive specs under load [#1065](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1065)
+- test(superagent): #1013 acceptance — a ticket at person/answer always has a way to be answered (covered by #1018) [#1061](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1061)
+- test(#1044): 稳定高负载 verify 下 6 处偶发时序用例（与 #1045 独立无重叠） [#1047](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1047)
+- test(#1044): 稳定 gh334 刷盘超时与 superagent-host 同端口重启 ECONNRESET 偶发失败 [#1045](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1045)
+
+### 已知限制
+
+- 多项新能力以显式配置或属主授权为前提（#1016、#1041、#1043），默认行为不变。
+- 本版不宣称真实 GUI、跨机现场或生产部署已验证；正式发行与各节点实际部署是两件事，以批准的制品和加载回执为准。
+
+### 发布清单（合入 master 并获批准后）
+
+1. 按[发布闸门](release-gate.md)的现行做法，由 .156（13080 基础设施组）普通 fetch，核对 `origin/master` 和干净检出的 HEAD 等于发布单记录的合并提交。
+2. 用 pnpm 11.28.5 安装锁定的开发依赖：`pnpm install --frozen-lockfile`。作用域源配置由发布席在检出内管理。
+3. 在同一检出用 `npm pack` 打包，再把刚打出的 tgz 发布至 npmjs 的 `latest`。记录源码提交、环境、文件字节数、SHA-256、SHA-1 和 SRI；按批准的口径处理 Git tag。
+4. 公开读回 `latest=0.8.8` 和具体版本的 `dist.shasum`、`dist.integrity`，下载比对该 tgz。核对结果写入单独的「记录已发布」提交。
+
+
+## 0.8.5（正式版，已发布到 npm 的 `latest` 标签）
+
+- 状态（2026-12-06 按标签与 npmjs 读回核正，改写原「候选」状态）：标签 `v0.8.5` 指向 `e2323e3750e231f66dccc35c5c203adeb8597182`（发版 PR #1015 合入 `master`），打标签时间 `2026-12-03T13:17:57+08:00`。npmjs 发布时间 `2026-12-03T05:23:35.037Z`；`dist.shasum=f41b977a7c27cda72e1305c861dd2a25e5943c81`。GitHub 上没有对应的 Release 条目。原候选说明：切出后对最终候选树完整跑 `pnpm verify:core`（本机评审线），按[发布闸门](release-gate.md)由 .156 单机打包发布。
 - 冻结源：功能冻结 `c5bee1953b0d052f5fa620b01892ad47792f99df`；集成为 `next/0.8` 的 `7716ce49738ad8acc9d67c7ac180c9d645f8e12c`（#1009 验证夹具已含）。发布候选把该提交合到 `master`（0.8.4 的 `bf292ddeefa2ff3fddde4765f6c129da1d22dae3`），保留 0.8.3／0.8.4 的正式版文案和历史记录，再改版本号与说明。
 - 相对 0.8.4 截点 `7229b9d6` 的 20 个合入 PR：#940、#981、#985、#986、#988、#992、#993、#994、#995、#996、#997、#998、#999、#1000、#1001、#1003、#1005、#1006、#1008、#1009。#1007、#1010、#1011、#991、#1012 与健康提醒退避归 0.8.6，不在本版。
 
@@ -467,7 +559,9 @@
 - 0.8.1-preview.25 一节列出的限制仍然适用。
 - #703 的非作者评审是静态代码评审（精确头 PASS）；测试证据来自作者侧 gate。真实两宿主上的提示与一键加入还没验收。
 
-## 0.8.7（发版候选，尚未发布）
+## 0.8.7（正式版，已发布到 npm 的 `latest` 标签）
+
+- 状态（2026-12-06 按标签与 npmjs 读回核正）：标签 `v0.8.7` 指向 `e7c8a85ee9e83f9248cecbed79d50d60fde8e085`（发版 PR #1038 合入 `master`），打标签时间 `2026-12-04T09:33:40+08:00`。npmjs 发布时间 `2026-12-04T01:31:43.381Z`；`dist.shasum=a5b15256563fbf9d7b55cfcf97819430757f1f99`。GitHub 上没有对应的 Release 条目。
 
 相对已发布的 `v0.8.6`（`bf91ffecad68452548fac7f0caa4a9a6615f24f3`），取固定切点 [next/0.8@770319e6](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/770319e677fe41090a571878d66a0dd5a560a6f0)（树 `7c53431a2e90ebbbacf06d86016282633ee354ab`）。
 
@@ -486,9 +580,11 @@
 
 固定切点另含 [#1029](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1029) 的 Nexus 评分测试清理修正；这是测试维护，不是用户功能变更。
 
-## 0.8.6（待发布）
+## 0.8.6（正式版，已发布到 npm 的 `latest` 标签）
 
-基于固定切点 [next/0.8@13450701](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/13450701b007d351ad2143cac52e490169d228a2)，树 40c887b00da16aff3b1a1fa71d3c12d1d50da128。以下是该切点的变更范围；此条目不代表已发布或部署。
+- 状态（2026-12-06 按标签与 npmjs 读回核正）：标签 `v0.8.6` 指向 `bf91ffecad68452548fac7f0caa4a9a6615f24f3`，打标签时间 `2026-12-03T21:23:31+08:00`。npmjs 发布时间 `2026-12-03T13:32:58.857Z`；`dist.shasum=755a5744eeff451e431c972164c6fed23a12afe5`。GitHub 上没有对应的 Release 条目。
+
+基于固定切点 [next/0.8@13450701](https://github.com/NelsonLongxiang/dsh-open-a2a-net/commit/13450701b007d351ad2143cac52e490169d228a2)，树 40c887b00da16aff3b1a1fa71d3c12d1d50da128。以下是该切点的变更范围；发布状态以上面的读回为准，部署以各节点实际加载回执为准。
 
 ### 新增
 

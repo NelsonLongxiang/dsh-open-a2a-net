@@ -6,7 +6,7 @@
  * Outbox's queued messages live in the same document, so a decision and the reply it queued commit together.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/store
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { ReplyRetry } from './reply-backoff.ts'
 import { dirname } from 'node:path'
@@ -42,6 +42,15 @@ export class JsonRepositories implements Repositories {
   /** @param path - the JSON document; '' keeps the store in memory (tests). */
   constructor(private readonly path: string) {
     this.loadError = this.load()
+  }
+
+  /** Measure the committed history file using metadata only. Missing files have no persisted bytes. */
+  historyFileBytes(): number {
+    if (this.path === '') return 0
+    const stat = lstatSync(this.path, { throwIfNoEntry: false })
+    if (stat === undefined) return 0
+    if (!stat.isFile()) throw new Error('team history path is not a regular file')
+    return stat.size
   }
 
   private maps(): Map<string, unknown>[] {
@@ -109,31 +118,84 @@ export class JsonRepositories implements Repositories {
     save: (trigger: Trigger): void => { this.triggerRows.set(trigger.id, clone(trigger)) },
     disposition: (id: string): TriggerDisposition | undefined => clone(this.dispositionRows.get(id)),
     saveDisposition: (id: string, value: TriggerDisposition): void => { this.dispositionRows.set(id, clone(value)) },
+    /** Zero-clone A2A non-human task id lookup for hot receipt passes (#990). */
+    a2aTaskOf: (id: string): string | undefined => {
+      const trigger = this.triggerRows.get(id)
+      return trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address.task : undefined
+    },
+    /** Zero-clone trigger timestamp lookup for hot receipt horizon checks (#990). */
+    atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
   }
   readonly threads = {
     get: (key: string): Thread | undefined => clone(this.threadRows.get(key)),
     save: (thread: Thread): void => { this.threadRows.set(thread.key, clone(thread)) },
     list: (): Thread[] => [...this.threadRows.values()].map(clone),
-    active: (): Thread[] => this.threads.list().filter(thread => thread.pending.length > 0 || thread.evaluating !== undefined),
+    /** Filter before cloning so hot callers never deep-clone idle historical threads (#990). */
+    where: (predicate: (thread: Readonly<Thread>) => boolean): Thread[] => {
+      const out: Thread[] = []
+      for (const thread of this.threadRows.values()) if (predicate(thread)) out.push(clone(thread))
+      return out
+    },
+    active: (): Thread[] => this.threads.where(thread => thread.pending.length > 0 || thread.evaluating !== undefined),
   }
   readonly tickets = {
     get: (id: string): Ticket | undefined => clone(this.ticketRows.get(id)),
     save: (ticket: Ticket): void => { this.ticketRows.set(ticket.id, clone(ticket)) },
     /** Newest first, as upstream's stores order them. */
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
-    open: (): Ticket[] => this.tickets.list().filter(ticket => !ticket.ended),
-    active: (): Ticket[] => this.tickets.list().filter(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Newest-first filtered clones, optionally capped at `limit`, filtering before `structuredClone` (#990). */
+    where: (predicate: (ticket: Readonly<Ticket>) => boolean, limit = Number.POSITIVE_INFINITY): Ticket[] => {
+      if (limit <= 0) return []
+      const rows = [...this.ticketRows.values()]
+      const out: Ticket[] = []
+      for (let i = rows.length - 1; i >= 0 && out.length < limit; i -= 1) {
+        const ticket = rows[i]!
+        if (predicate(ticket)) out.push(clone(ticket))
+      }
+      return out
+    },
+    /** Newest-first bounded slice: clones at most `limit` newest tickets without cloning older history (#990). */
+    recent: (limit: number): Ticket[] => {
+      const cap = Math.max(0, Math.floor(limit))
+      if (cap === 0) return []
+      const rows = [...this.ticketRows.values()]
+      const out: Ticket[] = []
+      for (let i = rows.length - 1; i >= 0 && out.length < cap; i -= 1) out.push(clone(rows[i]!))
+      return out
+    },
+    open: (): Ticket[] => this.tickets.where(ticket => !ticket.ended),
+    active: (): Ticket[] => this.tickets.where(ticket => ticket.undelivered.length > 0 || ['pending', 'running'].includes(latestAssignment(ticket)?.state ?? '')),
+    /** Read-only newest-first id lookup without cloning stored ticket payloads (#990). */
+    findNewestId: (predicate: (ticket: Readonly<Ticket>) => boolean): string | undefined => {
+      const rows = [...this.ticketRows.values()]
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const ticket = rows[i]!
+        if (predicate(ticket)) return ticket.id
+      }
+      return undefined
+    },
     /** Read-only count without cloning every stored ticket payload. */
     countWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): number => {
       let count = 0
       for (const ticket of this.ticketRows.values()) if (predicate(ticket)) count += 1
       return count
     },
+    /** Read-only existence check without cloning stored ticket payloads (#990). */
+    some: (predicate: (ticket: Readonly<Ticket>) => boolean): boolean => {
+      for (const ticket of this.ticketRows.values()) if (predicate(ticket)) return true
+      return false
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),
     save: (decision: Decision): void => { this.decisionRows.set(decision.id, clone(decision)) },
     byThread: (key: string): Decision[] => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(clone),
+    /** Filter before cloning so hot receipt scans never deep-clone historical decisions (#990). */
+    where: (predicate: (decision: Readonly<Decision>) => boolean): Decision[] => {
+      const out: Decision[] = []
+      for (const decision of this.decisionRows.values()) if (predicate(decision)) out.push(clone(decision))
+      return out
+    },
     list: (): Decision[] => [...this.decisionRows.values()].map(clone),
   }
   /** The Outbox's rows (not part of the engine's Repositories port). */
@@ -141,5 +203,17 @@ export class JsonRepositories implements Repositories {
     get: (id: string): StoredMessage | undefined => clone(this.outboxRows.get(id)),
     save: (row: StoredMessage): void => { this.outboxRows.set(row.message.id, clone(row)) },
     list: (): StoredMessage[] => [...this.outboxRows.values()].map(clone),
+    /** Filter before cloning so outbox flushes never deep-clone historical sent/dropped rows (#990). */
+    where: (predicate: (row: Readonly<StoredMessage>) => boolean): StoredMessage[] => {
+      const out: StoredMessage[] = []
+      for (const row of this.outboxRows.values()) if (predicate(row)) out.push(clone(row))
+      return out
+    },
+    pending: (): StoredMessage[] => this.messages.where(row => row.status === 'pending'),
+    /** Read-only existence check without cloning stored outbox rows (#990). */
+    some: (predicate: (row: Readonly<StoredMessage>) => boolean): boolean => {
+      for (const row of this.outboxRows.values()) if (predicate(row)) return true
+      return false
+    },
   }
 }

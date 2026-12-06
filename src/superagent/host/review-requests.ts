@@ -37,6 +37,8 @@ export interface ReviewRecord {
   deliveryFailures?: Array<{ task: string; head: string; at: string }>
   /** #881 v2 B2: reviewer receipts the network ledger did not settle positively: kept, never a verdict. */
   unsettled?: UnsettledReceipt[]
+  /** #1100: the network ledger closed this review request (`archived` or `dead`), remembered past the ledger's archive cap and restarts. */
+  ledgerClosed?: 'archived' | 'dead'
 }
 
 /**
@@ -197,8 +199,22 @@ export class ReviewRequests {
   }
 
   /** #881 v2 B2: review requests still without a verdict whose reviewer receipts the ledger did not settle positively. */
-  unsettledProblems(): Array<{ readonly ticketId: string; readonly task: string; readonly last: UnsettledReceipt }> {
-    return Object.values(this.records).filter(r => r.verdict === undefined && (r.unsettled?.length ?? 0) > 0).map(r => ({ ticketId: r.ticketId, task: r.task, last: r.unsettled!.at(-1)! }))
+  unsettledProblems(): Array<{ readonly thread: string; readonly ticketId: string; readonly task: string; readonly last: UnsettledReceipt; readonly ledgerClosed?: 'archived' | 'dead' }> {
+    return Object.values(this.records).filter(r => r.verdict === undefined && (r.unsettled?.length ?? 0) > 0).map(r => ({ thread: r.thread, ticketId: r.ticketId, task: r.task, last: r.unsettled!.at(-1)!, ...(r.ledgerClosed !== undefined ? { ledgerClosed: r.ledgerClosed } : {}) }))
+  }
+
+  /** #1100: remember (or clear) that the network ledger closed this review request, so archive eviction does not bring back `receipt-unsettled`. */
+  setLedgerClosed(thread: string, closed: 'archived' | 'dead' | undefined): void {
+    const record = this.records[thread]
+    if (record === undefined || record.ledgerClosed === closed) return
+    const prev = record.ledgerClosed
+    if (closed === undefined) delete record.ledgerClosed
+    else record.ledgerClosed = closed
+    try { this.save() } catch (error) {
+      if (prev === undefined) delete record.ledgerClosed
+      else record.ledgerClosed = prev
+      this.d.logger.warn('superagent: review ledgerClosed checkpoint for %s not saved: %s', thread, String(error))
+    }
   }
 
   /** A mailbox row: the reviewer's receipt on the task of a request that is still the latest is its verdict. */
