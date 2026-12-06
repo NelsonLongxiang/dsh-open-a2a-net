@@ -37,6 +37,12 @@ describe('collectPlan', () => {
     expect(report.nodes[1]!.blueprints.map((b: { id: string }) => b.id)).toEqual(['bp-9', 'bp-8'])
   })
 
+  it('counts each state across nodes and blueprints', async () => {
+    const w = world({ [A]: [{ id: 'a1', plan: 'plan-q4' }, { id: 'a2', plan: 'plan-q4' }, { id: 'a3', plan: 'plan-q4', state: 'done' }], [B]: [{ id: 'b1', plan: 'plan-q4' }, { id: 'b2', plan: 'plan-q4', state: 'done' }] })
+    expect((await run(w, [A, B])).summary).toMatchObject({ blueprints: 5, byState: { awaiting: 3, done: 2 } })
+    expect(planLines(await run(w, [A, B])).at(-1)).toContain('5 blueprints on 2/2 nodes (awaiting 3, done 2)')
+  })
+
   it('a node that is unreachable or refuses stays as its own failed row; it is never counted as done', async () => {
     const w = world({ [A]: [{ id: 'bp-1', plan: 'plan-q4', state: 'done' }], [B]: 'unauthorized' })
     const report = await run(w, [A, B, C])
