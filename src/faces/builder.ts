@@ -28,6 +28,7 @@ import {
   type BuilderRequestStore,
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
+import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
 
@@ -122,6 +123,8 @@ export interface BuilderBlueprintFaceDeps {
   readonly ruleRevision: (teamId: string, scope: string) => number | undefined
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
   readonly now?: () => number
+  /** #852 B0: this host's id (`<team>@<fingerprint>`) and, when it has one, a generation, for the read-only standing-authorization preview. Absent: the host binding is unprovable. */
+  readonly hostIdentity?: () => { readonly id: string; readonly generation?: string }
 }
 
 interface BuilderFaceDeps {
@@ -207,7 +210,27 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           })
           return
         }
-        refuse(400, 'view', 'view must be inventory, builders, thread, or blueprint')
+        if (view === 'standing-preview') {
+          // #852 B0: same visibility as the blueprint view; reads only, so it writes no record, takes no quota and runs nothing.
+          if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint review view is not enabled on this host'); return }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          const entry = d.blueprints.getEntry(id)
+          if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
+          const authorization = parseHypotheticalAuthorization(params.get('authorization'))
+          const identity = d.blueprints.hostIdentity?.()
+          send(200, {
+            ok: true,
+            preview: previewStandingAuthorization({
+              authorization,
+              blueprint: { id: entry.id, hash: entry.hash, state: entry.state, by: entry.by, ops: entry.ops },
+              host: identity !== undefined ? { id: identity.id, ...(identity.generation !== undefined ? { generation: identity.generation } : {}) } : {},
+              nowMs: d.blueprints.now?.() ?? Date.now(),
+            }),
+          })
+          return
+        }
+        refuse(400, 'view', 'view must be inventory, builders, thread, blueprint, or standing-preview')
         return
       }
 
