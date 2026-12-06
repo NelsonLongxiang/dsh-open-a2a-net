@@ -256,6 +256,31 @@ describe('BlueprintCards', () => {
     expect(w.cards.claim('bp-1111', 'd-1')).toMatchObject({ ok: false })
     expect(w.cards.claim('bp-1111', 'd-2')).toMatchObject({ ok: true })
   })
+
+  // #903 P1 review, suggested: withdrawn() on its own, both ways and the cases where it must do nothing.
+  it('withdrawn() voids the open card and returns it, with the reason in the note and with a plain note when there is none', () => {
+    const stated = world(); stated.cards.raise('bp-1111')
+    expect(stated.cards.withdrawn('bp-1111', 'no longer needed')).toBe('d-1')
+    expect(stated.cards.ledger.get('bp-1111')).toMatchObject({ state: 'superseded', note: 'the blueprint was withdrawn: no longer needed' })
+    // A later approval of that card is refused: the ledger row is superseded, so it reads as stale.
+    expect(stated.cards.claim('bp-1111', 'd-1')).toMatchObject({ ok: false, code: 'stale' })
+    expect(stated.agree).not.toHaveBeenCalled()
+    const bare = world(); bare.cards.raise('bp-1111')
+    expect(bare.cards.withdrawn('bp-1111')).toBe('d-1')
+    expect(bare.cards.ledger.get('bp-1111')).toMatchObject({ state: 'superseded', note: 'the blueprint was withdrawn' })
+  })
+
+  it('withdrawn() changes nothing and returns undefined for an unknown blueprint, or one whose card is not open', () => {
+    const w = world()
+    expect(w.cards.withdrawn('bp-nope')).toBeUndefined()
+    w.cards.raise('bp-1111')
+    expect(w.cards.withdrawn('bp-nope')).toBeUndefined()
+    expect(w.cards.ledger.get('bp-1111')).toMatchObject({ state: 'open' })
+    // Declined: the owner already decided; a later withdrawal does not rewrite it.
+    w.cards.declined('bp-1111', 'd-1')
+    expect(w.cards.withdrawn('bp-1111')).toBeUndefined()
+    expect(w.cards.ledger.get('bp-1111')).toMatchObject({ state: 'declined' })
+  })
 })
 
 describe('constants', () => {

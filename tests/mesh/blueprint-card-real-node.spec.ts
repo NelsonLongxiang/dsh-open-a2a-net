@@ -285,6 +285,8 @@ describe('#903 P1 blueprint card on a real node', () => {
 
   it('a blueprint older than the review window is expired on the real node: the card says 72 hours, and an approval is refused as expired', async () => {
     const n = await bootRealNode()
+    // The node that is running now: disposed in the end, whichever one that is.
+    let current = n
     try {
       await makeTeam(n)
       const d = await draftWithCard(n, 'ttl')
@@ -301,6 +303,7 @@ describe('#903 P1 blueprint card on a real node', () => {
       await n.ctx.fiber.dispose()
       ageBlueprint(n, d.id, 73)
       const n2 = await bootRealNode({ home: n.home, delegate: n.delegate })
+      current = n2
       const old = await n2.asDelegate('GET', `${BUILDER_ROUTE}?view=blueprint&id=${d.id}`)
       expect(old.body.blueprint.validity).toMatchObject({ valid: false, expired: true, staleRules: [] })
       expect(old.body.blueprint.validity.reasons.join('; ')).toContain('expired after 72h')
@@ -312,6 +315,28 @@ describe('#903 P1 blueprint card on a real node', () => {
       expect(after.body.blueprint.state).toBe('awaiting')
       const ledger = JSON.parse(readFileSync(join(n2.home, 'a2a', 'blueprint-cards.json'), 'utf8')) as { rows: Array<Record<string, any>> }
       expect(ledger.rows.find(r => r.blueprint === d.id)).toMatchObject({ state: 'superseded', note: 'expired' })
+    } finally { await current.ctx.fiber.dispose() }
+  })
+
+  it('the builder withdrawing its own blueprint through its tool takes the card off the owner\'s desk too — the linkage is not the HTTP route\'s alone', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const d = await draftWithCard(n, 'tool')
+      expect(d.raised, JSON.stringify(d.raised)).toMatchObject({ ok: true })
+      const cardId = (d.raised as { card: string }).card
+      expect(await cardOf(n, d.id)).toMatchObject({ id: cardId })
+
+      // The builder session calls its own withdraw tool. No HTTP withdraw route is involved.
+      const out = await tool(n, 'superagent_blueprint_withdraw', { id: d.id })
+      expect(out, JSON.stringify(out)).toMatchObject({ ok: true })
+
+      expect(await cardOf(n, d.id)).toBeUndefined()
+      expect((await cards(n)).some(c => c.id === cardId)).toBe(false)
+      const ledger = JSON.parse(readFileSync(join(n.home, 'a2a', 'blueprint-cards.json'), 'utf8')) as { rows: Array<Record<string, any>> }
+      expect(ledger.rows.find(r => r.blueprint === d.id)).toMatchObject({ state: 'superseded' })
+      const view = await n.asDelegate('GET', `${BUILDER_ROUTE}?view=blueprint&id=${d.id}`)
+      expect(view.body.blueprint.state).toBe('withdrawn')
     } finally { await n.ctx.fiber.dispose() }
   })
 })
