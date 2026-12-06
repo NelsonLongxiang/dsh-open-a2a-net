@@ -78,6 +78,8 @@ export interface DeferredOwnerProof {
   /** The verified delegate; undefined when the owner is logged in at the browser (the line then reads id null, name browser-owner). */
   readonly delegate: { readonly id: string; readonly name: string } | undefined
   readonly onBehalfOf?: OnBehalfOf
+  /** #903 S1: true when the delegate's token carries an explicit action scope (an unscoped legacy token and the browser owner do not). Kept out of `delegate`, which is what audit rows and callers read as the principal. */
+  readonly scopedDelegate?: true
   readonly commit: (extra: Readonly<Record<string, unknown>>) => boolean
 }
 
@@ -158,7 +160,7 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     else if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) return scopeRefusal
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
-    if (options.deferAudit === true) return deferred(found, { id: found.id, name: found.name }, onBehalfOf)
+    if (options.deferAudit === true) return { ...deferred(found, { id: found.id, name: found.name }, onBehalfOf), ...(found.scope !== undefined ? { scopedDelegate: true as const } : {}) }
     const auditExtra = { ...baseAudit, ...(onBehalfOf === undefined ? {} : { onBehalfOf }) }
     if (delegates?.audit(found, { method: request.method, url: request.url }, Object.keys(auditExtra).length === 0 ? undefined : auditExtra) !== true) return { ok: false, status: 503, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' }
     return { ok: true }

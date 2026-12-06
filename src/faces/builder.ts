@@ -14,6 +14,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
   buildBlueprintView,
@@ -216,10 +217,16 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
         refuse(405, 'read-only', 'S1 is read-only: GET ?view=inventory or ?view=builders')
         return
       }
+      // #903 S1: the route table maps this POST to 'builder.request' (request, answer). Review and withdraw have no scope name yet,
+      // so a scoped delegate never reaches them; an unscoped legacy delegate and the browser owner are unchanged.
       const requester = proof.delegate !== undefined ? { id: proof.delegate.id, name: proof.delegate.name } : { id: null, name: 'browser-owner' }
       const requests = d.requests
       d.readJsonBody(req, res, (body) => {
         const fields = (body ?? {}) as Record<string, unknown>
+        if (proof.scopedDelegate === true && (fields.action === 'review' || fields.action === 'withdraw')) {
+          send(403, { ...scopeRefusal, next: builderRefusalNext(scopeRefusal.code) })
+          return
+        }
         if (fields.action === 'request') {
           const checked = validateBuilderRequestInput({ builder: fields.builder, scene: fields.scene, text: fields.text, plan: fields.plan })
           if (!checked.ok) { send(400, { ...checked, next: builderRefusalNext(checked.code) }); return }

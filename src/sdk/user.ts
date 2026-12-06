@@ -40,6 +40,10 @@ export interface PageOptions { before?: number; limit?: number; chars?: number }
 export interface PromptOptions { mode: 'steer' | 'queue'; text: string; requestId?: string }
 export interface StopOptions { requestId?: string }
 export interface DecisionOptions { id: string; teamId?: string; how: string; option?: string; note?: string }
+/** #903 S1: a team builder request on one node: the builder session, a scene label, the request text and an optional plan id. */
+export interface BuilderRequestOptions { builder: string; scene: string; text: string; plan?: string }
+/** #903 S1: an answer to a builder's question on an existing request thread. */
+export interface BuilderAnswerOptions { id: string; text: string }
 export type UserPromptResult = { id: string; mode: 'steer' | 'queue'; delivered: 'steered' | 'queued'; request_id?: string; replayed?: true }
 export type UserStopResult = { id: string; stopped: boolean; replayed?: true }
 
@@ -79,7 +83,44 @@ export function createUserClient(options: UserClientOptions) {
     } catch { return fail(0, 'node-unavailable', 'the node request did not complete') }
   }
 
+  /** A scoped delegate that lacks the action never leaves this process: the node would refuse it, and the refusal is the same. */
+  function outOfScope(action: OwnerAction): UserFailure | undefined {
+    if (typeof delegate === 'string' || delegate?.[verified] !== true || delegate.scope.includes(action)) return undefined
+    return fail(403, 'owner-delegate-scope', 'the scoped delegate does not carry ' + action)
+  }
+  function blank(fields: Readonly<Record<string, string | undefined>>): UserFailure | undefined {
+    const missing = Object.entries(fields).find(([, value]) => typeof value !== 'string' || value.trim() === '')
+    return missing === undefined ? undefined : fail(400, 'invalid-argument', missing[0] + ' is required')
+  }
+  /**
+   * A write that did not complete may or may not have reached the builder. The client never resends: the caller reads the
+   * thread (or the inventory) back and decides.
+   */
+  function writeOutcome<T>(result: UserResult<T>): UserResult<T> {
+    return !result.ok && result.status === 0 && result.code === 'node-unavailable'
+      ? fail(0, 'outcome-unknown', 'the request did not complete and may or may not have reached the node: read the thread back before sending again; this client never resends')
+      : result
+  }
+
+  const builder = {
+    inventory: async (): Promise<UserResult<Record<string, unknown>>> => outOfScope('builder.read') ?? await send<Record<string, unknown>>('GET', 'superagent/builder', { view: 'inventory' }),
+    builders: async (): Promise<UserResult<{ builders: readonly Record<string, unknown>[] }>> => outOfScope('builder.read') ?? await send<{ builders: readonly Record<string, unknown>[] }>('GET', 'superagent/builder', { view: 'builders' }),
+    thread: async (id: string): Promise<UserResult<{ thread: Record<string, unknown> }>> => outOfScope('builder.read') ?? blank({ id }) ?? await send<{ thread: Record<string, unknown> }>('GET', 'superagent/builder', { view: 'thread', id: id.trim() }),
+    blueprint: async (id: string): Promise<UserResult<{ blueprint: Record<string, unknown> }>> => outOfScope('builder.read') ?? blank({ id }) ?? await send<{ blueprint: Record<string, unknown> }>('GET', 'superagent/builder', { view: 'blueprint', id: id.trim() }),
+    request: async ({ builder: target, scene, text, plan }: BuilderRequestOptions): Promise<UserResult<{ id: string; builder: string; scene: string; plan?: string; delivered: true; at: string }>> => {
+      const refused = outOfScope('builder.request') ?? blank({ builder: target, scene, text })
+      if (refused !== undefined) return refused
+      return writeOutcome(await send<{ id: string; builder: string; scene: string; plan?: string; delivered: true; at: string }>('POST', 'superagent/builder', undefined, { action: 'request', builder: target, scene, text, ...(plan !== undefined ? { plan } : {}) }))
+    },
+    answer: async ({ id, text }: BuilderAnswerOptions): Promise<UserResult<{ id: string; builder: string; delivered: true; at: string }>> => {
+      const refused = outOfScope('builder.request') ?? blank({ id, text })
+      if (refused !== undefined) return refused
+      return writeOutcome(await send<{ id: string; builder: string; delivered: true; at: string }>('POST', 'superagent/builder', undefined, { action: 'answer', id: id.trim(), text }))
+    },
+  }
+
   return {
+    builder,
     sessions: ({ team }: { team?: string } = {}) => send<{ sessions: readonly UserSessionRow[]; count: number; truncated: boolean }>('GET', 'user/sessions', team === undefined ? undefined : { team }),
     read: (id: string, page: PageOptions = {}) => {
       const query: Record<string, string> = { id }
