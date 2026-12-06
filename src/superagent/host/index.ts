@@ -5687,8 +5687,14 @@ export class SuperagentHost {
     // A queued ticket has no binding, so the quiet check above never sees it: say what it has waited for, and for how long.
     out.push(...queuedProblems(this.executor.queued(), q => this.queuedSince(q), id => this.store.tickets.get(id)?.title ?? id, now))
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.
-    for (const p of this.outbound.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
-    for (const p of this.reviews.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
+    // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
+    // news: it raises no `receipt-unsettled` problem. It is reported again only when its standing moves back to owed.
+    const settledInLedger = (task: string): boolean => {
+      if (task === '') return false
+      try { const standing = this.d.outboundStanding?.(task); return standing === 'archived' || standing === 'dead' } catch { return false }
+    }
+    for (const p of this.outbound.unsettledProblems()) if (!settledInLedger(p.task)) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.reviews.unsettledProblems()) if (!settledInLedger(p.task)) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
     // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
     const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
