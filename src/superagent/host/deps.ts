@@ -73,6 +73,8 @@ export interface SuperagentHostDeps {
   readonly yglReady?: () => boolean
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
+  /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
+  readonly outboundStanding?: (task: string) => 'pending' | 'dead' | 'archived' | undefined
   /** #983 local ticket file channel; missing is a closed capability, never a fallback to card staging. */
   readonly ticketFileChannel?: TicketFileChannel
   readonly stageFiles?: (sessionId: string, paths: readonly string[], canvas: string) => { ok: true; files: DecisionFile[] } | { ok: false; code: string; error: string }

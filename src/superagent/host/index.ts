@@ -354,7 +354,19 @@ export class SuperagentHost {
     }
     this.a2a = new A2aSource({
       dir, homeUrl: () => d.homeUrl?.(), apiKey: () => d.apiKey?.(), claimAudience: () => d.claimAudience?.(), declares: () => { try { return this.childTeams().length > 0 ? ['progressReceipts', 'directedSeats', 'reworkReturns'] : [] } catch { return [] } }, enabled: () => this.settingsValue.sources.a2a,
-      receive: trigger => { this.reviews.received(trigger as unknown as Trigger); this.outbound.received(trigger as unknown as Trigger); this.root.received(trigger as unknown as Trigger); const result = this.engine.receive(trigger as unknown as Trigger); queueMicrotask(() => this.pass()); return result },
+      receive: trigger => {
+        const t = trigger as unknown as Trigger
+        this.reviews.received(t)
+        this.outbound.received(t)
+        if (typeof t.meta.receiptFor === 'string') {
+          for (const p of this.outbound.unsettledProblems()) if (p.task === t.meta.receiptFor) this.settledInLedger(p.task, p.ledgerClosed, closed => this.outbound.setLedgerClosed(p.card, closed))
+          for (const p of this.reviews.unsettledProblems()) if (p.task === t.meta.receiptFor) this.settledInLedger(p.task, p.ledgerClosed, closed => this.reviews.setLedgerClosed(p.thread, closed))
+        }
+        this.root.received(t)
+        const result = this.engine.receive(t)
+        queueMicrotask(() => this.pass())
+        return result
+      },
       ticket: id => this.store.tickets.get(id) as never,
       resultPending: (ticketId, task) => this.resultPending(ticketId, task),
       seatOf: ticketId => this.seatOf(ticketId),
@@ -5687,8 +5699,11 @@ export class SuperagentHost {
     // A queued ticket has no binding, so the quiet check above never sees it: say what it has waited for, and for how long.
     out.push(...queuedProblems(this.executor.queued(), q => this.queuedSince(q), id => this.store.tickets.get(id)?.title ?? id, now))
     // T8: a decision card the market refused (or this host could not shape for it) stays visible: one problem per team and card.
-    for (const p of this.outbound.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
-    for (const p of this.reviews.unsettledProblems()) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
+    // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
+    // news: it raises no `receipt-unsettled` problem. Once seen closed, the host remembers that on the request record so
+    // TaskLedger's archive cap (64) and restarts do not bring the alert back; returning to owed or an unreadable ledger reports again.
+    for (const p of this.outbound.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.outbound.setLedgerClosed(p.card, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.reviews.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.reviews.setLedgerClosed(p.thread, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
     // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
     const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
@@ -5729,6 +5744,30 @@ export class SuperagentHost {
       const name = cleanName(raw)
       return name !== undefined && name !== problem.session ? { ...problem, name } : problem
     })
+  }
+
+  /**
+   * #1100: whether an unsettled outbound/review request is closed (`archived` or `dead`) in the network ledger.
+   * Persists `ledgerClosed` on the host record so TaskLedger's 64-entry archive cap and restarts do not resurrect
+   * `receipt-unsettled`; returning to `pending` clears it, and a missing lookup or unreadable ledger hides nothing.
+   */
+  private settledInLedger(
+    task: string,
+    remembered: 'archived' | 'dead' | undefined,
+    remember: (closed: 'archived' | 'dead' | undefined) => void,
+  ): boolean {
+    if (task === '' || this.d.outboundStanding === undefined) return false
+    let standing: 'pending' | 'dead' | 'archived' | undefined
+    try { standing = this.d.outboundStanding(task) } catch { return false }
+    if (standing === 'archived' || standing === 'dead') {
+      if (remembered !== standing) remember(standing)
+      return true
+    }
+    if (standing === 'pending') {
+      if (remembered !== undefined) remember(undefined)
+      return false
+    }
+    return remembered !== undefined
   }
 
   /**

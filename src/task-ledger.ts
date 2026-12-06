@@ -796,6 +796,17 @@ export class TaskLedger {
     return settled
   }
 
+  /**
+   * Where a request this host sent stands in the book, read-only: `pending` while it is still owed, `dead` once it was
+   * dead-lettered (an overdue pending row counts as dead, as {@link peek} shows it), `archived` once it ended (a receipt,
+   * a refusal answer, an echo, an abandon or a cancel). undefined when the book has no outbound row for it.
+   */
+  outboundStanding(taskId: string): 'pending' | 'dead' | 'archived' | undefined {
+    const row = this.tasks.find(entry => entry.taskId === taskId && entry.direction !== 'inbound')
+    if (row !== undefined) return row.status === 'dead' || this.isOverdue(row, this.now()) ? 'dead' : 'pending'
+    return this.archived.some(entry => entry.taskId === taskId && entry.direction !== 'inbound') ? 'archived' : undefined
+  }
+
   /** #114 S4: the owed row for a task id, if any (read-only; for the settlement gate). */
   find(taskId: string): TaskRecord | undefined {
     return this.tasks.find(entry => entry.taskId === taskId)
