@@ -106,4 +106,17 @@ describe('createUserClient().builder', () => {
     const c = scoped(['builder.read'], vi.fn<typeof globalThis.fetch>())
     expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'request', 'thread'])
   })
+
+  it('#1088 Slice 2: team(teamId?, query?) forwards only/open/summaryMax/summary and stays unchanged when omitted', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json(200, { ok: true, tickets: [] }))
+    const c = createUserClient({ baseUrl: BASE, controlKey: 'k', delegate: 'legacy-token', fetch })
+    await c.team()
+    expect(String(fetch.mock.calls[0]![0])).toBe(`${BASE}/__dsh_a2a/superagent`)
+    await c.team('ops')
+    expect(String(fetch.mock.calls[1]![0])).toBe(`${BASE}/__dsh_a2a/superagent?teamId=ops`)
+    await c.team('ops', { only: ['tickets', 'health'], openOnly: true, summaryMax: 120, summary: true })
+    const url = new URL(String(fetch.mock.calls[2]![0]))
+    expect(url.pathname).toBe('/__dsh_a2a/superagent')
+    expect(Object.fromEntries(url.searchParams)).toEqual({ teamId: 'ops', only: 'tickets,health', open: '1', summaryMax: '120', summary: '1' })
+  })
 })

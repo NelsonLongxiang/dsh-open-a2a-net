@@ -148,6 +148,56 @@ describe('#1088 state() trimming', () => {
     const light = JSON.stringify(h.state({ only: ['tickets', 'health', 'executor'], openOnly: true, summaryMax: 40 })).length
     expect(light).toBeLessThan(full / 2)
   })
+
+  it('`summary: true` projects compact tickets without mandate/inputs/history, honors summaryMax, and leaves stored tickets untouched', () => {
+    const { h, open, edit } = populated()
+    const at = new Date(T0).toISOString()
+    edit(open, {
+      mandate: { goal: 'G'.repeat(800), scope: 'S'.repeat(400) },
+      inputs: Array.from({ length: 5 }, (_, i) => ({ id: `in-${i}`, kind: 'trigger', triggerId: `t-${i}`, at, note: 'N'.repeat(300) })),
+      assignments: [
+        { id: 'a-old', state: 'ended', createdAt: at, endedAt: at, report: { state: 'progress', summary: LONG, at } },
+        { id: 'a-latest', state: 'running', createdAt: at, report: { state: 'progress', summary: LONG, at } },
+      ],
+    })
+    const fullTicketsBytes = JSON.stringify(h.state({ only: ['tickets'], openOnly: true })).length
+    const compactState = h.state({ only: ['tickets'], openOnly: true, summary: true, summaryMax: 40 })
+    const compactTicketsBytes = JSON.stringify(compactState).length
+    expect(compactTicketsBytes).toBeLessThan(fullTicketsBytes / 3)
+
+    const tickets = compactState.tickets as Array<Record<string, any>>
+    expect(tickets).toHaveLength(1)
+    const row = tickets[0]!
+    expect(row).toMatchObject({
+      id: open,
+      title: '开着的',
+      assignmentCount: 2,
+      inputCount: 5,
+      summaryView: true,
+    })
+    expect(row).not.toHaveProperty('mandate')
+    expect(row).not.toHaveProperty('inputs')
+    expect(row).not.toHaveProperty('assignments')
+    expect(row.latestAssignment).toMatchObject({
+      id: 'a-latest',
+      state: 'running',
+      report: { state: 'progress', summary: LONG.slice(0, 40), summaryTruncated: true },
+    })
+    // Stored ticket is untouched
+    expect(h.store.tickets.get(open)!.inputs).toHaveLength(5)
+    expect(h.store.tickets.get(open)!.assignments).toHaveLength(2)
+    expect(h.store.tickets.get(open)!.assignments[1]!.report!.summary).toBe(LONG)
+  })
+
+  it('threads projection calls decisions.byThread once per thread (no double scan)', () => {
+    const { h } = populated()
+    const calls = new Map<string, number>()
+    const orig = h.store.decisions.byThread.bind(h.store.decisions)
+    h.store.decisions.byThread = ((key: string) => { calls.set(key, (calls.get(key) ?? 0) + 1); return orig(key) }) as never
+    const res = h.state({ only: ['threads'] })
+    expect((res.threads as unknown[]).length).toBeGreaterThan(0)
+    for (const count of calls.values()) expect(count).toBe(1)
+  })
 })
 
 describe('#1088 an unreadable team history is never trimmed away', () => {
@@ -183,14 +233,16 @@ describe('#1088 GET parameters', () => {
   const parse = (query: string) => parseStateQuery(new URLSearchParams(query))
   it('no parameters is the whole state; each one is read as written', () => {
     expect(parse('teamId=x')).toEqual({})
-    expect(parse('only=tickets,health&only=executor&open=1&summaryMax=100')).toEqual({ only: ['tickets', 'health', 'executor'], openOnly: true, summaryMax: 100 })
-    expect(parse('open=0')).toEqual({})
-    expect(parse('open=true')).toEqual({ openOnly: true })
+    expect(parse('only=tickets,health&only=executor&open=1&summaryMax=100&summary=1')).toEqual({ only: ['tickets', 'health', 'executor'], openOnly: true, summaryMax: 100, summary: true })
+    expect(parse('open=0&summary=0')).toEqual({})
+    expect(parse('open=true&summary=true')).toEqual({ openOnly: true, summary: true })
+    expect(parse('summary=false')).toEqual({})
   })
-  it('refuses an unknown section by name, an empty list, a bad open and an out-of-range summaryMax', () => {
+  it('refuses an unknown section by name, an empty list, a bad open, a bad summary and an out-of-range summaryMax', () => {
     expect(parse('only=tickets,tickts')).toEqual({ error: 'only: unknown section tickts' })
     expect(parse('only=')).toEqual({ error: 'only: name at least one section' })
     expect(parse('open=maybe')).toEqual({ error: 'open: use 1 or 0' })
+    expect(parse('summary=maybe')).toEqual({ error: 'summary: use 1 or 0' })
     for (const bad of ['0', '19', '20001', '-5', '1.5', 'abc', '']) expect(parse(`summaryMax=${bad}`)).toHaveProperty('error')
     for (const good of [STATE_SUMMARY_MAX.min, STATE_SUMMARY_MAX.max]) expect(parse(`summaryMax=${good}`)).toEqual({ summaryMax: good })
   })

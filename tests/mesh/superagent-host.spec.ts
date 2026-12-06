@@ -144,6 +144,15 @@ describe('superagent engine in the a2a host', () => {
       expect(wrong.body).toMatchObject({ ok: false, error: 'only: unknown section tickts' })
       expect(wrong.body.sections).toContain('tickets')
       expect((await get('?summaryMax=3')).status).toBe(400)
+      expect((await get('?summary=maybe')).status).toBe(400)
+      const compact = await get('?only=tickets&open=1&summary=1&summaryMax=50')
+      expect(compact.status).toBe(200)
+      expect(Object.keys(compact.body)).toEqual(['tickets'])
+      for (const t of compact.body.tickets as Array<Record<string, unknown>>) {
+        expect(t.summaryView).toBe(true)
+        expect(t).not.toHaveProperty('mandate')
+        expect(t).not.toHaveProperty('inputs')
+      }
     } finally { await m.dispose() }
   })
   it('#821 whoami reports only the caller approval status and follows live owner settings', async () => {

@@ -252,14 +252,23 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(decide.status).toBe(200)
       expect(decide.json.echoedBody).toEqual({ teamId: '', how: 'approve', id: 'card-9' })
 
-      // Teams list, team state (W24: primary -> no teamId), team settings GET (projected on 2xx, raw on error W27) and POST, delegates audit (W23 allowlist)
+      // Teams list, team state (W24: primary -> no teamId; #1088 Slice 2: allowlisted trim params forwarded, unknown dropped), team settings GET (only=settings, projected on 2xx, raw on error W27) and POST, delegates audit (W23 allowlist)
       expect((await call('GET', '/nodes/coach/teams', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent/teams')
       expect((await call('GET', '/nodes/coach/teams/primary/state', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent')
       expect((await call('GET', '/nodes/coach/teams/team-2/state', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent?teamId=team-2')
+      expect((await call('GET', '/nodes/coach/teams/primary/state?only=tickets&only=health&open=1&summary=1&summaryMax=200&evil=1', auth)).json.echoedUrl)
+        .toBe('/__dsh_a2a/superagent?only=tickets&only=health&open=1&summaryMax=200&summary=1')
+      expect((await call('GET', '/nodes/coach/teams/team-2/state?only=tickets,executor&open=1&summary=1&extra=drop', auth)).json.echoedUrl)
+        .toBe('/__dsh_a2a/superagent?teamId=team-2&only=tickets%2Cexecutor&open=1&summary=1')
 
       const settingsGet = await call('GET', '/nodes/coach/teams/primary/settings', auth)
       expect(settingsGet.status).toBe(200)
       expect(settingsGet.json).toEqual({ ok: true, teamId: 'primary', settings: { acceptMode: 'observe', paused: false } })
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/superagent?only=settings')
+
+      const namedSettingsGet = await call('GET', '/nodes/coach/teams/team-2/settings', auth)
+      expect(namedSettingsGet.status).toBe(200)
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/superagent?teamId=team-2&only=settings')
 
       mode = 'settings-error'
       const settingsErr = await call('GET', '/nodes/coach/teams/primary/settings', auth)
