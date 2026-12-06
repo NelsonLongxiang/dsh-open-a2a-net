@@ -358,4 +358,27 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
       await f.dispose()
     }
   })
+
+  it('#903 plan: a node that holds more blueprints than its inventory lists (the newest 20) is reported incomplete with exit code 1, not as a full roll-up', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const reqOut = await f.runCli(['user', 'builder', 'request', '--builder', BUILDER_ID, '--scene', 'many', '--plan', 'plan-many', 'Draft many blueprints'])
+      const first = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'the one of this plan', ops: [{ op: 'team.create', params: { canvas: 'ops-many-0', router: ROUTER_ID } }] })
+      expect(first, JSON.stringify(first)).toMatchObject({ ok: true })
+      f.builder.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { content: [{ type: 'text', text: `Drafted ${String(first.id)}.` }] } } })
+      for (let i = 1; i <= 21; i += 1) {
+        const more = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'filler ' + String(i), ops: [{ op: 'team.create', params: { canvas: 'ops-many-' + String(i), router: ROUTER_ID } }] })
+        expect(more, JSON.stringify(more)).toMatchObject({ ok: true })
+      }
+      // 22 blueprints on the node; the inventory view lists the newest 20, so the plan's own (the first) is not among them.
+      const failing = await f.runCli(['user', 'builder', 'plan', 'plan-many']).then(() => undefined, (error: { code?: number; stdout?: string }) => error)
+      expect(failing?.code).toBe(1)
+      const report = JSON.parse(String(failing?.stdout)) as { ok: boolean; summary: Record<string, number>; nodes: Array<{ ok: boolean; held: number | null; scanned: number; truncated: boolean }> }
+      expect(report).toMatchObject({ ok: false, summary: { answered: 1, failed: 0 } })
+      expect(report.nodes[0]).toMatchObject({ ok: true, held: 22, scanned: 20, truncated: true })
+      expect(String(reqOut.id)).toMatch(/^br-/)
+    } finally {
+      await f.dispose()
+    }
+  })
 })

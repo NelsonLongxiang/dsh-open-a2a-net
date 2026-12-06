@@ -10,8 +10,15 @@
  *
  * Which blueprints belong to a plan is what the node's blueprint view says (the plan of the request thread the blueprint is
  * bound to). A request that has no blueprint yet is not visible here: the node offers no list of threads.
+ *
+ * The node's inventory lists only its newest 20 blueprints and now also says how many it holds (`staffingTotal`). When the node
+ * holds more than it listed, or an older node lists a full 20 and says nothing more, that node's roll-up is marked incomplete (the
+ * exit code says so): the older blueprints are not counted, and a plan's blueprint among them would be missing.
  */
 
+/** What a node's inventory view lists: its newest 20 blueprints. An older node does not say how many more it holds. */
+export const INVENTORY_VIEW_LIMIT = 20
+/** A safety cap on the blueprint views read per node (the inventory view itself gives at most INVENTORY_VIEW_LIMIT). */
 export const PLAN_BLUEPRINTS_PER_NODE_MAX = 100
 export const PLAN_NOTICE = 'A plan id is a label, not a permission: this lists what each node reports about its own blueprints. It approves nothing and carries no consent between nodes.'
 
@@ -28,6 +35,8 @@ export async function collectPlan({ bases, plan, path, read }) {
     if (inventory.ok !== true) { nodes.push({ home: base, ok: false, code: String(inventory.code ?? 'failed'), error: String(inventory.error ?? 'the node did not answer') }); continue }
     const listed = Array.isArray(inventory.staffing) ? inventory.staffing.filter(e => typeof e?.id === 'string') : []
     const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
+    const held = Number.isSafeInteger(inventory.staffingTotal) && inventory.staffingTotal >= 0 ? inventory.staffingTotal : null
+    const viewCut = held !== null ? held > listed.length : listed.length >= INVENTORY_VIEW_LIMIT
     const blueprints = []
     const unreadable = []
     for (const entry of scanned) {
@@ -46,7 +55,7 @@ export async function collectPlan({ bases, plan, path, read }) {
         thread: typeof bp.threadId === 'string' ? bp.threadId : null,
       })
     }
-    nodes.push({ home: base, ok: true, scanned: scanned.length, truncated: listed.length > scanned.length, blueprints, unreadable })
+    nodes.push({ home: base, ok: true, scanned: scanned.length, held, truncated: viewCut || listed.length > scanned.length, blueprints, unreadable })
   }
   const answered = nodes.filter(n => n.ok)
   const complete = nodes.length > 0 && answered.length === nodes.length && answered.every(n => n.unreadable.length === 0 && !n.truncated)
@@ -60,11 +69,11 @@ export function planLines(report) {
   const lines = [`plan ${report.plan}  (${PLAN_NOTICE})`]
   for (const n of report.nodes) {
     if (!n.ok) { lines.push(`${n.home}  FAILED ${n.code}: ${n.error}`); continue }
-    lines.push(`== ${n.home}  ${String(n.blueprints.length)} in this plan, ${String(n.scanned)} blueprints read${n.truncated ? ' (only the first ' + String(PLAN_BLUEPRINTS_PER_NODE_MAX) + ' were read: the rest are not counted)' : ''}`)
+    lines.push(`== ${n.home}  ${String(n.blueprints.length)} in this plan, ${String(n.scanned)} blueprints read${n.truncated ? ' (INCOMPLETE: the node lists only its newest blueprints' + (n.held !== null ? ', ' + String(n.scanned) + ' of ' + String(n.held) : ' and may hold more') + '; older ones are not counted)' : ''}`)
     for (const b of n.blueprints) lines.push(`  ${b.id}  ${b.state}  sha256 ${b.sha256}  ${b.review === null ? 'not reviewed' : 'review ' + b.review.verdict + (b.review.stale ? ' (STALE)' : '')}${b.valid ? '' : '  INVALID'}${b.thread !== null ? '  thread ' + b.thread : ''}${b.summary !== '' ? '  ' + b.summary : ''}`)
     for (const u of n.unreadable) lines.push(`  ${u.id}  UNREADABLE ${u.code}: ${u.error}`)
   }
   const states = Object.entries(report.summary.byState).map(([k, v]) => `${k} ${String(v)}`).join(', ')
-  lines.push(`${String(report.summary.blueprints)} blueprints on ${String(report.summary.answered)}/${String(report.summary.nodes)} nodes${states !== '' ? ' (' + states + ')' : ''}${report.ok ? '' : '; incomplete: a node, a blueprint or the read cap is missing from this count'}`)
+  lines.push(`${String(report.summary.blueprints)} blueprints on ${String(report.summary.answered)}/${String(report.summary.nodes)} nodes${states !== '' ? ' (' + states + ')' : ''}${report.ok ? '' : '; incomplete: a node, a blueprint or the older blueprints a node did not list are missing from this count'}`)
   return lines
 }
