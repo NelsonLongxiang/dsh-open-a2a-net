@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { selfCheckIdle, watchState, watchChanges, watchLine, type WatchEvent, type WatchState } from '../../src/superagent/idle-watch.ts'
+import { selfCheckIdle, watchState, watchChanges, watchIdleSweepNote, watchLine, type WatchEvent, type WatchState } from '../../src/superagent/idle-watch.ts'
 
 const snapshot = () => ({ settings: { router: 'r', observers: ['observer'] },
   executor: { members: ['a', 'b', 'observer'], bindings: [{ member: 'a', ticketId: 't', assignmentId: 'as' }] },
@@ -93,6 +93,31 @@ describe('#924 read-only watch projection', () => {
     const line = watchLine(watchChanges(new Map(), watchState(s))[0]!)
     expect(line).not.toContain(String.fromCharCode(10))
     expect(line).not.toContain(String.fromCharCode(13))
+  })
+
+  it('#924 S2-a: watchIdleSweepNote emits idle-sweep-off once when off and notifies only on off/on transitions', () => {
+    const offSnapshot = snapshot()
+    const firstOff = watchIdleSweepNote(offSnapshot, undefined)
+    expect(firstOff).toMatchObject({ enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off' } })
+    expect(watchLine(firstOff.event!)).toMatch(/^NOTE idle-sweep-off /)
+    expect(watchIdleSweepNote(offSnapshot, firstOff.enabled)).toEqual({ enabled: false })
+
+    // Non-boolean truthy value is treated as off (only strict === true enables idleSweep).
+    expect(watchIdleSweepNote({ settings: { idleSweep: 'true' } }, undefined)).toMatchObject({ enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off' } })
+
+    // Transition off -> on emits idle-sweep-on once, then stays silent while on.
+    const onSnapshot = { ...offSnapshot, settings: { ...offSnapshot.settings, idleSweep: true } }
+    const turnedOn = watchIdleSweepNote(onSnapshot, false)
+    expect(turnedOn).toMatchObject({ enabled: true, event: { type: 'NOTE', reason: 'idle-sweep-on' } })
+    expect(watchLine(turnedOn.event!)).toMatch(/^NOTE idle-sweep-on /)
+    expect(watchIdleSweepNote(onSnapshot, turnedOn.enabled)).toEqual({ enabled: true })
+
+    // Startup with idleSweep already on stays silent; flipping off later emits idle-sweep-off once.
+    expect(watchIdleSweepNote(onSnapshot, undefined)).toEqual({ enabled: true })
+    expect(watchIdleSweepNote(offSnapshot, true)).toMatchObject({ enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off' } })
+
+    // Invalid snapshot throws rather than emitting a spurious NOTE.
+    expect(() => watchIdleSweepNote({}, undefined)).toThrow('unsupported or incomplete')
   })
 
   it('a real Host publishes the same predicate result and reading changes no ticket state', async () => {
