@@ -111,13 +111,13 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'limit':
       return `pass limit as an integer between 1 and ${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)} and retry`
     case 'team':
-      return 'run GET /__dsh_a2a/superagent to list the teams on this instance and retry with an existing teamId'
+      return 'run GET /__dsh_a2a/superagent/teams to list the teams on this instance and retry with an existing teamId'
     case 'query':
       return `fix the state query parameters to the listed sections (${STATE_SECTIONS.join(', ')}) and retry`
     case 'body':
       return 'send a JSON object body with the documented fields and retry'
     case 'score':
-      return 'read the deliverable rubric via GET /__dsh_a2a/superagent/deliverables and send a score it accepts'
+      return 'send an integer score from 1 to 5, with reason and feedback each at most 2000 characters, and retry'
     case 'card':
       return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
     case 'choice':
@@ -135,6 +135,7 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'narrow-recovery-input':
       return 'for prepare send card_id, task_id, receiver (home, key, session), reconciliation and checked_original_chain true; for reconcile or send send card_id, task_id and permit'
     case 'narrow-recovery-receiver':
+    case 'narrow-recovery-unavailable':
     case 'outbound-unavailable':
       return 'retry the same action once the outbound channel of this host recovers; re-read the card first if it moved'
     case 'unavailable':
@@ -165,13 +166,15 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'not-signer':
       return 'sign the request with the key that speaks for the named member, then retry'
     case 'not-team':
-      return 'run GET /__dsh_a2a/superagent to list this instance\'s teams and retry naming an existing one'
+      return 'run GET /__dsh_a2a/superagent/teams to list this instance\'s teams and retry naming an existing one'
     case 'text':
       return 'send text as a non-empty string of at most 20000 characters and retry'
     case 'untrusted-origin':
       return 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
     default:
-      return 'read GET /__dsh_a2a/superagent and correct the reported superagent-face refusal before retrying'
+      // Codes the services hand back through this face (staffing, scheduling, recovery) are not enumerated
+      // one by one. Their `error` names the refused input, so the honest next step is to read it and resend.
+      return 'read the error in this reply: it names the input or precondition that was refused; correct it and resend'
   }
 }
 
@@ -381,7 +384,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               else if (canvas === undefined) send(200, { ok: false, error: 'the team is bound to no canvas: bind it before admitting a root' })
               else void (async () => {
                 const link = d.linkRequester === undefined ? { ok: true as const } : await d.linkRequester(canvas, handle, fields.home)
-                if (!link.ok) { send(200, { ok: false, error: link.error }); return }
+                // #282 review round 2 (suggested): link.error is an injected runtime value, so its text carries no
+                // static guarantee for the derivation — name the code instead of deriving it.
+                if (!link.ok) { send(200, { ok: false, code: 'team', error: link.error }); return }
                 sa.admitRequester(handle)
                 send(200, { ok: sa.admittedRoots().includes(handle), admits: sa.admittedRoots(), ...(link.home !== undefined ? { home: link.home } : {}) })
               })().catch(error => send(200, { ok: false, error: String(error) }))
@@ -496,7 +501,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         kind: 'exact',
         path,
         handler: (req: IncomingMessage, res: ServerResponse) => {
-          const send = (value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+          // #282 S1: the host-to-host faces take the same refusal shape — a refusal gets its code and next step, and
+          // Content-Length is computed from what is actually sent.
+          const send = (value: unknown): void => { const payload = JSON.stringify(superagentRefusal(200, value)); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
           if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
           const chunks: Buffer[] = []
           let size = 0

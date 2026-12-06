@@ -5,7 +5,11 @@
  * every `send` of the face. Successful payloads pass through untouched; nothing leaks tokens or host paths.
  */
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { superagentFaceRefusalNext, superagentRefusal } from '../../src/faces/superagent.ts'
+
+const FACE_SOURCE = readFileSync(fileURLToPath(new URL('../../src/faces/superagent.ts', import.meta.url)), 'utf8')
 
 // Every refusal code the face can emit, with the status it is sent under.
 const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
@@ -32,6 +36,9 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['outbound-input', 400],
   ['narrow-recovery-input', 400],
   ['narrow-recovery-receiver', 503],
+  // #282 review round 2: this one is a `code:` literal in the face source that the first audit missed, because
+  // that audit only compared the derivation function's return values, not the literals the face sends.
+  ['narrow-recovery-unavailable', 503],
   ['outbound-unavailable', 503],
   ['unavailable', 503],
   ['diagnostics-unavailable', 503],
@@ -129,5 +136,43 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(superagentRefusal(200, 'text')).toBe('text')
     expect(superagentRefusal(200, [1, 2])).toEqual([1, 2])
     expect(superagentRefusal(200, null)).toBeNull()
+  })
+
+  it('every code: literal in the face source is in CODES, so none can fall to the fallback', () => {
+    // #282 review round 2, must-fix 1: the first audit compared only the derivation function. It must also
+    // cover the codes the face sends as literals, which is where the round-2 miss hid.
+    const literals = new Set([...FACE_SOURCE.matchAll(/\bcode: *'([a-z][a-z-]+)'/g)].map((m) => m[1]))
+    const listed = new Set(CODES.map(([code]) => code))
+    expect(literals.size).toBeGreaterThan(20)
+    expect([...literals].filter((code) => !listed.has(code))).toEqual([])
+  })
+
+  it('every /__dsh_a2a path a next step names is a route this face registers', () => {
+    // #282 review round 2, must-fix 3: `team` pointed at GET /__dsh_a2a/superagent, which returns one
+    // team state and does not list teams; every spec still passed. Pin the named paths to the registrations.
+    const registered = new Set([...FACE_SOURCE.matchAll(/path: *'(\/__dsh_a2a[^']*)'/g)].map((m) => m[1]))
+    expect(registered.size).toBeGreaterThan(5)
+    for (const [code] of CODES) {
+      for (const [, hit] of superagentFaceRefusalNext(code).matchAll(/(\/__dsh_a2a[\w\/-]*)/g)) {
+        expect(registered.has(hit), code + ' names ' + hit).toBe(true)
+      }
+    }
+  })
+
+  it('the fallback tells the caller to read the error, not to fix a refusal they never made', () => {
+    // #282 review round 2, must-fix 2: codes the services hand back (not-awaiting, invalid-priority, …)
+    // are not enumerated. The fallback must be honest about that instead of sending the caller to a doc.
+    expect(FALLBACK).toMatch(/read the error in this reply/)
+    expect(FALLBACK).not.toMatch(/correct the reported superagent-face refusal/)
+    for (const code of ['not-awaiting', 'invalid-priority', 'ticket-held', 'conflict']) {
+      expect(superagentFaceRefusalNext(code)).toBe(FALLBACK)
+    }
+  })
+
+  it('the next steps that were wrong now name the right route and the real score rule', () => {
+    expect(superagentFaceRefusalNext('team')).toMatch(/GET \/__dsh_a2a\/superagent\/teams\b/)
+    expect(superagentFaceRefusalNext('not-team')).toMatch(/GET \/__dsh_a2a\/superagent\/teams\b/)
+    expect(superagentFaceRefusalNext('score')).toMatch(/integer score from 1 to 5/)
+    expect(superagentFaceRefusalNext('score')).not.toMatch(/rubric/)
   })
 })
