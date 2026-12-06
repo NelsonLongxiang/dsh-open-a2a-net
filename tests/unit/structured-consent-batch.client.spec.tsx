@@ -10,7 +10,7 @@
  * browser owner Approve / Reject buttons displays and binds the exact proposed content & contentHash.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { StructuredConsentList, groupConsentRows, type StructuredConsentListProps, type StructuredConsentRow } from '../../src/client/StructuredConsentList.tsx'
 import { en } from '../../src/client/locales.ts'
 import { registerConsentFace } from '../../src/faces/consent.ts'
@@ -151,16 +151,25 @@ describe('StructuredConsentList grouped one-by-one approval (#852 D-1)', () => {
   })
 
   it('sends only the cards that were listed: one that arrives while confirming stays pending', async () => {
-    const a = await propose('Listed one'); const b = await propose('Listed two')
-    watchPosts()
-    render(<StructuredConsentList t={t} />)
-    await waitFor(() => { expect(groupButton(2)).toBeTruthy() })
-    fireEvent.click(groupButton(2))
-    const late = await propose('Arrived late')
-    fireEvent.click(screen.getByRole('button', { name: 'Approve these 2' }))
-    await waitFor(() => { expect(screen.getByRole('status')).toBeTruthy() })
-    expect(posts.map(p => p.proposalId)).toEqual([a.id, b.id])
-    expect(gate.get('issue', late.id)?.status).toBe('pending')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const a = await propose('Listed one'); const b = await propose('Listed two')
+      watchPosts()
+      render(<StructuredConsentList t={t} />)
+      await waitFor(() => { expect(groupButton(2)).toBeTruthy() })
+      fireEvent.click(groupButton(2))
+      const late = await propose('Arrived late')
+      // Let the list's next poll pick the late card up, so the component really holds three rows while the
+      // confirmation still lists two; only then confirm.
+      await act(async () => { await vi.advanceTimersByTimeAsync(8_000) })
+      await waitFor(() => { expect(screen.getByText('owner/repo: Arrived late')).toBeTruthy() })
+      fireEvent.click(screen.getByRole('button', { name: 'Approve these 2' }))
+      await waitFor(() => { expect(screen.getByRole('status')).toBeTruthy() })
+      expect(posts.map(p => p.proposalId)).toEqual([a.id, b.id])
+      expect(gate.get('issue', late.id)?.status).toBe('pending')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('cancel posts nothing, a lone card has no group action, and sessions are grouped apart', async () => {
