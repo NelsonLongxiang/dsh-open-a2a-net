@@ -191,7 +191,7 @@ variables and exit codes: [`src/skill/references/cli.md`](src/skill/references/c
 | Delegate lifecycle | `user issue`, `import`, `list`, `revoke`, `nodes` |
 | Team control | `user teams`, `state`, `decisions`, `decide`, `request`, `answer`, `api` |
 | Node operations | `user node status`, `install`, `rollback`, `restart` |
-| Builder | `user builder inventory`, `list`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
+| Builder | `user builder inventory`, `list`, `plan`, `request`, `thread`, `answer`, `show`, `review`, `withdraw` |
 
 Device-code `user pair` (#939) and install/rollback profile-declaration synchronization (#937) are in the checkout, awaiting the next release. See the [CLI reference](src/skill/references/cli.md) for flags and the [release record](docs/release.md) for availability.
 

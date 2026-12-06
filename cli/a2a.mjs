@@ -60,7 +60,7 @@ user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --tok
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
           · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
-          · user builder inventory [--all] · list [--all] · request · thread · answer · show · review · withdraw   (the team builders)
+          · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           (the control API's user scope: acts as the owner on --home, with the owner delegate saved for that home)
 pi 席位:  publish --pi-seat · publish --renew (keeps the last publish's declarations) · ticket read|idle [--text T] [--ticket ID --event ID] · ticket ack|handback --trigger ID -- <text> · ticket report --ticket ID --state S [--question Q --options A|B --recommended A [--level P1]] -- <summary>
           · ticket error [--transient] -- <what failed> · pi install [--dir DIR] [--force]   (docs/design/superagent-pi-platform.md)
@@ -1028,7 +1028,19 @@ async function cmdUserBuilder(words) {
     })
     return
   }
-  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…> · show <blueprint> · review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT] · withdraw <blueprint> [--reason TEXT]')
+  if (op === 'plan') {
+    const plan = rest[0]
+    if (!plan) usage('usage: a2a user builder plan <planId> [--all]')
+    const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
+    if (bases.length === 0) die('[user] no owner delegate saved for any node')
+    const { collectPlan, planLines } = await import('./user-plan.mjs')
+    const report = await collectPlan({ bases, plan, path: PATH, read: userReadNode })
+    if (!report.ok) process.exitCode = 1
+    if (has('--json')) { console.log(JSON.stringify(report)); return }
+    for (const line of planLines(report)) console.log(line)
+    return
+  }
+  if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · plan <planId> [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…> · show <blueprint> · review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT] · withdraw <blueprint> [--reason TEXT]')
   const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
   if (bases.length === 0) die('[user] no owner delegate saved for any node')
   // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.
