@@ -335,6 +335,7 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
           return { ok: true, entry }
         },
         now: () => nowMs,
+        hostIdentity: () => ({ id: 'dsh@a1b2c3d4' }),
       },
     })
   })
@@ -348,6 +349,35 @@ describe('/__dsh_a2a/superagent/builder (#903 S3 blueprint diff, hash-bound revi
         end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown>, text }) },
       })
     })
+
+  it('view=standing-preview (#852 B0) compares a hypothetical record with the blueprint, says it is not an authorization, and writes and runs nothing', async () => {
+    const hash = 'a'.repeat(64)
+    entries.set('bp-seat', makeEntry({ id: 'bp-seat', hash, ops: [{ op: 'session.seatName.set', params: { session: 'session-m1', name: 'Docs seat' } }], steps: [{ op: 'session.seatName.set', state: 'pending' }] }))
+    const record = { version: 1, id: 'auth-1', proposalDigest: hash, host: { id: 'dsh@a1b2c3d4', generation: 'g1' }, builder: { session: 'b1', generation: 'bg1' }, action: 'session.seatName.set', target: { session: 'session-m1', sessionGeneration: 'sg1', resourceRevision: 'r1' }, params: { name: 'Docs seat' }, notBefore: nowMs - 1000, expiresAt: nowMs + 60_000, maxUses: 1, rate: { max: 1, windowMs: 60_000 }, confirmation: { by: 'browser-owner', challenge: 'ch-1', digest: hash } }
+    const before = JSON.stringify([...entries.values()])
+    const out = await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview&id=bp-seat&authorization=' + encodeURIComponent(JSON.stringify(record)), { [OWNER_DELEGATE_HEADER]: tokenA })
+    expect(out.status).toBe(200)
+    const preview = out.body.preview as { verdict: string; wouldExecute: boolean; standingAuthorization: string; notice: string; checks: Array<{ id: string; status: string }> }
+    // This host reads no store, builder binding, generation or per-key revision, so those are unprovable and it is never a match here.
+    expect(preview).toMatchObject({ preview: true, verdict: 'unprovable', wouldExecute: false, standingAuthorization: 'off' })
+    expect(preview.notice).toContain('not an authorization')
+    expect(preview.checks.filter(c => c.status === 'unprovable').map(c => c.id).sort()).toEqual(['builder-binding', 'host-binding', 'record-state', 'target-version'])
+    expect(preview.checks.filter(c => c.status === 'fail')).toEqual([])
+    expect(JSON.stringify([...entries.values()])).toBe(before)
+    const wrong = await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview&id=bp-seat&authorization=' + encodeURIComponent(JSON.stringify({ ...record, host: { id: 'dsh@ffffffff', generation: 'g1' } })), { [OWNER_DELEGATE_HEADER]: tokenA })
+    expect((wrong.body.preview as { verdict: string }).verdict).toBe('mismatch')
+    const none = await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview&id=bp-seat', { [OWNER_DELEGATE_HEADER]: tokenA })
+    expect((none.body.preview as { verdict: string; checks: Array<{ id: string }> }).verdict).toBe('mismatch')
+    expect((none.body.preview as { checks: Array<{ id: string }> }).checks).toHaveLength(1)
+  })
+
+  it('view=standing-preview has the blueprint view\'s visibility: no caller is 401, an unknown blueprint is 404, a missing id is 400, and POST cannot reach it', async () => {
+    expect((await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview&id=bp-s3')).status).toBe(401)
+    expect((await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview&id=nope', { [OWNER_DELEGATE_HEADER]: tokenA })).status).toBe(404)
+    expect((await call('GET', '/__dsh_a2a/superagent/builder?view=standing-preview', { [OWNER_DELEGATE_HEADER]: tokenA })).status).toBe(400)
+    const post = await call('POST', '/__dsh_a2a/superagent/builder', { [OWNER_DELEGATE_HEADER]: tokenA }, { action: 'standing-preview', blueprint: 'bp-s3' })
+    expect(post.status).toBeGreaterThanOrEqual(400)
+  })
 
   it('the owner\'s blueprint page shows the current canvas and session state in the diff (#968 I2)', async () => {
     entries.set('bp-ctx', makeEntry({ id: 'bp-ctx', ops: [{ op: 'session.join', params: { session: 'joined-s' } }, { op: 'canvas.member.remove', params: { canvas: 'plain', member: 'member-a' } }] }))
