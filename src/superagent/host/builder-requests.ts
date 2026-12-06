@@ -266,7 +266,7 @@ export function buildBlueprintView(
     at: entry.at,
     expiresAt,
     ops: entry.ops,
-    diff: blueprintDiff(entry.ops, deps.teamRules, deps.diffContext),
+    diff: blueprintDiff(entry.ops, deps.teamRules, entry.targetHost !== undefined ? { ...deps.diffContext, targetHost: entry.targetHost } : deps.diffContext),
     by: entry.by,
     review,
     reviewStale,
