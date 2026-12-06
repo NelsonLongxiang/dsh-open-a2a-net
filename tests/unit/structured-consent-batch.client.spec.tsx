@@ -127,7 +127,11 @@ describe('StructuredConsentList grouped one-by-one approval (#852 D-1)', () => {
     expect([a, b, c].map(p => gate.get('issue', p.id)?.status)).toEqual(['pending', 'pending', 'pending'])
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve these 3' }))
+    // While the batch runs, the confirm button (and so a second click) is disabled.
+    expect((screen.getByRole('button', { name: 'Approve these 3' }) as HTMLButtonElement).disabled).toBe(true)
     await waitFor(() => { expect(screen.queryByText('owner/repo: First')).toBeNull() })
+    // No pending card is left, yet the outcome is still on screen.
+    expect(screen.getByRole('status').textContent).toBe('3 approved in this group, 0 not')
     expect(posts.map(p => [p.proposalId, p.contentHash, p.decision])).toEqual([[a.id, a.hash, 'approve'], [b.id, b.hash, 'approve'], [c.id, c.hash, 'approve']])
     for (const p of [a, b, c]) {
       expect(await tools.get('superagent_issue_file')!({ id: p.id }, { agent: { id: 'b1' } })).toMatchObject({ ok: true })
@@ -144,7 +148,13 @@ describe('StructuredConsentList grouped one-by-one approval (#852 D-1)', () => {
     // Decided elsewhere after the list was shown: the server answers already-decided for this one only.
     expect(gate.decide({ kind: 'issue', proposalId: b.id, contentHash: b.hash, decision: 'reject', actor: { kind: 'owner-ui', by: 'other-tab' } }).ok).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: 'Approve these 3' }))
-    await waitFor(() => { expect(screen.getByRole('status').textContent).toBe('2 approved in this group, 1 not (see their cards)') })
+    // Wait until the list has re-read and every card is gone (b is no longer pending either): the outcome,
+    // with the refused proposal and its reason, must still be shown.
+    await waitFor(() => { expect(screen.queryByText('owner/repo: Gamma')).toBeNull() })
+    expect(screen.queryByText('owner/repo: Beta')).toBeNull()
+    const status = screen.getByRole('status')
+    expect(status.textContent).toContain('2 approved in this group, 1 not')
+    expect(status.textContent).toContain(`${b.id}: `)
     expect(gate.get('issue', a.id)?.status).toBe('approved')
     expect(gate.get('issue', b.id)?.status).toBe('rejected')
     expect(gate.get('issue', c.id)?.status).toBe('approved')

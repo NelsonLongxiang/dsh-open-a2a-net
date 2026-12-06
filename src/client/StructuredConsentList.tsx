@@ -35,6 +35,8 @@ export type StructuredConsentListProps = PropsLocale<'a2aNet'> & {
 
 const ROUTE = '/__dsh_a2a/superagent/consent'
 const POLL_MS = 8_000
+/** How long the last group result stays on screen after the batch, even when no pending card is left. */
+const RESULT_MS = 15_000
 
 async function readConsents(sessionId?: string): Promise<{ readonly enabled: boolean; readonly records: readonly StructuredConsentRow[] } | undefined> {
   try {
@@ -146,28 +148,39 @@ function ConsentCard({ row, t, done, groupError, groupBusy = false }: { readonly
   )
 }
 
-function ConsentGroup({ session, rows, t, done }: { readonly session: string; readonly rows: readonly StructuredConsentRow[]; readonly done: () => void } & PropsLocale<'a2aNet'>) {
+/** The outcome of the last grouped approval. Kept by the list, not the group, so it outlives the cards it reports on. */
+export interface ConsentGroupResult {
+  readonly approved: number
+  readonly refused: ReadonlyArray<{ readonly proposalId: string; readonly reason: string }>
+}
+
+function ConsentGroup({ session, rows, t, done, onStart, onResult }: { readonly session: string; readonly rows: readonly StructuredConsentRow[]; readonly done: () => void; readonly onStart: () => void; readonly onResult: (result: ConsentGroupResult) => void } & PropsLocale<'a2aNet'>) {
   const [confirming, setConfirming] = useState<readonly StructuredConsentRow[] | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState<ReadonlyMap<string, string>>(new Map())
-  const [summary, setSummary] = useState<string | undefined>(undefined)
 
   const approveListed = async (listed: readonly StructuredConsentRow[]): Promise<void> => {
     setBusy(true)
-    setSummary(undefined)
+    setFailed(new Map())
+    onStart()
     const refused = await approveConsentRows(listed)
     setBusy(false)
     setConfirming(undefined)
     setFailed(refused)
-    setSummary(t('team.consentGroupDone', { ok: String(listed.length - refused.size), failed: String(refused.size) }))
+    onResult({
+      approved: listed.length - refused.size,
+      refused: listed.flatMap(row => {
+        const reason = refused.get(consentRowKey(row))
+        return reason === undefined ? [] : [{ proposalId: row.proposalId, reason }]
+      }),
+    })
     done()
   }
 
   const cards = rows.map(row => (
     <ConsentCard key={consentRowKey(row)} row={row} t={t} done={done} groupBusy={busy} groupError={failed.get(consentRowKey(row))} />
   ))
-  const done_ = summary !== undefined && <p role="status" className={styles.hint}>{summary}</p>
-  if (rows.length < 2 && confirming === undefined) return <>{done_}{cards}</>
+  if (rows.length < 2 && confirming === undefined) return <>{cards}</>
   return (
     <div data-consent-session={session}>
       <span className={styles.hint}>{t('team.consentGroup', { session, count: String(rows.length) })}</span>
@@ -199,7 +212,6 @@ function ConsentGroup({ session, rows, t, done }: { readonly session: string; re
             </div>
           </div>
         )}
-      {done_}
       {cards}
     </div>
   )
@@ -209,6 +221,19 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
   const [enabled, setEnabled] = useState(false)
   const [rows, setRows] = useState<readonly StructuredConsentRow[]>([])
   const reading = useRef({ next: 0, applied: 0 })
+  const [result, setResult] = useState<ConsentGroupResult | undefined>(undefined)
+  const resultTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const clearResult = useCallback((): void => {
+    if (resultTimer.current !== undefined) clearTimeout(resultTimer.current)
+    resultTimer.current = undefined
+    setResult(undefined)
+  }, [])
+  const showResult = useCallback((next: ConsentGroupResult): void => {
+    if (resultTimer.current !== undefined) clearTimeout(resultTimer.current)
+    setResult(next)
+    resultTimer.current = setTimeout(() => { resultTimer.current = undefined; setResult(undefined) }, RESULT_MS)
+  }, [])
+  useEffect(() => () => { if (resultTimer.current !== undefined) clearTimeout(resultTimer.current) }, [])
 
   const load = useCallback(async (): Promise<void> => {
     const version = ++reading.current.next
@@ -225,12 +250,23 @@ export function StructuredConsentList({ t, sessionId }: StructuredConsentListPro
     return () => { clearInterval(timer); reading.current.applied = ++reading.current.next }
   }, [load])
 
-  if (!enabled || rows.length === 0) return null
+  if (!enabled || (rows.length === 0 && result === undefined)) return null
+  const outcome = result !== undefined && (
+    <div role="status" className={styles.hint}>
+      <p>{t('team.consentGroupDone', { ok: String(result.approved), failed: String(result.refused.length) })}</p>
+      {result.refused.length > 0 && (
+        <ul>
+          {result.refused.map(r => <li key={r.proposalId}>{`${r.proposalId}: ${r.reason}`}</li>)}
+        </ul>
+      )}
+    </div>
+  )
   return (
     <section className={styles.decisions} aria-label={t('team.consentTitle', { count: String(rows.length) })}>
       <span className={styles.label}>{t('team.consentTitle', { count: String(rows.length) })}</span>
+      {outcome}
       {groupConsentRows(rows).map(group => (
-        <ConsentGroup key={group.session} session={group.session} rows={group.rows} t={t} done={() => { void load() }} />
+        <ConsentGroup key={group.session} session={group.session} rows={group.rows} t={t} done={() => { void load() }} onStart={clearResult} onResult={showResult} />
       ))}
     </section>
   )
