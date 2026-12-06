@@ -124,7 +124,8 @@ export function orgInventory(input: InventoryInput): { [key: string]: JsonValue 
   const unjoinedCandidates = (input.unjoinedSessions ?? []).filter(id => !placed.has(id) && !joinedSet.has(id)).map(id => ({ session: id, name: nameOf(id), preset: input.presetOf(id) ?? null, joined: false, ...sessionFlags(id) }))
   const candidates = [...joinedCandidates, ...unjoinedCandidates]
   const staffing = input.staffing.slice(-20).map(e => ({ id: e.id, state: e.state, source: e.source, at: e.at, ...(e.summary !== undefined ? { summary: e.summary } : {}), ops: e.ops.map(o => o.op) }))
-  return { teams, canvases, candidates, staffing, note: 'Teams by id (primary for the primary team); members by seatId. Plain canvases and unjoined local live sessions (joined: false) are included for reading. Credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings and file paths are never shown.' }
+  // `staffing` is only the newest 20 entries; `staffingTotal` says how many the ledger holds, so a reader can tell it was cut short.
+  return { teams, canvases, candidates, staffing, staffingTotal: input.staffing.length, note: 'Teams by id (primary for the primary team); members by seatId. Plain canvases and unjoined local live sessions (joined: false) are included for reading. Credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings and file paths are never shown.' }
 }
 
 /** One team builder session as the owner's user scope lists it (#903 S1). */

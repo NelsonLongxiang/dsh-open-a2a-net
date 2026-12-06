@@ -30,6 +30,34 @@ export interface TranscriptEntry {
   time?: number
 }
 
+/**
+ * Where a transcript line came from, as far as the host log itself proves (#931 R1a).
+ * The host records a producer `kind` on user messages and does not distinguish owner
+ * from member at this layer, so the projection keeps the raw kind and never translates
+ * it; `unknown` means the log did not say, and a caller must not guess.
+ */
+export type TranscriptOrigin = { readonly kind: 'unknown' } | { readonly kind: string }
+
+/** One tool invocation as the log records it, paired with its result when the same call id appears. */
+export interface TranscriptToolCall {
+  readonly callId: string
+  readonly name: string
+  /** Present only when the matching tool/result says the call failed. */
+  readonly error?: { readonly code: string }
+}
+
+/**
+ * One turn of a transcript with the provenance the host log can actually support:
+ * the turn number the events carry, each line's origin, and the tool calls with
+ * their failures attributed by call id. Anything the log does not state is null or
+ * `unknown` — never inferred.
+ */
+export interface TranscriptTurn {
+  readonly turn: number | null
+  readonly lines: ReadonlyArray<{ readonly role: 'user' | 'assistant'; readonly text: string; readonly origin: TranscriptOrigin; readonly time?: number }>
+  readonly toolCalls: readonly TranscriptToolCall[]
+}
+
 /** Hard caps so a pathological log cannot balloon memory or the response. */
 export const TRANSCRIPT_MAX_FILE_BYTES = 64 * 1024 * 1024
 /** Hard ceiling for fd-based streaming zstd tail reads, which never allocate a full-file Buffer (#990). */
@@ -271,6 +299,64 @@ function parseEntryLine(line: string, shape: (text: string) => string): Transcri
     if (text.trim() !== '') return { role: 'assistant', text: shape(text), time }
   }
   return undefined
+}
+
+/**
+ * Project a decoded session log into turns carrying only what the host log proves (#931 R1a):
+ * the turn number each event carries, the raw source.kind of a user message (never translated
+ * into owner/member — the host does not record that distinction here), and tool calls paired
+ * with their failures by call id. A line or a call the log does not account for stays unknown
+ * or unpaired; nothing is inferred from wording, team names or neighbouring lines.
+ */
+export function projectTranscriptProvenance(logText: string, shape: (text: string) => string = text => text): TranscriptTurn[] {
+  interface Open { turn: number | null; lines: TranscriptTurn['lines'][number][]; calls: Map<string, TranscriptToolCall> }
+  const opened: Open[] = []
+  let current: Open | undefined
+  const openTurn = (turn: number | null): Open => {
+    if (current !== undefined && current.turn === turn) return current
+    current = { turn, lines: [], calls: new Map() }
+    opened.push(current)
+    return current
+  }
+  for (const rawLine of logText.split('\n')) {
+    if (rawLine.trim() === '') continue
+    let record: unknown
+    try { record = JSON.parse(rawLine) } catch { continue }
+    if (typeof record !== 'object' || record === null) continue
+    const event = record as { type?: unknown; time?: unknown; data?: unknown }
+    const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>
+    const time = typeof event.time === 'number' ? event.time : undefined
+    const carriedTurn = typeof data.turn === 'number' ? data.turn : null
+    if (event.type === 'turn/start' || event.type === 'turn/end') { openTurn(carriedTurn); continue }
+    const bucket = current ?? openTurn(carriedTurn)
+    if (event.type === 'user/message') {
+      const content = Array.isArray(data.content) ? data.content as Array<{ type?: string; text?: unknown }> : []
+      const text = content.filter(seg => seg?.type === 'text' && typeof seg.text === 'string').map(seg => seg.text as string).join(' ')
+      if (text.trim() === '') continue
+      const kind = (data.source as { kind?: unknown } | undefined)?.kind
+      const origin: TranscriptOrigin = typeof kind === 'string' && kind !== '' ? { kind } : { kind: 'unknown' }
+      bucket.lines.push({ role: 'user', text: shape(text), origin, ...(time !== undefined ? { time } : {}) })
+    } else if (event.type === 'assistant/message') {
+      const message = data.message as { content?: Array<{ type?: string; text?: unknown }> } | undefined
+      const content = Array.isArray(message?.content) ? message.content : []
+      const text = content.filter(seg => seg?.type === 'text' && typeof seg.text === 'string').map(seg => seg.text as string).join(' ')
+      if (text.trim() === '') continue
+      bucket.lines.push({ role: 'assistant', text: shape(text), origin: { kind: 'model' }, ...(time !== undefined ? { time } : {}) })
+    } else if (event.type === 'tool/call') {
+      if (typeof data.callId !== 'string' || typeof data.name !== 'string') continue
+      bucket.calls.set(data.callId, { callId: data.callId, name: data.name })
+    } else if (event.type === 'tool/result') {
+      const message = data.message as { toolCallId?: unknown; isError?: unknown } | undefined
+      if (typeof message?.toolCallId !== 'string' || message.isError !== true) continue
+      const call = bucket.calls.get(message.toolCallId)
+      if (call === undefined) continue
+      const code = (data.error as { code?: unknown } | undefined)?.code
+      bucket.calls.set(message.toolCallId, { ...call, error: { code: typeof code === 'string' && code !== '' ? code : 'unknown' } })
+    }
+  }
+  return opened
+    .filter(turn => turn.lines.length > 0 || turn.calls.size > 0)
+    .map(turn => ({ turn: turn.turn, lines: turn.lines, toolCalls: [...turn.calls.values()] }))
 }
 
 /**

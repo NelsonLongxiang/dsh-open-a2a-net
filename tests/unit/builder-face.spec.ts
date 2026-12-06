@@ -13,7 +13,7 @@ import {
   validateBlueprintReviewInput,
   validateBlueprintWithdrawInput,
 } from '../../src/superagent/host/builder-requests.ts'
-import { builderSessions, type InventoryInput } from '../../src/superagent/host/builder-tools.ts'
+import { builderSessions, orgInventory, type InventoryInput } from '../../src/superagent/host/builder-tools.ts'
 import type { StaffingEntry } from '../../src/superagent/host/staffing.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
@@ -64,6 +64,17 @@ describe('builderSessions', () => {
       { session: 'b1', name: '组队顾问', live: true, joined: true, awaiting: 1, recent: 2 },
       { session: 'b2', name: 'b2', live: false, joined: false, awaiting: 0, recent: 0 },
     ])
+  })
+})
+
+describe('orgInventory staffing (#903 plan)', () => {
+  it('lists only the newest 20 blueprints and says how many the ledger holds, so a reader can tell it was cut short', () => {
+    const entry = (i: number) => ({ id: 'bp-' + String(i), state: 'awaiting', source: 'owner-local', at: at.toISOString(), ops: [{ op: 'member.add' }] })
+    const out = orgInventory({ ...inventory(), staffing: Array.from({ length: 25 }, (_, i) => entry(i)) as never })
+    expect((out.staffing as Array<{ id: string }>).map(e => e.id)).toEqual(Array.from({ length: 20 }, (_, i) => 'bp-' + String(i + 5)))
+    expect(out.staffingTotal).toBe(25)
+    expect(orgInventory({ ...inventory(), staffing: [] }).staffingTotal).toBe(0)
+    expect(orgInventory(inventory()).staffingTotal).toBe(2)
   })
 })
 

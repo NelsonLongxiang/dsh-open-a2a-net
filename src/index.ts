@@ -162,7 +162,7 @@ import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
-import { registerTeamRolePrompt } from './superagent/host/team-role-prompt.ts'
+import { registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
@@ -180,6 +180,7 @@ import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { effectiveNetView, localFindings, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { pairingInventory } from './pairing-inventory.ts'
 import { registerSuperagentFaces } from './faces/superagent.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
@@ -410,7 +411,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const patchPath = join(home, 'cordis.patch.yml')
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
-    return { ...view, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }) }
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }) }
   }
   /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
   async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {
@@ -2304,8 +2305,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const transcriptCache = new TranscriptCache()
   const structuredConsent = config.superagentStructuredConsent === true
   const consentGate = new StructuredConsentGate()
+  // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
+  let teamRoleResolver: TeamRolePromptResolver | undefined
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
     deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
@@ -2585,7 +2589,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
     // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
     if (config.superagentTeamRoleInPrompt === true) {
-      registerTeamRolePrompt(ctx.systemPrompt, {
+      teamRoleResolver = registerTeamRolePrompt(ctx.systemPrompt, {
         enabled: () => config.superagentTeamRoleInPrompt === true,
         teamOfSession: id => {
           const team = superagentTeams!.ofSession(id)
@@ -2602,7 +2606,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           }
         },
         warn: message => logger.warn(message),
-      })
+      }).resolver
     }
     // superagent-builder BS1 / #968 I1–I3: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
