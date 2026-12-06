@@ -193,6 +193,7 @@ async function bootBuilderFixture() {
 
   return {
     baseUrl,
+    cliHome,
     builder,
     member,
     titles,
@@ -316,6 +317,66 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
       expect(thOut.thread.replies).toHaveLength(1)
       expect(thOut.thread.replies[0].text).toContain(bpId)
       expect(thOut.thread.blueprints.map((b: { id: string }) => b.id)).toContain(bpId)
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('#903 plan: `user builder plan` rolls up the blueprints of one plan from the node, read-only, and names nothing of the ops or the diff', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const reqOut = await f.runCli(['user', 'builder', 'request', '--builder', BUILDER_ID, '--scene', 'new-ops-team', '--plan', 'plan-77', 'Draft a new ops team'])
+      expect(reqOut).toMatchObject({ ok: true, plan: 'plan-77' })
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'Create ops team for plan 77', ops: [{ op: 'team.create', params: { canvas: 'ops-plan77', router: ROUTER_ID } }] })
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      const bpId = String(proposed.id)
+      f.builder.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { content: [{ type: 'text', text: `Drafted ${bpId}; waiting for review.` }] } } })
+      const before = JSON.stringify(await (await f.api('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=' + bpId)).json())
+
+      const planOut = await f.runCli(['user', 'builder', 'plan', 'plan-77'])
+      expect(planOut).toMatchObject({ ok: true, plan: 'plan-77', summary: { nodes: 1, answered: 1, failed: 0, blueprints: 1, byState: { awaiting: 1 } } })
+      expect(planOut.nodes[0].blueprints).toEqual([expect.objectContaining({ id: bpId, state: 'awaiting', thread: reqOut.id, review: null, valid: true })])
+      expect(JSON.stringify(planOut)).not.toContain('ops-plan77')
+      expect(JSON.stringify(planOut)).not.toContain('team.create')
+
+      const other = await f.runCli(['user', 'builder', 'plan', 'plan-none'])
+      expect(other).toMatchObject({ ok: true, plan: 'plan-none', summary: { blueprints: 0 } })
+      expect(other.nodes[0].blueprints).toEqual([])
+      // A node that cannot answer is a row of its own, and the exit code says the roll-up is incomplete.
+      const saved = JSON.parse(readFileSync(join(f.cliHome, 'owner-delegates.json'), 'utf8')) as { homes: Record<string, unknown> }
+      writeFileSync(join(f.cliHome, 'owner-delegates.json'), JSON.stringify({ homes: { ...saved.homes, 'http://127.0.0.1:1': { token: 'dshod_unreachable', id: 'x', name: 'x', key: 'k' } } }))
+      const failing = await f.runCli(['user', 'builder', 'plan', 'plan-77', '--all']).then(() => undefined, (error: { code?: number; stdout?: string }) => error)
+      expect(failing?.code).toBe(1)
+      const partial = JSON.parse(String(failing?.stdout)) as { ok: boolean; summary: Record<string, number>; nodes: Array<{ home: string; ok: boolean; code?: string; blueprints?: unknown[] }> }
+      expect(partial).toMatchObject({ ok: false, summary: { nodes: 2, answered: 1, failed: 1, blueprints: 1 } })
+      expect(partial.nodes.find(n => n.home === 'http://127.0.0.1:1')).toMatchObject({ ok: false, code: 'unreachable' })
+      expect(partial.nodes.find(n => n.ok)?.blueprints).toHaveLength(1)
+      // Reading a plan changes nothing on the node.
+      expect(JSON.stringify(await (await f.api('GET', '/__dsh_a2a/superagent/builder?view=blueprint&id=' + bpId)).json())).toBe(before)
+      expect(f.builder.received).toHaveLength(1)
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('#903 plan: a node that holds more blueprints than its inventory lists (the newest 20) is reported incomplete with exit code 1, not as a full roll-up', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const reqOut = await f.runCli(['user', 'builder', 'request', '--builder', BUILDER_ID, '--scene', 'many', '--plan', 'plan-many', 'Draft many blueprints'])
+      const first = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'the one of this plan', ops: [{ op: 'team.create', params: { canvas: 'ops-many-0', router: ROUTER_ID } }] })
+      expect(first, JSON.stringify(first)).toMatchObject({ ok: true })
+      f.builder.events.push({ type: 'assistant/message', time: Date.now(), data: { message: { content: [{ type: 'text', text: `Drafted ${String(first.id)}.` }] } } })
+      for (let i = 1; i <= 21; i += 1) {
+        const more = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'filler ' + String(i), ops: [{ op: 'team.create', params: { canvas: 'ops-many-' + String(i), router: ROUTER_ID } }] })
+        expect(more, JSON.stringify(more)).toMatchObject({ ok: true })
+      }
+      // 22 blueprints on the node; the inventory view lists the newest 20, so the plan's own (the first) is not among them.
+      const failing = await f.runCli(['user', 'builder', 'plan', 'plan-many']).then(() => undefined, (error: { code?: number; stdout?: string }) => error)
+      expect(failing?.code).toBe(1)
+      const report = JSON.parse(String(failing?.stdout)) as { ok: boolean; summary: Record<string, number>; nodes: Array<{ ok: boolean; held: number | null; scanned: number; truncated: boolean }> }
+      expect(report).toMatchObject({ ok: false, summary: { answered: 1, failed: 0 } })
+      expect(report.nodes[0]).toMatchObject({ ok: true, held: 22, scanned: 20, truncated: true })
+      expect(String(reqOut.id)).toMatch(/^br-/)
     } finally {
       await f.dispose()
     }
