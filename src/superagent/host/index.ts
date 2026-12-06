@@ -1416,11 +1416,24 @@ export class SuperagentHost {
     return [yglRouterLine(project, this.yglScope())]
   }
 
+  private readonly roleFallbackWarned = new Set<string>()
+  /** #961 S2: a card drops its definitions only when the resident section is on AND can be relied on for this session; else it keeps them and says so once. */
+  private roleResident(session: string | undefined): boolean {
+    if (this.d.teamRoleInPrompt !== true) return false
+    if (session !== undefined && this.d.teamRoleResident?.(session) === true) return true
+    const key = session ?? ''
+    if (!this.roleFallbackWarned.has(key)) {
+      this.roleFallbackWarned.add(key)
+      this.d.logger.warn('superagent: team-role prompt is on but its section cannot be relied on for %s: the ticket card keeps its role and rule lines', key === '' ? '(no session)' : key)
+    }
+    return false
+  }
+
   private teamCardLines(): string[] {
     const pool = this.pool()
     const dispatch = this.settingsValue.dispatch
     const children = this.childTeams()
-    const inPrompt = this.d.teamRoleInPrompt === true
+    const inPrompt = this.roleResident(this.settingsValue.router)
     if (dispatch === '' && !this.membersProfiled() && children.length === 0) return []
     const lines = ['The team\'s members. When you accept, name the one the work fits as member, by the dispatch rules and each member\'s role and rules:']
     // superagent-root-team R1: a root's members are teams; the host sends each ticket to the team named, and the team's own router decides inside it.
@@ -1443,7 +1456,7 @@ export class SuperagentHost {
   /** What a member is told along with a ticket (design D6). */
   private memberNotes(member: string, ticket: Ticket): string[] {
     const profile = this.settingsValue.profiles[member]
-    const inPrompt = this.d.teamRoleInPrompt === true
+    const inPrompt = this.roleResident(member)
     const lines: string[] = []
     if (!inPrompt) {
       if (profile?.role !== undefined) lines.push(`your role: ${profile.role}`)
