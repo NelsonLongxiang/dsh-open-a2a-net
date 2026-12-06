@@ -66,6 +66,8 @@ export const NEUTRAL_SOURCES: ReadonlySet<string> = new Set([
   'runtime-context', 'time-context', 'skill-catalog', 'tool-jobs', 'user-approval', 'model-selection', 'tool-registry', 'ptc-mode', 'system-prompt',
   // Host features of a long-running session: compaction (its own history), a person's /skill, schedules, goals.
   'compact-checkpoint', 'skill-invocation', 'schedule', 'goal',
+  // #852 D-2: the host tells a session what the owner decided on its structured-consent proposal (a note, never the owner's words).
+  'consent-notice',
 ])
 /**
  * Messages that carry ANOTHER session's text into this one, and where the field naming that session

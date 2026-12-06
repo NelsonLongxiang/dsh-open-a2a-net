@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
-import { isConsentKind, type StructuredConsentGate } from '../superagent/host/consent-gate.ts'
+import { isConsentKind, type ConsentDecision, type ConsentRecord, type StructuredConsentGate } from '../superagent/host/consent-gate.ts'
 
 const CONSENT_BODY_MAX_BYTES = 16_384
 
@@ -21,6 +21,8 @@ export interface ConsentFaceDeps {
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: Record<string, unknown>) => void, maxBytes?: number) => void
   readonly enabled: () => boolean
   readonly gate: StructuredConsentGate
+  /** #852 D-2: told once after each decision that was recorded; whatever it does or throws never changes the answer. */
+  readonly onDecided?: (record: ConsentRecord, decision: ConsentDecision) => void
 }
 
 export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void {
@@ -83,6 +85,7 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
           send(status, out)
           return
         }
+        try { d.onDecided?.(out.record, decision) } catch { /* a note that cannot be sent does not undo the owner's decision */ }
         send(200, out)
       }, CONSENT_BODY_MAX_BYTES)
     }),
