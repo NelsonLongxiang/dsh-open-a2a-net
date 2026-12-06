@@ -1,0 +1,166 @@
+// @vitest-environment node
+/**
+ * #852 option D-2 end to end: with structured consent on, the browser owner's decision in the UI reaches the proposing
+ * builder session as a host note. The note is not consent: before the decision nothing is sent and `apply` is refused; after
+ * an approval `apply` goes through with no one typing anything; after a rejection it stays refused.
+ */
+import { mkdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return {
+    ...actual,
+    ensureTeamYglHome: async () => 'present',
+    ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) =>
+      actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }),
+  }
+})
+
+import { Context, Service } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import TimerService from '@deepseek-ai/cordis-plugin-timer'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { apply, type Config } from '../../src/index.ts'
+import { BUILDER_PRESET, MEMBER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
+import { MockGuiConnection, mockGuiLogin, tmpHome } from './harness.ts'
+
+class ManyAgents extends Service {
+  map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+class MockPresets extends Service {
+  presets = new Map<unknown, string>()
+  constructor(ctx: Context) { super(ctx, 'agentPresets') }
+  inspectCompositions(agentCtx: unknown): ReadonlyArray<{ id: string }> {
+    const id = this.presets.get(agentCtx)
+    return id === undefined ? [] : [{ id }]
+  }
+}
+class MockTitles extends Service {
+  constructor(ctx: Context) { super(ctx, 'sessionTitle') }
+  get(): undefined { return undefined }
+}
+interface TestAgent extends Agent { received: Array<{ id?: string; source?: Record<string, unknown>; content?: Array<{ type?: string; text?: string }> }>; events: unknown[] }
+function makeAgent(id: string, name: string): TestAgent {
+  const events: unknown[] = []
+  const received: TestAgent['received'] = []
+  const take = (message: Record<string, unknown>): void => { received.push(message as TestAgent['received'][number]); events.push({ type: 'user/message', time: Date.now(), data: message }) }
+  return { id: SessionId(id), ctx: { sessionId: id }, status: 'idle', session: { id: SessionId(id), events, title: name }, events, received, followup: take, steer: take } as unknown as TestAgent
+}
+
+const CONTROL_KEY = 'builder-s2-control-key'
+const BUILDER_ID = 'session-b0000000bbbb0002'
+const ROUTER_ID = 'session-a0000000aaaa0002'
+const MEMBER_ID = 'session-c0000000cccc0002'
+const CONSENT = '/__dsh_a2a/superagent/consent'
+
+async function boot() {
+  const home = tmpHome()
+  mkdirSync(join(home, 'a2a'), { recursive: true })
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(TimerService)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(ManyAgents)
+  await ctx.plugin(MockPresets)
+  await ctx.plugin(MockTitles)
+  await ctx.plugin(MockGuiConnection)
+  const agents = ctx.get('agents') as unknown as ManyAgents
+  const presets = ctx.get('agentPresets') as unknown as MockPresets
+  const builder = makeAgent(BUILDER_ID, 'Team Builder')
+  const router = makeAgent(ROUTER_ID, 'Router One')
+  const member = makeAgent(MEMBER_ID, 'Member One')
+  for (const [a, p] of [[builder, BUILDER_PRESET], [router, ROUTER_PRESET], [member, MEMBER_PRESET]] as const) { agents.map.set(String(a.id), a); presets.presets.set((a as unknown as { ctx: unknown }).ctx, p) }
+  apply(ctx, {
+    apiKey: CONTROL_KEY, session: 'notice-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'notice-host',
+    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, superagentStructuredConsent: true,
+  } as unknown as Config)
+  for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  const baseUrl = `http://127.0.0.1:${(ctx as unknown as { webServer: { port: number } }).webServer.port}`
+  for (const id of [BUILDER_ID, ROUTER_ID, MEMBER_ID]) {
+    await fetch(`${baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-api-key': CONTROL_KEY, Connection: 'close' }, body: JSON.stringify({ id }) })
+  }
+  const asOwner = (method: string, path: string, body?: unknown) =>
+    fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY, ...mockGuiLogin() }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+  const asVisitor = (method: string, path: string, body?: unknown) =>
+    fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+  const tool = (name: string, agent: Agent, args: Record<string, unknown>) => ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
+  return { builder, asOwner, asVisitor, tool, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
+}
+
+const json = async (res: Response) => (await res.json()) as Record<string, any>
+const proposeOps = (n: string) => ({ summary: 'ops team ' + n, ops: [{ op: 'team.create', params: { canvas: 'ops-' + n, router: ROUTER_ID } }] })
+const notices = (f: Awaited<ReturnType<typeof boot>>) => f.builder.received.filter(m => m.source?.kind === 'consent-notice')
+
+describe('#852 D-2: the owner\'s decision in the UI reaches the proposing session as a note', () => {
+  it('nothing is sent before a decision, and `apply` is refused; an approval sends one note once, and then `apply` runs with no one typing', async () => {
+    const f = await boot()
+    try {
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('a'))
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      const id = String(proposed.id), hash = String(proposed.consentHash)
+      expect(hash).toMatch(/^[a-f0-9]{64}$/)
+      expect(notices(f)).toHaveLength(0)
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id })).toMatchObject({ ok: false, code: 'not-confirmed' })
+
+      // A caller that is not the browser owner decides nothing and sends nothing.
+      expect((await f.asVisitor('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'approve' })).status).toBeGreaterThanOrEqual(401)
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: 'c'.repeat(64), decision: 'approve' })).status).toBe(409)
+      expect(notices(f)).toHaveLength(0)
+
+      const approved = await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'approve' })
+      expect(approved.status, JSON.stringify(await approved.clone().json())).toBe(200)
+      const got = notices(f)
+      expect(got).toHaveLength(1)
+      expect(got[0]!.source).toEqual({ kind: 'consent-notice', consentKind: 'blueprint', proposalId: id, decision: 'approve' })
+      const text = String(got[0]!.content?.[0]?.text)
+      for (const part of [id, hash.slice(0, 12), '已在界面批准', 'superagent_blueprint_apply', '不是确认']) expect(text, part).toContain(part)
+      expect(text).not.toContain(hash)
+
+      // A second decision changes nothing and sends nothing.
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'reject' })).status).toBe(409)
+      expect(notices(f)).toHaveLength(1)
+
+      // The note is only the trigger: the gate lets the tool run because of the owner's click, not because of the note.
+      const applied = await f.tool('superagent_blueprint_apply', f.builder, { id })
+      expect(applied, JSON.stringify(applied)).toMatchObject({ ok: true })
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id })).toMatchObject({ ok: false })
+    } finally { await f.dispose() }
+  })
+
+  it('a rejection sends the note that says not to run it, and `apply` stays refused', async () => {
+    const f = await boot()
+    try {
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('r'))
+      const id = String(proposed.id), hash = String(proposed.consentHash)
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'reject' })).status).toBe(200)
+      const got = notices(f)
+      expect(got).toHaveLength(1)
+      expect(got[0]!.source).toMatchObject({ decision: 'reject' })
+      expect(String(got[0]!.content?.[0]?.text)).toContain('不要调用 superagent_blueprint_apply')
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id })).toMatchObject({ ok: false, code: 'rejected' })
+    } finally { await f.dispose() }
+  })
+
+  it('each proposal tells only its own session: a decision on one blueprint sends one note and leaves the other pending', async () => {
+    const f = await boot()
+    try {
+      const one = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('one'))
+      const two = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('two'))
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: String(one.id), contentHash: String(one.consentHash), decision: 'approve' })).status).toBe(200)
+      expect(notices(f)).toHaveLength(1)
+      expect(notices(f)[0]!.source).toMatchObject({ proposalId: String(one.id) })
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(two.id) })).toMatchObject({ ok: false, code: 'not-confirmed' })
+    } finally { await f.dispose() }
+  })
+})
