@@ -143,28 +143,73 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'retry GET /__dsh_a2a/superagent/diagnostics once the sessions service is back'
     case 'internal-error':
       return 'retry the same request once; if it keeps failing inspect the logs of this host for the superagent face error'
+    // Codes this face already emits in its own source (#282 review, round 1).
+    case 'handle':
+      return 'pass handle as a root team identity of the form <name>/<16 hex> and retry'
+    case 'arguments':
+      return 'send a JSON object body with the documented fields (not null, not an array) and retry'
+    case 'catalog':
+      return 'retry the model catalog read once the model service answers; if it keeps failing check that a model provider is configured on this host'
+    case 'no-service':
+      return 'configure a model provider on this host (the model catalog service is not available) and retry'
+    case 'not-allowed':
+      return 'submit the change through the owner-local route only (source \'owner-local\' or omitted); other sources are refused here'
+    case 'not-granted':
+      return 'read the waiting decision card again and decide a card that is still live (this one was already decided or is no longer granted)'
+    case 'not-joined':
+      return 'join this session to the A2A network first (the a2a_whoami tool shows the join state), then retry the request'
+    case 'not-listed':
+      return 'run a2a_teams to list the teams reachable from this host and retry with one of their addresses'
+    case 'not-member':
+      return 'use a signer that is a member of the team this request is for, then retry'
+    case 'not-signer':
+      return 'sign the request with the key that speaks for the named member, then retry'
+    case 'not-team':
+      return 'run GET /__dsh_a2a/superagent to list this instance\'s teams and retry naming an existing one'
+    case 'text':
+      return 'send text as a non-empty string of at most 20000 characters and retry'
+    case 'untrusted-origin':
+      return 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
     default:
       return 'read GET /__dsh_a2a/superagent and correct the reported superagent-face refusal before retrying'
   }
 }
 
-/** Derive the refusal code of a bare `{ ok: false, error }` payload from its status and error text. */
+/**
+ * Derive the refusal code of a bare `{ ok: false, error }` payload.
+ *
+ * The face reports many caller-side problems with a 200 status (canvas id shape, an unknown action, a missing handle, a
+ * captured exception), so the error text is consulted first and independently of the status: a 200 refusal that says
+ * `action must be …` is an input problem, not a server fault, and telling the caller to retry and read the host log
+ * would send them into the same refusal again.
+ */
 function superagentRefusalCode(status: number, payload: Record<string, unknown>): string {
   if (typeof payload.code === 'string' && payload.code !== '') return payload.code
+  const error = typeof payload.error === 'string' ? payload.error : ''
+  // Caller-side input errors, whatever the status the face chose to send them under.
+  if (error.startsWith('action ')) return 'action'
+  if (error.startsWith('limit ')) return 'limit'
+  if (error.startsWith('name ')) return 'name'
+  if (error.startsWith('scope ')) return 'scope'
+  if (error.startsWith('text ')) return 'text'
+  if (error.startsWith('handle ')) return 'handle'
+  if (error.startsWith('team must be a canvas id')) return 'body'
+  if (error.startsWith('that canvas is this host')) return 'body'
+  if (error.startsWith('the team is bound to no canvas')) return 'team'
+  if (error.startsWith('the team host must be a linked peer')) return 'team'
+  if (error.startsWith('no linked peer')) return 'team'
+  if (error.includes('must be a linked peer')) return 'team'
+  if (payload.sections !== undefined) return 'query'
+  // Status-based fallbacks for the shapes that carry no useful text.
   if (status === 405) return 'method'
   if (status === 410) return 'file'
   if (status === 413) return 'too-large'
-  if (status === 404) return payload.error === 'no such file on a card' ? 'file' : 'team'
-  if (status === 400) {
-    const error = typeof payload.error === 'string' ? payload.error : ''
-    if (error.startsWith('limit ')) return 'limit'
-    if (error.startsWith('name ')) return 'name'
-    if (error.startsWith('scope ')) return 'scope'
-    if (error.startsWith('action ')) return 'action'
-    if (payload.sections !== undefined) return 'query'
-    return 'body'
-  }
+  if (status === 404) return error === 'no such file on a card' ? 'file' : 'team'
+  if (status === 400) return 'body'
   if (status === 503) return 'unavailable'
+  if (status >= 500) return 'internal-error'
+  // A 200 refusal whose text matched nothing above is a captured exception (the face's own catch arms send these),
+  // so it is a server-side fault rather than a caller input problem.
   return 'internal-error'
 }
 

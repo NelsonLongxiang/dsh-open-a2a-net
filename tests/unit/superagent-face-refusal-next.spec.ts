@@ -36,6 +36,20 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['unavailable', 503],
   ['diagnostics-unavailable', 503],
   ['internal-error', 500],
+  // Codes the face already emitted in its own source before this slice (#282 review round 1, item 2).
+  ['arguments', 400],
+  ['catalog', 200],
+  ['no-service', 200],
+  ['not-allowed', 200],
+  ['not-granted', 200],
+  ['not-joined', 200],
+  ['not-listed', 200],
+  ['not-member', 200],
+  ['not-signer', 200],
+  ['not-team', 200],
+  ['text', 200],
+  ['untrusted-origin', 200],
+  ['handle', 400],
 ]
 
 const FALLBACK = superagentFaceRefusalNext('__unknown_fallback__')
@@ -81,6 +95,31 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(reply.ok).toBe(false)
     expect(reply.code).toBe('diagnostics-unavailable')
     expect(reply.next).toBe(superagentFaceRefusalNext('diagnostics-unavailable'))
+  })
+
+  it('reads a 200 refusal by its error text, not as a server fault', () => {
+    // #282 review round 1, item 1: the face reports many caller-side problems with status 200. Calling those
+    // `internal-error` and telling the caller to retry and read the host log would send them into the same
+    // refusal again.
+    expect(superagentRefusal(200, { ok: false, error: 'action must be settings, request, answer, serve' })).toMatchObject({ code: 'action' })
+    expect(superagentRefusal(200, { ok: false, error: 'team must be a canvas id with its owner: <zone>/canvas/<name>@<fp8>' })).toMatchObject({ code: 'body' })
+    expect(superagentRefusal(200, { ok: false, error: "that canvas is this host's own" })).toMatchObject({ code: 'body' })
+    expect(superagentRefusal(200, { ok: false, error: 'the team is bound to no canvas: bind it before admitting a root' })).toMatchObject({ code: 'team' })
+    expect(superagentRefusal(200, { ok: false, error: 'the team host must be a linked peer' })).toMatchObject({ code: 'team' })
+    expect(superagentRefusal(200, { ok: false, error: 'handle (the root team identity, <name>/<16 hex>) is required' })).toMatchObject({ code: 'handle' })
+    expect(superagentRefusal(200, { ok: false, error: 'text is required, at most 20000 characters' })).toMatchObject({ code: 'text' })
+    // A captured exception on a 200 is still a server fault.
+    expect(superagentRefusal(200, { ok: false, error: 'TypeError: x is not a function' })).toMatchObject({ code: 'internal-error' })
+  })
+
+  it('never answers a known refusal code with the fallback text', () => {
+    // Every code in CODES must be a real arm of the switch; a code that fell through to `default` would still
+    // return a string, so compare against the fallback explicitly.
+    for (const [code, status] of CODES) {
+      const reply = superagentRefusal(status, { ok: false, code, error: 'x' }) as Record<string, unknown>
+      expect(reply.code, code).toBe(code)
+      expect(reply.next, code).not.toBe(FALLBACK)
+    }
   })
 
   it('passes successful payloads through untouched', () => {
