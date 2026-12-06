@@ -65,6 +65,19 @@ function expectRefusal(reply: { status: number; data: Record<string, unknown> },
   expect(String(reply.data.next)).not.toMatch(/dshod_|\\Users\\|C:\\|SECRET/i)
 }
 
+// A request whose body is sent as raw bytes, with the content type the caller names: what the two host-to-host faces
+// actually receive from a peer that is mistaken about the method, the body format or the body size.
+function rawRequest(port: number, path: string, method: string, body: Buffer, contentType: string): Promise<{ status: number; data: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, method, headers: { host: new URL(ORIGIN).host, origin: ORIGIN, 'content-type': contentType, cookie: 'dsh-auth-test=1', 'content-length': String(body.length) } }, res => {
+      let text = ''; res.on('data', part => { text += String(part) }); res.on('end', () => {
+        let data: Record<string, unknown> = {}; try { data = JSON.parse(text) as Record<string, unknown> } catch { data = { raw: text } }
+        resolve({ status: res.statusCode ?? 0, data })
+      })
+    })
+    req.once('error', reject); req.end(body)
+  })
+}
 describe('#282 S1 superagent face: refusals reach the socket with next (real HTTP)', () => {
   it('no such team → code team, on the state, members and deliverables routes', async () => {
     const f = await fixture()
@@ -99,4 +112,29 @@ describe('#282 S1 superagent face: refusals reach the socket with next (real HTT
     expect(ok.status).toBe(200)
     expect(ok.data.next).toBeUndefined()
   })
+  // #282 review round 3, must-fix 1: the two host-to-host faces go through the same wrapper, and their three input
+  // refusals are the caller's own (method, body format, body size). Before this they left as internal-error with a next
+  // step that said to retry and read the logs of this host. These hit the real routes, so unwrapping the send goes red.
+  describe('the two host-to-host faces', () => {
+    for (const path of ['/a2a/superagent-member', '/a2a/superagent-team']) {
+      it(path + ': a GET, a body that is not JSON and a body over 64 KiB are refused with their own code and next', async () => {
+        const f = await fixture()
+        const port = f.ctx.webServer.port
+        const get = await rawRequest(port, path, 'GET', Buffer.alloc(0), 'application/json')
+        expectRefusal(get, 200, 'peer-method')
+        expect(get.data.next).not.toMatch(/superagent\*/)
+        const notJson = await rawRequest(port, path, 'POST', Buffer.from('this is not json', 'utf8'), 'application/json')
+        expectRefusal(notJson, 200, 'peer-body')
+        const tooLarge = await rawRequest(port, path, 'POST', Buffer.alloc(64 * 1024 + 1, 0x20), 'application/json')
+        expectRefusal(tooLarge, 200, 'peer-too-large')
+        expect(tooLarge.data.next).toMatch(/64 KiB/)
+        // the limit itself: a body of exactly 64 KiB is past this refusal (it fails later, on the signature, with another code)
+        const atLimit = await rawRequest(port, path, 'POST', Buffer.alloc(64 * 1024, 0x20), 'application/json')
+        expect(atLimit.data.code).not.toBe('peer-too-large')
+        // none of the three is read as a fault of this host
+        for (const reply of [get, notJson, tooLarge]) expect(reply.data.code).not.toBe('internal-error')
+      })
+    }
+  })
+
 })

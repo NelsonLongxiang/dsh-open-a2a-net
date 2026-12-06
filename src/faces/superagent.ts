@@ -92,6 +92,15 @@ export function superagentFaceRefusalNext(code: string): string {
   switch (code) {
     case 'method':
       return 'read the route docs for /__dsh_a2a/superagent* and resend with the method it names (GET to read, POST to write)'
+    // The two host-to-host faces (/a2a/superagent-member, /a2a/superagent-team) are not under that path and take one
+    // thing each, so they name what they take. Their refusals carry these codes outright; deriving them from the
+    // error text read them as a fault of this host (#282 review round 3).
+    case 'peer-method':
+      return 'POST a JSON body to this host-to-host face; it takes no other method'
+    case 'peer-body':
+      return 'send the body as one JSON object and resend'
+    case 'peer-too-large':
+      return 'send a body of at most 64 KiB; these host-to-host faces take no more'
     case 'action':
       return 'send one of the documented action values in the JSON body and retry'
     case 'owner-proof':
@@ -120,6 +129,18 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'send an integer score from 1 to 5, with reason and feedback each at most 2000 characters, and retry'
     case 'card':
       return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
+    // #282 review round 3: codes the decision route passes through from the host, each with one clear next step.
+    case 'no-card':
+      // Not the `card` next step: this question is not a card with options at all, so there is no card id to retry with.
+      return 'that question takes a text answer, not an option: resend with text only'
+    case 'needs-choice':
+      return 'choose one of the card options by name and resend; a decision of this level cannot be approved with one click'
+    case 'needs-input':
+      return 'the option you chose needs something filled in (text or a file): choose it on the decision page, fill it in and send'
+    case 'already-decided':
+      return 'that card was already decided: read the waiting decision cards via GET /__dsh_a2a/superagent/decisions for what is still open'
+    case 'not-owner':
+      return 'only the owner can do this, on their own decision page; a delegate or observer session cannot'
     case 'choice':
       return 'send the option id the card offers (attachments only on non-peer-channel cards) and retry'
     case 'stale':
@@ -190,6 +211,10 @@ function superagentRefusalCode(status: number, payload: Record<string, unknown>)
   if (typeof payload.code === 'string' && payload.code !== '') return payload.code
   const error = typeof payload.error === 'string' ? payload.error : ''
   // Caller-side input errors, whatever the status the face chose to send them under.
+  // #282 review round 3: the three input refusals of the two host-to-host faces. Left underived they read as a fault of this host.
+  if (error === 'POST required') return 'peer-method'
+  if (error === 'not JSON') return 'peer-body'
+  if (error === 'payload too large') return 'peer-too-large'
   if (error.startsWith('action ')) return 'action'
   if (error.startsWith('limit ')) return 'limit'
   if (error.startsWith('name ')) return 'name'
@@ -504,16 +529,16 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           // #282 S1: the host-to-host faces take the same refusal shape — a refusal gets its code and next step, and
           // Content-Length is computed from what is actually sent.
           const send = (value: unknown): void => { const payload = JSON.stringify(superagentRefusal(200, value)); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
-          if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
+          if (req.method !== 'POST') { send({ ok: false, code: 'peer-method', error: 'POST required' }); return }
           const chunks: Buffer[] = []
           let size = 0
           req.on('data', (chunk: Buffer) => { size += chunk.length; if (size <= 64 * 1024) chunks.push(chunk) })
           req.on('end', () => {
             void (async () => {
-              if (size > 64 * 1024) { send({ ok: false, error: 'payload too large' }); return }
+              if (size > 64 * 1024) { send({ ok: false, code: 'peer-too-large', error: 'payload too large' }); return }
               const rawBody = Buffer.concat(chunks)
               let body: Record<string, unknown>
-              try { body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown> } catch { send({ ok: false, error: 'not JSON' }); return }
+              try { body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown> } catch { send({ ok: false, code: 'peer-body', error: 'not JSON' }); return }
               // Pi platform P4: the team face also takes a CLI claim (a Pi seat deposited here); the member face does not.
               const claim = await verifyOriginClaim(req, { rawBody, ...(acceptCli ? { cli: true } : {}) })
               if (!claim.ok || !claim.bound || claim.bodyBound !== true || typeof claim.card.publicKey !== 'string') {
