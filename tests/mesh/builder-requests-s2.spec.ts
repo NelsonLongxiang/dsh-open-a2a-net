@@ -37,7 +37,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { BUILDER_PRESET, MEMBER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
-import { MockGuiConnection, cliEnv, tmpHome } from './harness.ts'
+import { MockGuiConnection, cliEnv, mockGuiLogin, tmpHome } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -102,12 +102,15 @@ async function bootBuilderFixture() {
   const storePath = join(home, 'a2a', 'owner-delegates.json')
   const auditPath = join(home, 'a2a', 'owner-delegates-audit.jsonl')
   let seq = 0
-  const issued = issueOwnerDelegate(storePath, 'Orchestrator', 7, {
-    read: p => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
-    write: (p, v) => writeFileSync(p, v),
+  const io = {
+    read: (p: string) => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+    write: (p: string, v: string) => writeFileSync(p, v),
     random: () => { const id = `del-${++seq}`; return { token: `dshod_s2_${'k'.repeat(36)}_${seq}`, id } },
     now: () => new Date(),
-  })
+  }
+  const issued = issueOwnerDelegate(storePath, 'Orchestrator', 7, io)
+  // A second delegate whose scope is exactly the generic decision route (#903 P0 card: even that must not decide a blueprint card).
+  const decider = issueOwnerDelegate(storePath, 'Decider', 7, io, ['decision.decide'])
 
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
@@ -179,6 +182,12 @@ async function bootBuilderFixture() {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
 
+  // The browser owner: the control key and the browser login, and no delegate token.
+  const asOwner = (method: string, path: string, body?: unknown) =>
+    fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY, ...mockGuiLogin() }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+  const asDecider = (method: string, path: string, body?: unknown) =>
+    fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY, 'x-dsh-owner-delegate': decider.token }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+
   const tool = (name: string, agent: Agent, args: Record<string, unknown>) =>
     ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
 
@@ -200,6 +209,8 @@ async function bootBuilderFixture() {
     // A loaded session that has not joined (#1040 review: the host's current state behind the diff).
     addAgent: (id: string, name: string) => { const agent = makeAgent(id, name); agents.map.set(id, agent); ctx.emit('agent/created', { agent: agent as unknown as Agent }); return agent },
     api,
+    asOwner,
+    asDecider,
     tool,
     runCli,
     auditText: () => { try { return readFileSync(auditPath, 'utf8') } catch { return '' } },
@@ -380,5 +391,99 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
     } finally {
       await f.dispose()
     }
+  })
+})
+
+describe('#903 P0 card: a delegate\'s request, a pass review, then the browser owner alone', () => {
+  const BUILDER_ROUTE = '/__dsh_a2a/superagent/builder'
+  const DECISIONS = '/__dsh_a2a/superagent/decisions'
+  const json = async (res: Response) => (await res.json()) as Record<string, any>
+
+  async function draft(f: Awaited<ReturnType<typeof bootBuilderFixture>>, asBrowserOwner = false) {
+    const request = asBrowserOwner ? f.asOwner : f.api
+    const made = await json(await request('POST', BUILDER_ROUTE, { action: 'request', builder: BUILDER_ID, scene: 'p0', text: 'Create an ops team' }))
+    expect(made, JSON.stringify(made)).toMatchObject({ ok: true })
+    const proposed = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'p0 ops team', ops: [{ op: 'team.create', params: { canvas: 'ops-p0', router: ROUTER_ID } }] })
+    expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+    const id = String(proposed.id)
+    const view = await json(await f.api('GET', `${BUILDER_ROUTE}?view=blueprint&id=${id}`))
+    return { id, sha: String(view.blueprint.sha256) }
+  }
+  const review = (f: Awaited<ReturnType<typeof bootBuilderFixture>>, id: string, sha: string, verdict: string) => f.api('POST', BUILDER_ROUTE, { action: 'review', blueprint: id, sha256: sha, verdict, notes: 'checked' }).then(json)
+
+  it('no card for a review that is not a pass, and none for a request the browser owner made themselves; a pass raises one card', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const mine = await draft(f)
+      const changes = await review(f, mine.id, mine.sha, 'changes')
+      expect(changes, JSON.stringify(changes)).toMatchObject({ ok: true })
+      expect(changes.p0Card).toBeUndefined()
+      const pass = await review(f, mine.id, mine.sha, 'pass')
+      expect(pass.p0Card, JSON.stringify(pass)).toMatchObject({ ok: true })
+      const again = await review(f, mine.id, mine.sha, 'pass')
+      expect(again.p0Card).toMatchObject({ ok: true })
+      const cards = ((await json(await f.asOwner('GET', DECISIONS))).decisions as Array<Record<string, any>>).filter(c => c.source === 'blueprint')
+      expect(cards.map(c => c.id)).toContain(pass.p0Card.card)
+      expect(cards.find(c => c.id === pass.p0Card.card)).toMatchObject({ level: 'P0', by: mine.id, options: ['批准执行', '不执行'], recommended: '' })
+      expect(cards.find(c => c.id === again.p0Card.card)?.id).toBe(again.p0Card.card)
+      // What the owner reads: the blueprint, who asked, the difference as the host sees it, the review and what voids the card.
+      const text = String(cards.find(c => c.id === pass.p0Card.card)?.reason)
+      for (const part of [mine.id, mine.sha.slice(0, 12), 'Orchestrator', 'ops-p0', 'checked', '72 小时', '只执行一次']) expect(text, part).toContain(part)
+    } finally { await f.dispose() }
+  })
+
+  it('a blueprint the browser owner asked for themselves gets no card: nobody tells the requester from the approver', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const own = await draft(f, true)
+      const pass = await review(f, own.id, own.sha, 'pass')
+      expect(pass.p0Card, JSON.stringify(pass)).toMatchObject({ ok: false, code: 'no-delegate-request' })
+      const cards = ((await json(await f.asOwner('GET', DECISIONS))).decisions as Array<Record<string, any>>).filter(c => c.source === 'blueprint')
+      expect(cards).toEqual([])
+    } finally { await f.dispose() }
+  })
+
+  it('no delegate decides the card, whatever its scope; the browser owner approves once, the blueprint is carried out once, and a replay changes nothing', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const bp = await draft(f)
+      const pass = await review(f, bp.id, bp.sha, 'pass')
+      const card = String(pass.p0Card.card)
+      const choose = { id: card, how: 'choose', option: '批准执行' }
+      for (const [who, res] of [['the unscoped delegate', await f.api('POST', DECISIONS, choose)], ['the delegate scoped to decision.decide', await f.asDecider('POST', DECISIONS, choose)]] as const) {
+        expect(res.status, who).toBeGreaterThanOrEqual(401)
+        expect(await json(res), who).toMatchObject({ ok: false })
+      }
+      let seen = await json(await f.api('GET', `${BUILDER_ROUTE}?view=blueprint&id=${bp.id}`))
+      expect(seen.blueprint.state).toBe('awaiting')
+      expect(seen.p0Card).toMatchObject({ card, state: 'open' })
+      // The browser owner: a one-click approval is not enough for a P0 card; the choice is.
+      expect(await json(await f.asOwner('POST', DECISIONS, { id: card, how: 'approve' }))).toMatchObject({ ok: false, code: 'needs-choice' })
+      expect(await json(await f.asOwner('POST', DECISIONS, choose))).toMatchObject({ ok: true, approved: true, claimed: true })
+      await vi.waitFor(async () => {
+        seen = await json(await f.api('GET', `${BUILDER_ROUTE}?view=blueprint&id=${bp.id}`))
+        expect(seen.p0Card.state).not.toBe('claimed')
+      }, { timeout: 8_000 })
+      expect(seen.p0Card.state, JSON.stringify(seen)).toBe('done')
+      expect(seen.blueprint.state).not.toBe('awaiting')
+      const replay = await json(await f.asOwner('POST', DECISIONS, choose))
+      expect(replay).toMatchObject({ ok: false })
+      expect((await json(await f.api('GET', `${BUILDER_ROUTE}?view=blueprint&id=${bp.id}`))).p0Card.state).toBe('done')
+      // And the builder's own typed-consent path is not a way round it: the blueprint is not awaiting any more.
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: bp.id })).toMatchObject({ ok: false })
+    } finally { await f.dispose() }
+  })
+
+  it('the browser owner can decline: nothing runs and the same review does not raise the card again', async () => {
+    const f = await bootBuilderFixture()
+    try {
+      const bp = await draft(f)
+      const pass = await review(f, bp.id, bp.sha, 'pass')
+      expect(await json(await f.asOwner('POST', DECISIONS, { id: pass.p0Card.card, how: 'choose', option: '不执行' }))).toMatchObject({ ok: true, approved: false })
+      const seen = await json(await f.api('GET', `${BUILDER_ROUTE}?view=blueprint&id=${bp.id}`))
+      expect(seen.blueprint.state).toBe('awaiting')
+      expect(seen.p0Card.state).toBe('declined')
+      expect((await review(f, bp.id, bp.sha, 'pass')).p0Card).toMatchObject({ ok: true })
+    } finally { await f.dispose() }
   })
 })
