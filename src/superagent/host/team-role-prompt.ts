@@ -207,6 +207,11 @@ export function createTeamRolePromptResolver(deps: TeamRolePromptDeps): TeamRole
   }
 }
 
+/** #961 S2: the host's probe — true only while a resolver exists and its section is not `unavailable` for the session. */
+export function teamRoleResidentProbe(resolver: () => Pick<TeamRolePromptResolver, 'status'> | undefined): (sessionId: string) => boolean {
+  return sessionId => { const r = resolver(); return r !== undefined && r.status(sessionId) !== 'unavailable' }
+}
+
 /** Register `a2a:team-role` (order 8900) and `a2a_team_role` when enabled; returns disposers. */
 export function registerTeamRolePrompt(systemPrompt: Pick<SystemPrompt, 'section' | 'variable'>, deps: TeamRolePromptDeps): { readonly resolver: TeamRolePromptResolver; readonly dispose: () => void } {
   const resolver = createTeamRolePromptResolver(deps)

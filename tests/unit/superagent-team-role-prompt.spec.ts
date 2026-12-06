@@ -18,6 +18,7 @@ import {
   TEAM_ROLE_SECTION_ORDER,
   createTeamRolePromptResolver,
   registerTeamRolePrompt,
+  teamRoleResidentProbe,
   type TeamRolePromptSource,
 } from '../../src/superagent/host/team-role-prompt.ts'
 
@@ -281,7 +282,7 @@ describe('#1041 review rework: the router sees every candidate its card lists, a
 })
 
 describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when teamRoleInPrompt is true', () => {
-  async function runDelivery(teamRoleInPrompt: boolean, resident: ((id: string) => boolean) | null = () => true, warns: string[] = []): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
+  async function runDelivery(teamRoleInPrompt: boolean, resident: ((id: string) => boolean) | null = () => true, warns: string[] = [], beforeStop?: (host: SuperagentHost) => void): Promise<{ routerMessages: string[]; memberMessages: string[] }> {
     const home = mkdtempSync(join(tmpdir(), 'sa-role-prompt-'))
     const delivered: Array<{ to: string; text: string }> = []
     const host = new SuperagentHost({
@@ -329,6 +330,7 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
       await vi.waitFor(() => {
         expect(delivered.some(d => d.to === M && d.text.startsWith('[superagent assignment]'))).toBe(true)
       })
+      beforeStop?.(host)
       return {
         routerMessages: delivered.filter(d => d.to === R).map(d => d.text),
         memberMessages: delivered.filter(d => d.to === M).map(d => d.text),
@@ -387,6 +389,15 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
     expect(out.memberMessages.join('\n')).toContain('accepted on team rule take-docs: Accept docs work')
   })
 
+  it('#961 S2: the fallback is said once per session however many cards are built', async () => {
+    const warns: string[] = []
+    await runDelivery(true, () => false, warns, host => {
+      const cards = host as unknown as { teamCardLines: () => string[] }
+      for (let i = 0; i < 3; i += 1) expect(cards.teamCardLines().join('\n')).toContain('role: Docs engineer')
+    })
+    expect(warns.filter(w => w.includes('cannot be relied on') && w.includes(R))).toHaveLength(1)
+  })
+
   it('#961 S2: a host with no probe at all fails closed — the flag alone never drops a definition', async () => {
     const warns: string[] = []
     const out = await runDelivery(true, null, warns)
@@ -413,6 +424,20 @@ describe('#961 S1 (R3): SuperagentHost ticket-card simplification only when team
     KEPT(out.routerMessages.join('\n'), out.memberMessages.join('\n'))
     expect(asked).toEqual([])
     expect(warns.filter(w => w.includes('cannot be relied on'))).toEqual([])
+  })
+})
+
+describe('#961 S2: teamRoleResidentProbe', () => {
+  it('is false with no resolver or an unavailable section, true for resident and empty', () => {
+    expect(teamRoleResidentProbe(() => undefined)('m')).toBe(false)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'unavailable' }))('m')).toBe(false)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'resident' }))('m')).toBe(true)
+    expect(teamRoleResidentProbe(() => ({ status: () => 'empty' }))('m')).toBe(true)
+    let later: { status: () => 'resident' } | undefined
+    const probe = teamRoleResidentProbe(() => later)
+    expect(probe('m')).toBe(false)
+    later = { status: () => 'resident' }
+    expect(probe('m')).toBe(true)
   })
 })
 
