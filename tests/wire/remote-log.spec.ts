@@ -9,6 +9,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { wireFaceRefusalNext } from '../../src/faces/wire.ts'
 import { mkdirSync, writeFileSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -323,7 +324,7 @@ describe('#881 v2: a session that received an outbound result body is not served
     writeLog(m.home, restricted, ['受限正文'])
     writeLog(m.home, open, ['普通对话'])
     const tail = await (await fetch(logUrl(again.port, { caller_session: 'dsh', id: restricted }))).json() as { ok: boolean; error?: string; messages?: unknown }
-    expect(tail).toEqual({ ok: false, error: 'session unavailable' })
+    expect(tail).toEqual({ ok: false, error: 'session unavailable', next: wireFaceRefusalNext('session-unavailable') })
     const list = await (await fetch(logUrl(again.port, { caller_session: 'dsh' }))).json() as { ok: boolean; sessions: Array<{ id: string }> }
     expect(list.sessions.map(row => row.id)).toEqual([open])
     const served = await (await fetch(logUrl(again.port, { caller_session: 'dsh', id: open }))).json() as { ok: boolean; messages: Array<{ text: string }> }
