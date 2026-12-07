@@ -4,6 +4,7 @@
  * mapped via `consentRefusalNext(code)`, preserving the existing refusal status/code/error and leaking no tokens
  * or host paths.
  */
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { consentRefusalNext, registerConsentFace } from '../../src/faces/consent.ts'
 
@@ -34,9 +35,13 @@ function expectRefusal(reply: Reply, status: number, code: string): void {
   expect(String(reply.body.next)).not.toMatch(/dshod_|\/Users\/|C:\\|SECRET/i)
 }
 
+// Every code the mapper names. The reviewed must-fix added four (owner-delegate, owner-delegate-scope,
+// owner-auth-unavailable, on-behalf-of) that the POST proof path can return, so leaving them out of the literal
+// list above would have left those arms unguarded: dropping one from the mapper changed nothing.
 const KNOWN = [
   'method', 'owner-ui-only', 'structured-consent-disabled', 'kind', 'proposalId', 'decision',
   'unknown', 'forbidden-actor', 'owner-proof',
+  'owner-delegate', 'owner-delegate-scope', 'owner-auth-unavailable', 'on-behalf-of',
 ]
 
 describe('consentRefusalNext (#282 S1)', () => {
@@ -52,14 +57,26 @@ describe('consentRefusalNext (#282 S1)', () => {
     }
     expect(mapped.size).toBe(KNOWN.length)
   })
+
+  // Pins the mapper's arm set to KNOWN in both directions: an arm added without listing it, or a listed code
+  // with no arm (which would silently fall back), both fail here.
+  it('names exactly the codes in KNOWN, with no stray arm and no unguarded code', () => {
+    const arms = new Set<string>()
+    const src = readFileSync(new URL('../../src/faces/consent.ts', import.meta.url), 'utf8')
+    // Codes are not all lower-case: proposalId and onBehalfOf are camelCase, so a [a-z][a-z-]+ pattern silently
+    // drops them and the set comparison then reports a phantom mismatch. Match any quoted arm name instead.
+    for (const m of src.matchAll(/\bcase '([^']+)':/g)) arms.add(m[1])
+    expect([...arms].sort()).toEqual([...KNOWN].sort())
+  })
+
 })
 
 describe('/__dsh_a2a/superagent/consent refusal next coverage (#282 S1)', () => {
-  function register(opts: { readonly enabled?: boolean; readonly delegate?: boolean; readonly gateOut?: { ok: false; code: string; error: string } } = {}): Handler {
+  function register(opts: { readonly enabled?: boolean; readonly delegate?: boolean; readonly gateOut?: { ok: false; code: string; error: string }; readonly admit?: { rejection: 401 | 403 } } = {}): Handler {
     let h: Handler = () => {}
     // admit must hand back a peer, not a boolean: an invalid shape is read as "owner auth unavailable" (503)
     // and would mask the refusal each case is here to pin.
-    const connection = { browserPeer: { id: 'owner' }, admit: () => ({ peer: { id: 'owner' } }) }
+    const connection = { browserPeer: { id: 'owner' }, admit: () => (opts.admit ?? { peer: { id: 'owner' } }) }
     registerConsentFace({ register: (row: { handler: Handler }) => { h = row.handler; return () => {} } } as never, {
       ctx: { effect: (fn: () => unknown) => fn(), get: () => connection } as never,
       controlRoute: fn => fn,
@@ -91,6 +108,30 @@ describe('/__dsh_a2a/superagent/consent refusal next coverage (#282 S1)', () => 
       body: { kind: 'issue', proposalId: 'p', decision: 'approve' },
     })
     expectRefusal(reply, 409, 'structured-consent-disabled')
+  })
+
+  // #282 S1 review M1: the POST route (consent.ts) reaches browserOwnerProof with deferAudit, and that refusal used
+  // to be sent raw — no next, unlike the GET route. A probe on the reviewer's side proved nothing covered it: adding
+  // the next left every test green. So this case exists to make the fix load-bearing rather than cosmetic.
+  it('refuses a POST whose owner proof fails, with code and next', () => {
+    const h = register({ admit: { rejection: 401 } })
+    expectRefusal(invoke(h, {
+      method: 'POST', url: '/__dsh_a2a/superagent/consent',
+      body: { kind: 'issue', proposalId: 'p', decision: 'approve' },
+    }), 401, 'owner-proof')
+  })
+
+  it('refuses a GET whose owner proof fails, with code and next', () => {
+    const h = register({ admit: { rejection: 401 } })
+    expectRefusal(invoke(h, { method: 'GET', url: '/__dsh_a2a/superagent/consent' }), 401, 'owner-proof')
+  })
+
+  it('refuses a POST whose origin check fails, with code and next', () => {
+    const h = register({ admit: { rejection: 403 } })
+    expectRefusal(invoke(h, {
+      method: 'POST', url: '/__dsh_a2a/superagent/consent',
+      body: { kind: 'issue', proposalId: 'p', decision: 'approve' },
+    }), 403, 'owner-proof')
   })
 
   it('carries the gate\'s own refusal code through with a next, and maps unknown to 404', () => {

@@ -35,6 +35,16 @@ export function consentRefusalNext(code: string): string {
       return 'decide this proposal from the logged-in browser owner UI; this actor may not decide it'
     case 'owner-proof':
       return 'retry from a logged-in DSH browser owner session (delegates cannot record structured consent)'
+    // #282 S1 review M1: POST reaches these through browserOwnerProof(..., { deferAudit: true }) and none of them had a
+    // next step, so "every refusal carries one" was true for 8 of the 9 sites before this.
+    case 'owner-delegate':
+      return 'the owner delegate token presented here is unknown, revoked or expired: present a live one, or record this decision from the logged-in browser owner UI'
+    case 'owner-delegate-scope':
+      return 'this owner delegate token is not scoped for the consent route: use a token whose scope includes it, or record the decision from the logged-in browser owner UI'
+    case 'owner-auth-unavailable':
+      return 'restore or upgrade the host DSH browser owner auth service, then retry; no decision was recorded'
+    case 'on-behalf-of':
+      return 'send a valid on-behalf-of header carrying both id and name, or drop it and act as the browser owner, then retry'
     default:
       return 'read the error in this reply, correct it and resend'
   }
@@ -81,7 +91,7 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
       }
 
       const proof = browserOwnerProof(connection, req, { deferAudit: true })
-      if (!proof.ok) { send(proof.status, proof); return }
+      if (!proof.ok) { send(proof.status, { ...proof, next: consentRefusalNext(String(proof.code)) }); return }
       if (proof.delegate !== undefined) {
         send(403, { ok: false, code: 'owner-ui-only', error: 'structured consent decisions require the browser owner UI; delegates cannot confirm', next: consentRefusalNext('owner-ui-only') })
         return
