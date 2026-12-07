@@ -378,6 +378,12 @@ export class MemberExecutor implements Executor {
   private closed = false
   private readonly deliverAgain = new Set<string>()
   /**
+   * #1142: the causal number of the last Input card sent to each Assignment. While the member has not claimed it (its last
+   * claim is causally older), new Inputs stay undelivered and go out as one card when it does, so a member's queue holds at
+   * most one untaken Input card per ticket. Memory only: after a restart the first Input goes out as before.
+   */
+  private readonly inputSentSeq = new Map<string, number>()
+  /**
    * #742: a quiet turn end that settle() set aside because an Input delivery to its Assignment was still in flight. Kept
    * with the exact binding and the member's last claim before that idle, and replayed once the delivery chain finishes
    * only when that claim took the delivered Input in; a later claim, idle, stop or rebinding drops it. In memory only.
@@ -1540,6 +1546,14 @@ export class MemberExecutor implements Executor {
       // A parked Assignment comes back through the launch loop once its member is free.
       if (binding === undefined) { if (this.parked.some(b => b.assignmentId === assignment.id)) this.launch(); return }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true) return
+      // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
+      const lastSent = this.inputSentSeq.get(assignment.id)
+      if (lastSent !== undefined && (this.claimSeq.get(binding.member) ?? 0) < lastSent) {
+        const chain = this.chainSent.get(assignment.id)
+        this.chainSent.delete(assignment.id)
+        this.replayIdle(assignment.id, chain)
+        return
+      }
       this.delivering.add(assignment.id)
       let sent: number | 'failed' | undefined = 'failed'
       try { sent = await this.deliverNow(ticket, assignment, binding) } finally {
@@ -1571,6 +1585,7 @@ export class MemberExecutor implements Executor {
       try { engine.deliveryFailed(ticket.id, assignment.id, `member ${binding.member} did not receive the input`) } catch { /* the ticket ended meanwhile */ }
       return 'failed'
     }
+    if (sentSeq !== undefined) this.inputSentSeq.set(assignment.id, sentSeq)
     this.recordNotes(ticket.id, inputs.filter(input => input.kind === 'note').map(input => input.id))
     try { engine.inputsDelivered(ticket.id, assignment.id, inputs.map(input => input.id)) } catch (error) { this.d.logger.warn('superagent: inputs of %s not recorded delivered: %s', ticket.id, String(error)) }
     // The member's session may take the message in before its delivery is recorded: that claim counts for it.
@@ -1601,7 +1616,7 @@ export class MemberExecutor implements Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     const binding = this.bindings.find(b => b.assignmentId === assignment.id)
     this.waiting = this.waiting.filter(w => w.assignmentId !== assignment.id)
-    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id)
+    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id)
     const parked = this.parked.find(b => b.assignmentId === assignment.id)
     if (parked !== undefined) {
       // It holds no turn and may be on another ticket by now: nothing to stop. A member removed from the team is told.
@@ -1636,6 +1651,12 @@ export class MemberExecutor implements Executor {
     this.dropDeferredIdle(member)
     this.claimSeq.set(member, ++this.causal)
     this.markRead(member)
+    // #1142: the member took the last Input card in; what arrived meanwhile goes out now, as one card.
+    const binding = this.bindingOf(member)
+    if (binding === undefined || binding.card !== undefined || !this.inputSentSeq.has(binding.assignmentId)) return
+    const ticket = this.d.ticket(binding.ticketId)
+    const assignment = ticket?.assignments.find(a => a.id === binding.assignmentId)
+    if (ticket !== undefined && !ticket.ended && assignment?.state === 'running' && ticket.undelivered.length > 0) this.deliver(ticket, assignment)
   }
 
   private markRead(member: string): void {

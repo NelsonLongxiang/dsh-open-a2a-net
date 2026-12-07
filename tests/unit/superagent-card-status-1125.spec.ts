@@ -207,6 +207,8 @@ describe('#1125 member read-only decision card status and stop-hand notices', ()
       expect(h.store.tickets.get(tUnrelated.ticketId)!.inputs.some(i => i.kind === 'note' && i.text.includes(cardA))).toBe(false)
 
       // Deciding replacement card B as "不做" also notifies tA via supersedes lineage!
+      // #1142: the member takes the last Input card in; only then does the next one go out.
+      h.memberClaimed(tA.holder)
       const beforeDecideB = deliveries.length
       expect(h.decide(cardB, 'choose', '不做')).toMatchObject({ ok: true })
       await vi.waitFor(() => {
