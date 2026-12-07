@@ -1263,7 +1263,7 @@ export class SuperagentHost {
    * start fans into nothing), accepted at once with the part's title and scope under the parent's rules: the router's
    * split is the decision. A part may name its member. The parent is held from members from now on.
    */
-  splitParent(parentId: string, asked: string, parts: ReadonlyArray<{ title: string; scope: string; member?: string }>, reason: string): { ok: true; children: string[]; refused: Array<{ part: number; member: string }> } | { ok: false; code: string; error: string } {
+  splitParent(parentId: string, asked: string, parts: ReadonlyArray<{ title: string; scope: string; member?: string; decisionCards?: readonly string[] }>, reason: string): { ok: true; children: string[]; refused: Array<{ part: number; member: string }> } | { ok: false; code: string; error: string } {
     const parent = this.store.tickets.get(parentId)
     const origin = parent === undefined ? undefined : this.store.triggers.get(parent.origin.triggerId)
     if (parent === undefined || origin === undefined || parent.ended) return { ok: false, code: 'ticket', error: 'no open ticket with that id' }
@@ -1284,6 +1284,7 @@ export class SuperagentHost {
         const decision = this.engine.decide(child.id, { kind: 'accept', title: part.title, scope: part.scope, reason, ...(rules.length > 0 ? { rules: [...rules] } : {}) } as never)
         if (decision.ticketId === undefined) return failed(`part ${String(index + 1)} opened no ticket`)
         children.push(decision.ticketId)
+        if (part.decisionCards !== undefined && part.decisionCards.length > 0) this.executor.setDecisionCards(decision.ticketId, part.decisionCards)
         const named = this.named.namedOf(parentId)
         // Ticket eabe1586 (#865 review): a part named to a member the owner took this work off is not recorded as that
         // member's, nor handed to the parent's named seat: like accept, it goes to another member and the result says so. It asks
@@ -2409,6 +2410,39 @@ export class SuperagentHost {
     return out
   }
 
+  /**
+   * #1125 S3: validate structured `decision_cards` passed on accept / attach / split.
+   * Each entry must reference an existing team (`router` or `observer`) decision card in this team's DecisionBook.
+   */
+  validateDecisionCards(raw: unknown): { readonly ok: true; readonly ids: string[] } | { readonly ok: false; readonly code: 'decision_cards'; readonly error: string } {
+    if (raw === undefined) return { ok: true, ids: [] }
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) {
+      return { ok: false, code: 'decision_cards', error: 'decision_cards must be a non-empty array of 1–16 team decision card IDs' }
+    }
+    if (!this.decisions.observerStorageReady) {
+      return { ok: false, code: 'decision_cards', error: 'decision book unavailable; cannot verify decision_cards' }
+    }
+    const ids: string[] = []
+    const seen = new Set<string>()
+    for (const entry of raw) {
+      if (typeof entry !== 'string' || entry.trim() === '') {
+        return { ok: false, code: 'decision_cards', error: 'every entry in decision_cards must be a non-empty card ID string' }
+      }
+      const id = entry.trim()
+      if (seen.has(id)) continue
+      const card = this.decisions.get(id)
+      if (card === undefined) {
+        return { ok: false, code: 'decision_cards', error: `unknown decision card in decision_cards: ${id}` }
+      }
+      if (card.source !== 'router' && card.source !== 'observer') {
+        return { ok: false, code: 'decision_cards', error: `decision_cards accepts only team (router/observer) decision cards, not ${card.source} card ${id}` }
+      }
+      seen.add(id)
+      ids.push(id)
+    }
+    return { ok: true, ids }
+  }
+
   /** #1125: match exact card ID token boundaries so short/unrelated substrings never trigger false notices. */
   private static cardIdMentioned(haystack: string, cardId: string): boolean {
     if (cardId === '' || !haystack.includes(cardId)) return false
@@ -2433,6 +2467,11 @@ export class SuperagentHost {
     }
     const ticketReferencesCard = (ticket: Ticket): boolean => {
       if (relatedIds.has(ticket.id)) return true
+      // #1125 S3: explicit structured decision_cards bindings take precedence over prose scanning, including supersedes ancestors.
+      const boundCards = this.executor.decisionCardsOfTicket(ticket.id)
+      for (const cid of lineageIds) {
+        if (boundCards.includes(cid)) return true
+      }
       const texts: string[] = [ticket.title]
       if (ticket.mandate !== undefined) texts.push(JSON.stringify(ticket.mandate))
       const triggerIds = new Set<string>([ticket.origin.triggerId, ...ticket.origin.triggerIds])
