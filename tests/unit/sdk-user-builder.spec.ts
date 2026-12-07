@@ -118,5 +118,8 @@ describe('createUserClient().builder', () => {
     const url = new URL(String(fetch.mock.calls[2]![0]))
     expect(url.pathname).toBe('/__dsh_a2a/superagent')
     expect(Object.fromEntries(url.searchParams)).toEqual({ teamId: 'ops', only: 'tickets,health', open: '1', summaryMax: '120', summary: '1' })
+    // #1122 评审遗留的存活变异：把 openOnly 的处理改成恒发 open=1 后没有用例失败——这一条钉住「显式 false 必须发 open=0」。
+    await c.team('ops', { openOnly: false })
+    expect(new URL(String(fetch.mock.calls[3]![0])).searchParams.get('open')).toBe('0')
   })
 })

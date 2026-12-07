@@ -189,6 +189,17 @@ describe('#1088 state() trimming', () => {
     expect(h.store.tickets.get(open)!.assignments[1]!.report!.summary).toBe(LONG)
   })
 
+  // #1122 评审遗留的存活变异：把 compactTicket 里的 attention 去掉后没有用例失败。
+  // 纯文本 `a2a-net user state` 的 `[question]` 标记读的就是这个字段（cli/a2a.mjs），紧凑视图必须保留它。
+  it('`summary: true` keeps the attention question a plain `user state` marks `[question]`', () => {
+    const { h, open, edit } = populated()
+    edit(open, { attention: { id: 'att-1', question: '要不要这样做？' } })
+    const row = (h.state({ only: ['tickets'], openOnly: true, summary: true }).tickets as Array<Record<string, any>>)[0]!
+    expect(row.summaryView).toBe(true)
+    expect(row.attention).toEqual({ id: 'att-1', question: '要不要这样做？' })
+    expect((h.store.tickets.get(open) as { attention?: unknown }).attention).toEqual({ id: 'att-1', question: '要不要这样做？' })
+  })
+
   it('threads projection calls decisions.byThread once per thread (no double scan)', () => {
     const { h } = populated()
     const calls = new Map<string, number>()
