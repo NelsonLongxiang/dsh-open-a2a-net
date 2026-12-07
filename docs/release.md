@@ -40,7 +40,7 @@
 - #1183：#1177 只覆盖 `start()`；外发 sender 与 review 路径调 `ensureIdentity()` 不带信号，宿主在首次建身份时被 dispose，`init` 子进程仍会活过 `stop()`。现在 `ensureIdentity` 给每次 `init` 建自己的中止控制器并登记（同时转发调用方的信号），`stop()` 一并中止；两个调用点不用改。不改 `runCli`：`init` 不处理 SIGTERM，收到信号即被终止，不等 `close`。
 - #1187：助理席位提卡后换了 preset，卡的后续事件（`decided`、`dropped`）仍照发，沿用提卡时记下的席位标识（此前整条不发，市场那边这张卡会一直停在待办）。
 - #1138、#1157、#1158、#1141、#1144：见上。
-- #1191 合入后在此补一行。
+- #1191：`superagent` 宿主状态存储在 #1164 之后有两处缺口。`outbox.send`/`withdraw` 走的是 `atomic()` 之外的裸 `save`，而 #1164 把落盘改成「只在有变更的 `atomic()` 结束时」，裸 `save` 从此不落盘，崩溃后外发消息会丢；现在裸 `save` 自己落盘，并在状态文件读不出（`loadError`）时先拒绝，不用空数据覆盖待修复的文件。`tickets.forEach()` 把存储内部引用直接交给回调；按属主裁决 `forEach` 保持零拷贝，另加 `forEachCloned()` 给需要隔离的调用方。[#1191](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1191)（合入提交 `dc2a21b6`，在截点之内）
 
 ### 文档与测试
 
