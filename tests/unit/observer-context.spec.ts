@@ -205,10 +205,10 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
   describe('B4 exact construction (second review 7473438763): an answer of exactly CAP + 1 bytes untruncated', () => {
     const CAP = OBSERVER_CONTEXT_RESPONSE_CAP
     const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8')
-    /** The smallest n whose untruncated answer is exactly CAP + 1 bytes; fails the test if no n lands on it. */
-    const landOn = (shape: (n: number) => unknown, from: number, to: number): number => {
-      for (let n = from; n <= to; n += 1) if (size(shape(n)) === CAP + 1) return n
-      throw new Error('no padding lands on CAP + 1')
+    /** The smallest n whose untruncated answer is exactly `target` bytes; fails the test if no n lands on it. */
+    const landOn = (shape: (n: number) => unknown, from: number, to: number, target = CAP + 1): number => {
+      for (let n = from; n <= to; n += 1) if (size(shape(n)) === target) return n
+      throw new Error('no padding lands on ' + String(target))
     }
     it('turns view: the untruncated answer would be CAP + 1 (CAP if measured with truncated: true); it is cut and marked truncated', () => {
       const text = (n: number) => 'w '.repeat(Math.floor(n / 2)) + 'z'.repeat(n % 2)
@@ -240,6 +240,39 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
       if (!out.ok || out.view !== 'errors') return
       expect(size(out)).toBeLessThanOrEqual(CAP)
       expect(out.truncated).toBe(true)
+      expect(out.errors.at(-1)!.code).toBe('L'.repeat(n))
+    })
+    // The other side of the same boundary: an answer of exactly CAP bytes fits and must not be cut.
+    // Both loops compare with `>`; a `>=` would drop one more row here, and only these two cases notice.
+    // The filler steps one byte at a time (it never ends in a space, and never runs 24 word characters,
+    // so neither the trim nor the <redacted> rule collapses it), which is what lets landOn hit CAP exactly.
+    const fill = (n: number) => '.z'.repeat(Math.floor(n / 2)) + (n % 2 === 1 ? 'z' : '')
+    it('turns view: an answer of exactly CAP bytes is not cut, and no turn is dropped', () => {
+      const log = (n: number) => [...Array.from({ length: 5 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: fill(2000) }, fill(2000))), turn(6, { kind: 'a2a-direct', text: fill(2000) }, fill(n))]
+      const shape = (n: number) => ({ ok: true, session: 'm1', view: 'turns', turns: contextTurns(log(n), 6, AGENT), truncated: false })
+      const n = landOn(shape, 0, 2000, CAP)
+      expect(size(shape(n))).toBe(CAP)
+      const { d } = deps({}, log(n))
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 6 })
+      expect(out.ok && out.view === 'turns').toBe(true)
+      if (!out.ok || out.view !== 'turns') return
+      expect(size(out)).toBe(CAP)
+      expect(out.truncated).toBe(false)
+      expect(out.turns.map(t => t.turnIndex)).toEqual([1, 2, 3, 4, 5, 6])
+    })
+    it('errors view: an answer of exactly CAP bytes is not cut, and no error row is dropped', () => {
+      const calls = Array.from({ length: 320 }, (_, k) => ({ callId: `c${String(k)}`, name: 'tool_name', error: { code: 'E_CODE_VALUE_' + String(k) } }))
+      const log = (n: number) => [turn(1, null, 'ok', [...calls, { callId: 'last', name: 'tool_name', error: { code: 'L'.repeat(n) } }])]
+      const shape = (n: number) => ({ ok: true, session: 'm1', view: 'errors', errors: contextErrors(log(n), 1), truncated: false })
+      const n = landOn(shape, 0, 12000, CAP)
+      expect(size(shape(n))).toBe(CAP)
+      const { d } = deps({}, log(n))
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 1, view: 'errors' })
+      expect(out.ok && out.view === 'errors').toBe(true)
+      if (!out.ok || out.view !== 'errors') return
+      expect(size(out)).toBe(CAP)
+      expect(out.truncated).toBe(false)
+      expect(out.errors.length).toBe(contextErrors(log(n), 1).length)
       expect(out.errors.at(-1)!.code).toBe('L'.repeat(n))
     })
   })
