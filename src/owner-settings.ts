@@ -27,6 +27,69 @@ export interface OwnerSettings {
 export const NETWORK_KEYS = ['peers', 'originClaimUrl', 'originClaimAudiences', 'originClaimByPeer'] as const
 export type NetworkKey = typeof NETWORK_KEYS[number]
 
+/** Validated single-item `network.peers` change for `/__dsh_a2a/owner-settings` (#951 S4). */
+export interface OwnerNetworkPeersOp {
+  readonly action: 'network.peer.add' | 'network.peer.remove'
+  readonly url: string
+  readonly nextPeers: string[]
+}
+
+export type ParseOwnerNetworkPeersResult =
+  | { readonly ok: true; readonly op: OwnerNetworkPeersOp }
+  | { readonly ok: false; readonly status: 400 | 409; readonly code: 'network-peers' | 'peer-exists' | 'peer-missing' | 'peer-in-use'; readonly error: string }
+
+function isHttpPeerUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 200 || value.trim() !== value) return false
+  try {
+    const u = new URL(value)
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.username === '' && u.password === ''
+  } catch { return false }
+}
+
+/**
+ * #951 S4: parse and validate a single-item `network.peers` add/remove request for `/__dsh_a2a/owner-settings`.
+ * Never accepts whole-list replacement, embedded URL credentials, or extra keys under `network`.
+ */
+export function parseOwnerNetworkPeersOp(
+  rawNetwork: unknown,
+  currentPeers: readonly string[],
+  currentOriginClaimByPeer: Readonly<Record<string, unknown>> = {},
+): ParseOwnerNetworkPeersResult {
+  if (rawNetwork === null || typeof rawNetwork !== 'object' || Array.isArray(rawNetwork)) {
+    return { ok: false, status: 400, code: 'network-peers', error: 'network must be an object with only { peers: { add: url } | { remove: url } }' }
+  }
+  const netKeys = Object.keys(rawNetwork)
+  if (netKeys.length !== 1 || netKeys[0] !== 'peers') {
+    return { ok: false, status: 400, code: 'network-peers', error: 'network only accepts the single key peers ({ add: url } or { remove: url })' }
+  }
+  const rawPeers = (rawNetwork as Record<string, unknown>).peers
+  if (rawPeers === null || typeof rawPeers !== 'object' || Array.isArray(rawPeers)) {
+    return { ok: false, status: 400, code: 'network-peers', error: 'network.peers only accepts single-item { add: url } or { remove: url } (whole-list replacement is not allowed)' }
+  }
+  const peerKeys = Object.keys(rawPeers)
+  if (peerKeys.length !== 1 || (peerKeys[0] !== 'add' && peerKeys[0] !== 'remove')) {
+    return { ok: false, status: 400, code: 'network-peers', error: 'network.peers must specify exactly one of add or remove' }
+  }
+  const mode = peerKeys[0]
+  const url = (rawPeers as Record<string, unknown>)[mode]
+  if (!isHttpPeerUrl(url)) {
+    return { ok: false, status: 400, code: 'network-peers', error: 'network.peers url must be a plain http(s) URL (max 200 chars, no embedded credentials)' }
+  }
+  if (mode === 'add') {
+    if (currentPeers.includes(url)) {
+      return { ok: false, status: 409, code: 'peer-exists', error: `peers has ${url} already` }
+    }
+    return { ok: true, op: { action: 'network.peer.add', url, nextPeers: [...currentPeers, url] } }
+  }
+  if (!currentPeers.includes(url)) {
+    return { ok: false, status: 409, code: 'peer-missing', error: `peers has no ${url}` }
+  }
+  if (Object.hasOwn(currentOriginClaimByPeer, url)) {
+    return { ok: false, status: 409, code: 'peer-in-use', error: `originClaimByPeer has an entry for ${url}: remove it first` }
+  }
+  return { ok: true, op: { action: 'network.peer.remove', url, nextPeers: currentPeers.filter(x => x !== url) } }
+}
+
 /** Shared validation for boot config and owner POST; labels are plain text, never handles or authority. */
 export function parseSeatNames(value: unknown): Record<string, string> | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 1024) return undefined
@@ -178,7 +241,8 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
  * @param defaults - the schema defaults (left out of a seed).
  */
 export function writeHomeA2a(home: string, changes: OwnerSettings, effective: Readonly<Record<string, unknown>>, defaults: Readonly<Record<string, unknown>>,
-  fs: { exists(p: string): boolean; read(p: string): string; write(p: string, s: string): void; mkdir(p: string): void }): { ok: true; restartNeeded: boolean; path: string } | { ok: false; code: 'credentials'; error: string; path: string } {
+  fs: { exists(p: string): boolean; read(p: string): string; write(p: string, s: string): void; mkdir(p: string): void },
+  options?: { readonly beforeWrite?: () => boolean }): { ok: true; restartNeeded: boolean; path: string } | { ok: false; code: 'credentials' | 'audit'; error: string; path: string } {
   const path = home.replace(/\/+$/, '') + '/cordis.patch.yml'
   const current = fs.exists(path) ? fs.read(path) : ''
   let seed: Record<string, unknown> = {}
@@ -188,6 +252,9 @@ export function writeHomeA2a(home: string, changes: OwnerSettings, effective: Re
     seed = lower.seed
   }
   const { yaml, restartNeeded } = applyOwnerSettings(current, changes, seed)
+  if (options?.beforeWrite !== undefined && !options.beforeWrite()) {
+    return { ok: false, code: 'audit', path, error: '审计记录写不进去，未执行操作。' }
+  }
   fs.mkdir(home)
   fs.write(path, yaml)
   // #817 R2: every home-layer a2a write this boot, from the owner panel and from blueprints alike, in one overlay.
