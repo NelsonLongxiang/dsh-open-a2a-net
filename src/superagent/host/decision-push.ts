@@ -6,6 +6,13 @@
  * Metadata only — file names, sizes and digests, never their content. Each card carries a revision that only grows;
  * the market keeps the highest and never revives a card after `decided` or `dropped`. Envelope v1 is settled with the
  * market (workbench-market #898, t8-decision-cards-proposal「信封 v1 定稿」).
+ *
+ * #1147: a card raised by a personal-assistant seat goes too, so the market can put it in front of the person the seat is
+ * assigned to. Its envelope carries `card.seat_id` (the host's stable seat id, `seat-<8 hex>`, the id the market already
+ * keys seats by) and `proposer_kind: 'assistant'`. The field is optional and only on those cards: the router's and the
+ * observer's envelopes are byte for byte what they were, and a market that ignores an unknown key reads them as before.
+ * A market that does not yet know `assistant` refuses such a card as it would any value it does not know (a final
+ * refusal, shown as a health problem); it needs the market's own change to take them.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/decision-push
  */
 
@@ -21,8 +28,13 @@ const SHA256 = /^[0-9a-f]{64}$/
 export const PUSH_TICK_MS = 10_000, PUSH_PENDING_MAX = 200
 export type PushEvent = 'created' | 'decided' | 'dropped'
 
-/** Which cards go: the router's and the observer's own. A member's question on a ticket does not. */
+/** Which cards go by their source: the router's and the observer's own. A member's question on a ticket does not. */
 export const pushedSource = (source: StoredCard['source']): boolean => source === 'router' || source === 'observer'
+
+/** The seat id shape the host mints (`seat-<8 hex>`, named-dispatch N2); anything else is not sent as a seat. */
+export const PUSH_SEAT_ID = /^seat-[0-9a-f]{8}$/
+/** Who raised the card, as the market reads it: the router, the observer, or a personal-assistant seat (#1147). */
+export type PushProposer = 'router' | 'observer' | 'assistant'
 
 /** The path the market links to for deciding: the workbench, team tab, decisions view, this card. */
 export const decideAt = (cardId: string): string => `/__dsh_a2a_nexus/?tab=team&view=decisions&card=${encodeURIComponent(cardId)}`
@@ -48,8 +60,9 @@ export const marketClean = (text: string): string => text.replace(/[\u0000-\u000
  * One envelope's text, or why the card cannot go (then it is a health problem, never sent half-formed). A reason or a
  * file name over the market's limit is cut and sent; anything else the market would refuse stops the card here.
  */
-export function decisionCardText(event: PushEvent, rev: number, team: string, card: StoredCard): { ok: true; text: string } | { ok: false; why: string } {
+export function decisionCardText(event: PushEvent, rev: number, team: string, card: StoredCard, assistantSeatId?: string): { ok: true; text: string } | { ok: false; why: string } {
   if (!PUSH_ID.test(card.id)) return { ok: false, why: 'card id outside the market\'s id rule' }
+  if (assistantSeatId !== undefined && !PUSH_SEAT_ID.test(assistantSeatId)) return { ok: false, why: 'the proposing seat has no valid seat id' }
   // #923: a card's options may be longer than the market's v1 limit; they go cut to it, and the recommendation and the
   // decision are mapped by position, so the cut texts still match.
   const raw = card.options ?? []
@@ -74,8 +87,8 @@ export function decisionCardText(event: PushEvent, rev: number, team: string, ca
   const body = {
     event, rev, decide_at: link,
     card: {
-      id: card.id, team, proposer_kind: card.source as 'router' | 'observer', level, question: card.question, options,
-      recommended, ...(card.reason !== undefined ? { reason: cut(card.reason, PUSH_REASON_MAX) } : {}),
+      id: card.id, team, proposer_kind: (assistantSeatId !== undefined ? 'assistant' : card.source) as PushProposer, level, question: card.question, options,
+      recommended, ...(assistantSeatId !== undefined ? { seat_id: assistantSeatId } : {}), ...(card.reason !== undefined ? { reason: cut(card.reason, PUSH_REASON_MAX) } : {}),
       files: files.map(f => ({ name: cut(f.name, PUSH_FILE_NAME_MAX), size: f.size, sha256: f.sha256 })), created_at: card.at,
       // A decision in words only (no option chosen) is null: the market takes null or one of the options, never ''.
       ...(event === 'decided' && card.decided !== undefined ? { decided_at: card.decided.at, decided_option: (typeof card.decided.option === 'number' && Number.isInteger(card.decided.option) ? options[card.decided.option] : options[raw.indexOf(decidedOption(card.decided.text, raw))]) ?? null } : {}),
@@ -125,6 +138,8 @@ export interface DecisionPushDeps {
   readonly declares: (ref: string, capability: string) => boolean
   readonly send: (ref: string, text: string, taskId: string) => Promise<void>
   readonly hostFingerprint: () => string | undefined
+  /** #1147: the seat id of the personal-assistant seat `by` names, or undefined when `by` is not one (every non-session `by` is not). */
+  readonly assistantSeatId?: (by: string) => string | undefined
   /** Whether the host still holds the card (a refusal about a card the host no longer has is no longer a problem). */
   readonly holds: (cardId: string) => boolean
   readonly load: () => unknown
@@ -151,17 +166,23 @@ export class DecisionPush {
     }
     return this.kept
   }
+  /** The seat id of an assistant seat that raised a card; a lookup that throws is no seat (the card then stays unpushed). */
+  private assistantSeat(by: string): string | undefined {
+    try { return this.d.assistantSeatId?.(by) } catch { return undefined }
+  }
   private persist(): void { try { this.d.save(this.state()) } catch (error) { this.d.logger.warn('superagent: decision push state not saved: %s', String(error)) } }
   private refuse(cardId: string, event: PushEvent, why: string): void {
     this.state().refused[cardId] = { event, why, at: new Date(this.d.nowMs()).toISOString() }
   }
 
   /**
-   * A card was raised, decided or dropped: queue its event (router and observer cards only, and only while the push is
-   * on). The revision is never below the clock in milliseconds, so a lost or broken state file never sends it backwards.
+   * A card was raised, decided or dropped: queue its event (the router's, the observer's and a personal-assistant seat's
+   * cards, and only while the push is on). The revision is never below the clock in milliseconds, so a lost or broken state file never sends it backwards.
    */
   noted(event: PushEvent, card: StoredCard): void {
-    if (!pushedSource(card.source) || !this.d.on()) return
+    if (!this.d.on()) return
+    const seatId = pushedSource(card.source) ? undefined : this.assistantSeat(card.by)
+    if (!pushedSource(card.source) && seatId === undefined) return
     // #888 D4: a card with inputs is answered on this host only in phase one; skipped, not refused (no false health problem).
     if (needsInput(card)) { this.d.logger.info?.('superagent: decision card %s not pushed: it has options that need input', card.id); return }
     const team = this.d.team()
@@ -169,7 +190,7 @@ export class DecisionPush {
     const kept = this.state()
     const rev = Math.max((kept.revs[card.id] ?? 0) + 1, Math.floor(this.d.nowMs()))
     kept.revs[card.id] = rev
-    const built = decisionCardText(event, rev, team.address, card)
+    const built = decisionCardText(event, rev, team.address, card, seatId)
     if (!built.ok) {
       this.d.logger.warn('superagent: decision card %s not pushed: %s', card.id, built.why)
       this.refuse(card.id, event, built.why)

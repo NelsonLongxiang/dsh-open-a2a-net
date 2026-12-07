@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { DECISION_CARD_HEADER, PUSH_TICK_MS, marketClean, decideAt, decidedOption, decisionCardText, finalRefusal, pushedSource } from '../../src/superagent/host/decision-push.ts'
+import { DECISION_CARD_HEADER, PUSH_SEAT_ID, PUSH_TICK_MS, marketClean, decideAt, decidedOption, decisionCardText, finalRefusal, pushedSource } from '../../src/superagent/host/decision-push.ts'
 import { touchesRules } from '../../src/superagent/host/owner-proof.ts'
 import { problemText } from '../../src/superagent/host/health-reminders.ts'
 import { formatFileRef } from '../../src/blob-store.ts'
@@ -127,16 +127,48 @@ describe('T8: the envelope', () => {
   })
 })
 
+describe('#1147: an assistant seat\'s card in the envelope', () => {
+  const SEAT = 'seat-0123abcd'
+  const bodyCard = (out: ReturnType<typeof decisionCardText>) => { expect(out.ok, JSON.stringify(out)).toBe(true); return bodyOf((out as { text: string }).text).card as Record<string, unknown> }
+
+  it('carries the proposing seat\'s fixed id and proposer_kind assistant', () => {
+    expect(bodyCard(decisionCardText('created', 1, 'dsh/canvas/ops', card({ source: 'outbound', by: 'session-pa' }) as never, SEAT))).toMatchObject({ id: 'd-1', proposer_kind: 'assistant', seat_id: SEAT, team: 'dsh/canvas/ops' })
+    // a decided event keeps naming the same seat
+    expect(bodyCard(decisionCardText('decided', 2, 'dsh/canvas/ops', card({ source: 'outbound', by: 'session-pa', decided: { at: '2026-11-20T01:00:00Z', text: '决定：乙', option: 1 } }) as never, SEAT))).toMatchObject({ proposer_kind: 'assistant', seat_id: SEAT, decided_option: '乙' })
+  })
+
+  it('the router\'s and the observer\'s envelopes are unchanged: no seat field, the same keys, their own kind', () => {
+    for (const source of ['router', 'observer']) {
+      const body = bodyCard(decisionCardText('created', 1, 'dsh/canvas/ops', card({ source }) as never))
+      expect(body.proposer_kind).toBe(source)
+      expect(Object.keys(body)).toEqual(['id', 'team', 'proposer_kind', 'level', 'question', 'options', 'recommended', 'reason', 'files', 'created_at'])
+    }
+  })
+
+  it('a seat id outside the host\'s shape stops the card here, never half-formed to the market', () => {
+    for (const bad of ['', 'seat-xyz', 'seat-0123ABCD', 'seat-0123abcdef', 'session-pa', ' seat-0123abcd']) {
+      expect(decisionCardText('created', 1, 'dsh/canvas/ops', card({ source: 'outbound' }) as never, bad), JSON.stringify(bad)).toMatchObject({ ok: false, why: expect.stringContaining('seat id') })
+    }
+    expect(PUSH_SEAT_ID.test(SEAT)).toBe(true)
+  })
+
+  it('the seat field is small: it does not move a card over the market\'s body limit that fitted without it', () => {
+    const a = decisionCardText('created', 1, 'dsh/canvas/ops', card({ source: 'outbound' }) as never, SEAT) as { text: string }
+    const b = decisionCardText('created', 1, 'dsh/canvas/ops', card({ source: 'outbound' }) as never) as { text: string }
+    expect(Buffer.byteLength(a.text) - Buffer.byteLength(b.text)).toBeLessThan(80)
+  })
+})
+
 describe('T8: on the host', () => {
   const T0 = Date.parse('2026-11-20T08:00:00Z')
-  async function team(o: { home?: string; send?: (ref: string, text: string) => void; push?: boolean; clock?: { ms: number }; intervals?: Array<{ ms: number; disposed: boolean }> } = {}) {
+  async function team(o: { home?: string; send?: (ref: string, text: string) => void; push?: boolean; assistant?: boolean; clock?: { ms: number }; intervals?: Array<{ ms: number; disposed: boolean }> } = {}) {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const home = o.home ?? mkdtempSync(join(tmpdir(), 'sa-push-'))
     const clock = o.clock ?? { ms: T0 }
     const sent: Array<[string, string]> = []
-    const presets: Record<string, string> = { 'session-r': 'superagent-router', 'session-m': 'superagent-member', 'session-o': 'superagent-observer' }
+    const presets: Record<string, string> = { 'session-r': 'superagent-router', 'session-m': 'superagent-member', 'session-o': 'superagent-observer', ...(o.assistant === true ? { 'session-pa': 'personal-assistant' } : {}) }
     const h = new SuperagentHost({
-      canvasTeam: (name: string) => name === 'ops' ? { local: ['session-r', 'session-m', 'session-o'], remote: [{ ref: 'market/abcdef0123456789@deadbeef', slots: 1 }, { ref: 'plain/0123456789abcdef@cafebabe', slots: 1 }] } : undefined, home, logger: { info: () => {}, warn: () => {} },
+      canvasTeam: (name: string) => name === 'ops' ? { local: ['session-r', 'session-m', 'session-o', ...(o.assistant === true ? ['session-pa'] : [])], remote: [{ ref: 'market/abcdef0123456789@deadbeef', slots: 1 }, { ref: 'plain/0123456789abcdef@cafebabe', slots: 1 }] } : undefined, home, logger: { info: () => {}, warn: () => {} },
       deliverToSession: () => true, memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: (id: string) => presets[id], sessionLoaded: () => true, bootSettled: () => true,
       interval: (_fn: () => void, ms: number) => { const t = { ms, disposed: false }; o.intervals?.push(t); return () => { t.disposed = true } },
       now: () => new Date(clock.ms).toISOString(),
@@ -144,7 +176,7 @@ describe('T8: on the host', () => {
       rosterSend: async (ref: string, text: string) => { o.send?.(ref, text); sent.push([ref, text]) },
     } as never)
     expect(h.saveSettings({ canvas: 'ops', router: 'session-r', ...(o.push !== false ? { decisionPush: true } : {}) }, () => true, id => presets[id])).toMatchObject({ ok: true })
-    const bodies = () => sent.map(([, t]) => bodyOf(t) as { event: string; rev: number; card: { id: string; team: string; proposer_kind: string; decided_option?: string | null } })
+    const bodies = () => sent.map(([, t]) => bodyOf(t) as { event: string; rev: number; card: { id: string; team: string; proposer_kind: string; seat_id?: string; decided_option?: string | null } })
     const refusedProblems = () => h.health().filter(p => p.code === 'decision-push-refused')
     return { h, sent, bodies, home, clock, refusedProblems }
   }
@@ -355,5 +387,67 @@ describe('T8: on the host', () => {
     for (const leak of ['决定：', '说明：', 'NOTE-TEXT', '[A2A file]', 'from=', 'host.invalid', 'owner-only', 'e'.repeat(64)]) expect(decided, leak).not.toContain(leak)
     expect(bodyOf(decided).card).toMatchObject({ decided_option: '乙', files: [] })
     await m.h.stop()
+  })
+
+  describe('#1147: a personal-assistant seat\'s card', () => {
+    type Book = { propose: (i: unknown) => { ok: boolean; id: string }; get: (id: string) => unknown }
+    const raise = (m: Awaited<ReturnType<typeof team>>, source: string, by: string, question: string) => {
+      const out = (m.h as unknown as { decisions: Book }).decisions.propose({ source, by, question, at: '2026-11-20T08:00:00Z', spec })
+      expect(out.ok, JSON.stringify(out)).toBe(true)
+      return out.id
+    }
+    const seatOf = (m: Awaited<ReturnType<typeof team>>, id: string) => (m.h as unknown as { named: { seatIdOf: (id: string) => string | undefined } }).named.seatIdOf(id)
+
+    it('goes with the seat\'s stable id; a plain member\'s card and the host\'s own cards still do not; the router\'s and the observer\'s carry no seat', async () => {
+      const m = await team({ assistant: true })
+      const mine = raise(m, 'outbound', 'session-pa', '助理要你拍板')
+      raise(m, 'outbound', 'session-m', '普通成员的卡')
+      raise(m, 'health', 'health', '宿主自己的卡')
+      m.h.proposeDecision('observer', 'session-o', '观察者的问题', spec, '理由')
+      m.h.proposeDecision('router', 'session-r', '总工的问题', spec, '理由')
+      await m.h.decisionPush.tick()
+      expect(m.bodies().map(b => [b.card.proposer_kind, b.card.seat_id !== undefined])).toEqual([['assistant', true], ['observer', false], ['router', false]])
+      const seat = seatOf(m, 'session-pa')
+      expect(seat).toMatch(PUSH_SEAT_ID)
+      expect(m.bodies()[0]!.card).toMatchObject({ id: mine, seat_id: seat, team: 'dsh/canvas/ops' })
+      await m.h.stop()
+    })
+
+    it('its decided and dropped events keep the same seat id and a growing revision, and the id outlives a restart', async () => {
+      const m = await team({ assistant: true })
+      const first = raise(m, 'outbound', 'session-pa', '第一张')
+      const second = raise(m, 'outbound', 'session-pa', '第二张')
+      await m.h.decisionPush.tick()
+      const seat = seatOf(m, 'session-pa')!
+      expect(m.bodies().map(b => b.card.seat_id)).toEqual([seat, seat])
+      const created = m.bodies()[0]!.rev
+      expect(m.h.decide(first, 'choose', '乙')).toMatchObject({ ok: true })
+      ;(m.h as unknown as { decisions: { withdraw: (id: string) => void } }).decisions.withdraw(second)
+      await m.h.decisionPush.tick()
+      expect(m.bodies().slice(2).map(b => [b.event, b.card.id, b.card.proposer_kind, b.card.seat_id])).toEqual([['decided', first, 'assistant', seat], ['dropped', second, 'assistant', seat]])
+      expect(m.bodies()[2]!.rev).toBeGreaterThan(created)
+      await m.h.stop()
+      const again = await team({ assistant: true, home: m.home, clock: m.clock })
+      expect(seatOf(again, 'session-pa')).toBe(seat)
+      await again.h.stop()
+    })
+
+    it('with no assistant seat on the team, a card whose by is a session the host does not know as one is not pushed', async () => {
+      const m = await team()
+      raise(m, 'outbound', 'session-pa', '不是助理席位')
+      raise(m, 'outbound', 'session-m', '普通成员')
+      await m.h.decisionPush.tick()
+      expect(m.sent).toEqual([])
+      await m.h.stop()
+    })
+
+    it('stays off with the push: nothing queued, kept or sent for an assistant card either', async () => {
+      const m = await team({ assistant: true, push: false })
+      raise(m, 'outbound', 'session-pa', '推送没开')
+      await m.h.decisionPush.tick()
+      expect(m.sent).toEqual([])
+      expect(m.h.decisionPush.pending()).toEqual([])
+      await m.h.stop()
+    })
   })
 })
