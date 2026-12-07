@@ -46,7 +46,9 @@ describe('#990 outbox, decisions and triggers follow their tickets', () => {
     const plan = planStateRetention(base({ tickets: [ticket('gone', 9), ticket('kept')], outbox: [
       message('p', 'pending', 9, 'gone'), message('g', 'sent', 9, 'gone'), message('k', 'sent', 9, 'kept'), message('n-old', 'dropped', 9), message('n-new', 'sent', 1),
     ] }), KEEP)
-    expect(plan.outbox).toEqual(['g', 'n-old'])
+    // B5: the pending row \`p\` names \`gone\`, so that ticket stays, and with it its sent row \`g\`.
+    expect(plan.tickets).toEqual([])
+    expect(plan.outbox).toEqual(['n-old'])
   })
   it('decisions: a gone ticket\'s go; one of no ticket goes once old unless its thread is busy or one of its triggers waits', () => {
     const plan = planStateRetention(base({
@@ -116,6 +118,28 @@ describe('#1136 review fixes (FAIL 7471749832)', () => {
     expect(plan.tickets).toEqual(['gone'])
     expect(plan.decisions).toEqual(['d-old'])
   })
+  it('B5: a pending workbench reply keeps the ticket and trigger it is delivered through, and the ticket\'s origin trigger', () => {
+    const reply: StoredMessage = { message: { id: 'reply-1', channel: { source: 'workbench', address: { trigger: 'tr-addr' } } as never, text: 't', kind: 'reply', ticketId: 'gone' }, status: 'pending', queuedAt: ago(9) }
+    const plan = planStateRetention(base({
+      tickets: [ticket('gone', 9, { origin: { triggerId: 'tr-origin' } })],
+      triggers: [trigger('tr-origin', 9), trigger('tr-addr', 9), trigger('tr-free', 9)],
+      outbox: [reply],
+    }), KEEP)
+    expect(plan.tickets).toEqual([])
+    expect(plan.triggers).toEqual(['tr-free'])
+    expect(plan.outbox).toEqual([])
+  })
+  it('B5: once the reply is sent and old, the next plan collects all three', () => {
+    const sent: StoredMessage = { message: { id: 'reply-1', channel: { source: 'workbench', address: { trigger: 'tr-addr' } } as never, text: 't', kind: 'reply', ticketId: 'gone' }, status: 'sent', queuedAt: ago(9), sentAt: ago(8) }
+    const plan = planStateRetention(base({
+      tickets: [ticket('gone', 9, { origin: { triggerId: 'tr-origin' } })],
+      triggers: [trigger('tr-origin', 9), trigger('tr-addr', 9)],
+      outbox: [sent],
+    }), KEEP)
+    expect(plan.tickets).toEqual(['gone'])
+    expect(plan.triggers.sort()).toEqual(['tr-addr', 'tr-origin'])
+    expect(plan.outbox).toEqual(['reply-1'])
+  })
   it('N1: a disposition that reached a kept ticket through handbacks or context keeps its trigger', () => {
     const plan = planStateRetention(base({
       tickets: [ticket('kept')],
@@ -147,7 +171,7 @@ describe('#990 JsonRepositories.prune', () => {
     store.triggers.save(trigger('t-old', 9)); store.triggers.saveDisposition('t-old', disp(['gone']))
     store.triggers.save(trigger('t-new', 1))
     store.decisions.save(decision('d1', 9, 'k', ['t-old'], 'gone'))
-    store.messages.save(message('m1', 'sent', 9, 'gone')); store.messages.save(message('m2', 'pending', 9, 'gone'))
+    store.messages.save(message('m1', 'sent', 9, 'gone')); store.messages.save(message('m2', 'pending', 9, 'kept'))
     store.threads.save(thread('k'))
   })
   it('removes exactly the plan in one write, and the file shrinks and reloads', () => {

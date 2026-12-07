@@ -12,7 +12,8 @@
  * Kept, whatever its age (fail closed — a row is dropped only when it is provably dead):
  *  - every open ticket, every ticket that ended at or after the horizon, any ended ticket that still has undelivered inputs,
  *    a pending or running assignment or an open question, and any ended ticket whose id a kept ticket names;
- *  - every pending outbox row, and every row of a kept ticket;
+ *  - every pending outbox row, every row of a kept ticket, and the ticket and trigger a pending row names (it is delivered
+ *    through them);
  *  - every decision of a kept ticket, and any decision on a thread with triggers waiting or an eval running;
  * Rows whose ticket or decision is already gone (an earlier run, a hand prune) are judged by the same age rule, so repeated
  * runs keep the document bounded.
@@ -65,7 +66,12 @@ export function planStateRetention(input: RetentionInput, options: { readonly no
   // question is live work the engine wakes again; it is never a candidate.
   const idle = (t: Ticket): boolean => t.undelivered.length === 0 && t.attention === undefined && !['pending', 'running'].includes(latestAssignment(t)?.state ?? '')
   const candidates = new Set(input.tickets.filter(t => t.ended !== undefined && older(t.ended.at, horizon) && idle(t)).map(t => t.id))
-  let keptText = input.tickets.filter(t => !candidates.has(t.id)).map(t => JSON.stringify(t)).join('\n')
+  // B5 (#1136 second review): a pending outbox row is delivered later through its ticket and its trigger (a workbench reply
+  // finds its proposer by `channel.address.trigger`, then by `ticket.origin.triggerId`; without them the host marks the row
+  // sent and the reply is lost). So everything a pending row names, on any channel, counts as kept, and naming stays
+  // transitive from there.
+  const pendingText = input.outbox.filter(row => row.status === 'pending').map(row => JSON.stringify(row)).join('\n')
+  let keptText = [pendingText, ...input.tickets.filter(t => !candidates.has(t.id)).map(t => JSON.stringify(t))].join('\n')
   // Naming is transitive: a candidate named by a kept ticket stays, and then what it names stays too.
   for (let changed = true; changed;) {
     changed = false
