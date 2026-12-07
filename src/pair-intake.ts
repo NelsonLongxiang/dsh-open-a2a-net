@@ -1,9 +1,9 @@
 /**
- * #838 Slice 2a, second piece: the two pieces of state a host keeps while a pairing is only proposed — the one-time invite it
- * hands out for first contact, and the bounded list of proposals waiting for its owner.
+ * #838 Slice 2a, second piece: the state a host keeps while a pairing is only proposed — the one-time invite it hands out
+ * for first contact, the bounded list of proposals waiting for its owner, and the rate at which it takes requests in.
  *
  * State machines only: everything is in memory under an injected clock. No file, no request, no route, no configuration, and
- * nothing here is a pairing record (#952 P1). Nothing calls this module yet.
+ * nothing here is a pairing record (that is paired-peers.ts). Nothing calls this module yet.
  *
  * It does NOT establish trust. An invite says which key the other side must find on the card it fetches; spending one shows
  * that the presenter holds the code, not who the presenter is. A pending proposal is whatever a caller sent, within bounds.
@@ -21,6 +21,10 @@ export const INVITE_ADDRESSES_MAX = 8
 export const PENDING_TTL_MS = 24 * 60 * 60_000
 export const PENDING_MAX = 20
 export const PENDING_PER_SOURCE_MAX = 3
+/** Request intake rate: the design asks for a limit and names no figure, so these are this module's choice. */
+export const PAIR_RATE_WINDOW_MS = 60_000
+export const PAIR_RATE_PER_SOURCE = 5
+export const PAIR_RATE_TOTAL = 30
 
 /** What the issuing host hands out, out of band. It carries no key and no credential. */
 export interface PairInvite {
@@ -161,5 +165,33 @@ export class PendingPairs<T> {
     const found = this.list().find(entry => entry.pairId === pairId)
     if (found !== undefined) this.entries = this.entries.filter(entry => entry !== found)
     return found
+  }
+}
+
+export type PairRateRefusal = 'source-rate' | 'total-rate'
+
+/**
+ * How often pairing requests are taken in, over a sliding minute. It is the first gate: a route asks it before it reads a
+ * proposal or fetches anything. Only admitted requests are counted, so at most {@link PAIR_RATE_TOTAL} entries are ever
+ * held, whatever the number of sources. A restart forgets the counts.
+ */
+export class PairRateLimit {
+  private hits: Array<{ readonly source: string; readonly at: number }> = []
+
+  /** @param now this host's clock, epoch milliseconds */
+  constructor(private readonly now: () => number) {}
+
+  /**
+   * Count one request, or say why it is turned away.
+   * @param source the observed address of the sender
+   * @returns undefined when admitted
+   */
+  admit(source: string): PairRateRefusal | undefined {
+    const now = this.now()
+    this.hits = this.hits.filter(hit => hit.at > now - PAIR_RATE_WINDOW_MS)
+    if (this.hits.filter(hit => hit.source === source).length >= PAIR_RATE_PER_SOURCE) return 'source-rate'
+    if (this.hits.length >= PAIR_RATE_TOTAL) return 'total-rate'
+    this.hits.push({ source, at: now })
+    return undefined
   }
 }
