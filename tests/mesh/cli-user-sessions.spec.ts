@@ -154,6 +154,101 @@ describe('#929 / #965 user ticket priority', () => {
   })
 })
 
+describe('#965 user ticket release-slot', () => {
+  const id = 'ticket-965'
+  const sha = (c: string): string => c.repeat(40)
+  const args = [id, '--team', 'ops team', '--operation-id', 'op-1', '--assignment', 'as-1', '--run', 'run-1', '--pr', 'owner/repo#7', '--head', sha('a'), '--base', sha('b'), '--tree', sha('c'), '--verdict', 'PASS', '--cleanup', '--reason', 'delivered']
+  const body = { action: 'release-slot', teamId: 'ops team', operation_id: 'op-1', reason: 'delivered', ticket_id: id, assignment_id: 'as-1', run: 'run-1', evidence: { pr: 'owner/repo#7', head: sha('a'), base: sha('b'), tree: sha('c'), verdict: 'PASS', cleanup: true } }
+  const confirmed = { ok: true, ticket_id: id, released: true, record: { operationId: 'op-1' } }
+  it('sends the host payload with owner delegate + control key and prints the confirmed result', async () => {
+    answer.body = confirmed
+    const r = await run('user', 'ticket', 'release-slot', ...args)
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/superagent' })
+    expect(JSON.parse(seen[0]!.body)).toEqual(body)
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(seen[0]!.headers['x-api-key']).toBe('fixture-control-key')
+    expect(r.out).toContain('slot released')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('passes --approval, returns the host record as JSON and marks an idempotent replay', async () => {
+    answer.body = { ...confirmed, released: false, idempotent: true }
+    const json = await run('user', 'ticket', 'release-slot', ...args, '--approval', 'card-9', '--json')
+    expect(json.code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ ...body, approval: 'card-9' })
+    expect(JSON.parse(json.out)).toEqual(answer.body)
+    expect((await run('user', 'ticket', 'release-slot', ...args)).out).toContain('already recorded')
+  })
+  it.each(['--team', '--operation-id', '--assignment', '--run', '--pr', '--head', '--base', '--tree', '--verdict', '--reason'])('without %s it is a usage error before any request', async name => {
+    const at = args.indexOf(name)
+    const r = await run('user', 'ticket', 'release-slot', ...args.slice(0, at), ...args.slice(at + 2))
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it('requires the explicit --cleanup statement', async () => {
+    const r = await run('user', 'ticket', 'release-slot', ...args.filter(a => a !== '--cleanup'))
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it('preserves host refusals and rejects a reply for another operation', async () => {
+    answer = { status: 200, body: { ok: false, code: 'stale-run', error: 'stale' } }
+    const refused = await run('user', 'ticket', 'release-slot', ...args, '--json')
+    expect(refused.code).toBe(1)
+    expect(JSON.parse(refused.out)).toMatchObject(answer.body as object)
+    for (const other of [{ ...confirmed, record: { operationId: 'op-2' } }, { ...confirmed, ticket_id: 'other' }]) {
+      answer = { status: 200, body: other }
+      const r = await run('user', 'ticket', 'release-slot', ...args, '--json')
+      expect(r.code).toBe(1)
+      expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: 'release-slot-unconfirmed' })
+    }
+  })
+})
+
+describe('#965 user ticket supersede', () => {
+  const id = 'ticket-old'
+  const args = [id, '--team', 'ops', '--replacement', 'ticket-new', '--operation-id', 'op-2', '--run', 'run-9', '--shared-ref', 'owner/repo#7', '--reason', 'replaced']
+  const body = { action: 'supersede', teamId: 'ops', operation_id: 'op-2', reason: 'replaced', old_ticket_id: id, old_run: 'run-9', new_ticket_id: 'ticket-new', shared_ref: 'owner/repo#7' }
+  const confirmed = { ok: true, committed: true, reconciled: true, old_ticket_id: id, new_ticket_id: 'ticket-new', record: { operationId: 'op-2' } }
+  it('sends the host payload with owner delegate + control key and prints the confirmed result', async () => {
+    answer.body = confirmed
+    const r = await run('user', 'ticket', 'supersede', ...args)
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(JSON.parse(seen[0]!.body)).toEqual(body)
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(r.out).toContain('superseded by ticket-new')
+    expect(r.out).not.toContain('alignment pending')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('passes --member, --level and --approval, and says when alignment is still pending', async () => {
+    answer.body = { ...confirmed, reconciled: false, retry_reconcile: true }
+    const r = await run('user', 'ticket', 'supersede', ...args, '--member', 'seat-2', '--level', 'priority', '--approval', 'card-3')
+    expect(r.code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ ...body, member: 'seat-2', priority: 'priority', approval: 'card-3' })
+    expect(r.out).toContain('alignment pending')
+  })
+  it.each(['--team', '--replacement', '--operation-id', '--run', '--shared-ref', '--reason'])('without %s it is a usage error before any request', async name => {
+    const at = args.indexOf(name)
+    const r = await run('user', 'ticket', 'supersede', ...args.slice(0, at), ...args.slice(at + 2))
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it.each([[['--level', 'urgent']], [['--member', ' ']], [['extra']]])('%j is a usage error before any request', async extra => {
+    const r = await run('user', 'ticket', 'supersede', ...args, ...extra)
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+  it('does not accept a reply that does not confirm this commit', async () => {
+    for (const other of [{ ...confirmed, committed: false }, { ...confirmed, new_ticket_id: 'other' }, { ...confirmed, old_ticket_id: 'other' }, { ok: true }]) {
+      answer = { status: 200, body: other }
+      const r = await run('user', 'ticket', 'supersede', ...args, '--json')
+      expect(r.code).toBe(1)
+      expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: 'supersede-unconfirmed' })
+    }
+  })
+})
+
 describe('user sessions', () => {
   it('lists with the team filter, sends the delegate and the key, and prints one line per session', async () => {
     answer.body = { ok: true, count: 2, truncated: false, sessions: [{ id: 'session-0123456789abcdef', name: '席位一', joined: true, live: true, archived: false, role: 'member', status: 'idle', queued: 2 }, { id: 'session-aaaaaaaaaaaaaaaa', name: 'x', joined: false, live: false, archived: true, role: null }] }
@@ -223,6 +318,8 @@ describe('user session prompt', () => {
     expect(r.out + r.err).toContain('user session state <id>')
     expect(r.out + r.err).toContain('user ticket priority --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket stop --team ID <ticket id> --reason TEXT')
+    expect(r.out + r.err).toContain('user ticket release-slot --team ID <ticket id>')
+    expect(r.out + r.err).toContain('user ticket supersede --team ID <old ticket id>')
   })
 })
 
