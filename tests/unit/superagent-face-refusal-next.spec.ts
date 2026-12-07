@@ -194,6 +194,21 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(superagentRefusal(200, null)).toBeNull()
   })
 
+  /**
+   * Codes the face emits through a `case 'x':` arm of `superagentFaceRefusalNext` rather than a `code: 'x'`
+   * literal. Those arms are the face's statement "this code is sent from here", so they are a second, independent
+   * source of the emitted set — the one the previous audit could not see.
+   *
+   * Contract at the head of this file: "the tests below fail on a sent code that sits in both or in neither".
+   * Read only through `case` arms, that half was vacuous: dropping a case-only code (`op`) from CODES and leaving
+   * it out of the fallback left the suite green. This is that half made real.
+   */
+  const caseArms = (): Set<string> => {
+    const names = new Set<string>()
+    for (const m of FACE_SOURCE.matchAll(/\bcase '([a-z][a-z-]+)':/g)) names.add(m[1])
+    return names
+  }
+
   it('every code: literal in the face source is in CODES, so none can fall to the fallback', () => {
     // #282 review round 2, must-fix 1: the first audit compared only the derivation function. It must also
     // cover the codes the face sends as literals, which is where the round-2 miss hid.
@@ -201,6 +216,34 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     const listed = new Set(CODES.map(([code]) => code))
     expect(literals.size).toBeGreaterThan(20)
     expect([...literals].filter((code) => !listed.has(code))).toEqual([])
+  })
+
+  it('every case arm of the next-step switch names a code that lives in CODES or the fallback list', () => {
+    // The other half of the same contract. An arm is only meaningful for a code the face can send, so an arm
+    // naming a code present in neither table is exactly the "in neither" case the contract promises is red.
+    // Before this test, 17 of the 52 reachable codes were reachable only through an arm and so were unguarded.
+    const arms = caseArms()
+    const inCodes = new Set(CODES.map(([code]) => code))
+    const inFallback = new Set(PASSTHROUGH_FALLBACK)
+    expect(arms.size).toBeGreaterThan(40)
+    const inNeither = [...arms].filter((code) => !inCodes.has(code) && !inFallback.has(code))
+    expect(inNeither).toEqual([])
+  })
+
+  it('the codes the face can emit through either route are all classified, and none is classified twice', () => {
+    // Union of both emission routes: a `code: 'x'` literal, or a `case 'x':` arm. Asserted against both lists.
+    // This is the whole-face form of the contract, so the check survives a future code being added through either
+    // route: it must land in CODES or in the fallback list, and in only one of them.
+    const emitted = new Set<string>()
+    for (const m of FACE_SOURCE.matchAll(/\bcode: *'([a-z][a-z-]+)'/g)) emitted.add(m[1])
+    for (const code of caseArms()) emitted.add(code)
+    const inCodes = new Set(CODES.map(([code]) => code))
+    const inFallback = new Set(PASSTHROUGH_FALLBACK)
+    expect(emitted.size).toBeGreaterThan(40)
+    // neither: a reachable code with no next step and no honest fallback
+    expect([...emitted].filter((code) => !inCodes.has(code) && !inFallback.has(code))).toEqual([])
+    // both: a reachable code whose next step is ambiguous
+    expect([...emitted].filter((code) => inCodes.has(code) && inFallback.has(code))).toEqual([])
   })
 
   it('every /__dsh_a2a path a next step names is a route this face registers', () => {
