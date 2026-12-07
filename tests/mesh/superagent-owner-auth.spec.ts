@@ -24,7 +24,7 @@ async function fixture(withConnection = true) {
   if (withConnection) await ctx.plugin(MockGuiConnection, { origin: ORIGIN })
   const calls = { decide: vi.fn(() => ({ ok: true })), settings: vi.fn(() => ({ ok: true })), sync: vi.fn(async () => ({ ok: true, logins: [] })),
     file: vi.fn(() => ({ name: 'fixture.txt', sha256, size: bytes.length })), staffing: vi.fn(async () => ({ ok: true })), recover: vi.fn(async () => ({ ok: true, state: 'failed' })), withdraw: vi.fn(() => ({ ok: true, withdrawn: true })), admit: vi.fn() }
-  const team = { decide: calls.decide, isPeerChannelCard: () => false, saveSettings: calls.settings, githubCollaborators: calls.sync, settings: { canvas: 'fixture-canvas', allowed: { github: [] } }, decisionFile: calls.file, recoverOutbound: calls.recover, ownerCastQueue: calls.withdraw, admitRequester: calls.admit, admittedRoots: () => ['root/0123456789abcdef'] }
+  const team = { decide: calls.decide, isPeerChannelCard: () => false, isBlueprintCard: (id: string) => id === 'blueprint-fixture-card', saveSettings: calls.settings, githubCollaborators: calls.sync, settings: { canvas: 'fixture-canvas', allowed: { github: [] } }, decisionFile: calls.file, recoverOutbound: calls.recover, ownerCastQueue: calls.withdraw, admitRequester: calls.admit, admittedRoots: () => ['root/0123456789abcdef'] }
   const collectHistory = vi.fn(() => 42)
   const collectCache = vi.fn(() => 128)
   const collectSessions = vi.fn(() => [{}, {}])
@@ -107,6 +107,28 @@ describe('original-request browser-owner guarded HTTP faces', () => {
       expect(delegated).toMatchObject({ status: 401, data: { ok: false, code: 'owner-proof' } })
       expect(audit).not.toHaveBeenCalled()
       for (const read of [f.collectHistory, f.collectCache, f.collectSessions]) expect(read).not.toHaveBeenCalled()
+    } finally {
+      configureOwnerDelegates(undefined)
+    }
+  })
+
+  // #903 P0 card: a blueprint card is decided by the browser owner alone; an owner delegate is refused whatever its scope.
+  it('refuses an owner delegate on a blueprint card and hands the browser owner proof to the host', async () => {
+    const f = await fixture()
+    configureOwnerDelegates({
+      check: token => token === 'fixture-owner-delegate' ? { ok: true, id: 'd-fixture', name: 'fixture-delegate' } : { ok: false, reason: 'unknown' },
+      audit: vi.fn(() => true),
+    })
+    try {
+      const body = { id: 'blueprint-fixture-card', how: 'choose', option: 'A' }
+      const delegated = await f.send('/__dsh_a2a/superagent/decisions', body, { cookie: '', [OWNER_DELEGATE_HEADER]: 'fixture-owner-delegate' })
+      expect(delegated).toMatchObject({ status: 401, data: { ok: false, code: 'owner-proof' } })
+      expect(f.calls.decide).not.toHaveBeenCalled()
+      expect((await f.send('/__dsh_a2a/superagent/decisions', body)).status).toBe(200)
+      expect(f.calls.decide).toHaveBeenCalledTimes(1)
+      expect((f.calls.decide.mock.calls[0] as unknown[])[5]).toBe(true)
+      expect((await f.send('/__dsh_a2a/superagent/decisions', { id: 'fixture-card', how: 'choose', option: 'A' })).status).toBe(200)
+      expect((f.calls.decide.mock.calls[1] as unknown[])[5]).toBe(false)
     } finally {
       configureOwnerDelegates(undefined)
     }

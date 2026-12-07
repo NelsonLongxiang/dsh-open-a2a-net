@@ -45,6 +45,7 @@ import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, typ
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
@@ -3609,6 +3610,26 @@ export class SuperagentHost {
   /** A file on one of the cards, for the owner to download (C8). */
   isPeerChannelCard(id: string): boolean { return this.decisions.get(id)?.source === 'peer-channel' }
 
+  /** #903 P0 card: whether this is a blueprint card (the decision face then takes the browser owner's proof alone, no delegate). */
+  isBlueprintCard(id: string): boolean { return this.decisions.get(id)?.source === 'blueprint' }
+
+  /** #903 P0 card: raise the card of one reviewed blueprint on this team, P0 and with no recommendation; its id. */
+  proposeBlueprintCard(blueprint: string, question: string, reason: string): string | undefined {
+    const out = this.decisions.propose({ source: 'blueprint', by: blueprint, question: clip(question, 400), reason: clip(reason, 3_000), at: this.now(), spec: { level: 'P0', options: [BLUEPRINT_APPROVE, BLUEPRINT_DECLINE], recommended: '' } })
+    return out.ok ? out.id : undefined
+  }
+
+  /**
+   * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
+   * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
+   * left alone. Returns how many cards were taken back.
+   */
+  voidBlueprintCard(blueprint: string): number {
+    const open = this.decisions.open().filter(c => c.source === 'blueprint' && c.by === blueprint)
+    for (const card of open) this.decisions.withdraw(card.id)
+    return open.length
+  }
+
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
   /** The cards waiting for the owner: those raised on their own, and every open question on a ticket. */
@@ -4009,6 +4030,24 @@ export class SuperagentHost {
         this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
         return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
       } catch { return { ok: false, code: 'storage' } }
+    }
+    // #903 P0 card: a blueprint a delegate asked for, reviewed pass. Only the browser owner decides it (the face proves that and
+    // says so with peerOwner); everything it rests on is looked at again before the one execution is taken.
+    if (card.source === 'blueprint') {
+      if (!peerOwner) return reject({ ok: false, code: 'not-owner', error: 'a blueprint card is decided only by the browser owner' })
+      if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice', error: `choose ${BLUEPRINT_APPROVE} or ${BLUEPRINT_DECLINE}; this card takes no words or files in place of a choice` })
+      const cards = this.d.blueprintCards
+      if (cards === undefined) return reject({ ok: false, code: 'unavailable', error: 'this host cannot run blueprint cards' })
+      if (chosen === BLUEPRINT_DECLINE) {
+        try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { return { ok: false, code: 'storage' } }
+        cards.declined(card.by, card.id)
+        return { ok: true, approved: false }
+      }
+      const claimed = cards.claim(card.by, card.id)
+      if (!claimed.ok) return reject({ ok: false, code: claimed.code, error: claimed.error })
+      try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
+      void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
+      return { ok: true, approved: true, claimed: true }
     }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {

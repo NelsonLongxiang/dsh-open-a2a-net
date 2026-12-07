@@ -139,6 +139,7 @@ a2a-net inbox --new                                      # 未读来信；--wait
 | 团队控制 | `user teams`、`state`、`decisions`、`decide`、`request`、`answer`、`api` |
 | 节点运维 | `user node status`、`install`、`rollback`、`restart` |
 | 组队顾问 | `user builder inventory`、`list`、`plan`、`request`、`thread`、`answer`、`show`、`review`、`withdraw` |
+| OriginClaim 关窗取证（#64） | `user window [--all] [--expect <宿主清单>]`：只读取证包，逐台 `ZERO` / `DRAINING` / `UNKNOWN`，整舰队只有对着属主给出的清单才可能 `READY` |
 
 终端配对 `user pair`（#939）和安装/回滚时的 profile 声明同步（#937）已在当前检出，待下一版发布。参数见 [CLI 参考](src/skill/references/cli.md)，版本见 [发布记录](docs/release.md)。
 
