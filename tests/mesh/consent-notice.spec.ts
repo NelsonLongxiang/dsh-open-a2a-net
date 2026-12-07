@@ -63,8 +63,8 @@ const ROUTER_ID = 'session-a0000000aaaa0002'
 const MEMBER_ID = 'session-c0000000cccc0002'
 const CONSENT = '/__dsh_a2a/superagent/consent'
 
-/** `consent` undefined leaves the key out of the config (the default); a boolean writes it. `givenHome` reuses a home across a restart. */
-async function boot(consent: boolean | undefined = true, givenHome?: string) {
+/** `'omit'` leaves the key out of the config (the default); a boolean writes it. `givenHome` reuses a home across a restart. */
+async function boot(consent: boolean | 'omit' = true, givenHome?: string) {
   const home = givenHome ?? tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
   const ctx = new Context()
@@ -82,10 +82,12 @@ async function boot(consent: boolean | undefined = true, givenHome?: string) {
   const router = makeAgent(ROUTER_ID, 'Router One')
   const member = makeAgent(MEMBER_ID, 'Member One')
   for (const [a, p] of [[builder, BUILDER_PRESET], [router, ROUTER_PRESET], [member, MEMBER_PRESET]] as const) { agents.map.set(String(a.id), a); presets.presets.set((a as unknown as { ctx: unknown }).ctx, p) }
-  apply(ctx, {
+  const config = {
     apiKey: CONTROL_KEY, session: 'notice-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'notice-host',
-    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...(consent === undefined ? {} : { superagentStructuredConsent: consent }),
-  } as unknown as Config)
+    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...(consent === 'omit' ? {} : { superagentStructuredConsent: consent }),
+  } as unknown as Config
+  if (consent === 'omit' && Object.hasOwn(config, 'superagentStructuredConsent')) throw new Error('the default case must leave the key out')
+  apply(ctx, config)
   for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
   const baseUrl = `http://127.0.0.1:${(ctx as unknown as { webServer: { port: number } }).webServer.port}`
   for (const id of [BUILDER_ID, ROUTER_ID, MEMBER_ID]) {
@@ -168,7 +170,7 @@ describe('#852 D-2: the owner\'s decision in the UI reaches the proposing sessio
 
 describe('#967 S1: structured consent is on by default; an explicit false keeps the old gate', () => {
   it('reproduction: with the key left out, the consent face is enabled and apply waits for the owner\'s click, not for a reply', async () => {
-    const f = await boot(undefined)
+    const f = await boot('omit')
     try {
       expect(await json(await f.asOwner('GET', CONSENT))).toMatchObject({ ok: true, enabled: true })
       const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('d'))
@@ -201,7 +203,7 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
       expect(proposed).toMatchObject({ ok: true })
       id = String(proposed.id)
     } finally { await before.close() }
-    const after = await boot(undefined, before.home)
+    const after = await boot('omit', before.home)
     try {
       expect(await json(await after.asOwner('GET', CONSENT))).toMatchObject({ enabled: true })
       const applied = await after.tool('superagent_blueprint_apply', after.builder, { id })
