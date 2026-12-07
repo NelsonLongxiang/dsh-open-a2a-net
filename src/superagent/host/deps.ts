@@ -113,6 +113,13 @@ export interface SuperagentHostDeps {
   readonly peerDeliveryStatus?: (sessionId: string, message: import('./peer-channel.ts').PeerMessage, binding: string) => import('./peer-channel.ts').PeerMessageStatus
   /** Stop a session's running turn; true when one was running. */
   readonly cancelTurn?: (sessionId: string) => boolean
+  /**
+   * #931 R1c: a local session's host log, projected into turns (#931 R1a), for the observer's `kind: 'context'` read;
+   * undefined when this host cannot read that session's log. Absent here, every context read answers `no-log`.
+   */
+  readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
+  /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
+  readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
   /** The person's own message a session's turn answers, if that is what it answers (design D11). */
