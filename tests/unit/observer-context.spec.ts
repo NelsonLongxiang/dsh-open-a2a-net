@@ -93,6 +93,8 @@ describe('#931 R1b what the observer sees', () => {
     expect(redactContextText('read host.env first')).toBe(CREDENTIAL_CONTENT_REDACTED)
     const out = redactContextText('Authorization: Bearer abcdefghijklmnop x-dsh-owner-delegate: dshod_secretvalue cookie=sid123456 password=hunter22')
     for (const secret of ['abcdefghijklmnop', 'dshod_secretvalue', 'sid123456', 'hunter22']) expect(out).not.toContain(secret)
+    // A delegate token pasted into prose, with no header name in front of it, is blanked too.
+    expect(redactContextText('try it with dshod_k3y9 now')).toBe('try it with <redacted> now')
     expect(redactContextText('plain words stay')).toBe('plain words stay')
   })
   it('the assistant\'s reply is redacted and cut to 2000 characters', () => {
