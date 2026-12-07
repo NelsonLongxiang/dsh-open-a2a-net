@@ -372,7 +372,7 @@ describe('#951 S1b user session release', () => {
     const one = await run('user', 'session', 'release', 'list', sid)
     expect(seen[0]!.url).toBe(`/__dsh_a2a/user/session/releases?id=${sid}`); expect(one.out).toContain(`0 releases for ${sid}`)
   })
-  it('M8 (review 7482481919): the release text never reaches the output, even if the host were to send it', async () => {
+  it('M8 (reviews 7482481919, 7488153808): the text output of list, arm and withdraw never carries the wake text, even if the host were to send it (--json passes the host answer through unchanged)', async () => {
     const SECRET = 'SECRET-WAKE-TEXT-do-not-print'
     answer.body = { ok: true, releases: [row('armed', { text: SECRET, body: SECRET })] }
     const listed = await run('user', 'session', 'release', 'list')
@@ -383,6 +383,11 @@ describe('#951 S1b user session release', () => {
     const armed = await run('user', 'session', 'release', 'arm', sid, '--steer', '--when', 'idle:30', '--', 'x')
     expect(armed.code, armed.err).toBe(0)
     expect(armed.out + armed.err).not.toContain(SECRET)
+    answer.body = { ok: true, ...row('withdrawn', { text: SECRET, body: SECRET }) }
+    const withdrawn = await run('user', 'session', 'release', 'withdraw', rel)
+    expect(withdrawn.code, withdrawn.err).toBe(0)
+    expect(withdrawn.out).toContain('withdrew')
+    expect(withdrawn.out + withdrawn.err).not.toContain(SECRET)
   })
   it('an unknown release subcommand is a usage error and sends nothing', async () => {
     const r = await run('user', 'session', 'release', 'fire', rel)
