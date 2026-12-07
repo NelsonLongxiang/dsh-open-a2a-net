@@ -16,7 +16,7 @@ import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -278,6 +278,8 @@ export class SuperagentHost {
   private readonly candidates = new Map<string, { candidate: Candidate; delivered: boolean }>()
   /** Tickets whose member was already reminded once to record in ygl-trees before ready. */
   private readonly yglReminded = new Set<string>()
+  /** #1125 S2: in-memory fallback for acknowledged `card-notice:*` input IDs (primary ack is persisted on the notice input). */
+  private readonly acknowledgedCardNotices = new Set<string>()
   private readonly prs: PrFollower
   /** GitHub issues as a source of requests (design github-issues). */
   private readonly issues: IssueSource
@@ -2428,7 +2430,7 @@ export class SuperagentHost {
     }
     const notified: string[] = []
     const deliverTargets: Array<{ readonly ticketId: string; readonly assignmentId: string }> = []
-    for (const ticket of this.store.tickets.list()) {
+    for (const ticket of this.store.tickets.open()) {
       if (ticket.ended !== undefined || !ticketReferencesCard(ticket)) continue
       try {
         this.store.atomic(() => {
@@ -2457,6 +2459,119 @@ export class SuperagentHost {
       }
     }
     return notified
+  }
+
+  /** #1125 S2: parse the card IDs embedded in a host-authored `card-notice:*` input ID. */
+  private static cardNoticeMeta(noticeId: string): { readonly ackCardIds: readonly string[]; readonly primaryCardId: string } | undefined {
+    if (!noticeId.startsWith('card-notice:')) return undefined
+    const parts = noticeId.split(':')
+    const kind = parts[1]
+    const first = parts[2] ?? ''
+    if (first === '') return undefined
+    if (kind === 'superseded') {
+      const replacement = parts[3] ?? ''
+      return replacement !== ''
+        ? { ackCardIds: [first, replacement], primaryCardId: replacement }
+        : { ackCardIds: [first], primaryCardId: first }
+    }
+    return { ackCardIds: [first], primaryCardId: first }
+  }
+
+  /** #1125 S2: whether `session` has acknowledged a host-authored `card-notice:*` input (persisted on the note or in-memory fallback). */
+  private isCardNoticeAcked(input: TicketInput, session: string): boolean {
+    if (this.acknowledgedCardNotices.has(`${session}\0${input.id}`)) return true
+    const ackedBy = (input as unknown as { ackedBy?: unknown }).ackedBy
+    if (ackedBy === null || typeof ackedBy !== 'object' || Array.isArray(ackedBy)) return false
+    return Object.prototype.hasOwnProperty.call(ackedBy, session)
+      && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
+  }
+
+  /** #1125 S2: newest unacknowledged & still-readable decision card stop-hand notice on one ticket for `session`. */
+  private pendingCardNoticeInTicket(session: string, ticket: Readonly<Ticket>): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    if (ticket.ended !== undefined || !this.decisions.observerStorageReady) return undefined
+    for (let i = ticket.inputs.length - 1; i >= 0; i -= 1) {
+      const input = ticket.inputs[i]!
+      if (input.kind !== 'note' || !input.id.startsWith('card-notice:')) continue
+      if (this.isCardNoticeAcked(input, session)) continue
+      const meta = SuperagentHost.cardNoticeMeta(input.id)
+      if (meta === undefined) continue
+      // #1125 S2 rework: if every card referenced by this stop-hand notice has been pruned from DecisionBook
+      // (DECIDED_KEEP_MS / DECIDED_KEEP_MAX / upgrade with historical notices), the notice is no longer inspectable
+      // and must be treated as expired rather than locking the member's session permanently.
+      const readableCardId = this.decisions.get(meta.primaryCardId) !== undefined
+        ? meta.primaryCardId
+        : meta.ackCardIds.find(cid => this.decisions.get(cid) !== undefined)
+      if (readableCardId === undefined) continue
+      return { ticketId: ticket.id, noticeId: input.id, cardId: readableCardId, notice: input.text }
+    }
+    return undefined
+  }
+
+  /** #1125 S2: newest unacknowledged decision card stop-hand notice on one open ticket for `session`. */
+  pendingCardNoticeForTicket(session: string, ticketId: string): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined) return undefined
+    return this.pendingCardNoticeInTicket(session, ticket)
+  }
+
+  /** #1125 S2: newest unacknowledged decision card stop-hand notice across open tickets currently held by `session` (zero-copy scan). */
+  pendingCardNoticeOf(session: string): { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined {
+    let found: { readonly ticketId: string; readonly noticeId: string; readonly cardId: string; readonly notice: string } | undefined
+    this.store.tickets.forEach(ticket => {
+      if (found !== undefined || ticket.ended !== undefined) return
+      if (this.executor.memberOfTicket(ticket.id)?.member !== session) return
+      found = this.pendingCardNoticeInTicket(session, ticket)
+    })
+    return found
+  }
+
+  /** #1125 S2: mark matching `card-notice:*` inputs acknowledged once `session` reads `cardId` via `a2a_ticket_read kind=card`, persisting on the ticket so restarts do not re-lock. */
+  private acknowledgeCardNoticesForRead(session: string, cardId: string): void {
+    const pendingToPersist: Array<{ readonly ticketId: string; readonly noticeIds: readonly string[] }> = []
+    this.store.tickets.forEach(ticket => {
+      if (ticket.ended !== undefined || this.executor.memberOfTicket(ticket.id)?.member !== session) return
+      const matched: string[] = []
+      for (const input of ticket.inputs) {
+        if (input.kind !== 'note' || !input.id.startsWith('card-notice:')) continue
+        const meta = SuperagentHost.cardNoticeMeta(input.id)
+        if (meta === undefined || !meta.ackCardIds.includes(cardId)) continue
+        const alreadyPersisted = (() => {
+          const ackedBy = (input as unknown as { ackedBy?: unknown }).ackedBy
+          return ackedBy !== null && typeof ackedBy === 'object' && !Array.isArray(ackedBy)
+            && Object.prototype.hasOwnProperty.call(ackedBy, session)
+            && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
+        })()
+        this.acknowledgedCardNotices.add(`${session}\0${input.id}`)
+        if (!alreadyPersisted) matched.push(input.id)
+      }
+      if (matched.length > 0) pendingToPersist.push({ ticketId: ticket.id, noticeIds: matched })
+    })
+    if (pendingToPersist.length === 0) return
+    const at = this.now()
+    try {
+      this.store.atomic(() => {
+        for (const entry of pendingToPersist) {
+          const live = this.store.tickets.get(entry.ticketId)
+          if (live === undefined || live.ended !== undefined) continue
+          let dirty = false
+          for (let i = 0; i < live.inputs.length; i += 1) {
+            const input = live.inputs[i]!
+            if (!entry.noticeIds.includes(input.id)) continue
+            const existing = (input as unknown as { ackedBy?: unknown }).ackedBy
+            const base = existing !== null && typeof existing === 'object' && !Array.isArray(existing)
+              ? { ...(existing as Record<string, string>) }
+              : {}
+            if (typeof base[session] === 'string') continue
+            base[session] = at
+            live.inputs[i] = { ...input, ackedBy: base } as unknown as TicketInput
+            dirty = true
+          }
+          if (dirty) this.store.tickets.save(live)
+        }
+      })
+    } catch (error) {
+      this.d.logger.warn('superagent: failed to persist card-notice acknowledgement for %s/%s: %s', session, cardId, String(error))
+    }
   }
 
   /**
@@ -2530,6 +2645,7 @@ export class SuperagentHost {
         } : {}),
       }
     }
+    this.acknowledgeCardNoticesForRead(session, card.id)
     return {
       ok: true,
       card: {
@@ -3203,8 +3319,8 @@ export class SuperagentHost {
     return { ok: false, code: 'ygl-record', error: 'Before ready, record what this ticket found in ygl-trees: evidence and claims with mcp__ygl__write (or mcp__ygl__trees), and kb add what the next session should reuse. Then report ready again with the ids in ygl. If nothing here is worth keeping, report ready again and say why in summary; this reminder comes only once.' }
   }
 
-  /** The team page's 搜索 (host/search.ts): this team's records only. */
-  search(query: string): Record<string, unknown> { return searchTeam(this.store, query) }
+  /** The team page's 搜索 (host/search.ts): this team's records only (including decision cards & supersede lineage, #1125). */
+  search(query: string): Record<string, unknown> { return searchTeam(this.store, query, this.decisions) }
 
   /**
    * The logins with push access to the team's GitHub repositories, for the owner to add to allowed.github (design
@@ -4727,7 +4843,7 @@ export class SuperagentHost {
    * A member's report (upstream orchestrator_report) on the ticket bound to it. The router hears it in its own session,
    * so it can hand a ready result or a question to the person (superagent_reply).
    */
-  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string } {
+  report(member: string, { decision, deliverable, deliveryEvidence, ...report }: { state: ReportState; summary: string; question?: string | null; answers?: string; deliverable?: unknown; deliveryEvidence?: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string }; decision?: DecisionSpec & { files?: readonly DecisionFile[] } }, ticketId?: string, pullRequest?: string, run?: string): { ok: true; ticketId: string; stage: unknown; deliverable?: DeliverableRow; deliveryUnconfirmed?: true; deliveryPending?: true; stale?: true; reconciled?: true } | { ok: false; code: string; error: string; ticketId?: string; cardId?: string; notice?: string } {
     const input = deliverable === undefined ? undefined : parseDeliverable(deliverable)
     if (deliverable !== undefined && (report.state !== 'ready' || input === undefined)) return { ok: false, code: 'deliverable', error: 'deliverable requires ready and {result,to} for a usable final result' }
     if (deliveryEvidence !== undefined) {
@@ -4776,6 +4892,21 @@ export class SuperagentHost {
     const current = this.store.tickets.get(binding.ticketId)
     if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
       return { ok: false, code: 'agent-cannot-end', error: 'an agent\'s message cannot end this ticket: only a person (or the owner\'s stop) can. Keep working within the scope, or report blocked with a question for the person.' }
+    }
+    // #1125 S2: do not let a member report ready on a ticket with an unread decision card stop-hand notice
+    // (superseded, decided, withdrawn, or corrected) until it reads the card via a2a_ticket_read kind=card.
+    if (report.state === 'ready') {
+      const pendingNotice = this.pendingCardNoticeForTicket(member, binding.ticketId)
+      if (pendingNotice !== undefined) {
+        return {
+          ok: false,
+          code: 'card-notice-unread',
+          ticketId: binding.ticketId,
+          cardId: pendingNotice.cardId,
+          notice: pendingNotice.notice,
+          error: `ticket ${binding.ticketId} has an unacknowledged decision card stop-hand notice (${pendingNotice.cardId}): ${pendingNotice.notice} Inspect it via a2a_ticket_read kind=card card_id=${pendingNotice.cardId} first, or report dropped/blocked/failed.`,
+        }
+      }
     }
     const parsedPull = pullRequest !== undefined ? parsePullRequest(pullRequest) : undefined
     if (pullRequest !== undefined) {
@@ -5697,6 +5828,14 @@ export class SuperagentHost {
     if (card.source === 'ticket') { this.applyAutoTicket(card); return }
     const auto = card.autoApproved
     if (auto === undefined || auto.deliveredAt !== undefined) return
+    if ((card.source === 'router' || card.source === 'observer') && card.decided !== undefined) {
+      this.notifyCardHolders(
+        card,
+        `card-notice:decided:${card.id}:auto:${card.decided.at}`,
+        `[决策卡停手注] 卡 ${card.id} 已按属主自动采纳规则决为「${card.recommended}」，请按最新裁定核对当前工单，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+        card.decided.at,
+      )
+    }
     const text = `[superagent decision] ${auto.deliveryId} 宿主按属主设置自动采纳了你提的决策卡的推荐项（非属主本人，等了 ${String(auto.minutes)} 分钟无人处理）：${card.question}\n决定：${card.recommended}\n这不是属主的指令：不开新工单，不放宽你的权限或接单规则；属主仍可改判。`
     let delivered = false
     try { const out = this.d.deliverToSession(card.by, text); delivered = typeof out === 'boolean' ? out : out.ok } catch (error) { this.d.logger.warn('superagent: automatic decision %s not told yet: %s', card.id, String(error)) }

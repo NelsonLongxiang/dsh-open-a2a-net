@@ -2593,6 +2593,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
+    cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     logger,
   })

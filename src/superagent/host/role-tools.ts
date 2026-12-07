@@ -278,6 +278,8 @@ export interface RoleToolsDeps {
   readonly assistantMcpServersOf?: (sessionId: string) => readonly string[]
   /** The ticket the owner stopped under this member's running turn, while that turn has not ended. */
   readonly haltedOf?: (sessionId: string) => string | undefined
+  /** #1125 S2: unacknowledged decision card stop-hand notice on an open ticket held by this member. */
+  readonly cardNoticeOf?: (sessionId: string) => { readonly ticketId: string; readonly cardId: string; readonly notice: string } | undefined
   /** A grantable tool was refused: the host may raise a request and say so in the refusal (T3). */
   readonly onRefused?: (sessionId: string, role: Role, name: string) => string | undefined
   /** A loaded agent by session id (for a subagent's parents). */
@@ -287,6 +289,14 @@ export interface RoleToolsDeps {
 
 /** How far up a subagent's parents the role is looked for (upstream climbs 8). */
 const PARENT_DEPTH = 8
+/** #1125 S2: read/report/yield tools that remain callable while a member has an unread decision card stop-hand notice. */
+export const CARD_NOTICE_EXEMPT_TOOLS: ReadonlySet<string> = new Set([
+  'a2a_ticket_read',
+  'a2a_ticket_report',
+  'a2a_ticket_ack',
+  'a2a_ticket_handback',
+  'a2a_whoami',
+])
 
 export class RoleTools {
   /** Restrictions in force, by session id: the role they were made for and their disposer. */
@@ -323,6 +333,12 @@ export class RoleTools {
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
     if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
+    // #1125 S2: an unread decision card stop-hand notice (superseded/decided/withdrawn/corrected) blocks further execution
+    // tools before the member's next tool call until the seat inspects the card via a2a_ticket_read kind=card or reports.
+    const cardNotice = held.role === 'member' ? this.d.cardNoticeOf?.(held.session) : undefined
+    if (cardNotice !== undefined && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
+      return `[superagent] ${cardNotice.notice} (${name} is refused until you inspect card ${cardNotice.cardId} via a2a_ticket_read kind=card or report dropped/blocked/failed via a2a_ticket_report)`
+    }
     const allowedMcp = held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : []
     const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], this.d.blockedOf?.(held.session) ?? [], allowedMcp)
     // T6: a member's refusal is the boundary or the owner's block, which a card would only ask about again.
