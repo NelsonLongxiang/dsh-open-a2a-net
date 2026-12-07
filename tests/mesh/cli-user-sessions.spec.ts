@@ -219,8 +219,98 @@ describe('user session prompt', () => {
   })
   it('the help names the three commands', async () => {
     const r = await run('help')
-    expect(r.out + r.err).toContain('user session prompt <id> (--steer|--queue)')
+    expect(r.out + r.err).toContain('user session prompt <id> (--steer|--queue|--wake)')
+    expect(r.out + r.err).toContain('user session state <id>')
     expect(r.out + r.err).toContain('user ticket priority --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket stop --team ID <ticket id> --reason TEXT')
+  })
+})
+
+describe('#951 S1 user session state', () => {
+  const id = 'session-0123456789abcdef'
+  it('reads the seat state with the delegate and the key, and prints status and inbox counts by kind', async () => {
+    answer.body = { ok: true, id, live: true, status: 'running', inbox: { nextTurn: 2, nextStep: 1, total: 3, kinds: { 'a2a-owner-proxy': 2, 'superagent-input': 1 } } }
+    const r = await run('user', 'session', 'state', id)
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ method: 'GET', url: `/__dsh_a2a/user/session/state?id=${id}` })
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture'); expect(seen[0]!.headers['x-api-key']).toBe('fixture-control-key')
+    expect(r.out).toContain(`${id} · live · status running`)
+    expect(r.out).toContain('inbox: next turn 2, next step 1, total 3 (a2a-owner-proxy 2, superagent-input 1)')
+    expect(r.out).not.toContain('unknown')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('a count or status the host could not read is printed as unknown, never as zero', async () => {
+    answer.body = { ok: true, id, live: true, inbox: { nextTurn: 0 }, available: false }
+    const r = await run('user', 'session', 'state', id)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('status unknown')
+    expect(r.out).toContain('inbox: next turn 0, next step unknown, total unknown')
+    expect(r.out).toContain('unknown, not zero')
+  })
+  it('a seat that is joined but not live says so', async () => {
+    answer.body = { ok: true, id, live: false, inbox: {}, available: false }
+    expect((await run('user', 'session', 'state', id)).out).toContain(`${id} · not live · status unknown`)
+  })
+  it('--json prints the host reply unchanged', async () => {
+    answer.body = { ok: true, id, live: true, status: 'idle', inbox: { nextTurn: 0, nextStep: 0, total: 0, kinds: {} } }
+    const r = await run('user', 'session', 'state', id, '--json')
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.out)).toEqual(answer.body)
+  })
+  it('a refusal exits 1 and sends one request; without an id, or with an extra word, it is a usage error that sends nothing', async () => {
+    answer = { status: 404, body: { ok: false, code: 'unknown-session', error: 'no such session on this host' } }
+    const refused = await run('user', 'session', 'state', 'session-dddddddddddddddd')
+    expect(refused.code).toBe(1)
+    expect(seen).toHaveLength(1)
+    seen = []
+    expect((await run('user', 'session', 'state')).code).toBe(2)
+    expect((await run('user', 'session', 'state', id, 'extra')).code).toBe(2)
+    expect(seen).toEqual([])
+  })
+})
+
+describe('#951 S1 user session prompt --wake (the host mode trigger)', () => {
+  const id = 'session-0123456789abcdef'
+  it('sends mode trigger with the text after -- and reports what woken observed, without asking for a resend', async () => {
+    answer.body = { ok: true, id, mode: 'trigger', delivered: 'steered', status: 'idle', woken: true }
+    const r = await run('user', 'session', 'prompt', id, '--wake', '--request-id', 't-1', '--', '醒一下，看', '#12')
+    expect(r.code).toBe(0)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/user/session/prompt' })
+    expect(JSON.parse(seen[0]!.body)).toEqual({ id, mode: 'trigger', text: '醒一下，看 #12', request_id: 't-1' })
+    expect(r.out).toContain(`steered to ${id}`)
+    expect(r.out).toContain('woken: yes')
+  })
+  it('woken false is printed as one observation, not as a failure: exit 0 and no second request', async () => {
+    answer.body = { ok: true, id, mode: 'trigger', delivered: 'steered', woken: false }
+    const r = await run('user', 'session', 'prompt', id, '--wake', '--', '在吗')
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('woken: not seen (one observation only; the line was delivered, do not resend)')
+    expect(seen).toHaveLength(1)
+  })
+  it('a busy seat is refused by the host: exit 1, one request, no retry', async () => {
+    answer = { status: 409, body: { ok: false, code: 'busy', error: 'trigger requires an idle session' } }
+    const r = await run('user', 'session', 'prompt', id, '--wake', '--json', '--', '在吗')
+    expect(r.code).toBe(1)
+    expect(JSON.parse(r.out)).toMatchObject({ code: 'busy' })
+    expect(seen).toHaveLength(1)
+  })
+  it('steer and queue lines never print a woken line', async () => {
+    answer.body = { ok: true, id, mode: 'steer', delivered: 'steered', woken: true }
+    expect((await run('user', 'session', 'prompt', id, '--steer', '--', 'x')).out).not.toContain('woken')
+  })
+  it('ticket ack --trigger ID still takes its value: --wake did not take over that flag', async () => {
+    const r = await run('ticket', 'ack', '--trigger', 'trig-1', '--', 'ok')
+    expect(r.err).not.toContain('usage: a2a ticket ack')
+  })
+  it.each([
+    ['--wake with --steer', ['--wake', '--steer']],
+    ['--wake with --queue', ['--wake', '--queue']],
+    ['all three', ['--wake', '--steer', '--queue']],
+    ['none', []],
+  ])('%s is a usage error that sends nothing', async (_label, flags) => {
+    const r = await run('user', 'session', 'prompt', id, ...flags, '--', 'x')
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
   })
 })
