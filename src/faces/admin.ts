@@ -495,6 +495,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               refusalsTotal: taskLedger.settlementRefusalsTotal(),
             }
           })(),
+          // #57 probe: is CLI direct-forward on here, and how many forwarded rows ended, ever (numbers only; no task ids, no peers).
+          forward: { enabled: config.forwardDirect !== false, ...taskLedger.forwardTotals() },
           // #114 S6: allowlist version history and the affected-task entries
           // (observe mode: a record of what an allowlist change put on another
           // footing — nothing was cancelled).

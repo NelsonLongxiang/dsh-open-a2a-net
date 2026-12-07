@@ -2352,7 +2352,7 @@ async function main() {
     const pending = s.tasks ?? []
     const dead = s.tasksDead ?? []
     const archived = s.archived ?? []
-    if (has('--json')) { console.log(JSON.stringify({ pending, dead, archived, ...(s.settlement === undefined ? {} : { settlement: s.settlement }), ...(s.conservation === undefined ? {} : { conservation: s.conservation }) }, null, 2)); return }
+    if (has('--json')) { console.log(JSON.stringify({ pending, dead, archived, ...(s.settlement === undefined ? {} : { settlement: s.settlement }), ...(s.forward === undefined ? {} : { forward: s.forward }), ...(s.conservation === undefined ? {} : { conservation: s.conservation }) }, null, 2)); return }
     console.log(`pending (${String(pending.length)}):`)
     listCapped(pending, 20, t => `  ${String(t.taskId)} → ${String(t.team)} ${String(t.direction ?? '')}${t.consumed===undefined?'':t.consumed?' consumed':' delivered-unconsumed'}${t.receiptDelivery?' '+String(t.receiptDelivery):''}${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
     console.log(`dead (${String(dead.length)}):`)
@@ -2362,6 +2362,8 @@ async function main() {
     if (s.conservation != null) console.log(`conservation: conserved=${String(s.conservation.conserved)} delta=${String(s.conservation.delta)}`)
     if (s.settlement != null) console.log(`settlement: mode=${String(s.settlement.mode)} refusalsTotal=${String(s.settlement.refusalsTotal)} offChain=${String(s.settlement.offChain)}`)
     if (s.settlement?.enforceRefused) console.log(`enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
+    // #57 probe: an older host has no forward block — print nothing rather than a made-up zero.
+    if (s.forward != null) console.log(`forward: ${s.forward.enabled === false ? 'off' : 'on'} settled ${String(s.forward.settled)} (on-chain ${String(s.forward.settledOnChain)}) refused ${String(s.forward.refused)}`)
     return
   }
   if (cmd === 'status') {

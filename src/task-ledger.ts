@@ -49,6 +49,8 @@ export class TaskLedger {
   private refusals: SettlementRefusalRecord[] = []
   /** #114 S4: every refusal ever noted (monotonic; survives the ring's bound). */
   private refusalsTotal = 0
+  /** #57 probe: lifetime counts of forwarded (CLI direct-forward) rows, persisted; never cut by the archive cap. */
+  private forwardCounts: ForwardCounts = { ...EMPTY_FORWARD_COUNTS }
   /** gh#154: lifetime conservation counters (persisted; never reset by cap trims or restarts) and the durable damage marker — the machinery lives in src/ledger-conservation.ts (R-mod); the ledger's seams delegate. */
   private readonly counters = new ConservationCounters()
   private readonly staleTtlMs: number
@@ -833,6 +835,11 @@ export class TaskLedger {
   }
 
   /** #114 S4: every refusal ever noted, including those folded or pushed out of the ring. */
+  /** #57 probe: how many forwarded rows settled (on/off the settlement chain) or were cancelled/abandoned, ever. */
+  forwardTotals(): ForwardCounts {
+    return { ...this.forwardCounts }
+  }
+
   settlementRefusalsTotal(): number {
     return this.refusalsTotal
   }
@@ -867,6 +874,7 @@ export class TaskLedger {
 
   private archiveSettled(record: ArchivedRecord): void {
     this.recordTerminalDelivery(record)
+    this.forwardCounts = countForwarded(this.forwardCounts, record)
     const next = [record, ...this.archived]
     const kept = next.slice(0, this.archiveCap)
     this.counters.archiveTrimmed += next.length - kept.length
@@ -1138,6 +1146,7 @@ export class TaskLedger {
       const refusals = (snapshot as { settlementRefusals?: unknown } | null)?.settlementRefusals
       if (Array.isArray(refusals)) this.refusals = refusals.map(parseRefusal).filter((r): r is SettlementRefusalRecord => r !== undefined).slice(0, SETTLEMENT_REFUSAL_CAP)
       const total = (snapshot as { settlementRefusalsTotal?: unknown } | null)?.settlementRefusalsTotal
+      this.forwardCounts = parseForwardCounts((snapshot as { forwardCounts?: unknown } | null)?.forwardCounts)
       this.refusalsTotal = Math.max(typeof total === 'number' && Number.isInteger(total) && total >= 0 ? total : 0, this.refusals.reduce((n, r) => n + r.count, 0))
     } catch {
       // A corrupt ledger is not fatal: routing never depends on it; the
@@ -1171,6 +1180,7 @@ export class TaskLedger {
       this.archived = [...previous.archived ?? []]
       this.refusals = [...previous.settlementRefusals ?? []]
       this.refusalsTotal = previous.settlementRefusalsTotal ?? 0
+      this.forwardCounts = parseForwardCounts(previous.forwardCounts)
       Object.assign(this.counters, new ConservationCounters(), previous.conservation ?? {})
       if(becameUnavailable)try{this.warn('a2a: ledgerPersistence FAILED at='+this.writeFailure.at+' code='+this.writeFailure.code)}catch{/* diagnostic only */}
       throw error
@@ -1191,10 +1201,37 @@ export class TaskLedger {
         ...(this.archived.length > 0 ? { archived: this.archived.map(entry => ({ ...entry })) } : {}),
         ...(this.refusals.length > 0 ? { settlementRefusals: this.refusals.map(entry => ({ ...entry, settler: { ...entry.settler } })) } : {}),
         ...(this.refusalsTotal > 0 ? { settlementRefusalsTotal: this.refusalsTotal } : {}),
+        // #57 probe: rides only once a forwarded row has ended (other ledgers stay byte-identical).
+        ...(Object.values(this.forwardCounts).some(n => n > 0) ? { forwardCounts: { ...this.forwardCounts } } : {}),
         // gh#154: the conservation counters ride every snapshot once any work
         // has been tracked (zero-work ledgers stay byte-identical to before).
         // A damage marker rides too — review r2: it must survive restarts.
         ...(this.counters.trackedTotal > 0 || this.counters.damaged !== undefined ? { conservation: this.counters.toSnapshot() } : {}),
     }
   }
+}
+
+/** #57 probe: lifetime counts of forwarded rows (see TaskLedger.forwardTotals). */
+export interface ForwardCounts { settled: number; settledOnChain: number; settledOffChain: number; refused: number }
+export const EMPTY_FORWARD_COUNTS: Readonly<ForwardCounts> = Object.freeze({ settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
+/**
+ * Count one archived row: only a forwarded row counts. A receipt settles it, on the chain unless its settler was
+ * off-chain (a row with no settledBy predates settlement judgement and counts off-chain); a cancel or abandon is
+ * "refused". Echo and eviction are neither.
+ */
+export function countForwarded(counts: ForwardCounts, record: Pick<ArchivedRecord, 'forwarded' | 'endedBy' | 'settledBy'>): ForwardCounts {
+  if (record.forwarded !== true) return counts
+  if (record.endedBy === 'receipt') {
+    const onChain = record.settledBy !== undefined && record.settledBy.chain_role !== 'off-chain'
+    return { ...counts, settled: counts.settled + 1, ...(onChain ? { settledOnChain: counts.settledOnChain + 1 } : { settledOffChain: counts.settledOffChain + 1 }) }
+  }
+  if (record.endedBy === 'cancelled' || record.endedBy === 'abandoned') return { ...counts, refused: counts.refused + 1 }
+  return counts
+}
+/** A persisted block, or zeros when it is absent or malformed (an older tasks.json has none). */
+export function parseForwardCounts(raw: unknown): ForwardCounts {
+  if (raw === null || typeof raw !== 'object') return { ...EMPTY_FORWARD_COUNTS }
+  const r = raw as Record<string, unknown>
+  const n = (v: unknown): number => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 0
+  return { settled: n(r.settled), settledOnChain: n(r.settledOnChain), settledOffChain: n(r.settledOffChain), refused: n(r.refused) }
 }
