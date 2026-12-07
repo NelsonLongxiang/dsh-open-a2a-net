@@ -6463,6 +6463,8 @@ export class SuperagentHost {
     // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
     // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
