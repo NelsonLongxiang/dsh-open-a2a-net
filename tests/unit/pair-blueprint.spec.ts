@@ -51,12 +51,12 @@ describe('a signed pair', () => {
     expect(reason(forged)).toBe('signature')
   })
 
-  it('a pair signed for another purpose is not a pair: the signed bytes carry a domain tag', () => {
+  it('the same content signed WITHOUT the domain tag is not a pair: a signature made for another purpose cannot be replayed as one', () => {
     const s = signed()
-    const { signature: _drop, ...bare } = s
-    const raw = Buffer.from(JSON.stringify(bare), 'utf8')
-    const other = rawSign(null, raw, A.privateKey).toString('base64')
-    expect(reason({ ...bare, signature: other })).toBe('signature')
+    const sorted = (value: unknown): string => Array.isArray(value) ? '[' + value.map(sorted).join(',') + ']' : typeof value === 'object' && value !== null ? '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + sorted((value as Record<string, unknown>)[k])).join(',') + '}' : JSON.stringify(value)
+    const { signature: _drop, v: _v, ...body } = s
+    const untagged = rawSign(null, Buffer.from(sorted(body), 'utf8'), A.privateKey).toString('base64')
+    expect(reason({ ...s, signature: untagged })).toBe('signature')
   })
 })
 
