@@ -38,6 +38,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
+import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
@@ -456,7 +457,7 @@ export class SuperagentHost {
     this.receipts = new A2aReceipts({ store: this.store, a2a: this.a2a, a2aOn: () => this.settingsValue.sources.a2a, now: () => this.now(), seatOf: ticketId => this.seatOf(ticketId),
       parentOf: ticketId => this.splits.parentOf(ticketId), splitView: ticketId => this.splitView(ticketId), senderHold: triggerId => this.senderHold(triggerId), ...(d.receiptLedger !== undefined ? { ledger: d.receiptLedger } : {}), logger: d.logger })
     this.prs = new PrFollower({
-      path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.list(), engine: () => this.engine, gh: d.gh ?? defaultGh,
+      path: join(dir, 'pr-follow.json'), tickets: () => this.store.tickets.where(t => !t.ended && (t.follows ?? []).some(f => !f.closed)), engine: () => this.engine, gh: d.gh ?? defaultGh,
       allowed: () => this.settingsValue.allowed.github, paused: () => this.settingsValue.paused, logger: d.logger,
       onOpen: (thread, head, url, ticketId) => this.reviews.opened(thread, head, url, ticketId),
       onPullObserved: obs => this.executor.recordHostPrObservation({ ...obs, observedAt: obs.at }),
@@ -1516,7 +1517,18 @@ export class SuperagentHost {
     if (servers.length > 0) lines.push(`This team's MCP servers: ${servers.map(s => s.name).join(', ')}. Their tools are your tools named team__<server>__<tool>; call them for this ticket and the host calls the server with the token it holds. Never look for or use a token file yourself.`)
     lines.push(...this.promptCardLines('communication'))
     lines.push(...this.promptCardLines('delivery'))
+    lines.push(...this.recentScoreLines(member))
     return lines
+  }
+  /** dsh-prompt-templates#140: this member's own recent scores; a ledger that cannot be read only drops this section. */
+  private recentScoreLines(member: string): string[] {
+    try {
+      const label = this.deliveryLabel().replace(/\s/g, '')
+      return recentScoreNotes(this.deliverables.forSession(member), member, row => label + '-' + row.deliverableId.slice(0, 8))
+    } catch (error) {
+      this.d.logger.warn('superagent: recent scores for %s not added: %s', member, String(error))
+      return []
+    }
   }
 
   /** The owner's prompt supplements as card lines (owner 2026-11-10, 对照上游): presets stand; on a clash these lose. */
@@ -5202,8 +5214,13 @@ export class SuperagentHost {
     let queued = false
     const recentEnded = this.store.tickets.where((ticket) => {
       if (ticket.ended === undefined || this.splits.parentOf(ticket.id) !== undefined) return false
+      if (this.store.triggers.sourceOf(ticket.origin.triggerId) !== 'workbench') return false
+      if (this.store.messages.has(`wb-end:${ticket.id}`)) return false
       const endedMs = Date.parse(ticket.ended.at)
-      return Number.isFinite(endedMs) && (now - endedMs) <= END_RECEIPT_HORIZON_MS
+      if (!Number.isFinite(endedMs)) return false
+      const since = now - endedMs
+      const grace = ticket.ended.outcome === 'stopped' || ticket.ended.outcome === 'closed' ? 0 : END_RECEIPT_GRACE_MS
+      return since >= grace && since <= END_RECEIPT_HORIZON_MS
     })
     for (const ticket of recentEnded) {
       const trigger = this.store.triggers.get(ticket.origin.triggerId)
@@ -5389,8 +5406,8 @@ export class SuperagentHost {
       const latestReportAt = ticket.assignments.findLast(a => a.report !== undefined)?.report?.at
       return target === undefined && (latestReportAt === undefined || Date.parse(decision.at) >= Date.parse(latestReportAt))
     }
-    // atomic() persists the whole state even without writes: keep idle passes outside it.
-    const ids = this.store.tickets.list().filter(answered).map(ticket => ticket.id)
+    // Zero-clone id scan (#1164): keep idle passes free of full-store structuredClone and persist.
+    const ids = this.store.tickets.idsWhere(answered)
     if (ids.length === 0) return
     this.store.atomic(() => {
       for (const id of ids) {

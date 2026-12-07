@@ -8,7 +8,7 @@ import { describe, expect, it, vi, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { signCard } from '../../src/card.ts'
-import { originClaimTeamWarning, isRootOriginUrl, requestAudiences, signOriginClaim, unboundCanonical, verifyOriginClaim, bodyBoundCanonical, originBodySha256 } from '../../src/origin-claim.ts'
+import { ORIGIN_CLAIM_CALLER_NOT_ASCII, originClaimTeamWarning, isRootOriginUrl, requestAudiences, signOriginClaim, unboundCanonical, verifyOriginClaim, bodyBoundCanonical, originBodySha256 } from '../../src/origin-claim.ts'
 import type { CardCacheEntry } from '../../src/runtime.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 
@@ -75,6 +75,28 @@ describe('OriginClaim audience binding', () => {
   it('#312 warns for an unsupported host team without changing the caller shape gate', () => {
     for (const team of ['dsh', 'zone-canvas', 'ABC-123']) expect(originClaimTeamWarning(team)).toBeUndefined()
     for (const team of ['', 'zone/canvas', 'space zone', '控制字符\n']) expect(originClaimTeamWarning(team)).toContain('Use ^[a-z0-9-]+$')
+  })
+  describe('#64 prerequisite: a host team that cannot be an HTTP header value is refused when signing, with a code', () => {
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const sign = (caller: string) => signOriginClaim({ url: 'http://127.0.0.1:9/a2a', method: 'POST', body: '{}' }, { caller, callerUrl: 'http://127.0.0.1:8/', privateKey, unbound: false, now: 1 })
+    it('a Chinese team name never reaches fetch as a header it cannot carry: signing throws ORIGIN_CLAIM_CALLER_NOT_ASCII', () => {
+      // What happened before: the header was produced, and fetch/Headers threw a ByteString TypeError naming no cause.
+      expect(() => new Headers({ 'X-A2A-Caller': '多平台部门' })).toThrow()
+      let error: unknown
+      try { sign('多平台部门') } catch (e) { error = e }
+      expect(error).toBeInstanceOf(Error)
+      expect((error as { code?: string }).code).toBe(ORIGIN_CLAIM_CALLER_NOT_ASCII)
+      expect(String((error as Error).message)).toContain('^[a-z0-9-]+$')
+      for (const team of ['控制字符\n', 'tab\tzone', 'café']) expect(() => sign(team), team).toThrow(expect.objectContaining({ code: ORIGIN_CLAIM_CALLER_NOT_ASCII }))
+    })
+    it('an ASCII team, valid or not, signs exactly as before (#312 compatibility boundary unchanged)', () => {
+      for (const team of ['dsh', 'zone-canvas', 'zone/canvas', 'space zone']) expect(sign(team)['X-A2A-Caller']).toBe(team)
+    })
+    it('the boot warning names the code for a team that cannot be signed at all', () => {
+      expect(originClaimTeamWarning('多平台部门')).toContain(ORIGIN_CLAIM_CALLER_NOT_ASCII)
+      expect(originClaimTeamWarning('zone/canvas')).not.toContain(ORIGIN_CLAIM_CALLER_NOT_ASCII)
+      expect(originClaimTeamWarning('dsh')).toBeUndefined()
+    })
   })
   it('#311 a CGNAT callerUrl needs a card cached at that exact URL or a reachable callback; a LAN alias cache is not enough', async () => {
     const cgnat = 'http://100.64.0.10:13080'

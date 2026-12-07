@@ -182,6 +182,7 @@ import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { pairingInventory } from './pairing-inventory.ts'
+import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
 import { registerSuperagentFaces } from './faces/superagent.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
@@ -2117,7 +2118,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // its absence as a pre-roster legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -4586,7 +4587,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
-    ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, peerStore, taskLedger,
+    ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)), peerStore, taskLedger,
     inFlightRoutes, recentActivity, joinedSessions, sessionNodes, canvasStore,
     teamMemberships, exposureStore, idempotencyStore, cardCache,
     id8, sessionTeamOf,
@@ -4828,9 +4829,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * caller label — the "能发即能收" invariant: whatever it addresses can
    * answer it with one route.
    */
-  const knownCanvasOwners = () => canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }]))
+  const knownCanvasOwners = () => canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }]), encodePublicKey(createPublicKey(nodePrivateKey)))
   const diagnoseCanvas = async (team: string, reason: string, caller?: string): Promise<string> => {
-    if (!new RegExp('^.+/canvas/[^/]+$').test(team)) return reason
+    const split = splitCanvasOwner(team)
+    if (!/^.+\/canvas\/[^/]+$/.test(split.team)) return reason
     try { await listDirectoryTeams(false, true) } catch (error) { return reason + ' — canvas discovery unavailable: ' + String(error) }
     const resolve = localHandleResolver()
     const localId = caller === undefined ? undefined : resolve(caller)
@@ -4839,9 +4841,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     if (caller !== undefined && cliDeposits.get(caller) !== undefined) {
       if (!config.forwardDirect) missing.push('home forwardDirect is off')
       if (config.isolated) missing.push('home is isolated')
-      const scope = ownerTeamScopeRouting ? await outboundScope(senderScopeRecords, caller, caller, team) : { ok: true as const }
+      const scope = ownerTeamScopeRouting ? await outboundScope(senderScopeRecords, caller, caller, split.team) : { ok: true as const }
       if (!scope.ok) missing.push('sender scope: ' + scope.error)
-      for (const owner of owners.filter(row => row.team === team && !row.local)) {
+      for (const owner of owners.filter(row => row.team === split.team && !row.local && (split.owner === undefined || splitCanvasOwner(row.id ?? '').owner === split.owner))) {
         if (!owner.members.includes(caller)) missing.push(owner.owner + ': caller is not an advertised canvas member')
         // #282 S3: no per-member link here; the owner's signed canvas is the return path.
         if (owner.members.every(member => member === caller)) missing.push(owner.owner + ': the canvas lists no receiving member besides the caller')
@@ -4907,6 +4909,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       const requestedMember=splitQualifiedMember(requestedReceiptTarget)
       if(requestedMember && localHandleResolver()(String(args.team).trim())!==undefined) args={...args,team:requestedMember.handle}
       const ownerQualified = splitCanvasOwner(String(args.team ?? '').trim())
+      const diagnosticTeam = ownerQualified.owner !== undefined ? `${ownerQualified.team}@${ownerQualified.owner}` : String(args.team ?? '').trim()
       const foreignOwner = ownerQualified.owner !== undefined && ownerQualified.owner !== ownCanvasFingerprint ? ownerQualified.owner : undefined
       if (ownerQualified.owner !== undefined) args = { ...args, team: ownerQualified.team }
       {
@@ -4952,7 +4955,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           const callerHandle = `${config.team}/${id8(scopeCaller)}`
           scopedCanvasCaller = { id: scopeCaller, handle: callerHandle }
           const scope = await outboundScope(senderScopeRecords, scopeCaller, callerHandle, String(args.team ?? '').trim())
-          if (!scope.ok) return localRoute({ ...scope, error: await diagnoseCanvas(args.team, scope.error, callerHandle) })
+          if (!scope.ok) return localRoute({ ...scope, error: await diagnoseCanvas(diagnosticTeam, scope.error, callerHandle) })
         }
       }
       let callerSession = resolveCallerLabel({
@@ -5086,7 +5089,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       }
       if (failures.length > 0) logger.warn(`route to team "${args.team}" exhausted its candidates: ${failures.join('; ')}`)
       const verdict = routeVerdict(args.team, failures, candidatePool.length)
-      return { ...verdict, error: await diagnoseCanvas(args.team, verdict.error, callerSession), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) } as unknown as Record<string, JsonValue>
+      return { ...verdict, error: await diagnoseCanvas(diagnosticTeam, verdict.error, callerSession), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) } as unknown as Record<string, JsonValue>
       }catch{retainDispatch=true;return {ok:false,acceptance:'unknown',task_id:taskId,error:'original dispatch or its final ledger commit is unresolved; reconcile this task id and retained reservation, do not resend the work',code:-32000,receipt:'none',peer_content:false}}finally{if(!routedReceipt&&!retainDispatch)try{taskLedger.releaseDispatch(taskId)}catch{logger.warn('a2a: dispatch reservation release remains blocked')}}
   }
 

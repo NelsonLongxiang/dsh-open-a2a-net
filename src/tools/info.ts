@@ -80,6 +80,7 @@ export interface InfoToolsDeps {
   readonly session: string
   readonly lanIp: string
   readonly ownCardUrl: string
+  readonly ownPublicKey?: string
   readonly peerStore: PeerStore
   readonly taskLedger: TaskLedger
   readonly nudgeEscalations?:()=>import('../nudge-observability.ts').NudgeEscalations
@@ -245,7 +246,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
             teams: {
               type: 'object',
               additionalProperties: true,
-              description: 'roster: roster teams declared before roster self-join was retired (2026-11-18); canvas: local workbench-assigned names (compatibility); canvasDetails: local/remote membership with qualified team, owner URL and memberCount.',
+              description: 'roster: roster teams declared before roster self-join was retired (2026-11-18); canvas: local workbench-assigned names (compatibility); canvasDetails: local/remote membership with qualified team, owner-qualified id (<zone>/canvas/<name>@<fp8>), owner URL and memberCount.',
             },
             allowlist: {
               type: 'object',
@@ -297,7 +298,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         const joined = joinedSessions.has(agentId)
         const live = sessionNodes.has(agentId)
         await listDirectoryTeams(false, true) // refresh through the existing bounded directory, not a second discovery path
-        const canvasDetails = canvasMemberships(canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), deps.ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }])), `${config.team}/${id8(agentId)}`, agentId, localHandleResolver())
+        const canvasDetails = canvasMemberships(canvasOwners(canvasStore.list().map(name => ({ name, team: canvasTeamOf(name), members: canvasStore.membersOf(name) })), deps.ownCardUrl, [...cardCache.entries()].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, card: entry.card }]), deps.ownPublicKey), `${config.team}/${id8(agentId)}`, agentId, localHandleResolver())
         const refusals = teamAuditRing
           .filter(entry => entry.id === agentId && !entry.ok)
           .slice(-3)

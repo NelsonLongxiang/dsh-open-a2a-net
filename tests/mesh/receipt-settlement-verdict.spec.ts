@@ -37,7 +37,7 @@ const rowFor = async (node: MeshNode, id: Id, transport: string): Promise<Row | 
 
 describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () => {
   it('wire: the owed identity settles; a stranger, an unknown task and a second settler are none; the owner\'s replay stays settled', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-wire', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-wire', team: 'dsh', sessionNodes: true, port: await reservePort() })
     try {
       for (const id of [CALLER, OWER, STRANGER]) await deposit(a, id, id === OWER)
       expect((await send(a, CALLER, handleOf(OWER), 'v-1')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
@@ -63,7 +63,7 @@ describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () =>
   }, 90_000)
 
   it('local: a receipt routed in-process into a CLI mailbox carries the verdict; one for a task not owed here is none', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
     try {
       await deposit(a, CALLER, false)
       const route = a.ctx.tools.get('a2a_route')!
@@ -117,7 +117,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
   }, 90_000)
 
   it('local: a late final receipt for an abandoned task is refused (task-ended), never settled', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
     try {
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
       await deposit(a, CALLER, false)
@@ -133,7 +133,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
 
 describe('#884 review B3: a revival of a dead-lettered row by its owing identity is settled (real host)', () => {
   it('the owed row goes dead with the stale sweep; the owing identity\'s final receipt revives and settles it', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-verdict-dead', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-dead', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500, port: await reservePort() })
     try {
       for (const id of [CALLER, OWER]) await deposit(a, id, id === OWER)
       expect((await send(a, CALLER, handleOf(OWER), 'v-dead-1')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })

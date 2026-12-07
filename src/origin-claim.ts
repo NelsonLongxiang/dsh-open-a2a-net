@@ -122,6 +122,9 @@ export function signOriginClaim(target: OriginClaimTarget, signer: {
   readonly now: number
 }): Record<string, string> {
   const { caller, callerUrl, privateKey, now: ts } = signer
+  // #64 prerequisite: refuse here, with a code, what fetch would refuse later with a bare ByteString error. ASCII teams outside
+  // ^[a-z0-9-]+$ still sign as before (#312 compatibility boundary: warn, never tighten); only unsendable ones stop.
+  if (!headerSafeCaller.test(caller)) throw Object.assign(new Error(`${ORIGIN_CLAIM_CALLER_NOT_ASCII}: the host team cannot be carried in the X-A2A-Caller header; use ^[a-z0-9-]+$`), { code: ORIGIN_CLAIM_CALLER_NOT_ASCII })
   const sign = (text: string): string => edSign(undefined, Buffer.from(text, 'utf8'), privateKey).toString('base64')
   const headers: Record<string, string> = {
     'X-A2A-Caller': caller,
@@ -178,9 +181,15 @@ export function requestAudiences(req: IncomingMessage, configured: readonly stri
 }
 
 const originClaimCallerShape = /^[a-z0-9-]+$/i
+/** #64 prerequisite: the code a host team that cannot be carried in an HTTP header is refused with when signing. */
+export const ORIGIN_CLAIM_CALLER_NOT_ASCII = 'ORIGIN_CLAIM_CALLER_NOT_ASCII'
+/** Printable ASCII only: anything else cannot travel in the X-A2A-Caller header (fetch throws a bare ByteString TypeError). */
+const headerSafeCaller = /^[\x20-\x7e]+$/
 /** #312: explain unsupported host zone configuration without changing startup or signature policy. */
 export function originClaimTeamWarning(team: string): string | undefined {
-  return originClaimCallerShape.test(team) ? undefined : 'a2a: configured host team contains invalid characters; OriginClaim cannot produce a verifiable host identity. Use ^[a-z0-9-]+$ (no slash).'
+  if (originClaimCallerShape.test(team)) return undefined
+  if (!headerSafeCaller.test(team)) return `a2a: configured host team is not printable ASCII (${ORIGIN_CLAIM_CALLER_NOT_ASCII}); every signed peer request will be refused before it is sent. Use ^[a-z0-9-]+$ for team and keep a display name elsewhere (e.g. seatName).`
+  return 'a2a: configured host team contains invalid characters; OriginClaim cannot produce a verifiable host identity. Use ^[a-z0-9-]+$ (no slash).'
 }
 
 /**

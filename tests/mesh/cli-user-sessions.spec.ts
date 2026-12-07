@@ -314,3 +314,66 @@ describe('#951 S1 user session prompt --wake (the host mode trigger)', () => {
     expect(seen).toEqual([])
   })
 })
+
+describe('#951 S1b user session release', () => {
+  const sid = 'session-bbbbbbbbbbbbbbbb'
+  const rel = 'release-11111111-2222-3333-4444-555555555555'
+  const row = (state: string, extra: Record<string, unknown> = {}) => ({ release: rel, id: sid, when: 'idle:30', then: 'steer', state, expires_at: '2026-12-08T09:00:00.000Z', chars: 6, sha256: 'a'.repeat(64), ...extra })
+  it('arm sends action, seat, mode, condition, expiry, request id and the text after --, and prints the release', async () => {
+    answer.body = { ok: true, ...row('armed') }
+    const r = await run('user', 'session', 'release', 'arm', sid, '--steer', '--when', 'idle:30', '--expires-hours', '12', '--request-id', 'r-9', '--', '--醒了先看', '#12')
+    expect(r.code, r.err).toBe(0)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/user/session/release' })
+    expect(seen[0]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'arm', id: sid, then: 'steer', when: 'idle:30', text: '--醒了先看 #12', expires_hours: 12, request_id: 'r-9' })
+    expect(r.out).toContain(`armed ${rel} for ${sid}`); expect(r.out).toContain('idle:30 → steer  armed'); expect(r.out).not.toContain('dshod_')
+  })
+  it('--wake arms mode trigger; without --expires-hours none is sent; a replay is said so', async () => {
+    answer.body = { ok: true, ...row('armed', { then: 'trigger', when: 'at:2026-12-07T12:00:00.000Z' }), replayed: true }
+    const r = await run('user', 'session', 'release', 'arm', sid, '--wake', '--when', 'at:2026-12-07T12:00:00Z', '--', '稍后')
+    expect(r.code, r.err).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'arm', id: sid, then: 'trigger', when: 'at:2026-12-07T12:00:00Z', text: '稍后' })
+    expect(r.out).toContain('replayed')
+  })
+  it.each([
+    ['no mode', [sid, '--when', 'idle:30', '--', 'x']],
+    ['two modes', [sid, '--steer', '--queue', '--when', 'idle:30', '--', 'x']],
+    ['no --when', [sid, '--steer', '--', 'x']],
+    ['no text', [sid, '--steer', '--when', 'idle:30']],
+    ['bad --expires-hours', [sid, '--steer', '--when', 'idle:30', '--expires-hours', 'soon', '--', 'x']],
+  ])('arm with %s is a usage error and sends nothing', async (_n, args) => {
+    const r = await run('user', 'session', 'release', 'arm', ...args)
+    expect(r.code).toBe(2); expect(seen).toEqual([])
+  })
+  it('a refused arm exits non-zero with the host error and code', async () => {
+    answer = { status: 400, body: { ok: false, code: 'when', error: 'use idle:10..1440 or an ISO at: time between 5 minutes and 7 days ahead and before expiry' } }
+    const r = await run('user', 'session', 'release', 'arm', sid, '--queue', '--when', 'idle:5', '--', 'x')
+    expect(r.code).toBe(1); expect(r.err).toContain('idle:10..1440')
+  })
+  it('withdraw sends the release id and prints the withdrawn row; a release no longer armed is refused', async () => {
+    answer.body = { ok: true, ...row('withdrawn') }
+    const r = await run('user', 'session', 'release', 'withdraw', rel)
+    expect(r.code, r.err).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ action: 'withdraw', release: rel })
+    expect(r.out).toContain(`withdrew ${rel}`); expect(r.out).toContain('withdrawn')
+    answer = { status: 409, body: { ok: false, code: 'not-armed', error: 'the release is no longer armed' } }
+    const again = await run('user', 'session', 'release', 'withdraw', rel, '--json')
+    expect(again.code).toBe(1); expect(JSON.parse(again.out)).toMatchObject({ ok: false, code: 'not-armed' })
+    seen = []
+    expect((await run('user', 'session', 'release', 'withdraw')).code).toBe(2); expect(seen).toEqual([])
+  })
+  it('list reads all releases or one seat\'s, one line each with its finish code', async () => {
+    answer.body = { ok: true, releases: [row('armed'), row('failed', { release: 'release-99999999-2222-3333-4444-555555555555', code: 'not-live' })] }
+    const all = await run('user', 'session', 'release', 'list')
+    expect(all.code, all.err).toBe(0)
+    expect(seen[0]).toMatchObject({ method: 'GET', url: '/__dsh_a2a/user/session/releases' })
+    expect(all.out).toContain('2 releases'); expect(all.out).toContain('failed'); expect(all.out).toContain('(not-live)')
+    seen = []; answer.body = { ok: true, releases: [] }
+    const one = await run('user', 'session', 'release', 'list', sid)
+    expect(seen[0]!.url).toBe(`/__dsh_a2a/user/session/releases?id=${sid}`); expect(one.out).toContain(`0 releases for ${sid}`)
+  })
+  it('an unknown release subcommand is a usage error and sends nothing', async () => {
+    const r = await run('user', 'session', 'release', 'fire', rel)
+    expect(r.code).toBe(2); expect(seen).toEqual([])
+  })
+})

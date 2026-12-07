@@ -9,7 +9,7 @@
  *   a2a status    ↔ a2a_status     网络健康：peers/在途/活动环 + 户口状态
  *   a2a tasks     ↔ a2a_tasks      账本三层：pending/dead/archived
  *   a2a probe     ↔ a2a_probe      可达性：peer 评分/链接/验证状态
- *   a2a tell-host                  投给宿主进程队信箱的单向消息（旧名 report 保留一个版本；与 a2a_report 的报告环不是一回事）
+ *   a2a tell-host                  投给宿主进程队信箱的单向消息（与 a2a_report 的报告环不是一回事）
  *   a2a exposure  ↔ a2a_exposure   会话暴露档 —— CLI 无会话面，见 N/A 说明
  *   入队 —— 名册自入队已退役（2026-11-18）；CLI 以「拉卡入队」
  *                                  等价：属主把 CLI 成员卡拖进 canvas 队
@@ -51,14 +51,14 @@ usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
 对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks · probe · tell-host <msg…> [--task ID]
-CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · help · version (also --version)
+CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -123,7 +123,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--expect', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
+const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 
@@ -400,7 +400,7 @@ function printAlignment() {
     ['a2a status', 'a2a_status', '网络健康（peers/在途/活动环）+ 户口状态'],
     ['a2a tasks', 'a2a_tasks', '账本三层（pending/dead/archived）'],
     ['a2a probe', 'a2a_probe', 'peer 可达性（评分/链接/验证，读暖态）'],
-    ['a2a tell-host', '（无对应工具）', '投给宿主进程队信箱的单向消息；a2a_report 写的是宿主的报告环，二者不同（旧名 a2a report 保留一个版本）'],
+    ['a2a tell-host', '（无对应工具）', '投给宿主进程队信箱的单向消息；a2a_report 写的是宿主的报告环，二者不同'],
     ['a2a file send/fetch', 'a2a_file_send/fetch', '文件通道（CLI 只能从自己的 home 宿主拉取）'],
     ['a2a file grants/revoke', 'a2a_file_grants/revoke', '管理自己在 home 宿主上的文件授权（签名证明身份）'],
     ['（N/A）', 'a2a_exposure', '暴露档是会话面概念——CLI 无会话；户口即其可见性'],
@@ -1447,7 +1447,13 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
         refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
       }
     }
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    const answer = await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) })
+    // #929: a question whose option needs input is refused with its card and options; show them numbered so the owner can
+    // answer with --option o<n> without first listing the decision cards.
+    if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
+      die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
+    }
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
@@ -1513,7 +1519,50 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       })
       return
     }
-    usage('usage: a2a user session read <id> … | a2a user session state <id> | a2a user session prompt <id> (--steer|--queue|--wake) -- <text…> | a2a user session stop <id> [--request-id R]')
+    // #951 S1b: a line armed to go to a seat later (when it has been idle N minutes, or at a time), withdrawn while still armed,
+    // and the list of armed and recent releases. The host owns the condition, the expiry and the audit; the CLI only shapes the call.
+    if (op === 'release') {
+      const sub2 = id
+      const show = r => `  ${String(r.release)}  ${String(r.id)}  ${String(r.when)} → ${String(r.then)}  ${String(r.state)}  expires ${String(r.expires_at)}  ${String(r.chars)} chars${typeof r.code === 'string' ? `  (${r.code})` : ''}`
+      if (sub2 === 'arm') {
+        const [target, ...textWords] = rest
+        const text = textWords.join(' ')
+        const modes = [['--steer', 'steer'], ['--queue', 'queue'], ['--wake', 'trigger']].filter(([f]) => has(f)).map(([, m]) => m)
+        const when = flag('--when')
+        const hoursRaw = flag('--expires-hours')
+        const hours = hoursRaw === undefined ? undefined : Number(hoursRaw)
+        if (target === undefined || text === '' || modes.length !== 1 || when === undefined || (hours !== undefined && !Number.isFinite(hours))) {
+          usage('usage: a2a user session release arm <session id> (--steer | --queue | --wake) --when idle:<10..1440> | at:<ISO time> [--expires-hours H] [--request-id R] -- <text…>')
+        }
+        const requestId = flag('--request-id')
+        printOut(await userCall('POST', '/__dsh_a2a/user/session/release', { action: 'arm', id: target, then: modes[0], when, text, ...(hours === undefined ? {} : { expires_hours: hours }), ...(requestId === undefined ? {} : { request_id: requestId }) }), out => {
+          console.log(`[user] armed ${String(out.release)} for ${String(out.id)}${out.replayed === true ? ' (replayed: this request id was already armed)' : ''}`)
+          console.log(show(out))
+        })
+        return
+      }
+      if (sub2 === 'withdraw') {
+        const [release] = rest
+        if (release === undefined || rest.length !== 1) usage('usage: a2a user session release withdraw <release id>')
+        printOut(await userCall('POST', '/__dsh_a2a/user/session/release', { action: 'withdraw', release }), out => {
+          console.log(`[user] withdrew ${String(out.release)}`)
+          console.log(show(out))
+        })
+        return
+      }
+      if (sub2 === 'list') {
+        const [target] = rest
+        if (rest.length > 1) usage('usage: a2a user session release list [<session id>]')
+        printOut(await userCall('GET', `/__dsh_a2a/user/session/releases${target === undefined ? '' : `?id=${encodeURIComponent(target)}`}`), out => {
+          const rows = Array.isArray(out.releases) ? out.releases : []
+          console.log(`[user] ${String(rows.length)} release${rows.length === 1 ? '' : 's'}${target === undefined ? '' : ` for ${target}`}`)
+          for (const r of rows) console.log(show(r))
+        })
+        return
+      }
+      usage('usage: a2a user session release arm <session id> (--steer|--queue|--wake) --when W [--expires-hours H] [--request-id R] -- <text…> | release withdraw <release id> | release list [<session id>]')
+    }
+    usage('usage: a2a user session read <id> … | a2a user session state <id> | a2a user session prompt <id> (--steer|--queue|--wake) -- <text…> | a2a user session stop <id> [--request-id R] | a2a user session release arm|withdraw|list …')
   }
   if (sub === 'api') {
     const [method, path] = words
@@ -2356,21 +2405,33 @@ async function main() {
     console.log(`deposit     ${depositLine(list, identity().handle, 'OFFLINE')}`)
     return
   }
+  if (cmd === 'doctor') {
+    // #838: the read-only network doctor. This host's own control-gated face, the credential 'status' already uses, GET only.
+    const peer = flag('--peer')
+    if (positionals().length !== 0 || (has('--peer') && (peer === undefined || peer === ''))) usage('usage: a2a doctor [--peer <one of this host peers>] [--json]')
+    const { doctorLines } = await import('./net-doctor.mjs')
+    const res = await homeFetch(`${home()}/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`, { headers: keyHeaders() })
+    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
+    const report = await replyOf(res)
+    if (res.status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(res.status)}: ${String(report?.error ?? 'no report')}${res.status === 404 ? ' (a host before the network doctor, #838)' : ''}`)
+    if (has('--json')) { console.log(JSON.stringify(report)); return }
+    for (const text of doctorLines(report, home())) console.log(text)
+    return
+  }
   if (cmd === 'receipt') { await cmdReceipt(); return }
   if (cmd === 'admission') { await cmdAdmission(); return }
   if (cmd === 'superagent') { await cmdSuperagent(); return }
   if (cmd === 'user') { await cmdUser(); return }
   if (cmd === 'ticket') { await cmdTicket(); return }
   if (cmd === 'pi') { await cmdPi(); return }
-  if (cmd === 'tell-host' || cmd === 'report') {
-    // Redundancy review 2026-11-18: `report` shared its name with the a2a_report tool, which writes the host's report ring;
-    // this command is a one-way message into the host's process-team mailbox. The old name works for one more version.
-    if (cmd === 'report') console.error('[report] deprecated: use a2a tell-host (same command; report is the a2a_report tool, a different thing)')
+  if (cmd === 'tell-host') {
+    // Redundancy review 2026-11-18 (#741 / #282): `tell-host` replaced `report` (retired after its one-version
+    // grace window) so the one-way host mailbox command no longer collides with the `a2a_report` model tool.
     const text = positionals().join(' ')
     if (text === '') usage('usage: a2a tell-host <message…> — one-way message into the host process-team mailbox')
-    // A report is a fresh task into the home mailbox, wrapped in a prefix, so a receipt
+    // A tell-host message is a fresh task into the home mailbox, wrapped in a prefix, so a receipt
     // sent this way never reads as one: the caller's row stays owed. Point at `receipt`.
-    if (/^\s*\[A2A receipt\]/.test(text)) usage('report: this text is a receipt — a report wraps it so it never settles the task; send it with: a2a receipt <task_id> [--outcome O] <one line…>')
+    if (/^\s*\[A2A receipt\]/.test(text)) usage('tell-host: this text is a receipt — tell-host wraps it so it never settles the task; send it with: a2a receipt <task_id> [--outcome O] <one line…>')
     await sendDirect('report', { team: await homeZone(), message: `[a2a-net cli report] ${text}`, caller_session: identity().handle, wait: false, task_id: taskFlag() ?? newTaskId() })
     return
   }
@@ -2379,6 +2440,11 @@ async function main() {
     console.log(`[revoke] ${out.ok === true ? 'deregistered' : 'nothing to revoke'}`)
     return
   }
+  const RETIRED_COMMANDS = new Map([
+    ['report', 'retired command "report": use "a2a tell-host <message…>" (a2a_report is the model tool for the host report ring, a different thing)'],
+  ])
+  const retiredHint = RETIRED_COMMANDS.get(cmd)
+  if (retiredHint !== undefined) usage(retiredHint)
   // No command, or one this CLI does not know: usage error (exit 2), help on stderr.
   console.error(cmd === '' ? USAGE : `unknown command "${cmd}"\n\n${USAGE}`)
   process.exit(2)
