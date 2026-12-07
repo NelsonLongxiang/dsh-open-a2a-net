@@ -44,15 +44,21 @@ export function parseContextTurns(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= OBSERVER_CONTEXT_TURNS_MAX ? value : undefined
 }
 
+// A private key block, closed or not (#1135 B1): the whole text is credential content.
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
+// A Cookie / Set-Cookie header carries every pair to the end of the line (#1135 B3); `cookie=value` is one value.
+const COOKIE_HEADER = /\b(set-cookie|cookie)("?\s*:\s*)[^\r\n"]*/gi
 const DELEGATE_OR_COOKIE = /\b(x-dsh-owner-delegate|cookie|set-cookie)("?\s*[:=]\s*"?|\s+)[^\s"'&,;}]+/gi
 const DELEGATE_TOKEN = /\bdshod_[A-Za-z0-9_-]+/g
 // Before the shared preview: there `Authorization: Bearer x` blanks the word Bearer and leaves the token itself.
 const BEARER = /\b(Bearer|Basic)\s+[^\s"'&,;}]+/gi
+// Any Authorization scheme (Token, Digest, ApiKey, …): the value after the scheme is blanked too (#1135 B2).
+const AUTHORIZATION = /\b(authorization"?\s*:\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n"]+/gi
 
 /** One text field as the observer may see it: credential places blanked whole, secret-looking values blanked, then cut. */
 export function redactContextText(text: string, cap = OBSERVER_CONTEXT_TEXT_CAP): string {
-  if (credentialAccess(text).includes('credential-file')) return CREDENTIAL_CONTENT_REDACTED
-  const scrubbed = text.replace(DELEGATE_OR_COOKIE, '$1$2<redacted>').replace(DELEGATE_TOKEN, '<redacted>').replace(BEARER, '$1 <redacted>')
+  if (credentialAccess(text).includes('credential-file') || PRIVATE_KEY_BLOCK.test(text)) return CREDENTIAL_CONTENT_REDACTED
+  const scrubbed = text.replace(AUTHORIZATION, '$1$2$3<redacted>').replace(COOKIE_HEADER, '$1$2<redacted>').replace(DELEGATE_OR_COOKIE, '$1$2<redacted>').replace(DELEGATE_TOKEN, '<redacted>').replace(BEARER, '$1 <redacted>')
   return redactedPreview(scrubbed, cap)
 }
 
@@ -69,6 +75,8 @@ const atOf = (turn: TranscriptTurn): number | null => turn.lines.find(l => l.tim
 
 /** The newest `count` turns, oldest first, as the observer may read them. */
 export function contextTurns(turns: readonly TranscriptTurn[], count: number, agentKinds: ReadonlySet<string>): ContextTurn[] {
+  // slice(-0) is the whole log: a count below one reads nothing (#1135 N2).
+  if (!(count >= 1)) return []
   return turns.slice(-count).map(turn => {
     const replies = turn.lines.filter(l => l.role === 'assistant').map(l => l.text)
     return {
@@ -83,6 +91,7 @@ export function contextTurns(turns: readonly TranscriptTurn[], count: number, ag
 
 /** The failed tool calls in the newest `count` turns. R1a keeps the code only, so there is no message to leak. */
 export function contextErrors(turns: readonly TranscriptTurn[], count: number): ContextError[] {
+  if (!(count >= 1)) return []
   return turns.slice(-count).flatMap(turn => turn.toolCalls.filter(c => c.error !== undefined).map(c => ({ turnIndex: turn.turn, at: atOf(turn), tool: c.name, code: c.error!.code })))
 }
 
@@ -132,12 +141,13 @@ export function readObserverContext(deps: ObserverContextDeps, actor: string, ar
     const rows = contextTurns(log, count, deps.agentKinds)
     let truncated = false
     // Drop the oldest turns until the answer fits; never cut a turn in half.
-    while (rows.length > 0 && bytesOf({ ok: true, session, view, turns: rows, truncated: true }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
+    // Measure the answer as it will be sent: `truncated: false` is one byte longer than `true` (#1135 B4).
+    while (rows.length > 0 && bytesOf({ ok: true, session, view, turns: rows, truncated }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
     answer = { ok: true, session, view, turns: rows, truncated }
   } else {
     const rows = contextErrors(log, count)
     let truncated = false
-    while (rows.length > 0 && bytesOf({ ok: true, session, view, errors: rows, truncated: true }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
+    while (rows.length > 0 && bytesOf({ ok: true, session, view, errors: rows, truncated }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
     answer = { ok: true, session, view, errors: rows, truncated }
   }
   let written = false

@@ -124,6 +124,56 @@ describe('#931 R1b what the observer sees', () => {
   })
 })
 
+describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
+  it('B1: a private key block, closed or not, blanks the whole text', () => {
+    expect(redactContextText('here it is\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END ' + 'OPENSSH PRIVATE KEY-----')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('-----BEGIN OPENSSH PRIVATE KEY-----\nabc')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('-----BEGIN ' + 'RSA PRIVATE KEY-----')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('-----BEGIN PUBLIC KEY-----')).not.toBe(CREDENTIAL_CONTENT_REDACTED)
+  })
+  it('B2: an Authorization header of any scheme loses its value, short or long', () => {
+    for (const [scheme, secret] of [['Token', 'ghp_s3cr3t12'], ['Token', 'mysecret123'], ['Digest', 'username=a,response=zz9'], ['ApiKey', 'k-123456']]) {
+      const out = redactContextText(`Authorization: ${scheme} ${secret}`)
+      expect(out, scheme).not.toContain(secret)
+      expect(out, scheme).toMatch(/^Authorization: /)
+    }
+  })
+  it('B3: every pair of a Cookie or Set-Cookie header is blanked, to the end of the line only', () => {
+    const out = redactContextText('Cookie: theme=dark; session=s3cr3t999; auth=tok1234\nnext line stays')
+    for (const secret of ['s3cr3t999', 'tok1234', 'dark']) expect(out).not.toContain(secret)
+    expect(out).toContain('next line stays')
+    expect(redactContextText('Set-Cookie: sid=abc123; Path=/; HttpOnly')).not.toContain('abc123')
+  })
+  it('B4: an answer is never over the cap, truncated or not, on every size near it', () => {
+    for (let pad = 0; pad < 40; pad += 1) {
+      const log = Array.from({ length: 11 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: 'ab '.repeat(300) + 'c'.repeat(pad % 7) }, 'cd '.repeat(310 + pad)))
+      const { d } = deps({}, log)
+      for (const view of ['turns', 'errors'] as const) {
+        const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 11, view })
+        expect(Buffer.byteLength(JSON.stringify(out), 'utf8'), `${view} pad ${String(pad)}`).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
+      }
+    }
+  })
+  it('N1: the errors view is cut to the cap too, dropping the oldest failures', () => {
+    const fail = (n: number) => Array.from({ length: 40 }, (_, k) => ({ callId: `c${String(n)}-${String(k)}`, name: 'tool_' + 'x'.repeat(20), error: { code: 'E_' + 'Y'.repeat(30) } }))
+    const log = Array.from({ length: 20 }, (_, i) => turn(i + 1, null, 'ok', fail(i)))
+    const { d } = deps({}, log)
+    const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 20, view: 'errors' })
+    expect(out.ok && out.view === 'errors').toBe(true)
+    if (!out.ok || out.view !== 'errors') return
+    expect(out.truncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(out), 'utf8')).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
+    expect(out.errors.at(-1)!.turnIndex).toBe(20)
+  })
+  it('N2: a count below one reads nothing, never the whole log', () => {
+    const log = [turn(1, { kind: 'a2a-direct', text: 'a' }, 'b', [{ callId: 'x', name: 'n', error: { code: 'E' } }])]
+    for (const n of [0, -1, Number.NaN]) {
+      expect(contextTurns(log, n, AGENT), String(n)).toEqual([])
+      expect(contextErrors(log, n), String(n)).toEqual([])
+    }
+  })
+})
+
 describe('#931 R1b audit first', () => {
   it('writes one metadata row with the byte count of the answer, and never the text', () => {
     const { d, audits } = deps({}, [turn(1, { kind: 'a2a-direct', text: 'secret plan' }, 'reply text')])
