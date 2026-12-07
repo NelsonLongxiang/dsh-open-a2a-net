@@ -68,6 +68,76 @@ describe('#990 outbox, decisions and triggers follow their tickets', () => {
   })
 })
 
+describe('#1136 review fixes (FAIL 7471749832)', () => {
+  const evalThread = (key: string, triggerIds: string[], primary = triggerIds[0]) => ({ ...(thread(key) as object), evaluating: { triggerIds, primary, at: ago(5) } }) as never
+  it('B1: a trigger in a running eval and the decisions on that thread stay', () => {
+    const plan = planStateRetention(base({ threads: [evalThread('th-eval', ['tr-in-eval'])], triggers: [trigger('tr-in-eval', 9)], decisions: [decision('d-on-eval', 9, 'th-eval', [])] }), KEEP)
+    expect(plan.triggers).toEqual([])
+    expect(plan.decisions).toEqual([])
+    const primaryOnly = planStateRetention(base({ threads: [evalThread('th2', [], 'tr-primary')], triggers: [trigger('tr-primary', 9)] }), KEEP)
+    expect(primaryOnly.triggers).toEqual([])
+  })
+  it('B2: an ended ticket with undelivered input, a pending or running assignment, or an open question stays', () => {
+    const plan = planStateRetention(base({ tickets: [
+      ticket('t-wake', 9, { undelivered: ['in-1'] }),
+      ticket('t-running', 9, { assignments: [{ state: 'running' }] }),
+      ticket('t-pending', 9, { assignments: [{ state: 'pending' }] }),
+      ticket('t-asking', 9, { attention: { question: 'q' } }),
+      ticket('t-done', 9, { assignments: [{ state: 'ended' }] }),
+    ] }), KEEP)
+    expect(plan.tickets).toEqual(['t-done'])
+  })
+  it('B3: rows whose ticket or decision an earlier run removed are still collected once old (bounded across runs)', () => {
+    const plan = planStateRetention(base({
+      outbox: [message('m-orphan-old', 'sent', 30, 'long-gone'), message('m-orphan-new', 'sent', 1, 'long-gone'), message('m-orphan-pending', 'pending', 30, 'long-gone')],
+      triggers: [trigger('tr-orphan', 30)],
+      dispositions: [['tr-orphan', disp(['long-gone'], { decisionId: 'd-long-gone' })]],
+      decisions: [decision('d-orphan', 30, 'q', [], 'long-gone')],
+      threads: [thread('q')],
+    }), KEEP)
+    expect(plan.outbox).toEqual(['m-orphan-old'])
+    expect(plan.triggers).toEqual(['tr-orphan'])
+    expect(plan.decisions).toEqual(['d-orphan'])
+  })
+  it('B3: two runs in a row: what the first kept because it was pending goes in the second once it is sent and old', () => {
+    const now2 = NOW + 30 * DAY
+    const after = planStateRetention(base({ outbox: [{ ...message('m-was-pending', 'sent', 0, 'gone'), sentAt: new Date(NOW).toISOString() }] }), { now: now2, keepMs: 2 * DAY })
+    expect(after.outbox).toEqual(['m-was-pending'])
+  })
+  it('B4: a decision of a removed ticket stays while its thread is busy, its trigger waits, or it is recent', () => {
+    const plan = planStateRetention(base({
+      tickets: [ticket('gone', 9)],
+      threads: [thread('busy', ['tr-w']), thread('quiet')],
+      decisions: [decision('d-busy', 9, 'busy', [], 'gone'), decision('d-waits', 9, 'quiet', ['tr-w'], 'gone'), decision('d-recent', 0.1, 'quiet', [], 'gone'), decision('d-old', 9, 'quiet', [], 'gone')],
+    }), KEEP)
+    expect(plan.tickets).toEqual(['gone'])
+    expect(plan.decisions).toEqual(['d-old'])
+  })
+  it('N1: a disposition that reached a kept ticket through handbacks or context keeps its trigger', () => {
+    const plan = planStateRetention(base({
+      tickets: [ticket('kept')],
+      triggers: [trigger('t-hb', 9), trigger('t-ctx', 9)],
+      dispositions: [['t-hb', disp([], { handbacks: [{ ticketId: 'kept', reason: 'r', at: ago(9) }] })], ['t-ctx', disp([], { context: ['kept'] })]],
+    }), KEEP)
+    expect(plan.triggers).toEqual([])
+  })
+  it('N2: a ticket id is matched as a whole quoted value, not as a substring of a longer id', () => {
+    const plan = planStateRetention(base({ tickets: [ticket('t1', 9), ticket('t10')] }), KEEP)
+    expect(plan.tickets).toEqual(['t1'])
+  })
+  it('N2: an empty plan does not rewrite the file', () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'state-retention-empty-')), 'state.json')
+    const store = new JsonRepositories(path)
+    store.atomic(() => store.tickets.save(ticket('kept')))
+    const before = statSync(path).mtimeMs
+    writeFileSync(path, readFileSync(path, 'utf8'))
+    const marker = statSync(path).mtimeMs
+    store.prune({ horizon: ago(2), tickets: [], triggers: [], decisions: [], outbox: [] })
+    expect(statSync(path).mtimeMs).toBe(marker)
+    expect(before).toBeGreaterThan(0)
+  })
+})
+
 describe('#990 JsonRepositories.prune', () => {
   const fill = (store: JsonRepositories) => store.atomic(() => {
     store.tickets.save(ticket('gone', 9)); store.tickets.save(ticket('kept'))

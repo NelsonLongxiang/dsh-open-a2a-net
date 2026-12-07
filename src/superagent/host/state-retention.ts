@@ -10,17 +10,20 @@
  * Read-side trimming (#1088 / #1122: `only`, `summary=1`) shrinks what a reader is sent; this shrinks what is kept.
  *
  * Kept, whatever its age (fail closed — a row is dropped only when it is provably dead):
- *  - every open ticket, every ticket that ended at or after the horizon, and any ended ticket whose id a kept ticket names;
+ *  - every open ticket, every ticket that ended at or after the horizon, any ended ticket that still has undelivered inputs,
+ *    a pending or running assignment or an open question, and any ended ticket whose id a kept ticket names;
  *  - every pending outbox row, and every row of a kept ticket;
- *  - every decision of a kept ticket, and any decision on a thread with triggers waiting;
- *  - every trigger waiting on a thread, named by a kept decision or a kept ticket, or whose disposition reaches a kept ticket
+ *  - every decision of a kept ticket, and any decision on a thread with triggers waiting or an eval running;
+ * Rows whose ticket or decision is already gone (an earlier run, a hand prune) are judged by the same age rule, so repeated
+ * runs keep the document bounded.
+ *  - every trigger waiting on a thread or in its running eval, named by a kept decision or a kept ticket, or whose disposition reaches a kept ticket
  *    or a kept decision; a disposition goes with its trigger;
  *  - every thread (their count stays small; dropped ids left in a thread's lists are ended work and resolve to nothing).
  *  - a row whose timestamp cannot be read.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/state-retention
  */
 
-import type { Decision, Thread, Ticket, Trigger, TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
+import { latestAssignment, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StoredMessage } from './store.ts'
 
 /** The rows a plan reads: the same arrays the state document holds. */
@@ -58,50 +61,62 @@ export function planStateRetention(input: RetentionInput, options: { readonly no
   const horizon = options.now - options.keepMs
 
   // Tickets: ended before the horizon, and not named by any ticket that stays (a parent, a follow, an answer).
-  const candidates = new Set(input.tickets.filter(t => t.ended !== undefined && older(t.ended.at, horizon)).map(t => t.id))
+  // B2 (#1136 review): an ended ticket that still has undelivered inputs, a pending or running assignment, or an open
+  // question is live work the engine wakes again; it is never a candidate.
+  const idle = (t: Ticket): boolean => t.undelivered.length === 0 && t.attention === undefined && !['pending', 'running'].includes(latestAssignment(t)?.state ?? '')
+  const candidates = new Set(input.tickets.filter(t => t.ended !== undefined && older(t.ended.at, horizon) && idle(t)).map(t => t.id))
   let keptText = input.tickets.filter(t => !candidates.has(t.id)).map(t => JSON.stringify(t)).join('\n')
   // Naming is transitive: a candidate named by a kept ticket stays, and then what it names stays too.
   for (let changed = true; changed;) {
     changed = false
     for (const id of candidates) {
-      if (!keptText.includes(id)) continue
+      if (!keptText.includes(JSON.stringify(id))) continue
       candidates.delete(id)
       keptText += '\n' + JSON.stringify(input.tickets.find(t => t.id === id))
       changed = true
     }
   }
   const goneTickets = candidates
-  const keptTicket = (id: string | undefined): boolean => id !== undefined && !goneTickets.has(id)
+  // B3 (#1136 review): decide by what is still kept, not by what this run removes, so rows whose ticket or decision an
+  // earlier run (or a hand prune) already removed are collected too and the file stays bounded across runs.
+  const keptTicketIds = new Set(input.tickets.filter(t => !goneTickets.has(t.id)).map(t => t.id))
+  const keptTicket = (id: string | undefined): boolean => id !== undefined && keptTicketIds.has(id)
 
   // Outbox: never a pending row; a kept ticket's rows stay; a gone ticket's rows go; a row of no ticket goes once old.
   const outbox = input.outbox.filter(row => {
     if (row.status === 'pending') return false
     const ticketId = row.message.ticketId
-    if (ticketId !== undefined) return goneTickets.has(ticketId)
+    if (keptTicket(ticketId)) return false
+    if (ticketId !== undefined && goneTickets.has(ticketId)) return true
+    // No ticket, or a ticket no longer in the document: goes once its terminal time is old.
     return older(row.sentAt ?? row.droppedAt ?? row.queuedAt, horizon)
   }).map(row => row.message.id)
 
-  const waiting = new Set(input.threads.flatMap(th => th.pending))
-  const busyThreads = new Set(input.threads.filter(th => th.pending.length > 0).map(th => th.key))
+  // B1 (#1136 review): a trigger moves from `pending` into `evaluating` when its eval starts; both are live.
+  const waiting = new Set(input.threads.flatMap(th => [...th.pending, ...(th.evaluating?.triggerIds ?? []), ...(th.evaluating?.primary !== undefined ? [th.evaluating.primary] : [])]))
+  const busyThreads = new Set(input.threads.filter(th => th.pending.length > 0 || th.evaluating !== undefined).map(th => th.key))
 
   // Decisions: a gone ticket's go; one of no ticket goes once old, unless its thread has triggers waiting or one of its
   // triggers is waiting.
+  // B4 (#1136 review): every decision passes the same gate, whatever ticket it names: a kept ticket's stays, a busy thread's
+  // or a waiting trigger's stays, and the rest go only once old.
   const decisions = input.decisions.filter(d => {
-    if (d.ticketId !== undefined) return goneTickets.has(d.ticketId)
+    if (keptTicket(d.ticketId)) return false
     if (busyThreads.has(d.threadKey) || d.triggerIds.some(id => waiting.has(id))) return false
     return older(d.at, horizon)
   }).map(d => d.id)
   const goneDecisions = new Set(decisions)
+  const keptDecisionIds = new Set(input.decisions.filter(d => !goneDecisions.has(d.id)).map(d => d.id))
   const keptDecisionTriggers = new Set(input.decisions.filter(d => !goneDecisions.has(d.id)).flatMap(d => d.triggerIds))
 
   // Triggers: old, not waiting, not named by a kept decision or a kept ticket, and their disposition reaches only gone work.
   const keptTicketText = keptText
   const disposition = new Map(input.dispositions.map(([id, d]) => [id, d]))
   const triggers = input.triggers.filter(tr => {
-    if (!older(tr.at, horizon) || waiting.has(tr.id) || keptDecisionTriggers.has(tr.id) || keptTicketText.includes(tr.id)) return false
+    if (!older(tr.at, horizon) || waiting.has(tr.id) || keptDecisionTriggers.has(tr.id) || keptTicketText.includes(JSON.stringify(tr.id))) return false
     const d = disposition.get(tr.id)
     if (d === undefined) return true
-    if (d.decisionId !== undefined && !goneDecisions.has(d.decisionId)) return false
+    if (d.decisionId !== undefined && keptDecisionIds.has(d.decisionId)) return false
     const reached = [...d.fanout, ...(d.context ?? []), ...(d.acked ?? []), ...(d.handbacks ?? []).map(h => h.ticketId)]
     return !reached.some(keptTicket)
   }).map(tr => tr.id)

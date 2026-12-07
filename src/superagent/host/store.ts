@@ -208,6 +208,9 @@ export class JsonRepositories implements Repositories {
 
   /** #990: remove what a retention plan names, in one unit of work (one write, rolled back whole on failure). A trigger's disposition goes with it. */
   prune(plan: import('./state-retention.ts').RetentionPlan): void {
+    if (this.loadError !== undefined) throw Error(this.loadError)
+    // An empty plan rewrites nothing: the document can be megabytes (#1136 review N2).
+    if (plan.tickets.length + plan.triggers.length + plan.decisions.length + plan.outbox.length === 0) return
     this.atomic(() => {
       for (const id of plan.tickets) this.ticketRows.delete(id)
       for (const id of plan.decisions) this.decisionRows.delete(id)
