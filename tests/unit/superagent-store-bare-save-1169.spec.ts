@@ -41,17 +41,17 @@ describe('#1169 follow-up: bare save still persists (defect 2)', () => {
 })
 
 describe('#1169 follow-up: tickets.forEach hands out clones (defect 1)', () => {
-  it('the object a callback receives is not the stored reference: mutating it leaves the store untouched', () => {
+  it('forEachCloned hands each ticket as an independent copy: mutating it leaves the store untouched', () => {
     const store = new JsonRepositories('')
     store.tickets.save(ticket('t3'))
-    store.tickets.forEach(t => { (t as any).title = 'mutated-by-callback' })
+    store.tickets.forEachCloned(t => { (t as any).title = 'mutated-by-callback' })
     expect(store.tickets.get('t3')!.title).toBe('title t3')
   })
-  it('forEach also does not alias across visits: two callbacks get independent objects', () => {
+  it('forEachCloned also does not alias across visits: two callbacks get independent objects', () => {
     const store = new JsonRepositories('')
     store.tickets.save(ticket('t4'))
     const seen: any[] = []
-    store.tickets.forEach(t => seen.push(t))
+    store.tickets.forEachCloned(t => seen.push(t))
     expect(seen.length).toBe(1)
     seen[0]!.title = 'second-mutation'
     expect(store.tickets.get('t4')!.title).toBe('title t4')

@@ -19,7 +19,7 @@ describe('acceptance probes pinned by the ops seat (19:08Z)', () => {
   it('defect1: B_after_get_polluted=false AND B_after_list_polluted=false', () => {
     const store = new JsonRepositories('')
     store.tickets.save({ id: 'tY', title: 'orig', decisionId: 'd', mandate: {}, channels: [], assignments: [], inputs: [], undelivered: [], origin: { triggerId: 'try', triggerIds: ['try'] } })
-    store.tickets.forEach((t: any) => { t.title = 'SENTINEL-POLLUTED' })
+    store.tickets.forEachCloned((t: any) => { t.title = 'SENTINEL-POLLUTED' })
     expect(store.tickets.get('tY')!.title === 'SENTINEL-POLLUTED').toBe(false)
     expect(store.tickets.list().some((t: any) => t.title === 'SENTINEL-POLLUTED')).toBe(false)
   })

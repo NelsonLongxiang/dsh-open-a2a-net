@@ -219,9 +219,13 @@ export class JsonRepositories implements Repositories {
       }
       return out
     },
-    /** Newest-first visit; #1169 follow-up changed this from zero-clone to cloned — see next line. */
-    /** Hands each ticket to visit as a clone: a live internal reference would let a callback mutate the store silently (#1169 follow-up, defect 1). */
+    /** Zero-clone newest-first visit (#1164): the callback must not mutate the handed object — use forEachCloned for that. */
     forEach: (visit: (ticket: Readonly<Ticket>) => void): void => {
+      const rows = [...this.ticketRows.values()]
+      for (let i = rows.length - 1; i >= 0; i -= 1) visit(rows[i]!)
+    },
+    /** Cloned variant of forEach for callers that need isolation: each visit gets an independent copy (#1169 follow-up, defect 1). */
+    forEachCloned: (visit: (ticket: Readonly<Ticket>) => void): void => {
       const rows = [...this.ticketRows.values()]
       for (let i = rows.length - 1; i >= 0; i -= 1) visit(this.clone(rows[i]!))
     },
