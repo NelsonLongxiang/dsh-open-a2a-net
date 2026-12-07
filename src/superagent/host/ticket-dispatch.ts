@@ -37,7 +37,16 @@ export const TICKET_ACTION_HELP: Readonly<Record<TicketPilotAction, ActionHelpSp
   report: Object.freeze({
     summary: 'Report on the ticket you hold: progress, waiting, ready, blocked, failed or dropped.',
     requiredParams: ['ticket_id', 'state', 'summary'],
-    paramsSchema: { type: 'object', required: ['ticket_id', 'state', 'summary'], properties: { ticket_id: str, state: str, summary: str, question: str, options: { type: 'array' }, recommended: str, level: str, pull_request: str, answers: str, ygl: { type: 'array' } } },
+    paramsSchema: { type: 'object', required: ['ticket_id', 'state', 'summary'], properties: {
+      ticket_id: str, state: str, summary: str,
+      deliverable: { type: 'object', required: ['result', 'to'], properties: { result: str, to: str }, additionalProperties: false },
+      peer_channel: { type: 'object', additionalProperties: true },
+      question: str, options: { type: 'array', items: str }, recommended: str, level: str,
+      inputs: { type: 'object', additionalProperties: true },
+      pull_request: str, run_id: str,
+      delivery_evidence: { type: 'object', required: ['head', 'base', 'tree', 'verdict'], properties: { head: str, base: str, tree: str, verdict: str }, additionalProperties: false },
+      answers: str, files: { type: 'array', items: str }, file_to: str, delivery_key: str, ygl: { type: 'array', items: str },
+    } },
     preconditions: ['You hold the ticket.'],
     sideEffects: 'Records the report on the ticket; ready may hand it to a person.',
     example: { ticket_id: '<id>', state: 'progress', summary: '...' },

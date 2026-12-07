@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { A2aToolDispatcher, type DispatchCallerContext } from '../../src/superagent/host/tool-dispatch.ts'
 import { enrollTicketPilot, ticketCapabilityId, TICKET_ACTION_HELP, TICKET_PILOT_ACTIONS, type RegisteredLegacyTool } from '../../src/superagent/host/ticket-dispatch.ts'
 import { A2A_BUDGETS, A2A_TOOL_MANIFEST } from '../../src/superagent/host/tool-manifest.ts'
+import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 
 type Call = { capability: string; args: Record<string, unknown>; agent: unknown }
 
@@ -44,6 +45,23 @@ describe('#909 S2 manifest and enrollment', () => {
   it('an action whose legacy tool is not registered here is not enrolled', () => {
     const { enrolled } = setup({}, ['note'])
     expect(enrolled).not.toContain('note')
+  })
+  it('each action\'s help lists every parameter of the legacy tool it runs (review 7472221179), so the new entry can do what the old one can', () => {
+    const legacy = new Map<string, { parameters?: Record<string, unknown> }>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string }) => { legacy.set(tool.name, tool as never) } } } as never, () => undefined)
+    for (const action of TICKET_PILOT_ACTIONS) {
+      const tool = legacy.get(ticketCapabilityId(action))
+      expect(tool, action).toBeDefined()
+      // A legacy tool declares its parameters either as a name → schema map or as a full object schema with `properties`.
+      const params = (tool!.parameters ?? {}) as Record<string, unknown>
+      const declared = params.type === 'object' && typeof params.properties === 'object' && params.properties !== null ? params.properties as Record<string, unknown> : params
+      const legacyKeys = Object.keys(declared).sort()
+      expect(legacyKeys.length, action).toBeGreaterThan(0)
+      const helpKeys = Object.keys((TICKET_ACTION_HELP[action].paramsSchema as { properties: Record<string, unknown> }).properties)
+      expect(legacyKeys.filter(k => !helpKeys.includes(k)), action).toEqual([])
+    }
+    const deliverable = (TICKET_ACTION_HELP.report.paramsSchema as { properties: Record<string, { required?: string[] }> }).properties.deliverable!
+    expect(deliverable.required).toEqual(['result', 'to'])
   })
   it('help text stays inside the per-action budget', () => {
     for (const action of TICKET_PILOT_ACTIONS) expect(JSON.stringify(TICKET_ACTION_HELP[action]).length, action).toBeLessThanOrEqual(A2A_BUDGETS.helpActionChars)
