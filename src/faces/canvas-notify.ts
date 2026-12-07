@@ -100,12 +100,15 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
     lastRecipients = now
     for (const url of targets) {
       const target = url.replace(/\/$/, '') + '/a2a/canvas-changed'
-      void d.peerFetch(target, {
+      // #1158 review: sign inside the promise chain. flush runs in a timer, so a signer that throws (a host team that
+      // cannot be an HTTP header, ORIGIN_CLAIM_CALLER_NOT_ASCII) must land in the rejection handler below, not escape as
+      // an uncaughtException that takes the host down.
+      void Promise.resolve().then(() => d.peerFetch(target, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body: '{}' }) },
         body: '{}',
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-      }).then(async (reply) => {
+      })).then(async (reply) => {
         const out = await reply.json().catch(() => undefined) as { ok?: unknown; error?: unknown } | undefined
         if (out?.ok !== true) logger.debug(`a2a: canvas-changed ping to ${url} not taken: ${String(out?.error ?? `HTTP ${String(reply.status)}`)}`)
       }, (error: unknown) => {

@@ -847,6 +847,39 @@ describe('ops loop: members work in repositories; a ticket accepted for one runs
     } finally { await h.stop() }
   })
 
+  it('paused: an Input held on a running ticket goes out once the team resumes (redeliver)', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const home = mkdtempSync(join(tmpdir(), 'sa-redeliver-'))
+    const sent: Array<[string, string]> = []
+    const h = new SuperagentHost({ canvasTeam: canvasOf(['session-r', 'session-a']), home, logger: { info: () => {}, warn: () => {} }, deliverToSession: (id, text) => { sent.push([id, text]); return true }, interval: () => () => {} })
+    expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+    h.start()
+    const inputs = (): string[] => sent.filter(([id, t]) => id === 'session-a' && t.startsWith('[superagent input]')).map(([, t]) => t)
+    const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 30))
+    try {
+      const first = h.request('第一张') as { triggerId: string; thread: string }
+      h.pass()
+      const one = routeItem(h, { trigger_id: first.triggerId, kind: 'accept', title: '一', scope: 's', reason: 'r' }) as { ticket_id: string }
+      await vi.waitFor(() => { expect(h.executor.bindingOf('session-a')?.ticketId).toBe(one.ticket_id) })
+      expect(h.saveSettings({ paused: true }, () => true)).toMatchObject({ ok: true })
+      const extra = h.request('暂停时的补充', first.thread) as { ok: boolean; triggerId: string }
+      expect(extra).toMatchObject({ ok: true })
+      await settle()
+      // Held: nothing reaches the member while the team is paused, and the Input stays undelivered on the running ticket.
+      expect(inputs()).toHaveLength(0)
+      expect(h.store.tickets.get(one.ticket_id)!.undelivered).toHaveLength(1)
+      expect(h.store.tickets.get(one.ticket_id)!.assignments.at(-1)!.state).toBe('running')
+      // Resuming relaunches, and the relaunch sends what the running ticket held (redeliver), once.
+      expect(h.saveSettings({ paused: false }, () => true)).toMatchObject({ ok: true })
+      await vi.waitFor(() => { expect(inputs()).toHaveLength(1) })
+      expect(inputs()[0]).toContain(extra.triggerId)
+      expect(h.store.tickets.get(one.ticket_id)!.undelivered).toEqual([])
+      await settle()
+      expect(inputs()).toHaveLength(1)
+    } finally { await h.stop() }
+  })
+
   it('an Input that arrives during a delivery goes out once the member takes the first card in (#1142)', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const { routeItem } = await import('../../src/superagent/host/tools.ts')

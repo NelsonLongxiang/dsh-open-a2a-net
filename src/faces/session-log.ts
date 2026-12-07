@@ -14,6 +14,41 @@ import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_MAX_LIMIT } from '../session-trans
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
+/**
+ * #282 S1: one next step for each refusal of `/__dsh_a2a/session-log` and `/__dsh_a2a/remote-session-log`,
+ * keyed by the refusal's `code`. Names no token, secret, file path or host.
+ * @param code - the refusal's code.
+ * @returns the single next step to take.
+ */
+export function sessionLogRefusalNext(code: string): string {
+  switch (code) {
+    case 'invalid-id':
+      return 'pass a plain session id without "/", "\\" or "..", or omit id on /__dsh_a2a/session-log to list readable sessions'
+    case 'list-failed':
+      return 'check that the host sessions directory is readable on this node, then retry GET /__dsh_a2a/session-log'
+    case 'tail-unavailable':
+      return 'call GET /__dsh_a2a/session-log without id to list readable session ids on this node, then retry with one of them'
+    case 'read-failed':
+      return 'check the host transcript file permissions and integrity on this node, then retry GET /__dsh_a2a/session-log'
+    case 'unknown-peer':
+      return 'pass a tracked peer URL from this node\'s peer list, or add that peer on this host before retrying'
+    case 'unknown-team':
+      return 'check the team handle against the peer directory and confirm its host peer is tracked and reachable, then retry'
+    case 'missing-target':
+      return 'pass either peer=<tracked-peer-url> or team=<zone/handle> to /__dsh_a2a/remote-session-log and retry'
+    case 'session-not-found':
+      return 'list sessions on that peer or pass an explicit id=<session-id> with peer=<tracked-peer-url> and retry'
+    case 'remote-unavailable':
+      return 'check that the target peer is reachable and linked with a valid key for /a2a/log, then retry'
+    default:
+      return 'read the error in this reply, correct it and resend'
+  }
+}
+
+function refuse(code: string, error: string): Record<string, JsonValue> {
+  return { ok: false, code, error, next: sessionLogRefusalNext(code) }
+}
+
 /** Everything the session-log faces capture from apply(). */
 export interface SessionLogFaceDeps {
   readonly ctx: Context
@@ -56,22 +91,22 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
       const limit = Number.isFinite(limitArg) ? Math.max(1, Math.min(TRANSCRIPT_MAX_LIMIT, Math.floor(limitArg))) : TRANSCRIPT_DEFAULT_LIMIT
       let result: Record<string, JsonValue>
       if (id.includes('/') || id.includes('\\') || id.includes('..')) {
-        result = { ok: false, error: 'id is required' }
+        result = refuse('invalid-id', 'id is required')
       } else if (id === '') {
         // Listing face: every session directory holding a log artifact.
         try {
           const rows = scanSessionLogList()
           result = { ok: true, count: rows.length, sessions: rows.slice(0, 50) }
         } catch (error) {
-          result = { ok: false, error: `transcript list failed: ${error instanceof Error ? error.message : String(error)}` }
+          result = refuse('list-failed', `transcript list failed: ${error instanceof Error ? error.message : String(error)}`)
         }
       } else {
         try {
           const tail = readSessionLogTail(id, limit)
-          if (!tail.ok) result = { ok: false, error: tail.error }
+          if (!tail.ok) result = refuse('tail-unavailable', tail.error)
           else result = { ok: true, id: tail.id, count: tail.messages.length, messages: tail.messages }
         } catch (error) {
-          result = { ok: false, error: `transcript failed: ${error instanceof Error ? error.message : String(error)}` }
+          result = refuse('read-failed', `transcript failed: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
       const payload = JSON.stringify(result)
@@ -104,7 +139,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
         res.end(payload)
       }
       if (id.includes('/') || id.includes('\\') || id.includes('..')) {
-        finish({ ok: false, error: 'id is required' })
+        finish(refuse('invalid-id', 'id is required'))
         return
       }
       const trackedPeers = new Set(peerStore.list().map(entry => entry.replace(/\/+$/, '')))
@@ -112,7 +147,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
       if (peer !== '') {
         const normalized = peer.replace(/\/+$/, '')
         if (!trackedPeers.has(normalized)) {
-          finish({ ok: false, error: 'unknown peer on this node — the proxy only reads tracked peers' })
+          finish(refuse('unknown-peer', 'unknown peer on this node — the proxy only reads tracked peers'))
           return
         }
         targets = [normalized]
@@ -120,11 +155,11 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
         const failures: string[] = []
         targets = await directoryPeerCandidates(memoizedCardFetch(), team, failures)
         if (targets.length === 0) {
-          finish({ ok: false, error: `no directory candidate publishes team "${team}"${failures.length > 0 ? ` (${failures.slice(0, 3).join('; ')})` : ''}` })
+          finish(refuse('unknown-team', `no directory candidate publishes team "${team}"${failures.length > 0 ? ` (${failures.slice(0, 3).join('; ')})` : ''}`))
           return
         }
       } else {
-        finish({ ok: false, error: 'team or peer is required' })
+        finish(refuse('missing-target', 'team or peer is required'))
         return
       }
       // 0.6.16: a team-handle read without an explicit id names a NODE, not
@@ -154,7 +189,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
           }
         }
         if (resolvedId === '') {
-          finish({ ok: false, error: `no readable session on this peer matches "${team}"` })
+          finish(refuse('session-not-found', `no readable session on this peer matches "${team}"`))
           return
         }
       }
@@ -176,7 +211,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
           attempts.push(`${base}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
-      finish({ ok: false, error: `remote log unavailable — ${attempts.join(' | ')}` })
+      finish(refuse('remote-unavailable', `remote log unavailable — ${attempts.join(' | ')}`))
     }),
   }), 'a2a: remote-session-log proxy route')
 }

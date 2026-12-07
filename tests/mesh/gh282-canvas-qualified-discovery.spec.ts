@@ -8,6 +8,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { encodePublicKey, signCard } from '../../src/card.ts'
 import { qualifiedCanvasId } from '../../src/canvas-id.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { bootNode, ghostNode, reservePort, runContext, type MeshNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -119,6 +120,36 @@ describe('#282 S2 owner-qualified canvas discovery and diagnostics', () => {
       expect(unknownFp.error).not.toContain('canvas-owner:')
       expect(unknownFp.error).not.toContain(b.baseUrl)
       expect(unknownFp.error).not.toContain(other.baseUrl)
+
+      // 6. Local owner @fp8 failure diagnoses local canvas-owner (never canvas-not-found; kills X5).
+      const failedLocal = await a.ctx.tools.get('a2a_route')!.execute({ team: idLocal, message: 'local solo member fails' }, runContext(a.agents.agent)) as Route
+      expect(failedLocal.ok).toBe(false)
+      expect(failedLocal.error).toContain(`canvas-owner: ${a.baseUrl} (${idLocal}, members=1)`)
+      expect(failedLocal.error).not.toContain('canvas-not-found')
+
+      // 7. Qualified @fp8 missing-prerequisites diagnostics filter by owner fingerprint only (kills X6).
+      const cliKey = generateKeyPairSync('ed25519')
+      const cliHandle = 'cli1166x6/a1b2c3d4e5f60718'
+      const cliCard = signCard({ name: 'cli1166x6', session: 'cli-1166-x6', team: cliHandle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 60_000 }, cliKey.privateKey)
+      const depRes = await nativeFetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'publish', card: JSON.stringify(cliCard) }),
+      }).then(r => r.json()) as { ok: boolean }
+      expect(depRes.ok).toBe(true)
+      const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(cliHandle)}`
+      const cliBody = JSON.stringify({ team: idOther, message: 'cli route to qualified other fails', caller_session: cliHandle, wait: false })
+      const cliFailedOther = await nativeFetch(`${a.baseUrl}/a2a/direct`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST', body: cliBody }, { caller: 'cli1166x6', callerUrl, privateKey: cliKey.privateKey, unbound: false, now: Date.now() }),
+        },
+        body: cliBody,
+      }).then(r => r.json()) as { ok?: boolean; error?: string }
+      expect(cliFailedOther.error).toContain(`canvas-owner: ${other.baseUrl} (${idOther}, members=2)`)
+      expect(cliFailedOther.error).toContain(`${other.baseUrl}: caller is not an advertised canvas member`)
+      expect(cliFailedOther.error).not.toContain(b.baseUrl)
     } finally {
       await a.dispose()
       await b.dispose()
