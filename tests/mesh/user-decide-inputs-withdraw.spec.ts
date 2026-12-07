@@ -543,6 +543,37 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
     }
   }, 20_000)
 
+  it('#929: user answer on a question whose option needs input names the card and lists the options, then answers with --option', async () => {
+    const m = await mountHost()
+    try {
+      const req = await m.post('/__dsh_a2a/superagent', { action: 'request', text: 'Pick a template' })
+      await vi.waitFor(() => expect(m.R.steered.some(s => s.includes(String(req.body.triggerId)))).toBe(true), { timeout: 8_000 })
+      const accepted = await m.tool('superagent_route', m.R, { items: [{ trigger_id: req.body.triggerId, kind: 'accept', title: 'Template', scope: 'Pick', reason: 'fixture', member: M_ID }] })
+      const ticketId = String(accepted.results[0].ticket_id)
+      await vi.waitFor(async () => expect((await m.get('/__dsh_a2a/superagent')).body.executor.bindings.some((b: any) => b.ticketId === ticketId)).toBe(true), { timeout: 8_000 })
+      expect(await m.tool('a2a_ticket_report', m.M, { state: 'blocked', ticket_id: ticketId, summary: 'need a template', question: 'Which template?', options: ['Use default', 'Use custom file'], recommended: 'Use default', inputs: { 'Use custom file': { kind: 'text', prompt: 'Name the template' } } })).toMatchObject({ ok: true })
+      const card = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string }>).find(c => c.ticketId === ticketId)!.id
+
+      // Human output: refused, but it names the card and lists the options numbered, so --option o2 needs no lookup.
+      const human = await m.runCli(['user', 'answer', '--team', '', ticketId, 'just', 'text'])
+      expect(human.status).not.toBe(0)
+      expect(human.stderr).toContain(`card     ${card}`)
+      expect(human.stderr).toMatch(/\n {2}o1 {2}Use default\n {2}o2 {2}Use custom file/)
+      // JSON keeps the host's shape; its next step names --option instead of only the decision page.
+      const json = await m.runCli(['user', 'answer', '--team', '', ticketId, 'just', 'text', '--json'])
+      const refused = JSON.parse(json.stdout)
+      expect(refused).toMatchObject({ ok: false, code: 'needs-input', card, options: ['Use default', 'Use custom file'] })
+      expect(refused.next).toContain('--option')
+      expect((await m.get('/__dsh_a2a/superagent')).body.tickets.find((x: any) => x.id === ticketId).attention).toBeDefined()
+
+      // The listed number answers it: o2 with its text decides the card.
+      const answered = await m.runCli(['user', 'answer', '--team', '', ticketId, 'custom-template-a', '--option', 'o2'])
+      expect(answered.status, `${answered.stdout}\n${answered.stderr}`).toBe(0)
+      expect(answered.stdout).toContain(`answered ${ticketId} by deciding ${card}`)
+      expect((await m.get('/__dsh_a2a/superagent')).body.tickets.find((x: any) => x.id === ticketId).attention).toBeUndefined()
+    } finally { await m.dispose() }
+  }, 60_000)
+
   it('enforces exact authorization boundaries for read/stage/decide/answer/withdraw and keeps peer-channel cards browser-owner-only', async () => {
     const m = await mountHost()
     try {

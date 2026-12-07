@@ -1447,7 +1447,13 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
         refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
       }
     }
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }), out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    const answer = await userCall('POST', '/__dsh_a2a/superagent/decisions', { how: 'answer', teamId: team, ticketId: ticket, text, ...(option !== undefined ? { option } : {}), ...(refs.length > 0 ? { files: refs } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) })
+    // #929: a question whose option needs input is refused with its card and options; show them numbered so the owner can
+    // answer with --option o<n> without first listing the decision cards.
+    if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
+      die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
+    }
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
