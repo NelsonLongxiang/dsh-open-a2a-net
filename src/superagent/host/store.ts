@@ -126,6 +126,9 @@ export class JsonRepositories implements Repositories {
 
   /** One row saved: marked, cloned and compared with what was stored (#1164: the count only; it is stored either way). */
   private put<T>(mapIndex: number, map: Map<string, T>, key: string, value: T): void {
+    // A bare save persists on its own (below), so it must refuse first exactly like atomic() does:
+    // with loadError set the maps are empty, and persisting them would overwrite the damaged file (#1191 review).
+    if (this.loadError !== undefined) throw Error(this.loadError)
     this.markMutated(mapIndex)
     const next = this.clone(value)
     this.meter.saved(mapIndex, map.get(key), next)

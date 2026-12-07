@@ -8,7 +8,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { JsonRepositories } from '../../src/superagent/host/store.ts'
@@ -37,6 +37,26 @@ describe('#1169 follow-up: bare save still persists (defect 2)', () => {
     store.atomic(() => { store.tickets.save(ticket('t2')) })
     const after = readFileSync(file, 'utf8')
     expect(JSON.parse(after).tickets.map((t: any) => t.id)).toContain('t2')
+  })
+})
+
+describe('#1191 review: a bare save refuses when the store file is damaged', () => {
+  it('loadError set + bare save -> throws and the damaged file keeps its exact bytes', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'damaged-')), 'store.json')
+    const damaged = '{"v":1,"triggers":[{"broken": tru'   // truncated JSON: load() fails and sets loadError
+    writeFileSync(file, damaged, 'utf8')
+    const store = new JsonRepositories(file)
+    expect(() => store.tickets.save(ticket('t9'))).toThrow(/superagent store unreadable/)
+    expect(readFileSync(file, 'utf8')).toBe(damaged)
+    // Nothing was left behind either: the atomic rename never ran.
+    expect(existsSync(file + '.tmp-x')).toBe(false)
+  })
+  it('a read still works on a damaged store and reports nothing loaded', () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'damaged-ro-')), 'store.json')
+    writeFileSync(file, 'not json at all', 'utf8')
+    const store = new JsonRepositories(file)
+    expect(store.tickets.get('t9')).toBeUndefined()
+    expect(store.tickets.list()).toEqual([])
   })
 })
 
