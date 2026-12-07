@@ -3,7 +3,7 @@
  * Covers non-observer member access, strict field allowlist, zero leakage of tokens/config/other-team session content,
  * three-zero counting semantics, and end-to-end plugin wiring.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -25,6 +25,25 @@ import {
   type HostQuietAgent,
   type HostQuietSnapshot,
 } from '../../src/tools/host-quiet.ts'
+
+// A plugin booted with `superagent: true` otherwise starts this machine's `ygl-trees db init` and does not wait for it: when
+// this file runs alone it outlives the run and creates the run's ygl home again after the global teardown removed it.
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return { ...actual, ensureTeamYglHome: async () => 'present', ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) => actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }) }
+})
+const yglSpawns = vi.hoisted(() => [] as string[])
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  const execFile = (...args: Parameters<typeof actual.execFile>) => {
+    const command = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].join(' ')
+    if (command.includes('ygl-trees')) yglSpawns.push(command)
+    return actual.execFile(...args)
+  }
+  return { ...actual, default: { ...actual, execFile }, execFile }
+})
+afterEach(() => { expect(yglSpawns.splice(0), 'this file must start no ygl-trees process').toEqual([]) })
 
 const id8 = (id: string): string => {
   const bare = id.replace(/^session-/, '')
