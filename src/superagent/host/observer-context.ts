@@ -53,7 +53,9 @@ const DELEGATE_TOKEN = /\bdshod_[A-Za-z0-9_-]+/g
 // Any Authorization scheme (Bearer, Token, Digest, ApiKey, …): the value after the scheme is blanked before the shared
 // preview, which on its own blanks only the scheme word and leaves the token (#1135 B2). A bare `Bearer x` in prose is the
 // shared preview's.
-const AUTHORIZATION = /\b(authorization"?\s*:\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n"]+/gi
+// The value runs to the end of the line, quotes included: a quoted token (`Token "x"`, Digest `k="v"`) is still the
+// credential (#1135 review F1).
+const AUTHORIZATION = /\b(authorization"?\s*:\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n]+/gi
 
 /** One text field as the observer may see it: credential places blanked whole, secret-looking values blanked, then cut. */
 export function redactContextText(text: string, cap = OBSERVER_CONTEXT_TEXT_CAP): string {

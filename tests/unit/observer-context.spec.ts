@@ -142,6 +142,22 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
     expect(redactContextText('call it with Bearer tok12345 please')).not.toContain('tok12345')
     expect(redactContextText('or Basic dXNlcjpw then')).not.toContain('dXNlcjpw')
   })
+  it('F1 (second review): a quoted Authorization value, or Digest pairs with quotes, never leaks', () => {
+    for (const [line, secret] of [
+      ['Authorization: Token "ghp_secret123456"', 'ghp_secret123456'],
+      ['Authorization: Bearer "tok_live_998877"', 'tok_live_998877'],
+      ['Authorization: Digest response="deadbeefcafe", username="x"', 'deadbeefcafe'],
+      ['"Authorization": "Token abc12345"', 'abc12345'],
+    ]) expect(redactContextText(line), line).not.toContain(secret)
+    // The next line is not part of the header value.
+    expect(redactContextText('Authorization: Token "a1b2c3d4"\nplain words stay')).toContain('plain words stay')
+  })
+  it('N3 (second review): the header rule runs before the shared preview, so the order cannot reopen F1', () => {
+    // If the shared preview ran first it would blank only the scheme word and leave the quoted token for nothing to catch.
+    const out = redactContextText('Authorization: Token "zz99yy88"')
+    expect(out).not.toContain('zz99yy88')
+    expect(out.startsWith('Authorization')).toBe(true)
+  })
   it('B3: every pair of a Cookie or Set-Cookie header is blanked, to the end of the line only', () => {
     const out = redactContextText('Cookie: theme=dark; session=s3cr3t999; auth=tok1234\nnext line stays')
     for (const secret of ['s3cr3t999', 'tok1234', 'dark']) expect(out).not.toContain(secret)
