@@ -130,6 +130,11 @@ export class JsonRepositories implements Repositories {
     const next = this.clone(value)
     this.meter.saved(mapIndex, map.get(key), next)
     map.set(key, next)
+    // #1169 follow-up (defect 2): before #1164 a bare save was persisted because atomic()
+    // persisted unconditionally; #1164 made persist conditional on mutated state, so a save
+    // outside any atomic() never reached disk (outbox.send/withdraw at index.ts:380-394 are
+    // exactly that). A bare save commits on its own — same as the pre-#1164 fallback.
+    if (this.depth === 0) this.persist(() => callerNames(this.atomic))
   }
 
   /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds and mutated state (#1164). */
@@ -214,10 +219,11 @@ export class JsonRepositories implements Repositories {
       }
       return out
     },
-    /** Read-only newest-first visit without cloning stored ticket payloads (#1164). */
+    /** Newest-first visit; #1169 follow-up changed this from zero-clone to cloned — see next line. */
+    /** Hands each ticket to visit as a clone: a live internal reference would let a callback mutate the store silently (#1169 follow-up, defect 1). */
     forEach: (visit: (ticket: Readonly<Ticket>) => void): void => {
       const rows = [...this.ticketRows.values()]
-      for (let i = rows.length - 1; i >= 0; i -= 1) visit(rows[i]!)
+      for (let i = rows.length - 1; i >= 0; i -= 1) visit(this.clone(rows[i]!))
     },
     /** Newest-first bounded slice: clones at most `limit` newest tickets without cloning older history (#990). */
     recent: (limit: number): Ticket[] => {
