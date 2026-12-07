@@ -11,9 +11,10 @@
  */
 import { canvasOwnerFingerprint } from './canvas-id.ts'
 import { sameHostUrl } from './live-net-config.ts'
+import { peerNetCapability, type NetCapabilityState } from './peer-net-capability.ts'
 
 /** The slice of a cached peer card the inventory reads. */
-export interface InventoryCard { readonly team?: string; readonly publicKey?: string }
+export interface InventoryCard { readonly team?: string; readonly publicKey?: string; readonly capabilities?: unknown; readonly version?: unknown }
 /** One cache row: `miss` is set when the last fetch of this peer's card failed. */
 export interface InventoryCardRow { readonly url: string; readonly card: InventoryCard | undefined; readonly miss?: boolean }
 
@@ -31,6 +32,8 @@ export interface PairingEdge {
   readonly fingerprint: string
   /** The per-peer claim URL `originClaimByPeer` holds for this peer, if any: hand configuration that only serves this link. */
   readonly claimOverride?: string
+  /** #838 T3: whether this peer takes a live network change and honors a blueprint's target host, read from its cached card. `unknown` is never `supported`. */
+  readonly netConfig: { readonly liveNetConfig: NetCapabilityState; readonly blueprintTargetHost: NetCapabilityState }
   /** What the owner should look at before pairing this link; empty when nothing stands out. */
   readonly notes: readonly string[]
 }
@@ -72,11 +75,14 @@ export function pairingInventory(args: {
     if (cardState === 'last-fetch-failed') notes.push('The last fetch of this peer\'s card failed: its fingerprint is unknown, and the link may not be working today.')
     if (cardState === 'no-key') notes.push('The cached card carries no public key: it cannot be pinned.')
     if (also.length > 0) notes.push('This peer is written more than one way in peers; a pairing would hold one, so settle on one spelling first.')
+    const capability = peerNetCapability(row?.card)
+    if (cardState === 'cached' && (capability.liveNetConfig.state === 'unsupported' || capability.blueprintTargetHost.state === 'unsupported')) notes.push(...capability.notes)
     if (claimKey !== undefined) notes.push('originClaimByPeer holds a claim URL for this peer: hand configuration that only serves this link, to be removed with it when the link moves off peers.')
     return {
       baseUrl, alsoWrittenAs: also, cardState,
       ...(row?.card?.team !== undefined && row.card.team !== '' ? { team: row.card.team } : {}),
       fingerprint: fingerprint === '' ? 'unknown' : fingerprint,
+      netConfig: { liveNetConfig: capability.liveNetConfig.state, blueprintTargetHost: capability.blueprintTargetHost.state },
       ...(claimKey !== undefined ? { claimOverride: args.originClaimByPeer[claimKey]! } : {}),
       notes,
     }
