@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "e7b6952e1cd2ddddd2da611c8a87a6641719e823ad3ea6c7c83309005e95aad0",
+    "src/index.ts": "f96949810765639327a7ad6efc63dbaa7698dc3cb286524354b343ca14d03ac0",
     "src/faces/admin.ts": "f819c415b6bba4f114b91d8c996dfbd311e0a8996b3b13f5f527072bd1facf4c",
     "src/canvas-store.ts": "a42b3cdb8b307137c56847510ba071adcc391db88a0544a30925855afcfd08a6",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -23,7 +23,7 @@
     "src/faces/canvas-notify.ts": "4d06ea71c72f5a0fd200fbc7cc32c62cfd367af054c22f284be3d242919c1358",
     "src/task-auth.ts": "cbd1a68b532a1adbf0ba5c1146b274c47d16d50d7270ad87fa46e71ec3a569fd",
     "src/origin-claim.ts": "54079e01ec324ea1054bc892ef403ba813fa52c480bd99ecb9cf8b73190c376a",
-    "src/tools/info.ts": "97aae615073cb157725e42f9783a336b2d28445417a63be848d03c5331b71def",
+    "src/tools/info.ts": "8f0b481f8dfee9c81668e8de6e0ff117890abbbded6daa35287ea4b34c6d7e48",
     "src/tools/act.ts": "20f20e0cc9a610d16efca48555dfb6548ddd2a3859b33e58d258cf5d34b84cf1",
     "src/peer-directory.ts": "1f5eb4c1b19edcb834c168f8e9c36928128085cb92aa75b52e0f040ab2c5f009",
     "src/card.ts": "4ee5f14081fab9319b45dca7273aebc31498461b2e78111771a1e8d00e3ee1c7",
@@ -33,13 +33,13 @@
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:225",
+      "ref": "src/tools/info.ts:226",
       "expect": "name: 'a2a_whoami',"
     },
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:839",
+      "ref": "src/tools/info.ts:840",
       "expect": "name: 'a2a_probe',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5148",
+      "ref": "src/index.ts:5150",
       "expect": "const callerNodeId = originAgentId"
     },
     {
