@@ -493,10 +493,12 @@ describe('one-hop CLI forwarding', () => {
     ledger.trackReceiptless('followed', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, birth)
     ledger.trackReceiptless('local-row', 'beta/canvas/ops', 'local', undefined, undefined, sender, birth)
     ledger.trackReceiptless('not-forwarded', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, { ...birth, forwarded: undefined })
-    const reloaded = new TaskLedger(path)
-    expect(reloaded.find('followed')?.receiptFollows).toBe(true)
-    expect(reloaded.find('local-row')?.receiptFollows).toBeUndefined()
-    expect(reloaded.find('not-forwarded')?.receiptFollows).toBeUndefined()
+    // Both as born and as read back: only a forwarded row to a remote peer carries the mark.
+    for (const book of [ledger, new TaskLedger(path)]) {
+      expect(book.find('followed')?.receiptFollows).toBe(true)
+      expect(book.find('local-row')?.receiptFollows).toBeUndefined()
+      expect(book.find('not-forwarded')?.receiptFollows).toBeUndefined()
+    }
   })
 })
 it.each([
