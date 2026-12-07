@@ -54,7 +54,7 @@ export function locateTeam(team: string, linked: readonly string[], cards: Reado
   const name = clean(team)
   const live = shown.filter(host => host.linked)
   if (live.length > 0) {
-    return { state: 'linked', hosts: shown, next: `"${name}" is listed by the linked host ${live.map(host => host.url).join(', ')}; the delivery failed there, so read that failure above and retry once it is fixed` }
+    return { state: 'linked', hosts: shown, next: `"${name}" is listed by the linked host ${live.map(host => host.url).join(', ')}, but no eligible candidate was selected for this attempt; refresh with \`a2a-net teams\` and retry` }
   }
   if (shown.length > 0) {
     return { state: 'unlinked-claim', hosts: shown, next: `"${name}" is claimed (unverified, from a card this host holds) by ${shown.map(host => host.url).join(', ')}, which this host is not linked to; ask this host's operator to link that host (peers), then send again` }

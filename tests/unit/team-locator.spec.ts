@@ -10,13 +10,14 @@ const card = (over: Record<string, unknown>): A2aPeerCard => ({ name: 'n', sessi
 const LINKED = 'https://linked.test:3081', LEARNED = 'https://learned.test:3081'
 
 describe('locateTeam', () => {
-  it('a linked host that lists the team (as host team, session or canvas) is the answer, and the next hop says the failure is there', () => {
+  it('a linked host that lists the team (as host team, session or canvas) is the answer, and the next hop explains no candidate was selected', () => {
     for (const [c, how] of [[card({ team: 'beta' }), 'host-team'], [card({ sessionTeams: [{ team: 'beta', title: 't' }] }), 'session'], [card({ team: 'zone-x', canvasOrg: [{ name: 'beta', team: 'zone-x/canvas/beta', members: ['a'] }] }), 'canvas']] as const) {
       const team = how === 'canvas' ? 'zone-x/canvas/beta' : 'beta'
       const out = locateTeam(team, [LINKED], [{ url: LINKED, card: c }])
       expect(out).toMatchObject({ state: 'linked', hosts: [{ url: LINKED, seenAs: how, linked: true }] })
       expect(out.next).toContain(LINKED)
-      expect(out.next).toContain('failed there')
+      expect(out.next).toContain('linked host')
+      expect(out.next).toContain('no eligible candidate')
     }
   })
 
