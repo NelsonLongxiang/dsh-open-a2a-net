@@ -12,6 +12,7 @@ import { registerConsentFace } from '../../src/faces/consent.ts'
 import { registerBuilderIssueTools, registerBuilderTools } from '../../src/superagent/host/builder-tools.ts'
 import { StructuredConsentGate, consentPayloadHash } from '../../src/superagent/host/consent-gate.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
+import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import type { StaffingChange, StaffingEntry, StaffingExecutor } from '../../src/superagent/host/staffing.ts'
@@ -373,6 +374,37 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     gate.decide({ kind: 'member-rules', proposalId: String(mp2.proposal_id), contentHash: String(mp2.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
     expect(host.applyRules('member:m1', 'm1', undefined)).toMatchObject({ ok: true, scope: 'member:m1' })
     expect(host.settings.profiles.m1?.role).toBe('QA v2')
+  })
+
+  // #967: the two rules entrances called as the tools a session calls, with a person's reply newer than the proposal —
+  // what the old timestamp gate would let through. Under structured consent only the owner's click does.
+  it.each([
+    { kind: 'router-rules', caller: 'r1', propose: 'superagent_rules_propose', apply: 'superagent_rules_apply', applyArgs: { scope: 'dispatch' }, proposeArgs: { scope: 'dispatch', text: 'new dispatch', reason: 'why' }, read: (h: SuperagentHost) => h.settings.dispatch, before: 'old', after: 'new dispatch' },
+    { kind: 'member-rules', caller: 'm1', propose: 'a2a_member_rules_propose', apply: 'a2a_member_rules_apply', applyArgs: {}, proposeArgs: { role: 'QA', rules: [{ name: 'check', text: 'verify', enabled: true }], reason: 'why' }, read: (h: SuperagentHost) => h.settings.profiles.m1?.role, before: undefined, after: 'QA' },
+  ] as const)('the tool $apply is not carried by a reply in the session, only by the owner\'s click', async entry => {
+    const gate = new StructuredConsentGate()
+    let reply = { id: 'msg-no', atMs: Date.parse('2026-12-04T00:01:00.000Z'), text: '不要做' }
+    const host = new SuperagentHost({
+      canvasTeam: (name: string) => (name === 'ops' ? { local: ['r1', 'm1'], remote: [] } : undefined),
+      home: dir, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+      now: () => '2026-12-04T00:00:00.000Z', personMessage: () => reply, structuredConsent: true, consentGate: gate,
+    } as never)
+    expect(host.saveSettings({ canvas: 'ops', router: 'r1', rules: [], dispatch: 'old' }, () => true)).toMatchObject({ ok: true })
+    const registered = new Map<string, (args: unknown, exec: unknown) => Promise<Record<string, unknown>>>()
+    registerSuperagentTools({ tools: { register: (tool: { name: string; execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>> }) => { registered.set(tool.name, tool.execute) } } } as never, () => host)
+    const call = (name: string, args: unknown) => registered.get(name)!(args, { agent: { id: entry.caller }, signal: new AbortController().signal })
+
+    const proposed = await call(entry.propose, entry.proposeArgs)
+    expect(proposed).toMatchObject({ ok: true })
+    for (const text of ['不要做', '先等等', '为什么要改', '同意', 'yes, apply it']) {
+      reply = { ...reply, text }
+      expect(await call(entry.apply, entry.applyArgs), text).toMatchObject({ ok: false, code: 'not-confirmed' })
+    }
+    expect(entry.read(host)).toBe(entry.before)
+
+    expect(gate.decide({ kind: entry.kind, proposalId: String(proposed.proposal_id), contentHash: String(proposed.consentHash), decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })).toMatchObject({ ok: true })
+    expect(await call(entry.apply, entry.applyArgs)).toMatchObject({ ok: true })
+    expect(entry.read(host)).toBe(entry.after)
   })
 
   it.each(['dispatch', 'member:m1'] as const)('#1139 review: a %s proposal whose consent record was never made (gate off, or record lost) is registered on apply, listed for the owner, and runs once confirmed', scope => {
