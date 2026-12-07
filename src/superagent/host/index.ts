@@ -693,7 +693,6 @@ export class SuperagentHost {
   /** Local team seats running personal-assistant: addressable as seats on the market, excluded from ticket dispatch. */
   private assistants(): string[] { return this.settings.members.filter(id => this.isAssistant(id)) }
 
-  /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */
   /**
    * #931 R1c: the observer's read of one teammate's recent turns or failures (`a2a_ticket_read { kind: 'context' }`),
    * over the R1b core. This host serves one team, so "the observer's team" is this one; the seat is the session's tool role
@@ -714,6 +713,7 @@ export class SuperagentHost {
     }, actor, args) as unknown as Record<string, unknown>
   }
 
+  /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */
   toolRoleOf(sessionId: string): Exclude<Role, 'builder'> | undefined {
     const role = this.roleOf(sessionId)
     if (role !== 'member') return role
