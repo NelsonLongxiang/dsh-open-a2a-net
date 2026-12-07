@@ -23,7 +23,7 @@ async function fixture(answer: (count: number, req: import('node:http').Incoming
   server.listen(0, '127.0.0.1'); await once(server, 'listening')
   const base = 'http://127.0.0.1:' + (server.address() as import('node:net').AddressInfo).port
   // tmp/ is git-ignored, so a fresh checkout does not have it yet: make it before taking a directory from it.
-  const scratchRoot = new URL('../../tmp/', import.meta.url).pathname
+  const scratchRoot = fileURLToPath(new URL('../../tmp/', import.meta.url))
   mkdirSync(scratchRoot, { recursive: true })
   const home = mkdtempSync(join(scratchRoot, 'cli-watch-'))
   mkdirSync(home, { recursive: true })
@@ -280,5 +280,41 @@ describe('#924 user watch command', () => {
     ])
     // Poll 1 sleep (60s), retry 1 (1s), retry 2 (2s), recovery poll 4 sleep (60s), retry 1 after reset (1s), poll 6 sleep (60s)
     expect(sleeps).toEqual([60_000, 1000, 2000, 60_000, 1000, 60_000])
+  })
+
+  it('#924 S2-b unit: caps exponential backoff at 30s, exits cleanly on abort during retry sleep, and sanitizes multiline failure reasons', async () => {
+    const { userWatch, watchOptions } = await import('../../cli/user-watch.mjs')
+
+    // W3 + W11: backoff caps at 30_000ms and multiline error reasons are collapsed to a single line.
+    const cappedSleeps: number[] = []
+    await expect(userWatch(
+      async () => { throw Error('line1\r\nline2\nline3') },
+      watchOptions('t', '60', undefined, '3'),
+      true,
+      () => {},
+      {
+        retryBaseMs: 10_000,
+        sleep: async (ms) => { cappedSleeps.push(ms) },
+      },
+    )).rejects.toThrow('user watch: read failed after 4 consecutive attempts (line1 line2 line3)')
+    expect(cappedSleeps).toEqual([10_000, 20_000, 30_000])
+
+    // W10: aborting during retry backoff sleep resolves cleanly instead of throwing.
+    const abortCtrl = new AbortController()
+    await expect(userWatch(
+      async () => { throw Error('transient') },
+      watchOptions('t', '60', undefined, '3'),
+      true,
+      () => {},
+      {
+        signal: abortCtrl.signal,
+        retryBaseMs: 1000,
+        sleep: async (_ms, signal) => {
+          abortCtrl.abort()
+          expect(signal.aborted).toBe(true)
+          throw Error('aborted during retry backoff')
+        },
+      },
+    )).resolves.toBeUndefined()
   })
 })
