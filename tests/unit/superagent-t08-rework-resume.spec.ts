@@ -122,6 +122,11 @@ async function setupReleasedTicket(opts: { withQueuedT2?: boolean } = {}) {
   return { h, t1, b1, run1, t2, delivered, waitBound }
 }
 
+const flushAsync = async () => {
+  await Promise.resolve()
+  await new Promise((r) => setTimeout(r, 25))
+}
+
 describe('#965 T08 Acceptance 3: rework resume on delivery-released parked ticket', () => {
   it('status-only reads, duplicate release replays, stale callbacks, and unauthorized inputs never wake a parked ticket; one legitimate owner input wakes a brand-new run exactly once', async () => {
     const { h, t1, b1, run1, delivered, waitBound } = await setupReleasedTicket()
@@ -169,7 +174,10 @@ describe('#965 T08 Acceptance 3: rework resume on delivery-released parked ticke
       expect(h.answer(t1, '   ')).toMatchObject({ ok: false, code: 'text' })
       expect(h.answer(t1, '', 'o1')).toMatchObject({ ok: false, code: 'no-question' })
 
-      // Verify zero wake and zero new deliveries across all noise above.
+      // Verify zero wake and zero new deliveries across all noise above (after async delivery settle).
+      await flushAsync()
+      expect(h.executor.soleParkedOf('session-m1')?.ticketId).toBe(t1)
+      expect(runOf(h.executor.soleParkedOf('session-m1')!)).toBe(run1)
       expect(h.executor.bindingOf('session-m1')).toBeUndefined()
       expect(slotsUsed()).toBe(0)
       expect(delivered.length).toBe(deliveriesBefore)
@@ -188,6 +196,9 @@ describe('#965 T08 Acceptance 3: rework resume on delivery-released parked ticke
       h.pass()
       h.executor.launch()
       h.executor.tick()
+      await flushAsync()
+      expect(h.executor.soleParkedOf('session-m1')).toBeUndefined()
+      expect(slotsUsed()).toBe(1)
       expect(runOf(h.executor.bindingOf('session-m1')!)).toBe(run2)
       expect(delivered.slice(deliveriesBefore).filter(d => d.ticketId === t1)).toHaveLength(1)
     } finally {
@@ -203,11 +214,17 @@ describe('#965 T08 Acceptance 3: rework resume on delivery-released parked ticke
       expect(run2).not.toBe(run1)
       const deliveriesBeforeRework = delivered.length
 
+      const slotsUsed = () => (h.state() as { executor: { slots: Array<{ member: string; executionSlotsUsed: number }> } })
+        .executor.slots.find(s => s.member === 'session-m1')?.executionSlotsUsed ?? -1
       // Legitimate observer rework note on parked t1 while session-m1 is actively working on t2:
-      // MUST NOT preempt t2!
+      // MUST NOT preempt t2 (verify after async queueMicrotask delivery settle, parked retention, and active slot count = 1)!
       expect(h.observerNote('session-o', t1, '复核发现边界缺口，t2 完成后请返修')).toMatchObject({ ok: true, ticketId: t1 })
       h.pass()
       h.executor.launch()
+      await flushAsync()
+      expect(slotsUsed()).toBe(1)
+      expect(h.executor.soleParkedOf('session-m1')?.ticketId).toBe(t1)
+      expect(runOf(h.executor.soleParkedOf('session-m1')!)).toBe(run1)
       expect(h.executor.bindingOf('session-m1')?.ticketId).toBe(t2)
       expect(runOf(h.executor.bindingOf('session-m1')!)).toBe(run2)
       expect(delivered.slice(deliveriesBeforeRework).filter(d => d.ticketId === t1)).toHaveLength(0)
@@ -225,6 +242,9 @@ describe('#965 T08 Acceptance 3: rework resume on delivery-released parked ticke
       // Extra passes/launches do not double-deliver t1.
       h.pass()
       h.executor.launch()
+      await flushAsync()
+      expect(slotsUsed()).toBe(1)
+      expect(h.executor.soleParkedOf('session-m1')).toBeUndefined()
       expect(delivered.slice(deliveriesBeforeRework).filter(d => d.ticketId === t1)).toHaveLength(1)
     } finally {
       await h.stop()
