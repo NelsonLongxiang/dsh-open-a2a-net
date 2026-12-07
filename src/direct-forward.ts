@@ -4,7 +4,7 @@ import { DEFAULT_HOP_BUDGET, guardHeader, mintGuard } from './recursion-guard.ts
 import { briefOf, type OutboundBirth, type TaskLedger, type TaskRecord } from './task-ledger.ts'
 import { parseReceipt, receiptTaskId } from './receipt.ts'
 import {peerPayloadFingerprint} from './idempotency-store.ts'
-import { splitCanvasOwner } from './canvas-id.ts'
+import { ambiguousCanvasNext, splitCanvasOwner } from './canvas-id.ts'
 import { splitQualifiedMember } from './canvas-member.ts'
 import { claimCovers, type TaskAuthorization } from './task-auth.ts'
 import type { A2aPeerCard, A2aRouteResult } from './types.ts'
@@ -212,7 +212,7 @@ export function createDirectForward(d: DirectForwardDeps) {
       }catch{retained=true;return {ok:false,acceptance:'unknown',task_id:request.taskId,error:'original forwarded dispatch or final ledger commit is unresolved; reconcile the original task, do not resend',code:-32000}}finally{release();if(reserved&&!retained)try{d.ledger.releaseDispatch(request.taskId)}catch{/* original persisted reservation remains, never authorizes replay */}}
     }
     const noReceiver = failures.some(f => f.includes('lists no receiving member'))
-    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : undefined
+    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : undefined
     return { ok: false, code: -32004, task_id: request.taskId, ...(!dispatchAttempted ? { delivery: 'not-sent' as const } : {}), error: 'forwarding to "' + request.team + '" failed: ' + (failures.join('; ') || 'no eligible peer candidate'), ...(next !== undefined ? { next } : {}), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) }
   }
 }
