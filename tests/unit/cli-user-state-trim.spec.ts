@@ -48,14 +48,15 @@ describe('#1088 user state parameters', () => {
     expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops' })
   })
 
-  it('--only, --open-only and --summary-max are sent as asked', async () => {
-    const r = await ask(['--team', 'ops', '--only', 'health,executor,tickets', '--open-only', '--summary-max', '200', '--json'])
-    expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops', only: 'health,executor,tickets', open: '1', summaryMax: '200' })
+  it('--only, --open-only, --summary and --summary-max are sent as asked', async () => {
+    const r = await ask(['--team', 'ops', '--only', 'health,executor,tickets', '--open-only', '--summary', '--summary-max', '200', '--json'])
+    expect(Object.fromEntries(r.params)).toEqual({ teamId: 'ops', only: 'health,executor,tickets', open: '1', summary: '1', summaryMax: '200' })
   })
 
   it('a flag given alone is not widened by the plain-listing defaults', async () => {
     expect(Object.fromEntries((await ask(['--team', 'ops', '--only', 'health'])).params)).toEqual({ teamId: 'ops', only: 'health' })
     expect(Object.fromEntries((await ask(['--team', 'ops', '--open-only', '--json'])).params)).toEqual({ teamId: 'ops', open: '1' })
+    expect(Object.fromEntries((await ask(['--team', 'ops', '--summary', '--json'])).params)).toEqual({ teamId: 'ops', summary: '1' })
   })
 
   it('an unreadable team history reported by the host makes the plain listing fail, not print an empty list', async () => {

@@ -13,10 +13,11 @@ export const STATE_SUMMARY_MAX = { min: 20, max: 20_000 } as const
  * What `SuperagentHost.state()` is asked for (#1088); no field means as before. `only`: just these sections, and the rest are not
  * built (`error`, set when the team history cannot be read, is returned whatever is named). `openOnly`: tickets that have not ended, and the threads somebody still waits on or those tickets follow.
  * `summaryMax`: each report's summary cut to this many characters, marked `summaryTruncated`.
+ * `summary`: compact ticket summaries (omits bulky `mandate`, `inputs`, and full `assignments` history; keeps operational fields, counts, and `latestAssignment`).
  */
-export interface StateQuery { only?: readonly string[]; openOnly?: boolean; summaryMax?: number }
+export interface StateQuery { only?: readonly string[]; openOnly?: boolean; summaryMax?: number; summary?: boolean }
 
-/** The `only`, `open` and `summaryMax` parameters of `GET /__dsh_a2a/superagent` as a `StateQuery`, or why they are refused (#1088). */
+/** The `only`, `open`, `summaryMax` and `summary` parameters of `GET /__dsh_a2a/superagent` as a `StateQuery`, or why they are refused (#1088). */
 export function parseStateQuery(params: URLSearchParams): StateQuery | { error: string } {
   const query: StateQuery = {}
   if (params.has('only')) {
@@ -36,6 +37,11 @@ export function parseStateQuery(params: URLSearchParams): StateQuery | { error: 
     const value = /^\d+$/.test(max) ? Number(max) : Number.NaN
     if (!(value >= STATE_SUMMARY_MAX.min && value <= STATE_SUMMARY_MAX.max)) return { error: `summaryMax: a whole number from ${STATE_SUMMARY_MAX.min} to ${STATE_SUMMARY_MAX.max}` }
     query.summaryMax = value
+  }
+  const summary = params.get('summary')
+  if (summary !== null) {
+    if (summary === '1' || summary === 'true') query.summary = true
+    else if (summary !== '0' && summary !== 'false') return { error: 'summary: use 1 or 0' }
   }
   return query
 }

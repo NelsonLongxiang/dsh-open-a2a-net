@@ -1,8 +1,9 @@
 import { validOwnerScope, type OnBehalfOf, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
+import type { StateQuery } from '../superagent/host/state-query.ts'
 import type { UserSessionRow } from '../user-sessions.ts'
 import type { TranscriptPage } from '../session-transcript.ts'
 
-export type { OnBehalfOf, OwnerAction }
+export type { OnBehalfOf, OwnerAction, StateQuery }
 export interface UserFailure { readonly ok: false; readonly status: number; readonly code: string; readonly error: string }
 export type UserResult<T> = ({ readonly ok: true } & T) | UserFailure
 const verified = Symbol('verified user delegate')
@@ -131,7 +132,15 @@ export function createUserClient(options: UserClientOptions) {
     },
     prompt: (id: string, { mode, text, requestId }: PromptOptions) => send<UserPromptResult>('POST', 'user/session/prompt', undefined, { id, mode, text, request_id: requestId }),
     stop: (id: string, { requestId }: StopOptions = {}) => send<UserStopResult>('POST', 'user/session/stop', undefined, { id, request_id: requestId }),
-    team: (teamId?: string) => send<Record<string, unknown>>('GET', 'superagent', teamId === undefined ? undefined : { teamId }),
+    team: (teamId?: string, query?: StateQuery) => {
+      const params: Record<string, string> = {}
+      if (teamId !== undefined) params.teamId = teamId
+      if (query?.only !== undefined) params.only = query.only.join(',')
+      if (query?.openOnly !== undefined) params.open = query.openOnly ? '1' : '0'
+      if (query?.summaryMax !== undefined) params.summaryMax = String(query.summaryMax)
+      if (query?.summary !== undefined) params.summary = query.summary ? '1' : '0'
+      return send<Record<string, unknown>>('GET', 'superagent', Object.keys(params).length === 0 ? undefined : params)
+    },
     teams: () => send<{ teams: readonly Record<string, unknown>[] }>('GET', 'superagent/teams'),
     decisions: () => send<{ decisions: readonly Record<string, unknown>[] }>('GET', 'superagent/decisions'),
     decide: (decision: DecisionOptions) => { const { id, teamId, how, option, note } = decision; return send<Record<string, unknown>>('POST', 'superagent/decisions', undefined, { id, teamId, how, option, note }) },

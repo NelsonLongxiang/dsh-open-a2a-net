@@ -228,7 +228,14 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 3 && rest[0] === 'teams' && rest[1] !== '' && rest[2] === 'state') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /teams/<id>/state is not allowed` }
     const effective = rest[1] === 'primary' ? '' : rest[1]
-    const qs = effective === '' ? '' : `?teamId=${encodeURIComponent(effective)}`
+    const q = new URLSearchParams()
+    if (effective !== '') q.set('teamId', effective)
+    for (const v of searchParams.getAll('only')) q.append('only', v)
+    for (const k of ['open', 'summaryMax', 'summary']) {
+      const v = searchParams.get(k)
+      if (v !== null) q.set(k, v)
+    }
+    const qs = q.toString() === '' ? '' : `?${q.toString()}`
     return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/superagent${qs}` }
   }
 
@@ -236,12 +243,14 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 3 && rest[0] === 'teams' && rest[1] !== '' && rest[2] === 'settings') {
     const effective = rest[1] === 'primary' ? '' : rest[1]
     if (method === 'GET') {
-      const qs = effective === '' ? '' : `?teamId=${encodeURIComponent(effective)}`
+      const q = new URLSearchParams()
+      if (effective !== '') q.set('teamId', effective)
+      q.set('only', 'settings')
       return {
         kind: 'upstream',
         nodeName,
         method: 'GET',
-        path: `/__dsh_a2a/superagent${qs}`,
+        path: `/__dsh_a2a/superagent?${q.toString()}`,
         projectResponse: (out) => (out !== null && typeof out === 'object' && out.ok === false
           ? out
           : { ok: true, teamId: rest[1], settings: out?.settings ?? null }),
