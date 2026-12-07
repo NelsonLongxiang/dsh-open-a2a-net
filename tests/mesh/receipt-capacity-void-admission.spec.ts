@@ -49,6 +49,9 @@ describe('#282 receipt-capacity void: the stated admission is the real one', () 
       const admitted = await send({ key: true, token: unscoped })
       expect(admitted.status).toBe(200)
       expect(admitted.body.ok).toBe(true)
+      // #1210: the real host's audit line names what the delegate asked to void
+      const lines = readFileSync(join(home, 'a2a', 'owner-delegates-audit.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(lines).toEqual([expect.objectContaining({ id: '1', path, action: 'receipt-capacity.void', task_ids: ['direct-none'] })])
       // scoped: refused whatever scope it holds, with or without the key
       const scoped = await send({ key: true, token: issue(['session.read', 'team.read']) })
       expect(scoped).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
