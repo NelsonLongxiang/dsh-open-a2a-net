@@ -419,7 +419,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const netDoctor = blueprints.netDoctor
   if (netDoctor !== undefined) ctx.tools.register(defineTool({
     name: 'superagent_net_doctor',
-    description: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting.',
+    description: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting. A `suggestion` (when present) is a fragment for this host only, from its own verified findings: propose it as a blueprint with its targetHost; it never runs by itself.',
     parameters: { peer: { type: 'string', description: 'A peer URL already in this host\'s peers; empty for this host only.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('network doctor', value) },
     presentCall: () => ({ card: 'generic', title: 'network doctor (read)', kind: 'other', rawInput: {} }),
