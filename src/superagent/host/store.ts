@@ -36,6 +36,8 @@ export class JsonRepositories implements Repositories {
   private decisionRows = new Map<string, Decision>()
   private outboxRows = new Map<string, StoredMessage>()
   private depth = 0
+  private mutations = 0
+  private readonly rollbackStack: Array<Map<number, Map<string, unknown>>> = []
   /** Why the file could not be loaded; the store then refuses every write rather than overwrite what it could not read. */
   readonly loadError: string | undefined
 
@@ -98,37 +100,58 @@ export class JsonRepositories implements Repositories {
     }
   }
 
-  /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds. */
+  private markMutated(mapIndex: number): void {
+    const maps = this.maps()
+    for (const frame of this.rollbackStack) {
+      if (!frame.has(mapIndex)) frame.set(mapIndex, new Map(maps[mapIndex]!))
+    }
+    this.mutations += 1
+  }
+
+  /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds and mutated state (#1164). */
   atomic<T>(work: () => T): T {
     if (this.loadError !== undefined) throw Error(this.loadError)
-    const snapshot = this.maps().map(map => new Map(map))
+    const frame = new Map<number, Map<string, unknown>>()
+    this.rollbackStack.push(frame)
+    const beforeMutations = this.mutations
     this.depth++
     try {
       const out = work()
-      if (this.depth === 1) this.persist()
+      if (this.depth === 1 && this.mutations !== beforeMutations) this.persist()
       return out
     } catch (error) {
-      this.maps().forEach((map, index) => { map.clear(); for (const [id, value] of snapshot[index]!) map.set(id, value) })
+      const maps = this.maps()
+      for (const [index, saved] of frame) {
+        const map = maps[index]!
+        map.clear()
+        for (const [id, value] of saved) map.set(id, value)
+      }
+      this.mutations = beforeMutations
       throw error
-    } finally { this.depth-- }
+    } finally {
+      this.rollbackStack.pop()
+      this.depth--
+    }
   }
 
   readonly triggers = {
     get: (id: string): Trigger | undefined => clone(this.triggerRows.get(id)),
-    save: (trigger: Trigger): void => { this.triggerRows.set(trigger.id, clone(trigger)) },
+    save: (trigger: Trigger): void => { this.markMutated(0); this.triggerRows.set(trigger.id, clone(trigger)) },
     disposition: (id: string): TriggerDisposition | undefined => clone(this.dispositionRows.get(id)),
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.dispositionRows.set(id, clone(value)) },
+    saveDisposition: (id: string, value: TriggerDisposition): void => { this.markMutated(1); this.dispositionRows.set(id, clone(value)) },
     /** Zero-clone A2A non-human task id lookup for hot receipt passes (#990). */
     a2aTaskOf: (id: string): string | undefined => {
       const trigger = this.triggerRows.get(id)
       return trigger?.source === 'a2a' && trigger.human !== true ? trigger.channel?.address.task : undefined
     },
+    /** Zero-clone trigger source lookup for hot receipt passes (#1164). */
+    sourceOf: (id: string): string | undefined => this.triggerRows.get(id)?.source,
     /** Zero-clone trigger timestamp lookup for hot receipt horizon checks (#990). */
     atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
   }
   readonly threads = {
     get: (key: string): Thread | undefined => clone(this.threadRows.get(key)),
-    save: (thread: Thread): void => { this.threadRows.set(thread.key, clone(thread)) },
+    save: (thread: Thread): void => { this.markMutated(2); this.threadRows.set(thread.key, clone(thread)) },
     list: (): Thread[] => [...this.threadRows.values()].map(clone),
     /** Filter before cloning so hot callers never deep-clone idle historical threads (#990). */
     where: (predicate: (thread: Readonly<Thread>) => boolean): Thread[] => {
@@ -140,7 +163,7 @@ export class JsonRepositories implements Repositories {
   }
   readonly tickets = {
     get: (id: string): Ticket | undefined => clone(this.ticketRows.get(id)),
-    save: (ticket: Ticket): void => { this.ticketRows.set(ticket.id, clone(ticket)) },
+    save: (ticket: Ticket): void => { this.markMutated(3); this.ticketRows.set(ticket.id, clone(ticket)) },
     /** Newest first, as upstream's stores order them. */
     list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
     /** Newest-first filtered clones, optionally capped at `limit`, filtering before `structuredClone` (#990). */
@@ -153,6 +176,21 @@ export class JsonRepositories implements Repositories {
         if (predicate(ticket)) out.push(clone(ticket))
       }
       return out
+    },
+    /** Read-only newest-first id collection without cloning stored ticket payloads (#1164). */
+    idsWhere: (predicate: (ticket: Readonly<Ticket>) => boolean): string[] => {
+      const rows = [...this.ticketRows.values()]
+      const out: string[] = []
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const ticket = rows[i]!
+        if (predicate(ticket)) out.push(ticket.id)
+      }
+      return out
+    },
+    /** Read-only newest-first visit without cloning stored ticket payloads (#1164). */
+    forEach: (visit: (ticket: Readonly<Ticket>) => void): void => {
+      const rows = [...this.ticketRows.values()]
+      for (let i = rows.length - 1; i >= 0; i -= 1) visit(rows[i]!)
     },
     /** Newest-first bounded slice: clones at most `limit` newest tickets without cloning older history (#990). */
     recent: (limit: number): Ticket[] => {
@@ -188,7 +226,7 @@ export class JsonRepositories implements Repositories {
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),
-    save: (decision: Decision): void => { this.decisionRows.set(decision.id, clone(decision)) },
+    save: (decision: Decision): void => { this.markMutated(4); this.decisionRows.set(decision.id, clone(decision)) },
     byThread: (key: string): Decision[] => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(clone),
     /** Filter before cloning so hot receipt scans never deep-clone historical decisions (#990). */
     where: (predicate: (decision: Readonly<Decision>) => boolean): Decision[] => {
@@ -212,17 +250,21 @@ export class JsonRepositories implements Repositories {
     // An empty plan rewrites nothing: the document can be megabytes (#1136 review N2).
     if (plan.tickets.length + plan.triggers.length + plan.decisions.length + plan.outbox.length === 0) return
     this.atomic(() => {
-      for (const id of plan.tickets) this.ticketRows.delete(id)
-      for (const id of plan.decisions) this.decisionRows.delete(id)
-      for (const id of plan.outbox) this.outboxRows.delete(id)
-      for (const id of plan.triggers) { this.triggerRows.delete(id); this.dispositionRows.delete(id) }
+      if (plan.tickets.length > 0) { this.markMutated(3); for (const id of plan.tickets) this.ticketRows.delete(id) }
+      if (plan.decisions.length > 0) { this.markMutated(4); for (const id of plan.decisions) this.decisionRows.delete(id) }
+      if (plan.outbox.length > 0) { this.markMutated(5); for (const id of plan.outbox) this.outboxRows.delete(id) }
+      if (plan.triggers.length > 0) {
+        this.markMutated(0); this.markMutated(1)
+        for (const id of plan.triggers) { this.triggerRows.delete(id); this.dispositionRows.delete(id) }
+      }
     })
   }
 
   /** The Outbox's rows (not part of the engine's Repositories port). */
   readonly messages = {
     get: (id: string): StoredMessage | undefined => clone(this.outboxRows.get(id)),
-    save: (row: StoredMessage): void => { this.outboxRows.set(row.message.id, clone(row)) },
+    has: (id: string): boolean => this.outboxRows.has(id),
+    save: (row: StoredMessage): void => { this.markMutated(5); this.outboxRows.set(row.message.id, clone(row)) },
     list: (): StoredMessage[] => [...this.outboxRows.values()].map(clone),
     /** Filter before cloning so outbox flushes never deep-clone historical sent/dropped rows (#990). */
     where: (predicate: (row: Readonly<StoredMessage>) => boolean): StoredMessage[] => {

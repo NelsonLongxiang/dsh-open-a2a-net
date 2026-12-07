@@ -63,7 +63,11 @@ export class ProgressReceipts {
     if (this.sending || !this.d.on()) return
     const now = this.d.nowMs()
     const due: Array<{ task: string; address: Record<string, string>; step: Parameters<A2aSource['progress']>[1]; record: Sent }> = []
-    const tickets = this.d.store.tickets.open()
+    const tickets = this.d.store.tickets.where((ticket) => {
+      if (ticket.ended !== undefined || this.d.parentOf?.(ticket.id) !== undefined) return false
+      const task = this.d.store.triggers.a2aTaskOf(ticket.origin.triggerId)
+      return task !== undefined && !this.gone.has(task) && !this.d.answered(task)
+    })
     for (const ticket of tickets) {
       if (this.d.parentOf?.(ticket.id) !== undefined) continue
       const trigger = this.d.store.triggers.get(ticket.origin.triggerId)
@@ -116,10 +120,12 @@ export class ProgressReceipts {
 
   /** Keeps the newest records of tasks whose ticket is still open, at most PROGRESS_RECORD_CAP. */
   private prune(): void {
-    const open = new Set(this.d.store.tickets.open().flatMap(t => {
-      const task = this.d.store.triggers.get(t.origin.triggerId)?.channel?.address?.task
-      return task === undefined ? [] : [task]
-    }))
+    const open = new Set<string>()
+    this.d.store.tickets.forEach((t) => {
+      if (t.ended !== undefined) return
+      const task = this.d.store.triggers.a2aTaskOf(t.origin.triggerId)
+      if (task !== undefined) open.add(task)
+    })
     this.sent = Object.fromEntries(Object.entries(this.sent).filter(([task]) => open.has(task)).sort((a, b) => a[1].at - b[1].at).slice(-PROGRESS_RECORD_CAP))
   }
 }
