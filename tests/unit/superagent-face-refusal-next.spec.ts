@@ -82,11 +82,20 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
  * method of the receiver's declared type (SuperagentHost, StaffingExecutor, SuperagentTeams, OwnerPairings).
  * Three codes were closed by reading the source, where that walk cannot follow the value: two come in through an
  * injected dependency (`files`, `file-not-granted`), and `already-decided` sits in a branch of `decide()` the walk does
- * not reach. The counts are not written here on purpose: they go stale, and the array below is the fact.
+ * not reach.
+ *
+ * **This list is not an exhaustive enumeration of what the face can send, and no static walk can make it one.** The
+ * face hands several service results straight through (`firstTeam(team => team.remoteEvent(...))`, and the three
+ * `send(200, team.decide(...))` calls), and those services are typed `Record<string, unknown>`: their return type does
+ * not name a single refusal code. A code that lives only inside such a service is invisible to reading this file.
+ * A whole family was missed that way — the ten below, which arrive through `remoteEvent` from `applyRules`,
+ * `fileProposal` and the structured-consent gate. So read this as *the codes known to reach the caller*, kept
+ * current by the pass-through guard below, not as a proof that nothing else can.
  *
  * These are the caller's own refusals and their error text already names the input or precondition, so the fallback
  * (read the error in this reply, correct it and resend) is the truth for them. When one gets a next step of its own it moves
- * to CODES and leaves this list; the tests below fail on a sent code that sits in both or in neither.
+ * to CODES and leaves this list; the tests below fail on a sent code that sits in both or in neither — for a code the
+ * face names itself, and for the pass-through family once it is listed here.
  */
 const PASSTHROUGH_FALLBACK: readonly string[] = [
   'a2a-off', 'answered', 'assignment-in-flight', 'assignment-required', 'background-jobs-active', 'bad-request',
@@ -105,6 +114,15 @@ const PASSTHROUGH_FALLBACK: readonly string[] = [
   // #282 review round 4: these six are reachable through this face's own send(200, ...) but sat in neither the
   // code table nor this list. 'op' moved into the table (it has a next step of its own); the rest are listed here.
   'journal', 'narrow-recovery-refused', 'outbound-storage', 'preset', 'report',
+  // #282 review round 5: the family the walk above cannot see. The team face returns the result of
+  // `remoteEvent` unmodified, and that dispatches to services whose return type names no code. Each of these is a
+  // real refusal the caller can receive, with error text of its own, so the honest fallback is right for it.
+  //   applyRules:            not-the-owner, no-proposal
+  //   fileProposal:          too-many-open
+  //   structured consent gate (claimed.code): not-confirmed, rejected, content-changed, in-flight,
+  //                                            already-executed, uncertain-outcome, cancelled
+  'not-the-owner', 'no-proposal', 'too-many-open',
+  'not-confirmed', 'rejected', 'content-changed', 'in-flight', 'already-executed', 'uncertain-outcome', 'cancelled',
 ]
 
 const FALLBACK = superagentFaceRefusalNext('__unknown_fallback__')
@@ -194,6 +212,21 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(superagentRefusal(200, null)).toBeNull()
   })
 
+  /**
+   * Codes the face emits through a `case 'x':` arm of `superagentFaceRefusalNext` rather than a `code: 'x'`
+   * literal. Those arms are the face's statement "this code is sent from here", so they are a second, independent
+   * source of the emitted set — the one the previous audit could not see.
+   *
+   * Contract at the head of this file: "the tests below fail on a sent code that sits in both or in neither".
+   * Read only through `case` arms, that half was vacuous: dropping a case-only code (`op`) from CODES and leaving
+   * it out of the fallback left the suite green. This is that half made real.
+   */
+  const caseArms = (): Set<string> => {
+    const names = new Set<string>()
+    for (const m of FACE_SOURCE.matchAll(/\bcase '([a-z][a-z-]+)':/g)) names.add(m[1])
+    return names
+  }
+
   it('every code: literal in the face source is in CODES, so none can fall to the fallback', () => {
     // #282 review round 2, must-fix 1: the first audit compared only the derivation function. It must also
     // cover the codes the face sends as literals, which is where the round-2 miss hid.
@@ -201,6 +234,87 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     const listed = new Set(CODES.map(([code]) => code))
     expect(literals.size).toBeGreaterThan(20)
     expect([...literals].filter((code) => !listed.has(code))).toEqual([])
+  })
+
+  it('every case arm of the next-step switch names a code that lives in CODES or the fallback list', () => {
+    // The other half of the same contract. An arm is only meaningful for a code the face can send, so an arm
+    // naming a code present in neither table is exactly the "in neither" case the contract promises is red.
+    // Before this test, 17 of the 52 reachable codes were reachable only through an arm and so were unguarded.
+    const arms = caseArms()
+    const inCodes = new Set(CODES.map(([code]) => code))
+    const inFallback = new Set(PASSTHROUGH_FALLBACK)
+    expect(arms.size).toBeGreaterThan(40)
+    const inNeither = [...arms].filter((code) => !inCodes.has(code) && !inFallback.has(code))
+    expect(inNeither).toEqual([])
+  })
+
+  /**
+   * Codes that reach the caller only by pass-through: the face hands a service result out unmodified, and the
+   * service's type names no code, so nothing in this file can reveal them. They cannot be discovered by reading
+   * the face; they can only be *pinned*, together with the shape of the pass-through that carries them.
+   *
+   * Each entry names the route that carries it and the service that produces it, so a reader can check it against
+   * the source, and so that the service moving or renaming is a red test rather than a silently stale list.
+   */
+  const PASSTHROUGH_FAMILY: ReadonlyArray<readonly [code: string, carrier: string, producer: string]> = [
+    ['not-the-owner', 'remoteEvent', 'applyRules'],
+    ['no-proposal', 'remoteEvent', 'applyRules'],
+    ['too-many-open', 'remoteEvent', 'fileProposal'],
+    ['not-confirmed', 'remoteEvent', 'consent-gate verify'],
+    ['rejected', 'remoteEvent', 'consent-gate verify'],
+    ['content-changed', 'remoteEvent', 'consent-gate verify'],
+    ['in-flight', 'remoteEvent', 'consent-gate verify'],
+    ['already-executed', 'remoteEvent', 'consent-gate verify'],
+    ['uncertain-outcome', 'remoteEvent', 'consent-gate verify'],
+    ['cancelled', 'remoteEvent', 'consent-gate verify'],
+  ]
+
+  it('every pass-through code is listed, and none was quietly given a next step of its own', () => {
+    // The family is the part of the emitted set that no literal or case arm can show. It must sit in the fallback
+    // list (so "in neither" is false for it) and not in CODES (so "in both" is false) — the same two halves of the
+    // contract as everywhere else, asserted over the one family the other audits are blind to.
+    const inCodes = new Set(CODES.map(([code]) => code))
+    const inFallback = new Set(PASSTHROUGH_FALLBACK)
+    expect(PASSTHROUGH_FAMILY.length).toBeGreaterThanOrEqual(10)
+    const familyCodes = PASSTHROUGH_FAMILY.map(([code]) => code)
+    expect(familyCodes).toEqual([...new Set(familyCodes)])
+    expect(PASSTHROUGH_FAMILY.filter(([code]) => !inFallback.has(code)).map(([code]) => code)).toEqual([])
+    expect(PASSTHROUGH_FAMILY.filter(([code]) => inCodes.has(code)).map(([code]) => code)).toEqual([])
+  })
+
+  it('the pass-through that carries that family is still shaped the way the list assumes', () => {
+    // If the face stops returning the service result unmodified — wraps it, reads a field off it, or routes it
+    // somewhere else — the family above may no longer reach the caller, or new codes may start to. Either way the
+    // list is stale, so the shape itself is pinned: change it and this goes red on purpose.
+    expect(FACE_SOURCE).toMatch(/return firstTeam\(team => team\.remoteEvent\(/)
+    expect(FACE_SOURCE).toMatch(/\.code !== 'not-member'\) return result/)
+    // and the decide() results are still sent as they come back: two straight, one behind a conditional
+    expect([...FACE_SOURCE.matchAll(/send\(200, team\.decide\(/g)].length).toBe(2)
+    expect(FACE_SOURCE).toMatch(/current \? team\.decide\(/)
+  })
+
+  it('the pass-through codes are real refusals with error text, so the honest fallback is the truth for them', () => {
+    // Not a guess about their meaning: each really does leave with the fallback, and the fallback only tells the
+    // truth when there is an error in the reply to read.
+    for (const [code] of PASSTHROUGH_FAMILY) {
+      expect(superagentFaceRefusalNext(code), code).toBe(FALLBACK)
+    }
+  })
+
+  it('the codes the face can emit through either route are all classified, and none is classified twice', () => {
+    // Union of both emission routes: a `code: 'x'` literal, or a `case 'x':` arm. Asserted against both lists.
+    // This is the whole-face form of the contract, so the check survives a future code being added through either
+    // route: it must land in CODES or in the fallback list, and in only one of them.
+    const emitted = new Set<string>()
+    for (const m of FACE_SOURCE.matchAll(/\bcode: *'([a-z][a-z-]+)'/g)) emitted.add(m[1])
+    for (const code of caseArms()) emitted.add(code)
+    const inCodes = new Set(CODES.map(([code]) => code))
+    const inFallback = new Set(PASSTHROUGH_FALLBACK)
+    expect(emitted.size).toBeGreaterThan(40)
+    // neither: a reachable code with no next step and no honest fallback
+    expect([...emitted].filter((code) => !inCodes.has(code) && !inFallback.has(code))).toEqual([])
+    // both: a reachable code whose next step is ambiguous
+    expect([...emitted].filter((code) => inCodes.has(code) && inFallback.has(code))).toEqual([])
   })
 
   it('every /__dsh_a2a path a next step names is a route this face registers', () => {
