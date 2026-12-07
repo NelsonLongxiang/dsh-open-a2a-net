@@ -107,7 +107,7 @@ describe('route journals what the host took (superagent p1-context-read)', () =>
     reply = { status: 409, body: { error: 'task id reused', replay: false } }
     await runCli(['route', 'ops', 'conflict', '--context', 'ctx-x', '--task', 'direct-dddd4444'], env)
     reply = { status: 200, body: { routed: true, delivered: true, team: 'ops', task_id: 'direct-eeee5555', context_id: 'ctx-x' } }
-    await runCli(['report', 'not a route'], env)
+    await runCli(['tell-host', 'not a route'], env)
     expect(journal(env)).toEqual([])
   })
 

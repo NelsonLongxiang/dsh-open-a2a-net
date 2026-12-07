@@ -183,7 +183,7 @@ Files do not go through session messages: use the file channel below, never JPFI
     with `--task <id> --sync` to fetch the reply.
   - Reusing an id for a different message, or switching `--sync` on or off,
     is refused (exit 1): drop `--task` to send it as a new task.
-  - `report` takes `--task` the same way.
+  - `tell-host` takes `--task` the same way.
 - A refusal the caller can act on carries `next` in the reply (`--json`), and the CLI prints it as a second stderr line, `[route] next: …`: for example renew the deposit with `a2a-net publish`, or ask the host's operator to link the team. A protocol refusal (an already-forwarded request) carries none.
 - From 0.6.38 home-host forwarding defaults on (`forwardDirect: true`); explicit `false` restores local-only delivery. It forwards one hop only after a local target miss. H must not be isolated, the CLI must be online and sign a bound envelope, the inbound request must have no Guard, and the target must pass H’s sender scope.
 - Both operators establish links: at A, put the CLI and B receiving member handles in an operator canvas; at B, link the CLI handle and pin its home to A. For a remote canvas target A links only the canvas owner host (#282 S3, same team authorizes): the receivers are frozen from the owner's signed card when the row is born, and a receipt is admitted to the CLI mailbox and settles only from one of those receivers, signed by that owner's key with a body-bound (Sig3) envelope — so the owner host must run 0.6.37 or later. Free-form replies from members A has not linked still need a link. The owner host is trusted to describe its own canvas honestly.
@@ -192,8 +192,8 @@ Files do not go through session messages: use the file channel below, never JPFI
 - Admission: a deposited handle is a node fact of its home host (N3); that fact alone grants no remote scope or admission. Operator canvas membership and B’s home pin are still required. Global self-description is never a link.
 - `a2a-net tell-host <message…>` is a one-way message to the host's process team
   (addressed to the zone the home's state face names, `dsh` if it names none).
-  `a2a-net report` is its old name, kept for one version (it prints a notice);
-  it is not the `a2a_report` tool, which writes the host's report ring.
+  It is not the `a2a_report` tool, which writes the host's report ring (the old
+  `a2a-net report` alias has been retired).
 - A message that starts with `-` goes after `--`. Flag values never become
   part of the message.
 - Async output is one line (`delivered → <team> · task <id> · <receipt>`);
