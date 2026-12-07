@@ -22,7 +22,7 @@
     "src/faces/wire.ts": "966d320cfe064c552ab402768df5e0bf5c2b095e6dd94be0ed12964807ef6420",
     "src/faces/canvas-notify.ts": "4d06ea71c72f5a0fd200fbc7cc32c62cfd367af054c22f284be3d242919c1358",
     "src/task-auth.ts": "cbd1a68b532a1adbf0ba5c1146b274c47d16d50d7270ad87fa46e71ec3a569fd",
-    "src/origin-claim.ts": "54079e01ec324ea1054bc892ef403ba813fa52c480bd99ecb9cf8b73190c376a",
+    "src/origin-claim.ts": "5e23ce6cc7b9cbd6ae3cc6c337d8959cf0be002e68c9ceb67053c0a2fabf611c",
     "src/tools/info.ts": "97aae615073cb157725e42f9783a336b2d28445417a63be848d03c5331b71def",
     "src/tools/act.ts": "20f20e0cc9a610d16efca48555dfb6548ddd2a3859b33e58d258cf5d34b84cf1",
     "src/peer-directory.ts": "1f5eb4c1b19edcb834c168f8e9c36928128085cb92aa75b52e0f040ab2c5f009",
@@ -57,7 +57,7 @@
     {
       "page": "p1-arch",
       "cell": "b2",
-      "ref": "src/origin-claim.ts:202",
+      "ref": "src/origin-claim.ts:211",
       "expect": "export async function verifyOriginClaim(req: IncomingMessage, d: {"
     },
     {
