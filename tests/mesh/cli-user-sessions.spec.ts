@@ -372,6 +372,18 @@ describe('#951 S1b user session release', () => {
     const one = await run('user', 'session', 'release', 'list', sid)
     expect(seen[0]!.url).toBe(`/__dsh_a2a/user/session/releases?id=${sid}`); expect(one.out).toContain(`0 releases for ${sid}`)
   })
+  it('M8 (review 7482481919): the release text never reaches the output, even if the host were to send it', async () => {
+    const SECRET = 'SECRET-WAKE-TEXT-do-not-print'
+    answer.body = { ok: true, releases: [row('armed', { text: SECRET, body: SECRET })] }
+    const listed = await run('user', 'session', 'release', 'list')
+    expect(listed.code, listed.err).toBe(0)
+    expect(listed.out).toContain('1 release'); expect(listed.out).toContain(rel)
+    expect(listed.out + listed.err).not.toContain(SECRET)
+    answer.body = { ok: true, ...row('armed', { text: SECRET }) }
+    const armed = await run('user', 'session', 'release', 'arm', sid, '--steer', '--when', 'idle:30', '--', 'x')
+    expect(armed.code, armed.err).toBe(0)
+    expect(armed.out + armed.err).not.toContain(SECRET)
+  })
   it('an unknown release subcommand is a usage error and sends nothing', async () => {
     const r = await run('user', 'session', 'release', 'fire', rel)
     expect(r.code).toBe(2); expect(seen).toEqual([])
