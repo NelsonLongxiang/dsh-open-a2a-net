@@ -6,13 +6,12 @@
  * Outbox's queued messages live in the same document, so a decision and the reply it queued commit together.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/store
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { ReplyRetry } from './reply-backoff.ts'
+import { callerNames, StoreMeter } from './store-meter.ts'
 import { dirname } from 'node:path'
 import { latestAssignment, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
-
-const clone = <T>(value: T): T => (value === undefined ? value : structuredClone(value))
 
 /** One queued Channel message and what became of it. */
 export interface StoredMessage { readonly message: OutboundMessage; status: ReplyStatus; readonly queuedAt: string; sentAt?: string; droppedAt?: string; reason?: string; retry?: ReplyRetry }
@@ -29,6 +28,11 @@ interface Snapshot {
 }
 
 export class JsonRepositories implements Repositories {
+  /** #1164: counts and timings of this store's clones, saves and writes; nothing here decides anything from them. */
+  readonly meter = new StoreMeter()
+  private readonly clone = <T>(value: T): T => this.meter.clone(value)
+  /** Bit `i`: the unit of work under way changed map `i`. */
+  private dirty = 0
   private triggerRows = new Map<string, Trigger>()
   private dispositionRows = new Map<string, TriggerDisposition>()
   private threadRows = new Map<string, Thread>()
@@ -78,8 +82,9 @@ export class JsonRepositories implements Repositories {
     }
   }
 
-  private persist(): void {
+  private persist(source: () => string): void {
     if (this.path === '') return
+    const startedAt = this.meter.now()
     const doc: Snapshot = {
       v: 1,
       triggers: [...this.triggerRows.values()],
@@ -91,13 +96,23 @@ export class JsonRepositories implements Repositories {
     }
     mkdirSync(dirname(this.path), { recursive: true })
     const temporary = `${this.path}.tmp-${randomUUID()}`
+    let serializedAt = startedAt
     try {
-      writeFileSync(temporary, JSON.stringify(doc), { mode: 0o600, flag: 'wx', flush: true })
+      const text = JSON.stringify(doc)
+      serializedAt = this.meter.now()
+      writeFileSync(temporary, text, { mode: 0o600, flag: 'wx', flush: true })
       renameSync(temporary, this.path)
     } catch (error) {
+      this.meter.writeFailed()
       try { rmSync(temporary, { force: true }) } catch { /* Keep the original failure. */ }
       throw error
     }
+    const writtenAt = this.meter.now()
+    // The document is on disk: a meter fault must not undo the unit of work that wrote it.
+    try {
+      this.meter.wrote(source(), this.dirty, { serializeMs: serializedAt - startedAt, writeMs: writtenAt - serializedAt,
+        bytes: statSync(this.path, { throwIfNoEntry: false })?.size ?? 0 })
+    } catch { /* Not counted. */ }
   }
 
   private markMutated(mapIndex: number): void {
@@ -106,6 +121,15 @@ export class JsonRepositories implements Repositories {
       if (!frame.has(mapIndex)) frame.set(mapIndex, new Map(maps[mapIndex]!))
     }
     this.mutations += 1
+    this.dirty |= 1 << mapIndex
+  }
+
+  /** One row saved: marked, cloned and compared with what was stored (#1164: the count only; it is stored either way). */
+  private put<T>(mapIndex: number, map: Map<string, T>, key: string, value: T): void {
+    this.markMutated(mapIndex)
+    const next = this.clone(value)
+    this.meter.saved(mapIndex, map.get(key), next)
+    map.set(key, next)
   }
 
   /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds and mutated state (#1164). */
@@ -114,10 +138,12 @@ export class JsonRepositories implements Repositories {
     const frame = new Map<number, Map<string, unknown>>()
     this.rollbackStack.push(frame)
     const beforeMutations = this.mutations
+    if (this.depth === 0) this.dirty = 0
+    const beforeDirty = this.dirty
     this.depth++
     try {
       const out = work()
-      if (this.depth === 1 && this.mutations !== beforeMutations) this.persist()
+      if (this.depth === 1 && this.mutations !== beforeMutations) this.persist(() => callerNames(this.atomic))
       return out
     } catch (error) {
       const maps = this.maps()
@@ -127,6 +153,7 @@ export class JsonRepositories implements Repositories {
         for (const [id, value] of saved) map.set(id, value)
       }
       this.mutations = beforeMutations
+      this.dirty = beforeDirty
       throw error
     } finally {
       this.rollbackStack.pop()
@@ -135,10 +162,10 @@ export class JsonRepositories implements Repositories {
   }
 
   readonly triggers = {
-    get: (id: string): Trigger | undefined => clone(this.triggerRows.get(id)),
-    save: (trigger: Trigger): void => { this.markMutated(0); this.triggerRows.set(trigger.id, clone(trigger)) },
-    disposition: (id: string): TriggerDisposition | undefined => clone(this.dispositionRows.get(id)),
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.markMutated(1); this.dispositionRows.set(id, clone(value)) },
+    get: (id: string): Trigger | undefined => this.clone(this.triggerRows.get(id)),
+    save: (trigger: Trigger): void => { this.put(0, this.triggerRows, trigger.id, trigger) },
+    disposition: (id: string): TriggerDisposition | undefined => this.clone(this.dispositionRows.get(id)),
+    saveDisposition: (id: string, value: TriggerDisposition): void => { this.put(1, this.dispositionRows, id, value) },
     /** Zero-clone A2A non-human task id lookup for hot receipt passes (#990). */
     a2aTaskOf: (id: string): string | undefined => {
       const trigger = this.triggerRows.get(id)
@@ -150,22 +177,22 @@ export class JsonRepositories implements Repositories {
     atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
   }
   readonly threads = {
-    get: (key: string): Thread | undefined => clone(this.threadRows.get(key)),
-    save: (thread: Thread): void => { this.markMutated(2); this.threadRows.set(thread.key, clone(thread)) },
-    list: (): Thread[] => [...this.threadRows.values()].map(clone),
+    get: (key: string): Thread | undefined => this.clone(this.threadRows.get(key)),
+    save: (thread: Thread): void => { this.put(2, this.threadRows, thread.key, thread) },
+    list: (): Thread[] => this.meter.fullClone(() => [...this.threadRows.values()].map(this.clone)),
     /** Filter before cloning so hot callers never deep-clone idle historical threads (#990). */
     where: (predicate: (thread: Readonly<Thread>) => boolean): Thread[] => {
       const out: Thread[] = []
-      for (const thread of this.threadRows.values()) if (predicate(thread)) out.push(clone(thread))
+      for (const thread of this.threadRows.values()) if (predicate(thread)) out.push(this.clone(thread))
       return out
     },
     active: (): Thread[] => this.threads.where(thread => thread.pending.length > 0 || thread.evaluating !== undefined),
   }
   readonly tickets = {
-    get: (id: string): Ticket | undefined => clone(this.ticketRows.get(id)),
-    save: (ticket: Ticket): void => { this.markMutated(3); this.ticketRows.set(ticket.id, clone(ticket)) },
+    get: (id: string): Ticket | undefined => this.clone(this.ticketRows.get(id)),
+    save: (ticket: Ticket): void => { this.put(3, this.ticketRows, ticket.id, ticket) },
     /** Newest first, as upstream's stores order them. */
-    list: (): Ticket[] => [...this.ticketRows.values()].reverse().map(clone),
+    list: (): Ticket[] => this.meter.fullClone(() => [...this.ticketRows.values()].reverse().map(this.clone)),
     /** Newest-first filtered clones, optionally capped at `limit`, filtering before `structuredClone` (#990). */
     where: (predicate: (ticket: Readonly<Ticket>) => boolean, limit = Number.POSITIVE_INFINITY): Ticket[] => {
       if (limit <= 0) return []
@@ -173,7 +200,7 @@ export class JsonRepositories implements Repositories {
       const out: Ticket[] = []
       for (let i = rows.length - 1; i >= 0 && out.length < limit; i -= 1) {
         const ticket = rows[i]!
-        if (predicate(ticket)) out.push(clone(ticket))
+        if (predicate(ticket)) out.push(this.clone(ticket))
       }
       return out
     },
@@ -198,7 +225,7 @@ export class JsonRepositories implements Repositories {
       if (cap === 0) return []
       const rows = [...this.ticketRows.values()]
       const out: Ticket[] = []
-      for (let i = rows.length - 1; i >= 0 && out.length < cap; i -= 1) out.push(clone(rows[i]!))
+      for (let i = rows.length - 1; i >= 0 && out.length < cap; i -= 1) out.push(this.clone(rows[i]!))
       return out
     },
     open: (): Ticket[] => this.tickets.where(ticket => !ticket.ended),
@@ -225,16 +252,16 @@ export class JsonRepositories implements Repositories {
     },
   }
   readonly decisions = {
-    get: (id: string): Decision | undefined => clone(this.decisionRows.get(id)),
-    save: (decision: Decision): void => { this.markMutated(4); this.decisionRows.set(decision.id, clone(decision)) },
-    byThread: (key: string): Decision[] => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(clone),
+    get: (id: string): Decision | undefined => this.clone(this.decisionRows.get(id)),
+    save: (decision: Decision): void => { this.put(4, this.decisionRows, decision.id, decision) },
+    byThread: (key: string): Decision[] => [...this.decisionRows.values()].filter(decision => decision.threadKey === key).map(this.clone),
     /** Filter before cloning so hot receipt scans never deep-clone historical decisions (#990). */
     where: (predicate: (decision: Readonly<Decision>) => boolean): Decision[] => {
       const out: Decision[] = []
-      for (const decision of this.decisionRows.values()) if (predicate(decision)) out.push(clone(decision))
+      for (const decision of this.decisionRows.values()) if (predicate(decision)) out.push(this.clone(decision))
       return out
     },
-    list: (): Decision[] => [...this.decisionRows.values()].map(clone),
+    list: (): Decision[] => this.meter.fullClone(() => [...this.decisionRows.values()].map(this.clone)),
   }
   /**
    * #990: the rows a retention plan reads, as they are (not cloned). Read-only: a caller must not mutate them.
@@ -262,14 +289,14 @@ export class JsonRepositories implements Repositories {
 
   /** The Outbox's rows (not part of the engine's Repositories port). */
   readonly messages = {
-    get: (id: string): StoredMessage | undefined => clone(this.outboxRows.get(id)),
+    get: (id: string): StoredMessage | undefined => this.clone(this.outboxRows.get(id)),
     has: (id: string): boolean => this.outboxRows.has(id),
-    save: (row: StoredMessage): void => { this.markMutated(5); this.outboxRows.set(row.message.id, clone(row)) },
-    list: (): StoredMessage[] => [...this.outboxRows.values()].map(clone),
+    save: (row: StoredMessage): void => { this.put(5, this.outboxRows, row.message.id, row) },
+    list: (): StoredMessage[] => this.meter.fullClone(() => [...this.outboxRows.values()].map(this.clone)),
     /** Filter before cloning so outbox flushes never deep-clone historical sent/dropped rows (#990). */
     where: (predicate: (row: Readonly<StoredMessage>) => boolean): StoredMessage[] => {
       const out: StoredMessage[] = []
-      for (const row of this.outboxRows.values()) if (predicate(row)) out.push(clone(row))
+      for (const row of this.outboxRows.values()) if (predicate(row)) out.push(this.clone(row))
       return out
     },
     pending: (): StoredMessage[] => this.messages.where(row => row.status === 'pending'),
