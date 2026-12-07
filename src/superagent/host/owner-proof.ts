@@ -9,6 +9,7 @@
  */
 import type { IncomingMessage } from 'node:http'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, readOwnerDelegateCaller, type OwnerDelegates } from './owner-delegate.ts'
+import type { OwnerRefusalAudit } from './owner-refusal-audit.ts'
 import { ON_BEHALF_OF_HEADER, ownerRouteAction, readOnBehalfOf, scopeRefusal, type OnBehalfOf, type OwnerAction } from './owner-delegate-scope.ts'
 
 // The host's owner-delegate book (owner-delegate.ts), set once at boot; none configured means no delegate is accepted.
@@ -19,6 +20,37 @@ let delegates: Pick<OwnerDelegates, 'check' | 'audit'> | undefined
  * @param book - the book, or undefined to accept no delegate.
  */
 export function configureOwnerDelegates(book: Pick<OwnerDelegates, 'check' | 'audit'> | undefined): void { delegates = book }
+
+// #1213: where the owner surface's 401/403 refusals are kept (owner-refusal-audit.ts); none configured keeps nothing.
+let refusals: Pick<OwnerRefusalAudit, 'record'> | undefined
+
+/**
+ * Install the host's refusal trace.
+ * @param trace - the trace, or undefined to keep none.
+ */
+export function configureOwnerRefusalAudit(trace: Pick<OwnerRefusalAudit, 'record'> | undefined): void { refusals = trace }
+
+/** Keep one refusal of the owner surface. 401 and 403 only; a failure to keep it never changes the refusal. */
+function keepRefusal(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, status: number, code: string, reason?: string): void {
+  if (status !== 401 && status !== 403) return
+  try { refusals?.record(request, { status, code, ...(reason === undefined ? {} : { reason }) }) } catch { /* the refusal stands */ }
+}
+
+/**
+ * #1213: whether a request is on the owner-delegate surface: it presents an owner-delegate token, or its route is one the
+ * delegate scopes name. A control route outside that surface is not this trace's business.
+ */
+export function onOwnerSurface(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>): boolean {
+  return request.headers[OWNER_DELEGATE_HEADER] !== undefined || ownerRouteAction(request) !== undefined
+}
+
+/**
+ * #1213: keep a control-route refusal (a missing control key 401, an untrusted origin or an out-of-scope delegate 403) when it
+ * is the owner surface that was refused.
+ */
+export function keepControlRefusal(request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, status: 401 | 403, code: string): void {
+  if (onOwnerSurface(request)) keepRefusal(request, status, code)
+}
 
 // observerCast (#764 review): letting the observer cast cards into sessions is the owner's call, not a shell's; so is
 // observerCardDraft (#902 S2), letting it write its own cards for named members; castOff and observerTriggerRouter (#902 S4),
@@ -151,13 +183,13 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
   if (options.delegate !== false && presented !== undefined) {
     const token = Array.isArray(presented) ? '' : presented
     const found = delegates?.check(token)
-    if (found === undefined || !found.ok) return { ok: false, status: 403, code: 'owner-delegate', error: `属主代理凭证无效（${found === undefined ? 'unconfigured' : found.reason}），未执行操作。` }
+    if (found === undefined || !found.ok) { keepRefusal(request, 403, 'owner-delegate', found === undefined ? 'unconfigured' : found.reason); return { ok: false, status: 403, code: 'owner-delegate', error: `属主代理凭证无效（${found === undefined ? 'unconfigured' : found.reason}），未执行操作。` } }
     // A deferred proof writes nothing yet: the route validates first and commits the line only for what it accepted (#951).
     const action = routeAction
     // Scoring a delivery is the owner's judgement of the team's work, so it is never inherited: an unscoped (legacy) token
     // that is held by an agent must not be able to grade that agent's own team. Only an explicit 'deliverable.score' scope opens it.
-    if (action === 'deliverable.score') { if (found.scope?.includes('deliverable.score') !== true) return scopeRefusal }
-    else if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) return scopeRefusal
+    if (action === 'deliverable.score') { if (found.scope?.includes('deliverable.score') !== true) { keepRefusal(request, 403, 'owner-delegate-scope', 'deliverable.score'); return scopeRefusal } }
+    else if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) { keepRefusal(request, 403, 'owner-delegate-scope', action === undefined ? 'unmapped-route' : 'action-not-in-scope'); return scopeRefusal }
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
     if (options.deferAudit === true) return { ...deferred(found, { id: found.id, name: found.name }, onBehalfOf), ...(found.scope !== undefined ? { scopedDelegate: true as const } : {}) }
@@ -173,12 +205,13 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     if (admission === null || typeof admission !== 'object') return unavailable()
     if ('rejection' in admission) {
       if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable()
+      keepRefusal(request, admission.rejection, 'owner-proof', admission.rejection === 401 ? 'no-login' : 'origin-check')
       return { ok: false, status: admission.rejection, code: 'owner-proof', error: admission.rejection === 401
         ? '此请求没有有效的 DSH 浏览器登录，请在当前访问地址重新登录后重试。'
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
     if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
-    if (admission.peer.id !== host.browserPeer.id) return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' }
+    if (admission.peer.id !== host.browserPeer.id) { keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
     return options.deferAudit === true ? deferred({ id: null, name: 'browser-owner' }, undefined) : { ok: true }
   } catch {
     // A disposed/unavailable provider must not authorize the write, and its error may contain sensitive request details.
