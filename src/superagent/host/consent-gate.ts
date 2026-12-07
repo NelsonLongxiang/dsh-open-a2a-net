@@ -10,9 +10,14 @@
  * - Any content mutation after confirmation invalidates the confirmation (`content-changed`) and requires re-confirmation.
  * - When `superagentStructuredConsent` is explicitly `false`, callers keep the old D9/D10 timestamp gate (kept for one more
  *   version, then the owner decides whether to remove it).
+ * - #967 S1 review: with a `path`, records survive a restart (one JSON document, written atomically after every change). A
+ *   record that was `executing` when the host stopped comes back `uncertain` (the outcome is unknown, never replayed). A file
+ *   that cannot be read is left alone: the gate then runs in memory and does not overwrite it.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/consent-gate
  */
 import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 export type ConsentKind = 'blueprint' | 'issue' | 'router-rules' | 'member-rules'
 export type ConsentDecision = 'approve' | 'reject'
@@ -76,8 +81,48 @@ export function isConsentKind(raw: unknown): raw is ConsentKind {
 
 export class StructuredConsentGate {
   private readonly records = new Map<string, ConsentRecord>()
+  /** Why the persisted records could not be read; the gate then never writes the file. */
+  readonly loadError: string | undefined
 
-  constructor(private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly now: () => Date = () => new Date(), private readonly path?: string) {
+    this.loadError = this.load()
+  }
+
+  private load(): string | undefined {
+    if (this.path === undefined || !existsSync(this.path)) return undefined
+    try {
+      const doc = JSON.parse(readFileSync(this.path, 'utf8')) as { v?: unknown; records?: unknown }
+      if (doc?.v !== 1 || !Array.isArray(doc.records)) throw new Error('not a v1 consent document')
+      for (const raw of doc.records as ConsentRecord[]) {
+        if (!isConsentKind(raw?.kind) || typeof raw.proposalId !== 'string' || typeof raw.contentHash !== 'string') continue
+        const record: ConsentRecord = raw.status === 'executing'
+          ? { ...raw, status: 'uncertain', settledAt: this.now().toISOString(), outcomeNote: 'the host restarted during execution' }
+          : raw
+        this.records.set(this.key(record.kind, record.proposalId), record)
+      }
+      return undefined
+    } catch (error) {
+      this.records.clear()
+      return `structured consent records unreadable (${String(error)}); running in memory and leaving the file as it is`
+    }
+  }
+
+  private persist(): void {
+    if (this.path === undefined || this.loadError !== undefined) return
+    mkdirSync(dirname(this.path), { recursive: true })
+    const tmp = `${this.path}.tmp`
+    writeFileSync(tmp, JSON.stringify({ v: 1, records: [...this.records.values()] }))
+    renameSync(tmp, this.path)
+  }
+
+  /**
+   * #967 S1 review: a pending proposal that has no record (it was proposed while the gate was off, or its record was lost)
+   * gets a pending record for its current content, so the owner can confirm it in the UI. An existing record is never
+   * replaced: a decision, or an execution state, stays as it is.
+   */
+  ensurePending(input: Parameters<StructuredConsentGate['register']>[0]): ConsentRecord {
+    return this.records.get(this.key(input.kind, input.proposalId)) ?? this.register(input)
+  }
 
   private key(kind: ConsentKind, proposalId: string): string {
     return `${kind}:${proposalId}`
@@ -110,6 +155,7 @@ export class StructuredConsentGate {
       if (oldest === undefined) break
       this.records.delete(oldest)
     }
+    this.persist()
     return record
   }
 
@@ -153,6 +199,7 @@ export class StructuredConsentGate {
       decidedBy: input.actor.by || 'browser-owner',
     }
     this.records.set(k, updated)
+    this.persist()
     return { ok: true, record: updated }
   }
 
@@ -225,6 +272,7 @@ export class StructuredConsentGate {
       claimedAt: this.now().toISOString(),
     }
     this.records.set(k, claimed)
+    this.persist()
     return { ok: true, record: claimed }
   }
 
@@ -239,6 +287,7 @@ export class StructuredConsentGate {
       settledAt: this.now().toISOString(),
     }
     this.records.set(k, settled)
+    this.persist()
     return settled
   }
 
@@ -257,6 +306,7 @@ export class StructuredConsentGate {
       outcomeNote: note.slice(0, 300),
     }
     this.records.set(k, settled)
+    this.persist()
     return settled
   }
 
@@ -275,12 +325,14 @@ export class StructuredConsentGate {
       outcomeNote: note.slice(0, 300),
     }
     this.records.set(k, settled)
+    this.persist()
     return settled
   }
 
   /** Consume a verified consent record after execution so it cannot be replayed. */
   consume(kind: ConsentKind, proposalId: string): void {
     this.records.delete(this.key(kind, proposalId))
+    this.persist()
   }
 
   /** Read-only snapshot of stored consent records, optionally filtered by session. */

@@ -2310,7 +2310,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const transcriptCache = new TranscriptCache()
   // #967 S1: on unless the owner wrote false, also when the config reaches apply() without the schema's default filled in.
   const structuredConsent = config.superagentStructuredConsent !== false
-  const consentGate = new StructuredConsentGate()
+  // #967 S1 review: consent records survive a restart, so an upgrade or a restart does not strand a pending proposal.
+  const consentGate = new StructuredConsentGate(undefined, join(home, 'a2a', 'superagent', 'consent.json'))
+  if (consentGate.loadError !== undefined) logger.warn('a2a: %s', consentGate.loadError)
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({

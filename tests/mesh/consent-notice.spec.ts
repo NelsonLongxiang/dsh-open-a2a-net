@@ -195,7 +195,7 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
       expect(['not-the-owner', 'not-yet']).toContain(applied.code)
     } finally { await f.dispose() }
   })
-  it('upgrade: a blueprint proposed under the old gate is not let through after the upgrade without the owner\'s click', async () => {
+  it('upgrade: a blueprint proposed under the old gate is refused until the owner confirms it in the UI, then runs', async () => {
     const before = await boot(false)
     let id = ''
     try {
@@ -207,9 +207,30 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
     try {
       expect(await json(await after.asOwner('GET', CONSENT))).toMatchObject({ enabled: true })
       const applied = await after.tool('superagent_blueprint_apply', after.builder, { id })
-      expect(applied.ok, JSON.stringify(applied)).toBe(false)
       // The old gate would have asked for an owner message; the structured gate wants the click, whatever is typed.
       expect(applied.code, JSON.stringify(applied)).toBe('not-confirmed')
+      // The refused apply registered the blueprint for confirmation: the owner now sees it and can approve it.
+      const listed = (await json(await after.asOwner('GET', CONSENT))).records as Array<{ proposalId: string; contentHash: string; status: string }>
+      const record = listed.find(r => r.proposalId === id)
+      expect(record, JSON.stringify(listed)).toMatchObject({ status: 'pending' })
+      expect((await after.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: record!.contentHash, decision: 'approve' })).status).toBe(200)
+      expect(await after.tool('superagent_blueprint_apply', after.builder, { id })).toMatchObject({ ok: true })
+    } finally { await after.dispose() }
+  })
+  it('restart: a blueprint proposed under the default gate is still listed after a restart and runs once the owner confirms', async () => {
+    const before = await boot('omit')
+    let id = '', hash = ''
+    try {
+      const proposed = await before.tool('superagent_blueprint_propose', before.builder, proposeOps('rs'))
+      id = String(proposed.id); hash = String(proposed.consentHash)
+    } finally { await before.close() }
+    const after = await boot('omit', before.home)
+    try {
+      const listed = (await json(await after.asOwner('GET', CONSENT))).records as Array<{ proposalId: string; status: string }>
+      expect(listed.find(r => r.proposalId === id), JSON.stringify(listed)).toMatchObject({ status: 'pending' })
+      expect(await after.tool('superagent_blueprint_apply', after.builder, { id })).toMatchObject({ ok: false, code: 'not-confirmed' })
+      expect((await after.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'approve' })).status).toBe(200)
+      expect(await after.tool('superagent_blueprint_apply', after.builder, { id })).toMatchObject({ ok: true })
     } finally { await after.dispose() }
   })
 })

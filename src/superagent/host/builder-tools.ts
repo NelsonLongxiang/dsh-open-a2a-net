@@ -445,6 +445,9 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
       const useStructured = blueprints.structuredConsent === true && blueprints.consentGate !== undefined
       if (useStructured) {
         const currentHash = consentPayloadHash('blueprint', entry.id, { summary: entry.summary ?? '', ops: entry.ops, ...(entry.targetHost !== undefined ? { targetHost: entry.targetHost } : {}) })
+        // #967 S1 review: a blueprint proposed while the gate was off (or whose record was lost) gets a pending record now,
+        // so the owner can confirm it in the UI instead of it being stranded.
+        blueprints.consentGate!.ensurePending({ kind: 'blueprint', proposalId: entry.id, contentHash: currentHash, session, summary: entry.summary ?? entry.id, preview: blueprintDiff(entry.ops, blueprints.teamRules, entry.targetHost !== undefined ? { ...blueprints.diffContext?.(), targetHost: entry.targetHost } : blueprints.diffContext?.()).join('\n') })
         const claimed = blueprints.consentGate!.claim('blueprint', entry.id, currentHash)
         if (!claimed.ok) {
           if (claimed.code === 'rejected') staffing.withdraw(entry.id, session)
