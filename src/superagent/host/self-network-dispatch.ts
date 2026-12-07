@@ -1,14 +1,19 @@
 /**
  * #909 Slice 3a (S3a) — `self` and read-only `network` domains on the progressive-disclosure dispatcher.
  *
- * Enrolls six `s3-core` canonical actions that only read: `self/whoami`, `network/teams`, `network/status`,
- * `network/tasks`, `network/probe` and `network/task-read`. As in S2, each canonical action runs the very `execute` of the
+ * Enrolls five `s3-core` canonical actions that only read: `self/whoami`, `network/teams`, `network/status`,
+ * `network/tasks` and `network/probe`. As in S2, each canonical action runs the very `execute` of the
  * legacy tool already registered under the same capability id, so the two entries cannot drift apart; who sees what comes
  * from the dispatcher's role policy, and peer-content marking from the manifest entry (never set here).
  *
- * Left for later slices: `network/exposure` (it can change exposure rules), `network/report` (it sends receipts) and
- * `network/route` (s5-high-risk). Nothing calls `enrollSelfNetworkPilot` by default; like S1/S2 it is opt-in until the owner
- * picks the switch-over version.
+ * `network/task-read` was moved out of this slice (#1162, maintainer ruling 7478635431): reading a kept task body calls
+ * `markConsumed`, which rewrites the whole task ledger — and `consumed` is not cosmetic, it gates the "delivery never
+ * consumed => resend the original text once" branch in reconciliation reminders. Making it side-effect free would change
+ * delivery semantics, so it belongs with the write actions rather than being silently dropped here.
+ *
+ * Left for later slices: `network/exposure` (it can change exposure rules), `network/report` (it sends receipts),
+ * `network/route` (s5-high-risk) and `network/task-read` (writes the ledger, see above). Nothing calls
+ * `enrollSelfNetworkPilot` by default; like S1/S2 it is opt-in until the owner picks the switch-over version.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/self-network-dispatch
  */
 import type { ActionHelpSpec, A2aToolDispatcher, DispatchCallerContext, EnrolledHandlerResult } from './tool-dispatch.ts'
@@ -16,10 +21,10 @@ import { resolveCanonicalAction } from './tool-manifest.ts'
 import type { RegisteredLegacyTool } from './ticket-dispatch.ts'
 
 export const SELF_NETWORK_PILOT_ACTIONS = [
-  ['self', 'whoami'], ['network', 'teams'], ['network', 'status'], ['network', 'tasks'], ['network', 'probe'], ['network', 'task-read'],
+  ['self', 'whoami'], ['network', 'teams'], ['network', 'status'], ['network', 'tasks'], ['network', 'probe'],
 ] as const
 export type SelfNetworkPilotAction = typeof SELF_NETWORK_PILOT_ACTIONS[number]
-export type SelfNetworkKey = 'self/whoami' | 'network/teams' | 'network/status' | 'network/tasks' | 'network/probe' | 'network/task-read'
+export type SelfNetworkKey = 'self/whoami' | 'network/teams' | 'network/status' | 'network/tasks' | 'network/probe'
 
 const str = { type: 'string' } as const
 const none = { type: 'object', properties: {} } as const
@@ -48,11 +53,6 @@ export const SELF_NETWORK_ACTION_HELP: Readonly<Record<SelfNetworkKey, ActionHel
     requiredParams: [], paramsSchema: { type: 'object', properties: { url: str, maxLatencyMs: { type: 'number' } } },
     sideEffects: 'One card fetch per probed peer; changes nothing.', example: {},
   }),
-  'network/task-read': Object.freeze({
-    summary: 'Read the full original text of a task delivered to you, by task id (kept 72 hours). The text is the sender\'s, not your owner\'s.',
-    requiredParams: ['task_id'], paramsSchema: { type: 'object', required: ['task_id'], properties: { task_id: str } },
-    preconditions: ['The task was delivered to this session.'], sideEffects: 'Marks the task consumed.', example: { task_id: '<id>' },
-  }),
 })
 
 /** The capability id each action resolves to on the closed manifest (never a hand-written tool name). */
@@ -76,7 +76,7 @@ function wrap(key: SelfNetworkKey, raw: unknown): EnrolledHandlerResult {
   return {
     ok, value,
     presentationMeta: { card: 'generic', title: key, kind: 'read', rawInput: {} },
-    // peerContent / outboundBody come from the manifest entry via the dispatcher: teams, probe and task-read carry what peers
+    // peerContent / outboundBody come from the manifest entry via the dispatcher: teams and probe carry what peers
     // published or sent, and setting false here would launder it.
     ...(errorCode !== undefined ? { errorCode } : {}),
   }

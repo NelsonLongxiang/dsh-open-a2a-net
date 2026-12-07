@@ -10,7 +10,6 @@ import type { RegisteredLegacyTool } from '../../src/superagent/host/ticket-disp
 import { A2A_BUDGETS, A2A_TOOL_MANIFEST } from '../../src/superagent/host/tool-manifest.ts'
 import { roleToolRefusal, type Role } from '../../src/superagent/host/role-tools.ts'
 import { createInfoTools } from '../../src/tools/info.ts'
-import { registerTaskRead } from '../../src/tools/task-read.ts'
 
 type Call = { capability: string; args: Record<string, unknown>; agent: unknown }
 const KEYS = SELF_NETWORK_PILOT_ACTIONS.map(([d, a]) => `${d}/${a}` as SelfNetworkKey)
@@ -39,9 +38,10 @@ const visible = async (d: A2aToolDispatcher, c: DispatchCallerContext): Promise<
 }
 
 describe('#909 S3a manifest and enrollment', () => {
-  it('the six actions are s3-core manifest entries; exposure, report and route are left out', () => {
+  it('the five actions are s3-core manifest entries; exposure, report, route and task-read are left out', () => {
     for (const [d, a] of SELF_NETWORK_PILOT_ACTIONS) expect(A2A_TOOL_MANIFEST.find(e => e.domain === d && e.action === a)?.wave, `${d}/${a}`).toBe('s3-core')
-    for (const a of ['exposure', 'report', 'route']) expect(KEYS).not.toContain(`network/${a}`)
+    // #1162: task-read writes the task ledger (markConsumed), so it is not a read-only action and moved to a later slice.
+    for (const a of ['exposure', 'report', 'route', 'task-read']) expect(KEYS).not.toContain(`network/${a}`)
     expect(() => selfNetworkCapabilityId('network', 'route')).toThrow()
     expect(() => selfNetworkCapabilityId('network', 'bogus')).toThrow()
     const { enrolled, dispatcher } = setup()
@@ -49,14 +49,26 @@ describe('#909 S3a manifest and enrollment', () => {
     expect(dispatcher.enrolledCapabilityIds()).toEqual(SELF_NETWORK_PILOT_ACTIONS.map(([d, a]) => selfNetworkCapabilityId(d, a)).sort())
   })
   it('an action whose legacy tool is not registered here is not enrolled', () => {
-    expect(setup({}, ['network/task-read']).enrolled).not.toContain('network/task-read')
+    expect(setup({}, ['network/teams']).enrolled).not.toContain('network/teams')
+  })
+  /**
+   * The loop skips a missing entry, and skipping one entry must not skip the rest. Before #1162 the only missing-item
+   * case named the LAST action of the list, so `continue` and `break` behaved identically and a `continue`->`break`
+   * mutation survived the suite. Naming a non-final action keeps those two shapes distinguishable.
+   */
+  it('a missing non-final action does not truncate enrollment of the ones after it', () => {
+    const { enrolled } = setup({}, ['network/teams'])
+    const rest = KEYS.filter(key => key !== 'network/teams')
+    expect(enrolled).toEqual(rest)
+    // network/teams is not the last entry, so anything after it must still be enrolled.
+    expect(rest.length).toBe(KEYS.length - 1)
+    expect(rest.at(-1)).toBe(KEYS.at(-1))
   })
   it('each action\'s help lists every parameter of the legacy tool it runs, and its required ones', () => {
     const legacy = new Map<string, { properties?: Record<string, unknown>; required?: string[] }>()
     const reg = { tools: { register: (t: { name: string; parameters?: { properties?: Record<string, unknown>; required?: string[] } }) => { legacy.set(t.name, t.parameters ?? {}) } } }
     const info = createInfoTools({ ctx: reg } as never) as unknown as Record<string, () => void>
     for (const fn of Object.values(info)) fn()
-    registerTaskRead({ ctx: reg } as never)
     for (const key of KEYS) {
       const [d, a] = key.split('/') as [string, string]
       const params = legacy.get(selfNetworkCapabilityId(d, a))
@@ -107,21 +119,21 @@ describe('#909 S3a the canonical action is the legacy handler', () => {
     expect(calls).toEqual([{ capability: selfNetworkCapabilityId('network', 'probe'), args: { url: 'http://127.0.0.1:9', maxLatencyMs: 500 }, agent }])
     expect(calls[0]!.agent).toBe(agent)
   })
-  it('without an agent object the executor session stands in (task-read reads by the calling session)', async () => {
+  it('without an agent object the executor session stands in (the session is the caller)', async () => {
     const { dispatcher, calls } = setup()
-    await dispatcher.dispatch(ctx('member', 'session-m2', { agent: undefined }), { domain: 'network', action: 'task-read', params: { task_id: 't1' } })
+    await dispatcher.dispatch(ctx('member', 'session-m2', { agent: undefined }), { domain: 'network', action: 'teams', params: {} })
     expect(calls[0]!.agent).toEqual({ id: 'session-m2' })
   })
   it('a refusal from the legacy handler comes back with its code', async () => {
-    const { dispatcher } = setup({ 'network/task-read': { ok: false, code: 'not-found', error: 'no kept text' } })
-    const out = await dispatcher.dispatch(ctx('member'), { domain: 'network', action: 'task-read', params: { task_id: 't' } })
+    const { dispatcher } = setup({ 'network/teams': { ok: false, code: 'not-found', error: 'no such team' } })
+    const out = await dispatcher.dispatch(ctx('member'), { domain: 'network', action: 'teams', params: {} })
     expect(out).toMatchObject({ ok: false, kind: 'error', code: 'not-found' })
   })
   it('what peers published or sent stays marked as peer content; whoami does not', async () => {
     const { dispatcher } = setup()
     for (const key of KEYS) {
       const [domain, action] = key.split('/') as [string, string]
-      const out = await dispatcher.dispatch(ctx('member'), { domain, action, params: key === 'network/task-read' ? { task_id: 't' } : {} })
+      const out = await dispatcher.dispatch(ctx('member'), { domain, action, params: {} })
       expect(out.ok && out.kind === 'action' ? out.presentationMeta.a2aPeerContent : null, key).toBe(key !== 'self/whoami')
     }
   })
