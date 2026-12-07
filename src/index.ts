@@ -3145,7 +3145,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       if(record.payer!==session) {
         let initiator=false;try{initiator=ctx.get('agents')?.requireInitiator()===author}catch{/* no initiator */}
         const frozenReturn=row.direction==='inbound'&&row.auth?.proof==='origin-claim'&&row.auth.receipt_target===record.target
-        if(config.teamScopeRouting&&!initiator&&!frozenReturn) {
+        if(ownerTeamScopeRouting&&!initiator&&!frozenReturn) {
           const scope=await outboundScope(senderScopeRecords,record.authorId,record.authorTeam,record.target)
           if(!scope.ok)return refuse('RECEIPT_AUTHORITY_CHANGED')
         }
@@ -3184,7 +3184,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         if(online.publicKey!==lane.cliKey)return refuse('RECEIPT_IDENTITY_CHANGED')
       }
       // The original authenticated return home is a receipt-only lane, not a discovery membership grant.
-      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!config.teamScopeRouting?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
+      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!ownerTeamScopeRouting?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
     },
     deliver:async(record,reconcile):Promise<ReceiptAttemptResult>=>{
       const fail=(code:string,retry:boolean,unknown=false):ReceiptAttemptResult=>({confirmed:false,code,retry,...(unknown?{unknown:true as const}:{})})
