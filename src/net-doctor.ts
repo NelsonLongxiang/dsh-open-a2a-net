@@ -199,7 +199,8 @@ export function suggestFixes(args: {
     const audience = row.audience
     // #1133 gap 1: the executor's own URL rule, so a URL carrying a user name or password never reaches the suggestion.
     if (!blueprintHttpUrl(audience) || listed.has(audience)) continue
-    if (listed.size >= SUGGEST_AUDIENCE_MAX || ops.length >= BLUEPRINT_OPS_MAX) break
+    // Audiences come first and stop at 16, below the 32-op blueprint limit, so they never reach it on their own.
+    if (listed.size >= SUGGEST_AUDIENCE_MAX) break
     listed.add(audience)
     ops.push({ op: 'network.audience.add', params: { url: audience } })
     basis.push(`audience-miss:${audience}`)

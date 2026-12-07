@@ -158,6 +158,11 @@ describe('#838 the three known gaps of #1133 (credential URLs first)', () => {
     expect(second.ops.length).toBeLessThanOrEqual(BLUEPRINT_OPS_MAX)
     expect(second.ops.every(o => o.op === 'network.peer.remove')).toBe(true)
   })
+  it('gap 3: the limit is the executor\'s 32, and the executor refuses a 33rd op', async () => {
+    expect(BLUEPRINT_OPS_MAX).toBe(32)
+    const ops = Array.from({ length: 33 }, (_, i) => ({ op: 'network.peer.add' as const, params: { url: `http://n${String(i)}.example:1` } }))
+    expect(await host(HOST_A).x.submit({ id: 'too-many', source: 'owner-local', by: {}, ops })).toMatchObject({ ok: false, code: 'invalid' })
+  })
   it('gap 3: audiences alone also stop at the cap together with the audience limit', () => {
     const misses = Array.from({ length: 40 }, (_, i) => miss(`http://alias${String(i)}.example:9`))
     expect(suggestFixes({ running: running(), boundMisses: misses, hostId: HOST_A })!.ops.length).toBeLessThanOrEqual(Math.min(BLUEPRINT_OPS_MAX, SUGGEST_AUDIENCE_MAX))
