@@ -12,6 +12,7 @@
 
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
+import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
 
 export type NetLayer = 'default' | 'profile' | 'home'
 
@@ -196,8 +197,9 @@ export function suggestFixes(args: {
   const listed = new Set(audiences)
   for (const row of args.boundMisses) {
     const audience = row.audience
-    if (!httpUrl(audience) || listed.has(audience)) continue
-    if (listed.size >= SUGGEST_AUDIENCE_MAX) break
+    // #1133 gap 1: the executor's own URL rule, so a URL carrying a user name or password never reaches the suggestion.
+    if (!blueprintHttpUrl(audience) || listed.has(audience)) continue
+    if (listed.size >= SUGGEST_AUDIENCE_MAX || ops.length >= BLUEPRINT_OPS_MAX) break
     listed.add(audience)
     ops.push({ op: 'network.audience.add', params: { url: audience } })
     basis.push(`audience-miss:${audience}`)
@@ -205,18 +207,18 @@ export function suggestFixes(args: {
   const peers = Array.isArray(args.running.peers) ? (args.running.peers as unknown[]).filter((u): u is string => typeof u === 'string') : []
   const byPeer = (args.running.originClaimByPeer ?? {}) as Record<string, unknown>
   const seen = new Map<string, string>()
+  // #1133 gap 2: a spelling repeated more than once is removed once (the remove deletes every copy; a second would be refused).
+  const removed = new Set<string>()
   for (const peer of peers) {
     const c = canonical(peer)
     const prior = seen.get(c)
     if (prior === undefined) { seen.set(c, peer); continue }
-    if (prior === peer || Object.hasOwn(byPeer, peer) || !httpUrl(peer)) continue
+    if (prior === peer || removed.has(peer) || Object.hasOwn(byPeer, peer) || !blueprintHttpUrl(peer)) continue
+    // #1133 gap 3: one blueprint carries at most the executor's op limit; what is left over is suggested by the next check.
+    if (ops.length >= BLUEPRINT_OPS_MAX) break
+    removed.add(peer)
     ops.push({ op: 'network.peer.remove', params: { url: peer } })
     basis.push(`peer-duplicate-spelling:${peer}`)
   }
   return ops.length === 0 ? undefined : { targetHost: args.hostId, ops, basis }
-}
-
-function httpUrl(value: unknown): value is string {
-  if (typeof value !== 'string' || value === '') return false
-  try { const u = new URL(value); return u.protocol === 'http:' || u.protocol === 'https:' } catch { return false }
 }

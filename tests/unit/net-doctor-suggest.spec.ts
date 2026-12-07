@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { localFindings, suggestFixes, SUGGEST_AUDIENCE_MAX, type DoctorMissRow } from '../../src/net-doctor.ts'
-import { StaffingExecutor, type NetworkSettings, type StaffingDeps } from '../../src/superagent/host/staffing.ts'
+import { BLUEPRINT_OPS_MAX, StaffingExecutor, type NetworkSettings, type StaffingDeps } from '../../src/superagent/host/staffing.ts'
 
 const HOST_A = 'dsh@a1b2c3d4', HOST_B = 'dsh@ffff0000'
 const SELF_LAN = 'http://self.lan:3081', SELF_TAIL = 'http://self.tailnet:3081'
@@ -116,5 +116,50 @@ describe('#838 T2 doctor → suggested blueprint → fix, end to end through the
     const blind = host(null)
     expect(await blind.x.submit({ id: 'blind', source: 'owner-local', by: {}, ops: [...fix.ops], targetHost: fix.targetHost })).toMatchObject({ ok: false, code: 'not-yet' })
     expect(blind.writes).toEqual([])
+  })
+})
+
+describe('#838 the three known gaps of #1133 (credential URLs first)', () => {
+  it('gap 1: a URL with a user name or password, or longer than the executor takes, is never suggested', () => {
+    const long = 'http://self.lan:3081/' + 'a'.repeat(200)
+    for (const bad of ['http://user:pw@self.lan:3081', 'http://user@self.lan:3081', long]) {
+      const fix = suggestFixes({ running: running(), boundMisses: [miss(bad)], hostId: HOST_A })
+      expect(fix, bad.slice(0, 40)).toBeUndefined()
+    }
+    const mixed = suggestFixes({ running: running(), boundMisses: [miss('http://user:pw@self.lan:3081'), miss(SELF_LAN)], hostId: HOST_A })!
+    expect(mixed.ops).toEqual([{ op: 'network.audience.add', params: { url: SELF_LAN } }])
+    expect(JSON.stringify(mixed)).not.toContain('pw@')
+  })
+  it('gap 1: a duplicate peer spelling that carries credentials is not suggested for removal either', () => {
+    expect(suggestFixes({ running: running({ peers: ['http://a.example:1', 'http://u:p@a.example:1'] }), boundMisses: [], hostId: HOST_A })).toBeUndefined()
+  })
+  it('gap 2: one spelling repeated twice is removed once, and the executor applies the whole fragment', async () => {
+    const peers = ['http://a.example:1', 'http://a.example:1/', 'http://a.example:1/']
+    const fix = suggestFixes({ running: running({ peers }), boundMisses: [], hostId: HOST_A })!
+    expect(fix.ops).toEqual([{ op: 'network.peer.remove', params: { url: 'http://a.example:1/' } }])
+    const a = host(HOST_A, { peers })
+    expect(await a.x.submit({ id: 'dups', source: 'owner-local', by: {}, ops: [...fix.ops], targetHost: fix.targetHost })).toMatchObject({ ok: true })
+    await a.x.agree('dups', 'test')
+    expect(a.x.get('dups')!.state).toBe('done')
+    expect(a.net().peers).toEqual(['http://a.example:1'])
+  })
+  it('gap 3: never more ops than one blueprint carries; the executor accepts it and the next check suggests the rest', async () => {
+    const peers = Array.from({ length: 40 }, (_, i) => [`http://p${String(i)}.example:1`, `http://p${String(i)}.example:1/`]).flat()
+    const misses = Array.from({ length: 10 }, (_, i) => miss(`http://alias${String(i)}.example:9`))
+    const a = host(HOST_A, { peers })
+    const first = suggestFixes({ running: runningOf(a.net()), boundMisses: misses, hostId: HOST_A })!
+    expect(first.ops).toHaveLength(BLUEPRINT_OPS_MAX)
+    expect(first.basis).toHaveLength(BLUEPRINT_OPS_MAX)
+    expect(await a.x.submit({ id: 'cap-1', source: 'owner-local', by: {}, ops: [...first.ops], targetHost: first.targetHost })).toMatchObject({ ok: true })
+    await a.x.agree('cap-1', 'test')
+    expect(a.x.get('cap-1')!.state).toBe('done')
+    const second = suggestFixes({ running: runningOf(a.net()), boundMisses: misses, hostId: HOST_A })!
+    expect(second.ops.length).toBeGreaterThan(0)
+    expect(second.ops.length).toBeLessThanOrEqual(BLUEPRINT_OPS_MAX)
+    expect(second.ops.every(o => o.op === 'network.peer.remove')).toBe(true)
+  })
+  it('gap 3: audiences alone also stop at the cap together with the audience limit', () => {
+    const misses = Array.from({ length: 40 }, (_, i) => miss(`http://alias${String(i)}.example:9`))
+    expect(suggestFixes({ running: running(), boundMisses: misses, hostId: HOST_A })!.ops.length).toBeLessThanOrEqual(Math.min(BLUEPRINT_OPS_MAX, SUGGEST_AUDIENCE_MAX))
   })
 })
