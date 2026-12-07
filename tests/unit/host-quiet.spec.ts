@@ -194,6 +194,41 @@ describe('a2a_host_quiet (#1048)', () => {
     })
   })
 
+  it('excludes answered and acknowledged ledger rows from queued even when the target session inbox is empty (#1048 / #1050 r4 Q2-Q3)', () => {
+    const s1 = 'session-5555eeee00000001'
+    const emptyRoots = new Map<string, HostQuietAgent>([
+      [s1, { id: s1, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
+    ])
+    const team = `host/${id8(s1)}`
+    const snapshot = (ledgerRows: readonly QueueRow[]) => buildHostQuietSnapshot({
+      liveRoots: emptyRoots,
+      id8,
+      sessionTeamOf: () => team,
+      ledgerRows: () => ledgerRows,
+      inFlightCount: () => 0,
+      now: () => new Date('2026-12-06T00:00:00.000Z'),
+    })
+
+    // Answered-only row on an empty-inbox session must report queued: 0 (pins Q2 without inbox max() masking)
+    expect(snapshot([
+      { taskId: 'ans-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, answeredAt: 1 },
+    ]).queued).toBe(0)
+
+    // Acknowledged-only row on an empty-inbox session must report queued: 0 (pins Q3 without inbox max() masking)
+    expect(snapshot([
+      { taskId: 'ack-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, acknowledgedAt: 1 },
+    ]).queued).toBe(0)
+
+    // Both answered and acknowledged together still report queued: 0, while a live pending control row reports queued: 1
+    expect(snapshot([
+      { taskId: 'ans-2', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, answeredAt: 1 },
+      { taskId: 'ack-2', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true, acknowledgedAt: 1 },
+    ]).queued).toBe(0)
+    expect(snapshot([
+      { taskId: 'live-1', team, peer: 'http://p', status: 'pending', direction: 'inbound', receiptExpected: true },
+    ]).queued).toBe(1)
+  })
+
   it('allows non-observer members (and observers) at RoleTools and tool execution, while refusing unjoined non-members', async () => {
     // RoleTools policy: non-observer member and observer may call and see a2a_host_quiet; router/builder keep their allowlists
     expect(roleToolRefusal('member', 'a2a_host_quiet')).toBeUndefined()
