@@ -195,6 +195,18 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
       expect(['not-the-owner', 'not-yet']).toContain(applied.code)
     } finally { await f.dispose() }
   })
+  it('explicit false keeps the old time comparison: an owner message older than the blueprint is not-yet, a newer one lets it run', async () => {
+    const f = await boot(false)
+    try {
+      const say = (id: string, time: number) => (f.builder as unknown as { events: unknown[] }).events.push({ type: 'user/message', time, data: { id, source: { kind: 'user' }, content: [{ type: 'text', text: '同意' }] } })
+      say('owner-before', Date.now() - 60_000)
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('t'))
+      expect(proposed).toMatchObject({ ok: true })
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })).toMatchObject({ ok: false, code: 'not-yet' })
+      say('owner-after', Date.now() + 60_000)
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })).toMatchObject({ ok: true })
+    } finally { await f.dispose() }
+  })
   it('upgrade: a blueprint proposed under the old gate is refused until the owner confirms it in the UI, then runs', async () => {
     const before = await boot(false)
     let id = ''
