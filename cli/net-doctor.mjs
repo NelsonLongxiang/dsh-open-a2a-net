@@ -12,8 +12,8 @@
  */
 
 const MAX_VALUE = 240
-/** A URL's user name and password never reach the terminal, whatever the host put in a value. */
-const hideUserinfo = text => text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@"']*@/gi, '$1***@')
+/** A URL's user name and password never reach the terminal, whatever the host put in a value. The userinfo runs to the LAST `@` of the authority (a password may hold `@`: a URL parser splits there), so the class does not exclude `@`. */
+const hideUserinfo = text => text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"']*@/gi, '$1***@')
 const clip = text => (text.length > MAX_VALUE ? `${text.slice(0, MAX_VALUE - 1)}…` : text)
 /** One value on one line: JSON, user info hidden, cut. A value that cannot be shown says so. */
 export function show(value) {

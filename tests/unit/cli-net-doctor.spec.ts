@@ -35,6 +35,21 @@ describe('doctorLines', () => {
     expect(text).not.toContain('u:p@')
   })
 
+  it('F1: a password that holds an @ is hidden whole, in show and in every line (the user info runs to the last @ of the authority)', () => {
+    const url = 'https://ops:p@SECRET@peer.example:8080/a2a'
+    expect(new URL(url).password).toBe('p%40SECRET')
+    expect(show(url)).not.toContain('SECRET')
+    expect(show(url)).toContain('peer.example:8080/a2a')
+    const leaky = { ok: true, rows: [{ key: 'peers', running: [url], source: 'home', fileState: 'same' }], pairing: { edges: [{ baseUrl: url, cardState: 'cached', fingerprint: 'x' }] }, findings: [{ code: 'c', severity: 'warn', about: 'this-host', message: 'saw ' + url }], peerCheck: { peer: url, status: 'ok' } }
+    const lines = doctorLines(leaky, url)
+    expect(lines.filter(l => l.includes('SECRET'))).toEqual([])
+    expect(lines.filter(l => l.includes('***@peer.example:8080')).length).toBeGreaterThanOrEqual(4)
+    // a URL without user info, and a path or query holding an @, are not mangled
+    expect(show('http://peer.example:1/a')).toBe('"http://peer.example:1/a"')
+    expect(show('http://peer.example:1/a@b')).toBe('"http://peer.example:1/a@b"')
+    expect(show('http://peer.example:1/?mail=x@y')).toBe('"http://peer.example:1/?mail=x@y"')
+  })
+
   it('labels a finding a peer declared about itself as unverified and never offers it as a fix', () => {
     expect(text).toMatch(/\[peer-declared, unverified\] peer-rejected:bad-sig/)
     expect(text).toMatch(/\[this host\] peer-duplicate-spelling/)
