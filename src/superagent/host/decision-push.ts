@@ -13,6 +13,8 @@
  * observer's envelopes are byte for byte what they were, and a market that ignores an unknown key reads them as before.
  * A market that does not yet know `assistant` refuses such a card as it would any value it does not know (a final
  * refusal, shown as a health problem); it needs the market's own change to take them.
+ * The seat id is recorded when the card is raised, and the card's later events use the recorded one: a seat that changes
+ * preset in between still gets its `decided` and `dropped` sent, under the same id.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/decision-push
  */
 
@@ -127,7 +129,8 @@ export function finalRefusal(error: unknown): boolean {
 
 interface Pending { readonly cardId: string; readonly event: PushEvent; readonly rev: number; readonly text: string }
 interface Refused { readonly event: PushEvent; readonly why: string; readonly at: string }
-interface Kept { revs: Record<string, number>; pending: Pending[]; refused: Record<string, Refused> }
+/** `seats`: the assistant seat id each such card was raised under (#1147), kept as long as its revision. */
+interface Kept { revs: Record<string, number>; seats: Record<string, string>; pending: Pending[]; refused: Record<string, Refused> }
 
 export interface DecisionPushDeps {
   /** Whether the owner has turned the push on (team setting `decisionPush`); off, nothing is queued, kept or sent. */
@@ -161,6 +164,7 @@ export class DecisionPush {
     const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
     this.kept = {
       revs: record(raw?.revs) ? Object.fromEntries(Object.entries(raw.revs).filter(([, v]) => typeof v === 'number')) as Record<string, number> : {},
+      seats: record(raw?.seats) ? Object.fromEntries(Object.entries(raw.seats).filter(([, v]) => typeof v === 'string' && PUSH_SEAT_ID.test(v))) as Record<string, string> : {},
       pending: Array.isArray(raw?.pending) ? raw.pending.filter((p): p is Pending => typeof p?.cardId === 'string' && typeof p.text === 'string' && typeof p.rev === 'number') : [],
       refused: record(raw?.refused) ? Object.fromEntries(Object.entries(raw.refused).filter(([, v]) => record(v) && typeof v.why === 'string')) as Record<string, Refused> : {},
     }
@@ -181,7 +185,8 @@ export class DecisionPush {
    */
   noted(event: PushEvent, card: StoredCard): void {
     if (!this.d.on()) return
-    const seatId = pushedSource(card.source) ? undefined : this.assistantSeat(card.by)
+    // Raised: who the seat is now. Later: who it was when raised, whatever its preset is by then.
+    const seatId = pushedSource(card.source) ? undefined : (event === 'created' ? undefined : this.state().seats[card.id]) ?? this.assistantSeat(card.by)
     if (!pushedSource(card.source) && seatId === undefined) return
     // #888 D4: a card with inputs is answered on this host only in phase one; skipped, not refused (no false health problem).
     if (needsInput(card)) { this.d.logger.info?.('superagent: decision card %s not pushed: it has options that need input', card.id); return }
@@ -190,6 +195,8 @@ export class DecisionPush {
     const kept = this.state()
     const rev = Math.max((kept.revs[card.id] ?? 0) + 1, Math.floor(this.d.nowMs()))
     kept.revs[card.id] = rev
+    // Only a well-formed id is kept: one the host cannot send is refused below and looked up again next time.
+    if (seatId !== undefined && PUSH_SEAT_ID.test(seatId)) kept.seats[card.id] = seatId
     const built = decisionCardText(event, rev, team.address, card, seatId)
     if (!built.ok) {
       this.d.logger.warn('superagent: decision card %s not pushed: %s', card.id, built.why)

@@ -178,7 +178,7 @@ describe('T8: on the host', () => {
     expect(h.saveSettings({ canvas: 'ops', router: 'session-r', ...(o.push !== false ? { decisionPush: true } : {}) }, () => true, id => presets[id])).toMatchObject({ ok: true })
     const bodies = () => sent.map(([, t]) => bodyOf(t) as { event: string; rev: number; card: { id: string; team: string; proposer_kind: string; seat_id?: string; decided_option?: string | null } })
     const refusedProblems = () => h.health().filter(p => p.code === 'decision-push-refused')
-    return { h, sent, bodies, home, clock, refusedProblems }
+    return { h, sent, bodies, home, clock, refusedProblems, presets }
   }
   const spec = { level: 'P2' as const, options: ['甲', '乙'], recommended: '甲' }
 
@@ -429,6 +429,29 @@ describe('T8: on the host', () => {
       await m.h.stop()
       const again = await team({ assistant: true, home: m.home, clock: m.clock })
       expect(seatOf(again, 'session-pa')).toBe(seat)
+      await again.h.stop()
+    })
+
+    it('keeps the seat id recorded when the card was raised after the seat changes preset, across a restart too (gap 3)', async () => {
+      const m = await team({ assistant: true })
+      const first = raise(m, 'outbound', 'session-pa', '换席前第一张')
+      const second = raise(m, 'outbound', 'session-pa', '换席前第二张')
+      await m.h.decisionPush.tick()
+      const seat = seatOf(m, 'session-pa')!
+      m.presets['session-pa'] = 'superagent-member'
+      expect(m.h.decide(first, 'choose', '乙')).toMatchObject({ ok: true })
+      await m.h.decisionPush.tick()
+      expect(m.bodies().slice(2).map(b => [b.event, b.card.id, b.card.proposer_kind, b.card.seat_id])).toEqual([['decided', first, 'assistant', seat]])
+      // A card the seat raises once it is no longer an assistant is a plain member's card.
+      raise(m, 'outbound', 'session-pa', '换席后')
+      await m.h.decisionPush.tick()
+      expect(m.bodies()).toHaveLength(3)
+      await m.h.stop()
+      const again = await team({ assistant: true, home: m.home, clock: m.clock })
+      again.presets['session-pa'] = 'superagent-member'
+      ;(again.h as unknown as { decisions: { withdraw: (id: string) => void } }).decisions.withdraw(second)
+      await again.h.decisionPush.tick()
+      expect(again.bodies().map(b => [b.event, b.card.id, b.card.proposer_kind, b.card.seat_id])).toEqual([['dropped', second, 'assistant', seat]])
       await again.h.stop()
     })
 
