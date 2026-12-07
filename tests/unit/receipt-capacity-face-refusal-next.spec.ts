@@ -68,7 +68,7 @@ describe('#282 S1 receipt-capacity void refusals carry one next step', () => {
   })
 
   it('a method other than POST: 405, code method, same error text', async () => {
-    expect(await mount().call('GET')).toEqual({ status: 405, body: { ok: false, code: 'method', error: 'POST {task_ids, reason} from the owner browser only', next: receiptCapacityRefusalNext('method') } })
+    expect(await mount().call('GET')).toEqual({ status: 405, body: { ok: false, code: 'method', error: 'POST {task_ids, reason} from the owner browser, or with an unscoped owner delegate token on a request that passes the control guard', next: receiptCapacityRefusalNext('method') } })
   })
 
   it('every malformed body: 400, code input, and nothing is voided', async () => {

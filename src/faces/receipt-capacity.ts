@@ -1,4 +1,4 @@
-/** #eb6d20df: the owner voids orphan task deliveries that hold the receipt-protected gate; browser owner only, audited. */
+/** #eb6d20df: the owner voids orphan task deliveries that hold the receipt-protected gate; owner only (the browser, or an unscoped owner delegate token), audited. */
 import type {Context} from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type {IncomingMessage,ServerResponse} from 'node:http'
@@ -35,7 +35,7 @@ const refuse=(code:string,error:string)=>({ok:false,code,error,next:receiptCapac
 export function registerReceiptCapacityFace(server:WebServer,d:ReceiptCapacityFaceDeps):void {
  d.ctx.effect(()=>server.register({kind:'exact',path:'/__dsh_a2a/receipt-capacity/void',handler:d.controlRoute((req,res)=>{
   const send=(status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value))}
-  if(req.method!=='POST'){send(405,refuse('method','POST {task_ids, reason} from the owner browser only'));return}
+  if(req.method!=='POST'){send(405,refuse('method','POST {task_ids, reason} from the owner browser, or with an unscoped owner delegate token on a request that passes the control guard'));return}
   let connection:unknown;try{connection=d.ctx.get('connection')}catch{}
   const proof=browserOwnerProof(connection,req);if(!proof.ok){send(proof.status,{...proof,next:receiptCapacityRefusalNext(proof.code==='owner-delegate'&&proof.status===503?'owner-delegate-audit':proof.code)});return}
   d.readJsonBody(req,res,body=>{
