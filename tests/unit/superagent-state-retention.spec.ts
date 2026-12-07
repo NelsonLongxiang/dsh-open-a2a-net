@@ -74,6 +74,9 @@ describe('#1136 review fixes (FAIL 7471749832)', () => {
     const plan = planStateRetention(base({ threads: [evalThread('th-eval', ['tr-in-eval'])], triggers: [trigger('tr-in-eval', 9)], decisions: [decision('d-on-eval', 9, 'th-eval', [])] }), KEEP)
     expect(plan.triggers).toEqual([])
     expect(plan.decisions).toEqual([])
+    // A batch eval holds several triggers; the ones after the primary are live too.
+    const batch = planStateRetention(base({ threads: [evalThread('th-batch', ['tr-a', 'tr-b'], 'tr-a')], triggers: [trigger('tr-a', 9), trigger('tr-b', 9)] }), KEEP)
+    expect(batch.triggers).toEqual([])
     const primaryOnly = planStateRetention(base({ threads: [evalThread('th2', [], 'tr-primary')], triggers: [trigger('tr-primary', 9)] }), KEEP)
     expect(primaryOnly.triggers).toEqual([])
   })
