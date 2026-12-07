@@ -416,6 +416,26 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
     }
   })
 
+  it('queue rows name the designated seat, and only a seat somebody named that may still take the ticket', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1'] })
+    const t0 = m.accept('busy-m1', { member: 'session-m1' })
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(t0) })
+    const named = m.accept('named', { member: 'session-m1' })
+    const preferred = m.accept('preferred')
+    const members = (m.h.executor as unknown as { ticketMembers: Record<string, { member: string; named: boolean }> }).ticketMembers
+    members[preferred] = { member: 'session-m1', named: false }
+    const row = (id: string) => m.h.executor.queued().find(q => q.ticketId === id)!
+    expect(row(named)).toMatchObject({ reason: 'member-busy', designated: 'session-m1' })
+    // A retry preference waits for the same member, but nobody designated it.
+    expect(row(preferred)).toMatchObject({ reason: 'member-busy', member: 'session-m1' })
+    expect(row(preferred)).not.toHaveProperty('designated')
+    // The owner took this work off the named seat: free() no longer keeps the ticket for it.
+    vi.spyOn(m.h as unknown as { credentialExcluded: (id: string) => string[] }, 'credentialExcluded').mockImplementation(id => id === named ? ['session-m1'] : [])
+    expect(row(named)).toMatchObject({ reason: 'all-excluded' })
+    expect(row(named)).not.toHaveProperty('designated')
+    await m.h.stop()
+  })
+
   it('clearing designated seat alongside a priority change preserves a non-named retry seat preference (D7)', async () => {
     const m = await makeTeam({ local: ['session-r', 'session-m1'] })
     const t0 = m.accept('busy-m1', { member: 'session-m1' })

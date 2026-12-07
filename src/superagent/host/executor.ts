@@ -1183,10 +1183,15 @@ export class MemberExecutor implements Executor {
     return this.orderedWaiting().map(({ ticketId, assignmentId }): QueuedAssignment => {
       const priority = this.priorityOf(ticketId)
       const pState = this.ticketPriorities[ticketId]
+      // Ticket 877ca64f: the same exclusion free() applies, so a ticket nobody may take says so instead of "launching".
+      const out = this.d.excluded?.(ticketId) ?? []
+      const held = this.ticketMembers[ticketId]
       const base = {
         ticketId,
         assignmentId,
         priority,
+        // #965: only a seat somebody named, and only while free() would still keep the ticket for it.
+        ...(held?.named === true && !out.includes(held.member) ? { designated: held.member } : {}),
         ...(pState !== undefined ? { priorityReason: pState.reason, priorityBy: pState.by, priorityAt: pState.at, ...(pState.approval !== undefined ? { priorityApproval: pState.approval } : {}) } : {}),
       }
       const free = (q: QueuedAssignment): QueuedAssignment => {
@@ -1197,10 +1202,7 @@ export class MemberExecutor implements Executor {
       if (this.hasPendingReconcile()) return { ...base, reason: 'reconcile-blocked' }
       if (this.d.paused?.() === true) return { ...base, reason: 'paused' }
       if (cap > 0 && this.bindings.length >= cap) return { ...base, reason: 'at-cap' }
-      // Ticket 877ca64f: the same exclusion free() applies, so a ticket nobody may take says so instead of "launching".
-      const out = this.d.excluded?.(ticketId) ?? []
       const excluded = (): QueuedAssignment => ({ ...base, reason: 'all-excluded', member: out[0]! })
-      const held = this.ticketMembers[ticketId]
       if (held !== undefined && !out.includes(held.member)) {
         if (!members.includes(held.member)) return { ...base, reason: 'member-absent', member: held.member }
         return this.available(held.member) ? free({ ...base, reason: 'launching', member: held.member }) : { ...base, reason: 'member-busy', member: held.member }
@@ -1848,6 +1850,8 @@ export interface QueuedAssignment {
   readonly priorityBy?: string
   readonly priorityAt?: string
   readonly priorityApproval?: string
+  /** #965: the seat this ticket was named for. `member` below is whom the reason is about, which is not always that. */
+  readonly designated?: string
   /** `all-excluded` (ticket 877ca64f): every member who could take it is one the owner took this work off; `member` names one. */
   readonly reason: 'launching' | 'paused' | 'reconcile-blocked' | 'delivery-refused' | 'member-busy' | 'member-absent' | 'no-repo-member' | 'repo-busy' | 'all-busy' | 'at-cap' | 'all-excluded'
   readonly member?: string
