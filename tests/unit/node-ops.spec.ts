@@ -282,6 +282,17 @@ describe('node operations face', () => {
       expect(installed.body.next).toBeUndefined()
       expect(await call('POST', { action: 'restart' }, h)).toMatchObject({ status: 200, body: { ok: false, code: 'restart-unavailable', next: nodeOpsRefusalNext('restart-unavailable') } })
     })
+    it('a successful install without restart, and a successful restart, carry no next step', async () => {
+      const { call } = mount()
+      const h = { [OWNER_DELEGATE_HEADER]: delegate() }
+      const tgz = tarball(pkg('1.1.0'))
+      const installed = await call('POST', { action: 'install', tgz: tgz.toString('base64'), sha256: sha(tgz) }, h)
+      expect(installed.body).toMatchObject({ ok: true, to: '1.1.0' })
+      expect(installed.body.next).toBeUndefined()
+      const restarted = await call('POST', { action: 'restart' }, h)
+      expect(restarted.body).toMatchObject({ ok: true })
+      expect(restarted.body.next).toBeUndefined()
+    })
     it('an unexpected failure answers 500 with the failed step', async () => {
       const { call } = mount(vi.fn(async () => { throw new Error('boom') }))
       const out = await call('POST', { action: 'restart' }, { [OWNER_DELEGATE_HEADER]: delegate() })
