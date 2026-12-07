@@ -464,6 +464,8 @@ export interface TaskLedgerSnapshot {
   readonly settlementRefusals?: readonly SettlementRefusalRecord[]
   /** #114 S4: monotonic count of every refusal noted. */
   readonly settlementRefusalsTotal?: number
+  /** #57 probe: lifetime counts of forwarded rows. */
+  readonly forwardCounts?: { settled: number; settledOnChain: number; settledOffChain: number; refused: number }
   /** gh#154: lifetime conservation counters (persisted; absent = pre-#154 legacy) — the module contract, shared by classifier, counters, and this schema (review P3). */
   readonly conservation?: ConservationSnapshot
 }
