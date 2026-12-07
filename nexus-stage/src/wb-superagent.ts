@@ -43,6 +43,8 @@ export interface SaTicket {
   readonly assignments: readonly SaAssignment[]
   readonly inputs: readonly unknown[]
   readonly stage: { stage: string; action?: string } | null
+  /** #965: the scheduling priority, as the host orders its queue. */
+  readonly priority?: 'normal' | 'priority'
 }
 export interface SaSettings {
   /** Design v5: the canvas team that is the team (absent until the owner binds one). */
@@ -123,7 +125,7 @@ export interface SaState {
   readonly casts?: SaCasts
   readonly canvases?: readonly string[]
   readonly a2a: { enabled: boolean; address: string | null; health: Record<string, { state: string; detail?: string }> }
-  readonly executor: { bindings: ReadonlyArray<{ member: string; ticketId: string; at: string }> }
+  readonly executor: { bindings: ReadonlyArray<{ member: string; ticketId: string; at: string }>; queued?: ReadonlyArray<{ ticketId: string; designated?: string }> }
   readonly error?: string
   readonly threads: readonly SaThread[]; readonly tickets: readonly SaTicket[]
   /** The team's recent settings saves (the 设置 view shows them): who, when, which fields changed. */
@@ -527,13 +529,23 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (visible) render()
   }
 
+  /** #965: 优先 and 指定席位, read-only; the same on a ticket card and in the team's queue. */
+  function scheduling(ticket: SaTicket, card: HTMLElement, head: HTMLElement, before: Node | null = null): void {
+    if (ticket.ended !== undefined) return
+    if (ticket.priority === 'priority') head.insertBefore(el('span', 'wb-sa-badge is-priority', '优先'), before)
+    const seat = last?.executor.queued?.find(q => q.ticketId === ticket.id)?.designated
+    if (seat !== undefined) kv(card, '指定席位', sessionName(seat))
+  }
+
   function ticketCard(ticket: SaTicket, opts: { answer?: boolean } = {}): HTMLElement {
     const person = ticket.stage?.stage === 'person'
     const card = el('div', `wb-led-card wb-sa-ticket${person ? ' is-warn' : ''}${ticket.ended !== undefined ? ' is-muted' : ''}`)
     card.dataset.ticket = ticket.id
     const head = el('div', 'wb-sa-ticket-head')
-    head.append(el('strong', 'wb-sa-title', ticket.title), el('span', 'wb-sa-stage', stageLabel(ticket)))
+    const stage = el('span', 'wb-sa-stage', stageLabel(ticket))
+    head.append(el('strong', 'wb-sa-title', ticket.title), stage)
     card.appendChild(head)
+    scheduling(ticket, card, head, stage)
     kv(card, '范围', ticket.mandate.scope)
     const { source, id: actorId } = ticket.mandate.actor
     // #717: a plain member's proposal (`member:<session or ref>`) is shown as such, never as the owner's request.
@@ -779,7 +791,13 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const ruleCards = [teamRules, dispatchRules].filter(card => card.childElementCount > 0)
     body.appendChild(group('团队规则', '', ruleCards, '还没有团队规则'))
     const queued = state.tickets.filter(t => t.ended === undefined && t.stage?.stage === 'working' && t.stage.action === 'queued')
-    if (queued.length > 0) body.appendChild(group('排队', 'is-warn', queued.map(t => el('div', 'wb-led-card', `${t.title} · ${ago(t.createdAt, now)}`))))
+    if (queued.length > 0) body.appendChild(group('排队', 'is-warn', queued.map(t => {
+      const c = el('div', 'wb-led-card')
+      const line = el('div', 'wb-sa-queued', `${t.title} · ${ago(t.createdAt, now)}`)
+      c.appendChild(line)
+      scheduling(t, c, line)
+      return c
+    })))
     if (s.serves !== undefined) {
       const c = el('div', 'wb-led-card')
       if (s.serves.team !== undefined) kv(c, '画布团队', s.serves.team)
