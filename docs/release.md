@@ -5,9 +5,11 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
-## 0.8.9（发版候选，尚未发布）
+## 0.8.9（正式版，已发布到 npm 的 `latest` 标签）
 
-- 状态：2026-12-07 起草。截点取起草时 `next/0.8` 的最新头 `31a2024dbfef95600b026626091a59adb683f80b`（2026-12-07T20:30:04+01:00，#1185 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。本节只记变更说明；`package.json` 版本号、发布前合成树上的完整 `pnpm verify` 与发布清单随发版 PR 办理，通过后按[发布闸门](release-gate.md)发布，npm 读回后把本节改为「已发布」。
+- 状态（2026-12-07 按标签与 npmjs 读回核正）：标签 `v0.8.9` 指向发布提交 `1fa1ed4175abc2b4b393ca3642dce2f5fb942ad1`（父为属主钉定的截点 `next/0.8@2a9b983b`，#1192 的合并提交；发布提交快进推到 `next/0.8`）。npmjs 发布时间 `2026-12-07T22:39:20.306Z`；`dist.shasum=3f0ed3eecfbb664cdd5108171e06109b9684be8e`，`dist.integrity=sha512-2a3wUjKtlhuooBXeG6+0d1bA0Gvw7xE0D6VZryjlvxegNX86Vq7odLEIYA9cnaj+H22dEb0N9FS5Q6zNJcLoYA==`。包 `nelsonlongxiang-dsh-open-a2a-net-0.8.9.tgz`：2,839,785 字节，560 个文件，sha256 `9ccdc4ed3b3b77d0485b9794088ff570efd1a80d70049d24f428da7ec412f327`；从 npmjs 下载后重算 sha1、sha256 与本地打包一致，全新目录安装后 `a2a-net --version` 输出 `0.8.9`。打包环境：Windows、Node v24.12.0、pnpm 11.28.5。发布命令按[发布闸门](release-gate.md)第 3 条带 `--@nelsonlongxiang:registry=https://registry.npmjs.org/`（只带 `--registry` 会被作用域配置改投内网源）。GitHub 上没有对应的 Release 条目。
+
+- 原候选记录（保留作历史）：2026-12-07 起草。截点取起草时 `next/0.8` 的最新头 `31a2024dbfef95600b026626091a59adb683f80b`（2026-12-07T20:30:04+01:00，#1185 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。本节只记变更说明；`package.json` 版本号、发布前合成树上的完整 `pnpm verify` 与发布清单随发版 PR 办理，通过后按[发布闸门](release-gate.md)发布，npm 读回后把本节改为「已发布」。
 - 相对 `v0.8.8`（标签指向 `4b4a203ccd0c61faa642bf2340df2e10a98a9bb8`，即 #1108 的 0.8.8 回并提交）之后合入 `next/0.8` 的 75 个 PR（截点 `31a2024d`）：用 `git log --first-parent --merges v0.8.8..31a2024d` 逐个核对，没有直接提交；起草之后又合入 2 个并已补入：#1183（`2715ac3a`，2026-12-07T20:44+01:00）与 #1182（`5d008ddf`，2026-12-07T21:00+01:00），共 77 个，完整列表见本节末尾。#1185、#1187 在截点之内，本来就在 75 个里。
 - **未收进本节**：#1191（#1169 合并后的两处缺口）仍是 Draft，合入后在「修复」补一行（已留占位）。
 
