@@ -12,6 +12,8 @@
 
 ### 能力与行为变化
 
+- **结构化同意默认开（#967 S1）**：`superagentStructuredConsent` 默认值由 `false` 改为 `true`。未写该项的宿主升级后，`superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口只认浏览器属主在 `/__dsh_a2a/superagent/consent` 上的点击，普通对话回复不再放行；升级前已在等待的提案，在提出会话再次调用执行（会被拒为 `not-confirmed`）后出现在确认面上，属主确认后即可执行。确认记录落盘在 `<dsh-home>/a2a/superagent/consent.json`，重启后仍在；重启时正在执行的记录恢复为“结果不明”，不会重放。**没有浏览器属主入口的宿主**（例如只经 CLI/委托操作）须在配置里显式写 `superagentStructuredConsent: false` 回退到旧的时间戳闸门；旧路径保留一个版本，之后再定是否去掉。
+
 0.8.8 收进 12-03 晚至 12-05 合入的团队编排、属主确认、用户 CLI、审计留存与诊断改动。其中市场 ygl 试接（#1016）、常驻团队角色提示段（#1041）与结构化确认闸门（#1043）均为显式开启；个人助理预设（#1036）不进团队派单流。
 
 - feat(audit): retention for owner-delegates-audit.jsonl — roll at 50 MiB or 30 days, archive segments [#1095](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1095)

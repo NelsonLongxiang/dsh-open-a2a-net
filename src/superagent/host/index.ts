@@ -2234,6 +2234,8 @@ export class SuperagentHost {
     const consentKind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
     if (useStructured) {
       const currentHash = consentPayloadHash(consentKind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
+      // #967 S1 review: a proposal from before the gate was on (or whose record was lost) gets a pending record to confirm.
+      this.d.consentGate!.ensurePending({ kind: consentKind, proposalId: proposal.id, contentHash: currentHash, session: by, summary: `${scope}: ${proposal.reason || 'rule change'}`, preview: JSON.stringify(proposal.value, null, 2) })
       const claimed = this.d.consentGate!.claim(consentKind, proposal.id, currentHash)
       if (!claimed.ok) return { ok: false, code: claimed.code, error: claimed.error }
       auditMessage = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
