@@ -9,6 +9,7 @@ const key = () => generateKeyPairSync('ed25519').publicKey.export({ type: 'spki'
 const A = 'http://a.example:3081', B = 'http://b.example:3081'
 const KA = key(), KB = key(), OWN = key()
 const card = (publicKey: string | undefined, team = 'zone-x') => ({ team, ...(publicKey !== undefined ? { publicKey } : {}) })
+const UNKNOWN_NET = { liveNetConfig: 'unknown', blueprintTargetHost: 'unknown' }
 const base = { originClaimByPeer: {}, originClaimAudiences: [] as string[], cards: [] as InventoryCardRow[] }
 
 describe('pairingInventory', () => {
@@ -16,8 +17,8 @@ describe('pairingInventory', () => {
     const inv = pairingInventory({ ...base, peers: [A, B], cards: [{ url: A, card: card(KA, 'zone-a') }, { url: B, card: card(KB, 'zone-b') }], ownPublicKey: OWN })
     expect(inv.ownFingerprint).toBe(canvasOwnerFingerprint(OWN))
     expect(inv.edges).toEqual([
-      { baseUrl: A, alsoWrittenAs: [], cardState: 'cached', team: 'zone-a', fingerprint: canvasOwnerFingerprint(KA), notes: [] },
-      { baseUrl: B, alsoWrittenAs: [], cardState: 'cached', team: 'zone-b', fingerprint: canvasOwnerFingerprint(KB), notes: [] },
+      { baseUrl: A, alsoWrittenAs: [], cardState: 'cached', team: 'zone-a', fingerprint: canvasOwnerFingerprint(KA), netConfig: UNKNOWN_NET, notes: [] },
+      { baseUrl: B, alsoWrittenAs: [], cardState: 'cached', team: 'zone-b', fingerprint: canvasOwnerFingerprint(KB), netConfig: UNKNOWN_NET, notes: [] },
     ])
     expect(inv.summary).toEqual({ links: 2, withFingerprint: 2, withoutFingerprint: 0, withClaimOverride: 0, audiences: 0 })
   })
@@ -76,5 +77,24 @@ describe('pairingInventory', () => {
     pairingInventory({ ...base, peers, originClaimByPeer: byPeer })
     expect(peers).toEqual([A, A + '/'])
     expect(byPeer).toEqual({ [A]: 'http://s.example:1' })
+  })
+
+  it('#838 T3: each link says whether the peer takes a live network change, from its cached card only', () => {
+    const inv = pairingInventory({ ...base, peers: [A, B, 'http://c.example:3081', 'http://d.example:3081'], cards: [
+      { url: A, card: { ...card(KA), capabilities: { liveNetConfig: true, blueprintTargetHost: true }, version: '0.8.9' } },
+      { url: B, card: { ...card(KB), capabilities: { route: true }, version: '0.8.4' } },
+      { url: 'http://c.example:3081', card: { ...card(key()), capabilities: { route: true }, version: '0.8.8' } },
+    ] })
+    expect(inv.edges.map(e => e.netConfig)).toEqual([
+      { liveNetConfig: 'supported', blueprintTargetHost: 'supported' },
+      { liveNetConfig: 'unsupported', blueprintTargetHost: 'unsupported' },
+      { liveNetConfig: 'unknown', blueprintTargetHost: 'unknown' },
+      { liveNetConfig: 'unknown', blueprintTargetHost: 'unknown' },
+    ])
+    // only a provably old peer gets a note; a peer that declares the bits, or merely does not, adds none
+    expect(inv.edges[0]!.notes).toEqual([])
+    expect(inv.edges[1]!.notes.join(' ')).toContain('takes effect after that host restarts')
+    expect(inv.edges[2]!.notes).toEqual([])
+    expect(inv.edges[3]!.cardState).toBe('not-cached')
   })
 })
