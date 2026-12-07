@@ -364,6 +364,31 @@ describe('a2a-net CLI: read commands and errors', () => {
     expect(table.stdout).toMatch(/conservation: conserved=false delta=-1\nsettlement: mode=enforce refusalsTotal=87 offChain=2\n$/)
   })
 
+  it('#57 tasks carries the forward block exactly in JSON and prints one human line with on/off, settled, on-chain and refused', async () => {
+    const forward = { enabled: false, settled: 3, settledOnChain: 2, settledOffChain: 1, refused: 4, futureField: { untouched: [1] } }
+    const host = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [], forward } }))
+    servers.push(host.server)
+    const HOME = tmpHomeDir(), env = { HOME, A2A_CLI_HOME: HOME }
+    const json = await runCli(['tasks', '--home', host.url, '--json'], env)
+    expect(json.code, json.stderr).toBe(0)
+    expect(JSON.parse(json.stdout)).toEqual({ pending: [], dead: [], archived: [], forward })
+    const off = await runCli(['tasks', '--home', host.url], env)
+    expect(off.code, off.stderr).toBe(0)
+    expect(off.stdout).toMatch(/^forward: off settled 3 \(on-chain 2\) refused 4$/m)
+    const onHost = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [], forward: { ...forward, enabled: true } } }))
+    servers.push(onHost.server)
+    expect((await runCli(['tasks', '--home', onHost.url], env)).stdout).toMatch(/^forward: on settled 3 \(on-chain 2\) refused 4$/m)
+  })
+
+  it('#57 tasks prints no forward line and no forward key when an older host sends no forward block', async () => {
+    const host = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [] } }))
+    servers.push(host.server)
+    const HOME = tmpHomeDir(), env = { HOME, A2A_CLI_HOME: HOME }
+    const json = await runCli(['tasks', '--home', host.url, '--json'], env)
+    expect(Object.keys(JSON.parse(json.stdout)).sort()).toEqual(['archived', 'dead', 'pending'])
+    expect((await runCli(['tasks', '--home', host.url], env)).stdout).not.toContain('forward')
+  })
+
   it('tasks omits absent observability blocks on older hosts and preserves zero counters', async () => {
     let body: Record<string, unknown> = { tasks: [], tasksDead: [], archived: [] }
     const host = await stubHost(() => ({ status: 200, body }))
