@@ -1,22 +1,25 @@
 // @vitest-environment node
 /** #282 S1: every refusal of /__dsh_a2a/request-recovery carries a code and one next step; status and error text unchanged. */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createPublicKey, generateKeyPairSync } from 'node:crypto'
+import { RequestRecoveryStore, signRecoveryProposal, recoveryFingerprint, type RecoveryBinding } from '../../src/request-recovery.ts'
+import { ON_BEHALF_OF_HEADER } from '../../src/superagent/host/owner-delegate-scope.ts'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { registerRequestRecoveryFace, requestRecoveryRefusalNext } from '../../src/faces/request-recovery.ts'
+import { grantRefusalCode, registerRequestRecoveryFace, requestRecoveryRefusalNext, revokeRefusalCode } from '../../src/faces/request-recovery.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const KNOWN = ['method', 'input', 'revoke-unavailable', 'grant-unavailable', 'owner-proof', 'owner-delegate', 'owner-delegate-scope', 'owner-auth-unavailable', 'on-behalf-of']
+const KNOWN = ['method', 'input', 'revoke-unknown', 'revoke-unavailable', 'grant-final', 'grant-admitted', 'grant-capacity', 'grant-unavailable', 'owner-proof', 'owner-delegate', 'owner-delegate-audit', 'owner-delegate-scope', 'owner-auth-unavailable', 'on-behalf-of']
 const at = new Date('2026-12-07T00:00:00Z')
 
-function mount(recovery: { revoke?: (id: string) => void; grant?: () => Promise<unknown> } = {}) {
+function mount(recovery: { revoke?: (id: string) => void; grant?: (proposal: unknown, reconciliation: string, checked: boolean) => Promise<unknown> } = {}, connection: unknown = { browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }) {
   let handler: Handler = () => {}
   registerRequestRecoveryFace({ register: (row: { handler: Handler }) => { handler = row.handler; return () => {} } } as never, {
-    ctx: { effect: (fn: () => unknown) => fn(), get: () => ({ browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }) } as never,
+    ctx: { effect: (fn: () => unknown) => fn(), get: () => connection } as never,
     controlRoute: fn => fn,
     readJsonBody: (req, _res, use) => { use((req as { body: Record<string, unknown> }).body) },
     recovery: { revoke: recovery.revoke ?? (() => {}), grant: recovery.grant ?? (async () => ({ id: 'p1' })) } as never,
@@ -29,8 +32,9 @@ function mount(recovery: { revoke?: (id: string) => void; grant?: () => Promise<
     })
   })
 }
-function delegate(): string {
+function delegate(scope?: readonly string[], auditDir = false): string {
   const base = mkdtempSync(join(tmpdir(), 'rr-face-'))
+  if (auditDir) mkdirSync(join(base, 'audit.jsonl'))
   const store = join(base, 'owner-delegates.json')
   configureOwnerDelegates(new OwnerDelegates(store, join(base, 'audit.jsonl'), () => at))
   return issueOwnerDelegate(store, 'coordinator', 30, {
@@ -38,7 +42,7 @@ function delegate(): string {
     write: (p, t) => { writeFileSync(p, t) },
     random: () => ({ token: `dshod_${'z'.repeat(40)}`, id: 'd1' }),
     now: () => at,
-  }).token
+  }, scope as never).token
 }
 const safe = (next: unknown) => { expect(typeof next).toBe('string'); expect(String(next).length).toBeGreaterThan(10); expect(String(next)).not.toMatch(/dshod_|\/Users\/|C:\\|SECRET/i) }
 
@@ -74,5 +78,78 @@ describe('#282 S1 request-recovery refusals carry one next step', () => {
     expect(granted.body.next).toBeUndefined()
     const revoked = await fine('POST', { action: 'revoke', request_id: 'r1' }, h)
     expect(revoked).toEqual({ status: 200, body: { ok: true } })
+  })
+})
+
+// Review 7483355058: each step checked against what the real journal and delegate book do.
+const k = () => generateKeyPairSync('ed25519').privateKey
+const pk = (x: ReturnType<typeof k>) => createPublicKey(x).export({ format: 'der', type: 'spki' }).toString('base64')
+function journal() {
+  const sender = k(), receiver = k(), cli = k()
+  const now = 1_700_000_000_000
+  const file = join(mkdtempSync(join(tmpdir(), 'rr-journal-')), 'recovery.json')
+  const store = new RequestRecoveryStore(file, () => now)
+  const binding: RecoveryBinding = { version: 1, requestId: 'rr-original', ticketId: 'ticket', originalCards: ['card-first'], originalTasks: ['direct-first'], approvalDigest: 'a'.repeat(64), approvalAt: new Date(now - 1000).toISOString(), senderReconciliation: 'sender owner checked the original attempt and principal', caller: 'superagent-team/0123456789abcdef', cliKey: pk(cli), senderHome: 'https://sender.test', senderKey: pk(sender), receiverHome: 'https://receiver.test', receiverKey: pk(receiver), receiverSession: 'session-aaaaaaaa11112222', target: 'beta/aaaaaaaa', message: 'exact original body', taskId: 'recover-original', contextId: 'recovery-original' }
+  const proposal = signRecoveryProposal(binding, sender)
+  const recovery = { revoke: (id: string) => { store.revoke(id) }, grant: async (pr: unknown, rec: string, checked: boolean) => store.grant(pr, receiver, rec, checked) }
+  return { file, store, binding, proposal, recovery, state: () => store.outcome(binding.taskId, recoveryFingerprint(binding)) }
+}
+const grantBody = (proposal: unknown) => ({ action: 'grant', proposal, reconciliation: 'receiver owner checked the original attempt', checked_not_admitted: true })
+
+describe('#282 S1 request-recovery: the step matches what the journal really did (review 7483355058)', () => {
+  afterEach(() => { configureOwnerDelegates(undefined as never) })
+  it('must-fix 1: a revoke blocked by a stale journal lock says the grant may still be valid, and it is; an id never granted says nothing to revoke', async () => {
+    const j = journal(), h = { [OWNER_DELEGATE_HEADER]: delegate() }
+    const call = mount(j.recovery)
+    expect(await call('POST', grantBody(j.proposal), h)).toMatchObject({ status: 200, body: { ok: true } })
+    writeFileSync(j.file + '.lock', 'stale')
+    const blocked = await call('POST', { action: 'revoke', request_id: j.binding.requestId }, h)
+    expect(blocked).toEqual({ status: 409, body: { ok: false, code: 'revoke-unavailable', error: 'original grant unavailable', next: requestRecoveryRefusalNext('revoke-unavailable') } })
+    expect(String(blocked.body.next)).toMatch(/NOT revoked/)
+    expect(j.state()).toBe('ready')
+    rmSync(j.file + '.lock')
+    expect(await call('POST', { action: 'revoke', request_id: 'rr-never-granted' }, h)).toMatchObject({ status: 409, body: { code: 'revoke-unknown', next: requestRecoveryRefusalNext('revoke-unknown') } })
+    expect(await call('POST', { action: 'revoke', request_id: j.binding.requestId }, h)).toEqual({ status: 200, body: { ok: true } })
+    expect(revokeRefusalCode(Error('unknown recovery request'))).toBe('revoke-unknown')
+  })
+  it('must-fix 2: a delegate token scoped to every owner action is still refused here, and the step says to use the browser owner, not another scope', async () => {
+    const all = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request']
+    const out = await mount()('POST', { action: 'revoke', request_id: 'r1' }, { [OWNER_DELEGATE_HEADER]: delegate(all) })
+    expect(out).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate-scope', next: requestRecoveryRefusalNext('owner-delegate-scope') } })
+    expect(String(out.body.next)).toMatch(/cannot be used here/)
+    expect(String(out.body.next)).not.toMatch(/whose scope includes/)
+  })
+  it('must-fix 3: a live token whose audit cannot be written gets the audit step, not "present a live token"; an unknown token gets the token step', async () => {
+    const audit = await mount()('POST', { action: 'revoke', request_id: 'r1' }, { [OWNER_DELEGATE_HEADER]: delegate(undefined, true) })
+    expect(audit).toMatchObject({ status: 503, body: { ok: false, code: 'owner-delegate', next: requestRecoveryRefusalNext('owner-delegate-audit') } })
+    delegate()
+    const unknown = await mount()('POST', { action: 'revoke', request_id: 'r1' }, { [OWNER_DELEGATE_HEADER]: 'dshod_' + 'q'.repeat(40) })
+    expect(unknown).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate', next: requestRecoveryRefusalNext('owner-delegate') } })
+  })
+  it('the other owner-proof refusals through the face: a bad on-behalf-of header, and a host without the owner auth service', async () => {
+    const bad = await mount()('POST', { action: 'revoke', request_id: 'r1' }, { [OWNER_DELEGATE_HEADER]: delegate(), [ON_BEHALF_OF_HEADER]: 'not json' })
+    expect(bad).toMatchObject({ status: 400, body: { code: 'on-behalf-of', next: requestRecoveryRefusalNext('on-behalf-of') } })
+    const down = await mount({}, {})('POST', { action: 'revoke', request_id: 'r1' })
+    expect(down).toMatchObject({ status: 503, body: { code: 'owner-auth-unavailable', next: requestRecoveryRefusalNext('owner-auth-unavailable') } })
+  })
+  it('must-fix 4: re-granting a revoked grant is final and the step does not say to resend; admission evidence and a full journal get their own steps', async () => {
+    const j = journal(), h = { [OWNER_DELEGATE_HEADER]: delegate() }
+    const call = mount(j.recovery)
+    expect(await call('POST', grantBody(j.proposal), h)).toMatchObject({ status: 200 })
+    expect(await call('POST', { action: 'revoke', request_id: j.binding.requestId }, h)).toEqual({ status: 200, body: { ok: true } })
+    for (let i = 0; i < 2; i++) {
+      const again = await call('POST', grantBody(j.proposal), h)
+      expect(again).toEqual({ status: 409, body: { ok: false, code: 'grant-final', error: 'original reconciliation, principal or receiver evidence unavailable; no permission issued', next: requestRecoveryRefusalNext('grant-final') } })
+      expect(String(again.body.next)).not.toMatch(/grant again with the same proposal/)
+    }
+    expect(grantRefusalCode(Error('original request already has a recovery fence'))).toBe('grant-final')
+    expect(grantRefusalCode(Error('original attempt already has local admission evidence; reconcile it first'))).toBe('grant-admitted')
+    expect(grantRefusalCode(Error('original payload already has local admission evidence; reconcile it first'))).toBe('grant-admitted')
+    expect(grantRefusalCode(Error('request recovery capacity reached; maintenance required'))).toBe('grant-capacity')
+    expect(grantRefusalCode(Error('original recovery peer changed or is not linked'))).toBe('grant-unavailable')
+    const admitted = await mount({ grant: async () => { throw Error('original attempt already has local admission evidence; reconcile it first') } })('POST', grantBody({}), h)
+    expect(admitted).toMatchObject({ status: 409, body: { code: 'grant-admitted' } })
+    for (const code of ['grant-final', 'grant-admitted', 'grant-capacity']) expect(requestRecoveryRefusalNext(code), code).not.toMatch(/grant again with the same proposal/)
+    expect(existsSync(j.file)).toBe(true)
   })
 })
