@@ -47,8 +47,8 @@ async function setup(task: string, a2aConfig: Record<string, unknown>, b: { enfo
   new TaskLedger(join(homeA, 'a2a', 'tasks.json')).trackInbound(task, handle, targetHandle, 'ctx-' + task, true, 'synthetic owed task', auth)
   if (b.outboundTo !== undefined) new TaskLedger(join(homeB, 'a2a', 'tasks.json')).track(task, b.outboundTo, 'http://127.0.0.1:' + String(pa))
   const opts = { sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, forwardDirect: true, cardCacheTtlMs: 0 }
-  const a = await bootNode({ name: 'A', session: 'owing-home', team: 'alpha', port: pa, home: homeA, peers: ['http://127.0.0.1:' + String(pb)], ...opts, ...a2aConfig })
-  const nb = await bootNode({ name: 'B', session: 'requester', team: 'beta', agentId: targetId, port: pb, home: homeB, peers: [a.baseUrl], ...opts, ...(b.enforce === true ? { settlementAuth: 'enforce' as const } : {}) })
+  const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'owing-home', team: 'alpha', port: pa, home: homeA, peers: ['http://127.0.0.1:' + String(pb)], ...opts, ...a2aConfig })
+  const nb = await bootNode({ name: 'B', session: 'requester', team: 'beta', agentId: targetId, port: pb, home: homeB, peers: [a.baseUrl], ...opts, settlementAuth: b.enforce === true ? 'enforce' as const : 'observe' as const })
   const home = mkdtempSync(join(tmpdir(), 'owing-cli-'))
   writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: 'owing-cli', uuid: 'a1b2c3d4e5f60911', handle, home: a.baseUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })
   const card = JSON.stringify(signCard({ name: 'owing-cli', session: 'cli-owing', team: handle, capabilities: { route: true, async: true, owes: true }, expiresAt: Date.now() + 172_800_000 }, privateKey))
