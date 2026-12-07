@@ -162,9 +162,9 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
     expect(crossed).toBe(true)
   })
   it('B4: the same sweep on the errors view', () => {
-    const calls = Array.from({ length: 280 }, (_, k) => ({ callId: `c${String(k)}`, name: 'tool_name', error: { code: 'E_CODE_VALUE_' + String(k) } }))
+    const calls = Array.from({ length: 320 }, (_, k) => ({ callId: `c${String(k)}`, name: 'tool_name', error: { code: 'E_CODE_VALUE_' + String(k) } }))
     let crossed = false
-    for (let n = 0; n <= 4000; n += 1) {
+    for (let n = 0; n <= 8000; n += 1) {
       const log = [turn(1, null, 'ok', [...calls, { callId: 'last', name: 'tool_name', error: { code: 'L'.repeat(n) } }])]
       const { d } = deps({}, log)
       const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 1, view: 'errors' })
