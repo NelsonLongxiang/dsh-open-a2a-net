@@ -261,6 +261,12 @@ export interface NetworkSettings {
 }
 
 /** An http(s) origin-like URL without credentials. */
+/** The most operations one blueprint may carry (the network doctor's suggestion stays within it too). */
+export const BLUEPRINT_OPS_MAX = 32
+
+/** A URL a network op accepts: http(s), at most 200 characters, no user name or password. Shared with the network doctor's suggestion (#838). */
+export function blueprintHttpUrl(value: unknown): value is string { return httpUrl(value) }
+
 function httpUrl(value: unknown): boolean {
   if (typeof value !== 'string' || value.length > 200) return false
   try { const u = new URL(value); return (u.protocol === 'http:' || u.protocol === 'https:') && u.username === '' && u.password === '' } catch { return false }
@@ -376,7 +382,7 @@ export class StaffingExecutor {
   private check(change: StaffingChange): { ok: true; existing: string[] } | Refusal {
     if (!CHANGE_ID.test(String(change.id))) return { ok: false, code: 'invalid', error: 'id is 1–80 of letters, digits and . _ : -' }
     if (!SOURCE.test(String(change.source))) return { ok: false, code: 'invalid', error: 'source is owner-local or market:<handle>' }
-    if (!Array.isArray(change.ops) || change.ops.length === 0 || change.ops.length > 32) return { ok: false, code: 'invalid', error: 'ops is 1–32 operations' }
+    if (!Array.isArray(change.ops) || change.ops.length === 0 || change.ops.length > BLUEPRINT_OPS_MAX) return { ok: false, code: 'invalid', error: `ops is 1–${String(BLUEPRINT_OPS_MAX)} operations` }
     const wrong = this.wrongHost(change.targetHost)
     if (wrong !== undefined) return wrong
     // #809 R1: teams and plain canvases this change creates are kept apart, so a canvas op never reaches a team's canvas
