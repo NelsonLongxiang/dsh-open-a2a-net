@@ -243,6 +243,46 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
       expect(out.errors.at(-1)!.code).toBe('L'.repeat(n))
     })
   })
+  describe('the other side of the cap (#1152 review 7475227780): an answer of exactly CAP bytes is sent whole', () => {
+    const CAP = OBSERVER_CONTEXT_RESPONSE_CAP
+    const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8')
+    /** The smallest n whose untruncated answer is exactly CAP bytes; fails the test if no n lands on it. */
+    const landOn = (shape: (n: number) => unknown, from: number, to: number): number => {
+      for (let n = from; n <= to; n += 1) if (size(shape(n)) === CAP) return n
+      throw new Error('no padding lands on CAP')
+    }
+    it('turns view: an untruncated answer of exactly CAP bytes is not cut, and no turn is dropped', () => {
+      const text = (n: number) => 'w '.repeat(Math.floor(n / 2)) + 'z'.repeat(n % 2)
+      // The reply never ends in a space (a trailing space is trimmed away), so each step of n adds exactly one byte.
+      const reply = (n: number) => n === 0 ? '' : 'w '.repeat(Math.floor((n - 1) / 2)) + (n % 2 === 0 ? 'zz' : 'z')
+      const head = Array.from({ length: 5 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: text(1999) }, text(1999)))
+      const log = (n: number) => [...head, turn(6, { kind: 'a2a-direct', text: text(1999) }, reply(n))]
+      const shape = (n: number) => ({ ok: true, session: 'm1', view: 'turns', turns: contextTurns(log(n), 6, AGENT), truncated: false })
+      const n = landOn(shape, 0, 1999)
+      expect(size(shape(n))).toBe(CAP)
+      const { d } = deps({}, log(n))
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 6 })
+      expect(out.ok && out.view === 'turns').toBe(true)
+      if (!out.ok || out.view !== 'turns') return
+      expect(out.truncated).toBe(false)
+      expect(out.turns.map(r => r.turnIndex)).toEqual([1, 2, 3, 4, 5, 6])
+      expect(size(out)).toBe(CAP)
+    })
+    it('errors view: an untruncated answer of exactly CAP bytes is not cut, and no failure is dropped', () => {
+      const calls = Array.from({ length: 320 }, (_, k) => ({ callId: `c${String(k)}`, name: 'tool_name', error: { code: 'E_CODE_VALUE_' + String(k) } }))
+      const log = (n: number) => [turn(1, null, 'ok', [...calls, { callId: 'last', name: 'tool_name', error: { code: 'L'.repeat(n) } }])]
+      const shape = (n: number) => ({ ok: true, session: 'm1', view: 'errors', errors: contextErrors(log(n), 1), truncated: false })
+      const n = landOn(shape, 0, 12000)
+      expect(size(shape(n))).toBe(CAP)
+      const { d } = deps({}, log(n))
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 1, view: 'errors' })
+      expect(out.ok && out.view === 'errors').toBe(true)
+      if (!out.ok || out.view !== 'errors') return
+      expect(out.truncated).toBe(false)
+      expect(out.errors).toHaveLength(321)
+      expect(size(out)).toBe(CAP)
+    })
+  })
   it('N1: the errors view is cut to the cap too, dropping the oldest failures', () => {
     const fail = (n: number) => Array.from({ length: 40 }, (_, k) => ({ callId: `c${String(n)}-${String(k)}`, name: 'tool_' + 'x'.repeat(20), error: { code: 'E_' + 'Y'.repeat(30) } }))
     const log = Array.from({ length: 20 }, (_, i) => turn(i + 1, null, 'ok', fail(i)))
