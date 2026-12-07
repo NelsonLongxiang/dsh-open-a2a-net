@@ -11,6 +11,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { bootNode, ghostNode, postJson, runContext, type MeshNode } from './harness.ts'
@@ -45,7 +46,9 @@ describe('#57 real host locate wiring for unlinked referral claims', () => {
     const rogueCard = {
       ...signCard({ name: 'rogue', session: 'probe-rogue', team: 'rogue', capabilities: { route: true, async: true, roster: true }, expiresAt: Date.now() + 172_800_000 }, rogueKey),
       sessionTeams: [{ team: 'rogue/01234567', name: 'rogue seat' }],
+      canvasOrg: [{ name: 'ops', team: 'rogue/canvas/ops', members: [CLI_HANDLE, 'rogue/01234567'] }],
     }
+    const rogueFp = canvasOwnerFingerprint(rogueCard.publicKey)
     const directDials: string[] = []
     const rogue = createServer((req, res) => {
       if (req.url === '/.well-known/agent-card.json' || req.url?.startsWith('/.well-known/agent-card.json?')) {
@@ -65,10 +68,14 @@ describe('#57 real host locate wiring for unlinked referral claims', () => {
     await new Promise<void>((resolve, reject) => { rogue.once('error', reject); rogue.listen(0, '127.0.0.1', resolve) })
     const rogueUrl = 'http://127.0.0.1:' + String((rogue.address() as AddressInfo).port)
 
-    const relay = await ghostNode({
+    const relayCard = {
       ...signCard({ name: 'relay', session: 'probe-relay', team: 'relay', capabilities: { roster: true }, expiresAt: Date.now() + 172_800_000 }, relayKey),
+      canvasOrg: [{ name: 'ops', team: 'relay/canvas/ops', members: ['relay/99999999'] }],
       peers: [rogueUrl],
-    })
+    }
+    const relayFp = canvasOwnerFingerprint(relayCard.publicKey)
+    const wrongFp = relayFp === 'ffffffff' || rogueFp === 'ffffffff' ? 'eeeeeeee' : 'ffffffff'
+    const relay = await ghostNode(relayCard)
 
     // Scope-off (matching gh#159 N9 referral fixture): open discovery walks the
     // referral hop into peerStore + cardCache, and directForward reaches the
@@ -111,6 +118,41 @@ describe('#57 real host locate wiring for unlinked referral claims', () => {
       expect(unknown.routed).toBeUndefined()
       expect(String(unknown.next)).toContain('no card this host holds')
       expect(String(unknown.next)).toContain('a2a-net teams')
+      expect(directDials).toHaveLength(0)
+
+      // Review 7486131772 Row 1: linked host has relay/canvas/ops, but @wrongFp belongs to another owner -> must not name relay.
+      const linkedWrongFp = await directCliRoute(a, 'direct-probe-linked-wrong-fp', `relay/canvas/ops@${wrongFp}`)
+      expect(linkedWrongFp).toMatchObject({ code: -32004, delivery: 'not-sent' })
+      expect(String(linkedWrongFp.next)).toContain(`relay/canvas/ops@${wrongFp}`)
+      expect(String(linkedWrongFp.next)).toContain(`owner fingerprint ${wrongFp}`)
+      expect(String(linkedWrongFp.next)).not.toContain(relay.baseUrl)
+      expect(String(linkedWrongFp.next)).not.toContain('linked host')
+      expect(String(linkedWrongFp.next)).not.toContain('retry')
+
+      // Review 7486131772 Row 2: unlinked host claims rogue/canvas/ops, but @wrongFp does not match -> must not advise linking rogue.
+      const unlinkedWrongFp = await directCliRoute(a, 'direct-probe-unlinked-wrong-fp', `rogue/canvas/ops@${wrongFp}`)
+      expect(unlinkedWrongFp).toMatchObject({ code: -32004, delivery: 'not-sent' })
+      expect(String(unlinkedWrongFp.next)).toContain(`rogue/canvas/ops@${wrongFp}`)
+      expect(String(unlinkedWrongFp.next)).toContain(`owner fingerprint ${wrongFp}`)
+      expect(String(unlinkedWrongFp.next)).not.toContain(rogueUrl)
+      expect(String(unlinkedWrongFp.next)).not.toContain('unverified')
+      expect(String(unlinkedWrongFp.next)).not.toContain('link that host')
+
+      // Positive @fp8 control: when @rogueFp actually matches rogue's signing key, unlinked claim still names rogue as unverified.
+      const unlinkedMatchFp = await directCliRoute(a, 'direct-probe-unlinked-match-fp', `rogue/canvas/ops@${rogueFp}`)
+      expect(unlinkedMatchFp).toMatchObject({ code: -32004, delivery: 'not-sent' })
+      expect(String(unlinkedMatchFp.next)).toContain(rogueUrl)
+      expect(String(unlinkedMatchFp.next)).toContain('unverified')
+      expect(String(unlinkedMatchFp.next)).toContain('link that host')
+      expect(String(unlinkedMatchFp.next)).not.toContain('linked host')
+
+      // Review 7486131772 Row 3: linked host has relay/canvas/ops, sender is NOT a member -> explains membership cause without promising retry.
+      const linkedNonMember = await directCliRoute(a, 'direct-probe-linked-nonmember', 'relay/canvas/ops')
+      expect(linkedNonMember).toMatchObject({ code: -32004, delivery: 'not-sent' })
+      expect(String(linkedNonMember.next)).toContain(relay.baseUrl)
+      expect(String(linkedNonMember.next)).toContain('linked host')
+      expect(String(linkedNonMember.next)).toContain('not a member of that canvas')
+      expect(String(linkedNonMember.next)).not.toContain('retry')
       expect(directDials).toHaveLength(0)
     } finally {
       await a.dispose()

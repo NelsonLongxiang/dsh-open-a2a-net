@@ -11,6 +11,8 @@
  * unverified claim, and the next hop for it is the operator's act of linking, never an automatic dial.
  * @module @nelsonlongxiang/dsh-open-a2a-net/team-locator
  */
+import { canvasOwnerFingerprint, splitCanvasOwner } from './canvas-id.ts'
+import { splitQualifiedMember } from './canvas-member.ts'
 import { advertisedCanvasTeams, sessionCandidateMatches } from './peer-directory.ts'
 import type { A2aPeerCard } from './types.ts'
 
@@ -37,16 +39,21 @@ function seenAs(card: A2aPeerCard, team: string): TeamSeenAs | undefined {
 }
 
 /**
- * @param team the plain team the sender addressed
+ * @param team the team the sender addressed (plain, or owner-qualified with `@<fp8>`)
  * @param linked the operator-linked peer URLs (seeded peers and delegate records)
  * @param cards every card this host holds, linked or learned by referral
  */
 export function locateTeam(team: string, linked: readonly string[], cards: ReadonlyArray<{ readonly url: string; readonly card: A2aPeerCard | undefined }>): TeamLocation {
+  const qualifiedMember = splitQualifiedMember(team)
+  const canvasSplit = qualifiedMember === undefined ? splitCanvasOwner(team) : undefined
+  const plainTeam = qualifiedMember?.handle ?? canvasSplit!.team
+  const ownerFp = qualifiedMember?.fingerprint ?? canvasSplit?.owner
   const linkedSet = new Set(linked)
   const hosts: TeamHost[] = []
   for (const { url, card } of cards) {
     if (card === undefined) continue
-    const how = seenAs(card, team)
+    if (ownerFp !== undefined && canvasOwnerFingerprint(card.publicKey) !== ownerFp) continue
+    const how = seenAs(card, plainTeam)
     if (how !== undefined) hosts.push({ url: bare(url), session: clean(card.session), seenAs: how, linked: linkedSet.has(url) })
   }
   hosts.sort((a, b) => Number(b.linked) - Number(a.linked) || a.url.localeCompare(b.url))
@@ -54,10 +61,13 @@ export function locateTeam(team: string, linked: readonly string[], cards: Reado
   const name = clean(team)
   const live = shown.filter(host => host.linked)
   if (live.length > 0) {
-    return { state: 'linked', hosts: shown, next: `"${name}" is listed by the linked host ${live.map(host => host.url).join(', ')}, but no eligible candidate was selected for this attempt; refresh with \`a2a-net teams\` and retry` }
+    return { state: 'linked', hosts: shown, next: `"${name}" is listed by the linked host ${live.map(host => host.url).join(', ')}, but was not selected as an eligible candidate for this attempt (common cause: the sender is not a member of that canvas, or the directory/scope changed); check membership with \`a2a-net teams\` or ask the canvas owner to add this sender` }
   }
   if (shown.length > 0) {
     return { state: 'unlinked-claim', hosts: shown, next: `"${name}" is claimed (unverified, from a card this host holds) by ${shown.map(host => host.url).join(', ')}, which this host is not linked to; ask this host's operator to link that host (peers), then send again` }
+  }
+  if (ownerFp !== undefined) {
+    return { state: 'unknown', hosts: [], next: `no card this host holds lists "${name}" for owner fingerprint ${ownerFp}; check the name and owner fingerprint with \`a2a-net teams\`, or ask that owner's host operator to link this host` }
   }
   return { state: 'unknown', hosts: [], next: `no card this host holds lists "${name}"; check the name with \`a2a-net teams\`, or ask the team's host operator to link this host` }
 }

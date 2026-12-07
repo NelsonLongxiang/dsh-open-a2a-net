@@ -1,6 +1,7 @@
 // @vitest-environment node
 /** #57 read-only probe: which held card lists the team, and what the next hop is. Nothing here dials. */
 import { describe, expect, it } from 'vitest'
+import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { createDirectForward, ForwardBirths, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { LOCATE_HOSTS_MAX, locateTeam } from '../../src/team-locator.ts'
@@ -10,14 +11,16 @@ const card = (over: Record<string, unknown>): A2aPeerCard => ({ name: 'n', sessi
 const LINKED = 'https://linked.test:3081', LEARNED = 'https://learned.test:3081'
 
 describe('locateTeam', () => {
-  it('a linked host that lists the team (as host team, session or canvas) is the answer, and the next hop explains no candidate was selected', () => {
+  it('a linked host that lists the team (as host team, session or canvas) is the answer, and the next hop explains no candidate was selected without promising retry', () => {
     for (const [c, how] of [[card({ team: 'beta' }), 'host-team'], [card({ sessionTeams: [{ team: 'beta', title: 't' }] }), 'session'], [card({ team: 'zone-x', canvasOrg: [{ name: 'beta', team: 'zone-x/canvas/beta', members: ['a'] }] }), 'canvas']] as const) {
       const team = how === 'canvas' ? 'zone-x/canvas/beta' : 'beta'
       const out = locateTeam(team, [LINKED], [{ url: LINKED, card: c }])
       expect(out).toMatchObject({ state: 'linked', hosts: [{ url: LINKED, seenAs: how, linked: true }] })
       expect(out.next).toContain(LINKED)
       expect(out.next).toContain('linked host')
-      expect(out.next).toContain('no eligible candidate')
+      expect(out.next).toContain('not selected as an eligible candidate')
+      expect(out.next).toContain('not a member of that canvas')
+      expect(out.next).not.toContain('retry')
     }
   })
 
@@ -53,6 +56,35 @@ describe('locateTeam', () => {
     // a name with a control character is cut clean in the sentence too
     expect(locateTeam('be\nta', [], []).next).not.toMatch(/\n/)
   })
+
+  it('owner-qualified @<fp8> canvas and member targets match only cards whose signing key matches fp8 and never advise linking another owner', () => {
+    const linkedKey = Buffer.from('linked-owner-key-bytes').toString('base64')
+    const learnedKey = Buffer.from('learned-owner-key-bytes').toString('base64')
+    const linkedFp = canvasOwnerFingerprint(linkedKey)
+    const learnedFp = canvasOwnerFingerprint(learnedKey)
+    const wrongFp = linkedFp === 'ffffffff' || learnedFp === 'ffffffff' ? 'eeeeeeee' : 'ffffffff'
+    const cards = [
+      { url: LINKED, card: card({ publicKey: linkedKey, team: 'zone-x', sessionTeams: [{ team: 'zone-x/01234567', name: 's' }], canvasOrg: [{ name: 'ops', team: 'zone-x/canvas/ops', members: ['a'] }] }) },
+      { url: LEARNED, card: card({ publicKey: learnedKey, team: 'zone-y', sessionTeams: [{ team: 'zone-y/01234567', name: 's' }], canvasOrg: [{ name: 'ops', team: 'zone-y/canvas/ops', members: ['a'] }] }) },
+    ]
+
+    // Mismatched fingerprint on linked or unlinked canvas -> unknown, never blames or advises linking mismatched hosts.
+    for (const [qualified, badHost] of [[`zone-x/canvas/ops@${wrongFp}`, LINKED], [`zone-y/canvas/ops@${wrongFp}`, LEARNED], [`zone-y/01234567@${wrongFp}`, LEARNED]] as const) {
+      const out = locateTeam(qualified, [LINKED], cards)
+      expect(out.state).toBe('unknown')
+      expect(out.hosts).toEqual([])
+      expect(out.next).toContain(qualified)
+      expect(out.next).toContain(`owner fingerprint ${wrongFp}`)
+      expect(out.next).not.toContain(badHost)
+      expect(out.next).not.toContain('linked host')
+      expect(out.next).not.toContain('link that host')
+    }
+
+    // Matching fingerprint succeeds for both linked canvas and unlinked canvas / member.
+    expect(locateTeam(`zone-x/canvas/ops@${linkedFp}`, [LINKED], cards)).toMatchObject({ state: 'linked', hosts: [{ url: LINKED, seenAs: 'canvas', linked: true }] })
+    expect(locateTeam(`zone-y/canvas/ops@${learnedFp}`, [LINKED], cards)).toMatchObject({ state: 'unlinked-claim', hosts: [{ url: LEARNED, seenAs: 'canvas', linked: false }] })
+    expect(locateTeam(`zone-y/01234567@${learnedFp}`, [LINKED], cards)).toMatchObject({ state: 'unlinked-claim', hosts: [{ url: LEARNED, seenAs: 'session', linked: false }] })
+  })
 })
 
 describe('the forward error names the next hop when no linked peer is a candidate', () => {
@@ -67,10 +99,23 @@ describe('the forward error names the next hop when no linked peer is a candidat
     expect((out as { next?: string }).next).toContain('unverified')
   })
 
-  it('without one (or where the failures already say why) the old wording stays', async () => {
+  it('without one (or where the failures already say why) the old wording stays, and @<fp8> is preserved into locate', async () => {
     const plain = await createDirectForward(base())(request)
     expect((plain as { next?: string }).next).toBe('no linked peer lists beta; check the name with `a2a-net teams`')
     const failed = await createDirectForward({ ...base(), candidates: async (_t, failures) => { failures.push('https://x.test: boom'); return { urls: [], card: async () => undefined } }, locate: () => ({ next: 'SHOULD NOT SHOW' }) })(request)
     expect((failed as { next?: string }).next).toBeUndefined()
+
+    const learnedKey = Buffer.from('direct-forward-learned-key').toString('base64')
+    const wrongFp = canvasOwnerFingerprint(learnedKey) === 'ffffffff' ? 'eeeeeeee' : 'ffffffff'
+    const qualifiedReq: ForwardRequest = { ...request, team: `zone-y/canvas/ops@${wrongFp}`, taskId: 'probe-fp' }
+    const out = await createDirectForward({
+      ...base(),
+      locate: team => locateTeam(team, [LINKED], [{ url: LEARNED, card: card({ publicKey: learnedKey, team: 'zone-y', canvasOrg: [{ name: 'ops', team: 'zone-y/canvas/ops', members: ['a'] }] }) }]),
+    })(qualifiedReq)
+    expect(out).toMatchObject({ ok: false, code: -32004, delivery: 'not-sent' })
+    expect((out as { next?: string }).next).toContain(`zone-y/canvas/ops@${wrongFp}`)
+    expect((out as { next?: string }).next).toContain(`owner fingerprint ${wrongFp}`)
+    expect((out as { next?: string }).next).not.toContain(LEARNED)
+    expect((out as { next?: string }).next).not.toContain('link that host')
   })
 })
