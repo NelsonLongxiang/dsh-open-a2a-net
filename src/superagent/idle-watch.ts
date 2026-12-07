@@ -32,6 +32,13 @@ export interface WatchEvent {
   reason?: IdleCode
   report?: { state: string; summary: string }
 }
+export type WatchNoteReason = 'idle-sweep-off' | 'idle-sweep-on'
+export interface WatchNoteEvent {
+  type: 'NOTE'
+  reason: WatchNoteReason
+  detail: string
+}
+export type WatchOutputEvent = WatchEvent | WatchNoteEvent
 export interface WatchMember { kind: 'idle' | 'free' | 'busy'; name?: string; alerts: readonly WatchEvent[] }
 export type WatchState = ReadonlyMap<string, WatchMember>
 type Row = Record<string, unknown>
@@ -107,7 +114,25 @@ export function watchChanges(previous: WatchState, current: WatchState): WatchEv
   }
   return out
 }
-export function watchLine(event: WatchEvent): string {
+/** #924 S2-a: surface settings.idleSweep off/on transitions once without changing its default (off). */
+export function watchIdleSweepNote(
+  snapshot: unknown,
+  previousEnabled: boolean | undefined,
+): { enabled: boolean; event?: WatchNoteEvent } {
+  if (!object(snapshot) || !object(snapshot.settings)) return bad()
+  const enabled = snapshot.settings.idleSweep === true
+  if (enabled) {
+    return previousEnabled === false
+      ? { enabled: true, event: { type: 'NOTE', reason: 'idle-sweep-on', detail: 'settings.idleSweep is on; host IDLE findings are active' } }
+      : { enabled: true }
+  }
+  return previousEnabled !== false
+    ? { enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off', detail: 'settings.idleSweep is off; host publishes no IDLE findings' } }
+    : { enabled: false }
+}
+
+export function watchLine(event: WatchOutputEvent): string {
+  if (event.type === 'NOTE') return 'NOTE ' + event.reason + ' ' + (safe(event.detail) ?? '')
   const member = safe(event.member) ?? '?', who = event.name ? (safe(event.name) ?? member) + ' (' + member + ')' : member
   if (event.type !== 'IDLE') return event.type + ' ' + who
   const report = event.report ? event.report.state + ': ' + event.report.summary : '-'
