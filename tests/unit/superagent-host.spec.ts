@@ -543,9 +543,12 @@ describe('acceptance item 9: an agent\'s message cannot end a ticket through its
 
       // A person says to drop it after the agent: the member may end it.
       const agentAgain = { id: 'agent-stop-2', source: 'workbench', threads: [{ source: 'workbench', id: asked.thread }], actor: { source: 'workbench', id: 'a-bot' }, human: false, at: new Date().toISOString(), text: '停', meta: {} }
+      // #1142: the member takes the last Input card in; only then does the next one go out.
+      h.memberClaimed('session-m')
       h.engine.receive(agentAgain as never)
       await vi.waitFor(async () => { expect(await reached(ticketId, 'agent-stop-2')()).toBe(true) }, { timeout: 5000 })
       expect(h.report('session-m', { state: 'dropped', summary: 'x' })).toMatchObject({ ok: false, code: 'agent-cannot-end' })
+      h.memberClaimed('session-m')
       const person = h.request('确实不用做了', asked.thread) as { triggerId: string }
       await vi.waitFor(async () => { expect(await reached(ticketId, person.triggerId)()).toBe(true) }, { timeout: 5000 })
       expect(h.report('session-m', { state: 'dropped', summary: '属主确认不用做' })).toMatchObject({ ok: true })
@@ -844,7 +847,7 @@ describe('ops loop: members work in repositories; a ticket accepted for one runs
     } finally { await h.stop() }
   })
 
-  it('an Input that arrives during a delivery goes out right after it', async () => {
+  it('an Input that arrives during a delivery goes out once the member takes the first card in (#1142)', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const { routeItem } = await import('../../src/superagent/host/tools.ts')
     const home = mkdtempSync(join(tmpdir(), 'sa-again-'))
@@ -868,6 +871,9 @@ describe('ops loop: members work in repositories; a ticket accepted for one runs
       const two = h.request('补充乙', first.thread) as { triggerId: string }
       await new Promise(resolve => setTimeout(resolve, 20))
       release!(true)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(sent.some(t => t.startsWith('[superagent input]') && t.includes(two.triggerId))).toBe(false)
+      h.memberClaimed('session-a')
       await vi.waitFor(() => { expect(sent.some(t => t.startsWith('[superagent input]') && t.includes(two.triggerId))).toBe(true) })
       expect(sent.filter(t => t.includes(one.triggerId))).toHaveLength(1)
     } finally { await h.stop() }
