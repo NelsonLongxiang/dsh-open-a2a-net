@@ -1,0 +1,140 @@
+import { describe, expect, it } from 'vitest'
+import type { TranscriptTurn } from '../../src/session-transcript.ts'
+import {
+  contextErrors, contextTurns, CREDENTIAL_CONTENT_REDACTED, OBSERVER_CONTEXT_RESPONSE_CAP, OBSERVER_CONTEXT_TURNS_DEFAULT, OWNER_INPUT_REDACTED,
+  parseContextTurns, readObserverContext, redactContextText, type ObserverContextAudit, type ObserverContextDeps,
+} from '../../src/superagent/host/observer-context.ts'
+
+const AGENT = new Set(['a2a-direct', 'superagent-input'])
+const turn = (n: number, input: { kind: string; text: string } | null, reply: string | null, calls: TranscriptTurn['toolCalls'] = []): TranscriptTurn => ({
+  turn: n,
+  lines: [
+    ...(input === null ? [] : [{ role: 'user' as const, text: input.text, origin: { kind: input.kind }, time: n * 10 }]),
+    ...(reply === null ? [] : [{ role: 'assistant' as const, text: reply, origin: { kind: 'model' }, time: n * 10 + 1 }]),
+  ],
+  toolCalls: calls,
+})
+
+function deps(over: Partial<ObserverContextDeps> = {}, log: readonly TranscriptTurn[] = [turn(1, { kind: 'a2a-direct', text: 'do #12' }, 'on it')]) {
+  const audits: ObserverContextAudit[] = []
+  const d: ObserverContextDeps = {
+    observerTeam: actor => actor === 'obs' ? 'alpha' : undefined,
+    seat: s => ({ m1: { team: 'alpha', role: 'member' }, r1: { team: 'alpha', role: 'router' }, o1: { team: 'alpha', role: 'observer' }, x1: { team: 'beta', role: 'member' }, pa: { team: 'alpha', role: 'personal-assistant' } } as Record<string, { team: string; role: string }>)[s],
+    turnsOf: () => log,
+    agentKinds: AGENT,
+    audit: row => { audits.push(row); return true },
+    ...over,
+  }
+  return { d, audits }
+}
+
+describe('#931 R1b who may read whose context', () => {
+  it('an observer reads its own team\'s member and router', () => {
+    const { d } = deps()
+    expect(readObserverContext(d, 'obs', { session_id: 'm1' })).toMatchObject({ ok: true, session: 'm1', view: 'turns' })
+    expect(readObserverContext(d, 'obs', { session_id: 'r1' })).toMatchObject({ ok: true })
+  })
+  it('another team\'s seat, an unknown session, an observer or a personal assistant are all not-team, and nothing is audited', () => {
+    const { d, audits } = deps()
+    for (const s of ['x1', 'nobody', 'o1', 'pa', '']) expect(readObserverContext(d, 'obs', { session_id: s }), s).toMatchObject({ ok: false, code: 'not-team' })
+    expect(readObserverContext(d, 'obs', {})).toMatchObject({ ok: false, code: 'not-team' })
+    expect(audits).toEqual([])
+  })
+  it('a caller that is not an observer is refused before anything is looked up', () => {
+    const { d } = deps({ seat: () => { throw new Error('looked up') } })
+    expect(readObserverContext(d, 'member-7', { session_id: 'm1' })).toMatchObject({ ok: false, code: 'not-observer' })
+  })
+})
+
+describe('#931 R1b arguments', () => {
+  it('turns defaults to 5 and takes integers 1..20 only', () => {
+    expect(parseContextTurns(undefined)).toBe(OBSERVER_CONTEXT_TURNS_DEFAULT)
+    expect(parseContextTurns(1)).toBe(1)
+    expect(parseContextTurns(20)).toBe(20)
+    for (const bad of [0, 21, 2.5, '3', null, -1]) expect(parseContextTurns(bad), String(bad)).toBeUndefined()
+    const { d } = deps()
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', turns: 21 })).toMatchObject({ ok: false, code: 'turns' })
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', view: 'summary' })).toMatchObject({ ok: false, code: 'view' })
+  })
+  it('only the newest N turns come back, oldest first', () => {
+    const log = Array.from({ length: 8 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: `t${String(i + 1)}` }, 'ok'))
+    const { d } = deps({}, log)
+    const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 3 })
+    expect(out.ok && out.view === 'turns' ? out.turns.map(t => t.turnIndex) : null).toEqual([6, 7, 8])
+  })
+  it('a session whose log cannot be read is no-log, not an empty answer', () => {
+    const { d } = deps({ turnsOf: () => undefined })
+    expect(readObserverContext(d, 'obs', { session_id: 'm1' })).toMatchObject({ ok: false, code: 'no-log' })
+  })
+})
+
+describe('#931 R1b what the observer sees', () => {
+  it('an agent\'s input is shown; the owner\'s, a plain user kind and an unknown kind are redacted with their kind kept', () => {
+    const rows = contextTurns([
+      turn(1, { kind: 'a2a-direct', text: 'route #12' }, 'done'),
+      turn(2, { kind: 'a2a-owner-proxy', text: 'private note to this seat' }, 'ok'),
+      turn(3, { kind: 'user', text: 'typed in the browser' }, 'ok'),
+      turn(4, { kind: 'unknown', text: 'legacy' }, 'ok'),
+    ], 5, AGENT)
+    expect(rows.map(r => [r.inputKind, r.inputText])).toEqual([['a2a-direct', 'route #12'], ['a2a-owner-proxy', OWNER_INPUT_REDACTED], ['user', OWNER_INPUT_REDACTED], ['unknown', OWNER_INPUT_REDACTED]])
+  })
+  it('one owner line mixed into a turn hides the whole input', () => {
+    const t: TranscriptTurn = { turn: 1, lines: [
+      { role: 'user', text: 'agent part', origin: { kind: 'a2a-direct' } },
+      { role: 'user', text: 'owner part', origin: { kind: 'user' } },
+    ], toolCalls: [] }
+    expect(contextTurns([t], 1, AGENT)[0]!.inputText).toBe(OWNER_INPUT_REDACTED)
+  })
+  it('with no agent kinds named, every input is hidden (fail closed)', () => {
+    expect(contextTurns([turn(1, { kind: 'a2a-direct', text: 'x' }, 'y')], 1, new Set())[0]!.inputText).toBe(OWNER_INPUT_REDACTED)
+  })
+  it('a line naming a credential place is blanked whole; tokens, delegate headers and cookies are blanked in place', () => {
+    expect(redactContextText('cat ~/.ssh/id_ed25519 shows the key')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('read host.env first')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    const out = redactContextText('Authorization: Bearer abcdefghijklmnop x-dsh-owner-delegate: dshod_secretvalue cookie=sid123456 password=hunter22')
+    for (const secret of ['abcdefghijklmnop', 'dshod_secretvalue', 'sid123456', 'hunter22']) expect(out).not.toContain(secret)
+    expect(redactContextText('plain words stay')).toBe('plain words stay')
+  })
+  it('the assistant\'s reply is redacted and cut to 2000 characters', () => {
+    const row = contextTurns([turn(1, null, 'token=abcdef123456 ' + 'word '.repeat(700))], 1, AGENT)[0]!
+    expect(row.assistantText!.length).toBe(2000)
+    expect(row.assistantText).not.toContain('abcdef123456')
+    expect(row.inputKind).toBeNull()
+  })
+  it('tool calls carry name and outcome; the errors view lists only the failures with their code', () => {
+    const log = [turn(1, null, 'ok', [{ callId: 'a', name: 'bash' }, { callId: 'b', name: 'read', error: { code: 'ENOENT' } }])]
+    expect(contextTurns(log, 1, AGENT)[0]!.toolCalls).toEqual([{ name: 'bash', ok: true }, { name: 'read', ok: false, errorCode: 'ENOENT' }])
+    expect(contextErrors(log, 1)).toEqual([{ turnIndex: 1, at: 11, tool: 'read', code: 'ENOENT' }])
+    const { d } = deps({}, log)
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', view: 'errors' })).toMatchObject({ ok: true, view: 'errors', errors: [{ tool: 'read', code: 'ENOENT' }] })
+  })
+  it('an answer over 24 KiB drops whole oldest turns and says it was truncated', () => {
+    const log = Array.from({ length: 20 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: 'yes '.repeat(480) }, 'zed '.repeat(480)))
+    const { d } = deps({}, log)
+    const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 20 })
+    expect(out.ok && out.view === 'turns').toBe(true)
+    if (!out.ok || out.view !== 'turns') return
+    expect(out.truncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(out), 'utf8')).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
+    expect(out.turns.at(-1)!.turnIndex).toBe(20)
+    expect(out.turns.length).toBeGreaterThan(0)
+    expect(out.turns.length).toBeLessThan(20)
+  })
+})
+
+describe('#931 R1b audit first', () => {
+  it('writes one metadata row with the byte count of the answer, and never the text', () => {
+    const { d, audits } = deps({}, [turn(1, { kind: 'a2a-direct', text: 'secret plan' }, 'reply text')])
+    const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 2 })
+    expect(audits).toEqual([{ kind: 'observer.context.read', team: 'alpha', actor: 'obs', target: 'm1', view: 'turns', turns: 2, bytes: Buffer.byteLength(JSON.stringify(out), 'utf8') }])
+    expect(JSON.stringify(audits)).not.toMatch(/secret plan|reply text/)
+  })
+  it('a failed or throwing audit refuses the read and returns no text', () => {
+    for (const audit of [() => false, () => { throw new Error('disk full') }]) {
+      const { d } = deps({ audit })
+      const out = readObserverContext(d, 'obs', { session_id: 'm1' })
+      expect(out).toMatchObject({ ok: false, code: 'audit-unavailable' })
+      expect(JSON.stringify(out)).not.toContain('do #12')
+    }
+  })
+})
