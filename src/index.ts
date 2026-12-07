@@ -180,7 +180,7 @@ import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.t
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
-import { effectiveNetView, localFindings, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { registerSuperagentFaces } from './faces/superagent.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
@@ -412,7 +412,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const patchPath = join(home, 'cordis.patch.yml')
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
-    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }) }
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }),
+      // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
+      ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
   /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
   async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {

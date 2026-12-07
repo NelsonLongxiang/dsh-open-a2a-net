@@ -162,3 +162,61 @@ export function localFindings(args: {
   }
   return out
 }
+
+/** The most audiences a host lists (the staffing executor refuses a 17th; a test pins the two together). */
+export const SUGGEST_AUDIENCE_MAX = 16
+
+/** One step of a suggested blueprint fragment: the same `{ op, params }` shape a team builder's blueprint carries. */
+export interface SuggestedOp { readonly op: 'network.audience.add' | 'network.peer.remove'; readonly params: { readonly url: string } }
+
+/**
+ * #838 Slice 1 T1: a read-only blueprint fragment that would fix what this host found about ITSELF.
+ *
+ * Only findings whose fix is one unambiguous step become an op: an audience a verified caller signed for and this host does
+ * not list (`audience-miss` → `network.audience.add`), and one peer written two ways (`peer-duplicate-spelling` → remove the
+ * later spelling, unless an originClaimByPeer entry is keyed by it, which the remove would refuse). An empty originClaimUrl on
+ * loopback, or a mapping for a host not in peers, has more than one right fix, so it stays a finding only.
+ *
+ * The peers' rejected-request rows are not an input here at all (`claimRejectsRecent` is the caller's own, unverified
+ * declaration): no argument can carry them, so nothing a peer reports can turn into a change for this host.
+ * The fragment is returned, never run: it names this host as its `targetHost` and goes through the owner's blueprint
+ * confirmation like any other. Without a known host id there is no fragment (a fragment that cannot name its host could run
+ * on the wrong one).
+ */
+export function suggestFixes(args: {
+  readonly running: Readonly<Record<NetworkKey, unknown>>
+  readonly boundMisses: readonly DoctorMissRow[]
+  /** This host's id as a blueprint's `targetHost` names it (`<team>@<fp8>`). */
+  readonly hostId: string | undefined
+}): { readonly targetHost: string; readonly ops: readonly SuggestedOp[]; readonly basis: readonly string[] } | undefined {
+  if (typeof args.hostId !== 'string' || args.hostId === '') return undefined
+  const ops: SuggestedOp[] = []
+  const basis: string[] = []
+  const audiences = Array.isArray(args.running.originClaimAudiences) ? (args.running.originClaimAudiences as unknown[]).filter((a): a is string => typeof a === 'string') : []
+  const listed = new Set(audiences)
+  for (const row of args.boundMisses) {
+    const audience = row.audience
+    if (!httpUrl(audience) || listed.has(audience)) continue
+    if (listed.size >= SUGGEST_AUDIENCE_MAX) break
+    listed.add(audience)
+    ops.push({ op: 'network.audience.add', params: { url: audience } })
+    basis.push(`audience-miss:${audience}`)
+  }
+  const peers = Array.isArray(args.running.peers) ? (args.running.peers as unknown[]).filter((u): u is string => typeof u === 'string') : []
+  const byPeer = (args.running.originClaimByPeer ?? {}) as Record<string, unknown>
+  const seen = new Map<string, string>()
+  for (const peer of peers) {
+    const c = canonical(peer)
+    const prior = seen.get(c)
+    if (prior === undefined) { seen.set(c, peer); continue }
+    if (prior === peer || Object.hasOwn(byPeer, peer) || !httpUrl(peer)) continue
+    ops.push({ op: 'network.peer.remove', params: { url: peer } })
+    basis.push(`peer-duplicate-spelling:${peer}`)
+  }
+  return ops.length === 0 ? undefined : { targetHost: args.hostId, ops, basis }
+}
+
+function httpUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '') return false
+  try { const u = new URL(value); return u.protocol === 'http:' || u.protocol === 'https:' } catch { return false }
+}

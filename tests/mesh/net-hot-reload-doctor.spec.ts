@@ -64,6 +64,26 @@ describe('hot network keys on a real host', () => {
   })
 })
 
+describe('#838 T1 the doctor on a real host carries a read-only suggestion for what it found about itself', () => {
+  it('one peer written two ways yields a remove step bound to this host; a clean host carries no suggestion', async () => {
+    const dup = await bootNode({ name: 'S', session: 'suggest-s', team: 'alpha', port: await reservePort(), sessionNodes: true, peers: ['http://peer.example:1', 'http://peer.example:1/'] })
+    const clean = await bootNode({ name: 'K', session: 'suggest-k', team: 'beta', port: await reservePort(), sessionNodes: true, peers: ['http://peer.example:1'] })
+    try {
+      const report = await (await fetch(dup.baseUrl + '/__dsh_a2a/net-doctor')).json() as { findings: Array<{ code: string }>; suggestion?: { targetHost: string; ops: unknown[]; basis: string[] } }
+      expect(report.findings.map(f => f.code)).toContain('peer-duplicate-spelling')
+      expect(report.suggestion).toBeDefined()
+      expect(report.suggestion!.targetHost).toMatch(/^alpha@\S+$/)
+      expect(report.suggestion!.ops).toEqual([{ op: 'network.peer.remove', params: { url: 'http://peer.example:1/' } }])
+      expect(report.suggestion!.basis).toEqual(['peer-duplicate-spelling:http://peer.example:1/'])
+      // The report is read-only: the peers are what they were.
+      const again = await (await fetch(dup.baseUrl + '/__dsh_a2a/net-doctor')).json() as { rows: Array<{ key: string; running: unknown }> }
+      expect(again.rows.find(r => r.key === 'peers')!.running).toEqual(['http://peer.example:1', 'http://peer.example:1/'])
+      const plain = await (await fetch(clean.baseUrl + '/__dsh_a2a/net-doctor')).json() as Record<string, unknown>
+      expect(plain).not.toHaveProperty('suggestion')
+    } finally { await dup.dispose(); await clean.dispose() }
+  })
+})
+
 describe('the double-sided check between two real peers', () => {
   it('a peer that has us answers with facts about us; one that does not have us refuses without a reason', async () => {
     const portA = await reservePort(); const portC = await reservePort(); const portD = await reservePort()
