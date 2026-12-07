@@ -13,7 +13,8 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host
  */
 import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { readObserverContext, type ObserverContextAudit } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
@@ -693,6 +694,26 @@ export class SuperagentHost {
   private assistants(): string[] { return this.settings.members.filter(id => this.isAssistant(id)) }
 
   /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */
+  /**
+   * #931 R1c: the observer's read of one teammate's recent turns or failures (`a2a_ticket_read { kind: 'context' }`),
+   * over the R1b core. This host serves one team, so "the observer's team" is this one; the seat is the session's tool role
+   * here (only router or member can be read). The audit row (metadata and byte count, never text) is appended to
+   * observer-context-audit.jsonl before anything is returned; a failed write refuses the read.
+   */
+  observerContext(actor: string, args: { session_id?: unknown; view?: unknown; turns?: unknown }): Record<string, unknown> {
+    const team = 'this-team'
+    return readObserverContext({
+      observerTeam: id => this.isObserver(id) ? team : undefined,
+      seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
+      turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
+      agentKinds: this.d.observerContextAgentKinds ?? new Set<string>(),
+      audit: (row: ObserverContextAudit) => {
+        appendFileSync(join(this.stateDir, 'observer-context-audit.jsonl'), JSON.stringify({ at: this.now(), ...row }) + '\n')
+        return true
+      },
+    }, actor, args) as unknown as Record<string, unknown>
+  }
+
   toolRoleOf(sessionId: string): Exclude<Role, 'builder'> | undefined {
     const role = this.roleOf(sessionId)
     if (role !== 'member') return role
