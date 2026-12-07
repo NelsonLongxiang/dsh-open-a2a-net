@@ -438,6 +438,8 @@ export class SuperagentHost {
       declares: (ref, capability) => d.memberDeclares?.(ref, capability) === true,
       send: async (ref, text, taskId) => { if (d.rosterSend === undefined) throw new Error('no roster send on this host'); await d.rosterSend(ref, text, taskId) },
       hostFingerprint: () => d.hostFingerprint?.(),
+      // #1147: a card raised by a personal-assistant seat carries that seat's stable id; syncSeats mints one for a seat that has none yet.
+      assistantSeatId: by => { if (!this.isAssistant(by)) return undefined; this.named.syncSeats(); return this.named.seatIdOf(by) },
       load: () => { try { return existsSync(pushPath) ? JSON.parse(readFileSync(pushPath, 'utf8')) as unknown : undefined } catch { return undefined } },
       save: kept => { mkdirSync(dir, { recursive: true }); const tmp = `${pushPath}.tmp-${randomUUID()}`; writeFileSync(tmp, JSON.stringify(kept), { mode: 0o600 }); renameSync(tmp, pushPath) },
       nowMs: () => Date.parse(this.now()), logger: d.logger,
