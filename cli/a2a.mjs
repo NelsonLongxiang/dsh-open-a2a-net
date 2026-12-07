@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session prompt <id> (--steer|--queue) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -124,7 +124,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--expect', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1479,6 +1479,20 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       })
       return
     }
+    // #951 S1: a seat's live status and inbox counts by source kind. A count the host cannot read is left out by the host and
+    // printed as unknown here, never as 0: an empty queue and an unreadable one are different facts.
+    if (op === 'state') {
+      if (id === undefined || rest.length !== 0) usage('usage: a2a user session state <session id> [--json]')
+      printOut(await userCall('GET', `/__dsh_a2a/user/session/state?id=${encodeURIComponent(id)}`), out => {
+        const n = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : 'unknown'
+        const inbox = out.inbox !== null && typeof out.inbox === 'object' ? out.inbox : {}
+        const kinds = inbox.kinds !== null && typeof inbox.kinds === 'object' ? Object.entries(inbox.kinds).map(([k, v]) => `${k} ${n(v)}`).join(', ') : ''
+        console.log(`[user] ${String(out.id)} · ${out.live === true ? 'live' : 'not live'} · status ${typeof out.status === 'string' ? out.status : 'unknown'}`)
+        console.log(`  inbox: next turn ${n(inbox.nextTurn)}, next step ${n(inbox.nextStep)}, total ${n(inbox.total)}${kinds !== '' ? ` (${kinds})` : ''}`)
+        if (out.available === false) console.log('  some fields could not be read on this host: they are unknown, not zero')
+      })
+      return
+    }
     if (op === 'stop') {
       if (id === undefined || rest.length !== 0) usage('usage: a2a user session stop <session id> [--request-id R]')
       const requestId = flag('--request-id')
@@ -1487,14 +1501,19 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     }
     if (op === 'prompt') {
       const text = rest.join(' ')
-      if (id === undefined || text === '' || has('--steer') === has('--queue')) usage('usage: a2a user session prompt <session id> (--steer | --queue) [--request-id R] -- <text…>   (exactly one of --steer and --queue; the text goes after --)')
+      // #951 S1: --wake sends the host's mode 'trigger' (steer a seat the host sees idle). The flag is not --trigger because
+      // `ticket ack|handback --trigger ID` already takes that name as a value flag, and flags are parsed for the whole command line.
+      const modes = [['--steer', 'steer'], ['--queue', 'queue'], ['--wake', 'trigger']].filter(([f]) => has(f)).map(([, m]) => m)
+      if (id === undefined || text === '' || modes.length !== 1) usage('usage: a2a user session prompt <session id> (--steer | --queue | --wake) [--request-id R] -- <text…>   (exactly one of --steer, --queue and --wake; the text goes after --)')
       const requestId = flag('--request-id')
-      printOut(await userCall('POST', '/__dsh_a2a/user/session/prompt', { id, mode: has('--steer') ? 'steer' : 'queue', text, ...(requestId !== undefined ? { request_id: requestId } : {}) }), out => {
+      printOut(await userCall('POST', '/__dsh_a2a/user/session/prompt', { id, mode: modes[0], text, ...(requestId !== undefined ? { request_id: requestId } : {}) }), out => {
         console.log(`[user] ${String(out.delivered)} to ${String(out.id)}${out.replayed === true ? ' (replayed: this request id was already delivered)' : ''}`)
+        // #951 S1 trigger: `woken` is one look at the seat right after the line went in. false does not mean the line was lost; do not resend on it.
+        if (out.mode === 'trigger' && typeof out.woken === 'boolean') console.log(`  woken: ${out.woken ? 'yes (the seat was seen running)' : 'not seen (one observation only; the line was delivered, do not resend)'}`)
       })
       return
     }
-    usage('usage: a2a user session read <id> … | a2a user session prompt <id> (--steer|--queue) -- <text…> | a2a user session stop <id> [--request-id R]')
+    usage('usage: a2a user session read <id> … | a2a user session state <id> | a2a user session prompt <id> (--steer|--queue|--wake) -- <text…> | a2a user session stop <id> [--request-id R]')
   }
   if (sub === 'api') {
     const [method, path] = words

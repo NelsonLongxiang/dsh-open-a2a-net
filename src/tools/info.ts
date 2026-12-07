@@ -353,7 +353,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         + 'the first live member or wakes the first cold one; the dispatching session itself is skipped on the local tiers '
         + '(issue #41: routing to its own group never loops home). Remote candidates still require the existing peer-link and '
         + 'receiver admission checks; a served-fresh canvasOrg is not itself a signature over membership. '
-        + 'While teamScope is on (default), the listing follows YOUR collaboration circle: remote canvas rows name a joined session of this host, remote roster rows serve a joined team, and [this host] session rows show only your own row, your canvas teams, and sessions sharing a team with you — an exposed node id invites mis-routing, so the directory does not advertise strangers. The owner\'s GUI panel keeps the full plane; teamScopeInfo: false opens it for tools too. '
+        + 'While teamScope is on (default), the listing follows YOUR collaboration circle: remote canvas rows name a joined session of this host, remote roster rows serve a joined team, and [this host] session rows show only your own row, your canvas teams, and sessions sharing a team with you — an exposed node id invites mis-routing, so the directory does not advertise strangers. The owner\'s GUI panel keeps the full plane; teamScope: false opens it for tools too. '
         + 'Call this before a2a_route to pick a target team.',
       parameters: {
         query: { type: 'string', description: 'Optional keyword filter (case-insensitive substring over team/name/description).' },
@@ -466,7 +466,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
             hiddenLocal = before - teams.length
           }
           const hidden = hiddenRemote + hiddenLocal
-          note = `teamScope on: ${String(joined.size)} joined team${joined.size === 1 ? '' : 's'} on this host — ${String(hidden)} row${hidden === 1 ? '' : 's'} outside your collaboration circle withheld (${String(hiddenRemote)} remote, ${String(hiddenLocal)} local [this host] session rows; the process team, your own row, and your canvas teams always show). A remote session shows when this host declares it (a canvas member ref or a shared roster team) or when its own host's canvas holds it beside one of this host's joined sessions [shared via]. ${SCOPE_WIDEN} The owner can also add the EXACT team name to teamJoinAllowlist (patterns carry no mint rights, gh#11), or set teamScopeInfo: false for the open plane`
+          note = `teamScope on: ${String(joined.size)} joined team${joined.size === 1 ? '' : 's'} on this host — ${String(hidden)} row${hidden === 1 ? '' : 's'} outside your collaboration circle withheld (${String(hiddenRemote)} remote, ${String(hiddenLocal)} local [this host] session rows; the process team, your own row, and your canvas teams always show). A remote session shows when this host declares it (a canvas member ref or a shared roster team) or when its own host's canvas holds it beside one of this host's joined sessions [shared via]. ${SCOPE_WIDEN} The owner can also add the EXACT team name to teamJoinAllowlist (patterns carry no mint rights, gh#11), or set teamScope: false for the open plane`
         }
         // Canvas members are a private scope hint, not part of the tool schema.
         // Production feedback 2026-11-14: only the fields the output schema declares leave the tool (its additionalProperties is
