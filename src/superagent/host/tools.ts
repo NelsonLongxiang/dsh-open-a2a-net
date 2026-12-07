@@ -816,8 +816,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         const t = h.store.tickets.get(ticketId)
         if (t === undefined) return null
         const report = t.assignments.at(-1)?.report
+        const cardNotices = t.inputs.flatMap(input => input.kind === 'note' && input.id.startsWith('card-notice:') ? [{ id: input.id, at: input.at, text: input.text }] : [])
         return json({ id: t.id, title: t.title, scope: t.mandate?.scope ?? null, stage: t.ended !== undefined ? { stage: 'ended', outcome: t.ended.outcome } : h.ticket(t.id)?.stage ?? null,
-          report: report === undefined ? null : { state: report.state, summary: report.summary, at: report.at }, question: t.attention?.question ?? null, updatedAt: t.updatedAt, queue: h.queueOf(t.id) ?? null })
+          report: report === undefined ? null : { state: report.state, summary: report.summary, at: report.at }, question: t.attention?.question ?? null, updatedAt: t.updatedAt, queue: h.queueOf(t.id) ?? null,
+          ...(cardNotices.length > 0 ? { cardNotices } : {}) })
       }
       const mine = (): string[] => h.store.tickets.where(t => t.ended === undefined && h.executor.memberOfTicket(t.id)?.member === me).map(t => t.id)
       if (args.kind === 'mine') return { ok: true, tickets: mine().map(summary) }
