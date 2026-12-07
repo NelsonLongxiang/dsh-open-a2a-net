@@ -82,7 +82,7 @@ function wrap(key: SelfNetworkKey, raw: unknown): EnrolledHandlerResult {
   }
 }
 
-/** Enroll the six read-only actions. An action whose legacy tool is not registered on this host is not enrolled at all. */
+/** Enroll the five read-only actions. An action whose legacy tool is not registered on this host is not enrolled at all. */
 export function enrollSelfNetworkPilot(dispatcher: A2aToolDispatcher, lookup: (capabilityId: string) => RegisteredLegacyTool | undefined): readonly SelfNetworkKey[] {
   const enrolled: SelfNetworkKey[] = []
   for (const [domain, action] of SELF_NETWORK_PILOT_ACTIONS) {

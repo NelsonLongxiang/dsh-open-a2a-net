@@ -3939,7 +3939,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       version: allowlistVersion(inputs),
       inputs: () => JSON.parse(canonicalAllowlist(inputs)) as unknown,
       cause,
-      rows: () => taskLedger.list(),
+      // peek(): judging reads the rows as list() shows them but never sweeps the ledger (a read face must not write task state, #1162).
+      rows: () => taskLedger.peek(),
       // A local-candidate record (#139) is judged as the local candidate admits; every other one by the wire face.
       judge: (caller, target, ingress, auth, taskId) => auth.admission_rule === 'request-recovery' ? (requestRecovery.authority(auth.basis[0]??'',caller,target,taskId)?{ok:true,via:'peer-org',rule:'request-recovery',basis:auth.basis}:{ok:false,refusal:'original one-request authority revoked or corrupt'}) : auth.admission_rule === 'remote-ref-cli' ? recheckRemoteCliAuthorization(admissionRecords, auth) : auth.admission_rule === 'superagent-intake' ? recheckSuperagentIntake(target, caller, auth, taskId) : (ingress === 'local' ? localCandidateAdmission(admissionRecords, caller, target) : callerAdmission(admissionRecords, caller, target)),
     })
