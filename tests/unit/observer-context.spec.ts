@@ -138,21 +138,40 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
       expect(out, scheme).toMatch(/^Authorization: /)
     }
   })
+  it('a bare Bearer or Basic token in prose, with no header name, is blanked', () => {
+    expect(redactContextText('call it with Bearer tok12345 please')).not.toContain('tok12345')
+    expect(redactContextText('or Basic dXNlcjpw then')).not.toContain('dXNlcjpw')
+  })
   it('B3: every pair of a Cookie or Set-Cookie header is blanked, to the end of the line only', () => {
     const out = redactContextText('Cookie: theme=dark; session=s3cr3t999; auth=tok1234\nnext line stays')
     for (const secret of ['s3cr3t999', 'tok1234', 'dark']) expect(out).not.toContain(secret)
     expect(out).toContain('next line stays')
     expect(redactContextText('Set-Cookie: sid=abc123; Path=/; HttpOnly')).not.toContain('abc123')
   })
-  it('B4: an answer is never over the cap, truncated or not, on every size near it', () => {
-    for (let pad = 0; pad < 40; pad += 1) {
-      const log = Array.from({ length: 11 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: 'ab '.repeat(300) + 'c'.repeat(pad % 7) }, 'cd '.repeat(310 + pad)))
-      const { d } = deps({}, log)
-      for (const view of ['turns', 'errors'] as const) {
-        const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 11, view })
-        expect(Buffer.byteLength(JSON.stringify(out), 'utf8'), `${view} pad ${String(pad)}`).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
-      }
+  it('B4: growing the answer one byte at a time across the cap, it is never over it (turns view)', () => {
+    // 'w ' pairs plus an optional 'z' give every length, so the sweep lands on the exact byte where true and false differ.
+    const text = (n: number) => 'w '.repeat(Math.floor(n / 2)) + 'z'.repeat(n % 2)
+    const full = Array.from({ length: 5 }, (_, i) => turn(i + 1, { kind: 'a2a-direct', text: text(1999) }, text(1999)))
+    let crossed = false
+    for (let n = 0; n <= 1999; n += 1) {
+      const { d } = deps({}, [...full, turn(6, { kind: 'a2a-direct', text: text(1999) }, text(n))])
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 6 })
+      expect(Buffer.byteLength(JSON.stringify(out), 'utf8'), `n ${String(n)}`).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
+      if (out.ok && out.view === 'turns' && out.truncated) crossed = true
     }
+    expect(crossed).toBe(true)
+  })
+  it('B4: the same sweep on the errors view', () => {
+    const calls = Array.from({ length: 280 }, (_, k) => ({ callId: `c${String(k)}`, name: 'tool_name', error: { code: 'E_CODE_VALUE_' + String(k) } }))
+    let crossed = false
+    for (let n = 0; n <= 4000; n += 1) {
+      const log = [turn(1, null, 'ok', [...calls, { callId: 'last', name: 'tool_name', error: { code: 'L'.repeat(n) } }])]
+      const { d } = deps({}, log)
+      const out = readObserverContext(d, 'obs', { session_id: 'm1', turns: 1, view: 'errors' })
+      expect(Buffer.byteLength(JSON.stringify(out), 'utf8'), `n ${String(n)}`).toBeLessThanOrEqual(OBSERVER_CONTEXT_RESPONSE_CAP)
+      if (out.ok && out.view === 'errors' && out.truncated) { crossed = true; break }
+    }
+    expect(crossed).toBe(true)
   })
   it('N1: the errors view is cut to the cap too, dropping the oldest failures', () => {
     const fail = (n: number) => Array.from({ length: 40 }, (_, k) => ({ callId: `c${String(n)}-${String(k)}`, name: 'tool_' + 'x'.repeat(20), error: { code: 'E_' + 'Y'.repeat(30) } }))
