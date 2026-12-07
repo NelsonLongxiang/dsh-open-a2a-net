@@ -50,15 +50,15 @@ const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
 const COOKIE_HEADER = /\b(set-cookie|cookie)("?\s*:\s*)[^\r\n"]*/gi
 const DELEGATE_OR_COOKIE = /\b(x-dsh-owner-delegate|cookie|set-cookie)("?\s*[:=]\s*"?|\s+)[^\s"'&,;}]+/gi
 const DELEGATE_TOKEN = /\bdshod_[A-Za-z0-9_-]+/g
-// Before the shared preview: there `Authorization: Bearer x` blanks the word Bearer and leaves the token itself.
-const BEARER = /\b(Bearer|Basic)\s+[^\s"'&,;}]+/gi
-// Any Authorization scheme (Token, Digest, ApiKey, …): the value after the scheme is blanked too (#1135 B2).
+// Any Authorization scheme (Bearer, Token, Digest, ApiKey, …): the value after the scheme is blanked before the shared
+// preview, which on its own blanks only the scheme word and leaves the token (#1135 B2). A bare `Bearer x` in prose is the
+// shared preview's.
 const AUTHORIZATION = /\b(authorization"?\s*:\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n"]+/gi
 
 /** One text field as the observer may see it: credential places blanked whole, secret-looking values blanked, then cut. */
 export function redactContextText(text: string, cap = OBSERVER_CONTEXT_TEXT_CAP): string {
   if (credentialAccess(text).includes('credential-file') || PRIVATE_KEY_BLOCK.test(text)) return CREDENTIAL_CONTENT_REDACTED
-  const scrubbed = text.replace(AUTHORIZATION, '$1$2$3<redacted>').replace(COOKIE_HEADER, '$1$2<redacted>').replace(DELEGATE_OR_COOKIE, '$1$2<redacted>').replace(DELEGATE_TOKEN, '<redacted>').replace(BEARER, '$1 <redacted>')
+  const scrubbed = text.replace(AUTHORIZATION, '$1$2$3<redacted>').replace(COOKIE_HEADER, '$1$2<redacted>').replace(DELEGATE_OR_COOKIE, '$1$2<redacted>').replace(DELEGATE_TOKEN, '<redacted>')
   return redactedPreview(scrubbed, cap)
 }
 
