@@ -362,6 +362,53 @@ describe('a2a_host_quiet (#1048)', () => {
     await expect(tool!.execute({}, execAs(unjoinedId))).rejects.toThrow('你被禁止使用 a2a 网络')
   })
 
+  it('counts one pending ledger row once with two same-team sessions through plugin apply() (gh#1048 gap 2)', async () => {
+    const firstId = 'session-1a1a1a1a00000001'
+    const secondId = 'session-2b2b2b2b00000002'
+    const agents = [firstId, secondId].map(id => ({ id, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }) as unknown as Agent)
+
+    class FakeAgentsService extends Service {
+      readonly list: Agent[] = agents
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      requireInitiator(): Agent { throw new Error('no initiator in this fiber') }
+      roots(): Agent[] { return this.list }
+      get(id: Agent['id']): Agent | undefined { return this.list.find(a => a.id === id) }
+    }
+
+    // Both sessions are on one team, and each answers to its own `<team>/<id8>` face: a row names at most one of them.
+    const row = (taskId: string, addressed: string, deliveredTo?: string) => ({
+      taskId, team: addressed, ...(deliveredTo !== undefined ? { deliveredTo } : {}), peer: 'http://peer.invalid',
+      startedAt: Date.now(), status: 'pending', direction: 'inbound', receiptExpected: true,
+    })
+    const first = `pair/${id8(firstId)}`
+    // The three shapes a delivery books: to the session's own face; to the bare team or a canvas team, delivered to one
+    // member; and to a canvas team no live session has taken.
+    const cases = [
+      [row('direct', first)],
+      [row('bare', 'pair', first)],
+      [row('canvas', 'pair/canvas/Ops@abcd1234', first)],
+      [row('waiting', 'pair/canvas/Ops@abcd1234')],
+    ]
+    for (const rows of cases) {
+      const ctx = new Context()
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(TimerService)
+      await ctx.plugin(FakeAgentsService)
+      const home = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-pair-'))
+      mkdirSync(join(home, 'a2a'), { recursive: true })
+      writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [firstId, secondId] }), 'utf8')
+      writeFileSync(join(home, 'a2a', 'tasks.json'), JSON.stringify({ version: 1, tasks: rows, archived: [] }), 'utf8')
+      apply(ctx, { dshHome: home, session: 'pair', team: 'pair', sessionNodes: true, apiKey: 'secret-control-api-key', peers: [], delegates: [], cardTtlMs: 172_800_000 })
+      for (const agent of agents) ctx.emit('agent/created', { agent })
+
+      const exec = { signal: new AbortController().signal, agent: { id: firstId } } as unknown as ToolRunContext
+      const out = await ctx.tools.get('a2a_host_quiet')!.execute({}, exec) as HostQuietSnapshot
+      expect(out.sessions).toBe(2)
+      expect(out.queued, rows[0]!.taskId).toBe(1)
+    }
+  })
+
   it('keeps TaskLedger strictly read-only on overdue pending rows without mutating memory or rewriting tasks.json', () => {
     const dir = mkdtempSync(join(tmpdir(), 'a2a-host-quiet-ledger-'))
     const tasksFile = join(dir, 'tasks.json')
