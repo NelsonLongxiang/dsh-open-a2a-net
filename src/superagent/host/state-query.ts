@@ -1,11 +1,11 @@
 /** What `SuperagentHost.state()` can be asked to leave out (#1088); a leaf module, so the route can use it without the host. */
 
-/** The top-level sections `SuperagentHost.state()` returns, in its order; `state({ only })` names these (#1088). */
+/** The top-level sections `SuperagentHost.state()` returns, in its order; `state({ only })` names these (#1088). `storeMeter` (#1164) is returned only when named. */
 export const STATE_SECTIONS = [
   'health', 'ygl', 'settings', 'canvasProblem', 'servesProblem', 'canvases', 'policyVersion', 'ruleChanges', 'a2a', 'refusals',
   'credentialAudit', 'mcp', 'memberTools', 'settingsHistory', 'casts', 'modelResults', 'pullRequestProblem', 'githubIssuesProblem',
   'replyRetries', 'deliverables', 'deliverablesReady', 'deliverableConflicts', 'reviews', 'outbound', 'executor', 'serves', 'error',
-  'threads', 'tickets',
+  'storeMeter', 'threads', 'tickets',
 ] as const
 /** `summaryMax` accepts whole numbers in this range. */
 export const STATE_SUMMARY_MAX = { min: 20, max: 20_000 } as const

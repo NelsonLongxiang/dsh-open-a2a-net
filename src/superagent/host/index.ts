@@ -5571,7 +5571,12 @@ export class SuperagentHost {
     this.questionTick()
   }
 
+  /** One pass, timed (#1164): a slow one is logged. What the pass does is {@link runPass}. */
   pass(): void {
+    this.store.meter.timePass(() => { this.runPass() }, line => { this.d.logger.warn('superagent: %s', line) })
+  }
+
+  private runPass(): void {
     if (this.store.loadError !== undefined) return
     try { this.reconcileAnsweredQuestions() } catch (error) { this.d.logger.warn('superagent: answered questions not reconciled: %s', String(error)) }
     for (const card of this.decisions.observerHistory()) this.advanceObserverDecision(card)
@@ -6402,6 +6407,9 @@ export class SuperagentHost {
     put('serves', () => this.settingsValue.serves)
     // The read side's only way to tell that the team history cannot be read: a few dozen bytes, so it is never trimmed away (#1088).
     put('error', () => this.store.loadError, true)
+    // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
+    // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
+    if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
