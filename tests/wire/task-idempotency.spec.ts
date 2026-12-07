@@ -48,6 +48,37 @@ describe('idempotency store', () => {
     store.releaseUncompleted('receipt-attempt','body');expect(store.claim('receipt-attempt','body')).toBe('fresh')
     store.recordOutcome('receipt-attempt',{status:'completed',reply:'delivered'});store.releaseUncompleted('receipt-attempt','body');expect(store.query('receipt-attempt','body')).toMatchObject({found:true,status:'completed'})
   })
+
+  /**
+   * #1162 (maintainer ruling 7478635431: "an action with side effects blocks the merge"): `network/status` reports
+   * `idempotency` through `stats()`. That used to run the shared lazy TTL prune, which deletes aged rows and then
+   * rewrites the whole file — so a read action wrote the store whenever any record had aged out. Reporting must not.
+   * Pins both halves: the number still excludes expired rows (the same window a prune would leave) AND the file on
+   * disk is untouched after the call.
+   */
+  it('stats() never writes: expired rows leave the window without touching the file', () => {
+    let now = 1_000
+    const { store, file } = tmpStore({ now: () => now, ttlMs: 1_000 })
+    store.claim('aged-key', 'aged-body')
+    store.recordOutcome('aged-key', { status: 'completed', reply: 'done' })
+    store.claim('fresh-key', 'fresh-body')
+    const before = readFileSync(file, 'utf8')
+
+    now += 1_001 // both rows are now past the TTL
+    const stats = store.stats()
+
+    // The reported window excludes expired rows — the same set prune() would have dropped.
+    expect(stats.window).toBe(0)
+    expect(stats.pending).toBe(0)
+    expect(stats.settled).toBe(0)
+    // ... but observing it must not rewrite the file.
+    expect(readFileSync(file, 'utf8')).toBe(before)
+
+    // The prune still happens on a real entry point, so expiry is still reclaimed rather than ignored forever.
+    store.claim('later-key', 'later-body')
+    expect(store.stats().window).toBe(1)
+  })
+
   function tmpStore(options?: IdempotencyOptions): { store: IdempotencyStore; file: string } {
     const file = join(mkdtempSync(join(tmpdir(), 'dsh-a2a-idem-')), 'idempotency.json')
     return { store: new IdempotencyStore(file, options), file }

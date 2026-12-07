@@ -671,7 +671,8 @@ export function createInfoTools(deps: InfoToolsDeps) {
   }
 
   function reminderSummary(): {observed:number;repeatedlyUnreconciled:number} {
-    const seen=taskLedger.list().filter(row=>row.status==='pending').map(row=>reminderView(taskLedger.reminderState(row.taskId)))
+    // peek(): the same TTL view as list(), but it never sweeps — a read face must not turn an overdue row dead on disk (#1162).
+    const seen=taskLedger.peek().filter(row=>row.status==='pending').map(row=>reminderView(taskLedger.reminderState(row.taskId)))
     return {observed:seen.filter(v=>v.reminderAttempts!==undefined).length,repeatedlyUnreconciled:seen.filter(v=>v.repeatedlyUnreconciled).length}
   }
 
@@ -810,7 +811,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
           ok: true,
           // Project the declared fields only: ledger rows also carry internal audit facts (the #114 auth record,
           // #139 peerKey/peerHost) the output schema does not admit — spreading the row failed every call (0.6.32+).
-          tasks: taskLedger.list().map(({ taskId, team, peer, startedAt, contextId, brief, status, deadAt, answeredAt, acknowledgedAt, receiptDelivery, consumed, direction, receiptExpected, forwarded, deliveredTo, reason, sender }) => ({
+          tasks: taskLedger.peek().map(({ taskId, team, peer, startedAt, contextId, brief, status, deadAt, answeredAt, acknowledgedAt, receiptDelivery, consumed, direction, receiptExpected, forwarded, deliveredTo, reason, sender }) => ({
             taskId, team, peer, startedAt, status, ...reminderView(taskLedger.reminderState(taskId)),
             ...(contextId !== undefined ? { contextId } : {}),
             ...(brief !== undefined ? { brief } : {}),
