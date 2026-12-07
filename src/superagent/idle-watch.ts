@@ -32,7 +32,7 @@ export interface WatchEvent {
   reason?: IdleCode
   report?: { state: string; summary: string }
 }
-export type WatchNoteReason = 'idle-sweep-off' | 'idle-sweep-on'
+export type WatchNoteReason = 'idle-sweep-off' | 'idle-sweep-on' | 'idle-sweep-unreadable'
 export interface WatchNoteEvent {
   type: 'NOTE'
   reason: WatchNoteReason
@@ -114,25 +114,37 @@ export function watchChanges(previous: WatchState, current: WatchState): WatchEv
   }
   return out
 }
-/** #924 S2-a: surface settings.idleSweep off/on transitions once without changing its default (off). */
+/** The one way the owner turns the sweep on from a terminal: the existing settings action, which needs owner proof. */
+const ENABLE_HOW = `a2a-net user api POST /__dsh_a2a/superagent --data '{"action":"settings","teamId":"<team-id>","settings":{"idleSweep":true}}'`
+/**
+ * #924 S2-a: surface settings.idleSweep off/on transitions once without changing its default (off), and say apart when
+ * it is on but the host cannot read self-check records (`executor.idleSweepReader`; a host that does not send it says nothing).
+ */
 export function watchIdleSweepNote(
   snapshot: unknown,
   previousEnabled: boolean | undefined,
-): { enabled: boolean; event?: WatchNoteEvent } {
+  previousUnreadable = false,
+): { enabled: boolean; unreadable?: true; event?: WatchNoteEvent } {
   if (!object(snapshot) || !object(snapshot.settings)) return bad()
   const enabled = snapshot.settings.idleSweep === true
+  const note = (reason: WatchNoteReason, detail: string): WatchNoteEvent => ({ type: 'NOTE', reason, detail })
   if (enabled) {
-    return previousEnabled === false
-      ? { enabled: true, event: { type: 'NOTE', reason: 'idle-sweep-on', detail: 'settings.idleSweep is on; host IDLE findings are active' } }
+    if (object(snapshot.executor) && snapshot.executor.idleSweepReader === false) {
+      return previousUnreadable ? { enabled: true, unreadable: true }
+        : { enabled: true, unreadable: true, event: note('idle-sweep-unreadable', 'settings.idleSweep is on but the host cannot read self-check records (no prompt-templates service, or its self-check is off); no IDLE findings') }
+    }
+    return previousEnabled === false || previousUnreadable
+      ? { enabled: true, event: note('idle-sweep-on', 'settings.idleSweep is on; host IDLE findings are active') }
       : { enabled: true }
   }
   return previousEnabled !== false
-    ? { enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off', detail: 'settings.idleSweep is off; host publishes no IDLE findings' } }
+    ? { enabled: false, event: note('idle-sweep-off', `settings.idleSweep is off; host publishes no IDLE findings. To turn it on (owner): ${ENABLE_HOW}`) }
     : { enabled: false }
 }
 
 export function watchLine(event: WatchOutputEvent): string {
-  if (event.type === 'NOTE') return 'NOTE ' + event.reason + ' ' + (safe(event.detail) ?? '')
+  // A NOTE's detail is one of this module's own fixed sentences, so the display-name cap would only cut the command off.
+  if (event.type === 'NOTE') return 'NOTE ' + event.reason + ' ' + event.detail
   const member = safe(event.member) ?? '?', who = event.name ? (safe(event.name) ?? member) + ' (' + member + ')' : member
   if (event.type !== 'IDLE') return event.type + ' ' + who
   const report = event.report ? event.report.state + ': ' + event.report.summary : '-'
