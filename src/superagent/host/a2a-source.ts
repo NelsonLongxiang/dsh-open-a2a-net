@@ -194,12 +194,16 @@ export class A2aSource {
 
   get health(): Record<string, Health> { return Object.fromEntries(this.healthValue) }
 
-  /** Create the team identity on first use. */
-  async ensureIdentity(): Promise<string> {
+  /**
+   * Create the team identity on first use. `signal` is the Source's stop signal: aborting it kills the `init` child, so a
+   * host that is disposed right after it started cannot have the child recreate the identity directory afterwards (the
+   * full-verify temp-clean residue `team-cli`).
+   */
+  async ensureIdentity(signal?: AbortSignal): Promise<string> {
     const existing = this.address
     if (existing !== undefined) return existing
     mkdirSync(this.identityDir, { recursive: true, mode: 0o700 })
-    await (this.d.run ?? runCli)(['init', TEAM_IDENTITY_NAME], this.env())
+    await (this.d.run ?? runCli)(['init', TEAM_IDENTITY_NAME], this.env(), signal)
     const created = this.address
     if (created === undefined) throw new Error('a2a-net init left no team identity')
     this.d.logger.info('superagent: team A2A address %s', created)
@@ -212,7 +216,7 @@ export class A2aSource {
     const controller = this.controller = new AbortController()
     this.loop = (async () => {
       try {
-        await this.ensureIdentity()
+        await this.ensureIdentity(controller.signal)
         await watch(this.context, controller.signal)
       } catch (error) {
         if (!controller.signal.aborted) {
