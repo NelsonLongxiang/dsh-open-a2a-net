@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -123,7 +123,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--expect', '--peer', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
+const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan'])
 const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member'])
 
 
@@ -1519,7 +1519,50 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       })
       return
     }
-    usage('usage: a2a user session read <id> … | a2a user session state <id> | a2a user session prompt <id> (--steer|--queue|--wake) -- <text…> | a2a user session stop <id> [--request-id R]')
+    // #951 S1b: a line armed to go to a seat later (when it has been idle N minutes, or at a time), withdrawn while still armed,
+    // and the list of armed and recent releases. The host owns the condition, the expiry and the audit; the CLI only shapes the call.
+    if (op === 'release') {
+      const sub2 = id
+      const show = r => `  ${String(r.release)}  ${String(r.id)}  ${String(r.when)} → ${String(r.then)}  ${String(r.state)}  expires ${String(r.expires_at)}  ${String(r.chars)} chars${typeof r.code === 'string' ? `  (${r.code})` : ''}`
+      if (sub2 === 'arm') {
+        const [target, ...textWords] = rest
+        const text = textWords.join(' ')
+        const modes = [['--steer', 'steer'], ['--queue', 'queue'], ['--wake', 'trigger']].filter(([f]) => has(f)).map(([, m]) => m)
+        const when = flag('--when')
+        const hoursRaw = flag('--expires-hours')
+        const hours = hoursRaw === undefined ? undefined : Number(hoursRaw)
+        if (target === undefined || text === '' || modes.length !== 1 || when === undefined || (hours !== undefined && !Number.isFinite(hours))) {
+          usage('usage: a2a user session release arm <session id> (--steer | --queue | --wake) --when idle:<10..1440> | at:<ISO time> [--expires-hours H] [--request-id R] -- <text…>')
+        }
+        const requestId = flag('--request-id')
+        printOut(await userCall('POST', '/__dsh_a2a/user/session/release', { action: 'arm', id: target, then: modes[0], when, text, ...(hours === undefined ? {} : { expires_hours: hours }), ...(requestId === undefined ? {} : { request_id: requestId }) }), out => {
+          console.log(`[user] armed ${String(out.release)} for ${String(out.id)}${out.replayed === true ? ' (replayed: this request id was already armed)' : ''}`)
+          console.log(show(out))
+        })
+        return
+      }
+      if (sub2 === 'withdraw') {
+        const [release] = rest
+        if (release === undefined || rest.length !== 1) usage('usage: a2a user session release withdraw <release id>')
+        printOut(await userCall('POST', '/__dsh_a2a/user/session/release', { action: 'withdraw', release }), out => {
+          console.log(`[user] withdrew ${String(out.release)}`)
+          console.log(show(out))
+        })
+        return
+      }
+      if (sub2 === 'list') {
+        const [target] = rest
+        if (rest.length > 1) usage('usage: a2a user session release list [<session id>]')
+        printOut(await userCall('GET', `/__dsh_a2a/user/session/releases${target === undefined ? '' : `?id=${encodeURIComponent(target)}`}`), out => {
+          const rows = Array.isArray(out.releases) ? out.releases : []
+          console.log(`[user] ${String(rows.length)} release${rows.length === 1 ? '' : 's'}${target === undefined ? '' : ` for ${target}`}`)
+          for (const r of rows) console.log(show(r))
+        })
+        return
+      }
+      usage('usage: a2a user session release arm <session id> (--steer|--queue|--wake) --when W [--expires-hours H] [--request-id R] -- <text…> | release withdraw <release id> | release list [<session id>]')
+    }
+    usage('usage: a2a user session read <id> … | a2a user session state <id> | a2a user session prompt <id> (--steer|--queue|--wake) -- <text…> | a2a user session stop <id> [--request-id R] | a2a user session release arm|withdraw|list …')
   }
   if (sub === 'api') {
     const [method, path] = words
