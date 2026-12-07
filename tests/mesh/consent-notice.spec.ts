@@ -63,8 +63,9 @@ const ROUTER_ID = 'session-a0000000aaaa0002'
 const MEMBER_ID = 'session-c0000000cccc0002'
 const CONSENT = '/__dsh_a2a/superagent/consent'
 
-async function boot() {
-  const home = tmpHome()
+/** `consent` undefined leaves the key out of the config (the default); a boolean writes it. `givenHome` reuses a home across a restart. */
+async function boot(consent: boolean | undefined = true, givenHome?: string) {
+  const home = givenHome ?? tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
@@ -83,7 +84,7 @@ async function boot() {
   for (const [a, p] of [[builder, BUILDER_PRESET], [router, ROUTER_PRESET], [member, MEMBER_PRESET]] as const) { agents.map.set(String(a.id), a); presets.presets.set((a as unknown as { ctx: unknown }).ctx, p) }
   apply(ctx, {
     apiKey: CONTROL_KEY, session: 'notice-host', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'notice-host',
-    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, superagentStructuredConsent: true,
+    peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...(consent === undefined ? {} : { superagentStructuredConsent: consent }),
   } as unknown as Config)
   for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
   const baseUrl = `http://127.0.0.1:${(ctx as unknown as { webServer: { port: number } }).webServer.port}`
@@ -95,7 +96,7 @@ async function boot() {
   const asVisitor = (method: string, path: string, body?: unknown) =>
     fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
   const tool = (name: string, agent: Agent, args: Record<string, unknown>) => ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
-  return { builder, asOwner, asVisitor, tool, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
+  return { home, builder, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
 }
 
 const json = async (res: Response) => (await res.json()) as Record<string, any>
@@ -162,5 +163,51 @@ describe('#852 D-2: the owner\'s decision in the UI reaches the proposing sessio
       expect(notices(f)[0]!.source).toMatchObject({ proposalId: String(one.id) })
       expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(two.id) })).toMatchObject({ ok: false, code: 'not-confirmed' })
     } finally { await f.dispose() }
+  })
+})
+
+describe('#967 S1: structured consent is on by default; an explicit false keeps the old gate', () => {
+  it('reproduction: with the key left out, the consent face is enabled and apply waits for the owner\'s click, not for a reply', async () => {
+    const f = await boot(undefined)
+    try {
+      expect(await json(await f.asOwner('GET', CONSENT))).toMatchObject({ ok: true, enabled: true })
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('d'))
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      expect(String(proposed.consentHash)).toMatch(/^[a-f0-9]{64}$/)
+      // The structured gate's own refusal, not the old timestamp gate's (not-the-owner / not-yet).
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })).toMatchObject({ ok: false, code: 'not-confirmed' })
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: String(proposed.id), contentHash: String(proposed.consentHash), decision: 'approve' })).status).toBe(200)
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })).toMatchObject({ ok: true })
+    } finally { await f.dispose() }
+  })
+  it('an explicit false keeps the old timestamp gate: the face reports disabled and refuses a decision, and apply asks for the owner\'s message', async () => {
+    const f = await boot(false)
+    try {
+      expect(await json(await f.asOwner('GET', CONSENT))).toMatchObject({ ok: true, enabled: false })
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, proposeOps('o'))
+      expect(proposed).toMatchObject({ ok: true })
+      expect(proposed.consentHash).toBeUndefined()
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: String(proposed.id), contentHash: 'a'.repeat(64), decision: 'approve' })).status).toBe(409)
+      const applied = await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })
+      expect(applied.ok).toBe(false)
+      expect(['not-the-owner', 'not-yet']).toContain(applied.code)
+    } finally { await f.dispose() }
+  })
+  it('upgrade: a blueprint proposed under the old gate is not let through after the upgrade without the owner\'s click', async () => {
+    const before = await boot(false)
+    let id = ''
+    try {
+      const proposed = await before.tool('superagent_blueprint_propose', before.builder, proposeOps('u'))
+      expect(proposed).toMatchObject({ ok: true })
+      id = String(proposed.id)
+    } finally { await before.close() }
+    const after = await boot(undefined, before.home)
+    try {
+      expect(await json(await after.asOwner('GET', CONSENT))).toMatchObject({ enabled: true })
+      const applied = await after.tool('superagent_blueprint_apply', after.builder, { id })
+      expect(applied.ok, JSON.stringify(applied)).toBe(false)
+      // The old gate would have asked for an owner message; the structured gate wants the click, whatever is typed.
+      expect(applied.code, JSON.stringify(applied)).toBe('not-confirmed')
+    } finally { await after.dispose() }
   })
 })

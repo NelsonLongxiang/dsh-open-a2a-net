@@ -1,14 +1,15 @@
 /**
- * #967 G2/G3: opt-in content-hash-bound structured owner consent gate for the four apply/file entrypoints
+ * #967 G2/G3: content-hash-bound structured owner consent gate for the four apply/file entrypoints
  * (`superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, `a2a_member_rules_apply`).
  *
- * When `superagentStructuredConsent` is enabled (`true`, default `false`):
+ * When `superagentStructuredConsent` is enabled (the default since #967 S1; only an explicit `false` turns it off):
  * - Proposing registers a pending consent record bound to `{ kind, proposalId, contentHash }`.
  * - Confirming or rejecting requires an explicit browser owner UI action (`actor.kind === 'owner-ui'`).
  *   Model calls, RPC prompts, owner delegates, `a2a-owner-proxy`, and plain chat text (e.g. "不要做" / "先等等")
  *   can never confirm.
  * - Any content mutation after confirmation invalidates the confirmation (`content-changed`) and requires re-confirmation.
- * - When `superagentStructuredConsent` is `false` (default), callers keep their existing D9/D10 timestamp gate unchanged.
+ * - When `superagentStructuredConsent` is explicitly `false`, callers keep the old D9/D10 timestamp gate (kept for one more
+ *   version, then the owner decides whether to remove it).
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/consent-gate
  */
 import { createHash } from 'node:crypto'

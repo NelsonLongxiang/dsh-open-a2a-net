@@ -312,7 +312,8 @@ export const Config: s<Config> = s.object({
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
   superagentTeamRoleInPrompt: s.boolean().default(false),
-  superagentStructuredConsent: s.boolean().default(false),
+  // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
+  superagentStructuredConsent: s.boolean().default(true),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),

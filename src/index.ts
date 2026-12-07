@@ -2308,7 +2308,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     let blueprintCards: BlueprintCards | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
-  const structuredConsent = config.superagentStructuredConsent === true
+  // #967 S1: on unless the owner wrote false, also when the config reaches apply() without the schema's default filled in.
+  const structuredConsent = config.superagentStructuredConsent !== false
   const consentGate = new StructuredConsentGate()
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
