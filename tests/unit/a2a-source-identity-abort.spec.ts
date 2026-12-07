@@ -39,4 +39,31 @@ describe('A2aSource identity creation and stop()', () => {
     await a2a.stop()
     expect(seen!.aborted).toBe(true)
   })
+  it('outbound path: ensureIdentity() called with no signal and never start()ed is still aborted by stop()', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-src-outbound-'))
+    let seen: AbortSignal | undefined
+    const a2a = source((_args, _env, signal) => { seen = signal; return new Promise<string>((_r, reject) => signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })) }, dir)
+    const pending = a2a.ensureIdentity().then(() => 'created', () => 'rejected')
+    await new Promise(r => setTimeout(r, 20))
+    expect(seen).toBeDefined(); expect(seen!.aborted).toBe(false)
+    await a2a.stop()
+    expect(seen!.aborted).toBe(true)
+    expect(await pending).toBe('rejected')
+  })
+  it('a caller signal that is already aborted ends the init run at once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-src-pre-'))
+    let seen: AbortSignal | undefined
+    const a2a = source((_args, _env, signal) => { seen = signal; return Promise.resolve('') }, dir)
+    const caller = new AbortController(); caller.abort()
+    await a2a.ensureIdentity(caller.signal).catch(() => {})
+    expect(seen!.aborted).toBe(true)
+  })
+  it('a finished init run is forgotten: stop() afterwards does not abort the signal it was given', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-src-done-'))
+    let seen: AbortSignal | undefined
+    const a2a = source((_args, _env, signal) => { seen = signal; return Promise.resolve('') }, dir)
+    await a2a.ensureIdentity().catch(() => {})
+    await a2a.stop()
+    expect(seen!.aborted).toBe(false)
+  })
 })
