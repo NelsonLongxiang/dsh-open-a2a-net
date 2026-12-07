@@ -1421,7 +1421,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
     // #929: where a request went — the tickets it became, their stage and latest report (a request whose text is just `status wb-…` is the only one this takes for a query)
     if (team === undefined) usage('usage: a2a user request status --team ID <trigger id>')
-    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, trigger_id: words[1] }), out => { console.log(`[user] ${String(out.triggerId)} · ${String(out.status)}`); for (const t of out.tickets ?? []) console.log(`  ${String(t.id)}  ${String(t.stage?.stage ?? '')}${t.stage?.outcome !== undefined ? ' ' + String(t.stage.outcome) : ''}${t.asking === true ? ' (asking)' : ''}  ${String(t.title)}${t.report !== undefined ? `\n    last report: ${String(t.report.state)} · ${String(t.report.summary)}` : ''}`) })
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, trigger_id: words[1] }), out => { console.log(`[user] ${String(out.triggerId)} · ${String(out.status)}`); for (const t of out.tickets ?? []) console.log(`  ${String(t.id)}  ${String(t.stage?.stage ?? '')}${t.stage?.outcome !== undefined ? ' ' + String(t.stage.outcome) : ''}${t.asking === true ? ' (asking)' : ''}  ${String(t.title)}${t.delivery !== undefined ? `\n    message: ${String(t.delivery.state)}${t.delivery.readAt !== undefined ? ' ' + String(t.delivery.readAt) : t.delivery.deliveredAt !== undefined ? ' ' + String(t.delivery.deliveredAt) : ''}` : ''}${t.report !== undefined ? `\n    last report: ${String(t.report.state)} · ${String(t.report.summary)}` : ''}`) })
     return
   }
   if (sub === 'request') { const text = words.join(' '); if (text === '' || team === undefined) usage('usage: a2a user request --team ID <text…>'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request', teamId: team, text }), out => console.log(`[user] ${String(out.result)} · trigger ${String(out.triggerId)} · thread ${String(out.thread)}`)); return }
@@ -1453,7 +1453,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
       die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
     }
-    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
