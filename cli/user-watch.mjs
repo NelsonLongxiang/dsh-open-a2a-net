@@ -68,6 +68,7 @@ export async function userWatch(read, options, json, emit = console.log, control
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES
   let previous = new Map()
   let idleSweepEnabled
+  let idleSweepUnreadable = false
   let consecutiveFailures = 0
   try {
     while (!stop.signal.aborted) {
@@ -78,11 +79,12 @@ export async function userWatch(read, options, json, emit = console.log, control
         if (stop.signal.aborted) break
         // Validate snapshot structure before inspecting idleSweep so malformed reads never emit NOTE or alter state.
         const current = watchState(snapshot, options.focus)
-        const note = watchIdleSweepNote(snapshot, idleSweepEnabled)
+        const note = watchIdleSweepNote(snapshot, idleSweepEnabled, idleSweepUnreadable)
         consecutiveFailures = 0
         if (note.event) emit(json ? JSON.stringify(note.event) : watchLine(note.event))
         for (const event of watchChanges(previous, current)) emit(json ? JSON.stringify(event) : watchLine(event))
         idleSweepEnabled = note.enabled
+        idleSweepUnreadable = note.unreadable === true
         previous = current
       } catch (error) {
         if (stop.signal.aborted) break

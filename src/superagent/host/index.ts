@@ -6358,6 +6358,20 @@ export class SuperagentHost {
     return out
   }
 
+  /**
+   * #924: whether the sweep can read self-check records now, asking the same reader it uses: the members it would sweep,
+   * or the router when none holds a ticket. A read that throws says nothing about the others.
+   */
+  private idleSweepReadable(): boolean {
+    const read = this.d.selfChecksOf
+    if (read === undefined) return false
+    const held = this.executor.list().map(binding => binding.member).filter(member => !member.includes('@'))
+    for (const member of held.length > 0 ? held : [this.settingsValue.router ?? '']) {
+      try { return read(member) !== undefined } catch { continue }
+    }
+    return false
+  }
+
   /** A shared diagnostic for settings writes and health; state uses the same per-member resolver. */
   private unresolvedExtraTools(registered: readonly string[] | undefined): readonly UnresolvedExtraTool[] {
     const host = resolveExtraTools(this.settingsValue.extraTools, registered, (this.settingsValue.mcp ?? []).map(s => s.name)).unresolved
@@ -6442,7 +6456,7 @@ export class SuperagentHost {
     put('deliverableConflicts', () => [...this.deliverables.conflicts(), ...this.deliverables.integrations().filter(i => this.integrationProblem(i.root) !== undefined).map(i => ({ deliverableId: i.root, code: 'integration-result-pending', detail: this.integrationProblem(i.root) }))])
     put('reviews', () => this.reviews.list())
     put('outbound', () => this.outbound.list())
-    put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
+    put('executor', () => ({ canvas: this.settingsValue.canvas ?? null, members: this.settings.members, remoteMembers: this.settings.remoteMembers, bindings: this.executor.list(), ...(this.settingsValue.idleSweep === true ? { idleSweepReader: this.idleSweepReadable() } : {}), slots: this.executor.slotProjections(), reconcileBlocked: this.executor.hasPendingReconcile(), pendingSupersedes: this.executor.pendingSupersedes(), slotReleases: this.executor.slotReleaseRecords(), priorities: this.executor.priorities(), schedulingAudit: this.executor.schedulingAuditList(), queued: this.executor.queued().map(q => { const since = this.queuedSince(q); return { ...q, reason: queueReason(q.reason, since === undefined ? undefined : Math.floor((Date.parse(this.now()) - Date.parse(since)) / 60_000)), since: since ?? null } }) }))
     put('serves', () => this.settingsValue.serves)
     // The read side's only way to tell that the team history cannot be read: a few dozen bytes, so it is never trimmed away (#1088).
     put('error', () => this.store.loadError, true)

@@ -177,6 +177,25 @@ describe('#924 user watch command', () => {
     } finally { await f.close() }
   }, 20_000)
 
+  it('#924: emits NOTE idle-sweep-unreadable once while the host cannot read self-checks, then idle-sweep-on', async () => {
+    const f = await fixture((n, _req, res) => {
+      const s = state(false, false, true)
+      return json(res, { ...s, executor: { ...s.executor, idleSweepReader: n > 3 } })
+    })
+    try {
+      const p = f.run(['user', 'watch', '--team', 't', '--interval', '1', '--json'])
+      await p.until(() => p.output.stdout.includes('idle-sweep-on'))
+      p.child.kill('SIGTERM')
+      const out = await p.ended
+      expect(out.code).toBe(0)
+      expect(out.stdout.trim().split(String.fromCharCode(10)).map(s => JSON.parse(s))).toMatchObject([
+        { type: 'NOTE', reason: 'idle-sweep-unreadable' },
+        { type: 'FREE', member: 'a' },
+        { type: 'NOTE', reason: 'idle-sweep-on' },
+      ])
+    } finally { await f.close() }
+  }, 25_000)
+
   it('#924 S2-b: retries transient 503s preserving previous state with no fake BACK/FREE or duplicate IDLE', async () => {
     const f = await fixture((n, _req, res) => {
       if (n === 1) return json(res, state(true, true, true))
