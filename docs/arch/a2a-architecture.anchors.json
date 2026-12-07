@@ -20,9 +20,9 @@
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
     "src/faces/wire.ts": "966d320cfe064c552ab402768df5e0bf5c2b095e6dd94be0ed12964807ef6420",
-    "src/faces/canvas-notify.ts": "4d06ea71c72f5a0fd200fbc7cc32c62cfd367af054c22f284be3d242919c1358",
+    "src/faces/canvas-notify.ts": "e2c2c33c6504e4712fe652b01a76c3a7b228a4567c0a7cae9daecc80f5d3f137",
     "src/task-auth.ts": "cbd1a68b532a1adbf0ba5c1146b274c47d16d50d7270ad87fa46e71ec3a569fd",
-    "src/origin-claim.ts": "54079e01ec324ea1054bc892ef403ba813fa52c480bd99ecb9cf8b73190c376a",
+    "src/origin-claim.ts": "5e23ce6cc7b9cbd6ae3cc6c337d8959cf0be002e68c9ceb67053c0a2fabf611c",
     "src/tools/info.ts": "97aae615073cb157725e42f9783a336b2d28445417a63be848d03c5331b71def",
     "src/tools/act.ts": "20f20e0cc9a610d16efca48555dfb6548ddd2a3859b33e58d258cf5d34b84cf1",
     "src/peer-directory.ts": "1f5eb4c1b19edcb834c168f8e9c36928128085cb92aa75b52e0f040ab2c5f009",
@@ -57,7 +57,7 @@
     {
       "page": "p1-arch",
       "cell": "b2",
-      "ref": "src/origin-claim.ts:202",
+      "ref": "src/origin-claim.ts:211",
       "expect": "export async function verifyOriginClaim(req: IncomingMessage, d: {"
     },
     {
