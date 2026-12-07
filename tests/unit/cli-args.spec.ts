@@ -185,30 +185,30 @@ describe('a2a-net CLI: route / report talk to the right host with the right mess
     expect(host.seen[0]?.headers.cookie).toBe('dsh_pocket_token=T1')
   })
 
-  it('report refuses receipt text and names the receipt command, sending nothing', async () => {
+  it('tell-host refuses receipt text and names the receipt command, sending nothing', async () => {
     const host = await stubHost(() => delivered)
     servers.push(host.server)
     const HOME = tmpHomeDir()
     await runCli(['init', 'scout'], { HOME, A2A_CLI_HOME: HOME })
-    const out = await runCli(['report', '[A2A', 'receipt]', 'task', 'direct-111122223333', 'PASS'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })
+    const out = await runCli(['tell-host', '[A2A', 'receipt]', 'task', 'direct-111122223333', 'PASS'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })
     expect(out.code).toBe(2)
     expect(out.stderr).toContain('a2a receipt <task_id>')
     expect(host.seen.some(s => s.path === '/a2a/direct')).toBe(false)
   })
 
-  it('report goes to the zone the home names, and to dsh when it names none (#503)', async () => {
+  it('tell-host goes to the zone the home names, and to dsh when it names none (#503)', async () => {
     const host = await stubHost(path => path.startsWith('/__dsh_a2a/state') ? { status: 200, body: { zone: 'alpha' } } : delivered)
     servers.push(host.server)
     const HOME = tmpHomeDir()
     await runCli(['init', 'scout'], { HOME, A2A_CLI_HOME: HOME })
-    expect((await runCli(['report', 'hello'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })).code).toBe(0)
+    expect((await runCli(['tell-host', 'hello'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })).code).toBe(0)
     expect(host.seen.find(s => s.path === '/a2a/direct')?.body.team).toBe('alpha')
     const old = await stubHost(path => path.startsWith('/__dsh_a2a/state') ? { status: 404, body: {} } : delivered)
     servers.push(old.server)
-    expect((await runCli(['report', 'hello'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: old.url })).code).toBe(0)
+    expect((await runCli(['tell-host', 'hello'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: old.url })).code).toBe(0)
     expect(old.seen.find(s => s.path === '/a2a/direct')?.body.team).toBe('dsh')
   })
-  it('tell-host is the name; report still works for one version and says it is deprecated (redundancy review 2026-11-18)', async () => {
+  it('tell-host is the command; retired report alias exits 2 with migration guidance and sends nothing (#282)', async () => {
     const host = await stubHost(path => path.startsWith('/__dsh_a2a/state') ? { status: 200, body: { zone: 'alpha' } } : delivered)
     servers.push(host.server)
     const HOME = tmpHomeDir()
@@ -217,9 +217,19 @@ describe('a2a-net CLI: route / report talk to the right host with the right mess
     expect(told.code).toBe(0)
     expect(String((told as { stderr?: string }).stderr ?? '')).not.toContain('deprecated')
     expect(host.seen.filter(s => s.path === '/a2a/direct').at(-1)?.body.message).toBe('[a2a-net cli report] hello')
-    const old = await runCli(['report', 'hello'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })
-    expect(old.code).toBe(0)
-    expect(String((old as { stderr?: string }).stderr ?? '')).toContain('deprecated: use a2a tell-host')
+    host.seen.length = 0
+    for (const argv of [
+      ['report', 'hello'],
+      ['report', 'r1', '--task', 'direct-111122223333'],
+      ['report', '[A2A', 'receipt]', 'task', 'direct-111122223333', 'PASS'],
+    ]) {
+      const old = await runCli(argv, { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url })
+      expect(old.code).toBe(2)
+      expect(old.stderr).toContain('retired command "report"')
+      expect(old.stderr).toContain('a2a tell-host')
+      expect(old.stderr).toContain('a2a_report')
+    }
+    expect(host.seen.filter(s => s.path === '/a2a/direct')).toHaveLength(0)
   })
 
   it('host and key resolve from $A2A_HOME / $A2A_KEY, and from the home saved by init --home', async () => {
@@ -227,7 +237,7 @@ describe('a2a-net CLI: route / report talk to the right host with the right mess
     servers.push(host.server)
     const HOME = tmpHomeDir()
     await runCli(['init', 'scout'], { HOME, A2A_CLI_HOME: HOME })
-    expect((await runCli(['report', 'all', 'good'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url, A2A_KEY: 'ENVKEY' })).code).toBe(0)
+    expect((await runCli(['tell-host', 'all', 'good'], { HOME, A2A_CLI_HOME: HOME, A2A_HOME: host.url, A2A_KEY: 'ENVKEY' })).code).toBe(0)
     const report = host.seen.find(s => s.path === '/a2a/direct')
     expect(report?.headers['x-api-key']).toBe('ENVKEY')
     expect(report?.body.message).toBe('[a2a-net cli report] all good')
@@ -880,12 +890,12 @@ describe('a2a-net CLI: route carries its own task id and resends it safely (gh#1
   }
   const fast = (HOME: string, url: string) => ({ HOME, A2A_CLI_HOME: HOME, A2A_HOME: url, A2A_RETRY_BASE_MS: '1' })
 
-  it('every route and report sends a fresh caller-born task id', async () => {
+  it('every route and tell-host sends a fresh caller-born task id', async () => {
     const host = await scriptedHost([])
     const HOME = await scoutHome()
     expect((await runCli(['route', 'ops', 'one'], fast(HOME, host.url))).code).toBe(0)
     expect((await runCli(['route', 'ops', 'two'], fast(HOME, host.url))).code).toBe(0)
-    expect((await runCli(['report', 'three'], fast(HOME, host.url))).code).toBe(0)
+    expect((await runCli(['tell-host', 'three'], fast(HOME, host.url))).code).toBe(0)
     const ids = host.direct().map(s => s.body.task_id)
     for (const id of ids) expect(id).toMatch(/^direct-[0-9a-f]{12}$/)
     expect(new Set(ids).size).toBe(3)
@@ -968,10 +978,10 @@ describe('a2a-net CLI: route carries its own task id and resends it safely (gh#1
     expect(out.stdout).toBe('[route] already received → ops · task direct-aaaabbbbcccc · completed — not sent a second time\n已完成\n')
   })
 
-  it('report honours --task, so its resend hint is true', async () => {
+  it('tell-host honours --task, so its resend hint is true', async () => {
     const host = await scriptedHost([])
     const HOME = await scoutHome()
-    expect((await runCli(['report', 'r1', '--task', 'direct-111122223333'], fast(HOME, host.url))).code).toBe(0)
+    expect((await runCli(['tell-host', 'r1', '--task', 'direct-111122223333'], fast(HOME, host.url))).code).toBe(0)
     expect(host.direct()[0]?.body.task_id).toBe('direct-111122223333')
   })
 
