@@ -289,6 +289,8 @@ export class DecisionBook {
     return [...(card?.files ?? []), ...(card?.decided?.files ?? [])].find(file => file.sha256 === sha256)
   }
   open(): StoredCard[] { return this.cards.filter(card => card.decided === undefined && card.withdrawn === undefined && card.supersededBy === undefined && card.ownerDecisionAttempt === undefined) }
+  /** #1125 S2: read-only copy of all retained decision cards (open, decided, withdrawn, superseded) for team search. */
+  list(): readonly StoredCard[] { return this.cards.slice() }
 
   /** Cards the host closed on a timeout since \`sinceMs\` that the owner has not decided since (they may still decide). */
   autoAcked(sinceMs: number): StoredCard[] {
