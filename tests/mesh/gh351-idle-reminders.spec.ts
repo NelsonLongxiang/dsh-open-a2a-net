@@ -12,7 +12,7 @@ const state=(n:MeshNode)=>fetch(n.baseUrl+'/__dsh_a2a/state',{headers:{Connectio
 const post=(n:MeshNode,path:string,body:unknown)=>fetch(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close'},body:JSON.stringify(body)}).then(r=>r.json())
 const reminders=(n:MeshNode)=>n.steered.filter((p:any)=>p.content?.[0]?.text?.startsWith('[A2A reconciliation reminder]')) as any[]
 const idle=async(n:MeshNode)=>{(n.agents.agent as any).status='idle';n.ctx.emit('agent/status',{agent:n.agents.agent!,status:'idle'});await vi.waitFor(async()=>expect((await state(n)).reconciliationReminders.lastCheckedAt).toBeGreaterThan(0),WAIT)}
-async function fixture(){const p=await reservePort();const n=await bootNode({name:'reminder',session:'reminder',team:'beta',port:p,silent:true,sessionNodes:true,teamScopeRouting:false,flushTimeoutMs:500,asyncNudgeDelayMs:86400000,taskStaleTtlMs:7*86400000});await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)});return n}
+async function fixture(){const p=await reservePort();const n=await bootNode({settlementAuth: 'observe', name:'reminder',session:'reminder',team:'beta',port:p,silent:true,sessionNodes:true,teamScopeRouting:false,flushTimeoutMs:500,asyncNudgeDelayMs:86400000,taskStaleTtlMs:7*86400000});await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)});return n}
 async function deliver(n:MeshNode,id:string,message='original work brief'){const r=await post(n,'/a2a/direct',{team:'beta/01234567',caller_session:'alpha/aaaaaaaa',callback:'alpha/aaaaaaaa',message,task_id:id,wait:false});expect(r.delivered,JSON.stringify(r)).toBe(true)}
 describe('#351 real HTTP persistent idle reminders',()=>{
  for(const broken of ['corrupt','blocked'] as const)it('restart recovers '+broken+' reminder metadata to long backoff and resumes without settling',async()=>{
@@ -20,10 +20,10 @@ describe('#351 real HTTP persistent idle reminders',()=>{
   mkdirSync(join(home,'a2a'),{recursive:true});const file=join(home,'a2a/tasks.json')
   const metadata=broken==='corrupt'?{attempts:'bad'}:{version:1,targetId:'invalid',attempts:0,deliveredCount:0,lastAttemptAt:0,nextAt:Number.MAX_SAFE_INTEGER,requestId:'',lastResult:'blocked'}
   writeFileSync(file,JSON.stringify({tasks:[{taskId:'recovered-debt',team:'beta/01234567',peer:'local:alpha/aaaaaaaa',direction:'inbound',receiverSessionId:id,startedAt:now,status:'pending',brief:'unchanged original brief'}],reconciliationReminders:{'recovered-debt':metadata}}))
-  let n=await bootNode({name:'reset',session:'reset',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
+  let n=await bootNode({settlementAuth: 'observe', name:'reset',session:'reset',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
   try{
    const first=await state(n);expect(reminders(n)).toHaveLength(0);expect(first.tasks[0]).toMatchObject({reminderAttempts:3,reminderResult:'unknown',reminderDiagnostic:'metadata-reset',reminderNextAt:now+REMINDER_LONG_MS});expect(first.tasks[0].answeredAt).toBeUndefined()
-   const due=first.tasks[0].reminderNextAt;now+=REMINDER_LONG_MS-1;await n.dispose();n=await bootNode({name:'reset2',session:'reset',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
+   const due=first.tasks[0].reminderNextAt;now+=REMINDER_LONG_MS-1;await n.dispose();n=await bootNode({settlementAuth: 'observe', name:'reset2',session:'reset',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
    await state(n);expect(reminders(n)).toHaveLength(0);expect((await state(n)).tasks[0].reminderNextAt).toBe(due)
    now++;await idle(n);await vi.waitFor(()=>expect(reminders(n)).toHaveLength(1),WAIT);const after=await state(n);expect(after.tasks[0]).toMatchObject({reminderAttempts:4,reminderDelivered:1,reminderDiagnostic:'metadata-reset'});expect(after.tasks[0].answeredAt).toBeUndefined();expect(after.archived).toHaveLength(0)
   }finally{clock.mockRestore();await n.dispose()}
@@ -31,8 +31,8 @@ describe('#351 real HTTP persistent idle reminders',()=>{
 
  it('a real cross-host task is reminded only on the receiver; a genuine formal receipt ends it on both hosts',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'meshSender',session:'meshSender',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
-  const b=await bootNode({name:'meshReceiver',session:'meshReceiver',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+  const a=await bootNode({settlementAuth: 'observe', name:'meshSender',session:'meshSender',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+  const b=await bootNode({settlementAuth: 'observe', name:'meshReceiver',session:'meshReceiver',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
   try{
    for(const n of [a,b])await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)})
    ;(a.agents.agent as any).status='idle';(b.agents.agent as any).status='running'
@@ -66,10 +66,10 @@ describe('#351 real HTTP persistent idle reminders',()=>{
  it('boot alone reads persisted debt and due time without waking a cold session or repeating before its deadline',async()=>{
   const home=tmpHome(),id='session-0123456789abcdef',at=Date.now();mkdirSync(join(home,'a2a'),{recursive:true})
   writeFileSync(join(home,'a2a/tasks.json'),JSON.stringify({tasks:[{taskId:'boot-debt',team:'beta/01234567',peer:'local:alpha/aaaaaaaa',direction:'inbound',receiverSessionId:id,startedAt:at,status:'pending',brief:'persisted sender brief'}]}))
-  let n=await bootNode({name:'boot',session:'boot',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
+  let n=await bootNode({settlementAuth: 'observe', name:'boot',session:'boot',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
   try{
    await vi.waitFor(()=>expect(reminders(n)).toHaveLength(1),WAIT);expect((await state(n)).tasks[0].reminderAttempts).toBe(1)
-   await n.dispose();n=await bootNode({name:'boot2',session:'boot',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
+   await n.dispose();n=await bootNode({settlementAuth: 'observe', name:'boot2',session:'boot',team:'beta',home,sessionNodes:true,silent:true,initialStatus:'idle',asyncNudgeDelayMs:86400000})
    await state(n);expect(reminders(n)).toHaveLength(0);expect((await state(n)).tasks[0].reminderAttempts).toBe(1)
   }finally{await n.dispose()}
  },MESH_TEST_TIMEOUT_MS)
@@ -111,7 +111,7 @@ describe('#351 real HTTP persistent idle reminders',()=>{
    t+=REMINDER_LONG_MS-1;await idle(n);expect(reminders(n)).toHaveLength(3)
    t++;(n.agents.agent as any).status='running';n.ctx.emit('agent/status',{agent:n.agents.agent!,status:'idle'});await new Promise(r=>setImmediate(r));expect(reminders(n)).toHaveLength(3);expect((await state(n)).tasks[0].reminderAttempts).toBe(3)
    await idle(n);await vi.waitFor(()=>expect(reminders(n)).toHaveLength(4),WAIT);expect((await state(n)).tasks[0].repeatedlyUnreconciled).toBe(true)
-   await n.dispose();n=await bootNode({name:'restart',session:'reminder',team:'beta',home,silent:true,sessionNodes:true,teamScopeRouting:false,flushTimeoutMs:500,asyncNudgeDelayMs:86400000,taskStaleTtlMs:7*86400000});(n.agents.agent as any).status='idle'
+   await n.dispose();n=await bootNode({settlementAuth: 'observe', name:'restart',session:'reminder',team:'beta',home,silent:true,sessionNodes:true,teamScopeRouting:false,flushTimeoutMs:500,asyncNudgeDelayMs:86400000,taskStaleTtlMs:7*86400000});(n.agents.agent as any).status='idle'
    await idle(n);expect(reminders(n)).toHaveLength(0);expect((await state(n)).tasks[0].reminderAttempts).toBe(4)
    t+=REMINDER_LONG_MS;await idle(n);await vi.waitFor(()=>expect(reminders(n)).toHaveLength(1),WAIT);expect((await state(n)).tasks[0].reminderAttempts).toBe(5)
   }finally{clock.mockRestore();await n.dispose()}

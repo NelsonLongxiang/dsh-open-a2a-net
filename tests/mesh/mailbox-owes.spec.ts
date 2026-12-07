@@ -58,7 +58,7 @@ const cli = (home: string, args: string[], extra: Record<string, string> = {}) =
 describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
   it('delivered, booked, capped at 3 per identity, freed only by its own receipt; resend replays; a plain deposit stays final', async () => {
     mkdirSync(join(process.cwd(), 'tmp'), { recursive: true })
-    const a = await bootNode({ name: 'A', session: 'mesh-owes', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes', team: 'dsh', sessionNodes: true, port: await reservePort() })
     try {
       for (const id of [OWER, PLAIN, ...WRITERS, OTHER]) await deposit(a, id, id === OWER)
       const [w0, w1] = WRITERS as [Id, Id]
@@ -136,7 +136,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('D-4 in process: a same-host caller owes the debt (its local row is the slot); the identity\'s receipt settles it', async () => {
     const SID = 'session-0123456789abcdef'
-    const a = await bootNode({ name: 'A', session: 'mesh-owes-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
     try {
       await deposit(a, OWER, true)
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: SID })).status).toBe(200)
@@ -168,7 +168,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('#404 in process: a plain identity\'s mailbox is final for a same-host caller, as on the wire — no debt, no slot', async () => {
     const SID = 'session-0123456789abcdef'
-    const a = await bootNode({ name: 'A', session: 'mesh-plain-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-plain-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
     try {
       await deposit(a, OTHER, false)
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: SID })).status).toBe(200)
@@ -192,7 +192,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
   }, 60_000)
 
   it('(c) an owed row expires with the stale sweep and its slot comes back', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-owes-ttl', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-ttl', team: 'dsh', sessionNodes: true, taskStaleTtlMs: 1500, port: await reservePort() })
     try {
       for (const id of [OWER, ...WRITERS]) await deposit(a, id, id === OWER)
       for (const n of [1, 2, 3]) expect((await send(a, WRITERS[0]!, handleOf(OWER), `t-${String(n)}`)).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
@@ -208,14 +208,14 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
   it('(d) the declaration and the owed rows survive a restart: still delivered, the cap still counts them', async () => {
     const home = tmpHome()
     const port = await reservePort()
-    const first = await bootNode({ name: 'A', session: 'mesh-owes-restart', team: 'dsh', sessionNodes: true, home, port })
+    const first = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-restart', team: 'dsh', sessionNodes: true, home, port })
     try {
       for (const id of [OWER, ...WRITERS]) await deposit(first, id, id === OWER)
       for (const n of [1, 2]) expect((await send(first, WRITERS[0]!, handleOf(OWER), `r-${String(n)}`)).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
     } finally {
       await first.dispose()
     }
-    const again = await bootNode({ name: 'A', session: 'mesh-owes-restart', team: 'dsh', sessionNodes: true, home, port: await reservePort() })
+    const again = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-restart', team: 'dsh', sessionNodes: true, home, port: await reservePort() })
     try {
       expect((await owedIn(again, handleOf(OWER))).map(t => t.taskId).sort()).toEqual(['r-1', 'r-2'])
       expect((await send(again, WRITERS[1]!, handleOf(OWER), 'r-3')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
@@ -227,7 +227,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('D-5: the mailbox cap pushes out an owed row; its inbound row goes to the archive as evicted and frees the slot', async () => {
     // The cap is lifted here only to fill the 64-row mailbox with owed rows; the flood guard spreads them over 5 callers.
-    const a = await bootNode({ name: 'A', session: 'mesh-owes-evict', team: 'dsh', sessionNodes: true, targetQueueCap: 1000, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-evict', team: 'dsh', sessionNodes: true, targetQueueCap: 1000, port: await reservePort() })
     try {
       for (const id of [OWER, ...WRITERS]) await deposit(a, id, id === OWER)
       for (let i = 0; i <= MAILBOX_CAP; i += 1) expect((await send(a, WRITERS[Math.floor(i / 15)]!, handleOf(OWER), `e-${String(i)}`)).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
@@ -241,7 +241,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
   }, 90_000)
 
   it('D-1: `a2a-net publish --owes` signs the declaration; a plain publish withdraws it', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-owes-publish', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-publish', team: 'dsh', sessionNodes: true, port: await reservePort() })
     try {
       await deposit(a, WRITERS[0]!, false)
       const home = cliHome(a, OWER)
@@ -255,7 +255,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
   }, 60_000)
 
   it('superagent-root-team S5: `publish --declare` (or A2A_DECLARE) signs the requester capabilities — only the known four', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-declare', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-declare', team: 'dsh', sessionNodes: true, port: await reservePort() })
     try {
       const home = cliHome(a, OWER)
       const card = async () => (await (await globalThis.fetch(`${a.baseUrl}/a2a/cli/${encodeURIComponent(handleOf(OWER))}/.well-known/agent-card.json`)).json()) as { capabilities?: Record<string, unknown> }

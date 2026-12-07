@@ -18,7 +18,7 @@ function park(n: MeshNode, pending: any[] = []) {
   return { agent, pending }
 }
 const tick = async (n: MeshNode) => { const agent = n.agents.agent! as any; agent.status = 'idle'; n.ctx.emit('agent/status', { agent, status: 'idle' }); await new Promise(r => setImmediate(r)) }
-const options = { name: 'cap', session: 'cap', team: 'beta', silent: true, sessionNodes: true, teamScopeRouting: false, asyncNudgeDelayMs: 86400000, taskStaleTtlMs: 7 * 86400000, initialStatus: 'running' as const }
+const options = { settlementAuth: 'observe' as const, name: 'cap', session: 'cap', team: 'beta', silent: true, sessionNodes: true, teamScopeRouting: false, asyncNudgeDelayMs: 86400000, taskStaleTtlMs: 7 * 86400000, initialStatus: 'running' as const }
 
 describe('real plugin reconciliation inbox capacity', () => {
   it('a maintenance-like idle receiver keeps one reminder across scans and plugin restart', async () => {

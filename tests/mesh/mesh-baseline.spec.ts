@@ -31,12 +31,12 @@ async function mutualPair(): Promise<{ alpha: MeshNode; cargo: MeshNode }> {
   // sessionNodes: true mounts the panel state face (/__dsh_a2a/state) the
   // receipt assertions poll; the join surface stays unused (unjoined
   // sessions are invisible on the network by design).
-  const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, peers: [`http://127.0.0.1:${String(portA)}`] })
+  const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, peers: [`http://127.0.0.1:${String(portA)}`] })
   // alpha's session label is deliberately ROUTABLE (<zone>/<id8>): the
   // receipt contract branches on caller routability, and the closed loop
   // under test is the one where the peer CAN send the receipt back.
   // Wire and ledger baselines predate operator team membership: scope-off is explicit for this seam.
-  const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha/1a2b3c4d', team: 'alpha', sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: portA, peers: [cargo.baseUrl] })
+  const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha/1a2b3c4d', team: 'alpha', sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: portA, peers: [cargo.baseUrl] })
   return { alpha, cargo }
 }
 
@@ -69,10 +69,10 @@ describe('mesh baseline — real cross-machine closed loops', () => {
 
   // Scope-off: This baseline fixture tests discovery and receipt transport with no operator team roster.
   it('gh#8 N9: a third node is learned through a middle peer — visible via gossip, but routable only when seeded (or via the migration flag)', async () => {
-    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo' })
+    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo' })
     const alphaPort = await reservePort()
-    const relay = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'relay', session: 'mesh-relay', team: 'relay', peers: [cargo.baseUrl, 'http://127.0.0.1:' + alphaPort] })
-    const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl] })
+    const relay = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'relay', session: 'mesh-relay', team: 'relay', peers: [cargo.baseUrl, 'http://127.0.0.1:' + alphaPort] })
+    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl] })
     try {
       // The search pass chases one referral hop: relay's card offers cargo.
       // VISIBILITY still rides the whole tracked set (gh#8 scoped the fix
@@ -93,7 +93,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       // #282 S4: the retired referralTeamResolution migration flag is removed —
       // even if a legacy config still carries `referralTeamResolution: true`,
       // gossip-learned peers never bind team names; only seeds/delegates do.
-      const alphaLegacy = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl], referralTeamResolution: true } as Parameters<typeof bootNode>[0])
+      const alphaLegacy = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl], referralTeamResolution: true } as Parameters<typeof bootNode>[0])
       await alphaLegacy.ctx.tools.get('a2a_teams')?.execute({ query: 'cargo' }, runContext())
       const legacy = await alphaLegacy.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'via gossip' }, runContext()) as { ok: boolean; error?: string }
       expect(legacy.ok).toBe(false)
@@ -102,7 +102,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       await alphaLegacy.dispose()
 
       // And the operator-linked basis: seed cargo directly.
-      const alphaSeeded = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', peers: [relay.baseUrl, cargo.baseUrl] })
+      const alphaSeeded = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', peers: [relay.baseUrl, cargo.baseUrl] })
       const seeded = await alphaSeeded.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'seeded basis' }, runContext()) as { ok: boolean; reply?: string }
       expect(seeded.ok).toBe(true)
       expect(seeded.reply).toContain('ok from cargo:')
@@ -150,8 +150,8 @@ describe('mesh baseline — real cross-machine closed loops', () => {
     // cross-referenced URLs) — both operators made the gesture.
     const cargoPort = await reservePort()
     const alphaPort = await reservePort()
-    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, port: cargoPort, peers: [`http://127.0.0.1:${String(alphaPort)}`] })
-    const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', teamScopeInfo: false, port: alphaPort, peers: [`http://127.0.0.1:${String(cargoPort)}`] })
+    const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, port: cargoPort, peers: [`http://127.0.0.1:${String(alphaPort)}`] })
+    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', teamScopeInfo: false, port: alphaPort, peers: [`http://127.0.0.1:${String(cargoPort)}`] })
     try {
       // cargo's agent went live at boot (harness) and now joins the network
       // from its own host.
