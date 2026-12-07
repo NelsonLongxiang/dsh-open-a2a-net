@@ -5,14 +5,142 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
+## 0.8.9（发版候选，尚未发布）
+
+- 状态：2026-12-07 起草。截点取起草时 `next/0.8` 的最新头 `31a2024dbfef95600b026626091a59adb683f80b`（2026-12-07T20:30:04+01:00，#1185 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。本节只记变更说明；`package.json` 版本号、发布前合成树上的完整 `pnpm verify` 与发布清单随发版 PR 办理，通过后按[发布闸门](release-gate.md)发布，npm 读回后把本节改为「已发布」。
+- 相对 `v0.8.8`（标签指向 `4b4a203ccd0c61faa642bf2340df2e10a98a9bb8`，即 #1108 的 0.8.8 回并提交）之后合入 `next/0.8` 的 75 个 PR（截点 `31a2024d`）：用 `git log --first-parent --merges v0.8.8..31a2024d` 逐个核对，没有直接提交；起草之后又合入 2 个并已补入：#1183（`2715ac3a`，2026-12-07T20:44+01:00）与 #1182（`5d008ddf`，2026-12-07T21:00+01:00），共 77 个，完整列表见本节末尾。#1185、#1187 在截点之内，本来就在 75 个里。
+- **未收进本节**：#1191（#1169 合并后的两处缺口）仍是 Draft，合入后在「修复」补一行（已留占位）。
+
+### 升级注意
+
+- **结构化同意默认开（#967 S1，#1139）**：`superagentStructuredConsent` 默认值由 `false` 改为 `true`，配置接线由 `=== true` 改为 `!== false`。未写该项的宿主升级后，`superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口只认浏览器属主在 `/__dsh_a2a/superagent/consent` 上的点击，普通对话回复不再放行；升级前已在等待的提案，在提出会话再次调用执行（会被拒为 `not-confirmed`）后出现在确认面上，属主确认后即可执行。确认记录落盘在 `<dsh-home>/a2a/superagent/consent.json`，重启后仍在；重启时正在执行的记录恢复为“结果不明”，不会重放。**没有浏览器属主入口的宿主**（例如只经 CLI/委托操作）须在配置里显式写 `superagentStructuredConsent: false` 回退到旧的时间戳闸门；旧路径保留一个版本，之后再定。**更正**：这一条原先写在 0.8.8 一节里，但 `v0.8.8` 标签上该默认值仍是 `false`（#1139 在标签之后才合入），所以它属于本版，已从 0.8.8 一节移到这里。
+- **CLI `report` 别名退役（#282，#1167）**：`a2a-net report` 不再执行，改回提示「retired command "report": use "a2a tell-host <message…>"」；`tell-host` 的线格式和行为不变。依赖旧别名的脚本需改用 `tell-host`。
+- **成员停手注闸（#1125，#1126、#1170）**：成员持有的开放工单上若有尚未确认、仍可读的宿主 `[决策卡停手注]`，宿主在其工具调用前拒绝非豁免的执行/写入类工具（成员与它的子代理都一样），并附原文提示；`a2a_ticket_read`、`a2a_ticket_report`、`a2a_ticket_ack`、`a2a_ticket_handback`、`a2a_whoami` 仍可调用。成员用 `a2a_ticket_read`（`kind: 'card'`，带 `card_id`）读到对应卡后才算确认；也可以改用 `a2a_ticket_report` 报 `dropped`、`blocked` 或 `failed`（该工具在豁免清单内；报 `ready` 仍会被拒，错误码 `card-notice-unread`）。
+- **派单卡多一段「近期评分」（#1168）**：成员下一张派单卡会附它自己最近 3 件已评分交付的分数、评分人类别、返工次数和理由（理由截到 120 字，整段不超过 600 字，不显示队分与权重），末尾逐字附属主定的评分口径。内容中英混排，会进成员的提示词。
+- **origin-claim 对非 ASCII 的宿主队名在签名处就拒绝（#64，#1158）**：此前 `X-A2A-Caller` 放进请求头时 `fetch` 抛 `TypeError`，请求发不出去且看不出原因；现在签名时带码拒绝（`ORIGIN_CLAIM_CALLER_NOT_ASCII`）。**没有放宽**形状正则，也没有改线上编码；中文队名的支持另开设计票。
+- **开发环境钉 Node 24.22.1（#1140）**：仓库新增 `.node-version`，并更新了仓库布局检查，没有改运行时代码，只影响本仓开发与 CI。
+- **常驻团队角色提示段的准入收紧（#961 S2，#1107）**：仅在 `superagentTeamRoleInPrompt: true` 时有效。此前派单卡凭这一个开关就去掉角色/规则/调度行；现在只对宿主此刻能渲染出常驻段的会话去掉，渲染不出来（开关关、没有团队、没有该角色、渲染抛错）时仍保留。默认关闭的宿主不受影响。
+
+### 能力与行为变化
+
+- **统一拒绝码与「下一步」（#282 S1/S2）**：HTTP 面的每个拒绝都带 `code` 和一个具体的 `next`，不含令牌、路径或主机。本版补齐 wire（#1104）、superagent（#1119）、consent（#1130）、node-ops（#1149）、session-log（#1161）、request-recovery（#1172）六个面；#1166 在 `whoami` 与失败诊断里带出 `<zone>/canvas/<name>@<fp8>` 这种属主限定的画布 id；#1141 把回执 outbox 的 `teamScope` 读取统一到热更新的 `ownerTeamScopeRouting`；#1132、#1110 钉住拒绝码契约与热网络键的读取方式。
+- **网络医生（#838、#952）**：#1103 单受众 `network.audience.add/remove` 与蓝图 `targetHost`；#1133 由已验证的发现生成建议蓝图片段；#1138 补上凭据 URL、重复写法与 32 个操作上限的缺口；#1146 在向对端下发网络变更之前读它的卡，判断对端会不会热加载、会不会拒绝指向别台主机的蓝图（旧于 0.8.5 的对端只在启动时读网络键，不再被报成「已生效」）；#1150 新增只读命令 `a2a-net doctor [--peer <url>] [--json]`；#1106 在 `GET /__dsh_a2a/net-doctor` 加 `pairing` 段，只读盘点手写 peer 链接；#1165 是已签名的成对蓝图对象（签名、验证、本机那一半），**纯函数，未接任何入口**。
+- **渐进披露分派器（#909）**：#1129 S1 `blueprint` 试点适配层与 21 个 staffing op 的逐项帮助；#1137 S2 `ticket` 六个动作；#1162 S3a 只读的 `self`/`network` 动作。**都未接线、默认不改变现有工具注册、描述与行为**。
+- **构建与属主确认（#903、#852）**：#1105 SDK 的 `builder.read` / `builder.request`；#1113 `a2a-net user builder plan <planId>`，只读汇总一份计划在各节点的蓝图；#1116 P0 编制卡（只有浏览器属主能批、批准后只执行一次），#1121 钉住真实节点上的撤回联动、规则修订与过期接线；#1109 为 builder 蓝图的常设授权做只读预览；#1115 同一提案会话的待确认项合成一组、逐项同意；#1118 属主决定后向提案会话追加一条宿主标记的提示（只是通知，不是同意）。
+- **用户 CLI（#951、#929、#924、#64）**：#1131 `user session state` 与 `user session prompt --wake`；#1159 `user session release arm / withdraw / list`；#1157 `user answer` 在问题需要填写选项时把选项列出来；#1124 `user watch` 显示 `idleSweep` 状态（`NOTE idle-sweep-off/on`）并重试瞬时读失败；#1120 只读的 `a2a user window`，对每个节点各发一次 GET 并按设计页判据给出整舰队的 originClaim 关窗判定，不改任何默认值。
+- **观察者读队友近况（#931）**：#1111 转录读面的受限投影（轮次号、消息来源、工具错误，失败即拒）；#1135 观察者上下文读核心；#1173 把它接到 `a2a_ticket_read` 的 `kind: 'context'`，只有本宿主的观察者能读本宿主 router 或成员的近期轮次。
+- **决策卡状态与推送（#1125、#1147）**：#1126 成员只读的决策卡状态（`kind: 'card'`），卡新增 `supersededBy`、`supersedes`、`relatedTicketId`；#1170 决策卡搜索与 `cardNotices` 视图；#1148 助理席位提的卡也走决策推送，信封多可选字段 `proposer_kind` 与 `seat_id`（没有就与此前逐键相同）；#1182（#1125 S3）让派单可以用结构化字段绑定决策卡：`superagent_route`（`accept`/`attach`）与 `superagent_split`（`parts[].decision_cards`）接受可选的 `decision_cards`（1 到 16 个已有的团队决策卡 id，不合格的以 `code: 'decision_cards'` 拒绝），绑定持久化在 `executor.json`、工单结束后自动清理；停手注除按 `relatedTicketId` 与工单正文里的卡号匹配外，也按绑定的卡及其取代链投递，所以工单正文不写卡号也收得到。派单卡、`a2a_ticket_read`（`mine`/`ticket`）与 `superagent_read`（`ticket`）在非空时显示 `decisionCards`，为空时输出与此前相同；技能参考 `superagent.md` 补了 `kind=card`、`decision_cards`、`cardNotices`、豁免工具清单与 `card-notice-unread` 的说明。
+- **团队状态体量（#990、#1088、#1164）**：#1122 `summary=1` 紧凑工单、`user serve` 转发裁剪与 SDK 团队查询；#1136 状态保留策略：只删能证明已死的 ticket、trigger、decision、outbox 行，一次原子写，**不自动运行**；#1169 `pass()` 热路径不再克隆整个存储，存储只在有变化时才落盘；#1184 给存储克隆、写盘与 `pass()` 耗时加计量（`a2a-net user state --team ID --only storeMeter`），不改行为。
+- **转发与账本（#57）**：#1160 转发失败的报错写出目标队所在主机与下一跳（只读，用本机已持有的卡判断，不投递）；#1171 状态面带终身转发行数与 `forwardDirect`。
+- **排队与评分（#1142、#965）**：#1144 同一工单在成员队列里只留一张未取走的 Input 卡，取走时合成一张；#1168 见「升级注意」。
+
+### 修复
+
+- #1177：`stop()` 中止 `a2a-net init` 子进程，宿主 dispose 后不会再把 `team-cli` 建回来（此前使完整 `pnpm verify` 偶发 temp-clean 残留）。
+- #1183：#1177 只覆盖 `start()`；外发 sender 与 review 路径调 `ensureIdentity()` 不带信号，宿主在首次建身份时被 dispose，`init` 子进程仍会活过 `stop()`。现在 `ensureIdentity` 给每次 `init` 建自己的中止控制器并登记（同时转发调用方的信号），`stop()` 一并中止；两个调用点不用改。不改 `runCli`：`init` 不处理 SIGTERM，收到信号即被终止，不等 `close`。
+- #1187：助理席位提卡后换了 preset，卡的后续事件（`decided`、`dropped`）仍照发，沿用提卡时记下的席位标识（此前整条不发，市场那边这张卡会一直停在待办）。
+- #1138、#1157、#1158、#1141、#1144：见上。
+- #1191 合入后在此补一行。
+
+### 文档与测试
+
+- 设计页：#1114、#1117（#64 关窗证据包与翻转流程；#961 S2a 对比窗口、样本数与可接受差异）。
+- 新增或补强的测试（不改产品行为）：#1112、#1123、#1127、#1128、#1134、#1143、#1145、#1151、#1152、#1153、#1154、#1155、#1163、#1174、#1175、#1176、#1178、#1179、#1180、#1185。其中 #1180 让六组指定测试在 Windows 上也能跑。
+- 其他：#1167（见上）、#1184（见上）。
+
+### 已知限制
+
+- 渐进披露分派器（#909）、成对蓝图对象（#1165）本版只落地代码，未接入默认工具注册或入口。
+- 状态保留（#1136）只提供规划与一次原子清理，没有自动触发；是否定期运行另行决定。
+- `superagentStructuredConsent` 的旧路径只保留一个版本；之后是否去掉另行决定。
+- 本节所列行为多数只有单测与定向测试证据；#965 的现场验收（真实宿主 + HTTP + CLI，18 步）见 issue 评论，成员席位是桩，不含进程级重启。
+
+### 本版全部 PR（新到旧，共 77 个）
+
+- feat(superagent): #1125 S3 structured decision_cards binding and skill docs [#1182](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1182)
+- fix(superagent): stop() also aborts init runs started without a signal (outbound sender, review route) [#1183](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1183)
+- test(a2a): #1048 gap 2 — a pending row counts once with two same-team sessions (test only) [#1185](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1185)
+- fix(superagent): #1147 — a card keeps the assistant seat id it was raised under [#1187](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1187)
+- feat(superagent): #1164 slice 1 — meter store clones, writes and pass() time (no behaviour change) [#1184](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1184)
+- test: Windows fixture compatibility for six directed suites (#6676b2f0) [#1180](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1180)
+- test(superagent): #1173 follow-up — remote-member session not-team, audit at, comment back on toolRoleOf [#1178](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1178)
+- fix(superagent): stop() aborts the a2a-net init child so a disposed host cannot recreate team-cli [#1177](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1177)
+- test(cli): #1175 follow-up — pin that release withdraw never prints the wake text [#1179](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1179)
+- test(cli,ledger): #1171 follow-up — pin the forward block output and forward-count rollback; move forwardTotals above the S4 comment [#1176](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1176)
+- feat(superagent): #909 S3a self and read-only network actions on the progressive-disclosure dispatcher [#1162](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1162)
+- test(cli): #1159 follow-up — pin that release list never prints the wake text (M8, draft) [#1175](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1175)
+- feat(forward): #57 read-only probe — name the target team's host and the next hop in the forward error [#1160](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1160)
+- test(superagent): #1169 follow-up — pin outbox-only prune persistence and the end-notice grace window [#1174](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1174)
+- feat(superagent): #931 R1c the observer reads a teammate's recent turns through a2a_ticket_read kind context [#1173](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1173)
+- feat(ledger): #57 forward probe — lifetime forwarded-row counts and forwardDirect on the state face [#1171](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1171)
+- feat(faces): #282 S1 request-recovery face gives each refusal it issues one next step [#1172](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1172)
+- feat(superagent): #1125 S2 host stop-hand guard before tool calls & ready reports, cardNotices view, and decision search [#1170](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1170)
+- feat(cli): #951 S1b user session release arm, withdraw and list [#1159](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1159)
+- feat(net-doctor): #838 Slice 1 T3 — read a peer's live-network and target-host capability from its card [#1146](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1146)
+- perf(superagent): #1164 zero-clone pass() hot path and dirty-only store persistence [#1169](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1169)
+- feat(canvas): #282 S2 surface @fp8 owner-qualified canvas ids in whoami and failure diagnostics [#1166](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1166)
+- chore(cli): #282 retire deprecated 'report' alias in favor of 'tell-host' [#1167](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1167)
+- feat(superagent): a member's own recent scores ride on its next assignment card (dsh-prompt-templates#140, draft) [#1168](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1168)
+- test(superagent): #967 S1 — a rules proposal without a consent record is registered on apply and runs once confirmed [#1163](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1163)
+- feat(pair): #838 Slice 2a — the signed paired-blueprint object (sign, verify, this host's half); pure, wired to nothing [#1165](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1165)
+- feat(faces): #282 S1 session-log face gives every refusal a code and one next step [#1161](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1161)
+- fix(origin-claim): #64 prerequisite — refuse a host team that cannot be an HTTP header when signing, with a code [#1158](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1158)
+- feat(cli): #838 a2a-net doctor — the read-only network doctor on the command line [#1150](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1150)
+- fix(cli): #929 user answer lists the options when a question needs input [#1157](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1157)
+- test(superagent): observer-context — an answer of exactly CAP bytes is sent whole [#1155](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1155)
+- test(superagent): pin redeliver — an Input held while paused goes out once the team resumes [#1153](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1153)
+- test(mesh): #125 S7 prep — tests that relied on the observe default now say so [#1154](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1154)
+- feat(superagent): #967 S1 structured consent on by default, explicit false keeps the old gate [#1139](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1139)
+- test(mesh): #125 S7 prep — a receipt refused on the reconcile query is blocked, never reposted or requeried [#1145](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1145)
+- feat(superagent): #1147 decision-push — an assistant seat's card goes too, with the seat's stable id [#1148](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1148)
+- feat(faces): #282 S1 node-ops face gives every refusal one next step [#1149](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1149)
+- test(superagent): #931 R1b B4 — an answer of exactly CAP + 1 bytes is cut and marked truncated [#1152](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1152)
+- test(superagent): #1142 pin the claim-time flush and a held Input across a quiet turn end [#1151](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1151)
+- test(mesh): #125 S7 prep — a settlement-refused original receipt is blocked and never resent [#1143](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1143)
+- feat(superagent): #931 R1b observer context read core [#1135](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1135)
+- fix(scope): unify receipt outbox teamScope reads (#282 S4-T0) [#1141](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1141)
+- fix(superagent): #1142 one untaken Input card per ticket in a member's queue [#1144](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1144)
+- feat(superagent): #909 S2 ticket pilot on the progressive-disclosure dispatcher [#1137](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1137)
+- feat(superagent): #990 team state retention plan and prune [#1136](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1136)
+- test(mesh): #125 S7 prep — rows enforce left owed, after rolling back to observe [#1134](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1134)
+- feat(faces): #282 S1 consent face gives every refusal one next step [#1130](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1130)
+- chore: pin Node 24.22.1 in .node-version [#1140](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1140)
+- fix(net-doctor): #838 close #1133's known gaps — credential URLs, repeated spellings, 32-op limit [#1138](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1138)
+- feat(cli): #951 S1 — user session state and prompt --wake [#1131](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1131)
+- feat(net-doctor): #838 Slice 1 T1+T2 — suggested blueprint fragment from verified findings, wrong-host and doctor→fix regressions [#1133](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1133)
+- test(282): guard both halves of the refusal-code contract, not just the literal one [#1132](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1132)
+- feat(cli): surface idleSweep status and retry transient user watch reads (#924 S2) [#1124](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1124)
+- feat(superagent): #909 S1 blueprint pilot progressive-disclosure adapter & L3 21-op help [#1129](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1129)
+- feat(faces): #282 S1 superagent face gives every refusal one next step [#1119](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1119)
+- feat(superagent): #1088 Slice 2 — summary=1 compact tickets, user serve trimming & SDK team query [#1122](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1122)
+- test(superagent): #965 T08 Acceptance 3 — rework resume & non-wake invariants on parked tickets [#1128](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1128)
+- test(host-quiet): pin answered/acknowledged ledger exclusions on empty-inbox sessions (#1048 follow-up) [#1127](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1127)
+- feat(superagent): member read-only decision card status & holder stop-hand notices (#1125) [#1126](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1126)
+- feat(superagent): #903 P1 blueprint card on a real node — withdraw linkage, rule-revision and expiry wiring pinned [#1121](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1121)
+- feat(cli): #64 S1 — a2a user window: read-only fleet evidence pack [#1120](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1120)
+- test(superagent): #929 answer() refusals — no-question, ended ticket, over-long text [#1123](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1123)
+- feat(superagent): #903 P0 blueprint card — browser owner only, executed once [#1116](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1116)
+- feat(superagent): #852 option D-2 — tell the proposing session what the owner decided (a note, not consent) [#1118](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1118)
+- feat(client): #852 方案 D-1 — 同一会话的待确认项合组、逐项同意 [#1115](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1115)
+- docs(design): #961 S2a proposal — comparison window, sample counts, acceptable differences [#1117](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1117)
+- feat(wire): add an actionable next step to peer wire-face refusals (Refs #282) [#1104](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1104)
+- feat(superagent): #852 B0 — read-only preview of a standing authorization for a builder blueprint [#1109](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1109)
+- feat(superagent): #961 S2 — ticket cards keep role and rule lines unless the resident section can be rendered [#1107](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1107)
+- feat(cli): #903 user builder plan — read-only roll-up of one plan across nodes [#1113](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1113)
+- test(838): guard against destructuring or capturing the hot network keys from config [#1110](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1110)
+- docs(design): #64 OriginClaim unbound-window close — evidence pack and flip procedure [#1114](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1114)
+- feat(net-doctor): #952 stage 0 — read-only pre-migration inventory of hand-written peer links [#1106](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1106)
+- test(952): outbound cards when the team names no approvers (P2) [#1112](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1112)
+- feat(transcript): project turn, origin and tool-error provenance (#931 R1a) [#1111](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1111)
+- feat(sdk): #903 S1 — scoped builder read and request methods (builder.read / builder.request) [#1105](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1105)
+- feat(superagent): #838 slice 1 — single-audience ops, blueprint targetHost, honest hot-load wording [#1103](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1103)
+
 ## 0.8.8（发版候选，尚未发布）
 
 - 状态：2026-12-06 切出候选。截点取起草时 `next/0.8` 的最新头 `924009482662bf9f1d28a49542cf9acacd40149d`（2026-12-05T23:41:35Z，#1098 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。发布前在发版 PR 的合成树上完整跑一次 `pnpm verify`，原生退出码与汇总见发版 PR；通过后按[发布闸门](release-gate.md)由 .156 单机打包并发布，npm 读回后把本节改为「已发布」。
 - 相对已发布的 `v0.8.7`（`e7c8a85ee9e83f9248cecbed79d50d60fde8e085`）之后合入 `next/0.8` 的 60 个 PR（按祖先关系逐个核对；另有 #1046 把已发布的 0.8.7 `master` 同步回 `next/0.8`，不带来新内容）：#1098、#1095、#1097、#1092、#1089、#1090、#1066、#1087、#1086、#1085、#1084、#1083、#1067、#1043、#1062、#804、#1082、#1081、#1078、#1077、#1068、#1074、#1080、#1050、#1079、#1076、#1075、#1073、#1004、#1072、#1070、#1071、#1069、#1054、#1065、#1064、#1040、#1059、#1058、#1057、#1063、#1053、#1056、#1061、#1055、#1052、#1060、#1047、#1045、#1037、#1036、#1041、#1002、#1039、#1042、#1016、#1018、#1027、#991、#1034。下列条目取 PR 标题原文。
 
 ### 能力与行为变化
-
-- **结构化同意默认开（#967 S1）**：`superagentStructuredConsent` 默认值由 `false` 改为 `true`。未写该项的宿主升级后，`superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口只认浏览器属主在 `/__dsh_a2a/superagent/consent` 上的点击，普通对话回复不再放行；升级前已在等待的提案，在提出会话再次调用执行（会被拒为 `not-confirmed`）后出现在确认面上，属主确认后即可执行。确认记录落盘在 `<dsh-home>/a2a/superagent/consent.json`，重启后仍在；重启时正在执行的记录恢复为“结果不明”，不会重放。**没有浏览器属主入口的宿主**（例如只经 CLI/委托操作）须在配置里显式写 `superagentStructuredConsent: false` 回退到旧的时间戳闸门；旧路径保留一个版本，之后再定是否去掉。
 
 0.8.8 收进 12-03 晚至 12-05 合入的团队编排、属主确认、用户 CLI、审计留存与诊断改动。其中市场 ygl 试接（#1016）、常驻团队角色提示段（#1041）与结构化确认闸门（#1043）均为显式开启；个人助理预设（#1036）不进团队派单流。
 
