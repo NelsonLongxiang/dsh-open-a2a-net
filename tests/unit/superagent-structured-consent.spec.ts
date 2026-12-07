@@ -375,6 +375,36 @@ describe('All four apply/file entrypoints under structuredConsent OFF vs ON (#96
     expect(host.settings.profiles.m1?.role).toBe('QA v2')
   })
 
+  it.each(['dispatch', 'member:m1'] as const)('#1139 review: a %s proposal whose consent record was never made (gate off, or record lost) is registered on apply, listed for the owner, and runs once confirmed', scope => {
+    const by = scope === 'dispatch' ? 'r1' : 'm1'
+    const kind = scope === 'dispatch' ? 'router-rules' : 'member-rules'
+    const make = (structuredConsent: boolean, gate?: StructuredConsentGate) => {
+      const host = new SuperagentHost({
+        canvasTeam: (name: string) => (name === 'ops' ? { local: ['r1', 'm1'], remote: [] } : undefined),
+        home: dir, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+        now: () => '2026-12-04T00:00:00.000Z', structuredConsent, ...(gate !== undefined ? { consentGate: gate } : {}),
+      } as never)
+      return host
+    }
+    // Proposed under the old gate: no consent record exists anywhere.
+    const before = make(false)
+    expect(before.saveSettings({ canvas: 'ops', router: 'r1', rules: [], dispatch: 'old' }, () => true)).toMatchObject({ ok: true })
+    const proposal = scope === 'dispatch'
+      ? before.proposeRules('dispatch', by, 'new dispatch', 'test')
+      : before.proposeRules('member:m1', by, { role: 'QA', rules: [{ name: 'check', text: 'verify' }] }, 'update member')
+    expect(proposal.ok).toBe(true)
+    // Restart with the structured gate on and an empty record store.
+    const gate = new StructuredConsentGate()
+    const after = make(true, gate)
+    expect(gate.list().filter(r => r.proposalId === String(proposal.proposal_id))).toEqual([])
+    expect(after.applyRules(scope, by, { id: 'msg', atMs: Date.parse('2026-12-04T00:05:00.000Z'), text: 'go' })).toMatchObject({ ok: false, code: 'not-confirmed' })
+    const record = gate.list().find(r => r.proposalId === String(proposal.proposal_id))
+    expect(record, JSON.stringify(gate.list())).toMatchObject({ kind, status: 'pending' })
+    gate.decide({ kind, proposalId: record!.proposalId, contentHash: record!.contentHash, decision: 'approve', actor: { kind: 'owner-ui', by: 'owner' } })
+    expect(after.applyRules(scope, by, undefined)).toMatchObject({ ok: true, scope })
+    expect(after.applyRules(scope, by, undefined)).toMatchObject({ ok: false })
+  })
+
   it('atomically claims issue consent before async transport: enforces single execution under concurrency and never auto-rearms on cancellation or indeterminate failure', async () => {
     // 1) Concurrent calls against a deferred synthetic transport execute gh EXACTLY ONCE.
     const gate = new StructuredConsentGate()
