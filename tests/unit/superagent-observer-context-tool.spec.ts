@@ -13,7 +13,7 @@ import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { OWNER_INPUT_REDACTED } from '../../src/superagent/host/observer-context.ts'
 import type { TranscriptTurn } from '../../src/session-transcript.ts'
 
-const r = 'session-router', m = 'session-member', o = 'session-observer', x = 'session-elsewhere'
+const r = 'session-router', m = 'session-member', o = 'session-observer', x = 'session-elsewhere', y = 'session-remote'
 const turn = (n: number, kind: string, text: string, reply: string, calls: TranscriptTurn['toolCalls'] = []): TranscriptTurn => ({
   turn: n, lines: [{ role: 'user', text, origin: { kind }, time: n * 10 }, { role: 'assistant', text: reply, origin: { kind: 'model' }, time: n * 10 + 1 }], toolCalls: calls,
 })
@@ -21,10 +21,11 @@ const LOG: TranscriptTurn[] = [
   turn(1, 'owner-typed', 'private owner words', 'ok'),
   turn(2, 'a2a-direct', 'do ticket 12', 'on it', [{ id: 'c1', name: 'bash', ok: false, error: { code: 'exit-1', message: 'tests failed' } } as never]),
 ]
-function fixture(sessionTurns?: (id: string) => readonly TranscriptTurn[] | undefined) {
+/** `withRemote`: a canvas slot whose ref is `y` (a remote member that shares its id with a local session of this host). */
+function fixture(sessionTurns?: (id: string) => readonly TranscriptTurn[] | undefined, withRemote = false) {
   const home = mkdtempSync(join(tmpdir(), 'observer-context-tool-'))
   const asked: string[] = []
-  const h = new SuperagentHost({ home, canvasTeam: () => ({ local: [r, m, o], remote: [] }), logger: { info() {}, warn() {} },
+  const h = new SuperagentHost({ home, canvasTeam: () => ({ local: withRemote ? [r, m, o, y] : [r, m, o], remote: withRemote ? [{ ref: y, key: 'remote-key', url: 'https://member-host.example' }] : [] }), logger: { info() {}, warn() {} },
     deliverToSession: () => true, interval: () => () => {},
     presetOf: (id: string) => id === r ? 'superagent-router' : id === o ? 'superagent-observer' : 'superagent-member',
     ...(sessionTurns !== undefined ? { sessionTurns: (id: string) => { asked.push(id); return sessionTurns(id) } } : {}),
@@ -60,7 +61,7 @@ describe('#931 R1c a2a_ticket_read kind context', () => {
     })
     const rows = f.audits()
     expect(rows).toHaveLength(2)
-    expect(rows[0]).toMatchObject({ kind: 'observer.context.read', actor: o, target: m, view: 'turns', turns: 2 })
+    expect(rows[0]).toMatchObject({ kind: 'observer.context.read', actor: o, target: m, view: 'turns', turns: 2, at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/) })
     expect(typeof rows[0]!['bytes']).toBe('number')
     expect(readFileSync(f.auditPath, 'utf8')).not.toMatch(/do ticket 12|private owner words/)
     await f.h.stop()
@@ -80,6 +81,19 @@ describe('#931 R1c a2a_ticket_read kind context', () => {
     for (const s of [o, x, undefined]) expect(f.h.observerContext(o, { session_id: s }), String(s)).toMatchObject({ ok: false, code: 'not-team' })
     expect(f.asked).toEqual([])
     expect(f.audits()).toEqual([])
+    await f.h.stop()
+  })
+  it('a session id that is a remote member of the team is not-team: the local log of the same id is never read, nothing is audited', async () => {
+    const f = fixture(() => LOG, true)
+    // control: y holds a local seat here too, so only the remote-member check separates it from a readable member
+    expect(f.h.toolRoleOf(y)).toBe('member')
+    expect(f.h.observerContext(o, { session_id: y })).toMatchObject({ ok: false, code: 'not-team' })
+    expect(f.h.observerContext(o, { session_id: y, view: 'errors' })).toMatchObject({ ok: false, code: 'not-team' })
+    expect(f.asked).toEqual([])
+    expect(f.audits()).toEqual([])
+    // the same team still serves its local member
+    expect(f.h.observerContext(o, { session_id: m })).toMatchObject({ ok: true, session: m })
+    expect(f.asked).toEqual([m])
     await f.h.stop()
   })
   it('a host without a log reader, or a reader that throws, answers no-log', async () => {
