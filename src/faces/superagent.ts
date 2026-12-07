@@ -85,6 +85,188 @@ export interface SuperagentFaceDeps {
 }
 
 /**
+ * #282 S1: map a superagent-face refusal code to one concrete next step the caller can take.
+ * Every refusal carries exactly one `next`; none leaks tokens, delegate credentials or internal paths.
+ */
+export function superagentFaceRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'read the route docs for /__dsh_a2a/superagent* and resend with the method it names (GET to read, POST to write)'
+    // The two host-to-host faces (/a2a/superagent-member, /a2a/superagent-team) are not under that path and take one
+    // thing each, so they name what they take. Their refusals carry these codes outright; deriving them from the
+    // error text read them as a fault of this host (#282 review round 3).
+    case 'peer-method':
+      return 'POST a JSON body to this host-to-host face; it takes no other method'
+    case 'peer-body':
+      return 'send the body as one JSON object and resend'
+    case 'peer-too-large':
+      return 'send a body of at most 64 KiB; these host-to-host faces take no more'
+    case 'action':
+      return 'send one of the documented action values in the JSON body and retry'
+    case 'owner-proof':
+      return 'open this host in the DSH browser as its logged-in owner and resend the request from that page'
+    case 'owner-auth-unavailable':
+      return 'wait for the DSH browser owner auth service to come back, then retry the same request'
+    case 'owner-delegate':
+      return 'pass a valid, not-yet-revoked owner-delegate credential in the delegate header (issue one via POST /__dsh_a2a/owner-delegates) and retry'
+    case 'owner-delegate-scope':
+      return 'have the owner issue a delegate whose scope covers this action, then retry with it'
+    case 'on-behalf-of':
+      return 'send the on-behalf-of header with a valid id and name, or drop it, then retry'
+    case 'name':
+      return 'pass name as a non-empty string of at most 80 characters and retry'
+    case 'scope':
+      return 'pass scope as one of the documented owner-delegate scopes and retry'
+    case 'limit':
+      return `pass limit as an integer between 1 and ${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)} and retry`
+    case 'team':
+      return 'run GET /__dsh_a2a/superagent/teams to list the teams on this instance and retry with an existing teamId'
+    case 'query':
+      return `fix the state query parameters to the listed sections (${STATE_SECTIONS.join(', ')}) and retry`
+    case 'body':
+      return 'send a JSON object body with the documented fields and retry'
+    case 'score':
+      return 'send an integer score from 1 to 5, with reason and feedback each at most 2000 characters, and retry'
+    case 'card':
+      return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
+    // #282 review round 3: codes the decision route passes through from the host, each with one clear next step.
+    case 'no-card':
+      // Not the `card` next step: this question is not a card with options at all, so there is no card id to retry with.
+      return 'that question takes a text answer, not an option: resend with text only'
+    case 'needs-choice':
+      return 'choose one of the card options by name and resend; a decision of this level cannot be approved with one click'
+    case 'needs-input':
+      return 'the option you chose needs something filled in (text or a file): choose it on the decision page, fill it in and send'
+    // #282 review round 4: the non-5xx 200 refusals that matched no prefix above.
+    case 'input':
+      return 'read the error in this reply: it names the input or precondition that was refused; correct it and resend'
+    case 'already-decided':
+      return 'that card was already decided: read the waiting decision cards via GET /__dsh_a2a/superagent/decisions for what is still open'
+    // #282 review round 4: the id named nothing live (a revoked delegate, a pairing no longer pending).
+    case 'not-found':
+      return 'nothing live matches the id in this request: re-read the list it came from (GET /__dsh_a2a/owner-delegates) and retry with a current one'
+    // #282 review round 4: peer-channel and remote-operation refusals carry code 'op' and no error text.
+    case 'op':
+      return 'this peer operation was refused for the reason this reply carries; re-read the channel or operation state before sending it again'
+    case 'not-owner':
+      return 'only the owner can do this, on their own decision page; a delegate or observer session cannot'
+    case 'choice':
+      return 'send the option id the card offers (attachments only on non-peer-channel cards) and retry'
+    case 'stale':
+      return 're-read the decision card (its question generation changed) and stage against the new one'
+    case 'ticket-mismatch':
+      return 'use the card id that belongs to that ticket (re-read the decisions) and retry'
+    case 'too-large':
+      return `shrink the file to at most ${String(BLOB_FILE_MAX)} bytes and upload again`
+    case 'file':
+      return 'read the card again for the current file sha256 reference; the channel keeps files for 24 hours'
+    case 'outbound-input':
+      return 'send only the original card id and its displayed task id (no replaced target, text or sender) and retry'
+    case 'narrow-recovery-input':
+      return 'for prepare send card_id, task_id, receiver (home, key, session), reconciliation and checked_original_chain true; for reconcile or send send card_id, task_id and permit'
+    case 'narrow-recovery-receiver':
+    case 'narrow-recovery-unavailable':
+    case 'outbound-unavailable':
+      return 'retry the same action once the outbound channel of this host recovers; re-read the card first if it moved'
+    case 'unavailable':
+      return 'retry the same request once this host finishes the pending write'
+    case 'diagnostics-unavailable':
+      return 'retry GET /__dsh_a2a/superagent/diagnostics once the sessions service is back'
+    case 'internal-error':
+      return 'retry the same request once; if it keeps failing inspect the logs of this host for the superagent face error'
+    // Codes this face already emits in its own source (#282 review, round 1).
+    case 'handle':
+      return 'pass handle as a root team identity of the form <name>/<16 hex> and retry'
+    case 'arguments':
+      return 'send a JSON object body with the documented fields (not null, not an array) and retry'
+    case 'catalog':
+      return 'retry the model catalog read once the model service answers; if it keeps failing check that a model provider is configured on this host'
+    case 'no-service':
+      return 'configure a model provider on this host (the model catalog service is not available) and retry'
+    case 'not-allowed':
+      return 'submit the change through the owner-local route only (source \'owner-local\' or omitted); other sources are refused here'
+    case 'not-granted':
+      return 'read the waiting decision card again and decide a card that is still live (this one was already decided or is no longer granted)'
+    case 'not-joined':
+      return 'join this session to the A2A network first (the a2a_whoami tool shows the join state), then retry the request'
+    case 'not-listed':
+      return 'run a2a_teams to list the teams reachable from this host and retry with one of their addresses'
+    case 'not-member':
+      return 'use a signer that is a member of the team this request is for, then retry'
+    case 'not-signer':
+      return 'sign the request with the key that speaks for the named member, then retry'
+    case 'not-team':
+      return 'run GET /__dsh_a2a/superagent/teams to list this instance\'s teams and retry naming an existing one'
+    case 'text':
+      return 'send text as a non-empty string of at most 20000 characters and retry'
+    case 'untrusted-origin':
+      return 'send a signed, body-bound OriginClaim with the request (the host refuses an unbound or untrusted origin) and retry'
+    default:
+      // Codes the services hand back through this face (staffing, scheduling, recovery) are not enumerated
+      // one by one. Their `error` names the refused input, so the honest next step is to read it and resend.
+      return 'read the error in this reply: it names the input or precondition that was refused; correct it and resend'
+  }
+}
+
+/**
+ * Derive the refusal code of a bare `{ ok: false, error }` payload.
+ *
+ * The face reports many caller-side problems with a 200 status (canvas id shape, an unknown action, a missing handle, a
+ * captured exception), so the error text is consulted first and independently of the status: a 200 refusal that says
+ * `action must be …` is an input problem, not a server fault, and telling the caller to retry and read the host log
+ * would send them into the same refusal again.
+ */
+function superagentRefusalCode(status: number, payload: Record<string, unknown>): string {
+  if (typeof payload.code === 'string' && payload.code !== '') return payload.code
+  const error = typeof payload.error === 'string' ? payload.error : ''
+  // Caller-side input errors, whatever the status the face chose to send them under.
+  // #282 review round 3: the three input refusals of the two host-to-host faces. Left underived they read as a fault of this host.
+  if (error === 'POST required') return 'peer-method'
+  if (error === 'not JSON') return 'peer-body'
+  if (error === 'payload too large') return 'peer-too-large'
+  if (error.startsWith('action ')) return 'action'
+  if (error.startsWith('limit ')) return 'limit'
+  if (error.startsWith('name ')) return 'name'
+  if (error.startsWith('scope ')) return 'scope'
+  if (error.startsWith('text ')) return 'text'
+  if (error.startsWith('handle ')) return 'handle'
+  if (error.startsWith('team must be a canvas id')) return 'body'
+  if (error.startsWith('that canvas is this host')) return 'body'
+  if (error.startsWith('the team is bound to no canvas')) return 'team'
+  if (error.startsWith('the team host must be a linked peer')) return 'team'
+  if (error.startsWith('no linked peer')) return 'team'
+  if (error.includes('must be a linked peer')) return 'team'
+  if (payload.sections !== undefined) return 'query'
+  // Status-based fallbacks for the shapes that carry no useful text.
+  if (status === 405) return 'method'
+  if (status === 410) return 'file'
+  if (status === 413) return 'too-large'
+  if (status === 404) return error === 'no such file on a card' ? 'file' : 'team'
+  if (status === 400) return 'body'
+  if (status === 503) return 'unavailable'
+  if (status >= 500) return 'internal-error'
+  // A 200 refusal whose text matched nothing above is NOT taken for a fault of this host (#282 review round 4).
+  // This face passes through many service-layer refusals — a settings field that will not parse, a team missing its
+  // canvas or router, a seat that does not exist, a delegate id already revoked — and those are the caller's own
+  // input or a "not found", not a crash. Telling them to retry and read this host's logs sends them the wrong way,
+  // and for the bare { ok: false } refusals there is not even an error to read. The catch arms of this face, which
+  // really are captured exceptions, now say code: 'internal-error' themselves.
+  return 'input'
+}
+
+/**
+ * #282 S1: give one superagent-face refusal its `code` and its single `next`. Successful payloads pass through
+ * untouched, so this is safe to wrap around every `send` of the face.
+ */
+export function superagentRefusal(status: number, value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
+  const payload = value as Record<string, unknown>
+  const isRefusal = payload.ok === false || (status >= 400 && typeof payload.code === 'string')
+  if (!isRefusal) return value
+  const code = superagentRefusalCode(status, payload)
+  return { ...payload, ok: false, code, next: superagentFaceRefusalNext(code) }
+}
+/**
  * Register every superagent face on the settled web server.
  * @param webServer - the host's web server.
  * @param d - what the faces need from the host.
@@ -103,6 +285,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     path: '/__dsh_a2a/superagent/diagnostics',
     handler: controlRoute((req, res) => {
       const send = (status: number, value: unknown): void => {
+        value = superagentRefusal(status, value);
         res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify(value))
       }
@@ -128,7 +311,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           const params = new URL(req.url ?? '/', 'http://x').searchParams
@@ -223,7 +406,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 cardCache.set(found.url, { at: Date.now(), card: found.card })
                 if (peerAdmissionLinkState(found.url).link !== 'linked') { send(200, { ok: false, error: 'the team host must be a linked peer' }); return }
                 send(200, sa.serveTeam({ url: new URL(found.url).origin, key: found.card.publicKey!, canvas: team }, members, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))
-              })().catch(error => send(200, { ok: false, error: String(error) }))
+              })().catch(error => send(200, { ok: false, code: 'internal-error', error: String(error) }))
             } else if (fields.action === 'reevaluate') {
               // Design superagent-reevaluate-note D1: the owner asks for a fresh judgement of a stored message.
               send(200, sa.reevaluate(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
@@ -239,10 +422,12 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               else if (canvas === undefined) send(200, { ok: false, error: 'the team is bound to no canvas: bind it before admitting a root' })
               else void (async () => {
                 const link = d.linkRequester === undefined ? { ok: true as const } : await d.linkRequester(canvas, handle, fields.home)
-                if (!link.ok) { send(200, { ok: false, error: link.error }); return }
+                // #282 review round 2 (suggested): link.error is an injected runtime value, so its text carries no
+                // static guarantee for the derivation — name the code instead of deriving it.
+                if (!link.ok) { send(200, { ok: false, code: 'team', error: link.error }); return }
                 sa.admitRequester(handle)
                 send(200, { ok: sa.admittedRoots().includes(handle), admits: sa.admittedRoots(), ...(link.home !== undefined ? { home: link.home } : {}) })
-              })().catch(error => send(200, { ok: false, error: String(error) }))
+              })().catch(error => send(200, { ok: false, code: 'internal-error', error: String(error) }))
             } else if (fields.action === 'move-seat') {
               // Named dispatch N2: the owner moves a seat (its stable id) to the session that replaced its member.
               const moved = sa.named.moveSeat(typeof fields.from === 'string' ? fields.from : '', typeof fields.to === 'string' ? fields.to : '')
@@ -343,7 +528,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               sa.pass()
               send(200, { ok: true, ticket })
             } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
-          } catch (error) { send(200, { ok: false, error: error instanceof Error ? error.message : String(error) }) }
+          } catch (error) { send(200, { ok: false, code: 'internal-error', error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
     }), 'a2a: superagent control route')
@@ -354,17 +539,19 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         kind: 'exact',
         path,
         handler: (req: IncomingMessage, res: ServerResponse) => {
-          const send = (value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
-          if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
+          // #282 S1: the host-to-host faces take the same refusal shape — a refusal gets its code and next step, and
+          // Content-Length is computed from what is actually sent.
+          const send = (value: unknown): void => { const payload = JSON.stringify(superagentRefusal(200, value)); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+          if (req.method !== 'POST') { send({ ok: false, code: 'peer-method', error: 'POST required' }); return }
           const chunks: Buffer[] = []
           let size = 0
           req.on('data', (chunk: Buffer) => { size += chunk.length; if (size <= 64 * 1024) chunks.push(chunk) })
           req.on('end', () => {
             void (async () => {
-              if (size > 64 * 1024) { send({ ok: false, error: 'payload too large' }); return }
+              if (size > 64 * 1024) { send({ ok: false, code: 'peer-too-large', error: 'payload too large' }); return }
               const rawBody = Buffer.concat(chunks)
               let body: Record<string, unknown>
-              try { body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown> } catch { send({ ok: false, error: 'not JSON' }); return }
+              try { body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown> } catch { send({ ok: false, code: 'peer-body', error: 'not JSON' }); return }
               // Pi platform P4: the team face also takes a CLI claim (a Pi seat deposited here); the member face does not.
               const claim = await verifyOriginClaim(req, { rawBody, ...(acceptCli ? { cli: true } : {}) })
               if (!claim.ok || !claim.bound || claim.bodyBound !== true || typeof claim.card.publicKey !== 'string') {
@@ -379,7 +566,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               // A signer that is not the pinned key (an impostor sharing a handle) is refused by identity; a malformed body is not counted.
               if (out.ok !== true && ['not-signer', 'not-team', 'not-member'].includes(String(out.code))) superagentHost.noteRefusal(`superagent-${String(out.code)}`, { caller: claim.caller, target: path })
               send(out)
-            })().catch(error => send({ ok: false, error: String(error) }))
+            })().catch(error => send({ ok: false, code: 'internal-error', error: String(error) }))
           })
         },
       }), label)
@@ -428,7 +615,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     ctx.effect(() => webServer.register({
       kind: 'exact', path: '/__dsh_a2a/superagent/deliverables',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
           if ((req.headers[OWNER_DELEGATE_HEADER] !== undefined || needsTeamDelegateProof(req)) && !requireBrowserOwner(req, send)) return
           const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('teamId') ?? ''
@@ -461,7 +648,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent/decisions',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         // Each card names its team's canvas address: the right bar stages the owner's files to it (C8).
         if (req.method === 'GET') {
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
@@ -527,6 +714,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact', path: '/__dsh_a2a/superagent/peer-channels',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => {
+          value = superagentRefusal(status, value);
           res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value))
         }
         if (!requireBrowserOwner(req, send, false)) return
@@ -543,7 +731,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent/decisions/file',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         const fail = (status: number, error: string): void => { send(status, { ok: false, error }) }
         const query = new URL(req.url ?? '/', 'http://local').searchParams
         if (req.method === 'POST') {
@@ -638,7 +826,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent/models',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         // In-process modelCatalog (review of #566): the HTTP face answers 401 without a browser cookie.
         const controller = (ctx as unknown as { get?(name: string): { modelCatalog?(request: unknown): Promise<unknown> } | undefined }).get?.('sessionController')
         if (controller?.modelCatalog === undefined) { send(200, { ok: false, code: 'no-service' }); return }
@@ -654,7 +842,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         kind: 'exact',
         path: '/__dsh_a2a/superagent/staffing',
         handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-          const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+          const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
           if (req.method === 'GET') { send(200, { entries: staffing.list() }); return }
           readJsonBody(req, res, (body) => {
             const fields = body as { action?: unknown; change?: unknown; id?: unknown; agree?: unknown }
@@ -678,7 +866,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent/members',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method !== 'GET') { send(405, { ok: false, error: 'method not allowed' }); return }
         if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
         const params = new URL(req.url ?? '/', 'http://x').searchParams
@@ -691,7 +879,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       kind: 'exact',
       path: '/__dsh_a2a/superagent/teams',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           // ?session=<id>: also the requests that session's team tab sent to other instances, with their receipts.
@@ -714,7 +902,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               // Its receipts come back to the tab, not into the session (owner ruling 2026-11-13).
               if (out.ok !== false && typeof out.task_id === 'string') sidebarSends?.register({ taskId: out.task_id, session: String(agent.id), sender, address, text })
               send(200, { ...out, sender })
-            }, (error: unknown) => { send(200, { ok: false, error: String(error) }) })
+            }, (error: unknown) => { send(200, { ok: false, code: 'internal-error', error: String(error) }) })
             return
           }
           send(200, superagentTeams.add({ canvas: fields.canvas, router: fields.router }, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))
@@ -753,7 +941,7 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
         if (req.method === 'GET') {
           const params = new URL(req.url ?? '/', 'http://local').searchParams
           const wantAudit = params.get('audit') === '1' || params.get('audit') === 'true' || params.has('delegate')
@@ -795,14 +983,19 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
           }
           if (fields.action === 'revoke') {
             const id = typeof fields.id === 'string' ? fields.id : ''
-            send(200, { ok: revokeOwnerDelegate(delegatesPath, id, { read, write, now: () => new Date() }) })
+            const revoked = revokeOwnerDelegate(delegatesPath, id, { read, write, now: () => new Date() })
+            send(200, revoked ? { ok: true } : { ok: false, code: 'not-found', error: 'there is no live delegate with that id' })
             return
           }
           // #933: only the browser owner allows or refuses a terminal pairing (a delegate never mints a delegate).
           if (fields.action === 'pair-approve' || fields.action === 'pair-deny') {
             sweepPairings()
             const id = typeof fields.id === 'string' ? fields.id : ''
-            if (fields.action === 'pair-deny') { send(200, pairings.deny(id)); return }
+            if (fields.action === 'pair-deny') {
+              const denied = pairings.deny(id)
+              send(200, denied.ok ? denied : { ok: false, code: 'not-found', error: 'there is no pending pairing with that id' })
+              return
+            }
             const approved = pairings.approve(id)
             send(approved.ok ? 200 : 404, approved)
             return
@@ -818,7 +1011,7 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates/pair',
       handler: (req: IncomingMessage, res: ServerResponse) => {
-        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store' }); res.end(payload) }
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'Cache-Control': 'no-store' }); res.end(payload) }
         if (req.method !== 'POST') { send(405, { ok: false, error: 'POST start or poll' }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { action?: unknown; name?: unknown; days?: unknown; id?: unknown; secret?: unknown; scope?: unknown }
