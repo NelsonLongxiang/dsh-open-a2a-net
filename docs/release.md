@@ -8,14 +8,14 @@
 ## 0.8.9（发版候选，尚未发布）
 
 - 状态：2026-12-07 起草。截点取起草时 `next/0.8` 的最新头 `31a2024dbfef95600b026626091a59adb683f80b`（2026-12-07T20:30:04+01:00，#1185 的合并提交）；发版 PR 以分支名 `next/0.8` 为基线，起草期间基线若再前进，差异记在发版 PR，截点不变。本节只记变更说明；`package.json` 版本号、发布前合成树上的完整 `pnpm verify` 与发布清单随发版 PR 办理，通过后按[发布闸门](release-gate.md)发布，npm 读回后把本节改为「已发布」。
-- 相对 `v0.8.8`（标签指向 `4b4a203ccd0c61faa642bf2340df2e10a98a9bb8`，即 #1108 的 0.8.8 回并提交）之后合入 `next/0.8` 的 75 个 PR：用 `git log --first-parent --merges v0.8.8..31a2024d` 逐个核对，没有直接提交；完整列表见本节末尾。
-- **未收进本节**：#1191（#1169 合并后的两处缺口）起草时仍是 Draft，合入后在「修复」补一行；#1183（stop() 中止所有无信号的 `init` 运行）起草时同样未合入。
+- 相对 `v0.8.8`（标签指向 `4b4a203ccd0c61faa642bf2340df2e10a98a9bb8`，即 #1108 的 0.8.8 回并提交）之后合入 `next/0.8` 的 75 个 PR（截点 `31a2024d`）：用 `git log --first-parent --merges v0.8.8..31a2024d` 逐个核对，没有直接提交；起草之后又合入 2 个并已补入：#1183（`2715ac3a`，2026-12-07T20:44+01:00）与 #1182（`5d008ddf`，2026-12-07T21:00+01:00），共 77 个，完整列表见本节末尾。#1185、#1187 在截点之内，本来就在 75 个里。
+- **未收进本节**：#1191（#1169 合并后的两处缺口）仍是 Draft，合入后在「修复」补一行（已留占位）。
 
 ### 升级注意
 
 - **结构化同意默认开（#967 S1，#1139）**：`superagentStructuredConsent` 默认值由 `false` 改为 `true`，配置接线由 `=== true` 改为 `!== false`。未写该项的宿主升级后，`superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口只认浏览器属主在 `/__dsh_a2a/superagent/consent` 上的点击，普通对话回复不再放行；升级前已在等待的提案，在提出会话再次调用执行（会被拒为 `not-confirmed`）后出现在确认面上，属主确认后即可执行。确认记录落盘在 `<dsh-home>/a2a/superagent/consent.json`，重启后仍在；重启时正在执行的记录恢复为“结果不明”，不会重放。**没有浏览器属主入口的宿主**（例如只经 CLI/委托操作）须在配置里显式写 `superagentStructuredConsent: false` 回退到旧的时间戳闸门；旧路径保留一个版本，之后再定。**更正**：这一条原先写在 0.8.8 一节里，但 `v0.8.8` 标签上该默认值仍是 `false`（#1139 在标签之后才合入），所以它属于本版，已从 0.8.8 一节移到这里。
 - **CLI `report` 别名退役（#282，#1167）**：`a2a-net report` 不再执行，改回提示「retired command "report": use "a2a tell-host <message…>"」；`tell-host` 的线格式和行为不变。依赖旧别名的脚本需改用 `tell-host`。
-- **成员停手注闸（#1125，#1126、#1170）**：成员持有的开放工单上若有尚未确认、仍可读的宿主 `[决策卡停手注]`，宿主在其工具调用前拒绝非豁免的执行/写入类工具（成员与它的子代理都一样），并附原文提示；`a2a_ticket_read`、`a2a_ticket_report`、`a2a_ticket_ack`、`a2a_ticket_handback`、`a2a_whoami` 仍可调用。成员用 `a2a_ticket_read`（`kind: 'card'`，带 `card_id`）读到对应卡后才算确认。
+- **成员停手注闸（#1125，#1126、#1170）**：成员持有的开放工单上若有尚未确认、仍可读的宿主 `[决策卡停手注]`，宿主在其工具调用前拒绝非豁免的执行/写入类工具（成员与它的子代理都一样），并附原文提示；`a2a_ticket_read`、`a2a_ticket_report`、`a2a_ticket_ack`、`a2a_ticket_handback`、`a2a_whoami` 仍可调用。成员用 `a2a_ticket_read`（`kind: 'card'`，带 `card_id`）读到对应卡后才算确认；也可以改用 `a2a_ticket_report` 报 `dropped`、`blocked` 或 `failed`（该工具在豁免清单内；报 `ready` 仍会被拒，错误码 `card-notice-unread`）。
 - **派单卡多一段「近期评分」（#1168）**：成员下一张派单卡会附它自己最近 3 件已评分交付的分数、评分人类别、返工次数和理由（理由截到 120 字，整段不超过 600 字，不显示队分与权重），末尾逐字附属主定的评分口径。内容中英混排，会进成员的提示词。
 - **origin-claim 对非 ASCII 的宿主队名在签名处就拒绝（#64，#1158）**：此前 `X-A2A-Caller` 放进请求头时 `fetch` 抛 `TypeError`，请求发不出去且看不出原因；现在签名时带码拒绝（`ORIGIN_CLAIM_CALLER_NOT_ASCII`）。**没有放宽**形状正则，也没有改线上编码；中文队名的支持另开设计票。
 - **开发环境钉 Node 24.22.1（#1140）**：仓库新增 `.node-version`，并更新了仓库布局检查，没有改运行时代码，只影响本仓开发与 CI。
@@ -29,7 +29,7 @@
 - **构建与属主确认（#903、#852）**：#1105 SDK 的 `builder.read` / `builder.request`；#1113 `a2a-net user builder plan <planId>`，只读汇总一份计划在各节点的蓝图；#1116 P0 编制卡（只有浏览器属主能批、批准后只执行一次），#1121 钉住真实节点上的撤回联动、规则修订与过期接线；#1109 为 builder 蓝图的常设授权做只读预览；#1115 同一提案会话的待确认项合成一组、逐项同意；#1118 属主决定后向提案会话追加一条宿主标记的提示（只是通知，不是同意）。
 - **用户 CLI（#951、#929、#924、#64）**：#1131 `user session state` 与 `user session prompt --wake`；#1159 `user session release arm / withdraw / list`；#1157 `user answer` 在问题需要填写选项时把选项列出来；#1124 `user watch` 显示 `idleSweep` 状态（`NOTE idle-sweep-off/on`）并重试瞬时读失败；#1120 只读的 `a2a user window`，对每个节点各发一次 GET 并按设计页判据给出整舰队的 originClaim 关窗判定，不改任何默认值。
 - **观察者读队友近况（#931）**：#1111 转录读面的受限投影（轮次号、消息来源、工具错误，失败即拒）；#1135 观察者上下文读核心；#1173 把它接到 `a2a_ticket_read` 的 `kind: 'context'`，只有本宿主的观察者能读本宿主 router 或成员的近期轮次。
-- **决策卡状态与推送（#1125、#1147）**：#1126 成员只读的决策卡状态（`kind: 'card'`），卡新增 `supersededBy`、`supersedes`、`relatedTicketId`；#1170 决策卡搜索与 `cardNotices` 视图；#1148 助理席位提的卡也走决策推送，信封多可选字段 `proposer_kind` 与 `seat_id`（没有就与此前逐键相同）。
+- **决策卡状态与推送（#1125、#1147）**：#1126 成员只读的决策卡状态（`kind: 'card'`），卡新增 `supersededBy`、`supersedes`、`relatedTicketId`；#1170 决策卡搜索与 `cardNotices` 视图；#1148 助理席位提的卡也走决策推送，信封多可选字段 `proposer_kind` 与 `seat_id`（没有就与此前逐键相同）；#1182（#1125 S3）让派单可以用结构化字段绑定决策卡：`superagent_route`（`accept`/`attach`）与 `superagent_split`（`parts[].decision_cards`）接受可选的 `decision_cards`（1 到 16 个已有的团队决策卡 id，不合格的以 `code: 'decision_cards'` 拒绝），绑定持久化在 `executor.json`、工单结束后自动清理；停手注除按 `relatedTicketId` 与工单正文里的卡号匹配外，也按绑定的卡及其取代链投递，所以工单正文不写卡号也收得到。派单卡、`a2a_ticket_read`（`mine`/`ticket`）与 `superagent_read`（`ticket`）在非空时显示 `decisionCards`，为空时输出与此前相同；技能参考 `superagent.md` 补了 `kind=card`、`decision_cards`、`cardNotices`、豁免工具清单与 `card-notice-unread` 的说明。
 - **团队状态体量（#990、#1088、#1164）**：#1122 `summary=1` 紧凑工单、`user serve` 转发裁剪与 SDK 团队查询；#1136 状态保留策略：只删能证明已死的 ticket、trigger、decision、outbox 行，一次原子写，**不自动运行**；#1169 `pass()` 热路径不再克隆整个存储，存储只在有变化时才落盘；#1184 给存储克隆、写盘与 `pass()` 耗时加计量（`a2a-net user state --team ID --only storeMeter`），不改行为。
 - **转发与账本（#57）**：#1160 转发失败的报错写出目标队所在主机与下一跳（只读，用本机已持有的卡判断，不投递）；#1171 状态面带终身转发行数与 `forwardDirect`。
 - **排队与评分（#1142、#965）**：#1144 同一工单在成员队列里只留一张未取走的 Input 卡，取走时合成一张；#1168 见「升级注意」。
@@ -37,6 +37,7 @@
 ### 修复
 
 - #1177：`stop()` 中止 `a2a-net init` 子进程，宿主 dispose 后不会再把 `team-cli` 建回来（此前使完整 `pnpm verify` 偶发 temp-clean 残留）。
+- #1183：#1177 只覆盖 `start()`；外发 sender 与 review 路径调 `ensureIdentity()` 不带信号，宿主在首次建身份时被 dispose，`init` 子进程仍会活过 `stop()`。现在 `ensureIdentity` 给每次 `init` 建自己的中止控制器并登记（同时转发调用方的信号），`stop()` 一并中止；两个调用点不用改。不改 `runCli`：`init` 不处理 SIGTERM，收到信号即被终止，不等 `close`。
 - #1187：助理席位提卡后换了 preset，卡的后续事件（`decided`、`dropped`）仍照发，沿用提卡时记下的席位标识（此前整条不发，市场那边这张卡会一直停在待办）。
 - #1138、#1157、#1158、#1141、#1144：见上。
 - #1191 合入后在此补一行。
@@ -54,8 +55,10 @@
 - `superagentStructuredConsent` 的旧路径只保留一个版本；之后是否去掉另行决定。
 - 本节所列行为多数只有单测与定向测试证据；#965 的现场验收（真实宿主 + HTTP + CLI，18 步）见 issue 评论，成员席位是桩，不含进程级重启。
 
-### 本版全部 PR（新到旧，共 75 个）
+### 本版全部 PR（新到旧，共 77 个）
 
+- feat(superagent): #1125 S3 structured decision_cards binding and skill docs [#1182](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1182)
+- fix(superagent): stop() also aborts init runs started without a signal (outbound sender, review route) [#1183](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1183)
 - test(a2a): #1048 gap 2 — a pending row counts once with two same-team sessions (test only) [#1185](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1185)
 - fix(superagent): #1147 — a card keeps the assistant seat id it was raised under [#1187](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1187)
 - feat(superagent): #1164 slice 1 — meter store clones, writes and pass() time (no behaviour change) [#1184](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1184)
