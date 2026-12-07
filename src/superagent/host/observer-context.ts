@@ -45,7 +45,8 @@ export function parseContextTurns(value: unknown): number | undefined {
 }
 
 // A private key block, closed or not (#1135 B1): the whole text is credential content.
-const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
+// PEM (`… PRIVATE KEY-----`) and armored PGP (`… PRIVATE KEY BLOCK-----`) (#1135 third review F2).
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/
 // A Cookie / Set-Cookie header carries every pair to the end of the line (#1135 B3); `cookie=value` is one value.
 const COOKIE_HEADER = /\b(set-cookie|cookie)("?\s*:\s*)[^\r\n"]*/gi
 const DELEGATE_OR_COOKIE = /\b(x-dsh-owner-delegate|cookie|set-cookie)("?\s*[:=]\s*"?|\s+)[^\s"'&,;}]+/gi
@@ -55,7 +56,8 @@ const DELEGATE_TOKEN = /\bdshod_[A-Za-z0-9_-]+/g
 // shared preview's.
 // The value runs to the end of the line, quotes included: a quoted token (`Token "x"`, Digest `k="v"`) is still the
 // credential (#1135 review F1).
-const AUTHORIZATION = /\b(authorization"?\s*:\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n]+/gi
+// `:` (a header) or `=` (a form field, a curl argument) (#1135 third review F3).
+const AUTHORIZATION = /\b(authorization"?\s*[:=]\s*"?)([A-Za-z][\w-]*)(\s+)[^\r\n]+/gi
 
 /** One text field as the observer may see it: credential places blanked whole, secret-looking values blanked, then cut. */
 export function redactContextText(text: string, cap = OBSERVER_CONTEXT_TEXT_CAP): string {

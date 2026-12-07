@@ -142,6 +142,19 @@ describe('#931 R1b review fixes (PR #1135 FAIL 7471674261)', () => {
     expect(redactContextText('call it with Bearer tok12345 please')).not.toContain('tok12345')
     expect(redactContextText('or Basic dXNlcjpw then')).not.toContain('dXNlcjpw')
   })
+  it('F2 (third review): an armored PGP private key block blanks the whole text; a PGP public key block does not', () => {
+    const pgp = ['-----BEGIN PGP PRIVATE KEY BLOCK-----', '', 'lQOYBGFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxQSECRETBODY', '=abcd', '-----END PGP PRIVATE KEY BLOCK-----'].join('\n')
+    expect(redactContextText('see ' + pgp)).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxQSECRETBODY')).toBe(CREDENTIAL_CONTENT_REDACTED)
+    expect(redactContextText('-----BEGIN PGP PUBLIC KEY BLOCK-----')).not.toBe(CREDENTIAL_CONTENT_REDACTED)
+  })
+  it('F3 (third review): Authorization with = as the separator never leaks the token', () => {
+    for (const [line, secret] of [
+      ['Authorization=Bearer tok_live_112233', 'tok_live_112233'],
+      ['authorization="Token tok_live_445566"', 'tok_live_445566'],
+      ['curl -H authorization=Token tok_live_556677 url', 'tok_live_556677'],
+    ]) expect(redactContextText(line), line).not.toContain(secret)
+  })
   it('F1 (second review): a quoted Authorization value, or Digest pairs with quotes, never leaks', () => {
     for (const [line, secret] of [
       ['Authorization: Token "ghp_secret123456"', 'ghp_secret123456'],
