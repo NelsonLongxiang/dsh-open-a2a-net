@@ -198,6 +198,24 @@ export class JsonRepositories implements Repositories {
     },
     list: (): Decision[] => [...this.decisionRows.values()].map(clone),
   }
+  /**
+   * #990: the rows a retention plan reads, as they are (not cloned). Read-only: a caller must not mutate them.
+   */
+  retentionInput(): import('./state-retention.ts').RetentionInput {
+    return { tickets: [...this.ticketRows.values()], triggers: [...this.triggerRows.values()], dispositions: [...this.dispositionRows.entries()],
+      decisions: [...this.decisionRows.values()], outbox: [...this.outboxRows.values()], threads: [...this.threadRows.values()] }
+  }
+
+  /** #990: remove what a retention plan names, in one unit of work (one write, rolled back whole on failure). A trigger's disposition goes with it. */
+  prune(plan: import('./state-retention.ts').RetentionPlan): void {
+    this.atomic(() => {
+      for (const id of plan.tickets) this.ticketRows.delete(id)
+      for (const id of plan.decisions) this.decisionRows.delete(id)
+      for (const id of plan.outbox) this.outboxRows.delete(id)
+      for (const id of plan.triggers) { this.triggerRows.delete(id); this.dispositionRows.delete(id) }
+    })
+  }
+
   /** The Outbox's rows (not part of the engine's Repositories port). */
   readonly messages = {
     get: (id: string): StoredMessage | undefined => clone(this.outboxRows.get(id)),
