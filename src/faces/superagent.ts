@@ -136,7 +136,8 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'needs-choice':
       return 'choose one of the card options by name and resend; a decision of this level cannot be approved with one click'
     case 'needs-input':
-      return 'the option you chose needs something filled in (text or a file): choose it on the decision page, fill it in and send'
+      // #929: the owner can fill it in from the CLI too (user decide <card> / user answer <ticket> with --option and the text or --file)
+      return 'an option needs something filled in (text or a file): resend naming the option (--option <text|o2|2>) with the text or the file, or fill it in on the decision page'
     // #282 review round 4: the non-5xx 200 refusals that matched no prefix above.
     case 'input':
       return 'read the error in this reply: it names the input or precondition that was refused; correct it and resend'
