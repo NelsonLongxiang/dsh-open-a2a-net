@@ -125,6 +125,8 @@ export class A2aSource {
   private readonly healthValue = new Map<string, Health>()
   private readonly kindValue = createA2aKind(() => this.context)
   private controller: AbortController | undefined
+  /** #1177 follow-up: every `init` run a caller started through ensureIdentity(), so stop() can end them all, not only the loop's. */
+  private readonly identityRuns = new Set<AbortController>()
   private loop: Promise<void> | undefined
   readonly context: SourceContext
 
@@ -197,13 +199,24 @@ export class A2aSource {
   /**
    * Create the team identity on first use. `signal` is the Source's stop signal: aborting it kills the `init` child, so a
    * host that is disposed right after it started cannot have the child recreate the identity directory afterwards (the
-   * full-verify temp-clean residue `team-cli`).
+   * full-verify temp-clean residue `team-cli`). A caller that passes none (the outbound sender, the review route) is
+   * still ended by stop(): the run is registered here and stop() aborts it too.
    */
   async ensureIdentity(signal?: AbortSignal): Promise<string> {
     const existing = this.address
     if (existing !== undefined) return existing
     mkdirSync(this.identityDir, { recursive: true, mode: 0o700 })
-    await (this.d.run ?? runCli)(['init', TEAM_IDENTITY_NAME], this.env(), signal)
+    const own = new AbortController()
+    const forward = (): void => own.abort()
+    if (signal?.aborted === true) own.abort()
+    else signal?.addEventListener('abort', forward, { once: true })
+    this.identityRuns.add(own)
+    try {
+      await (this.d.run ?? runCli)(['init', TEAM_IDENTITY_NAME], this.env(), own.signal)
+    } finally {
+      this.identityRuns.delete(own)
+      signal?.removeEventListener('abort', forward)
+    }
     const created = this.address
     if (created === undefined) throw new Error('a2a-net init left no team identity')
     this.d.logger.info('superagent: team A2A address %s', created)
@@ -229,6 +242,7 @@ export class A2aSource {
 
   async stop(): Promise<void> {
     this.controller?.abort()
+    for (const run of this.identityRuns) run.abort()
     await this.loop
     this.controller = undefined
     this.loop = undefined

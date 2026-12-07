@@ -21,9 +21,17 @@ a2a-net user watch --team <team-id> [--focus <regex>] [--interval 60] [--max-ret
 
 - The host emits no `IDLE` health findings.
 - `user watch` emits **one** `NOTE` event on startup (and whenever the setting flips off) so the watcher does not look silently healthy:
-  - Text: `NOTE idle-sweep-off settings.idleSweep is off; host publishes no IDLE findings`
-  - JSON: `{"type":"NOTE","reason":"idle-sweep-off","detail":"settings.idleSweep is off; host publishes no IDLE findings"}`
+  - Text: `NOTE idle-sweep-off <detail>`; JSON: `{"type":"NOTE","reason":"idle-sweep-off","detail":"..."}`. The detail says that the host publishes no `IDLE` findings and gives the command below.
+- The owner turns it on with the existing settings action, which needs owner proof (a full owner delegate or the browser owner):
+
+  ```bash
+  a2a-net user api POST /__dsh_a2a/superagent --data '{"action":"settings","teamId":"<team-id>","settings":{"idleSweep":true}}'
+  ```
 - If the owner later enables `idleSweep` while `user watch` is running, `user watch` emits one `NOTE idle-sweep-on` event. Unchanged polls do not repeat `NOTE` events.
+
+### On but unreadable
+
+The sweep reads the self-check log of the prompt-templates plugin. When `settings.idleSweep` is on but the host cannot read it (the plugin is absent, its self-check is off, or every read fails), no `IDLE` finding can appear. The host says so in `executor.idleSweepReader` (`false`; the field is present only while the setting is on), and `user watch` emits one `NOTE idle-sweep-unreadable`, then `NOTE idle-sweep-on` when reading works again. A host that does not send the field gets no such note.
 
 ## Events & Thresholds
 
@@ -34,7 +42,7 @@ a2a-net user watch --team <team-id> [--focus <regex>] [--interval 60] [--max-ret
 | `IDLE` | `IDLE <who> <title> <minutes\|-> <report>` | `type`, `member`, `name?`, `ticket`, `title`, `reason`, `minutes?`, `report?{state,summary}` | Host `idleSweep` reported one of the three canonical idle codes on an open ticket held by this member. |
 | `FREE` | `FREE <who>` | `type`, `member`, `name?` | Local non-observer, non-router member holds no open ticket binding in this snapshot (does not prove liveness or permission to take over). |
 | `BACK` | `BACK <who>` | `type`, `member`, `name?` | Previously observed `IDLE` or `FREE` member now holds an open ticket with no active `IDLE` finding (not a dispatch receipt). |
-| `NOTE` | `NOTE <reason> <detail>` | `type`, `reason` (`idle-sweep-off` \| `idle-sweep-on`), `detail` | Visibility notice for `settings.idleSweep` off/on state. |
+| `NOTE` | `NOTE <reason> <detail>` | `type`, `reason` (`idle-sweep-off` \| `idle-sweep-on` \| `idle-sweep-unreadable`), `detail` | Visibility notice for `settings.idleSweep`: off, on, or on without readable self-check records. |
 
 ### Canonical `IDLE` reasons (host `idleSweep`)
 

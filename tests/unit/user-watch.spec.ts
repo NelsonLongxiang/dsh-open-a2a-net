@@ -116,6 +116,20 @@ describe('#924 read-only watch projection', () => {
     expect(watchIdleSweepNote(onSnapshot, undefined)).toEqual({ enabled: true })
     expect(watchIdleSweepNote(offSnapshot, true)).toMatchObject({ enabled: false, event: { type: 'NOTE', reason: 'idle-sweep-off' } })
 
+    // The off note names the command that turns it on, and text mode prints it whole.
+    expect(watchLine(firstOff.event!)).toContain(`--data '{"action":"settings","teamId":"<team-id>","settings":{"idleSweep":true}}'`)
+
+    // On but unreadable is its own note, once; it clears back to idle-sweep-on. A host that sends no bit says nothing.
+    const reading = (idleSweepReader: boolean) => ({ ...onSnapshot, executor: { ...onSnapshot.executor, idleSweepReader } })
+    const unreadable = watchIdleSweepNote(reading(false), undefined)
+    expect(unreadable).toMatchObject({ enabled: true, unreadable: true, event: { type: 'NOTE', reason: 'idle-sweep-unreadable' } })
+    expect(watchLine(unreadable.event!)).toMatch(/^NOTE idle-sweep-unreadable .*no IDLE findings$/)
+    expect(watchIdleSweepNote(reading(false), true, true)).toEqual({ enabled: true, unreadable: true })
+    expect(watchIdleSweepNote(reading(false), true, false)).toMatchObject({ event: { reason: 'idle-sweep-unreadable' } })
+    expect(watchIdleSweepNote(reading(true), true, true)).toMatchObject({ enabled: true, event: { reason: 'idle-sweep-on' } })
+    expect(watchIdleSweepNote(reading(true), undefined)).toEqual({ enabled: true })
+    expect(watchIdleSweepNote({ ...offSnapshot, executor: { idleSweepReader: false } }, undefined)).toMatchObject({ enabled: false, event: { reason: 'idle-sweep-off' } })
+
     // Invalid snapshot throws rather than emitting a spurious NOTE.
     expect(() => watchIdleSweepNote({}, undefined)).toThrow('unsupported or incomplete')
   })

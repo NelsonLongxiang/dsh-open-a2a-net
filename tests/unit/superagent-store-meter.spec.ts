@@ -5,7 +5,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it } from 'vitest'
-import { readFileSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { JsonRepositories } from '../../src/superagent/host/store.ts'
@@ -74,6 +74,23 @@ describe('#1164 store meter', () => {
     })
     expect(store.meter.reading().writeSources.map(row => row.tables)).toEqual(['tickets'])
     expect(store.threads.get('k')).toBeUndefined()
+  })
+
+  it('names for each write only the tables its own unit changed', () => {
+    const { store } = open()
+    store.atomic(() => store.tickets.save(ticket('a')))
+    store.atomic(() => store.threads.save(thread('k')))
+    expect(store.meter.reading().writeSources.map(row => row.tables).sort()).toEqual(['threads', 'tickets'])
+  })
+
+  it('counts a failed write apart, not as a write, and still rolls the unit back', () => {
+    const { store, path } = open()
+    // A directory where the document goes: the rename onto it fails.
+    mkdirSync(path)
+    expect(() => store.atomic(() => store.tickets.save(ticket('a')))).toThrow()
+    expect(store.meter.reading().writes).toMatchObject({ failed: 1, count: 0, bytes: 0 })
+    expect(store.meter.reading().writeSources).toEqual([])
+    expect(store.tickets.get('a')).toBeUndefined()
   })
 
   it('counts every clone, and a whole-table list apart', () => {
