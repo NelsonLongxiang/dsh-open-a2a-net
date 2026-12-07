@@ -101,6 +101,45 @@ function shortSummaries<T extends { assignments: readonly { report?: { summary: 
   }
 }
 
+/**
+ * Compact operational ticket summary (`summary=1`, #1088 Slice 2): omits bulky `mandate`, `inputs`, and historical
+ * `assignments`, keeping counts and `latestAssignment` without mutating the stored ticket.
+ */
+function compactTicket(
+  ticket: Ticket & { priority: unknown; stage: unknown },
+  summaryMax: number | undefined,
+): Record<string, unknown> {
+  const last = ticket.assignments.at(-1)
+  const latestAssignment = last === undefined ? null : {
+    id: last.id,
+    state: last.state,
+    createdAt: last.createdAt,
+    ...(last.startedAt !== undefined ? { startedAt: last.startedAt } : {}),
+    ...(last.endedAt !== undefined ? { endedAt: last.endedAt } : {}),
+    ...(last.endedReason !== undefined ? { endedReason: last.endedReason } : {}),
+    ...(last.report !== undefined ? {
+      report: summaryMax !== undefined && last.report.summary.length > summaryMax
+        ? { ...last.report, summary: cutText(last.report.summary, summaryMax), summaryTruncated: true }
+        : last.report,
+    } : {}),
+  }
+  return {
+    id: ticket.id,
+    title: ticket.title,
+    createdAt: ticket.createdAt,
+    updatedAt: ticket.updatedAt,
+    ...(ticket.ended !== undefined ? { ended: ticket.ended } : {}),
+    ...(ticket.attention !== undefined ? { attention: ticket.attention } : {}),
+    priority: ticket.priority,
+    stage: ticket.stage,
+    assignmentCount: ticket.assignments.length,
+    inputCount: ticket.inputs.length,
+    undeliveredCount: ticket.undelivered.length,
+    latestAssignment,
+    summaryView: true,
+  }
+}
+
 /** Lightweight team member snapshot returned by `GET /__dsh_a2a/superagent/members` (#1031). */
 export interface SuperagentMembersView {
   readonly teamId: string
@@ -6141,6 +6180,7 @@ export class SuperagentHost {
     const wanted = query.only === undefined ? undefined : new Set(query.only)
     const openOnly = query.openOnly === true
     const summaryMax = query.summaryMax
+    const ticketSummary = query.summary === true
     const out: Record<string, unknown> = {}
     // `always`: a section that is returned whatever `only` names.
     const put = (key: string, make: () => unknown, always = false): void => {
@@ -6195,21 +6235,24 @@ export class SuperagentHost {
       const openIds = openOnly ? new Set(this.store.tickets.list().filter(ticket => ticket.ended === undefined).map(ticket => ticket.id)) : undefined
       return this.store.threads.list()
         .filter(thread => openIds === undefined || thread.pending.length > 0 || Boolean(thread.evaluating) || thread.subscriptions.some(id => openIds.has(id)))
-        .map(thread => ({
-          key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
-          evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
-          pending: thread.pending,
-          triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...this.store.decisions.byThread(thread.key).flatMap(d => d.triggerIds)])]
-            .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
-            .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
-          decisions: this.store.decisions.byThread(thread.key),
-          replies: thread.ref.source === 'workbench' ? repliesByThread.get(thread.ref.id) ?? [] : [],
-        }))
+        .map(thread => {
+          const decisions = this.store.decisions.byThread(thread.key)
+          return {
+            key: thread.key, ref: thread.ref, createdAt: thread.createdAt, lastAt: thread.lastAt ?? null, subscriptions: thread.subscriptions,
+            evaluating: thread.evaluating ? { id: thread.evaluating.id, triggerIds: thread.evaluating.triggerIds, delivered: thread.evaluating.delivered ?? null, deadline: thread.evaluating.deadline } : null,
+            pending: thread.pending,
+            triggers: [...new Set([...thread.pending, ...(thread.evaluating?.triggerIds ?? []), ...decisions.flatMap(d => d.triggerIds)])]
+              .map(id => this.store.triggers.get(id)).filter((t): t is Trigger => t !== undefined)
+              .map(t => ({ id: t.id, actor: t.actor, at: t.at, text: t.text, disposition: this.store.triggers.disposition(t.id) ?? null })),
+            decisions,
+            replies: thread.ref.source === 'workbench' ? repliesByThread.get(thread.ref.id) ?? [] : [],
+          }
+        })
     })
     // #888 D4: an open question whose card has an option that needs input says so, for the workbench's ticket page.
     put('tickets', () => this.store.tickets.list().filter(ticket => !openOnly || ticket.ended === undefined)
       .map(ticket => ({ ...ticket, ...(ticket.attention !== undefined && this.questionNeedsInput(ticket) ? { attention: { ...ticket.attention, needsInput: true } } : {}), priority: this.executor.priorityOf(ticket.id), stage: ticket.ended ? null : ticketStage(ticket) }))
-      .map(ticket => summaryMax === undefined ? ticket : shortSummaries(ticket, summaryMax)))
+      .map(ticket => ticketSummary ? compactTicket(ticket, summaryMax) : summaryMax === undefined ? ticket : shortSummaries(ticket, summaryMax)))
     return out
   }
 
