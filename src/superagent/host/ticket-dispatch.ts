@@ -73,7 +73,7 @@ export const TICKET_ACTION_HELP: Readonly<Record<TicketPilotAction, ActionHelpSp
 /** The capability id each pilot action resolves to on the closed manifest (never a hand-written tool name). */
 export function ticketCapabilityId(action: TicketPilotAction): string {
   const entry = resolveCanonicalAction('ticket', action)
-  if (entry === undefined || entry.wave !== 's2-ticket') throw new Error(`ticket/${action} is not an s2-ticket manifest entry`)
+  if (entry === undefined) throw new Error(`ticket/${action} is not on the manifest`)
   return entry.capabilityId
 }
 
@@ -85,7 +85,7 @@ function callerExec(ctx: DispatchCallerContext): { readonly agent?: { readonly i
   return agent !== undefined ? { agent } : {}
 }
 
-function wrap(action: TicketPilotAction, raw: unknown, outboundBody: boolean): EnrolledHandlerResult {
+function wrap(action: TicketPilotAction, raw: unknown): EnrolledHandlerResult {
   const value = (raw !== null && typeof raw === 'object' ? raw : { ok: false, code: 'bad-result', error: 'the ticket tool returned no object' }) as Record<string, unknown>
   const ok = value.ok === true
   const errorCode = !ok && typeof value.code === 'string' ? value.code : undefined
@@ -93,8 +93,8 @@ function wrap(action: TicketPilotAction, raw: unknown, outboundBody: boolean): E
     ok,
     value,
     presentationMeta: { card: 'generic', title: `ticket (${action})`, kind: action === 'read' ? 'read' : 'other', rawInput: {} },
-    peerContent: false,
-    outboundBody,
+    // peerContent and outboundBody are left to the dispatcher, which takes them from the manifest entry: ticket/read is an
+    // outbound-body carrier and must stay tainted; setting false here would launder it.
     ...(errorCode !== undefined ? { errorCode } : {}),
   }
 }
@@ -109,11 +109,10 @@ export function enrollTicketPilot(dispatcher: A2aToolDispatcher, lookup: (capabi
     const capabilityId = ticketCapabilityId(action)
     const tool = lookup(capabilityId)
     if (tool === undefined) continue
-    const outboundBody = resolveCanonicalAction('ticket', action)!.peerContent === 'outbound-body'
     dispatcher.enroll({
       capabilityId,
       help: TICKET_ACTION_HELP[action],
-      execute: async (params, ctx) => wrap(action, await tool.execute({ ...params }, callerExec(ctx)), outboundBody),
+      execute: async (params, ctx) => wrap(action, await tool.execute({ ...params }, callerExec(ctx))),
     })
     enrolled.push(action)
   }

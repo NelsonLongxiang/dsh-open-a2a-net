@@ -99,7 +99,17 @@ describe('#909 S2 the canonical action is the legacy handler', () => {
     const refusal = { ok: false, code: 'not-yours', error: 'not your ticket' }
     const { dispatcher } = setup({ report: refusal })
     const out = await dispatcher.dispatch(ctx('member'), { domain: 'ticket', action: 'report', params: { ticket_id: 't', state: 'ready', summary: 's' } })
-    expect(JSON.stringify(out)).toContain('not-yours')
+    expect(out).toMatchObject({ ok: false, kind: 'error', code: 'not-yours' })
+  })
+  it('ticket/read stays marked as peer content (an outbound-body carrier); report does not', async () => {
+    const { dispatcher } = setup()
+    const read = await dispatcher.dispatch(ctx('member'), { domain: 'ticket', action: 'read', params: { kind: 'mine' } })
+    const report = await dispatcher.dispatch(ctx('member'), { domain: 'ticket', action: 'report', params: { ticket_id: 't', state: 'progress', summary: 's' } })
+    expect(read.ok && read.kind === 'action' ? read.presentationMeta.a2aPeerContent : null).toBe(true)
+    expect(report.ok && report.kind === 'action' ? report.presentationMeta.a2aPeerContent : null).toBe(false)
+  })
+  it('an action that is not on the manifest has no capability id', () => {
+    expect(() => ticketCapabilityId('bogus' as never)).toThrow()
   })
   it('help runs no handler', async () => {
     const { dispatcher, calls } = setup()
