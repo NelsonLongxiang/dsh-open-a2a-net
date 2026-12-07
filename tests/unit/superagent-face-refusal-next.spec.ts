@@ -64,6 +64,9 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['needs-input', 200],
   ['already-decided', 200],
   ['not-owner', 200],
+  // #282 review round 4: the owner-delegates revoke and pair-deny routes answer 200 with not-found when the id names
+  // nothing live; the face says so rather than leaving a bare { ok: false } to be read as a fault of this host.
+  ['not-found', 200],
   ['peer-method', 200],
   ['peer-body', 200],
   ['peer-too-large', 200],
@@ -90,7 +93,7 @@ const PASSTHROUGH_FALLBACK: readonly string[] = [
   'evidence-mismatch', 'excluded', 'file-not-granted', 'files', 'full', 'github',
   'how', 'incomplete-evidence', 'input', 'inputs-in-flight', 'invalid', 'invalid-arguments',
   'invalid-priority', 'invalid-reason', 'member', 'member-repo-mismatch', 'new-ticket-not-open', 'new-ticket-not-queued',
-  'no-qualified-seat', 'no-question', 'no-repos', 'not-awaiting', 'not-found', 'not-in-team',
+  'no-qualified-seat', 'no-question', 'no-repos', 'not-awaiting', 'not-in-team',
   'not-running', 'not-saved', 'not-yet', 'not-yours', 'observer-held', 'off',
   'old-run-required', 'old-ticket-not-bound', 'old-ticket-not-open', 'operation-conflict', 'operation-id', 'plugin',
   'priority', 'rate', 'reason', 'reconcile-blocked', 'reconcile-pending', 'refused',
@@ -98,6 +101,9 @@ const PASSTHROUGH_FALLBACK: readonly string[] = [
   'stale-run', 'storage', 'storage-error', 'ticket', 'ticket-held', 'ticket-not-open',
   'ticket-not-queued', 'trigger', 'turn-resuming', 'turn-state-unknown', 'unknown', 'unknown-team',
   'unknownTicket', 'unknownTrigger', 'unverified-delivery', 'unverified-result', 'wrong-host',
+  // #282 review round 4: these six are reachable through this face's own send(200, ...) but sat in neither the
+  // code table nor this list. 'op' moved into the table (it has a next step of its own); the rest are listed here.
+  'journal', 'narrow-recovery-refused', 'outbound-storage', 'preset', 'report',
 ]
 
 const FALLBACK = superagentFaceRefusalNext('__unknown_fallback__')
@@ -156,8 +162,16 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(superagentRefusal(200, { ok: false, error: 'the team host must be a linked peer' })).toMatchObject({ code: 'team' })
     expect(superagentRefusal(200, { ok: false, error: 'handle (the root team identity, <name>/<16 hex>) is required' })).toMatchObject({ code: 'handle' })
     expect(superagentRefusal(200, { ok: false, error: 'text is required, at most 20000 characters' })).toMatchObject({ code: 'text' })
-    // A captured exception on a 200 is still a server fault.
-    expect(superagentRefusal(200, { ok: false, error: 'TypeError: x is not a function' })).toMatchObject({ code: 'internal-error' })
+    // #282 review round 4: the non-5xx 200 refusals this face passes through are the caller's input or a not-found,
+    // not a fault of this host — and for a bare { ok: false } there is not even an error to read. The catch arms that
+    // really are captured exceptions now say code: 'internal-error' themselves, so the fallback no longer guesses.
+    expect(superagentRefusal(200, { ok: false, error: 'router must be a joined local session' })).toMatchObject({ code: 'input' })
+    expect(superagentRefusal(200, { ok: false, error: 'settings must be an object' })).toMatchObject({ code: 'input' })
+    expect(superagentRefusal(200, { ok: false, error: 'a team needs a canvas and a router' })).toMatchObject({ code: 'input' })
+    expect(superagentRefusal(200, { ok: false, error: 'TypeError: x is not a function' })).toMatchObject({ code: 'input' })
+    expect(superagentRefusal(200, { ok: false })).toMatchObject({ code: 'input' })
+    // the explicit marks of a real captured exception
+    expect(superagentRefusal(200, { ok: false, code: 'internal-error', error: 'boom' })).toMatchObject({ code: 'internal-error' })
   })
 
   it('never answers a known refusal code with the fallback text', () => {
@@ -208,6 +222,55 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     for (const code of ['not-awaiting', 'invalid-priority', 'ticket-held', 'conflict']) {
       expect(superagentFaceRefusalNext(code)).toBe(FALLBACK)
     }
+  })
+
+  it('never reads a service-layer 200 refusal as a fault of this host', () => {
+    // #282 review round 4, must-fix 1. The face passes many service-layer refusals straight out with status 200.
+    // Before this round the fallback assumed "unmatched 200 = captured exception" and told the caller to retry the
+    // same request and read this host's log — for input they could have corrected, and for a bare { ok: false }
+    // with no error to read at all. Each of these is reachable from a route of this face.
+    const refusals: Array<[string, Record<string, unknown>]> = [
+      ['settings: router not joined', { ok: false, error: 'router must be a joined local session' }],
+      ['settings: settings not an object', { ok: false, error: 'settings must be an object' }],
+      ['teams.add: no canvas or router', { ok: false, error: 'a team needs a canvas and a router' }],
+      ['serve: s1 is neither router nor member', { ok: false, error: "s1 must be a joined local session that is neither this team's router nor its member" }],
+      ['move-seat: no such seat', { ok: false, error: 'no seat seat-1' }],
+      ['owner-delegates revoke: the id names nothing live', { ok: false, code: 'not-found', error: 'there is no live delegate with that id' }],
+      ['owner-delegates pair-deny: no pending pairing', { ok: false, code: 'not-found', error: 'there is no pending pairing with that id' }],
+      ['peer channel operation refused', { ok: false, code: 'op' }],
+    ]
+    for (const [name, value] of refusals) {
+      const reply = superagentRefusal(200, value) as Record<string, unknown>
+      expect(reply.code, name).not.toBe('internal-error')
+      expect(String(reply.next), name).not.toMatch(/retry the same request once/)
+      expect(String(reply.next), name).not.toMatch(/logs? of this host/)
+    }
+    // The bare refusals carry no error text, so a next step that says 'read the error in this reply' would be a lie:
+    // the not-found ones and op carry their own next step instead.
+    expect(String((superagentRefusal(200, { ok: false, code: 'not-found' }) as Record<string, unknown>).next)).not.toMatch(/read the error in this reply/)
+    expect(String((superagentRefusal(200, { ok: false, code: 'op' }) as Record<string, unknown>).next)).not.toMatch(/read the error in this reply/)
+  })
+
+  it('the revoke and pair-deny routes answer a missing id with not-found instead of a bare { ok: false }', () => {
+    // #282 review round 4, must-fix 1 item 3. These two used to send the raw result of the delegate store, which for
+    // an unknown id is { ok: false } with no error at all — the wrapper then had nothing to read and called it a
+    // fault of this host. Pin the source so putting the bare payload back goes red.
+    const revoke = FACE_SOURCE.slice(FACE_SOURCE.indexOf("if (fields.action === 'revoke')"))
+    expect(revoke).toContain("code: 'not-found'")
+    expect(revoke).toContain('there is no live delegate with that id')
+    const deny = FACE_SOURCE.slice(FACE_SOURCE.indexOf("fields.action === 'pair-deny'"))
+    expect(deny).toContain("code: 'not-found'")
+    expect(deny).toContain('there is no pending pairing with that id')
+    // and the code has a next step that is not the retry-and-read-the-logs wording
+    expect(superagentFaceRefusalNext('not-found')).toMatch(/nothing live matches the id/)
+    expect(superagentFaceRefusalNext('not-found')).not.toMatch(/retry the same request once|logs? of this host/)
+  })
+
+  it('the five 200 catch arms of this face say internal-error themselves, so the fallback need not guess', () => {
+    // #282 review round 4, must-fix 1 item 1. Marking the real caught exceptions explicitly is what lets the
+    // fallback stop treating every unmatched 200 as a fault of this host.
+    const marked = FACE_SOURCE.match(/code: 'internal-error', error: /g) ?? []
+    expect(marked.length).toBeGreaterThanOrEqual(5)
   })
 
   it('the complete list of codes that leave with the fallback: each is a sent code, none is in the table, and the table and the list do not overlap', () => {

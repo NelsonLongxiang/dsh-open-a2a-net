@@ -137,8 +137,17 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'choose one of the card options by name and resend; a decision of this level cannot be approved with one click'
     case 'needs-input':
       return 'the option you chose needs something filled in (text or a file): choose it on the decision page, fill it in and send'
+    // #282 review round 4: the non-5xx 200 refusals that matched no prefix above.
+    case 'input':
+      return 'read the error in this reply: it names the input or precondition that was refused; correct it and resend'
     case 'already-decided':
       return 'that card was already decided: read the waiting decision cards via GET /__dsh_a2a/superagent/decisions for what is still open'
+    // #282 review round 4: the id named nothing live (a revoked delegate, a pairing no longer pending).
+    case 'not-found':
+      return 'nothing live matches the id in this request: re-read the list it came from (GET /__dsh_a2a/owner-delegates) and retry with a current one'
+    // #282 review round 4: peer-channel and remote-operation refusals carry code 'op' and no error text.
+    case 'op':
+      return 'this peer operation was refused for the reason this reply carries; re-read the channel or operation state before sending it again'
     case 'not-owner':
       return 'only the owner can do this, on their own decision page; a delegate or observer session cannot'
     case 'choice':
@@ -236,9 +245,13 @@ function superagentRefusalCode(status: number, payload: Record<string, unknown>)
   if (status === 400) return 'body'
   if (status === 503) return 'unavailable'
   if (status >= 500) return 'internal-error'
-  // A 200 refusal whose text matched nothing above is a captured exception (the face's own catch arms send these),
-  // so it is a server-side fault rather than a caller input problem.
-  return 'internal-error'
+  // A 200 refusal whose text matched nothing above is NOT taken for a fault of this host (#282 review round 4).
+  // This face passes through many service-layer refusals — a settings field that will not parse, a team missing its
+  // canvas or router, a seat that does not exist, a delegate id already revoked — and those are the caller's own
+  // input or a "not found", not a crash. Telling them to retry and read this host's logs sends them the wrong way,
+  // and for the bare { ok: false } refusals there is not even an error to read. The catch arms of this face, which
+  // really are captured exceptions, now say code: 'internal-error' themselves.
+  return 'input'
 }
 
 /**
@@ -393,7 +406,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 cardCache.set(found.url, { at: Date.now(), card: found.card })
                 if (peerAdmissionLinkState(found.url).link !== 'linked') { send(200, { ok: false, error: 'the team host must be a linked peer' }); return }
                 send(200, sa.serveTeam({ url: new URL(found.url).origin, key: found.card.publicKey!, canvas: team }, members, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))
-              })().catch(error => send(200, { ok: false, error: String(error) }))
+              })().catch(error => send(200, { ok: false, code: 'internal-error', error: String(error) }))
             } else if (fields.action === 'reevaluate') {
               // Design superagent-reevaluate-note D1: the owner asks for a fresh judgement of a stored message.
               send(200, sa.reevaluate(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
@@ -414,7 +427,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 if (!link.ok) { send(200, { ok: false, code: 'team', error: link.error }); return }
                 sa.admitRequester(handle)
                 send(200, { ok: sa.admittedRoots().includes(handle), admits: sa.admittedRoots(), ...(link.home !== undefined ? { home: link.home } : {}) })
-              })().catch(error => send(200, { ok: false, error: String(error) }))
+              })().catch(error => send(200, { ok: false, code: 'internal-error', error: String(error) }))
             } else if (fields.action === 'move-seat') {
               // Named dispatch N2: the owner moves a seat (its stable id) to the session that replaced its member.
               const moved = sa.named.moveSeat(typeof fields.from === 'string' ? fields.from : '', typeof fields.to === 'string' ? fields.to : '')
@@ -515,7 +528,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               sa.pass()
               send(200, { ok: true, ticket })
             } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
-          } catch (error) { send(200, { ok: false, error: error instanceof Error ? error.message : String(error) }) }
+          } catch (error) { send(200, { ok: false, code: 'internal-error', error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
     }), 'a2a: superagent control route')
@@ -553,7 +566,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               // A signer that is not the pinned key (an impostor sharing a handle) is refused by identity; a malformed body is not counted.
               if (out.ok !== true && ['not-signer', 'not-team', 'not-member'].includes(String(out.code))) superagentHost.noteRefusal(`superagent-${String(out.code)}`, { caller: claim.caller, target: path })
               send(out)
-            })().catch(error => send({ ok: false, error: String(error) }))
+            })().catch(error => send({ ok: false, code: 'internal-error', error: String(error) }))
           })
         },
       }), label)
@@ -886,7 +899,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               // Its receipts come back to the tab, not into the session (owner ruling 2026-11-13).
               if (out.ok !== false && typeof out.task_id === 'string') sidebarSends?.register({ taskId: out.task_id, session: String(agent.id), sender, address, text })
               send(200, { ...out, sender })
-            }, (error: unknown) => { send(200, { ok: false, error: String(error) }) })
+            }, (error: unknown) => { send(200, { ok: false, code: 'internal-error', error: String(error) }) })
             return
           }
           send(200, superagentTeams.add({ canvas: fields.canvas, router: fields.router }, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf))
@@ -967,14 +980,19 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
           }
           if (fields.action === 'revoke') {
             const id = typeof fields.id === 'string' ? fields.id : ''
-            send(200, { ok: revokeOwnerDelegate(delegatesPath, id, { read, write, now: () => new Date() }) })
+            const revoked = revokeOwnerDelegate(delegatesPath, id, { read, write, now: () => new Date() })
+            send(200, revoked ? { ok: true } : { ok: false, code: 'not-found', error: 'there is no live delegate with that id' })
             return
           }
           // #933: only the browser owner allows or refuses a terminal pairing (a delegate never mints a delegate).
           if (fields.action === 'pair-approve' || fields.action === 'pair-deny') {
             sweepPairings()
             const id = typeof fields.id === 'string' ? fields.id : ''
-            if (fields.action === 'pair-deny') { send(200, pairings.deny(id)); return }
+            if (fields.action === 'pair-deny') {
+              const denied = pairings.deny(id)
+              send(200, denied.ok ? denied : { ok: false, code: 'not-found', error: 'there is no pending pairing with that id' })
+              return
+            }
             const approved = pairings.approve(id)
             send(approved.ok ? 200 : 404, approved)
             return
