@@ -438,6 +438,8 @@ export class SuperagentHost {
       declares: (ref, capability) => d.memberDeclares?.(ref, capability) === true,
       send: async (ref, text, taskId) => { if (d.rosterSend === undefined) throw new Error('no roster send on this host'); await d.rosterSend(ref, text, taskId) },
       hostFingerprint: () => d.hostFingerprint?.(),
+      // #1147: a card raised by a personal-assistant seat carries that seat's stable id; syncSeats mints one for a seat that has none yet.
+      assistantSeatId: by => { if (!this.isAssistant(by)) return undefined; this.named.syncSeats(); return this.named.seatIdOf(by) },
       load: () => { try { return existsSync(pushPath) ? JSON.parse(readFileSync(pushPath, 'utf8')) as unknown : undefined } catch { return undefined } },
       save: kept => { mkdirSync(dir, { recursive: true }); const tmp = `${pushPath}.tmp-${randomUUID()}`; writeFileSync(tmp, JSON.stringify(kept), { mode: 0o600 }); renameSync(tmp, pushPath) },
       nowMs: () => Date.parse(this.now()), logger: d.logger,
@@ -2232,6 +2234,8 @@ export class SuperagentHost {
     const consentKind: ConsentKind = scope.startsWith('member:') ? 'member-rules' : 'router-rules'
     if (useStructured) {
       const currentHash = consentPayloadHash(consentKind, proposal.id, { scope, by, base: proposal.base, value: proposal.value, reason: proposal.reason })
+      // #967 S1 review: a proposal from before the gate was on (or whose record was lost) gets a pending record to confirm.
+      this.d.consentGate!.ensurePending({ kind: consentKind, proposalId: proposal.id, contentHash: currentHash, session: by, summary: `${scope}: ${proposal.reason || 'rule change'}`, preview: JSON.stringify(proposal.value, null, 2) })
       const claimed = this.d.consentGate!.claim(consentKind, proposal.id, currentHash)
       if (!claimed.ok) return { ok: false, code: claimed.code, error: claimed.error }
       auditMessage = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`

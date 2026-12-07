@@ -149,6 +149,8 @@ async function bootBuilderFixture() {
     wakeJoinedOnBoot: false,
     dshHome: home,
     superagent: true,
+    // #967 S1: this case pins the old timestamp gate's TB4 boundary, so it opts out of the new default explicitly.
+    superagentStructuredConsent: false,
   } as unknown as Config)
 
   for (const a of [builder, router, member]) ctx.emit('agent/created', { agent: a as unknown as Agent })
