@@ -42,6 +42,8 @@ export interface StaffingWiring {
   readonly teamCanvasRefusal: (canvas: string, member: string) => string | undefined
   readonly revokeCanvasMember: (id: string, reason: 'remove', name: string) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
+  /** #903 P1: passed straight to the executor; called once a blueprint is withdrawn and that is saved. */
+  readonly onWithdrawn?: (id: string, reason?: string) => void
 }
 
 const idOfRef = (ref: string): string => ref === 'primary' ? '' : ref
@@ -58,6 +60,7 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     recordRuleChange: (scope, change) => { team.ruleChanges.applied(scope as never, { at: new Date().toISOString(), by: change.by, reason: change.reason }) },
   })
   return new StaffingExecutor({
+    onWithdrawn: w.onWithdrawn,
     path: w.path,
     now: () => new Date().toISOString(),
     logger: w.logger,

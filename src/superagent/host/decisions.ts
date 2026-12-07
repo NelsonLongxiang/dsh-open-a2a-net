@@ -87,9 +87,15 @@ export interface StoredCard extends DecisionSpec {
   readonly id: string
   readonly question: string
   readonly reason?: string
-  readonly source: 'router' | 'observer' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel'
+  readonly source: 'router' | 'observer' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'
   readonly by: string
   readonly ticketId?: string
+  /** #1125: optional open ticket a router/observer card relates to (kept separate from `ticketId`, which is exclusively for `source: 'ticket'` question cards). */
+  readonly relatedTicketId?: string
+  /** #1125: when a newer card supersedes this card, persisted durably so seats never act on stale cards. */
+  readonly supersededBy?: { readonly cardId: string; readonly at: string; readonly by: string; readonly reason?: string }
+  /** #1125: optional back-pointer naming the card this replacement card superseded. */
+  readonly supersedes?: string
   /** Server-owned immutable payload of an outbound approval, never supplied by the recovery caller. */
   readonly outbound?: { readonly ticketId: string; readonly address: string; readonly text: string; readonly team: string; readonly title: string; readonly files?: readonly DecisionFile[] }
   readonly at: string
@@ -251,7 +257,7 @@ export class DecisionBook {
 
   prune(): number {
     const cutoff = this.now() - DECIDED_KEEP_MS
-    const closedAt = (card: StoredCard): string | undefined => card.decided?.at ?? card.withdrawn?.at
+    const closedAt = (card: StoredCard): string | undefined => card.decided?.at ?? card.withdrawn?.at ?? card.supersededBy?.at
     const closed = this.cards.filter(card => closedAt(card) !== undefined).sort((a, b) => closedAt(b)!.localeCompare(closedAt(a)!))
     const keepClosed = new Set(closed.filter(card => Date.parse(closedAt(card)!) >= cutoff).slice(0, DECIDED_KEEP_MAX).map(card => card.id))
     const before = this.cards.length
@@ -282,16 +288,16 @@ export class DecisionBook {
     const card = this.get(id)
     return [...(card?.files ?? []), ...(card?.decided?.files ?? [])].find(file => file.sha256 === sha256)
   }
-  open(): StoredCard[] { return this.cards.filter(card => card.decided === undefined && card.withdrawn === undefined && card.ownerDecisionAttempt === undefined) }
+  open(): StoredCard[] { return this.cards.filter(card => card.decided === undefined && card.withdrawn === undefined && card.supersededBy === undefined && card.ownerDecisionAttempt === undefined) }
 
   /** Cards the host closed on a timeout since \`sinceMs\` that the owner has not decided since (they may still decide). */
   autoAcked(sinceMs: number): StoredCard[] {
-    return this.cards.filter(card => card.autoAck !== undefined && card.withdrawn === undefined && card.decided?.text === AUTO_ACK_TEXT && Date.parse(card.autoAck.at) >= sinceMs)
+    return this.cards.filter(card => card.autoAck !== undefined && card.withdrawn === undefined && card.supersededBy === undefined && card.decided?.text === AUTO_ACK_TEXT && Date.parse(card.autoAck.at) >= sinceMs)
   }
 
   /** #888 D5: cards the host took automatically since `sinceMs` that the owner has not decided since (they may still decide). */
   autoApprovedSince(sinceMs: number): StoredCard[] {
-    return this.cards.filter(card => card.withdrawn === undefined && autoDecided(card) && Date.parse(card.autoApproved!.at) >= sinceMs)
+    return this.cards.filter(card => card.withdrawn === undefined && card.supersededBy === undefined && autoDecided(card) && Date.parse(card.autoApproved!.at) >= sinceMs)
   }
   /** #888 D5: how many cards the host took automatically since `sinceMs` (the hourly cap). */
   autoApprovedCount(sinceMs: number): number {
@@ -299,11 +305,11 @@ export class DecisionBook {
   }
   /** #888 D5: cards whose automatic decision is recorded but not yet decided or not yet told to the proposer (restart). */
   autoUnfinished(): StoredCard[] {
-    return this.cards.filter(card => card.autoApproved !== undefined && card.withdrawn === undefined && card.autoApproved.deliveredAt === undefined && (card.decided === undefined || autoDecided(card)))
+    return this.cards.filter(card => card.autoApproved !== undefined && card.withdrawn === undefined && card.supersededBy === undefined && card.autoApproved.deliveredAt === undefined && (card.decided === undefined || autoDecided(card)))
   }
   /** #888 D5 step 1: record the automatic decision (durable) before the card is decided. */
   autoApproveRecord(id: string, at: string, minutes: number, deliveryId: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.supersededBy === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, autoApproved: { at, by: 'host', rule: 'auto-approve', minutes, deliveryId } } : c)
     this.save()
@@ -311,7 +317,7 @@ export class DecisionBook {
   }
   /** #888 D5 step 2: decide it with the recommendation, at the recorded time. */
   autoApproveDecide(id: string): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.supersededBy === undefined && c.ownerDecisionAttempt === undefined && c.autoApproved !== undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at: card.autoApproved!.at, text: autoApprovedText(card.recommended), by: 'host', ...(card.options.indexOf(card.recommended) >= 0 ? { option: card.options.indexOf(card.recommended) } : {}) } } : c)
     this.save()
@@ -326,7 +332,7 @@ export class DecisionBook {
 
   /** Close an undecided card as 「知道了」 on a timeout, with the audit record (who, which rule, when, after how long). */
   autoAcknowledge(id: string, at: string, minutes: number): boolean {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.supersededBy === undefined)
     if (card === undefined) return false
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at, text: AUTO_ACK_TEXT }, autoAck: { at, by: 'host', rule: 'credential-ack-timeout', minutes } } : c)
     this.save()
@@ -340,24 +346,59 @@ export class DecisionBook {
   }
 
   /** A card of the router's or an observer's own. An identical open question returns the existing card. */
-  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target'] }): { ok: true; id: string; reused?: true } | { ok: false; code: string; error: string } {
+  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; supersedes?: string; relatedTicketId?: string }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
     const question = input.question.trim()
     if (question === '' || question.length > QUESTION_MAX) return { ok: false, code: 'question', error: `question is required, at most ${String(QUESTION_MAX)} characters` }
     // #888 D2: only the router's and an observer's own cards may ask the owner to fill something in; host-fixed cards never.
     if (input.spec.inputs !== undefined && input.source !== 'router' && input.source !== 'observer') return { ok: false, code: 'inputs', error: 'this kind of card takes no inputs' }
+    const supersedeId = typeof input.supersedes === 'string' && input.supersedes.trim() !== '' ? input.supersedes.trim() : undefined
+    let oldCard: StoredCard | undefined
+    if (supersedeId !== undefined) {
+      if (input.source !== 'router' && input.source !== 'observer') return { ok: false, code: 'cannot-supersede', error: 'only router or observer proposals may supersede a decision card' }
+      oldCard = this.get(supersedeId)
+      if (oldCard === undefined) return { ok: false, code: 'unknown-card', error: 'no decision card has that id to supersede' }
+      if (oldCard.source !== 'router' && oldCard.source !== 'observer') return { ok: false, code: 'cannot-supersede', error: 'only router or observer decision cards may be superseded' }
+      if (oldCard.supersededBy !== undefined) return { ok: false, code: 'already-superseded', error: `card ${oldCard.id} was already superseded by ${oldCard.supersededBy.cardId}` }
+      if (oldCard.ownerDecisionAttempt !== undefined) return { ok: false, code: 'stale', error: `card ${oldCard.id} has an owner decision in progress` }
+    }
     // Design owner-reporting R5: a choice the owner decided is final; the same question gets that decision back.
     // Only recommendations (router, observer): a health reminder may come back with its problem, a tool or outbound card has its own rule.
     const final = (source: StoredCard['source']): boolean => source === 'router' || source === 'observer'
     // #888 D5: a decision the host took automatically is not the owner's; only the owner's own is final.
-    const decided = !final(input.source) ? undefined : this.cards.filter(card => card.decided !== undefined && !autoDecided(card) && final(card.source) && card.question === question).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))[0]
-    if (decided !== undefined) return { ok: false, code: 'decided', error: `the owner already decided this (${decided.decided!.at.slice(0, 10)}): ${decided.decided!.text}. A decision is final: act on it, do not ask again.` }
+    const decided = !final(input.source) ? undefined : this.cards.filter(card => card.decided !== undefined && !autoDecided(card) && card.supersededBy === undefined && final(card.source) && card.question === question).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))[0]
+    if (decided !== undefined && decided.id !== oldCard?.id) return { ok: false, code: 'decided', error: `the owner already decided this (${decided.decided!.at.slice(0, 10)}): ${decided.decided!.text}. A decision is final: act on it, do not ask again.` }
     const mine = this.open().filter(card => card.source === input.source && card.by === input.by)
-    const repeated = mine.find(card => card.question === question && (input.source !== 'peer-channel' ||
+    const repeated = mine.find(card => card.id !== oldCard?.id && card.question === question && (input.source !== 'peer-channel' ||
       JSON.stringify(card.observerBinding?.target) === JSON.stringify(input.observerTarget)))
     if (repeated !== undefined) return { ok: true, id: repeated.id, reused: true }
-    if (mine.length >= OPEN_CARDS_MAX) return { ok: false, code: 'too-many-open', error: `you already have ${String(mine.length)} decisions waiting for the owner` }
+    const openCountAfterSupersede = oldCard !== undefined && mine.some(card => card.id === oldCard!.id) ? mine.length - 1 : mine.length
+    if (openCountAfterSupersede >= OPEN_CARDS_MAX) return { ok: false, code: 'too-many-open', error: `you already have ${String(mine.length)} decisions waiting for the owner` }
     const id = `d-${randomUUID()}`
-    this.cards.push({ id, question, ...(input.reason !== undefined ? { reason: input.reason } : {}), source: input.source, by: input.by, at: input.at, ...input.spec, ...(input.observerTarget === undefined ? {} : { observerBinding: { generation: randomUUID(), createdAt: input.at, proposer: input.by, target: input.observerTarget } }), ...(input.outbound !== undefined ? { outbound: { ...input.outbound } } : {}), ...(input.files !== undefined && input.files.length > 0 ? { files: input.files } : {}) })
+    const relatedTicketId = typeof input.relatedTicketId === 'string' && input.relatedTicketId.trim() !== ''
+      ? input.relatedTicketId.trim()
+      : oldCard?.relatedTicketId
+    const created: StoredCard = {
+      id, question,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      source: input.source, by: input.by, at: input.at, ...input.spec,
+      ...(relatedTicketId !== undefined ? { relatedTicketId } : {}),
+      ...(oldCard !== undefined ? { supersedes: oldCard.id } : {}),
+      ...(input.observerTarget === undefined ? {} : { observerBinding: { generation: randomUUID(), createdAt: input.at, proposer: input.by, target: input.observerTarget } }),
+      ...(input.outbound !== undefined ? { outbound: { ...input.outbound } } : {}),
+      ...(input.files !== undefined && input.files.length > 0 ? { files: input.files } : {}),
+    }
+    if (oldCard !== undefined) {
+      const wasOldOpen = oldCard.decided === undefined && oldCard.withdrawn === undefined
+      const supersededMeta: NonNullable<StoredCard['supersededBy']> = {
+        cardId: id, at: input.at, by: input.by,
+        ...(input.reason !== undefined && input.reason.trim() !== '' ? { reason: input.reason.trim() } : {}),
+      }
+      this.replaceCards([...this.cards.map(card => card.id === oldCard!.id ? { ...card, supersededBy: supersededMeta } : card), created])
+      if (wasOldOpen) this.changed('dropped', this.get(oldCard.id))
+      this.changed('created', this.get(id))
+      return { ok: true, id, superseded: oldCard.id }
+    }
+    this.cards.push(created)
     this.save()
     this.changed('created', this.get(id))
     return { ok: true, id }
@@ -414,7 +455,7 @@ export class DecisionBook {
   reserveOwnerDecision(card: StoredCard, at: string, option?: number, kind?: 'decide' | 'withdraw', reason?: string): boolean {
     const current = this.get(card.id)
     if (current?.observerBinding === undefined || current.observerBinding.generation !== card.observerBinding?.generation
-      || current.decided !== undefined || current.withdrawn !== undefined || current.ownerDecisionAttempt !== undefined) return false
+      || current.decided !== undefined || current.withdrawn !== undefined || current.supersededBy !== undefined || current.ownerDecisionAttempt !== undefined) return false
     const attempt = { at, generation: current.observerBinding.generation, ...(option !== undefined ? { option } : {}), ...(kind !== undefined ? { kind } : {}), ...(reason !== undefined ? { reason } : {}) }
     this.replaceCards(this.cards.map(row => row === current ? { ...row, ownerDecisionAttempt: attempt } : row))
     return true
@@ -435,7 +476,7 @@ export class DecisionBook {
   }
 
   commitObserverDecision(card: StoredCard, decision: ObserverDecision): boolean {
-    if (!this.observerStorageReady || card.decided !== undefined || card.withdrawn !== undefined || card.ownerDecisionAttempt !== undefined || card.autoApproved !== undefined || this.get(card.id) !== card || card.observerBinding?.generation !== decision.generation) return false
+    if (!this.observerStorageReady || card.decided !== undefined || card.withdrawn !== undefined || card.supersededBy !== undefined || card.ownerDecisionAttempt !== undefined || card.autoApproved !== undefined || this.get(card.id) !== card || card.observerBinding?.generation !== decision.generation) return false
     const decided = { at: decision.at, by: 'observer' as const, option: decision.option, text: '决定：' + card.options[decision.option] }
     const recorded = { ...card, decided, observerDecision: decision }
     this.replaceCards(this.cards.map(row => row === card ? recorded : row))
@@ -452,7 +493,7 @@ export class DecisionBook {
 
   /** Take an undecided card back (reliability R7: a problem that went away recalls its reminder). */
   withdraw(id: string): void {
-    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined)
+    const card = this.cards.find(c => c.id === id && c.decided === undefined && c.withdrawn === undefined && c.supersededBy === undefined)
     if (card !== undefined) {
       this.cards = this.cards.filter(c => c.id !== id)
       this.save()

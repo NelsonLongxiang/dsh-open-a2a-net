@@ -129,6 +129,12 @@ export interface StaffingTeam {
 
 export interface StaffingDeps {
   readonly path: string
+  /**
+   * #903 P1: called once a blueprint has been withdrawn and that is saved, by whichever way it was withdrawn (its own
+   * session, the owner's route, or an automatic withdrawal). The one place the card of a withdrawn blueprint is
+   * taken off the owner's desk and voided in the ledger, so no entry point can leave an orphan card behind.
+   */
+  readonly onWithdrawn?: (id: string, reason?: string) => void
   readonly now: () => string
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   readonly team: (teamId: string) => StaffingTeam | undefined
@@ -583,6 +589,7 @@ export class StaffingExecutor {
     entry.state = 'withdrawn'
     entry.finished = this.d.now()
     this.save()
+    this.d.onWithdrawn?.(id)
     return { ok: true }
   }
 
@@ -595,6 +602,7 @@ export class StaffingExecutor {
     if (reason !== undefined && reason.trim() !== '') entry.reason = reason.trim().slice(0, 500)
     entry.finished = this.d.now()
     this.save()
+    this.d.onWithdrawn?.(id, reason)
     return { ok: true, entry }
   }
 

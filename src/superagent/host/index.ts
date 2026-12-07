@@ -45,6 +45,7 @@ import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, typ
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
@@ -2290,17 +2291,222 @@ export class SuperagentHost {
     return this.d.stageFiles(session, list, canvas)
   }
 
-  /** Raise a card of the router's or an observer's own (decision cards C2, C8). */
-  proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[]): Record<string, unknown> {
+  /** Raise a card of the router's or an observer's own (decision cards C2, C8; #1125 supersede + ticket linkage). */
+  proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[], options?: { readonly supersedes?: string; readonly relatedTicketId?: string }): Record<string, unknown> {
     if (source === 'observer') this.named.syncSeats()
+    const relatedTicketId = typeof options?.relatedTicketId === 'string' && options.relatedTicketId.trim() !== '' ? options.relatedTicketId.trim() : undefined
+    if (relatedTicketId !== undefined) {
+      const ticket = this.store.tickets.get(relatedTicketId)
+      if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'ticket_id must name an open ticket of this team' }
+    }
     const seatId = this.named.seatIdOf(by)
     const observerTarget = source === 'observer' && this.isObserver(by) && seatId !== undefined
       ? { kind: 'observer-receipt' as const, session: by, seatId }
       : source === 'router' && by === this.settingsValue.router ? { kind: 'router-receipt' as const, session: by } : undefined
-    const out = this.decisions.propose({ source, by, question, spec, at: this.now(), ...(observerTarget !== undefined ? { observerTarget } : {}), ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}), ...(files !== undefined ? { files } : {}) })
+    const at = this.now()
+    const out = this.decisions.propose({
+      source, by, question, spec, at,
+      ...(observerTarget !== undefined ? { observerTarget } : {}),
+      ...(reason !== undefined && reason.trim() !== '' ? { reason: reason.trim() } : {}),
+      ...(files !== undefined ? { files } : {}),
+      ...(options?.supersedes !== undefined ? { supersedes: options.supersedes } : {}),
+      ...(relatedTicketId !== undefined ? { relatedTicketId } : {}),
+    })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
-    if (out.ok && source === 'observer') { const at = Date.parse(this.now()); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, at); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, at) }
+    if (out.ok && source === 'observer') { const atMs = Date.parse(at); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, atMs); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, atMs) }
+    // #1125: when a new card supersedes an earlier card, push a stop-hand note to every open ticket referencing the old card.
+    if (out.ok && out.superseded !== undefined) {
+      const oldCard = this.decisions.get(out.superseded)
+      if (oldCard !== undefined) {
+        const why = reason !== undefined && reason.trim() !== '' ? `（${reason.trim().slice(0, 200)}）` : ''
+        const notified = this.notifyCardHolders(
+          oldCard,
+          `card-notice:superseded:${oldCard.id}:${out.id}`,
+          `[决策卡停手注] 卡 ${oldCard.id} 已被 ${out.id} 取代${why}，停止按 ${oldCard.id} 执行，请先用 a2a_ticket_read kind=card card_id=${out.id} 核对新卡状态。`,
+          at,
+        )
+        if (notified.length > 0) return { ...out, notifiedTickets: notified }
+      }
+    }
     return out
+  }
+
+  /** #1125: match exact card ID token boundaries so short/unrelated substrings never trigger false notices. */
+  private static cardIdMentioned(haystack: string, cardId: string): boolean {
+    if (cardId === '' || !haystack.includes(cardId)) return false
+    const escaped = cardId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?:$|[^A-Za-z0-9_-])`).test(haystack)
+  }
+
+  /**
+   * #1125: push an idempotent, host-authored stop-hand/status note to every open ticket linked to `card`
+   * (by explicit `relatedTicketId` or by citing `card.id` / an ancestor in its `supersedes` chain), and deliver
+   * immediately to any actively running assignment so the holding executor seat sees it before its next action.
+   */
+  private notifyCardHolders(card: StoredCard, noticeId: string, noticeText: string, at: string): string[] {
+    if (card.source !== 'router' && card.source !== 'observer') return []
+    const lineageIds = new Set<string>()
+    const relatedIds = new Set<string>()
+    let cursor: StoredCard | undefined = card
+    while (cursor !== undefined && !lineageIds.has(cursor.id)) {
+      lineageIds.add(cursor.id)
+      if (cursor.relatedTicketId !== undefined) relatedIds.add(cursor.relatedTicketId)
+      cursor = cursor.supersedes !== undefined ? this.decisions.get(cursor.supersedes) : undefined
+    }
+    const ticketReferencesCard = (ticket: Ticket): boolean => {
+      if (relatedIds.has(ticket.id)) return true
+      const texts: string[] = [ticket.title]
+      if (ticket.mandate !== undefined) texts.push(JSON.stringify(ticket.mandate))
+      const triggerIds = new Set<string>([ticket.origin.triggerId, ...ticket.origin.triggerIds])
+      for (const inp of ticket.inputs) {
+        if (inp.kind === 'note') texts.push(inp.text)
+        else if (inp.kind === 'trigger') triggerIds.add(inp.triggerId)
+      }
+      for (const tid of triggerIds) {
+        const trig = this.store.triggers.get(tid)
+        if (trig !== undefined) texts.push(trig.text)
+      }
+      for (const cid of lineageIds) {
+        if (texts.some(t => SuperagentHost.cardIdMentioned(t, cid))) return true
+      }
+      return false
+    }
+    const notified: string[] = []
+    const deliverTargets: Array<{ readonly ticketId: string; readonly assignmentId: string }> = []
+    for (const ticket of this.store.tickets.list()) {
+      if (ticket.ended !== undefined || !ticketReferencesCard(ticket)) continue
+      try {
+        this.store.atomic(() => {
+          const live = this.store.tickets.get(ticket.id)
+          if (live === undefined || live.ended !== undefined) return
+          if (live.inputs.some(input => input.id === noticeId)) return
+          live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, 'host'))
+          live.undelivered.push(noticeId)
+          live.updatedAt = at > live.updatedAt ? at : live.updatedAt
+          this.store.tickets.save(live)
+          notified.push(live.id)
+          const running = live.assignments.find(a => a.state === 'running')
+          if (running !== undefined) deliverTargets.push({ ticketId: live.id, assignmentId: running.id })
+        })
+      } catch (error) {
+        this.d.logger.warn('superagent: failed to record card notice %s on ticket %s: %s', noticeId, ticket.id, String(error))
+      }
+    }
+    for (const target of deliverTargets) {
+      try {
+        const fresh = this.store.tickets.get(target.ticketId)
+        const assignment = fresh?.assignments.find(a => a.id === target.assignmentId && a.state === 'running')
+        if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
+      } catch (error) {
+        this.d.logger.warn('superagent: failed to deliver card notice %s to ticket %s: %s', noticeId, target.ticketId, String(error))
+      }
+    }
+    return notified
+  }
+
+  /**
+   * #1125: read-only decision card status lookup by card ID (`decided` option, `supersededBy`, `withdrawn`).
+   * Router and observers may read any card in this team's book; regular members may read team (`router`/`observer`)
+   * decision cards and `ticket`/`outbound` cards bound to their own tickets (never another seat's ticket/outbound card
+   * or sensitive host-policy cards).
+   */
+  decisionCardStatus(session: string, rawCardId: unknown): Record<string, unknown> {
+    const isRouter = session === this.settings.router
+    const isMember = this.roleOf(session) === 'member' && this.settings.members.includes(session)
+    if (!isRouter && !isMember) return { ok: false, code: 'not-member', error: 'only this team\'s members, observer, or router may read decision card status' }
+    if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
+    const cardId = typeof rawCardId === 'string' ? rawCardId.trim() : ''
+    if (cardId === '') return { ok: false, code: 'card_id', error: 'card_id is required for kind card' }
+    const card = this.decisions.get(cardId)
+    if (card === undefined) return { ok: false, code: 'unknown-card', error: 'no decision card has that id' }
+    const isObserver = this.isObserver(session)
+    if (!isRouter && !isObserver) {
+      const teamDecision = card.source === 'router' || card.source === 'observer'
+      const ownedTicketId = card.source === 'ticket' ? card.ticketId : card.source === 'outbound' ? card.outbound?.ticketId : undefined
+      const ownsTicket = ownedTicketId !== undefined && (
+        this.executor.memberOfTicket(ownedTicketId)?.member === session
+        || card.by === session
+      )
+      const outboundApprover = card.source === 'outbound' && (this.settingsValue.approvers ?? []).includes(session)
+      if (!teamDecision && !ownsTicket && !outboundApprover) {
+        return { ok: false, code: 'not-yours', error: 'a member may read team decision cards and cards for its own tickets only' }
+      }
+    }
+    // Follow supersede chain (cycle-guarded) to surface the terminal replacement ID when >1 hop.
+    let latestCardId: string | undefined
+    if (card.supersededBy !== undefined) {
+      const seen = new Set<string>([card.id])
+      let nextId: string | undefined = card.supersededBy.cardId
+      while (nextId !== undefined && !seen.has(nextId)) {
+        seen.add(nextId)
+        latestCardId = nextId
+        nextId = this.decisions.get(nextId)?.supersededBy?.cardId
+      }
+    }
+    const state = card.supersededBy !== undefined ? 'superseded'
+      : card.withdrawn !== undefined ? 'withdrawn'
+      : card.decided !== undefined ? 'decided'
+      : 'open'
+    let decidedProjection: Record<string, unknown> | undefined
+    if (card.decided !== undefined) {
+      const hostAck = card.autoAck !== undefined && card.decided.at === card.autoAck.at && card.decided.text === AUTO_ACK_TEXT
+      const decidedBy = card.decided.by ?? (hostAck ? 'host' : 'owner')
+      const firstLine = card.decided.text.split('\n')[0] ?? ''
+      let optionIndex = typeof card.decided.option === 'number' && Number.isInteger(card.decided.option) && card.options[card.decided.option] !== undefined ? card.decided.option : undefined
+      if (optionIndex === undefined && firstLine.startsWith('决定：')) {
+        const candidate = firstLine.slice('决定：'.length).trim()
+        const idx = card.options.indexOf(candidate)
+        if (idx >= 0) optionIndex = idx
+      }
+      const chosenOption = optionIndex !== undefined ? card.options[optionIndex] : undefined
+      const correction = card.observerDecision?.correction
+      decidedProjection = {
+        at: card.decided.at,
+        by: decidedBy,
+        ...(optionIndex !== undefined ? { optionIndex } : {}),
+        ...(chosenOption !== undefined ? { option: chosenOption } : {}),
+        text: firstLine,
+        ...(correction !== undefined ? {
+          correction: {
+            optionIndex: correction.option,
+            ...(card.options[correction.option] !== undefined ? { option: card.options[correction.option] } : {}),
+            at: correction.at,
+          },
+        } : {}),
+      }
+    }
+    return {
+      ok: true,
+      card: {
+        id: card.id,
+        source: card.source,
+        level: card.level,
+        question: card.question,
+        options: card.options,
+        at: card.at,
+        state,
+        ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}),
+        ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}),
+        ...(card.supersedes !== undefined ? { supersedes: card.supersedes } : {}),
+        ...(card.supersededBy !== undefined ? {
+          supersededBy: {
+            cardId: card.supersededBy.cardId,
+            at: card.supersededBy.at,
+            by: card.supersededBy.by,
+            ...(card.supersededBy.reason !== undefined ? { reason: card.supersededBy.reason } : {}),
+          },
+          ...(latestCardId !== undefined && latestCardId !== card.supersededBy.cardId ? { latestCardId } : {}),
+        } : {}),
+        ...(decidedProjection !== undefined ? { decided: decidedProjection } : {}),
+        ...(card.withdrawn !== undefined ? {
+          withdrawn: {
+            at: card.withdrawn.at,
+            by: card.withdrawn.by,
+            reason: card.withdrawn.reason,
+          },
+        } : {}),
+      },
+    }
   }
 
   /**
@@ -3408,7 +3614,17 @@ export class SuperagentHost {
     try {
       if (!this.decisions.commitObserverDecision(card, decision)) return refuse('stale')
     } catch { return refuse('storage') }
-    this.advanceObserverDecision(this.decisions.get(id)!)
+    const committed = this.decisions.get(id)!
+    this.advanceObserverDecision(committed)
+    if (committed.source === 'router' || committed.source === 'observer') {
+      const chosenLabel = committed.options[decision.option] ?? ''
+      this.notifyCardHolders(
+        committed,
+        `card-notice:decided:${committed.id}:observer:${decision.generation}`,
+        `[决策卡停手注] 卡 ${committed.id} 已由观察者/审批人决为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${committed.id} 执行，并用 a2a_ticket_read kind=card card_id=${committed.id} 确认。`,
+        at,
+      )
+    }
     return { ok: true, decisionId: decision.id, state: this.decisions.get(id)?.observerDecision?.state ?? 'unknown' }
   }
 
@@ -3537,6 +3753,14 @@ export class SuperagentHost {
       const words = typeof reason === 'string' ? reason.trim().slice(0, 500) : ''
       const corrected = { ...decision, state: decision.state === 'pending' ? 'failed' as const : decision.state, correction: { at, option: index, reason: words } }
       if (!this.decisions.updateObserverDecision(card, corrected)) return { ok: false, code: 'stale' }
+      if (card.source === 'router' || card.source === 'observer') {
+        this.notifyCardHolders(
+          card,
+          `card-notice:corrected:${card.id}:${String(index)}`,
+          `[决策卡停手注] 卡 ${card.id} 已被属主更正为「${choice}」，停止按原裁定执行，请用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+          at,
+        )
+      }
       // A matching recorded answer can display its correction. No new instruction or ticket is created.
       return { ok: true, corrected: true }
     } catch { return { ok: false, code: 'storage', error: '处理结果未确认，请核对原记录。' } }
@@ -3569,6 +3793,26 @@ export class SuperagentHost {
 
   /** A file on one of the cards, for the owner to download (C8). */
   isPeerChannelCard(id: string): boolean { return this.decisions.get(id)?.source === 'peer-channel' }
+
+  /** #903 P0 card: whether this is a blueprint card (the decision face then takes the browser owner's proof alone, no delegate). */
+  isBlueprintCard(id: string): boolean { return this.decisions.get(id)?.source === 'blueprint' }
+
+  /** #903 P0 card: raise the card of one reviewed blueprint on this team, P0 and with no recommendation; its id. */
+  proposeBlueprintCard(blueprint: string, question: string, reason: string): string | undefined {
+    const out = this.decisions.propose({ source: 'blueprint', by: blueprint, question: clip(question, 400), reason: clip(reason, 3_000), at: this.now(), spec: { level: 'P0', options: [BLUEPRINT_APPROVE, BLUEPRINT_DECLINE], recommended: '' } })
+    return out.ok ? out.id : undefined
+  }
+
+  /**
+   * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
+   * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
+   * left alone. Returns how many cards were taken back.
+   */
+  voidBlueprintCard(blueprint: string): number {
+    const open = this.decisions.open().filter(c => c.source === 'blueprint' && c.by === blueprint)
+    for (const card of open) this.decisions.withdraw(card.id)
+    return open.length
+  }
 
   decisionFile(cardId: string, sha256: string): DecisionFile | undefined { return this.decisions.fileOf(cardId, sha256) }
 
@@ -3971,6 +4215,24 @@ export class SuperagentHost {
         return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
       } catch { return { ok: false, code: 'storage' } }
     }
+    // #903 P0 card: a blueprint a delegate asked for, reviewed pass. Only the browser owner decides it (the face proves that and
+    // says so with peerOwner); everything it rests on is looked at again before the one execution is taken.
+    if (card.source === 'blueprint') {
+      if (!peerOwner) return reject({ ok: false, code: 'not-owner', error: 'a blueprint card is decided only by the browser owner' })
+      if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice', error: `choose ${BLUEPRINT_APPROVE} or ${BLUEPRINT_DECLINE}; this card takes no words or files in place of a choice` })
+      const cards = this.d.blueprintCards
+      if (cards === undefined) return reject({ ok: false, code: 'unavailable', error: 'this host cannot run blueprint cards' })
+      if (chosen === BLUEPRINT_DECLINE) {
+        try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { return { ok: false, code: 'storage' } }
+        cards.declined(card.by, card.id)
+        return { ok: true, approved: false }
+      }
+      const claimed = cards.claim(card.by, card.id)
+      if (!claimed.ok) return reject({ ok: false, code: claimed.code, error: claimed.error })
+      try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
+      void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
+      return { ok: true, approved: true, claimed: true }
+    }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
       this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
@@ -4076,6 +4338,15 @@ export class SuperagentHost {
     } catch {
       return { ok: false, code: 'storage', retryable: true, error: 'request filed but decision book could not be saved; retry to complete' }
     }
+    if (card.source === 'router' || card.source === 'observer') {
+      const chosenLabel = chosen !== '' ? chosen : (answer.split('\n')[0] ?? answer).replace(/^决定：/, '').trim()
+      this.notifyCardHolders(
+        card,
+        `card-notice:decided:${card.id}:${choice.option !== undefined ? String(choice.option) : 'text'}:${at}`,
+        `[决策卡停手注] 卡 ${card.id} 已由属主决为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${card.id} 执行，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+        at,
+      )
+    }
     return { ok: true, trigger_id: filed.triggerId, thread: filed.thread }
   }
 
@@ -4180,6 +4451,14 @@ export class SuperagentHost {
       releaseReservation()
       return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
     }
+    if (card.source === 'router' || card.source === 'observer') {
+      this.notifyCardHolders(
+        card,
+        `card-notice:withdrawn:${card.id}`,
+        `[决策卡停手注] 卡 ${card.id} 已被属主撤回（原因：${why}），停止按 ${card.id} 执行。`,
+        at,
+      )
+    }
     return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
   }
 
@@ -4192,7 +4471,10 @@ export class SuperagentHost {
     const ticketId = known?.ticketId ?? known?.outbound?.ticketId
     let now: Record<string, unknown> | undefined
     let where = 'this host has no record of it'
-    if (known?.withdrawn !== undefined) {
+    if (known?.supersededBy !== undefined) {
+      now = { state: 'superseded', supersededBy: { cardId: known.supersededBy.cardId, at: known.supersededBy.at, by: known.supersededBy.by, ...(known.supersededBy.reason !== undefined ? { reason: known.supersededBy.reason } : {}) } }
+      where = `it was superseded at ${known.supersededBy.at} by ${known.supersededBy.cardId}`
+    } else if (known?.withdrawn !== undefined) {
       now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, by: known.withdrawn.by, reason: known.withdrawn.reason } }
       where = `it was withdrawn at ${known.withdrawn.at} by ${known.withdrawn.by}: ${known.withdrawn.reason}`
     } else if (known?.decided !== undefined) {
