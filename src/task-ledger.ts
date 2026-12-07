@@ -834,12 +834,12 @@ export class TaskLedger {
     return [...this.refusals]
   }
 
-  /** #114 S4: every refusal ever noted, including those folded or pushed out of the ring. */
   /** #57 probe: how many forwarded rows settled (on/off the settlement chain) or were cancelled/abandoned, ever. */
   forwardTotals(): ForwardCounts {
     return { ...this.forwardCounts }
   }
 
+  /** #114 S4: every refusal ever noted, including those folded or pushed out of the ring. */
   settlementRefusalsTotal(): number {
     return this.refusalsTotal
   }
