@@ -36,7 +36,7 @@ const refusal = (host: SuperagentHost, error: unknown, ids: { trigger?: string; 
 
 interface RouteItem {
   trigger_id?: unknown; kind?: unknown; title?: unknown; scope?: unknown; reason?: unknown; acknowledgement?: unknown
-  ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown; delivery_from?: unknown
+  ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown; delivery_from?: unknown; decision_cards?: unknown
 }
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
 
@@ -47,13 +47,20 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
   if (triggerId === undefined) return { ok: false, code: 'missing', error: 'trigger_id is required' }
   const deliveryFrom = str(item.delivery_from)
   if (item.delivery_from !== undefined && (kind !== 'accept' || deliveryFrom === undefined)) return { ok: false, code: 'file-delivery-arguments' }
+  if (item.decision_cards !== undefined && kind !== 'accept' && kind !== 'attach') {
+    return { ok: false, trigger_id: triggerId, code: 'decision_cards', error: 'decision_cards is only valid on accept or attach' }
+  }
+  const decisionCardsCheck = host.validateDecisionCards(item.decision_cards)
+  if (!decisionCardsCheck.ok) return { ok: false, trigger_id: triggerId, code: decisionCardsCheck.code, error: decisionCardsCheck.error }
+  const decisionCards = decisionCardsCheck.ids
   host.routerDecided()
   try {
     if (kind === 'attach') {
       const ticketId = str(item.ticket_id)
       if (ticketId === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'attach needs ticket_id' }
       const ticket = host.engine.attach(ticketId, triggerId, str(item.note))
-      return { ok: true, trigger_id: triggerId, kind, ticket_id: ticket.id }
+      const boundCards = decisionCards.length > 0 ? host.executor.setDecisionCards(ticket.id, decisionCards) : []
+      return { ok: true, trigger_id: triggerId, kind, ticket_id: ticket.id, ...(boundCards.length > 0 ? { decision_cards: [...boundCards] } : {}) }
     }
     const reason = str(item.reason)
     if (reason === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: `${String(kind)} needs a reason` }
@@ -101,12 +108,15 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     // The repository stays with the host (the engine has no such field); it is set before the first Assignment launches.
     const repoSet = decision.kind === 'accept' && decision.ticketId !== undefined && repo !== undefined
     if (repoSet) host.executor.setRepo(decision.ticketId!, repo!)
+    const boundCards = decision.kind === 'accept' && decision.ticketId !== undefined && decisionCards.length > 0
+      ? host.executor.setDecisionCards(decision.ticketId, decisionCards)
+      : []
     // Ticket 269f287e: a member the owner took this work off is not recorded as its member; the ticket goes to another.
     const memberExcluded = decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && host.excludedFrom(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && !memberExcluded) host.executor.setMember(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && named !== undefined) host.named.accepted(decision.ticketId, named)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && deliveryFrom !== undefined && (memberExcluded || deliveryReceiver === undefined || !host.ticketFileHost.linkAccepted(decision.ticketId, deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-link-write', ticket_id: decision.ticketId, assignmentCommitted: true, error: 'the request was accepted; its artifact link failed, so do not retry acceptance or imply a new file grant' }
-    return { ok: true, trigger_id: triggerId, kind, decision_id: decision.id, decision: decision.kind, ...(decision.ticketId !== undefined ? { ticket_id: decision.ticketId } : {}), ...(repoSet ? { repo: repo! } : {}), ...(memberExcluded ? { member_refused: { code: 'excluded', error: `${memberName!} is excluded from this ticket: the owner took this work off it on a credential-access card; it goes to another member` } } : {}), reason: json(decision.reason) }
+    return { ok: true, trigger_id: triggerId, kind, decision_id: decision.id, decision: decision.kind, ...(decision.ticketId !== undefined ? { ticket_id: decision.ticketId } : {}), ...(repoSet ? { repo: repo! } : {}), ...(boundCards.length > 0 ? { decision_cards: [...boundCards] } : {}), ...(memberExcluded ? { member_refused: { code: 'excluded', error: `${memberName!} is excluded from this ticket: the owner took this work off it on a credential-access card; it goes to another member` } } : {}), reason: json(decision.reason) }
   } catch (error) { return { trigger_id: triggerId, ...refusal(host, error, { trigger: triggerId, ...(str(item.ticket_id) !== undefined ? { ticket: str(item.ticket_id)! } : {}) }) } }
 }
 
@@ -120,14 +130,16 @@ export function splitRequest(host: SuperagentHost, input: { trigger_id?: unknown
   if (triggerId === undefined || asked === undefined || reason === undefined) return { ok: false, code: 'missing', error: 'split needs trigger_id, asked (the request\'s words that ask for parts, copied exactly) and reason' }
   const raw = Array.isArray(input.parts) ? input.parts as Array<Record<string, unknown>> : []
   if (raw.length < 2 || raw.length > 6) return { ok: false, code: 'parts', error: 'split takes 2 to 6 parts, each { title, scope, member? }' }
-  const parts: Array<{ title: string; scope: string; member?: string }> = []
+  const parts: Array<{ title: string; scope: string; member?: string; decisionCards?: readonly string[] }> = []
   const names: Array<string | undefined> = []
   for (const [index, part] of raw.entries()) {
     const title = str(part?.title), scope = str(part?.scope), memberName = str(part?.member)
     if (title === undefined || scope === undefined) return { ok: false, code: 'parts', error: `part ${String(index + 1)} needs a title and a scope` }
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
     if (memberName !== undefined && member === undefined) return { ok: false, code: 'member', error: `part ${String(index + 1)}: no such member: ${memberName}. ${host.memberListLine()}` }
-    parts.push({ title, scope, ...(member !== undefined ? { member } : {}) })
+    const cardCheck = host.validateDecisionCards(part?.decision_cards)
+    if (!cardCheck.ok) return { ok: false, code: cardCheck.code, error: `part ${String(index + 1)}: ${cardCheck.error}` }
+    parts.push({ title, scope, ...(member !== undefined ? { member } : {}), ...(cardCheck.ids.length > 0 ? { decisionCards: cardCheck.ids } : {}) })
     names.push(memberName)
   }
   if (!host.askedIn(triggerId, asked)) return { ok: false, code: 'not-asked', error: 'asked is not in the request: split only a request that asks for separate parts, and copy its words exactly. Otherwise accept it as one ticket.' }
@@ -194,7 +206,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       reason: { type: 'string', required: true, description: 'Why it is accepted and split.' },
       asked: { type: 'string', required: true, description: 'The request\'s words that ask for separate parts, copied exactly.' },
       rules: { type: 'array', items: { type: 'string' }, description: 'For an inferred candidate: the enabled rules it matches.' },
-      parts: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The parts: { title, scope, member? }, 2 to 6.' },
+      parts: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The parts: { title, scope, member?, decision_cards? }, 2 to 6.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent split', value) },
     presentCall: args => ({ card: 'generic', title: `superagent split (${String(Array.isArray(args.parts) ? args.parts.length : 0)})`, kind: 'other', rawInput: args }),
@@ -211,7 +223,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     name: 'superagent_route',
     description: 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop), complete (confirm receipt or completion without opening a ticket, with reason in the request language), or ignore (decline with reason). Items are processed independently.',
     parameters: {
-      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo?, delivery_from? }. delivery_from links an already granted #983 delivery only to its exact named local receiver, without a new grant. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
+      items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo?, delivery_from?, decision_cards? }. decision_cards (on accept or attach: 1–16 team router/observer decision card IDs) binds those cards to the ticket structurally so stop-hand notices reach the holder even when the ticket prose omits card IDs. delivery_from links an already granted #983 delivery only to its exact named local receiver, without a new grant. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent route', value) },
     presentCall: args => ({ card: 'generic', title: `superagent route (${String(Array.isArray(args.items) ? args.items.length : 0)})`, kind: 'other', rawInput: args }),
@@ -255,7 +267,8 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         const ticket = h.ticket(String(args.ticket_id ?? ''))
         if (ticket === undefined) return { ok: false, code: 'unknownTicket', error: h.wrongId('ticket', String(args.ticket_id ?? '')) }
         const queue = h.queueOf(ticket.id)
-        return { ok: true, ticket: json(ticket), ...(queue !== undefined ? { queue: json(queue) } : {}) }
+        const decisionCards = h.executor.decisionCardsOfTicket(ticket.id)
+        return { ok: true, ticket: json(ticket), ...(queue !== undefined ? { queue: json(queue) } : {}), ...(decisionCards.length > 0 ? { decisionCards: [...decisionCards] } : {}) }
       }
       if (args.kind === 'tickets') {
         const tickets = h.store.tickets.recent(50).map(t => ({ id: t.id, title: t.title, ended: t.ended ?? null, stage: h.ticket(t.id)?.stage ?? null, origin: t.origin, queue: h.queueOf(t.id) ?? null }))
@@ -819,8 +832,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         if (t === undefined) return null
         const report = t.assignments.at(-1)?.report
         const cardNotices = t.inputs.flatMap(input => input.kind === 'note' && input.id.startsWith('card-notice:') ? [{ id: input.id, at: input.at, text: input.text }] : [])
+        const decisionCards = h.executor.decisionCardsOfTicket(t.id)
         return json({ id: t.id, title: t.title, scope: t.mandate?.scope ?? null, stage: t.ended !== undefined ? { stage: 'ended', outcome: t.ended.outcome } : h.ticket(t.id)?.stage ?? null,
           report: report === undefined ? null : { state: report.state, summary: report.summary, at: report.at }, question: t.attention?.question ?? null, updatedAt: t.updatedAt, queue: h.queueOf(t.id) ?? null,
+          ...(decisionCards.length > 0 ? { decisionCards: [...decisionCards] } : {}),
           ...(cardNotices.length > 0 ? { cardNotices } : {}) })
       }
       const mine = (): string[] => h.store.tickets.where(t => t.ended === undefined && h.executor.memberOfTicket(t.id)?.member === me).map(t => t.id)
