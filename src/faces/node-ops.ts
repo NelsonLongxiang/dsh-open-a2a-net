@@ -13,6 +13,60 @@ import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import type { NodeOps } from '../superagent/host/node-ops.ts'
 
+/**
+ * #282 S1: one next step for each refusal of this face, keyed by the refusal's `code` (and, for the four `input` refusals,
+ * by which field was wrong, so each says what to send instead). It names no token, path or host.
+ * @param code - the refusal's code (`input` refusals pass `input-<field>`).
+ * @returns the step to take.
+ */
+export function nodeOpsRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'use GET /__dsh_a2a/node-ops to read the status, or POST the same path with { action } to run an operation'
+    case 'input-install':
+      return 'install takes the tarball as base64 in tgz and its sha256 as 64 hex characters; send both and retry'
+    case 'input-declare':
+      return 'pass declare as npm (the tarball is the registry\'s own for that version) or file, or leave it out, and retry'
+    case 'input-rollback':
+      return 'pass id as a backup id listed by GET /__dsh_a2a/node-ops, or leave it out to roll back to the latest backup'
+    case 'input-action':
+      return 'pass action as install, rollback or restart and retry'
+    case 'owner-proof':
+      return 'run node operations from the logged-in DSH browser owner session, or with a live owner delegate token'
+    case 'owner-delegate':
+      return 'the owner delegate token presented here is unknown, revoked or expired: present a live one, or run this from the logged-in browser owner session'
+    case 'owner-delegate-scope':
+      return 'this owner delegate token is not scoped for node operations: use a token whose scope includes them, or run this from the browser owner session'
+    case 'owner-auth-unavailable':
+      return 'restore or upgrade the host DSH browser owner auth service, then retry; nothing was changed on this node'
+    case 'on-behalf-of':
+      return 'send a valid on-behalf-of header carrying both id and name, or drop it and act as the browser owner, then retry'
+    case 'not-installed':
+      return 'this node runs from a source checkout, which node operations never replace: update the checkout itself instead'
+    case 'busy':
+      return 'another node operation is running: read GET /__dsh_a2a/node-ops until it has finished, then retry'
+    case 'tarball':
+      return 'build the plugin tarball again (pnpm pack) and send that file; this one could not be unpacked as the plugin package'
+    case 'deps-changed':
+      return 'this tarball changes the plugin\'s dependencies, which an unpack-only install cannot add: update the node through its package manager, or pass forceDeps if you know the new dependencies are already present'
+    case 'no-backup':
+      return 'read GET /__dsh_a2a/node-ops for the backups this node keeps and pass one of their ids, or install a tarball instead'
+    case 'restart-unavailable':
+      return 'this node has no dsh-simple-restart plugin: restart DSH on that machine by hand; the operation before it was kept'
+    case 'restart-unreachable':
+      return 'the restart route on this node did not answer: check that DSH is serving, then send action restart again'
+    case 'failed':
+      return 'the operation stopped on an unexpected error: read GET /__dsh_a2a/node-ops to see what changed before retrying'
+    default:
+      return 'read the error in this reply, correct it and resend'
+  }
+}
+
+/** With a next step when the answer is a refusal (`ok: false`), unchanged otherwise. */
+function withNext(out: Record<string, unknown>): Record<string, unknown> {
+  return out.ok === false && out.next === undefined ? { ...out, next: nodeOpsRefusalNext(typeof out.code === 'string' ? out.code : '') } : out
+}
+
 /** A base64 tarball of up to ~30 MB. */
 export const MAX_NODE_OPS_BODY_BYTES = 40_000_000
 
@@ -56,40 +110,40 @@ export function registerNodeOpsFace(server: WebServer, d: NodeOpsFaceDeps): void
     handler: d.controlRoute((req, res) => {
       const send = (status: number, value: unknown): void => { const payload = JSON.stringify(value); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
       if (req.method === 'GET') { send(200, d.ops.status()); return }
-      if (req.method !== 'POST') { send(405, { ok: false, error: 'GET status or POST an operation' }); return }
+      if (req.method !== 'POST') { send(405, { ok: false, code: 'method', error: 'GET status or POST an operation', next: nodeOpsRefusalNext('method') }); return }
       let connection: unknown
       try { connection = d.ctx.get('connection') } catch { /* refused below */ }
       const proof = browserOwnerProof(connection, req)
-      if (!proof.ok) { send(proof.status, proof); return }
+      if (!proof.ok) { send(proof.status, { ...proof, next: nodeOpsRefusalNext(String(proof.code)) }); return }
       const who = req.headers[OWNER_DELEGATE_HEADER] !== undefined ? 'delegate' : 'owner'
       const port = req.socket.localPort ?? 0
       d.readJsonBody(req, res, (body) => {
         const f = body as Record<string, unknown>
         const thenRestart = async (out: Record<string, unknown>): Promise<void> => {
-          if (out.ok !== true || f.restart !== true) { send(200, out); return }
+          if (out.ok !== true || f.restart !== true) { send(200, withNext(out as Record<string, unknown>)); return }
           const answer = await restart(port)
           d.ops.logRestart(who, answer)
-          send(200, { ...out, restart: answer })
+          send(200, { ...out, restart: withNext(answer) })
         }
         // #898 review P2: an unexpected failure still answers the request instead of leaving it hanging.
-        const failed = (error: unknown): void => { try { send(500, { ok: false, code: 'failed', error: String((error as Error)?.message ?? error) }) } catch { /* already answered */ } }
+        const failed = (error: unknown): void => { try { send(500, { ok: false, code: 'failed', error: String((error as Error)?.message ?? error), next: nodeOpsRefusalNext('failed') }) } catch { /* already answered */ } }
         if (f.action === 'install') {
-          if (typeof f.tgz !== 'string' || typeof f.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(f.sha256)) { send(400, { ok: false, code: 'input', error: 'install takes tgz (base64) and sha256 (hex)' }); return }
+          if (typeof f.tgz !== 'string' || typeof f.sha256 !== 'string' || !/^[0-9a-fA-F]{64}$/.test(f.sha256)) { send(400, { ok: false, code: 'input', error: 'install takes tgz (base64) and sha256 (hex)', next: nodeOpsRefusalNext('input-install') }); return }
           // #936: how the profile declares it; the CLI says npm when the tarball is the registry's own for that version.
-          if (f.declare !== undefined && f.declare !== 'npm' && f.declare !== 'file') { send(400, { ok: false, code: 'input', error: 'declare is npm or file' }); return }
+          if (f.declare !== undefined && f.declare !== 'npm' && f.declare !== 'file') { send(400, { ok: false, code: 'input', error: 'declare is npm or file', next: nodeOpsRefusalNext('input-declare') }); return }
           void thenRestart(d.ops.install(Buffer.from(f.tgz, 'base64'), f.sha256, who, f.forceDeps === true, f.declare === 'npm' ? 'npm' : 'file')).catch(failed)
           return
         }
         if (f.action === 'rollback') {
-          if (f.id !== undefined && typeof f.id !== 'string') { send(400, { ok: false, code: 'input', error: 'id must be a backup id' }); return }
+          if (f.id !== undefined && typeof f.id !== 'string') { send(400, { ok: false, code: 'input', error: 'id must be a backup id', next: nodeOpsRefusalNext('input-rollback') }); return }
           void thenRestart(d.ops.rollback(who, f.id)).catch(failed)
           return
         }
         if (f.action === 'restart') {
-          void restart(port).then((answer) => { d.ops.logRestart(who, answer); send(200, answer) }).catch(failed)
+          void restart(port).then((answer) => { d.ops.logRestart(who, answer); send(200, withNext(answer)) }).catch(failed)
           return
         }
-        send(400, { ok: false, code: 'input', error: 'action must be install, rollback or restart' })
+        send(400, { ok: false, code: 'input', error: 'action must be install, rollback or restart', next: nodeOpsRefusalNext('input-action') })
       }, MAX_NODE_OPS_BODY_BYTES)
     }),
   }), 'a2a: owner node operations')
