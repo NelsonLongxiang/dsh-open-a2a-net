@@ -64,6 +64,7 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['needs-input', 200],
   ['already-decided', 200],
   ['not-owner', 200],
+  ['op', 200],
   // #282 review round 4: the owner-delegates revoke and pair-deny routes answer 200 with not-found when the id names
   // nothing live; the face says so rather than leaving a bare { ok: false } to be read as a fault of this host.
   ['not-found', 200],
