@@ -5,6 +5,14 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
+## 下一版（版号未定，尚未发布）
+
+本节在发版前由发版 PR 补全；现在只先记下不能漏的升级注意。
+
+### 升级注意
+
+- **作废记录区分浏览器与代理令牌，降级会丢后者（#1210，#1212）**：`tasks.json` 里回执容量的作废记录现在如实写 `by: 'owner-browser'` 或 `by: 'owner-delegate'`（带 `delegateId`）。降级到不含本改动的旧版本后，旧版本在下次写 `tasks.json` 时会丢掉 `by: 'owner-delegate'` 的记录；属主代理审计文件不受影响。此前的记录不回填，不论当时走哪条路都写着 `owner-browser`。
+
 ## 0.8.9（正式版，已发布到 npm 的 `latest` 标签）
 
 - 状态（2026-12-07 按标签与 npmjs 读回核正）：标签 `v0.8.9` 指向发布提交 `1fa1ed4175abc2b4b393ca3642dce2f5fb942ad1`（父为属主钉定的截点 `next/0.8@2a9b983b`，#1192 的合并提交；发布提交快进推到 `next/0.8`）。npmjs 发布时间 `2026-12-07T22:39:20.306Z`；`dist.shasum=3f0ed3eecfbb664cdd5108171e06109b9684be8e`，`dist.integrity=sha512-2a3wUjKtlhuooBXeG6+0d1bA0Gvw7xE0D6VZryjlvxegNX86Vq7odLEIYA9cnaj+H22dEb0N9FS5Q6zNJcLoYA==`。包 `nelsonlongxiang-dsh-open-a2a-net-0.8.9.tgz`：2,839,785 字节，560 个文件，sha256 `9ccdc4ed3b3b77d0485b9794088ff570efd1a80d70049d24f428da7ec412f327`；从 npmjs 下载后重算 sha1、sha256 与本地打包一致，全新目录安装后 `a2a-net --version` 输出 `0.8.9`。打包环境：Windows、Node v24.12.0、pnpm 11.28.5。发布命令按[发布闸门](release-gate.md)第 3 条带 `--@nelsonlongxiang:registry=https://registry.npmjs.org/`（只带 `--registry` 会被作用域配置改投内网源）。GitHub 上没有对应的 Release 条目。

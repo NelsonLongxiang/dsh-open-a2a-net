@@ -372,3 +372,116 @@ describe('#903 P1 blueprint card on a real node', () => {
     } finally { await n.ctx.fiber.dispose() }
   })
 })
+
+describe('#903 (3): one approval of the P0 card also gives the touched teams\' confirmation', () => {
+  const DECISIONS = '/__dsh_a2a/superagent/decisions'
+  /** A delegate's change to an existing team's rules, reviewed pass: a team confirmation card and the P0 card both exist. */
+  async function draftRules(n: Node, tag: string) {
+    const made = await n.asDelegate('POST', BUILDER_ROUTE, { action: 'request', builder: BUILDER_ID, scene: tag, text: 'tighten intake' })
+    expect(made.body, JSON.stringify(made.body)).toMatchObject({ ok: true })
+    const proposed = await tool(n, 'superagent_blueprint_propose', { summary: tag, ops: [{ op: 'team.rules.set', params: { team: 'primary', scope: 'team', value: RULES_V2 } }] })
+    expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+    expect(String(proposed.next)).toContain('primary')
+    const id = String(proposed.id)
+    const sha = String((await n.asDelegate('GET', `${BUILDER_ROUTE}?view=blueprint&id=${id}`)).body.blueprint.sha256)
+    const pass = await n.asDelegate('POST', BUILDER_ROUTE, { action: 'review', blueprint: id, sha256: sha, verdict: 'pass', notes: 'checked' })
+    expect(pass.body.p0Card, JSON.stringify(pass.body)).toMatchObject({ ok: true })
+    const team = (await cards(n)).find(c => c.by === id && c.source === 'staffing')
+    expect(team).toBeDefined()
+    return { id, p0: String(pass.body.p0Card.card), team: String(team!.id) }
+  }
+  const stored = (n: Node, id: string) => (JSON.parse(readFileSync(join(n.home, 'a2a', 'superagent', 'staffing.json'), 'utf8')) as { entries: Array<Record<string, any>> }).entries.find(e => e.id === id)!
+  const ledgerRow = (n: Node, id: string) => (JSON.parse(readFileSync(join(n.home, 'a2a', 'blueprint-cards.json'), 'utf8')) as { rows: Array<Record<string, any>> }).rows.find(r => r.blueprint === id)!
+  const desk = async (n: Node, id: string) => (await cards(n)).filter(c => c.by === id).map(c => String(c.source)).sort()
+  const rulesText = (n: Node) => readFileSync(join(n.home, 'a2a', 'superagent', 'rule-changes.json'), 'utf8')
+  const rulesMoved = (n: Node) => revisionOnDisk(n, 'team')
+  const decide = (n: Node, card: string, option: string) => n.asOwner('POST', DECISIONS, { id: card, how: 'choose', option })
+
+  it('the card says which teams it covers; the one approval runs the change at once and takes the team card back', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const before = rulesMoved(n)
+      const d = await draftRules(n, 'cover')
+      expect(await desk(n, d.id)).toEqual(['blueprint', 'staffing'])
+      const reason = String((await cardOf(n, d.id))?.reason)
+      expect(reason).toContain('批准本卡同时代替这些团队的确认卡')
+      expect(reason).toContain('- primary：team.rules.set')
+
+      expect((await approve(n, d.p0, BLUEPRINT_APPROVE)).body).toMatchObject({ ok: true, approved: true })
+      await vi.waitFor(() => { expect(ledgerRow(n, d.id)).toMatchObject({ state: 'done', note: 'done', covers: ['primary'] }) })
+      expect(stored(n, d.id)).toMatchObject({ state: 'done', cards: { primary: { state: 'confirmed', via: expect.stringContaining(d.p0) } } })
+      expect(rulesMoved(n)).toBe(before + 1)
+      expect(rulesText(n)).toContain(d.id)
+      expect(await desk(n, d.id)).toEqual([])
+      // The team card is gone, so a late click on it changes nothing.
+      expect((await decide(n, d.team, '不执行')).body.ok).toBe(false)
+      expect(stored(n, d.id).state).toBe('done')
+    } finally { await n.ctx.fiber.dispose() }
+  })
+
+  it('after the 72 hours nothing runs: the approval is refused, and confirming the team card afterwards runs nothing either', async () => {
+    const n = await bootRealNode()
+    let current = n
+    try {
+      await makeTeam(n)
+      const before = rulesMoved(n)
+      const d = await draftRules(n, 'late')
+      await n.ctx.fiber.dispose()
+      ageBlueprint(n, d.id, 73)
+      const n2 = await bootRealNode({ home: n.home, delegate: n.delegate })
+      current = n2
+      expect((await approve(n2, d.p0, BLUEPRINT_APPROVE)).body).toMatchObject({ ok: false, code: 'expired' })
+      expect((await decide(n2, d.team, '确认执行')).body).toMatchObject({ ok: true, confirmed: true })
+      expect(stored(n2, d.id)).toMatchObject({ state: 'awaiting' })
+      expect(stored(n2, d.id).agreed).toBeUndefined()
+      expect(rulesMoved(n2)).toBe(before)
+    } finally { await current.ctx.fiber.dispose() }
+  })
+
+  it('declining the P0 card runs nothing and leaves the team card; withdrawing then takes it back', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const d = await draftRules(n, 'no')
+      expect((await approve(n, d.p0, BLUEPRINT_DECLINE)).body).toMatchObject({ ok: true, approved: false })
+      expect(stored(n, d.id).state).toBe('awaiting')
+      expect(await desk(n, d.id)).toEqual(['staffing'])
+      expect((await n.asDelegate('POST', BUILDER_ROUTE, { action: 'withdraw', blueprint: d.id })).body).toMatchObject({ ok: true, state: 'withdrawn' })
+      expect(await desk(n, d.id)).toEqual([])
+    } finally { await n.ctx.fiber.dispose() }
+  })
+
+  it('a team card refused while the P0 card is open takes the P0 card off the desk', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const d = await draftRules(n, 'refused')
+      expect((await decide(n, d.team, '不执行')).body).toMatchObject({ ok: true, confirmed: false })
+      await vi.waitFor(async () => { expect(await desk(n, d.id)).toEqual([]) })
+      expect(ledgerRow(n, d.id)).toMatchObject({ state: 'superseded', note: 'the blueprint is refused' })
+      expect((await approve(n, d.p0, BLUEPRINT_APPROVE)).body.ok).toBe(false)
+      expect(stored(n, d.id).state).toBe('refused')
+    } finally { await n.ctx.fiber.dispose() }
+  })
+
+  it('a card raised before it listed any team covers none: the approval waits for the team card, as it did', async () => {
+    const n = await bootRealNode()
+    let current = n
+    try {
+      await makeTeam(n)
+      const d = await draftRules(n, 'old')
+      await n.ctx.fiber.dispose()
+      const file = join(n.home, 'a2a', 'blueprint-cards.json')
+      const ledger = JSON.parse(readFileSync(file, 'utf8')) as { rows: Array<Record<string, any>> }
+      for (const row of ledger.rows) delete row.covers
+      writeFileSync(file, JSON.stringify(ledger))
+      const n2 = await bootRealNode({ home: n.home, delegate: n.delegate })
+      current = n2
+      expect((await approve(n2, d.p0, BLUEPRINT_APPROVE)).body).toMatchObject({ ok: true, approved: true })
+      await vi.waitFor(() => { expect(ledgerRow(n2, d.id)).toMatchObject({ state: 'done', note: 'awaiting' }) })
+      expect(stored(n2, d.id)).toMatchObject({ state: 'awaiting', cards: { primary: { state: 'open' } } })
+      expect(await desk(n2, d.id)).toEqual(['staffing'])
+    } finally { await current.ctx.fiber.dispose() }
+  })
+})

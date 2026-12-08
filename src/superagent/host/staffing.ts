@@ -102,8 +102,8 @@ export interface StaffingEntry {
   state: ChangeState
   /** The owner's agreement (owner-local): when and how it was given. */
   agreed?: { readonly at: string; readonly via: string }
-  /** One confirmation card per existing team the change touches: its card id and state. */
-  cards: Record<string, { card?: string; state: 'open' | 'confirmed' | 'refused' }>
+  /** One confirmation card per existing team the change touches: its card id and state; `via` when another approval stood in for it. */
+  cards: Record<string, { card?: string; state: 'open' | 'confirmed' | 'refused'; via?: string }>
   steps: Array<{ op: StaffingOp; state: StepState; error?: string; result?: Record<string, string> }>
   /** BS2: each existing team's rule set this change touches, at its revision when it was recorded (`<team>|<scope>`). */
   bases?: Record<string, number>
@@ -123,6 +123,8 @@ export interface StaffingTeam {
   ticketOf?(session: string): string | undefined
   /** A confirmation card on this team for one change; its id. */
   proposeStaffingCard(changeId: string, question: string, reason: string, level: 'P0' | 'P1'): string | undefined
+  /** Take an undecided confirmation card off the owner's desk. */
+  withdrawStaffingCard?(cardId: string): void
   /** BS2: a rule set's revision (`team`, `dispatch`, `member:<session>`), and one line in its history. */
   ruleRevision?(scope: string): number
   recordRuleChange?(scope: string, change: { by: string; reason: string }): void
@@ -136,6 +138,8 @@ export interface StaffingDeps {
    * taken off the owner's desk and voided in the ledger, so no entry point can leave an orphan card behind.
    */
   readonly onWithdrawn?: (id: string, reason?: string) => void
+  /** #903 (3): a change reached refused, done, failed or partial, so a card still asking about it is stale. Called after that is saved. */
+  readonly onEnded?: (id: string, state: ChangeState) => void
   /** #903 B7: optional delegate request thread + pass-review attribution for ruleset history lines. */
   readonly blueprintAttribution?: (entry: StaffingEntry) => BlueprintHistoryAttribution | undefined
   readonly now: () => string
@@ -545,18 +549,32 @@ export class StaffingExecutor {
     return { ok: true, entry }
   }
 
-  /** The owner agreed to an `owner-local` change (the builder's D10 gate, or the owner's control route). */
-  async agree(id: string, via: string): Promise<{ ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }> {
+  /**
+   * The owner agreed to an `owner-local` change (the builder's D10 gate, or the owner's control route). `covers` names teams
+   * whose confirmation this same approval gives (#903 (3): the P0 blueprint card, which only the browser owner decides and
+   * which lists them); their open cards are taken back. No other caller passes it.
+   */
+  async agree(id: string, via: string, options: { readonly covers?: readonly string[] } = {}): Promise<{ ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }> {
     const entry = this.get(id)
     if (entry === undefined) return { ok: false, code: 'unknown', error: `no staffing change ${id}` }
     if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `change ${id} is ${entry.state}` }
     const wrong = this.wrongHost(entry.targetHost)
     if (wrong !== undefined) {
       entry.state = 'refused'; entry.reason = wrong.error; entry.finished = this.d.now(); this.save()
+      this.takeBackCards(entry)
+      this.d.onEnded?.(id, entry.state)
       return { ok: false, code: wrong.code, error: wrong.error }
     }
     entry.agreed = { at: this.d.now(), via }
+    const covered: Array<[string, string | undefined]> = []
+    for (const teamId of options.covers ?? []) {
+      const card = entry.cards[teamId]
+      if (card?.state !== 'open') continue
+      card.state = 'confirmed'; card.via = via
+      covered.push([teamId, card.card])
+    }
     this.save()
+    for (const [teamId, card] of covered) if (card !== undefined) this.d.team(teamId)?.withdrawStaffingCard?.(card)
     if (this.ready(entry)) await this.run(entry)
     return { ok: true, entry }
   }
@@ -569,7 +587,13 @@ export class StaffingExecutor {
     card.state = confirmed ? 'confirmed' : 'refused'
     if (!confirmed) { entry.state = 'refused'; entry.reason = `team ${teamId} refused it on its card`; entry.finished = this.d.now() }
     this.save()
+    if (!confirmed) { this.takeBackCards(entry); this.d.onEnded?.(id, entry.state) }
     if (confirmed && this.ready(entry)) await this.run(entry)
+  }
+
+  /** The other teams' cards of a change that is over: nothing is left to confirm. */
+  private takeBackCards(entry: StaffingEntry): void {
+    for (const [teamId, card] of Object.entries(entry.cards)) if (card.state === 'open' && card.card !== undefined) this.d.team(teamId)?.withdrawStaffingCard?.(card.card)
   }
 
   private ready(entry: StaffingEntry): boolean {
@@ -598,6 +622,7 @@ export class StaffingExecutor {
     entry.state = 'withdrawn'
     entry.finished = this.d.now()
     this.save()
+    this.takeBackCards(entry)
     this.d.onWithdrawn?.(id)
     return { ok: true }
   }
@@ -611,6 +636,7 @@ export class StaffingExecutor {
     if (reason !== undefined && reason.trim() !== '') entry.reason = reason.trim().slice(0, 500)
     entry.finished = this.d.now()
     this.save()
+    this.takeBackCards(entry)
     this.d.onWithdrawn?.(id, reason)
     return { ok: true, entry }
   }
@@ -626,6 +652,11 @@ export class StaffingExecutor {
   }
 
   private async run(entry: StaffingEntry): Promise<void> {
+    await this.execute(entry)
+    this.d.onEnded?.(entry.id, entry.state)
+  }
+
+  private async execute(entry: StaffingEntry): Promise<void> {
     const wrong = this.wrongHost(entry.targetHost)
     if (wrong !== undefined) {
       entry.state = 'failed'; entry.reason = wrong.error; entry.finished = this.d.now()

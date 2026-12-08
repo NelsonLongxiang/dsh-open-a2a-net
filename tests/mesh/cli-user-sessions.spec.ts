@@ -321,6 +321,10 @@ describe('user session prompt', () => {
     expect(r.out + r.err).toContain('user ticket release-slot --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket supersede --team ID <old ticket id>')
   })
+  it('the help names skip as a delivery score, like the command itself does (#1244)', async () => {
+    const r = await run('help')
+    expect(r.out + r.err).toContain('user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]')
+  })
 })
 
 describe('#951 S1 user session state', () => {

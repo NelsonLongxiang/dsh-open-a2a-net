@@ -151,7 +151,7 @@ export interface SuperagentMembersView {
   readonly members: readonly SuperagentMemberRow[]
 }
 import { agentLedEnd, clip, TEXT_CAP, presetRefusal, notTakenText, OTHER_TICKETS_SHOWN, ORIGIN_LINE_NOTE, OBSERVER_LINE, candidateCard, senderListEffect, YGL_WRITE, yglCardLines, yglRouterLine } from './cards.ts'
-import { teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
+import { teamYglHome, teamYglProject, teamYglScope, YGL_UNKNOWN } from './ygl-home.ts'
 import { NamedDispatch, WAIT, SWAP } from './named-dispatch.ts'
 import { RootDispatch, childLabel, isChildTeam } from './root-dispatch.ts'
 import { splitTeamRef } from '../../canvas-member.ts'
@@ -222,8 +222,9 @@ export function workerRemotes(settings: Pick<TeamSettings, 'remoteMembers' | 'bo
   return settings.remoteMembers.map(r => r.ref).filter(ref => !bots.has(ref.split('@')[0]))
 }
 
-/** The credential-access audit: at most one owner card per session and kind in this long, and how many hits are kept. */
+/** The credential-access audit: at most one owner card per session and kind in this long (pathless hits), and 24h per (session, kind, path) (#1241). */
 export const CREDENTIAL_CARD_GAP_MS = 10 * 60_000
+export const CREDENTIAL_PATH_CARD_GAP_MS = 24 * 60 * 60_000
 /** The credential-access card's two options that act (ticket 4351d67f), only on the owner's own choice. */
 export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK = '在团队设置里禁用这个工具'
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
@@ -339,8 +340,10 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; recordOnly?: true }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; recordOnly?: true }> = []
   private readonly credentialCardAt = new Map<string, number>()
+  // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
+  private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -5745,6 +5748,9 @@ export class SuperagentHost {
     return out.ok ? out.id : undefined
   }
 
+  /** Take back one undecided confirmation card of a change: it is covered, or the change is over. */
+  withdrawStaffingCard(cardId: string): void { if (this.decisions.get(cardId)?.source === 'staffing') this.decisions.withdraw(cardId) }
+
   /** The router decided (a routing call): its turns work again, and a failure it had is over. */
   routerDecided(): void { this.routerFailure = undefined }
 
@@ -5898,25 +5904,61 @@ export class SuperagentHost {
    * @returns the kinds recorded, whether or not a card was raised.
    */
   auditCall(session: string, role: string, tool: string, args: unknown): CredentialKind[] {
-    const { kinds, card: cardKinds } = credentialVerdict(tool, args)
+    const { kinds, card: cardKinds, paths } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
     const preview = redactedPreview(args)
-    const key = `${session}|${cardKinds.join(',')}`
-    const last = this.credentialCardAt.get(key)
+    const raiseKinds: CredentialKind[] = []
+    const pathlessKinds: CredentialKind[] = []
+    let dedupedCard: string | undefined
+    for (const kind of cardKinds) {
+      const kindPaths = paths?.[kind]
+      if (kindPaths === undefined || kindPaths.length === 0) {
+        pathlessKinds.push(kind)
+        continue
+      }
+      let fresh = false
+      for (const path of kindPaths) {
+        const prev = this.credentialPathCard.get(`${session}|${kind}|${path}`)
+        if (prev === undefined || nowMs - prev.at >= CREDENTIAL_PATH_CARD_GAP_MS) fresh = true
+        else if (dedupedCard === undefined && prev.card !== undefined) dedupedCard = prev.card
+      }
+      if (fresh) raiseKinds.push(kind)
+    }
+    if (pathlessKinds.length > 0) {
+      const pathlessKey = `${session}|${pathlessKinds.join(',')}`
+      const last = this.credentialCardAt.get(pathlessKey)
+      if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...pathlessKinds)
+    }
     let card: string | undefined
-    if (cardKinds.length > 0 && (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS)) {
-      this.credentialCardAt.set(key, nowMs)
+    if (raiseKinds.length > 0) {
       const who = this.displayName(session)
-      const what = cardKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
+      const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
       const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用触及${what}（${at}）`, reason: `宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
-      if (out.ok) card = out.id
+      if (out.ok) {
+        card = out.id
+        if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
+          this.credentialCardAt.set(`${session}|${pathlessKinds.join(',')}`, nowMs)
+        }
+        // Prune expired 24h dedup entries on write so the map stays bounded over long host uptimes.
+        for (const [k, entry] of this.credentialPathCard) {
+          if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialPathCard.delete(k)
+        }
+        for (const kind of raiseKinds) {
+          const kindPaths = paths?.[kind]
+          if (kindPaths === undefined) continue
+          for (const path of kindPaths) this.credentialPathCard.set(`${session}|${kind}|${path}`, { at: nowMs, card })
+        }
+      }
     }
-    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
+    const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
+    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
-    if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
+    if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, raiseKinds.join(','))
+    else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, tool, cardKinds.join(','))
+    else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
     return kinds
   }
