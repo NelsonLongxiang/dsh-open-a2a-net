@@ -750,9 +750,8 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): number 
   let at = from + 1, operands = own.operands
   while (at < list.length) {
     const item = list[at]!
-    if (item === '--') return at + 1 + operands
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) at++
-    else if (item.startsWith('-')) at += own.values.has(item) ? 2 : 1
+    // `--` ends the options and an assignment is skipped by the caller: neither needs a rule of its own here.
+    if (item.startsWith('-')) at += own.values.has(item) ? 2 : 1
     else if (operands > 0) { operands--; at++ }
     else return at
   }
