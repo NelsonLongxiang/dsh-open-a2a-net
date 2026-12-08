@@ -44,6 +44,19 @@ describe('#282 S1 R5 control gate refusals', () => {
     for (const step of steps) expect(step).not.toMatch(/fixture|dshod_|\/Users\/|C:\\|127\.0\.0\.1/)
   })
 
+  it('each step names what the gate really asks for', () => {
+    const said: Record<ControlRefusalCode, readonly string[]> = {
+      unauthorized: ['X-API-Key', 'logged-in browser'],
+      'untrusted-origin': ['another site', 'apiKey', 'loopback', 'logged-in browser'],
+      'owner-delegate-scope': ['delegate whose scope covers', 'logged-in browser'],
+      'too-large': ['at most 10 bytes'],
+      'malformed-body': ['one JSON object', 'not an array, a string or null'],
+      'text-corrupted': ['UTF-8', 'nothing was stored'],
+      'internal-error': ['"control route failed"'],
+    }
+    for (const code of CODES) for (const part of said[code]) expect(controlRefusalNext(code, 10), code).toContain(part)
+  })
+
   it('a keyed node: no key is 401, another site 403, a delegate outside its scope 403', async () => {
     const { home, node, send } = await boot(key)
     try {
