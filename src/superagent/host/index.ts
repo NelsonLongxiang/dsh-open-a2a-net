@@ -56,7 +56,7 @@ import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TR
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
-import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
+import { authoredNote, proxyNotePrefix, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -2744,7 +2744,7 @@ export class SuperagentHost {
    * #1049: write a ticket note through the engine and stamp its author in the same unit of work. Delivery to the member runs
    * in a microtask after this returns, so the member never reads the note unstamped. The author is the caller's role, set by
    * the host at the write site; nothing in the note's text can choose it.
-   * @param author - owner, observer, router or host.
+   * @param author - owner, delegate (#1248), observer, router or host.
    * @throws what the engine throws: an unknown or ended ticket.
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
@@ -2754,8 +2754,9 @@ export class SuperagentHost {
       // `waitsForPerson` and reach the parked holder as a new delivery. Upstream `engine.note()` writes an
       // automatic `kind: 'note'` input that `Tickets.addInput` holds back while `waitsForPerson(ticket)` is true;
       // attaching a human workbench trigger delivers directly to the ticket (bypassing the router) and lifts the wait.
-      if (author === 'owner' && current !== undefined && !current.ended && waitsForPerson(current)) {
-        const trigger = this.workbenchTrigger(text)
+      // #1248: a delegate holds the owner's delegated authority, so its note lifts the wait too; the trigger says whose it is.
+      if ((author === 'owner' || author === 'delegate') && current !== undefined && !current.ended && waitsForPerson(current)) {
+        const trigger = this.workbenchTrigger(text, undefined, undefined, author === 'delegate' ? { ownerProxy: true } : undefined)
         this.engine.receive(trigger)
         this.engine.attach(ticketId, trigger.id)
         const updated = this.store.tickets.get(ticketId)!
@@ -6042,8 +6043,9 @@ export class SuperagentHost {
    * answers it by the option's text, id (o2) or number (2) with the text as its words, exactly as deciding the card does; a
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
+   * @param proxy - #1248: the owner delegate the request was proven with; absent when the browser owner sent it.
    */
-  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
     const body = text.trim()
     const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
@@ -6070,13 +6072,15 @@ export class SuperagentHost {
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
       const known = new Set(ticket.inputs.map(input => input.id))
-      try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      const author = proxy === undefined ? 'owner' : 'delegate'
+      const prefix = proxy === undefined ? '[属主留言]' : proxyNotePrefix(proxy)
+      try { this.noteAs(ticketId, `${prefix} ${body}`, author) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
       // #929 gap 2: say where the note stands now, from the fields the host already keeps (nothing new is stored). Delivery runs
       // right after this returns, so it usually reads `queued` here; `user request status <triggerId>` reads it again later.
       const after = this.store.tickets.get(ticketId)
       const written = after?.inputs.findLast(input => !known.has(input.id) && (input.kind === 'note' || input.kind === 'trigger'))
-      return { ok: true, noted: true, ticketId, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
+      return { ok: true, noted: true, ticketId, author, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
     }
     const cardId = ticketCardId(ticket.id, ticket.attention.question)
     if (hasFiles && (typeof expectedQuestionVersion !== 'string' || expectedQuestionVersion.trim() === '')) {
