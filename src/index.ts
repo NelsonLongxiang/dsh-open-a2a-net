@@ -182,6 +182,7 @@ import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
+import { projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
@@ -2342,7 +2343,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2503,6 +2504,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return { ok: true }
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
+    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
+    // No source kinds are named as an agent's (observerContextAgentKinds), so every user line stays redacted.
+    sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
@@ -2564,6 +2568,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
+    externalMarkOf: id => nodeTaint.of(id) !== '',
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
@@ -2589,6 +2594,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
     forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
     score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+    skip: (proof: unknown, teamId: string, id: string, reason: string, feedback = '') => superagentTeams?.get(teamId)?.skipDeliverable(proof, id, reason, feedback) ?? { ok: false, code: 'team' },
   } as never)
   // #951 S6: lets a plugin's own read-only route (dsh-prompt-templates /lessons/summary, #95) verify an owner delegate for
   // one action and seat against the same book and audit the control API uses.

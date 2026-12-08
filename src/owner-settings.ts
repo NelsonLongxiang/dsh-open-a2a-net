@@ -90,6 +90,37 @@ export function parseOwnerNetworkPeersOp(
   return { ok: true, op: { action: 'network.peer.remove', url, nextPeers: currentPeers.filter(x => x !== url) } }
 }
 
+export type OwnerSettingsRefusalCode =
+  | 'method' | 'owner-proof' | 'owner-auth-unavailable' | 'owner-delegate' | 'owner-delegate-scope' | 'on-behalf-of'
+  | 'seat-names' | 'network-peers' | 'peer-exists' | 'peer-missing' | 'peer-in-use'
+  | 'no-recognized-keys' | 'credentials' | 'audit' | 'write-failed'
+
+/**
+ * #282 S1 R2e: one next step for each refusal `/__dsh_a2a/owner-settings` writes after the shared control gate.
+ * Fixed text: names no token, path or host.
+ * @param code - the refusal's code.
+ * @returns the step to take.
+ */
+export function ownerSettingsRefusalNext(code: OwnerSettingsRefusalCode): string {
+  switch (code) {
+    case 'method': return 'read the settings with GET, change them with POST'
+    case 'owner-proof': return 'log in as the DSH browser owner at this host\'s own address, or present an owner delegate token; nothing was changed'
+    case 'owner-auth-unavailable': return 'restore or upgrade the host DSH browser owner auth service, then retry; nothing was changed'
+    case 'owner-delegate': return 'the owner delegate token presented here was not accepted: send a valid one, or drop that header and use the logged-in browser owner session'
+    case 'owner-delegate-scope': return 'a scoped owner delegate token cannot be used here (no delegate scope covers owner settings): use the logged-in browser owner session'
+    case 'on-behalf-of': return 'send a valid on-behalf-of header carrying both id and name, or drop it, then retry'
+    case 'seat-names': return 'send seatNames (not seatName) as a map from full local session ids to display names; leave an id out to clear its name; nothing was written'
+    case 'network-peers': return 'send network as {"peers":{"add":URL}} or {"peers":{"remove":URL}} with one plain http(s) URL; nothing was written'
+    case 'peer-exists': return 'there is nothing to add: GET lists this URL under network.peers already'
+    case 'peer-missing': return 'read network.peers with GET and send the URL to remove exactly as it is listed there'
+    case 'peer-in-use': return 'first take that URL out of originClaimByPeer in this host\'s a2a config and have the host load the change, then send the remove again'
+    case 'no-recognized-keys': return 'send at least one of teamJoinAllowlist, teamScope, announce, seatNames or network with the type GET shows; nothing was written'
+    case 'credentials': return 'add the a2a config, with the keys the error names, to the home patch layer by hand first, then send the change again; nothing was written'
+    case 'audit': return 'nothing was done: restore the host\'s owner audit log so it can be written, then retry; a new token or login will not help'
+    case 'write-failed': return 'clear what the error names, read the settings with GET to see what is in effect, then send what is still missing'
+  }
+}
+
 /** Shared validation for boot config and owner POST; labels are plain text, never handles or authority. */
 export function parseSeatNames(value: unknown): Record<string, string> | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length > 1024) return undefined

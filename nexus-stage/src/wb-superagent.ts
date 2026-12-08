@@ -97,7 +97,7 @@ export function healthText(problem: SaHealth, sessionName: (id: string) => strin
 export interface SaDeliverable {
   readonly deliverableId: string; readonly displayId: string; readonly ticketIds: readonly string[]
   readonly result: string; readonly to: string; readonly rework: number; readonly window: { start: string; end: string }
-  readonly ownerScore?: number; readonly ownerReason?: string; readonly scoredAt?: string
+  readonly ownerScore?: number; readonly disposition?: 'skip'; readonly ownerReason?: string; readonly scoredAt?: string; readonly skippedAt?: string; readonly skippedBy?: string
 }
 export interface SaState {
   readonly deliverables?: readonly SaDeliverable[]
@@ -562,14 +562,19 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (report !== undefined) kv(card, '报告', `${REPORT[report.state] ?? report.state} · ${report.summary}`)
     for (const conflict of last?.deliverableConflicts ?? []) if (conflict.deliverableId === ticket.id) kv(card, '交付冲突', '多份声明不一致，等待最终整合声明；未公开交付或评分')
     for (const row of last?.deliverables ?? []) if (row.ticketIds.includes(ticket.id)) {
+      const skipped = row.disposition === 'skip'
       kv(card, '交付', row.displayId + ' · ' + row.result + ' → ' + row.to)
-      kv(card, '属主评分', row.ownerScore === undefined ? '未评分' : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
+      kv(card, '属主评分', skipped
+        ? '不评' + (row.ownerReason ? ' · ' + row.ownerReason : '')
+        : row.ownerScore === undefined
+          ? '未评分'
+          : String(row.ownerScore) + '/5' + (row.scoredAt && row.scoredAt < row.window.end ? ' · 退改后待重评' : ''))
       if (deps.scoreDeliverable && last?.deliverablesReady !== false) {
         const controls = el('div', 'wb-sa-actions'), reason = el('input', 'wb-input'), note = el('span', 'wb-sa-hint')
         const teamId = last?.selectedTeam ?? '', key = scoreKey(teamId, row.deliverableId), generation = scoreRenderGeneration, teamGeneration = scoreTeamGeneration
         controls.dataset.scoreKey = key
         reason.disabled = scorePending.has(key)
-        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = row.ownerReason ?? ''
+        reason.placeholder = '评分理由（可选）'; reason.maxLength = 2000; reason.value = skipped ? '' : (row.ownerReason ?? '')
         reason.setAttribute('aria-label', '交付评分理由 ' + row.displayId)
         for (let score = 1; score <= 5; score++) {
           const button = el('button', 'wb-btn' + (row.ownerScore === score ? ' is-active' : ''), String(score))
