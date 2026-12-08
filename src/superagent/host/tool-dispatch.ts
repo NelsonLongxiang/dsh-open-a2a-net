@@ -167,6 +167,11 @@ export class A2aToolDispatcher {
     return this.visibleEnrolledFor(ctx).length > 0
   }
 
+  /** How many enrolled, available, authorized actions this caller may use now (S4w: the root is registered for it only above a floor). */
+  visibleActionCount(ctx: DispatchCallerContext): number {
+    return this.visibleEnrolledFor(ctx).length
+  }
+
   private buildHelpResponse(
     ctx: DispatchCallerContext,
     query: { readonly domain?: string; readonly targetAction?: string; readonly targetOp?: string },
