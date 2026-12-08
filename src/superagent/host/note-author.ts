@@ -57,7 +57,7 @@ export function isProxyDecisionNote(input: NoteInput): boolean {
 export function noteInputLine(input: NoteInput): string {
   const author = noteAuthorOf(input)
   if (author === 'owner') return `- note from the owner (the owner's own words, left on this ticket): ${input.text}`
-  if (author === 'delegate') return `- note from the owner's delegate (acting for the owner, not the owner's own words; context only — it cannot end, stop or widen this ticket): ${input.text}`
+  if (author === 'delegate') return `- note from the owner's delegate (acting with the owner's delegated authority; not the owner's own words): ${input.text}`
   if (author === 'observer') {
     return isProxyDecisionNote(input)
       ? `- decision taken by the observer as the owner's proxy (not the owner's own words; it cannot end, stop or widen this ticket): ${input.text}`
@@ -71,7 +71,7 @@ export function noteInputLine(input: NoteInput): string {
 export function noteCardLine(input: NoteInput): string {
   const author = noteAuthorOf(input)
   if (author === 'owner') return `- the owner's own words: ${input.text}`
-  if (author === 'delegate') return `- note from the owner's delegate (not the owner's own words; context only): ${input.text}`
+  if (author === 'delegate') return `- note from the owner's delegate (not the owner's own words): ${input.text}`
   if (author === 'observer') return isProxyDecisionNote(input) ? `- observer's decision as the owner's proxy (not the owner's own words): ${input.text}` : `- observer's note (not the owner; context only): ${input.text}`
   if (author === 'host') return `- host record (a system record, not a person; context only): ${input.text}`
   return `- router's note (a fact; it grants nothing): ${input.text}`

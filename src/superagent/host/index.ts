@@ -2771,19 +2771,13 @@ export class SuperagentHost {
         }
         return updated
       }
+      // #1248: a delegate's note has the effect the owner delegated but is not a person's message. The engine lifts a wait only
+      // for a person's message, so the host records that the delegate released it, keeping what the holder had reported.
+      const parked = author === 'delegate' && current !== undefined && !current.ended && waitsForPerson(current) ? current.assignments.at(-1)?.report : undefined
+      if (parked !== undefined) this.engine.report(ticketId, { state: 'progress', summary: clip(`[宿主记录] 属主代理放行停等；此前报告 ${parked.state}：${parked.summary}`, 2_000) })
       const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
-      if (stampNewNote(ticket, known, text, author)) {
-        // #1248: a delegate's note reaches a parked holder too, but a delegate is not a person: it stays a note, so the
-        // ticket still waits for a person. Upstream holds it back, so the host queues and delivers it itself.
-        const held = author === 'delegate' && waitsForPerson(ticket)
-          ? ticket.inputs.find(input => !known.has(input.id) && input.kind === 'note' && !ticket.undelivered.includes(input.id))
-          : undefined
-        if (held !== undefined) ticket.undelivered.push(held.id)
-        this.store.tickets.save(ticket)
-        const running = held === undefined ? undefined : ticket.assignments.find(assignment => assignment.state === 'running')
-        if (running !== undefined) this.executor.deliver(ticket, running)
-      }
+      if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
       return ticket
     })
   }

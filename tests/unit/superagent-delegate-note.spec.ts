@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
  * #1248: a note left through the owner channel records who sent it. The browser owner's stays the owner's own words; one
- * proven with an owner delegate is the delegate's, by name, while keeping the authority that reaches a parked holder.
+ * proven with an owner delegate is the delegate's, by name, and still releases a ticket that waits for a person.
  */
 import { EventEmitter } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -13,7 +13,7 @@ import { registerSuperagentFaces } from '../../src/faces/superagent.ts'
 import { noteCardLine, proxyNotePrefix } from '../../src/superagent/host/note-author.ts'
 import { OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
-import { waitsForPerson } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
+import { ticketStage, waitsForPerson } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 
 async function makeTeam() {
@@ -50,9 +50,9 @@ describe('#1248: the sender of a note left through the owner channel', () => {
     try {
       expect(m.host.answer(m.ticketId, '代决：先发草稿', undefined, undefined, undefined, { name: 'sched' })).toMatchObject({ ok: true, noted: true, author: 'delegate' })
       expect(m.notes().map(n => [n.text, n.author])).toEqual([['[代理留言·sched] 代决：先发草稿', 'delegate']])
-      expect(noteCardLine(m.notes()[0]!)).toBe("- note from the owner's delegate (not the owner's own words; context only): [代理留言·sched] 代决：先发草稿")
+      expect(noteCardLine(m.notes()[0]!)).toBe("- note from the owner's delegate (not the owner's own words): [代理留言·sched] 代决：先发草稿")
       m.host.memberClaimed('session-m')
-      await vi.waitFor(() => { expect(m.toMember()).toContain("note from the owner's delegate (acting for the owner, not the owner's own words; context only") })
+      await vi.waitFor(() => { expect(m.toMember()).toContain("note from the owner's delegate (acting with the owner's delegated authority; not the owner's own words") })
       expect(m.toMember()).not.toContain('note from the owner (')
       expect(m.toMember()).not.toContain('[属主留言]')
     } finally { await m.host.stop() }
@@ -66,45 +66,40 @@ describe('#1248: the sender of a note left through the owner channel', () => {
     } finally { await m.host.stop() }
   })
 
-  it('delivers a delegate note to a parked holder without marking anything as a person\'s', async () => {
+  it.each(['blocked', 'failed'] as const)('releases a %s ticket on a delegate note, marked as the delegate\'s and not a person\'s', async state => {
     const m = await makeTeam()
     try {
-      expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
+      expect(m.host.report('session-m', { state, summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
       m.host.memberIdle('session-m')
       expect(waitsForPerson(m.host.store.tickets.get(m.ticketId)!)).toBe(true)
+      expect(m.host.executor.bindingOf('session-m')).toBeUndefined()
       const before = m.host.store.tickets.get(m.ticketId)!.inputs.length
       expect(m.host.answer(m.ticketId, '配置已补', undefined, undefined, undefined, { name: 'sched' })).toMatchObject({ ok: true, noted: true, author: 'delegate' })
       const after = m.host.store.tickets.get(m.ticketId)!
+      // Marked as the delegate's…
       const added = after.inputs.slice(before)
-      expect(added.map(input => input.kind)).toEqual(['note'])
-      expect(added.some(input => (input as { human?: boolean }).human === true)).toBe(false)
-      // A delegate is not a person: the ticket still waits for one.
-      expect(waitsForPerson(after)).toBe(true)
+      expect(added.map(input => [input.kind, (input as { author?: string }).author, (input as { text?: string }).text])).toEqual([['note', 'delegate', '[代理留言·sched] 配置已补']])
+      expect(after.inputs.slice(before).some(input => (input as { human?: boolean }).human === true)).toBe(false)
+      // …and the wait is lifted, as it is for the owner.
+      expect(waitsForPerson(after)).toBe(false)
+      expect(ticketStage(after)).toEqual({ stage: 'working' })
+      expect(after.assignments.at(-1)!.report).toMatchObject({ state: 'progress', summary: `[宿主记录] 属主代理放行停等；此前报告 ${state}：缺配置` })
       await vi.waitFor(() => { expect(m.toMember()).toContain('[代理留言·sched] 配置已补') })
-      expect(m.toMember()).toContain("note from the owner's delegate (acting for the owner, not the owner's own words")
+      expect(m.toMember()).toContain("note from the owner's delegate (acting with the owner's delegated authority; not the owner's own words)")
       expect(m.toMember()).not.toContain('workbench:owner (a person):\n[代理留言')
+      await vi.waitFor(() => { expect(m.host.executor.bindingOf('session-m')?.ticketId).toBe(m.ticketId) })
     } finally { await m.host.stop() }
   })
 
-  it('hands a delegate note to a holder that is still on the blocked ticket', async () => {
-    const m = await makeTeam()
-    try {
-      expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
-      expect(m.host.executor.bindingOf('session-m')?.ticketId).toBe(m.ticketId)
-      m.host.memberClaimed('session-m')
-      m.host.noteAs(m.ticketId, '代理直送', 'delegate')
-      await vi.waitFor(() => { expect(m.toMember()).toContain('代理直送') })
-    } finally { await m.host.stop() }
-  })
-
-  it('queues only the delegate\'s note past the wait: the router\'s stays held', async () => {
+  it('leaves the wait and the report alone for a note that is neither the owner\'s nor a delegate\'s', async () => {
     const m = await makeTeam()
     try {
       expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
       m.host.memberIdle('session-m')
-      const held = m.host.noteAs(m.ticketId, '总工补充', 'router')
-      const id = held.inputs.find(input => input.kind === 'note' && input.text === '总工补充')!.id
-      expect(m.host.store.tickets.get(m.ticketId)!.undelivered).not.toContain(id)
+      m.host.noteAs(m.ticketId, '总工补充', 'router')
+      const after = m.host.store.tickets.get(m.ticketId)!
+      expect(waitsForPerson(after)).toBe(true)
+      expect(after.assignments.at(-1)!.report).toMatchObject({ state: 'blocked', summary: '缺配置' })
     } finally { await m.host.stop() }
   })
 
