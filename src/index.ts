@@ -2342,7 +2342,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2589,6 +2589,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
     forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
     score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+    skip: (proof: unknown, teamId: string, id: string, reason: string, feedback = '') => superagentTeams?.get(teamId)?.skipDeliverable(proof, id, reason, feedback) ?? { ok: false, code: 'team' },
   } as never)
   // #951 S6: lets a plugin's own read-only route (dsh-prompt-templates /lessons/summary, #95) verify an owner delegate for
   // one action and seat against the same book and audit the control API uses.

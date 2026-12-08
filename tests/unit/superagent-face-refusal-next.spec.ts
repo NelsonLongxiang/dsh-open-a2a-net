@@ -27,6 +27,7 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['query', 400],
   ['body', 400],
   ['score', 400],
+  ['reason', 400],
   ['card', 400],
   ['choice', 400],
   ['stale', 409],
@@ -106,7 +107,7 @@ const PASSTHROUGH_FALLBACK: readonly string[] = [
   'no-qualified-seat', 'no-question', 'no-repos', 'not-awaiting', 'not-in-team',
   'not-running', 'not-saved', 'not-yet', 'not-yours', 'observer-held', 'off',
   'old-run-required', 'old-ticket-not-bound', 'old-ticket-not-open', 'operation-conflict', 'operation-id', 'plugin',
-  'priority', 'rate', 'reason', 'reconcile-blocked', 'reconcile-pending', 'refused',
+  'priority', 'rate', 'reconcile-blocked', 'reconcile-pending', 'refused',
   'release', 'result-already-consumed', 'run-already-consumed', 'run-required', 'same-ticket', 'shared-ref',
   'stale-run', 'storage', 'storage-error', 'ticket', 'ticket-held', 'ticket-not-open',
   'ticket-not-queued', 'trigger', 'turn-resuming', 'turn-state-unknown', 'unknown', 'unknown-team',
@@ -447,5 +448,6 @@ describe('#282 S1 superagent face: superagentRefusal', () => {
     expect(superagentFaceRefusalNext('not-team')).toMatch(/GET \/__dsh_a2a\/superagent\/teams\b/)
     expect(superagentFaceRefusalNext('score')).toMatch(/integer score from 1 to 5/)
     expect(superagentFaceRefusalNext('score')).not.toMatch(/rubric/)
+    expect(superagentFaceRefusalNext('reason')).toMatch(/non-empty reason/)
   })
 })
