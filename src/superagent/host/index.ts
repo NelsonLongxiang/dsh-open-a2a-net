@@ -328,6 +328,8 @@ export class SuperagentHost {
   private pushTimer: (() => void) | undefined
   /** Outbox messages being sent right now, so a pass never sends one twice at once. */
   private readonly sending = new Set<string>()
+  /** #1252: workbench replies a session or serving host already took: only recording `sent` may be retried, never the hand-over. */
+  private readonly handedOver = new Set<string>()
   private started = false
   /** Refusals at the team's edge by rule, and the latest ones (noteRefusal). */
   private readonly refusalCounts = new Map<string, number>()
@@ -1083,7 +1085,8 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    // #1252: the team host sends a reply again until it hears an answer.
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
     if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
       this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
@@ -5350,6 +5353,7 @@ export class SuperagentHost {
    * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
    */
   private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    if (this.handedOver.has(row.message.id)) { this.recordReplySent(row.message.id); return }
     const proposer = this.workbenchProposerOf(row.message)
     if (proposer === undefined) {
       this.store.atomic(() => {
@@ -5380,31 +5384,40 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.store.atomic(() => {
-            const now = this.store.messages.get(row.message.id)
-            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-          })
+          this.handedOver.add(row.message.id)
+          this.recordReplySent(row.message.id)
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
       }, () => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
-      }).catch(() => {
-        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
     }
     if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
     this.sending.add(row.message.id)
     try {
-      if (this.d.deliverToSession(proposer.target, text) !== true) return
-      this.store.atomic(() => {
-        const now = this.store.messages.get(row.message.id)
-        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-      })
+      // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
+      const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
+      if (!(typeof out === 'boolean' ? out : out.ok)) return
+      this.handedOver.add(row.message.id)
+      this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
     } finally { this.sending.delete(row.message.id) }
+  }
+
+  /** #1252: record a handed-over reply as sent; a failed write is retried on a later pass without handing it over again. */
+  private recordReplySent(id: string): void {
+    try {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      this.handedOver.delete(id)
+    } catch {
+      this.d.logger.warn('superagent: workbench reply %s was delivered but its status could not be persisted', id)
+    }
   }
 
   /**
