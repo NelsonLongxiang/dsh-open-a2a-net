@@ -9,17 +9,17 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { cliEnv } from './harness.ts'
 
-let server: Server, base = '', seen: Array<{ method: string; url: string; headers: Record<string, unknown>; body: string }> = [], answer: { status: number; body: unknown } = { status: 200, body: {} }, identity = ''
+let server: Server, base = '', seen: Array<{ method: string; url: string; headers: Record<string, unknown>; body: string }> = [], answer: { status: number; body: unknown } = { status: 200, body: {} }, answers: unknown[] = [], identity = ''
 const CLI = join(process.cwd(), 'cli/a2a.mjs')
 
 beforeEach(async () => {
-  seen = []; answer = { status: 200, body: {} }
+  seen = []; answer = { status: 200, body: {} }; answers = []
   server = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', c => chunks.push(c as Buffer))
     req.on('end', () => {
       seen.push({ method: req.method ?? '', url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
-      const payload = JSON.stringify(answer.body)
+      const payload = JSON.stringify(answers.length > 0 ? answers.shift() : answer.body)
       res.writeHead(answer.status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload)
     })
   })
@@ -205,6 +205,95 @@ describe('#965 user ticket release-slot', () => {
   })
 })
 
+describe('#1265 user ticket unbind-blocked', () => {
+  const id = 'ticket-1265'
+  const held = { ticketId: id, member: 'seat-1', assignmentId: 'as-1', run: 'run-1', at: '2026-01-01T00:00:00.000Z' }
+  const state = (bindings: unknown[], parked: unknown[] = [], tickets: unknown[] = [{ id, stage: { stage: 'person', action: 'blocked' } }]) => ({ tickets, executor: { bindings, slots: [{ member: 'seat-1', parkedTickets: parked }] } })
+  const done = { ok: true, ticket_id: id, unbound: true, member: 'Member One', record: { kind: 'unbind-blocked' } }
+  const bound = { stage: { stage: 'person', action: 'blocked' }, seat: { member: 'seat-1', held: 'active', assignmentId: 'as-1', run: 'run-1' } }
+  const free = { stage: { stage: 'person', action: 'blocked' }, seat: null }
+  /** The state before the action, the host's answer to it, then the state after. */
+  const script = (...bodies: unknown[]): void => { answers = bodies }
+  const args = [id, '--team', 'ops team']
+
+  it('reads the state, sends the control action with the owner proof, and prints the state before and after', async () => {
+    script(state([held]), done, state([]))
+    const r = await run('user', 'ticket', 'unbind-blocked', ...args, '--note', 'free the seat')
+    expect(r.code).toBe(0)
+    expect(seen.map(s => [s.method, s.url])).toEqual([
+      ['GET', '/__dsh_a2a/superagent?teamId=ops%20team&only=tickets,executor&open=1&summary=1'],
+      ['POST', '/__dsh_a2a/superagent'],
+      ['GET', '/__dsh_a2a/superagent?teamId=ops%20team&only=tickets,executor&open=1&summary=1'],
+    ])
+    expect(JSON.parse(seen[1]!.body)).toEqual({ action: 'unbind-blocked', teamId: 'ops team', ticket_id: id, reason: 'free the seat' })
+    expect(seen[1]!.headers['x-dsh-owner-delegate']).toBe('dshod_made-up-fixture')
+    expect(seen[1]!.headers['x-api-key']).toBe('fixture-control-key')
+    expect(r.out).toContain('before: person/blocked · seat seat-1 (active)')
+    expect(r.out).toContain('after:  person/blocked · no seat')
+    expect(r.out).toContain('unbound from Member One')
+    expect(r.out + r.err).not.toContain('dshod_')
+  })
+  it('needs no note, passes --approval, accepts --reason, and returns both states as JSON', async () => {
+    script(state([held], [held]), done, state([]))
+    const json = await run('user', 'ticket', 'unbind-blocked', ...args, '--approval', 'card-4', '--json')
+    expect(json.code).toBe(0)
+    expect(JSON.parse(seen[1]!.body)).toEqual({ action: 'unbind-blocked', teamId: 'ops team', ticket_id: id, reason: 'unbound from a terminal', approval: 'card-4' })
+    expect(JSON.parse(json.out)).toEqual({ ...done, before: { ...bound, seat: { ...bound.seat, held: 'parked' } }, after: free })
+    seen = []
+    script(state([held]), done, state([]))
+    await run('user', 'ticket', 'unbind-blocked', ...args, '--reason', 'said as a reason')
+    expect(JSON.parse(seen[1]!.body)).toMatchObject({ reason: 'said as a reason' })
+  })
+  it('says an already unbound ticket was already unbound', async () => {
+    script(state([]), { ...done, unbound: false, record: undefined }, state([]))
+    const r = await run('user', 'ticket', 'unbind-blocked', ...args)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('already unbound')
+    expect(r.out).toContain('before: person/blocked · no seat')
+  })
+  it('exits nonzero on a host refusal, shows the state it found, and reads no second state', async () => {
+    const refusal = { ok: false, code: 'not-blocked', error: 'it is working' }
+    script(state([held], [], [{ id, stage: { stage: 'working' } }]), refusal)
+    const r = await run('user', 'ticket', 'unbind-blocked', ...args)
+    expect(r.code).toBe(1)
+    expect(r.out).toContain('before: working · seat seat-1 (active)')
+    expect(r.out).not.toContain('after:')
+    expect(r.err).toContain('it is working')
+    expect(seen).toHaveLength(2)
+    script(state([held]), refusal)
+    const json = await run('user', 'ticket', 'unbind-blocked', ...args, '--json')
+    expect(json.code).toBe(1)
+    expect(JSON.parse(json.out)).toEqual({ ...refusal, before: bound, after: null })
+  })
+  it('sends nothing when the state cannot be read first', async () => {
+    script({ ok: false, error: 'no such team on this instance' })
+    const r = await run('user', 'ticket', 'unbind-blocked', ...args)
+    expect(r.code).toBe(1)
+    expect(r.err).toContain('no such team on this instance')
+    expect(seen.map(s => s.method)).toEqual(['GET'])
+  })
+  it('does not report success for a reply that confirms another ticket', async () => {
+    for (const other of [{ ...done, ticket_id: 'other' }, { ok: true, ticket_id: id }]) {
+      script(state([held]), other, state([held]))
+      const r = await run('user', 'ticket', 'unbind-blocked', ...args, '--json')
+      expect(r.code).toBe(1)
+      expect(JSON.parse(r.out)).toMatchObject({ ok: false, code: 'unbind-blocked-unconfirmed', before: bound, after: bound })
+    }
+  })
+  it('keeps the host answer when the state cannot be read again', async () => {
+    script(state([held]), done, { ok: false, error: 'busy' })
+    const r = await run('user', 'ticket', 'unbind-blocked', ...args)
+    expect(r.code).toBe(0)
+    expect(r.out).toContain('after:  not read')
+    expect(r.out).toContain('unbound from Member One')
+  })
+  it.each([['no ticket', ['--team', 'ops']], ['no team', [id]], ['an extra word', [...args, 'more']], ['a blank note', [...args, '--note', '  ']]])('is a usage error before any request: %s', async (_, argv) => {
+    const r = await run('user', 'ticket', 'unbind-blocked', ...argv)
+    expect(r.code).toBe(2)
+    expect(seen).toEqual([])
+  })
+})
+
 describe('#965 user ticket supersede', () => {
   const id = 'ticket-old'
   const args = [id, '--team', 'ops', '--replacement', 'ticket-new', '--operation-id', 'op-2', '--run', 'run-9', '--shared-ref', 'owner/repo#7', '--reason', 'replaced']
@@ -320,6 +409,7 @@ describe('user session prompt', () => {
     expect(r.out + r.err).toContain('user ticket stop --team ID <ticket id> --reason TEXT')
     expect(r.out + r.err).toContain('user ticket release-slot --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket supersede --team ID <old ticket id>')
+    expect(r.out + r.err).toContain('user ticket unbind-blocked --team ID <ticket id> [--note TEXT]')
   })
 })
 
