@@ -1,4 +1,4 @@
-import { type StoredCard, needsInput, ticketCardId } from './decisions.ts'
+import { type StoredCard, needsInput, offersUnbind, ticketCardId } from './decisions.ts'
 import type { TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, type PeerChannelTarget, validPeerTarget } from './peer-channel.ts'
 
@@ -149,6 +149,7 @@ export function observerRefusal(card: StoredCard, check: ObserverDecisionCheck, 
   if (!Number.isFinite(check.now) || !Number.isFinite(armed) || !Number.isFinite(created) || armed > check.now || created > check.now || created <= armed) return 'card-age'
   if (card.level === 'P0' || LEVEL[card.level] === undefined || LEVEL[card.level] < LEVEL[rule.maxLevel]) return 'level'
   if (needsInput(card)) return 'needs-input'
+  if (offersUnbind(card)) return 'owner-only'
   if (check.sameSeat === true || binding.proposer === check.session || (binding.target.kind === 'credential-ack' && binding.target.supervised === check.session) ||
     (binding.target.kind === 'peer-channel' && binding.target.recipient === check.session)) return 'own'
   if (!check.targetAvailable) return 'target'

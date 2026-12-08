@@ -16,6 +16,7 @@ function world(nodes: Record<string, Bp[] | string>, unreadable: string[] = [], 
     const node = nodes[base]
     if (typeof node === 'string') return { ok: false, home: base, code: node, error: node + ' on ' + base }
     if (node === undefined) return { ok: false, home: base, code: 'no-delegate', error: 'no owner delegate saved for ' + base }
+    if (path.startsWith(PATH + '?view=plan&')) return { ok: false, home: base, code: 'view', error: 'view must be inventory, builders, thread, blueprint, or standing-preview' }
     if (path === PATH + '?view=inventory') return { ok: true, home: base, staffing: node.slice(-(opts.viewLimit ?? INVENTORY_VIEW_LIMIT)).map(b => ({ id: b.id, state: b.state ?? 'awaiting', source: 'owner-local', at: 't', ops: [] })), ...(opts.total !== false ? { staffingTotal: node.length } : {}), teams: [] }
     const id = decodeURIComponent(path.split('&id=')[1] ?? '')
     if (unreadable.includes(id)) return { ok: false, home: base, code: 'http-500', error: 'boom' }
@@ -68,7 +69,7 @@ describe('collectPlan', () => {
     expect(report.nodes[0]).toMatchObject({ scanned: INVENTORY_VIEW_LIMIT, held: 25, truncated: true })
     expect(report.nodes[0]!.blueprints).toEqual([])
     expect(report.ok).toBe(false)
-    expect(w.read).toHaveBeenCalledTimes(1 + INVENTORY_VIEW_LIMIT)
+    expect(w.read).toHaveBeenCalledTimes(1 + 1 + INVENTORY_VIEW_LIMIT)
     const text = planLines(report).join('\n')
     expect(text).toContain('INCOMPLETE: the node lists only its newest blueprints, 20 of 25; older ones are not counted')
     expect(text).toContain('incomplete: a node, a blueprint or the older blueprints a node did not list are missing from this count')
@@ -109,7 +110,7 @@ describe('collectPlan', () => {
     const report = await run(w, [A])
     expect(report.nodes[0]).toMatchObject({ scanned: PLAN_BLUEPRINTS_PER_NODE_MAX, truncated: true })
     expect(report.ok).toBe(false)
-    expect(w.read).toHaveBeenCalledTimes(1 + PLAN_BLUEPRINTS_PER_NODE_MAX)
+    expect(w.read).toHaveBeenCalledTimes(1 + 1 + PLAN_BLUEPRINTS_PER_NODE_MAX)
   })
 
   it('marks a stale review and an invalid blueprint, and a blueprint with no review as not reviewed', async () => {
@@ -122,7 +123,7 @@ describe('collectPlan', () => {
   it('only reads: every call is a view, nothing is posted, and the answer holds no ops, diff or request text', async () => {
     const w = world({ [A]: [{ id: 'bp-1', plan: 'plan-q4', summary: 'rename a seat' }] })
     const report = await run(w, [A])
-    for (const call of w.seen) expect(call).toMatch(/^http:\/\/a\.example:1\/__dsh_a2a\/superagent\/builder\?view=(inventory|blueprint&id=)/)
+    for (const call of w.seen) expect(call).toMatch(/^http:\/\/a\.example:1\/__dsh_a2a\/superagent\/builder\?view=(plan&id=|inventory|blueprint&id=)/)
     expect(Object.keys(report.nodes[0]!.blueprints[0]!).sort()).toEqual(['at', 'id', 'review', 'sha256', 'state', 'summary', 'thread', 'valid'])
     const all = JSON.stringify(report) + planLines(report).join('\n')
     expect(all).not.toContain('SECRET RULE TEXT')
@@ -136,5 +137,77 @@ describe('collectPlan', () => {
     await expect(collectPlan({ bases: [A], plan: '  ', path: PATH, read: w.read })).rejects.toThrow('plan id is required')
     expect((await collectPlan({ bases: [A], plan: ' plan-q4 ', path: PATH, read: w.read })).summary.blueprints).toBe(1)
     expect((await collectPlan({ bases: [], plan: 'plan-q4', path: PATH, read: w.read })).ok).toBe(false)
+  })
+
+  it('prefers GET ?view=plan&id=<plan> on supporting nodes: zero 20-item truncation, includes awaiting-draft threads, strips unexpected body fields', async () => {
+    const seen: string[] = []
+    const read = vi.fn(async (path: string, base: string) => {
+      seen.push(base + path)
+      expect(path).toBe(`${PATH}?view=plan&id=plan-q4`)
+      return {
+        ok: true,
+        home: base,
+        plan: {
+          id: 'plan-q4',
+          totalEntries: 35,
+          blueprints: [
+            {
+              id: 'bp-old-1', state: 'awaiting', sha256: 'a'.repeat(64), summary: 'old blueprint beyond 20',
+              at: '2026-12-01T00:00:00Z', review: { verdict: 'pass', stale: false }, valid: true, thread: 'br-1',
+              card: { card: 'card-7', state: 'open' },
+              ops: [{ op: 'team.rules.set', params: { value: 'LEAKED_OP' } }],
+              diff: ['LEAKED_DIFF'],
+            },
+          ],
+          threads: [
+            { id: 'br-1', builder: 'b1', scene: 'first scene', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', turns: 2, blueprints: ['bp-old-1'], awaitingDraft: false, messages: ['LEAKED_MSG'] },
+            { id: 'br-pending', builder: 'b2', scene: 'still drafting', createdAt: '2026-12-08T00:00:00Z', updatedAt: '2026-12-08T00:00:00Z', turns: 1, blueprints: [], awaitingDraft: true, messages: ['LEAKED_PENDING'] },
+          ],
+        },
+      }
+    })
+    const report = await collectPlan({ bases: [A], plan: 'plan-q4', path: PATH, read })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(report).toMatchObject({
+      ok: true,
+      plan: 'plan-q4',
+      summary: { nodes: 1, answered: 1, failed: 0, blueprints: 1, threads: 2, awaitingDraft: 1, byState: { awaiting: 1 } },
+    })
+    expect(report.nodes[0]).toMatchObject({
+      home: A, ok: true, source: 'plan-view', scanned: 35, held: 35, truncated: false, unreadable: [],
+      blueprints: [{ id: 'bp-old-1', sha256: 'a'.repeat(12), card: { card: 'card-7', state: 'open' }, thread: 'br-1' }],
+      threads: [
+        { id: 'br-1', awaitingDraft: false, blueprints: ['bp-old-1'] },
+        { id: 'br-pending', awaitingDraft: true, blueprints: [], builder: 'b2', scene: 'still drafting' },
+      ],
+    })
+    const rendered = JSON.stringify(report) + '\n' + planLines(report).join('\n')
+    expect(rendered).toContain('card card-7 (open)')
+    expect(rendered).toContain('thread br-pending  awaiting-draft  builder b2  still drafting')
+    expect(rendered).toContain('1 threads awaiting draft')
+    expect(rendered).not.toContain('LEAKED_OP')
+    expect(rendered).not.toContain('LEAKED_DIFF')
+    expect(rendered).not.toContain('LEAKED_MSG')
+    expect(rendered).not.toContain('LEAKED_PENDING')
+  })
+
+  it('falls back to legacy inventory ONLY on code:view, never on auth/scope/server errors', async () => {
+    const legacy = world({ [B]: [{ id: 'bp-b', plan: 'plan-q4', state: 'done' }] })
+    const calls: string[] = []
+    const read = vi.fn(async (path: string, base: string) => {
+      calls.push(base + path)
+      if (base === A) {
+        return { ok: true, home: A, plan: { id: 'plan-q4', totalEntries: 25, blueprints: [{ id: 'bp-a', state: 'awaiting', sha256: '1234567890ab', summary: 'new', at: 't', review: null, valid: true, thread: 'br-a' }], threads: [{ id: 'br-a', builder: 'b1', scene: 's', createdAt: 't', updatedAt: 't', turns: 1, blueprints: ['bp-a'], awaitingDraft: false }] } }
+      }
+      if (base === B) return legacy.read(path, base)
+      return { ok: false, home: base, code: 'owner-delegate-scope', error: 'forbidden scope' }
+    })
+    const report = await collectPlan({ bases: [A, B, C], plan: 'plan-q4', path: PATH, read })
+    expect(report.ok).toBe(false)
+    expect(report.nodes[0]).toMatchObject({ home: A, ok: true, source: 'plan-view', truncated: false })
+    expect(report.nodes[1]).toMatchObject({ home: B, ok: true, source: 'inventory-fallback', truncated: false })
+    expect(report.nodes[2]).toMatchObject({ home: C, ok: false, code: 'owner-delegate-scope' })
+    // C refused scope on view=plan and must NEVER trigger a fallback view=inventory call.
+    expect(calls.filter(c => c.startsWith(C))).toEqual([`${C}${PATH}?view=plan&id=plan-q4`])
   })
 })

@@ -29,6 +29,7 @@ import {
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
 import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
+import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
 import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
@@ -40,7 +41,7 @@ const BUILDER_BODY_MAX_BYTES = 100_000
 export function builderRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'send GET /__dsh_a2a/superagent/builder?view=inventory|builders|thread|blueprint or POST with action request|answer|review|withdraw'
+      return 'send GET /__dsh_a2a/superagent/builder?view=inventory|builders|thread|blueprint|plan or POST with action request|answer|review|withdraw'
     case 'read-only':
       return 'use GET /__dsh_a2a/superagent/builder?view=inventory or ?view=builders (or enable builder request handling on this host)'
     case 'owner-auth-unavailable':
@@ -54,7 +55,7 @@ export function builderRefusalNext(code: string): string {
     case 'owner-proof':
       return 'retry from a logged-in DSH browser owner session (or configure an authorized owner delegate token)'
     case 'view':
-      return 'pass view=inventory, view=builders, view=thread, or view=blueprint'
+      return 'pass view=inventory, view=builders, view=thread, view=blueprint, or view=plan'
     case 'id':
       return 'pass a non-empty id parameter and retry'
     case 'unavailable':
@@ -118,6 +119,8 @@ export interface BuilderRequestFaceDeps {
 
 export interface BuilderBlueprintFaceDeps {
   readonly getEntry: (id: string) => StaffingEntry | undefined
+  /** #903 Slice (5): every blueprint held by this node, so `view=plan` never truncates at the 20-item inventory cap. */
+  readonly listEntries?: () => readonly StaffingEntry[]
   readonly teamRules: (team: string) => DiffTeamState | undefined
   /** #968 I2: the host's current canvases and session state, so the page shows the same "现在" lines as the builder's tool. */
   readonly diffContext?: () => DiffContext
@@ -217,6 +220,31 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           })
           return
         }
+        if (view === 'plan') {
+          if (d.requests === undefined || d.blueprints?.listEntries === undefined) {
+            refuse(404, 'unavailable', 'builder plan view is not enabled on this host')
+            return
+          }
+          const id = (params.get('id') ?? '').trim()
+          if (id === '') { refuse(400, 'id', 'id is required'); return }
+          if (!isValidBuilderPlanId(id)) { refuse(400, 'plan', 'plan must match /^[A-Za-z0-9._:-]{1,64}$/'); return }
+          const store = d.requests.store
+          const nowMs = d.blueprints.now?.() ?? Date.now()
+          send(200, {
+            ok: true,
+            plan: buildPlanView({
+              planId: id,
+              threads: store.list(),
+              entries: d.blueprints.listEntries(),
+              boundThreadForBlueprint: (bpId, session) => store.boundThreadForBlueprint(bpId, session),
+              reviewOf: bpId => store.reviewOf(bpId),
+              ruleRevision: d.blueprints.ruleRevision,
+              cardOf: d.blueprints.cardOf,
+              nowMs,
+            }),
+          })
+          return
+        }
         if (view === 'standing-preview') {
           // #852 B0: same visibility as the blueprint view; reads only, so it writes no record, takes no quota and runs nothing.
           if (d.blueprints === undefined) { refuse(404, 'unavailable', 'blueprint review view is not enabled on this host'); return }
@@ -237,7 +265,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           })
           return
         }
-        refuse(400, 'view', 'view must be inventory, builders, thread, blueprint, or standing-preview')
+        refuse(400, 'view', 'view must be inventory, builders, thread, blueprint, plan, or standing-preview')
         return
       }
 
