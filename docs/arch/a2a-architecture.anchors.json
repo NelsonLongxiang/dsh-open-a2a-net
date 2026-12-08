@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "c94f13b2d2a92a897b77bbb61607c4d4a66f18ba5fa02751e4ce418791764fc4",
+    "src/index.ts": "2048606ca974011513979099318db431081fdb1345f7954cb21ec40c12d7853f",
     "src/faces/admin.ts": "d70bcfe5c80d11a33d58341e9d52625f2337012afcf9af638798b124c8b76759",
     "src/canvas-store.ts": "f2556ec1d2431531dd58c1a68d2088c9cc6b3dc0e48df32697e942cf2459e415",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -20,9 +20,9 @@
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
     "src/faces/wire.ts": "f3de45da8206e412d1b883fdbd10accff13311a68f14f8287644cab968d49b30",
-    "src/faces/canvas-notify.ts": "e2c2c33c6504e4712fe652b01a76c3a7b228a4567c0a7cae9daecc80f5d3f137",
+    "src/faces/canvas-notify.ts": "a2d48ce350964c56545e23aa9f4a7355b51eca24f15c22c7770e6721dcf4c371",
     "src/task-auth.ts": "4afd49daf225a1f7fcdfe5900544319caea20858badec9c4be84c5dd55bcb726",
-    "src/origin-claim.ts": "5e23ce6cc7b9cbd6ae3cc6c337d8959cf0be002e68c9ceb67053c0a2fabf611c",
+    "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
     "src/tools/info.ts": "61efbd6f4d57902a179b22944dd2579638e422aa3208c7eadcc4433755671e7b",
     "src/tools/act.ts": "de93d8ed686ace900715042c1b2cbd04b23541083876f9fb3619da31300fbb42",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
@@ -51,25 +51,25 @@
     {
       "page": "p1-arch",
       "cell": "b1",
-      "ref": "src/index.ts:704",
+      "ref": "src/index.ts:714",
       "expect": "const peerAdmissible = (url: string): boolean => {"
     },
     {
       "page": "p1-arch",
       "cell": "b2",
-      "ref": "src/origin-claim.ts:211",
+      "ref": "src/origin-claim.ts:223",
       "expect": "export async function verifyOriginClaim(req: IncomingMessage, d: {"
     },
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:3689",
+      "ref": "src/index.ts:3787",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:1687",
+      "ref": "src/index.ts:1776",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:2133",
+      "ref": "src/index.ts:2222",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -147,19 +147,19 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:4195",
+      "ref": "src/index.ts:4293",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
       "page": "p1-arch",
       "cell": "d1",
-      "ref": "src/index.ts:693",
+      "ref": "src/index.ts:703",
       "expect": "const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))"
     },
     {
       "page": "p1-arch",
       "cell": "d2",
-      "ref": "src/index.ts:778",
+      "ref": "src/index.ts:867",
       "expect": "const joinedSessions = new JoinedSessions(join(home, 'a2a', 'joined.json'))"
     },
     {
@@ -171,19 +171,19 @@
     {
       "page": "p1-arch",
       "cell": "d4",
-      "ref": "src/index.ts:783",
+      "ref": "src/index.ts:872",
       "expect": "const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))"
     },
     {
       "page": "p1-arch",
       "cell": "d5",
-      "ref": "src/index.ts:860",
+      "ref": "src/index.ts:949",
       "expect": "const taskLedger = new TaskLedger(join(home, 'a2a', 'tasks.json'), { staleTtlMs: config.taskStaleTtlMs, warn: message => logger.warn(message) })"
     },
     {
       "page": "p1-arch",
       "cell": "d6",
-      "ref": "src/index.ts:1059",
+      "ref": "src/index.ts:1148",
       "expect": "const idempotencyStore = new IdempotencyStore(join(home, 'a2a', 'idempotency.json'))"
     },
     {
@@ -207,7 +207,7 @@
     {
       "page": "p1-arch",
       "cell": "d9",
-      "ref": "src/index.ts:800",
+      "ref": "src/index.ts:889",
       "expect": "const cliDeposits = new CliDepositStore(join(home, 'a2a', 'cli-deposits.json'))"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5172",
+      "ref": "src/index.ts:5270",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,31 +267,31 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:4563",
+      "ref": "src/index.ts:4661",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1217",
+      "ref": "src/index.ts:1306",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3300",
+      "ref": "src/index.ts:3398",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3310",
+      "ref": "src/index.ts:3408",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1217",
+      "ref": "src/index.ts:1306",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
@@ -303,7 +303,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2042",
+      "ref": "src/index.ts:2131",
       "expect": "registerAdminFaces(webServer, {"
     },
     {
@@ -351,7 +351,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/canvas-notify.ts:80",
+      "ref": "src/faces/canvas-notify.ts:96",
       "expect": "export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps): void {"
     }
   ]

@@ -32,11 +32,12 @@ it('ships generated inline router text without changing preset ids or compositio
   expect(prompt).toBe(presetPrompt('router'))
   const expectedComposition = {
     // #900: the Windows ygl MCP row runs this node on the resolved entry script (router, member, observer).
-    'superagent-router': 'f12ec5d5dc39720854535dce63a9ea7906bfddf93500c4af4f3bc525e637fcb0',
+    // #1231: the ygl MCP rows' YGL_HOME expression changed (router, member, member-work, observer; two lines each).
+    'superagent-router': '5f711d19cfcaf87180dc6bae04be2b1113f5a0ba1ff41ebebbf0b8bf2b3df58e',
     // Owner 2026-11-19: members and observers gain the PTC executor (code mode by default); router and builder unchanged.
-    'superagent-member': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
-    'superagent-member-work': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
-    'superagent-observer': 'cf8a0b18e2dc9ff834a8b0b3e5de626684f01255414d25660aa2276876e4a884',
+    'superagent-member': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
+    'superagent-member-work': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
+    'superagent-observer': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
     // #83: the builder gains the read-only search and skill rows, so its composition digest moves with them.
     'superagent-builder': '4e36bbf212a2b60b8f677618d92f2b3450d48a6e61f328d3d2d25d6f1c961775',
     // #971: personal assistant uses read-only fs, search, skills, self-schedule, todo, present, compaction (no shell/ygl).

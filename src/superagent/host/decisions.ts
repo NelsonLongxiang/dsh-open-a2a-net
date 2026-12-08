@@ -26,6 +26,12 @@ export function decisionPendingAudience(teamId: string, cardId: string, question
   return `decision-pending:${teamId || 'primary'}:${cardId}:${questionVersion ?? 'none'}`
 }
 
+/** #1265: the option of a router or observer card about a ticket that takes the ticket off its seat, leaving it blocked. */
+export const UNBIND_OPTION = '摘绑定保持 blocked'
+/** #1265: whether choosing one of this card's options acts on its ticket; only the owner may decide such a card. */
+export const offersUnbind = (card: Pick<StoredCard, 'source' | 'options' | 'relatedTicketId'>): boolean =>
+  (card.source === 'router' || card.source === 'observer') && card.relatedTicketId !== undefined && card.options.includes(UNBIND_OPTION)
+
 /** #888 D1: what the owner must fill in when choosing one option: words, files, or both, and what to write. */
 export interface DecisionInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }
 export const INPUT_KINDS: readonly string[] = ['text', 'file', 'text+file']
@@ -106,8 +112,8 @@ export interface StoredCard extends DecisionSpec {
   readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number; readonly kind?: 'decide' | 'withdraw'; readonly reason?: string }
   /** `by` is absent only on the owner's own decision: `host` is the automatic one (#888 D5), `delegate` (#1248, with its name) one taken by an owner delegate. */
   readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer' | 'delegate'; readonly delegate?: string; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
-  /** #929 / #951 S1b: the owner withdrew this waiting card with an explicit reason (never treated as decided). */
-  readonly withdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner'; /** The ticket question generation (attention id) the owner withdrew; absent on older records and outbound cards. */ readonly questionVersion?: string }
+  /** #929 / #951 S1b: this waiting card was withdrawn with an explicit reason (never treated as decided). */
+  readonly withdrawn?: CardWithdrawal
   /** The host closed this card as 「知道了」 on a timeout (owner 2026-11-23): the audit record; it stays when the owner decides again. */
   readonly autoAck?: { readonly at: string; readonly by: 'host'; readonly rule: 'credential-ack-timeout'; readonly minutes: number }
   /**
@@ -116,6 +122,11 @@ export interface StoredCard extends DecisionSpec {
    */
   readonly autoApproved?: { readonly at: string; readonly by: 'host'; readonly rule: 'auto-approve'; readonly minutes: number; readonly deliveryId: string; readonly deliveredAt?: string }
 }
+
+/** Who withdrew a card: the owner, or (#1248, with its name) an owner delegate acting for them. */
+export type CardWithdrawer = { readonly by: 'owner' } | { readonly by: 'delegate'; readonly delegate: string }
+export type CardWithdrawal = CardWithdrawer & { readonly at: string; readonly reason: string; /** The ticket question generation (attention id) that was withdrawn; absent on older records and outbound cards. */ readonly questionVersion?: string }
+export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => delegate === undefined ? { by: 'owner' } : { by: 'delegate', delegate }
 
 /** The decision text of a credential-access card the host closed on its timeout. */
 export const AUTO_ACK_TEXT = '决定：知道了（超时自动）'
@@ -407,7 +418,7 @@ export class DecisionBook {
   }
 
   /** The card of a member's question on a ticket. */
-  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean; archivePreviousWithdrawn?: { readonly at: string; readonly reason: string; readonly by: 'owner'; readonly questionVersion: string } }): void {
+  forTicket(input: { ticketId: string; by: string; question: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; questionVersion?: string; newQuestion?: boolean; archivePreviousWithdrawn?: CardWithdrawal & { readonly questionVersion: string } }): void {
     const id = ticketCardId(input.ticketId, input.question)
     const previous = this.get(id)
     if (previous !== undefined && (input.questionVersion === undefined || !input.newQuestion && previous.observerBinding?.target.kind === 'ticket-answer' && previous.observerBinding.target.questionVersion === input.questionVersion
@@ -419,7 +430,7 @@ export class DecisionBook {
       if (input.archivePreviousWithdrawn !== undefined) {
         const { ownerDecisionAttempt: _claim, ...rest } = card
         const archiveId = `${card.id}@${input.archivePreviousWithdrawn.questionVersion}`
-        return [{ ...rest, id: archiveId, withdrawn: { at: input.archivePreviousWithdrawn.at, reason: input.archivePreviousWithdrawn.reason, by: input.archivePreviousWithdrawn.by, questionVersion: input.archivePreviousWithdrawn.questionVersion } }]
+        return [{ ...rest, id: archiveId, withdrawn: { ...input.archivePreviousWithdrawn } }]
       }
       return []
     })

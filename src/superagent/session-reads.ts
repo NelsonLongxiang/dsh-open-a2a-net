@@ -6,7 +6,7 @@
  */
 import { isAbsolute, resolve } from 'node:path'
 import { readFileSync, statSync } from 'node:fs'
-import { NEUTRAL_SOURCES } from '../node-self.ts'
+import { isScheduledPrompt, NEUTRAL_SOURCES } from '../node-self.ts'
 import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
 
 type TextBlocks = ReadonlyArray<{ type?: string; text?: string }>
@@ -15,13 +15,18 @@ const textOf = (blocks: TextBlocks | undefined): string => (blocks ?? []).filter
 /**
  * Design D11: the latest message in the session that is not host context, when a person typed it. `source` is set by the
  * host on arrival; a nudge the plugin itself sends through the same RPC is marked by its rpcId.
+ * A scheduled prompt (see `isScheduledPrompt`) is never the person's message. One that arrives during a turn is passed
+ * over to the message that turn answers, and never further back than the start of its own turn.
  * @param events - the session's events, oldest first.
  * @returns the person's message, or undefined when the latest such message was not a person's.
  */
 export function personMessageFrom(events: readonly unknown[]): { id: string; atMs: number; text: string } | undefined {
+  let passedScheduled = false
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const e = events[i] as { type?: string; time?: number; data?: { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: TextBlocks } } | undefined
+    if (passedScheduled && (e?.type === 'turn/start' || e?.type === 'turn/end')) return undefined
     if (e?.type !== 'user/message') continue
+    if (isScheduledPrompt(e.data?.source)) { passedScheduled = true; continue }
     const kind = e.data?.source?.kind
     // A scheduled prompt is the session's own text: it closes the door as a relayed message does (D11).
     if (kind === 'schedule') return undefined

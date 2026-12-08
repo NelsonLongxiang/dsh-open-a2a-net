@@ -3,7 +3,8 @@
  * (#570 line ratchet). A team is named by its id; the primary team (id '') is named `primary`.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/staffing-wiring
  */
-import { StaffingExecutor, type StaffingTeam } from './staffing.ts'
+import { StaffingExecutor, type StaffingEntry, type StaffingTeam } from './staffing.ts'
+import type { BlueprintHistoryAttribution } from './blueprint-audit.ts'
 import type { SuperagentHost } from './index.ts'
 import type { SuperagentTeams } from './teams.ts'
 import { isRemoteMemberRef, type CanvasStore } from '../../canvas-store.ts'
@@ -44,6 +45,10 @@ export interface StaffingWiring {
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** #903 P1: passed straight to the executor; called once a blueprint is withdrawn and that is saved. */
   readonly onWithdrawn?: (id: string, reason?: string) => void
+  /** #903 (3): passed straight to the executor; called once a change is refused or has run. */
+  readonly onEnded?: (id: string, state: string) => void
+  /** #903 B7: delegate request thread + pass-review attribution for ruleset history lines. */
+  readonly blueprintAttribution?: (entry: StaffingEntry) => BlueprintHistoryAttribution | undefined
 }
 
 const idOfRef = (ref: string): string => ref === 'primary' ? '' : ref
@@ -56,11 +61,14 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     memberOfSeat: seatId => team.named.memberOfSeat(seatId),
     ticketOf: session => team.executor.ticketsOf(session)[0],
     proposeStaffingCard: (changeId, question, reason, level) => team.proposeStaffingCard(changeId, question, reason, level),
+    withdrawStaffingCard: cardId => { team.withdrawStaffingCard(cardId) },
     ruleRevision: scope => team.ruleChanges.revision(scope as never),
     recordRuleChange: (scope, change) => { team.ruleChanges.applied(scope as never, { at: new Date().toISOString(), by: change.by, reason: change.reason }) },
   })
   return new StaffingExecutor({
     onWithdrawn: w.onWithdrawn,
+    onEnded: w.onEnded,
+    blueprintAttribution: w.blueprintAttribution,
     path: w.path,
     now: () => new Date().toISOString(),
     logger: w.logger,

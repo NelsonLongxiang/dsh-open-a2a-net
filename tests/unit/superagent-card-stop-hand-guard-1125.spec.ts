@@ -120,6 +120,10 @@ describe('#1125 S2 host stop-hand guard, ready refusal, ticket view, team search
       expect(roleTools.guard('a2a_ticket_ack', { id: 'session-m' })).toBeUndefined()
       expect(roleTools.guard('a2a_ticket_handback', { id: 'session-m' })).toBeUndefined()
       expect(roleTools.guard('a2a_whoami', { id: 'session-m' })).toBeUndefined()
+      // #1274: the run_code transport passes (code-mode seats reach a2a_ticket_read only through it); each inner call is
+      // judged on its own, so the read passes and an execution tool is still refused.
+      expect(roleTools.guard('run_code', { id: 'session-m' })).toBeUndefined()
+      expect(roleTools.guard('run_code', { id: 'sub-1', session: { header: { parentSession: 'session-m' } } })).toBeUndefined()
       for (const workTool of MEMBER_WORK_TOOLS) {
         expect(CARD_NOTICE_EXEMPT_TOOLS.has(workTool)).toBe(false)
         expect(roleTools.guard(workTool, { id: 'session-m' })).toContain('[决策卡停手注]')

@@ -110,6 +110,18 @@ export function pathOf(url: string): string {
 }
 
 /**
+ * The sender's half of #1214, pinned from the live finding: the receiver verifies our envelope
+ * with the public key of the card it fetches at `callerUrl`. When that card belongs to another
+ * node (two nodes on one IP, both on the default team), every push is refused as `bad-sig` and
+ * the receiver's `card.team === caller` rule cannot see it — both cards carry the same team.
+ * The only thing the sender can know is what its own callerUrl actually serves, so the refusal
+ * names the other node's session and the address, and says which rule it is that fails.
+ */
+export function originClaimForeignCard(callerUrl: string, servedSession: string): string {
+  return `origin claim: the card served at ${callerUrl} is not this host's (its session is "${servedSession}"): the receiver verifies our envelope with that card's key and refuses every push as bad-sig (#1214)`
+}
+
+/**
  * Sign one envelope for `target`. The bound form is always present; the
  * unbound one only while `unbound` (the window) is open, so an upgraded
  * host stops signing the unbound form the moment it closes.
