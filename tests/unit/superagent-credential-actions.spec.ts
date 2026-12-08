@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 
 const CALL = { command: 'cat ~/.dsh/a2a/cli.json' }
 async function team(cap = 1, members: readonly string[] = ['session-a', 'session-b']) {
-  const { SuperagentHost, CREDENTIAL_STOP, CREDENTIAL_BLOCK } = await import('../../src/superagent/host/index.ts')
+  const { SuperagentHost, CREDENTIAL_STOP, CREDENTIAL_BLOCK, CREDENTIAL_PATH_CARD_GAP_MS } = await import('../../src/superagent/host/index.ts')
   const { routeItem, registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
   const clock = { now: Date.parse('2026-11-23T01:00:00.000Z') }
   const home = mkdtempSync(join(tmpdir(), 'sa-credact-'))
@@ -32,7 +32,7 @@ async function team(cap = 1, members: readonly string[] = ['session-a', 'session
   h.auditCall(holder, 'member', 'bash', CALL)
   const card = () => h.decisionCards().find(c => c.by === 'credential:' + holder)
   const accept = (triggerId: string, title: string) => (routeItem(h, { trigger_id: triggerId, kind: 'accept', title, scope: 's', reason: 'r' } as never) as { ticket_id: string }).ticket_id
-  return { h, home, clock, ticket, holder, card, registered, accept, CREDENTIAL_STOP, CREDENTIAL_BLOCK }
+  return { h, home, clock, ticket, holder, card, registered, accept, CREDENTIAL_STOP, CREDENTIAL_BLOCK, CREDENTIAL_PATH_CARD_GAP_MS }
 }
 
 describe('credential-access card: the owner\'s own choice acts (4351d67f)', () => {
@@ -54,7 +54,7 @@ describe('credential-access card: the owner\'s own choice acts (4351d67f)', () =
     expect(m.h.decide(m.card()!.id, 'choose', m.CREDENTIAL_BLOCK)).toMatchObject({ ok: true, action: 'block-tool', tool: 'bash', blocked: true })
     expect(m.h.settings.blockedTools).toEqual(['bash'])
     expect(m.h.store.tickets.get(m.ticket)!.ended).toBeUndefined()
-    m.clock.now += 10 * 60_000
+    m.clock.now += m.CREDENTIAL_PATH_CARD_GAP_MS
     m.h.auditCall(m.holder, 'member', 'bash', CALL)
     const second = m.h.decisionCards().filter(c => c.by === 'credential:' + m.holder && c.decided === undefined).at(-1)!
     expect(m.h.decide(second.id, 'choose', m.CREDENTIAL_BLOCK)).toMatchObject({ blocked: true, already: true })
@@ -266,7 +266,7 @@ describe('credential-access card: the owner\'s own choice acts (4351d67f)', () =
     expect(roleToolRefusal('member', 'bash', undefined, [], [])).toBeUndefined()
     expect(blockableTool('member', 'run_code')).toBe(false)
     const m = await team()
-    m.clock.now += 10 * 60_000
+    m.clock.now += m.CREDENTIAL_PATH_CARD_GAP_MS
     // #895: a2a_* tools carry notes and reports, so a name in them is recorded and raises no card; schedule_create is a team tool that still follows the conservative rule
     m.h.auditCall(m.holder, 'member', 'schedule_create', CALL)
     const teamToolCard = m.h.decisionCards().filter(c => c.by === 'credential:' + m.holder && c.decided === undefined).at(-1)!
