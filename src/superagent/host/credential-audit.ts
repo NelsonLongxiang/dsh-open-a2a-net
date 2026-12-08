@@ -190,15 +190,38 @@ export function credentialAccess(args: unknown): CredentialKind[] {
 
 /** How much of a text a preview reads: the redaction cannot run over millions of characters. */
 const PREVIEW_WINDOW = 8_000
-/** What ends a value the redaction looks for: a preview's window is cut on one, never inside a value. */
+/** What ends a value the redaction looks for: the start of a preview's window is cut on one, never inside a value. */
 const VALUE_END = /[\s"'&,}]/
 
-function redacted(text: string): string {
-  return text.replace(/\s+/g, ' ')
-    .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)[^\s"'&,}]{4,}/gi, '$1$2<redacted>')
-    .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, '<redacted>')
-    .trim()
+/** What stands in place of one blanked character, so a blanked text keeps every other character where it was. */
+const MARK = '\u0001'
+const blank = (value: string): string => MARK.repeat(value.length)
+
+/**
+ * The value of an Authorization header, whole: what is inside the quotes that open it, or
+ * else the rest of its line up to what would end a header in a command. The second form is a key on a line of its own
+ * with its value on the next, which is how an argument object reads here.
+ */
+const AUTHORIZATION_VALUE = /(authorization(?:\\?["'`])?(?:[ \t]*[:=,][ \t]*(?:\r?\n[ \t]+)?|[ \t]+(?=(?:bearer|basic|token|digest|apikey)[ \t])))(?:(\\?["'`])(?=[ \t]*[^\s;|&<>)"'`])([^\r\n]*?)(?=\2|[\r\n]|$)|([^\s"'`;|&<>\\][^\r\n"'`;|&<>]*))/gi
+const AUTHORIZATION_LINE = /^((?:proxy-)?authorization\n)([^\r\n]+)/gim
+
+/** `text` with what looks like a secret value overwritten in place. */
+function masked(text: string): string {
+  return text
+    .replace(AUTHORIZATION_LINE, (_all, key: string, value: string) => key + blank(value))
+    .replace(AUTHORIZATION_VALUE, (_all, name: string, quote: string | undefined, inside: string | undefined, bare: string | undefined) =>
+      quote === undefined ? name + blank(bare!) : name + quote + blank(inside!))
+    .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)([^\s"'&,}]{4,})/gi,
+      (_all, name: string, between: string, value: string) => name + between + blank(value))
+    .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, blank)
 }
+
+/** A masked text as it is shown: each blanked run as one word, white space collapsed. */
+function shown(text: string): string {
+  return text.replace(/\u0001+/g, '<redacted>').replace(/\s+/g, ' ').trim()
+}
+
+const redacted = (text: string): string => shown(masked(text))
 
 /** The start of `text`, at most `size` characters; a value the limit falls in is left out whole. */
 function headOf(text: string, size: number): string {
@@ -208,12 +231,19 @@ function headOf(text: string, size: number): string {
   return `${text.slice(0, to)}…`
 }
 
-/** The end of `text`, at most `size` characters; a value the limit falls in is left out whole. */
-function tailOf(text: string, size: number): string {
-  if (text.length <= size) return text
+/** How much more than it shows the end of a preview reads: a value's name stands before it. */
+const LOOKBEHIND = 2_000
+
+/**
+ * The end of `text`, at most `size` characters; a value the limit falls in is left out whole. It is blanked while what
+ * stands before it is still in view.
+ */
+function redactedEnd(text: string, size: number): string {
+  if (text.length <= size) return redacted(text)
   let from = text.length - size
+  const read = Math.max(0, from - LOOKBEHIND)
   while (from < text.length && !VALUE_END.test(text[from]!)) from++
-  return `…${text.slice(from)}`
+  return `…${shown(masked(text.slice(read)).slice(from - read))}`
 }
 
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
@@ -224,7 +254,7 @@ export function redactedPreview(args: unknown, cap = 200): string {
 /** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
 export function overCapPreview(tool: string, args: unknown, each = 100): string {
   const text = analyzedText(tool, args) ?? callText(args)
-  return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redacted(tailOf(text, PREVIEW_WINDOW)).slice(-each)}`
+  return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW).slice(-each)}`
 }
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----
@@ -1223,8 +1253,9 @@ function fileTargets(args: unknown): string[] {
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
   if (text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)) {
-    // Nothing is known of what it opens, so only the same text again may share its card.
-    const same = [`over-cap:${createHash('sha256').update(`${tool}\0`).update(text, 'utf16le').digest('hex')}`]
+    // Nothing is known of what it opens, so only the same text again, run in the same directory, may share its card.
+    const directory = field(args, ['workdir', 'cwd', 'Cwd']) ?? ''
+    const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
     return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true }
   }
   const kinds = credentialAccess(args)

@@ -48,7 +48,7 @@ import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, typ
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
+import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
@@ -4629,7 +4629,8 @@ export class SuperagentHost {
       this.healthReminders.decided(card.id, chosen, Date.parse(at))
       // Owner ruling 2026-11-23 (ticket 4351d67f): on a credential-access card the owner's own choice acts. Only this
       // owner route reaches here; the timeout writes 「知道了」 without it, and an approver may decide outbound cards only.
-      if (card.by.startsWith('credential:') && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return { ok: true, ...this.credentialAction(card.id, card.by.slice('credential:'.length), card.question, chosen) }
+      const audited = /^credential(?:-full)?:(.+)$/s.exec(card.by)?.[1]
+      if (audited !== undefined && (chosen === CREDENTIAL_STOP || chosen === CREDENTIAL_BLOCK)) return { ok: true, ...this.credentialAction(card.id, audited, card.question, chosen) }
       return { ok: true }
     }
     // Staffing changes (S1a): the team's confirmation of a change; the host's executor carries it out once all agree.
@@ -5964,6 +5965,7 @@ export class SuperagentHost {
       if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...pathlessKinds)
     }
     let card: string | undefined
+    let full: string | undefined
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
@@ -5984,16 +5986,32 @@ export class SuperagentHost {
           if (kindPaths === undefined) continue
           for (const path of kindPaths) this.credentialPathCard.set(`${session}|${kind}|${path}`, { at: nowMs, card })
         }
+      } else if (out.code === 'too-many-open') {
+        // No dedup key is set: once there is room again, the same access gets a card of its own.
+        full = this.credentialFullCard(session, who, preview, at)
+        if (full !== undefined) dedupedCard = full
       }
     }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
     this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
     if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, raiseKinds.join(','))
+    else if (full !== undefined) this.d.logger.warn('superagent: credential-access audit (open cards full, card %s): %s (%s) %s touched %s', full, session, role, tool, cardKinds.join(','))
     else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, tool, cardKinds.join(','))
     else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
     return kinds
+  }
+
+  /**
+   * The one card that stands for a session's accesses while its open credential cards are at the limit. A level above
+   * theirs, the owner's alone to decide: it is neither closed on the timeout nor answered by an observer.
+   */
+  private credentialFullCard(session: string, who: string, preview: string, at: string): string | undefined {
+    const out = this.decisions.propose({ source: 'health', by: `credential-full:${session}`, question: `${who} 的未决凭据访问卡已满，期间仍有凭据访问`,
+      reason: `这个会话的未决凭据访问卡已到上限（${OPEN_CARDS_MAX} 张），之后的访问不再逐条出卡，都记在这一张下。宿主只记录不拦截；第一条的命令预览（已遮蔽）：${preview}`, at,
+      spec: { level: 'P0', options: ['知道了', CREDENTIAL_STOP], recommended: '知道了' } })
+    return out.ok ? out.id : undefined
   }
 
   /**
