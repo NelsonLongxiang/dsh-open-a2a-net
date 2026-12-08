@@ -18,6 +18,11 @@ describe('a preview of a call that names a header', () => {
     ] as const) for (const part of kept) expect(redactedPreview({ command }), command).toContain(part)
   })
 
+  it('keeps an address or a path a program names after the header', () => {
+    const preview = redactedPreview({ code: 'send(headers.authorization || fallback, "https://example.test/a", { ca: "/etc/ssl/ca.crt", out: "./out.json" })' })
+    for (const kept of ['https://example.test/a', '/etc/ssl/ca.crt', './out.json']) expect(preview).toContain(kept)
+  })
+
   it('keeps the next statement', () => {
     expect(redactedPreview({ code: 'h.set("Authorization", token); read("notes.txt")' })).toContain('read("notes.txt")')
     expect(redactedPreview({ code: 'log(req.headers.authorization)\nread("notes.txt")' })).toContain('read("notes.txt")')
