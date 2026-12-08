@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
 import { scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
@@ -252,6 +252,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       d.readJsonBody(req, res, (body) => {
         const fields = (body ?? {}) as Record<string, unknown>
         if (proof.scopedDelegate === true && (fields.action === 'review' || fields.action === 'withdraw')) {
+          keepControlRefusal(req, 403, scopeRefusal.code) // #1213: this is the refusal the control route could not make (builder.request passed it)
           send(403, { ...scopeRefusal, next: builderRefusalNext(scopeRefusal.code) })
           return
         }
@@ -355,6 +356,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           if (proof.delegate !== undefined) {
             const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
             if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
+              keepControlRefusal(req, 403, 'not-requester')
               refuse(403, 'not-requester', `delegate ${proof.delegate.name} did not request blueprint ${entry.id}`)
               return
             }
