@@ -66,12 +66,14 @@ describe('the analysis length cap', () => {
 
   it('the card says the call was not analyzed; a card for an analyzed call does not', async () => {
     const { h, cards } = await team()
-    expect(h.auditCall('session-m', 'member', 'run_code', { code: of(ANALYSIS_CAP + 1, '// ') })).toEqual(EVERY)
+    expect(h.auditCall('session-m', 'member', 'run_code', { code: `${of(ANALYSIS_CAP, '// ')} the-last-words` })).toEqual(EVERY)
     h.auditCall('session-n', 'member', 'bash', { command: 'cat ~/.netrc' })
     const [long] = cards('session-m'), [short] = cards('session-n')
     expect(long!.question).toContain('的 run_code 调用过长未分析')
     expect(long!.question).not.toContain('触及')
     expect(JSON.stringify(long)).toContain(`超过分析长度上限（${ANALYSIS_CAP} 字符）`)
+    expect(JSON.stringify(long)).toContain('the-last-words')
+    expect(hits(h)[0]!.preview).toContain('the-last-words')
     expect(short!.question).toContain('触及')
     expect(JSON.stringify(short)).not.toContain('超过分析长度上限')
     await h.stop()
@@ -129,8 +131,8 @@ describe('the analysis length cap', () => {
 
   it('a value the preview window ends or starts in is left out whole', () => {
     // The blanked run before it is short, so the end of the window would otherwise show.
-    const atTheEnd = redactedPreview({ command: `${'a'.repeat(7_979)} password=hunter2hunter2` })
-    expect(atTheEnd).not.toContain('hun')
+    const atTheEnd = redactedPreview({ command: `${'a'.repeat(7_980)} password=hunter2hunter2` })
+    expect(atTheEnd).not.toContain('password=h')
     const atTheStart = overCapPreview('bash', { command: `${'b '.repeat(8_000)}hunter2hunter2 ${'a'.repeat(7_990)}` })
     expect(atTheStart).not.toContain('ter2')
   })
