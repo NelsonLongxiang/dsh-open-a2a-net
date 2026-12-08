@@ -5,7 +5,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/superagent
  */
 import { CLI_HANDLE_RE } from '../cli-deposit.ts'
-import { optionIds, needsInput, recommendedNeedsInput } from '../superagent/host/decisions.ts'
+import { isCredentialSummary, optionIds, needsInput, recommendedNeedsInput } from '../superagent/host/decisions.ts'
 /** #888 D4: the two derived input flags the decision pages read; never stored with the card. */
 // #923: each listed card carries its options' ids and the recommendation's, for deciding by id.
 const optionIdFlags = (card: Record<string, unknown>): ReturnType<typeof optionIds> => optionIds(card as never)
@@ -735,8 +735,12 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           // #903 P0 card: a blueprint card is the browser owner's alone, like a peer-channel one: no owner delegate, whatever its scope.
           const blueprintCard = (team?.isBlueprintCard(id) ?? false) || waitingOnOtherTeam?.source === 'blueprint'
             || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isBlueprintCard(id) ?? false))
+          // A credential summary card is the browser owner's alone too.
+          const summaryCard = (team?.isCredentialFullCard(id) ?? false) || (waitingOnOtherTeam !== undefined && isCredentialSummary(waitingOnOtherTeam as unknown as { source: 'health'; by: string }))
+            || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isCredentialFullCard(id) ?? false))
+          const browserOnly = blueprintCard || summaryCard
           // #1248: where a delegate may decide at all, the decision records which one did.
-          const sender: { proxy?: OwnerProxy } | undefined = !peerCard && !blueprintCard ? requireOwnerSender(req, send) : requireBrowserOwner(req, send, false) ? {} : undefined
+          const sender: { proxy?: OwnerProxy } | undefined = !peerCard && !browserOnly ? requireOwnerSender(req, send) : requireBrowserOwner(req, send, false) ? {} : undefined
           if (sender === undefined) return
           if (waitingOnOtherTeam !== undefined && otherTeamId !== undefined) {
             const error = otherTeamId === '' ? '这张卡属于主团队（teamId 为空），请不要传错 teamId' : `这张卡属于团队 ${otherTeamId}，请带 teamId`
@@ -768,7 +772,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             }).catch(() => send(503, { ok: false, code: 'unavailable' }))
             return
           }
-          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, blueprintCard, questionVersion, sender.proxy))
+          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, browserOnly, questionVersion, sender.proxy))
         })
       }),
     }), 'a2a: superagent decisions face')

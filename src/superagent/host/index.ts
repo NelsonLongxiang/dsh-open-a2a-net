@@ -48,7 +48,7 @@ import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, typ
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
+import { ACCESSES_KEPT, AUTO_ACK_TEXT, CREDENTIAL_FULL_BY, DECISION_FILES_MAX, isCredentialSummary, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, OPEN_CARDS_MAX, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type CardAccess, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
@@ -4428,6 +4428,10 @@ export class SuperagentHost {
 
   /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
   private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
+    // A credential summary card is the browser owner's alone: no delegate, and no choice without that proof.
+    if (card !== undefined && isCredentialSummary(card) && (proxy !== undefined || how !== 'withdraw' && !peerOwner)) {
+      return { ok: false, code: 'not-owner', error: 'this card is decided only by the browser owner' }
+    }
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -5994,7 +5998,7 @@ export class SuperagentHost {
         }
       } else if (out.code === 'too-many-open') {
         // No dedup key is set: once there is room again, the same access gets a card of its own.
-        full = this.credentialFullCard(session, who, preview, at)
+        full = this.credentialFullCard(session, who, { at, tool, kinds: cardKinds, preview })
         if (full !== undefined) dedupedCard = full
       }
     }
@@ -6010,15 +6014,26 @@ export class SuperagentHost {
   }
 
   /**
-   * The one card that stands for a session's accesses while its open credential cards are at the limit. A level above
-   * theirs, the owner's alone to decide: it is neither closed on the timeout nor answered by an observer.
+   * The one card that stands for a session's accesses while its open credential cards are at the limit, found by the
+   * session and not by its words, and keeping those accesses. A level above the others, the browser owner's alone to
+   * decide: it is neither closed on the timeout nor answered by an observer or a delegate.
    */
-  private credentialFullCard(session: string, who: string, preview: string, at: string): string | undefined {
-    const out = this.decisions.propose({ source: 'health', by: `credential-full:${session}`, question: `${who} 的未决凭据访问卡已满，期间仍有凭据访问`,
-      reason: `这个会话的未决凭据访问卡已到上限（${OPEN_CARDS_MAX} 张），之后的访问不再逐条出卡，都记在这一张下。宿主只记录不拦截；第一条的命令预览（已遮蔽）：${preview}`, at,
-      spec: { level: 'P0', options: ['知道了', CREDENTIAL_STOP], recommended: '知道了' } })
-    return out.ok ? out.id : undefined
+  private credentialFullCard(session: string, who: string, access: CardAccess): string | undefined {
+    const by = `${CREDENTIAL_FULL_BY}${session}`
+    const words = (count: number): string => `这个会话的未决凭据访问卡已到上限（${OPEN_CARDS_MAX} 张），之后本该出卡的访问不再逐条出卡，记在这一张下：已记 ${count} 条，随卡保存最近 ${ACCESSES_KEPT} 条。宿主只记录不拦截；最近一条的命令预览（已遮蔽）：${access.preview}`
+    let id = this.decisions.open().find(card => card.source === 'health' && card.by === by)?.id
+    if (id === undefined) {
+      const out = this.decisions.propose({ source: 'health', by, question: `${who} 的未决凭据访问卡已满，期间仍有凭据访问`, reason: words(1), at: access.at,
+        spec: { level: 'P0', options: ['知道了', CREDENTIAL_STOP], recommended: '知道了' } })
+      if (!out.ok) return undefined
+      id = out.id
+    }
+    try { this.decisions.recordAccess(id, access, words) } catch (error) { this.d.logger.warn('superagent: credential card %s: access not kept: %s', id, String(error)) }
+    return id
   }
+
+  /** Whether this is a credential summary card: the decision face then takes the browser owner's proof alone. */
+  isCredentialFullCard(id: string): boolean { const card = this.decisions.get(id); return card !== undefined && isCredentialSummary(card) }
 
   /**
    * Ticket 4351d67f: what the owner's own choice on a credential-access card does. 「停掉这个会话的工单」 stops each open

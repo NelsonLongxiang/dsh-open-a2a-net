@@ -108,6 +108,9 @@ export interface StoredCard extends DecisionSpec {
   /** Files the proposer put on the card (C8). */
   readonly files?: readonly DecisionFile[]
   readonly observerBinding?: ObserverCardBinding
+  /** A credential summary card's record: the newest {@link ACCESSES_KEPT} accesses and how many there were. */
+  readonly accesses?: readonly CardAccess[]
+  readonly accessCount?: number
   readonly observerDecision?: ObserverDecision
   readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number; readonly kind?: 'decide' | 'withdraw'; readonly reason?: string }
   /** `by` is absent only on the owner's own decision: `host` is the automatic one (#888 D5), `delegate` (#1248, with its name) one taken by an owner delegate. */
@@ -127,6 +130,14 @@ export interface StoredCard extends DecisionSpec {
 export type CardWithdrawer = { readonly by: 'owner' } | { readonly by: 'delegate'; readonly delegate: string }
 export type CardWithdrawal = CardWithdrawer & { readonly at: string; readonly reason: string; /** The ticket question generation (attention id) that was withdrawn; absent on older records and outbound cards. */ readonly questionVersion?: string }
 export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => delegate === undefined ? { by: 'owner' } : { by: 'delegate', delegate }
+
+/** One access a summary card stands for. */
+export interface CardAccess { readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string }
+/** How many of the accesses it stands for a summary card keeps, the newest. */
+export const ACCESSES_KEPT = 50
+/** The proposer name of the card that stands for a session's accesses while its credential cards are at the limit. */
+export const CREDENTIAL_FULL_BY = 'credential-full:'
+export const isCredentialSummary = (card: Pick<StoredCard, 'source' | 'by'>): boolean => card.source === 'health' && card.by.startsWith(CREDENTIAL_FULL_BY)
 
 /** The decision text of a credential-access card the host closed on its timeout. */
 export const AUTO_ACK_TEXT = '决定：知道了（超时自动）'
@@ -350,6 +361,16 @@ export class DecisionBook {
     this.cards = this.cards.map(c => c.id === id ? { ...c, decided: { at, text: AUTO_ACK_TEXT }, autoAck: { at, by: 'host', rule: 'credential-ack-timeout', minutes } } : c)
     this.save()
     this.changed('decided', this.get(id))
+    return true
+  }
+
+  /** Keeps one more access on an open summary card; `reason` rewrites the card's words for the new count. */
+  recordAccess(id: string, access: CardAccess, reason: (count: number) => string): boolean {
+    const card = this.open().find(c => c.id === id)
+    if (card === undefined) return false
+    const accessCount = (card.accessCount ?? 0) + 1
+    this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount, reason: reason(accessCount) } : c)
+    this.save()
     return true
   }
 
