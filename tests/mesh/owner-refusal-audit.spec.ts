@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
 import { credentialFingerprint } from '../../src/superagent/host/owner-refusal-audit.ts'
-import { bootNode, MockGuiConnection, tmpHome } from './harness.ts'
+import { bootNode, mockApiLogin, MockGuiConnection, tmpHome } from './harness.ts'
 
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>(),
@@ -90,6 +90,7 @@ describe('#1213 owner refusal trace on a booted host', () => {
       await f.n.ctx.plugin(MockGuiConnection)
       // The decisions read asks whether the caller is the browser owner, to add a section; a CLI caller is served all the same.
       expect((await f.send('/__dsh_a2a/superagent/decisions', { key: true })).status).toBe(200)
+      expect((await fetch(f.n.baseUrl + '/__dsh_a2a/superagent/decisions', { headers: { 'x-api-key': controlKey, ...mockApiLogin() } })).status).toBe(200)
       // The control gate asks the same of a request without the key; outside the owner surface its refusal is not kept.
       expect((await f.send('/__dsh_a2a/state')).status).toBe(401)
       expect(f.refusals()).toEqual([])
