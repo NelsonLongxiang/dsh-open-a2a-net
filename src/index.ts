@@ -178,6 +178,7 @@ import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
+import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
@@ -529,7 +530,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function rejectControl(req: IncomingMessage, res: ServerResponse): void {
     const missingKey = config.apiKey !== '' && !isCrossSite(req)
     const code = missingKey ? 401 : 403
-    const payload = JSON.stringify({ error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin' })
+    const refusal = missingKey ? 'unauthorized' : 'untrusted-origin'
+    const payload = JSON.stringify({ code: refusal, error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin', next: controlRefusalNext(refusal) })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)
   }
@@ -544,7 +546,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const scoped = scopedOwnerControl(req)
       if (scoped === false) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(scopeRefusal))
+        res.end(JSON.stringify({ ...scopeRefusal, next: controlRefusalNext('owner-delegate-scope') }))
         return
       }
       if (scoped !== true && !controlAuthorized(req)) {
@@ -610,7 +612,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     req.on('end', () => {
       if (overflowed) {
         if (!res.writableEnded && !res.headersSent) {
-          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE })
+          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: controlRefusalNext('too-large', maxBytes) })
           res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
         }
@@ -620,7 +622,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
       } catch {
-        const payload = JSON.stringify({ error: 'malformed body' })
+        const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })
         res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
@@ -633,12 +635,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const payload = JSON.stringify({
           error: 'text contains undecodable characters (U+FFFD) — fix the sender encoding and retry',
           code: WIRE_ERROR_TEXT_CORRUPTED,
+          next: controlRefusalNext('text-corrupted'),
         })
         res.writeHead(422, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
       }
-      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end('{"error":"internal error"}') } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
+      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ code: 'internal-error', error: 'internal error', next: controlRefusalNext('internal-error') })) } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
     })
   }
 
