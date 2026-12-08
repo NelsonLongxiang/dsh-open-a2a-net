@@ -39,7 +39,7 @@ import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
-import { homeA2aWrittenSinceBoot, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
+import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
@@ -849,7 +849,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     let connection: unknown
     try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
     const proof = browserOwnerProof(connection, req, { deferAudit: true })
-    if (!proof.ok) { sendOwnerJson(res, proof.status, proof); return undefined }
+    if (!proof.ok) { sendOwnerJson(res, proof.status, { ...proof, next: ownerSettingsRefusalNext(proof.code) }); return undefined }
     return proof
   }
   ctx.effect(() => webServer.register({
@@ -861,7 +861,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const proof = proveOwnerSettings(req, res)
           if (proof === undefined) return
           if (!proof.commit({ action: 'network.peers.read', target: 'network.peers' })) {
-            sendOwnerJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
+            sendOwnerJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。', next: ownerSettingsRefusalNext('audit') })
             return
           }
         }
@@ -879,7 +879,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         return
       }
       if (req.method !== 'POST') {
-        sendOwnerJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' })
+        sendOwnerJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only', next: ownerSettingsRefusalNext('method') })
         return
       }
       readJsonBody(req, res, (rawBody) => {
@@ -897,7 +897,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const names = body.seatNames
           const parsedNames = parseSeatNames(names)
           if (Object.hasOwn(body, 'seatName') || parsedNames === undefined) {
-            sendOwnerJson(res, 400, { ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
+            sendOwnerJson(res, 400, { ok: false, code: 'seat-names', error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id', next: ownerSettingsRefusalNext('seat-names') })
             return
           }
           changes.seatNames = parsedNames
@@ -914,14 +914,14 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const netState = currentNetworkState()
           const parsed = parseOwnerNetworkPeersOp(body.network, netState.peers, netState.originClaimByPeer)
           if (!parsed.ok) {
-            sendOwnerJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.error })
+            sendOwnerJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.error, next: ownerSettingsRefusalNext(parsed.code) })
             return
           }
           peerOp = parsed.op
           changes.network = { peers: peerOp.nextPeers }
         }
         if (Object.keys(changes).length === 0) {
-          sendOwnerJson(res, 200, { ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool), network.peers ({ add | remove })' })
+          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool), network.peers ({ add | remove })', next: ownerSettingsRefusalNext('no-recognized-keys') })
           return
         }
         try {
@@ -938,7 +938,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                   ),
                 })
           if (!written.ok) {
-            sendOwnerJson(res, written.code === 'audit' ? 503 : 409, { ok: false, code: written.code, error: written.error })
+            sendOwnerJson(res, written.code === 'audit' ? 503 : 409, { ok: false, code: written.code, error: written.error, next: ownerSettingsRefusalNext(written.code) })
             return
           }
           const { restartNeeded } = written
@@ -956,7 +956,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             ...(peerOp !== undefined ? { network: { peers: peerOp.nextPeers } } : {}),
           })
         } catch (error) {
-          sendOwnerJson(res, 200, { ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
+          sendOwnerJson(res, 200, { ok: false, code: 'write-failed', error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}`, next: ownerSettingsRefusalNext('write-failed') })
         }
       })
     }),
