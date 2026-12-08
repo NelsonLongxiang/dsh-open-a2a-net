@@ -26,7 +26,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { credentialVerdict, redactedPreview, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, credentialVerdict, overCapPreview, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -5937,10 +5937,10 @@ export class SuperagentHost {
    * @returns the kinds recorded, whether or not a card was raised.
    */
   auditCall(session: string, role: string, tool: string, args: unknown): CredentialKind[] {
-    const { kinds, card: cardKinds, paths } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
+    const { kinds, card: cardKinds, paths, overCap } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
-    const preview = redactedPreview(args)
+    const preview = overCap ? overCapPreview(tool, args) : redactedPreview(args)
     const raiseKinds: CredentialKind[] = []
     const pathlessKinds: CredentialKind[] = []
     let dedupedCard: string | undefined
@@ -5967,7 +5967,7 @@ export class SuperagentHost {
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用触及${what}（${at}）`, reason: `宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用${overCap ? '过长未分析' : `触及${what}`}（${at}）`, reason: `${overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
       if (out.ok) {
@@ -6051,7 +6051,7 @@ export class SuperagentHost {
       this.d.logger.info('superagent: credential card %s: owner stopped %d ticket(s) of %s', cardId, stopped.length, session)
       return { action: 'stop-tickets', session, stopped, refiled, ...(failed.length > 0 ? { failed } : {}) }
     }
-    const tool = this.credentialHits.find(hit => hit.card === cardId)?.tool ?? /的 (\S+) 调用触及/.exec(question)?.[1]
+    const tool = this.credentialHits.find(hit => hit.card === cardId)?.tool ?? /的 (\S+) 调用(?:触及|过长未分析)/.exec(question)?.[1]
     if (tool === undefined || !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(tool)) return { action: 'block-tool', blocked: false, note: 'the tool behind this card is not known any more (the host restarted); block it in the team settings' }
     if (!blockableTool('member', tool)) return { action: 'block-tool', tool, blocked: false, note: `${tool} is a team tool a member needs to report and be stopped (or the run_code transport); it cannot be blocked` }
     const current = this.settingsValue.blockedTools ?? []

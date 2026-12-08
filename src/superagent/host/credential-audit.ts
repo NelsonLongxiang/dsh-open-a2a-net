@@ -11,8 +11,12 @@
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
  * a search term, a description, a note or the body of something written is recorded and nothing more. `credentialVerdict`
  * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ *
+ * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card,
+ * one for each text.
  */
 
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { posix } from 'node:path'
 
@@ -160,12 +164,43 @@ export function credentialAccess(args: unknown): CredentialKind[] {
   return kinds
 }
 
-/** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
-export function redactedPreview(args: unknown, cap = 200): string {
-  return callText(args).replace(/\s+/g, ' ')
+/** How much of a text a preview reads: the redaction cannot run over millions of characters. */
+const PREVIEW_WINDOW = 8_000
+/** What ends a value the redaction looks for: a preview's window is cut on one, never inside a value. */
+const VALUE_END = /[\s"'&,}]/
+
+function redacted(text: string): string {
+  return text.replace(/\s+/g, ' ')
     .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)[^\s"'&,}]{4,}/gi, '$1$2<redacted>')
     .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, '<redacted>')
-    .trim().slice(0, cap)
+    .trim()
+}
+
+/** The start of `text`, at most `size` characters; a value the limit falls in is left out whole. */
+function headOf(text: string, size: number): string {
+  if (text.length <= size) return text
+  let to = size
+  while (to > 0 && !VALUE_END.test(text[to - 1]!)) to--
+  return `${text.slice(0, to)}…`
+}
+
+/** The end of `text`, at most `size` characters; a value the limit falls in is left out whole. */
+function tailOf(text: string, size: number): string {
+  if (text.length <= size) return text
+  let from = text.length - size
+  while (from < text.length && !VALUE_END.test(text[from]!)) from++
+  return `…${text.slice(from)}`
+}
+
+/** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
+export function redactedPreview(args: unknown, cap = 200): string {
+  return redacted(headOf(callText(args), Math.max(PREVIEW_WINDOW, cap * 4))).slice(0, cap)
+}
+
+/** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
+export function overCapPreview(tool: string, args: unknown, each = 100): string {
+  const text = analyzedText(tool, args) ?? callText(args)
+  return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redacted(tailOf(text, PREVIEW_WINDOW)).slice(-each)}`
 }
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----
@@ -176,14 +211,33 @@ export interface CredentialVerdictOptions {
   readonly ownYglHome?: string
   /** User home directory used to expand leading `~` when normalizing paths (defaults to `os.homedir()`). */
   readonly homeDir?: string
+  /** Overrides {@link ANALYSIS_CAP}. For tests of the analysis itself on longer inputs; the host does not set it. */
+  readonly analysisCap?: number
 }
 
 /** What the host does with a call: every hit is `kinds` (recorded); `card` is the part that raises the owner's P1 card. */
 export interface CredentialVerdict {
   readonly kinds: CredentialKind[]
   readonly card: CredentialKind[]
-  /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241). */
+  /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241); over the cap, a digest of the text. */
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+  /** The command or program was longer than {@link ANALYSIS_CAP}: not analyzed, every kind counted. */
+  readonly overCap?: true
+}
+
+/**
+ * The longest shell command or program that is analyzed, in characters. Measured on this project's own session logs
+ * (2026-12-08): of 45,655 host shell and program calls, 8 were longer.
+ */
+export const ANALYSIS_CAP = 16_000
+
+const EVERY_KIND: readonly CredentialKind[] = ['credential-file', 'authorization-header', 'other-session']
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'Bash', 'run_command'])
+
+/** The text of a call that would be analyzed as a command or a program. */
+function analyzedText(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['command', 'CommandLine'])
+  return tool === 'run_code' ? field(args, ['code']) : undefined
 }
 
 /** `value` without the quotes in front of it, and the quotes and closing marks behind it. Walked from both ends. */
@@ -1121,6 +1175,12 @@ function fileTargets(args: unknown): string[] {
  * not known keeps the old rule (every hit is a card).
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
+  const text = analyzedText(tool, args)
+  if (text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)) {
+    // Nothing is known of what it opens, so only the same text again may share its card.
+    const same = [`over-cap:${createHash('sha256').update(`${tool}\0`).update(text, 'utf16le').digest('hex')}`]
+    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true }
+  }
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }
   const homeDir = opts?.homeDir ?? homedir()

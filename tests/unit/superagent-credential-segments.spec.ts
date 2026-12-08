@@ -6,15 +6,17 @@
 import { describe, expect, it } from 'vitest'
 import { credentialVerdict } from '../../src/superagent/host/credential-audit.ts'
 
-const card = (command: string) => credentialVerdict('bash', { command }).card
+/** These specs are about the analysis itself, long inputs included: the length cap has its own spec. */
+const UNCAPPED = { analysisCap: Number.POSITIVE_INFINITY }
+const card = (command: string) => credentialVerdict('bash', { command }, UNCAPPED).card
 const carded = (command: string, kind = 'credential-file'): void => { expect(card(command), 'card: ' + command).toContain(kind) }
 const recordedOnly = (command: string): void => {
-  const v = credentialVerdict('bash', { command })
+  const v = credentialVerdict('bash', { command }, UNCAPPED)
   expect(v.kinds.length, 'recorded: ' + command).toBeGreaterThan(0)
   expect(v.card, 'no card: ' + command).toEqual([])
 }
 const untouched = (command: string): void => {
-  expect(credentialVerdict('bash', { command }).kinds, 'not recorded: ' + command).toEqual([])
+  expect(credentialVerdict('bash', { command }, UNCAPPED).kinds, 'not recorded: ' + command).toEqual([])
 }
 const KEY = '/home/dev/.ssh/id_rsa'
 const HEADER = '"Authorization: Bearer abcdefgh12345678"'
@@ -197,7 +199,7 @@ describe('a colon or an @ inside a word does not make a file name', () => {
 describe('words before a program are passed over in one walk', () => {
   const timed = (command: string): void => {
     const started = performance.now()
-    credentialVerdict('bash', { command })
+    credentialVerdict('bash', { command }, UNCAPPED)
     expect(performance.now() - started, command.slice(0, 40)).toBeLessThan(1_500)
   }
   it('a long chain of assignments, of env, or of keywords', () => {
@@ -217,7 +219,7 @@ describe('words before a program are passed over in one walk', () => {
 })
 
 describe('long runs in the path handling used for dedup', () => {
-  const opts = { ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
+  const opts = { ...UNCAPPED, ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
   const timed = (name: string, tool: string, args: Record<string, unknown>): void => {
     const started = performance.now()
     credentialVerdict(tool, args, opts)
@@ -241,7 +243,7 @@ describe('long runs in the path handling used for dedup', () => {
 })
 
 describe('credential file names, read in one pass', () => {
-  const opts = { ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
+  const opts = { ...UNCAPPED, ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
   const timed = (name: string, tool: string, args: Record<string, unknown>): void => {
     const started = performance.now()
     credentialVerdict(tool, args, opts)
