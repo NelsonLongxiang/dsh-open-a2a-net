@@ -290,26 +290,41 @@ export class DecisionBook {
     return before - this.cards.length
   }
 
-  private pendingWrite: ReturnType<typeof setTimeout> | undefined
+  /** Accesses kept on a card that are not on disk yet. Cleared only by a write that happened. */
+  private unwritten = false
+  private writeTimer: ReturnType<typeof setTimeout> | undefined
+  private writeFailures = 0
   private writeFailed: ((error: unknown) => void) | undefined
+  private closed = false
 
   /** Write what is waiting to be written, now. */
   flush(): void {
-    if (this.pendingWrite !== undefined) this.save()
+    if (this.unwritten) this.save()
   }
 
-  private saveSoon(failed: ((error: unknown) => void) | undefined): void {
-    this.writeFailed = failed
-    if (this.pendingWrite !== undefined) return
-    this.pendingWrite = setTimeout(() => {
-      try { this.flush() } catch (error) { this.writeFailed?.(error) }
-    }, ACCESS_WRITE_MS)
-    this.pendingWrite.unref?.()
+  /** The host stops: write what is waiting, and try no more after it, whether or not that write happens. */
+  close(): void {
+    this.closed = true
+    clearTimeout(this.writeTimer)
+    this.writeTimer = undefined
+    this.flush()
+  }
+
+  /** Try the waiting write later; after a failure, less often, down to once a minute. */
+  private saveSoon(): void {
+    if (this.writeTimer !== undefined || this.closed) return
+    this.writeTimer = setTimeout(() => {
+      this.writeTimer = undefined
+      try { this.flush() } catch (error) {
+        // Only the first failure of a run is reported.
+        if (this.writeFailures++ === 0) this.writeFailed?.(error)
+        this.saveSoon()
+      }
+    }, Math.min(ACCESS_WRITE_MS * 2 ** this.writeFailures, 60_000))
+    this.writeTimer.unref?.()
   }
 
   private save(): void {
-    // This write carries whatever was waiting.
-    if (this.pendingWrite !== undefined) { clearTimeout(this.pendingWrite); this.pendingWrite = undefined }
     if (!this.observerStorageReady) throw new Error('decision book unreadable')
     this.prune()
     mkdirSync(dirname(this.path), { recursive: true })
@@ -318,6 +333,11 @@ export class DecisionBook {
       try { rmSync(temporary, { force: true }) } catch { /* The original write failure determines the result. */ }
       throw error
     }
+    // This write carried whatever was waiting.
+    this.unwritten = false
+    this.writeFailures = 0
+    clearTimeout(this.writeTimer)
+    this.writeTimer = undefined
   }
 
   get(id: string): StoredCard | undefined { return this.cards.find(card => card.id === id) }
@@ -394,7 +414,9 @@ export class DecisionBook {
     if (card === undefined) return false
     const accessCount = (card.accessCount ?? 0) + 1
     this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount, reason: reason(accessCount) } : c)
-    this.saveSoon(failed)
+    this.unwritten = true
+    this.writeFailed = failed
+    this.saveSoon()
     return true
   }
 

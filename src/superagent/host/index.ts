@@ -645,7 +645,7 @@ export class SuperagentHost {
     this.pass()
   }
 
-  stop(): Promise<void> { try { this.decisions.flush() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
+  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
 
   /** Run the A2A Source's mailbox loop exactly while its Source is on. */
   private syncA2a(): void {

@@ -219,79 +219,105 @@ const STRING = /(["'`])((?:(?!\1)[^\\\r\n])*)(\\?\1)/g
 const HEADER_NAME = /authorization|x-api-key/gi
 /** A string that is an address or a path stays readable: it says what the call reaches, not what it carries. */
 const REACHES = /^(?:https?:\/\/[^@\s]*|@?(?:~|\.{1,2})?\/[^\s]*)$/i
-/** What, last on a line or first on the next, carries a statement over the line break. */
-const CARRIES_ON = /[+.,=([{\\?:|&>-]$/
-const CARRIED_ON = /^[ \t]*(?:[+.?:|&,]|\)|\]|\})/
+/** What, last on a line outside any bracket or first on the next, carries a statement over the line break. */
+const CARRIES_ON = /(?:[+.=?|&\\]|=>)$/
+const CARRIED_ON = /^[ \t]*(?:[+.?:|&]|\)|\])/
+/** A `{` followed by this opens an object, not a block of statements. */
+const OBJECT_AHEAD = /^\s*(?:\}|\.\.\.|(?:["'`][^"'`\n]*["'`]|\[[^\]\n]*\]|[\w$-]+)\s*[:,}])/
 
-/** The strings of `text`: where the content of each starts and ends. A quote with no partner on its line opens none. */
+/**
+ * The string opened at `at`: where its content starts and ends and where the quote that closes it ends. A quote with no
+ * partner on its line opens none. A template runs over lines, and so does a tripled quote.
+ */
+function stringAt(text: string, at: number): { from: number; to: number; end: number } | undefined {
+  const quote = text[at]!
+  if (quote !== '"' && quote !== "'" && quote !== '`') return undefined
+  const triple = quote + quote + quote
+  if (quote !== '`' && text.startsWith(triple, at)) {
+    const to = text.indexOf(triple, at + 3)
+    if (to >= 0) return { from: at + 3, to, end: to + 2 }
+  }
+  let j = at + 1
+  while (j < text.length && text[j] !== quote && (quote === '`' || text[j] !== '\n')) j += text[j] === '\\' ? 2 : 1
+  return text[j] === quote ? { from: at + 1, to: j, end: j } : undefined
+}
+
+/** The strings of `text`. */
 function stringsOf(text: string): Array<{ from: number; to: number }> {
   const out: Array<{ from: number; to: number }> = []
   for (let i = 0; i < text.length; i++) {
-    const quote = text[i]!
-    if (quote === '\\') { i++; continue }
-    if (quote !== '"' && quote !== "'" && quote !== '`') continue
-    let j = i + 1
-    while (j < text.length && text[j] !== quote && (quote === '`' || text[j] !== '\n')) j += text[j] === '\\' ? 2 : 1
-    if (text[j] !== quote) continue
-    out.push({ from: i + 1, to: j })
-    i = j
+    if (text[i] === '\\') { i++; continue }
+    const string = stringAt(text, i)
+    if (string === undefined) continue
+    out.push(string)
+    i = string.end
   }
   return out
 }
 
+/** Where the comment starting at `at` ends (the index after it), or `at` when none starts there. */
+function afterComment(text: string, at: number): number {
+  const before = at === 0 ? '' : text[at - 1]!
+  if (text.startsWith('/*', at)) { const end = text.indexOf('*/', at + 2); return end < 0 ? text.length : end + 2 }
+  const line = (text.startsWith('//', at) && (before === '' || /[\s;{}(),]/.test(before))) || (text[at] === '#' && (before === '' || /\s/.test(before)))
+  if (!line) return at
+  const end = text.indexOf('\n', at)
+  return end < 0 ? text.length : end
+}
+
 /**
  * `text` with every string after a header name blanked, to the end of the statement the name is in: whatever builds the
- * value (a default, a join, a format, a field further on) puts it in one of those. One walk over the text.
+ * value (a default, a join, a format, a field further on) puts it in one of those. A statement ends at `;`, where a block
+ * opens or closes, and at a line break that nothing carries over: an open bracket or object does, and so does an operator
+ * at either side of it. Comments are not part of any statement. One walk over the text.
  */
 function maskStatements(text: string, depth = 0): string {
   // Most texts name no header: they are returned as they are (#1283: the observer reads many).
-  const names = [...text.matchAll(HEADER_NAME)]
-  if (names.length === 0) return text
-  const strings = stringsOf(text)
+  const names = new Set<number>()
+  for (const name of text.matchAll(HEADER_NAME)) names.add(name.index)
+  if (names.size === 0) return text
   const out = text.split('')
-  const blankOut = (from: number, to: number): void => { for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = MARK }
-  let next = 0, done = 0
-  for (const name of names) {
-    if (name.index < done) continue
-    while (next < strings.length && strings[next]!.to < name.index) next++
-    let s = next
-    let at = name.index + name[0].length
-    const around = strings[s]
-    if (around !== undefined && around.from <= name.index) {
-      // The name is inside a string: what that string holds may be a program of its own.
-      const held = text.slice(around.from, around.to)
-      if (depth < 1 && held.length > name[0].length + 2) {
-        const inner = maskStatements(held, depth + 1)
-        for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[around.from + k] = MARK
+  const brackets: Array<'round' | 'object' | 'block'> = []
+  let inside = false, last = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const past = afterComment(text, i)
+    if (past > i) { i = past - 1; continue }
+    const string = stringAt(text, i)
+    if (string !== undefined) {
+      const held = text.slice(string.from, string.to)
+      if (inside) {
+        if (!REACHES.test(held)) for (let k = string.from; k < string.to; k++) if (out[k] !== '\n') out[k] = MARK
+      } else if (new RegExp(HEADER_NAME.source, 'i').test(held)) {
+        // The name is inside a string: what that string holds may be a program of its own.
+        if (depth < 1) { const inner = maskStatements(held, depth + 1); for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[string.from + k] = MARK }
+        inside = true
       }
-      at = around.to + 1
-      s++
+      last = '"'
+      i = string.end
+      continue
     }
-    let last = ''
-    while (at < text.length) {
-      while (s < strings.length && strings[s]!.to < at) s++
-      const string = strings[s]
-      if (string !== undefined && at === string.from - 1) {
-        if (!REACHES.test(text.slice(string.from, string.to))) blankOut(string.from, string.to)
-        at = string.to + 1
-        last = '"'
-        s++
-        continue
-      }
-      const ch = text[at]!
-      if (ch === ';') break
-      if (ch === '\n') {
-        if (!CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(at + 1, at + 40))) break
-      } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = ch
-      at++
+    if (names.has(i)) inside = true
+    const top = brackets[brackets.length - 1]
+    if (ch === '\n') {
+      if (inside && top !== 'round' && top !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))) inside = false
+      continue
     }
-    done = at
+    if (ch === '(' || ch === '[') brackets.push('round')
+    else if (ch === '{') {
+      const kind = OBJECT_AHEAD.test(text.slice(i + 1, i + 120)) ? 'object' : 'block'
+      brackets.push(kind)
+      if (kind === 'block') inside = false
+    } else if (ch === ')' || ch === ']') brackets.pop()
+    else if (ch === '}') { if (brackets.pop() === 'block') inside = false }
+    else if (ch === ';' && top !== 'round') inside = false
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = last === '=' && ch === '>' ? '=>' : ch
   }
   return out.join('')
 }
 
 /** The flag after which a command hands a program to an interpreter. */
-const INLINE_PROGRAM = /(?:^|\s)(?:-e|-c|-p|-r|--eval|--print)[ \t]+$/
+const INLINE_PROGRAM = /(?:^|\s)(?:-[A-Za-z]*[ecpr]|--eval|--print)(?:[ \t]+|=)?$/
 
 /** The programs a shell command carries, read by statement; the command itself keeps its quoted words. */
 function maskInlinePrograms(command: string): string {
@@ -306,8 +332,8 @@ function maskInlinePrograms(command: string): string {
 }
 
 /**
- * `text` with what looks like a secret value overwritten in place. A program, or free text, has the strings of a header's
- * statement blanked; a command keeps its quoted words (an address, a filter, a branch) outside the programs it carries.
+ * `text` with what looks like a secret value overwritten in place. A program has the strings of a header's statement
+ * blanked; a command, or free text, keeps its quoted words (an address, a filter, a branch) outside the programs it carries.
  */
 function masked(text: string, program: boolean): string {
   return (program ? maskStatements(text) : maskInlinePrograms(text))
@@ -360,7 +386,7 @@ function redactedEnd(text: string, size: number, program: boolean): string {
 
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
 export function redactedPreview(args: unknown, cap = 200): string {
-  const program = typeof args === 'string' || field(args, ['code']) !== undefined
+  const program = field(args, ['code']) !== undefined
   return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4)), program).slice(0, cap)
 }
 

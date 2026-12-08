@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** Accesses kept on a summary card are written together, not one write each. */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +16,15 @@ function book() {
   if (!card.ok) throw new Error(card.error)
   const onDisk = () => (JSON.parse(readFileSync(path, 'utf8')) as Array<{ id: string; accessCount?: number; decided?: unknown }>).find(c => c.id === card.id)!
   const record = (n: number) => { for (let i = 0; i < n; i++) b.recordAccess(card.id, { at: 'now', tool: 'bash', kinds: ['credential-file'], preview: 'p' }, count => `seen ${count}`) }
-  return { b, id: card.id, onDisk, record }
+  /** Writes fail while the book's path is a directory with something in it; `restore` puts the book back. */
+  const breakDisk = () => {
+    renameSync(path, `${path}.aside`)
+    mkdirSync(path)
+    writeFileSync(join(path, 'in-the-way'), '')
+    return () => { rmSync(path, { recursive: true }); renameSync(`${path}.aside`, path) }
+  }
+  const another = () => b.propose({ source: 'health', by: 'health', question: 'another', at: '2026-12-09T00:00:02.000Z', spec: { level: 'P2', options: ['a', 'b'], recommended: 'a' } })
+  return { b, id: card.id, onDisk, record, breakDisk, another }
 }
 
 describe('accesses kept on a card', () => {
@@ -47,6 +55,50 @@ describe('accesses kept on a card', () => {
     m.b.decide(m.id, { at: '2026-12-09T00:00:01.000Z', text: 'a' } as never)
     expect(m.onDisk()).toMatchObject({ accessCount: 3 })
     expect(m.onDisk().decided).toBeDefined()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('are still written after another write failed', () => {
+    vi.useFakeTimers()
+    const m = book()
+    m.record(2)
+    const restore = m.breakDisk()
+    expect(() => m.another()).toThrow()
+    restore()
+    vi.advanceTimersByTime(ACCESS_WRITE_MS)
+    expect(m.onDisk().accessCount).toBe(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('are tried again after their own write failed, less often each time, and reported once', () => {
+    vi.useFakeTimers()
+    const m = book()
+    const failed = vi.fn()
+    m.b.recordAccess(m.id, { at: 'now', tool: 'bash', kinds: [], preview: 'p' }, () => 'seen', failed)
+    const restore = m.breakDisk()
+    vi.advanceTimersByTime(ACCESS_WRITE_MS)
+    vi.advanceTimersByTime(ACCESS_WRITE_MS * 2)
+    expect(failed).toHaveBeenCalledTimes(1)
+    restore()
+    // After the second failure the next try waits four times as long as the first did.
+    vi.advanceTimersByTime(ACCESS_WRITE_MS * 4 - 1)
+    expect(m.onDisk().accessCount).toBeUndefined()
+    vi.advanceTimersByTime(1)
+    expect(m.onDisk().accessCount).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('a book being closed writes what is waiting and tries nothing after', () => {
+    vi.useFakeTimers()
+    const m = book()
+    m.record(1)
+    const restore = m.breakDisk()
+    vi.advanceTimersByTime(ACCESS_WRITE_MS)
+    restore()
+    m.b.close()
+    expect(m.onDisk().accessCount).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+    m.record(1)
     expect(vi.getTimerCount()).toBe(0)
   })
 
