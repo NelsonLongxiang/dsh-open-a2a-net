@@ -46,7 +46,7 @@ import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
@@ -2734,6 +2734,7 @@ export class SuperagentHost {
           withdrawn: {
             at: card.withdrawn.at,
             by: card.withdrawn.by,
+            ...(card.withdrawn.by === 'delegate' ? { delegate: card.withdrawn.delegate } : {}),
             reason: card.withdrawn.reason,
           },
         } : {}),
@@ -3467,7 +3468,8 @@ export class SuperagentHost {
     // #888 D3: an approver has no input fields and its reason is not an input; an option that needs input waits for the owner.
     if (card !== undefined && typeof option === 'string' && inputFor(card, option) !== undefined) return { ok: false, code: 'needs-input', error: 'that option needs the owner to fill something in; only the owner can choose it on the decision page' }
     const checked = approverCheck({ approvers: this.settingsValue.approvers ?? [], role: this.toolRoleOf(session), card, session, reason })
-    return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`) : checked
+    // #1248: an approver's decision has the same effect and is recorded under the approver's name, not as the owner's.
+    return checked.ok ? this.decide(id, 'choose', option, `审批人 ${this.displayName(session)}：${checked.reason}`, undefined, false, undefined, { name: this.displayName(session) }) : checked
   }
 
   private readonly peerChannels: PeerChannelBook
@@ -4113,7 +4115,7 @@ export class SuperagentHost {
     return `withdraw-notice:${cardId}:${questionVersion ?? 'card'}`
   }
 
-  private findPersistedWithdrawal(ticket: Ticket, cardId: string, questionVersion?: string): { readonly at: string; readonly reason: string; readonly questionVersion?: string } | undefined {
+  private findPersistedWithdrawal(ticket: Ticket, cardId: string, questionVersion?: string): { readonly at: string; readonly reason: string; readonly delegate?: string; readonly questionVersion?: string } | undefined {
     const exactId = this.withdrawNoticeId(cardId, questionVersion)
     const note = ticket.inputs.find(input => input.kind === 'note' && input.id === exactId)
     if (note === undefined || note.kind !== 'note') return undefined
@@ -4121,7 +4123,9 @@ export class SuperagentHost {
     if (match === null) return undefined
     const reason = match[1]!.trim()
     if (reason === '') return undefined
-    return { at: note.at, reason, ...(questionVersion !== undefined ? { questionVersion } : {}) }
+    // #1248: the note keeps who withdrew, so finishing an interrupted withdrawal does not move it to whoever retried.
+    const { delegate } = note as { delegate?: unknown }
+    return { at: note.at, reason, ...(typeof delegate === 'string' ? { delegate } : {}), ...(questionVersion !== undefined ? { questionVersion } : {}) }
   }
 
   /** #929 / #951 S1b: committed ticket answers whose attachment grant reconciliation is blocked pending target verification. */
@@ -4308,7 +4312,7 @@ export class SuperagentHost {
           if (archived !== undefined && archived.withdrawn === undefined && archived.decided === undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, by: 'owner', questionVersion: expectedQuestionVersion }, archived)
+              this.decisions.ownerWithdraw(archivedId, { at: fact.at, reason: fact.reason, ...withdrawerOf(fact.delegate), questionVersion: expectedQuestionVersion }, archived)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -4335,7 +4339,7 @@ export class SuperagentHost {
           if (fact !== undefined) {
             if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage', error: 'decision book unavailable' }
             try {
-              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, by: 'owner', ...(targetVersion !== undefined ? { questionVersion: targetVersion } : {}) }, known)
+              this.decisions.ownerWithdraw(known.id, { at: fact.at, reason: fact.reason, ...withdrawerOf(fact.delegate), ...(targetVersion !== undefined ? { questionVersion: targetVersion } : {}) }, known)
             } catch {
               return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
             }
@@ -4343,13 +4347,13 @@ export class SuperagentHost {
           }
           if (known.ownerDecisionAttempt?.kind === 'withdraw') {
             if (ticket !== undefined && ticket.ended === undefined && ticket.attention !== undefined && (targetVersion === undefined || ticket.attention.id === targetVersion)) {
-              return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true)
+              return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true, proxy)
             }
             try { this.decisions.releaseOwnerWithdrawReservation(known.id, known.ownerDecisionAttempt.generation) } catch { /* best-effort cleanup */ }
             return this.staleDecision(id)
           }
         } else if (known.ownerDecisionAttempt?.kind === 'withdraw') {
-          return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true)
+          return this.withdrawCard(known, note ?? known.ownerDecisionAttempt.reason, expectedQuestionVersion, true, proxy)
         }
       }
     }
@@ -4362,7 +4366,7 @@ export class SuperagentHost {
       this.discardPendingFiles(card.id, files, expectedQuestionVersion)
       return { ok: false, code: 'storage', error: 'decision book unavailable' }
     }
-    if (how === 'withdraw') return this.withdrawCard(card, note, expectedQuestionVersion)
+    if (how === 'withdraw') return this.withdrawCard(card, note, expectedQuestionVersion, false, proxy)
     const liveVersion = this.questionVersionOfCard(card)
     if (expectedQuestionVersion !== undefined && expectedQuestionVersion !== liveVersion) {
       this.discardPendingFiles(card.id, files, expectedQuestionVersion)
@@ -4599,7 +4603,7 @@ export class SuperagentHost {
    * releases withdraw reservations when ticket persistence fails before commit, never reports success when either ticket
    * or decision persistence fails, and supports idempotent retry recovery bound to the exact `(cardId, questionVersion)`.
    */
-  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown, expectedQuestionVersion?: string, resumedReservation = false): Record<string, unknown> {
+  private withdrawCard(card: StoredCard & { readonly title?: string }, reason: unknown, expectedQuestionVersion?: string, resumedReservation = false, proxy?: OwnerProxy): Record<string, unknown> {
     const why = typeof reason === 'string' ? reason.trim() : ''
     if (why === '' || why.length > DECISION_WITHDRAW_REASON_MAX) {
       return { ok: false, code: 'reason', error: `reason is required, at most ${String(DECISION_WITHDRAW_REASON_MAX)} characters` }
@@ -4610,6 +4614,9 @@ export class SuperagentHost {
     }
     const at = this.now()
     const { title: _title, ...stored } = card
+    // #1248: a delegate's withdrawal has the owner's effect and is recorded, and read, as the delegate's.
+    const signer = proxy === undefined ? undefined : proxyName(proxy)
+    const withdrawer = withdrawerOf(signer)
     let reservedGeneration: string | undefined = resumedReservation ? card.ownerDecisionAttempt?.generation : undefined
     if (!resumedReservation && card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
@@ -4627,7 +4634,7 @@ export class SuperagentHost {
     }
     if (card.source === 'outbound') {
       try {
-        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner' }, stored)
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer }, stored)
       } catch {
         releaseReservation()
         return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
@@ -4637,9 +4644,9 @@ export class SuperagentHost {
     }
     if (card.ticketId !== undefined) {
       const ticket = this.store.tickets.get(card.ticketId)
-      const noticeTag = `[属主撤卡 ${card.id}${version !== undefined ? `@${version}` : ''}]`
+      const noticeTag = `[${signer === undefined ? '属主撤卡' : `代理撤卡·${signer}`} ${card.id}${version !== undefined ? `@${version}` : ''}]`
       const noticeId = this.withdrawNoticeId(card.id, version)
-      const noticeText = `${noticeTag} 已撤回问题卡 ${card.id}（原因：${why}）`
+      const noticeText = `${noticeTag} ${signer === undefined ? '' : `代理（${signer}）代属主`}已撤回问题卡 ${card.id}（原因：${why}）`
       let cleared = false
       let deliverTarget: { readonly ticketId: string; readonly assignmentId: string } | undefined
       if (ticket !== undefined && ticket.ended === undefined) {
@@ -4651,9 +4658,10 @@ export class SuperagentHost {
             const alreadyNoted = live.inputs.some(input => input.id === noticeId)
             if (sameQuestion) cleared = this.consumeAnsweredQuestion(live, version!)
             if (!alreadyNoted && (sameQuestion || (version === undefined && live.attention === undefined))) {
-              // Add owner-authored withdrawal note directly to inputs AND undelivered so blocked/parked holders actually
+              // Add the withdrawal note, authored by whoever withdrew, directly to inputs AND undelivered so blocked/parked holders actually
               // receive it via executor.deliver (upstream engine.note holds automatic notes while waitsForPerson is true).
-              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, 'owner'))
+              const stamped = authoredNote({ id: noticeId, kind: 'note', text: noticeText, at }, withdrawer.by)
+              live.inputs.push(signer === undefined ? stamped : Object.assign(stamped, { delegate: signer }))
               live.undelivered.push(noticeId)
               live.updatedAt = at
               this.store.tickets.save(live)
@@ -4674,7 +4682,7 @@ export class SuperagentHost {
         if (fresh !== undefined && fresh.ended === undefined && assignment !== undefined) this.executor.deliver(fresh, assignment)
       }
       try {
-        this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
+        this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer, ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
       } catch (error) {
         this.d.logger.warn('superagent: withdrawn ticket card %s decision save failed: %s', card.id, String(error))
         deliverNotice()
@@ -4688,7 +4696,7 @@ export class SuperagentHost {
       return { ok: true, id: card.id, state: 'withdrawn', ticket_id: card.ticketId, ...(version !== undefined ? { questionVersion: version } : {}), reason: why, at }
     }
     try {
-      this.decisions.ownerWithdraw(card.id, { at, reason: why, by: 'owner', ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
+      this.decisions.ownerWithdraw(card.id, { at, reason: why, ...withdrawer, ...(version !== undefined ? { questionVersion: version } : {}) }, stored)
     } catch {
       releaseReservation()
       return { ok: false, code: 'storage', error: 'decision withdrawal could not be saved; retry to complete' }
@@ -4697,7 +4705,7 @@ export class SuperagentHost {
       this.notifyCardHolders(
         card,
         `card-notice:withdrawn:${card.id}`,
-        `[决策卡停手注] 卡 ${card.id} 已被属主撤回（原因：${why}），停止按 ${card.id} 执行。`,
+        `[决策卡停手注] 卡 ${card.id} ${signer === undefined ? '已被属主撤回' : `已由代理（${signer}）代属主撤回`}（原因：${why}），停止按 ${card.id} 执行。`,
         at,
       )
     }
@@ -4717,8 +4725,9 @@ export class SuperagentHost {
       now = { state: 'superseded', supersededBy: { cardId: known.supersededBy.cardId, at: known.supersededBy.at, by: known.supersededBy.by, ...(known.supersededBy.reason !== undefined ? { reason: known.supersededBy.reason } : {}) } }
       where = `it was superseded at ${known.supersededBy.at} by ${known.supersededBy.cardId}`
     } else if (known?.withdrawn !== undefined) {
-      now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, by: known.withdrawn.by, reason: known.withdrawn.reason } }
-      where = `it was withdrawn at ${known.withdrawn.at} by ${known.withdrawn.by}: ${known.withdrawn.reason}`
+      const who = known.withdrawn.by === 'delegate' ? known.withdrawn.delegate : undefined
+      now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, ...withdrawerOf(who), reason: known.withdrawn.reason } }
+      where = `it was withdrawn at ${known.withdrawn.at} by ${who === undefined ? 'owner' : `the owner's delegate ${who}`}: ${known.withdrawn.reason}`
     } else if (known?.decided !== undefined) {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
@@ -5058,7 +5067,7 @@ export class SuperagentHost {
         question: report.question,
         questionVersion: ticket.attention?.id,
         newQuestion: current?.attention?.id !== ticket.attention?.id,
-        ...(prevWithdrawn !== undefined ? { archivePreviousWithdrawn: { at: prevWithdrawn.at, reason: prevWithdrawn.reason, by: 'owner' as const, questionVersion: prevVersion! } } : {}),
+        ...(prevWithdrawn !== undefined ? { archivePreviousWithdrawn: { at: prevWithdrawn.at, reason: prevWithdrawn.reason, ...withdrawerOf(prevWithdrawn.delegate), questionVersion: prevVersion! } } : {}),
         spec: { level: decision.level, options: decision.options, recommended: decision.recommended, ...(decision.inputs !== undefined ? { inputs: decision.inputs } : {}) },
         at: this.now(),
         ...(decision.files !== undefined ? { files: decision.files } : {}),

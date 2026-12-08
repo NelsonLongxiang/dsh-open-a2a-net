@@ -715,7 +715,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           }
           if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
           if (fields.how === 'withdraw') {
-            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion))
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion, sender.proxy))
             return
           }
           if (peerCard) {
