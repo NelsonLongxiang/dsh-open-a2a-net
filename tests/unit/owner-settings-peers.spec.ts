@@ -10,7 +10,7 @@ import { registerAdminFaces, type AdminFaceDeps } from '../../src/faces/admin.ts
 import { CanvasStore } from '../../src/canvas-store.ts'
 import { PeerStore } from '../../src/peer-store.ts'
 import { Config as ConfigSchema } from '../../src/config.ts'
-import { homeA2aWrittenSinceBoot, onHomeA2aWritten, parseOwnerNetworkPeersOp, writeHomeA2a } from '../../src/owner-settings.ts'
+import { homeA2aWrittenSinceBoot, onHomeA2aWritten, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, writeHomeA2a, type OwnerSettingsRefusalCode } from '../../src/owner-settings.ts'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate, revokeOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
@@ -279,6 +279,64 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
 
     const getRes = await get({ [OWNER_DELEGATE_HEADER]: token })
     expect(getRes).toMatchObject({ status: 503, json: { ok: false, code: 'audit' } })
+  })
+
+  // #282 S1 R2e: every refusal of the route carries its code and that code's one next step; status and error unchanged.
+  const stepped = (status: number, code: OwnerSettingsRefusalCode) => ({ status, json: { ok: false, code, next: ownerSettingsRefusalNext(code) } })
+
+  it('#282 R2e: the owner-proof and method refusals carry their next step', async () => {
+    const add = { network: { peers: { add: 'https://peer-b.example' } } }
+    const put = await fetch(base + '/__dsh_a2a/owner-settings', { method: 'PUT' })
+    expect({ status: put.status, json: await put.json() }).toEqual({ status: 405, json: { ok: false, code: 'method', error: 'GET or POST only', next: ownerSettingsRefusalNext('method') } })
+    expect(await post(add, {})).toMatchObject(stepped(401, 'owner-proof'))
+    expect(await post(add, { [OWNER_DELEGATE_HEADER]: 'dshod_wrong' })).toMatchObject(stepped(403, 'owner-delegate'))
+    expect(await get({ [OWNER_DELEGATE_HEADER]: scopedToken })).toMatchObject(stepped(403, 'owner-delegate-scope'))
+    expect(await post(add, { [OWNER_DELEGATE_HEADER]: token, 'x-dsh-on-behalf-of': 'not-an-attribution' })).toMatchObject(stepped(400, 'on-behalf-of'))
+    expect(existsSync(join(home, 'cordis.patch.yml'))).toBe(false)
+  })
+
+  it('#282 R2e: the input and peer-list refusals carry their next step; a success carries neither field', async () => {
+    expect(await post({ seatName: 'x' }, {})).toMatchObject(stepped(400, 'seat-names'))
+    expect(await post({}, {})).toMatchObject(stepped(200, 'no-recognized-keys'))
+    expect(await post({ network: { peers: ['https://evil.example'] } })).toMatchObject(stepped(400, 'network-peers'))
+    expect(await post({ network: { peers: { add: 'https://peer-a.example' } } })).toMatchObject(stepped(409, 'peer-exists'))
+    expect(await post({ network: { peers: { remove: 'https://peer-z.example' } } })).toMatchObject(stepped(409, 'peer-missing'))
+    configObj.originClaimByPeer = { 'https://peer-a.example': 'https://claim.example' }
+    expect(await post({ network: { peers: { remove: 'https://peer-a.example' } } })).toMatchObject(stepped(409, 'peer-in-use'))
+    for (const reply of [await get(), await post({ teamScope: false }, {})]) {
+      expect(reply.json.ok).toBe(true)
+      expect(Object.keys(reply.json)).not.toContain('code')
+      expect(Object.keys(reply.json)).not.toContain('next')
+    }
+  })
+
+  it('#282 R2e: the credential, audit and write refusals carry their next step', async () => {
+    await teardown()
+    await mount({ apiKey: 'lower-layer-secret' })
+    const refused = await post({ network: { peers: { add: 'https://peer-b.example' } } })
+    expect(refused).toMatchObject(stepped(409, 'credentials'))
+    expect(refused.json.next).not.toContain('lower-layer-secret')
+
+    await teardown()
+    await mount()
+    configureOwnerDelegates(new OwnerDelegates(delegatesPath, join(dir, 'missing-dir', 'audit.jsonl'), () => new Date('2026-12-07T12:01:00Z')))
+    expect(await post({ network: { peers: { add: 'https://peer-b.example' } } })).toMatchObject(stepped(503, 'audit'))
+    expect(await get({ [OWNER_DELEGATE_HEADER]: token })).toMatchObject(stepped(503, 'audit'))
+
+    // A directory where the patch file belongs: reading it throws, which is the route's catch.
+    mkdirSync(join(home, 'cordis.patch.yml'))
+    const failed = await post({ teamScope: false }, {})
+    expect(failed).toMatchObject(stepped(200, 'write-failed'))
+    expect(failed.json.error).toMatch(/^patch-layer write failed: /)
+    expect(failed.json.next).not.toContain(home)
+  })
+
+  it('#282 R2e: each code has its own step and none names an address or a local path', () => {
+    const codes: readonly OwnerSettingsRefusalCode[] = ['method', 'owner-proof', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'seat-names',
+      'network-peers', 'peer-exists', 'peer-missing', 'peer-in-use', 'no-recognized-keys', 'credentials', 'audit', 'write-failed']
+    expect(new Set(codes.map(ownerSettingsRefusalNext)).size).toBe(codes.length)
+    for (const code of codes) expect(ownerSettingsRefusalNext(code)).not.toMatch(/https?:\/\/|\/Users\//)
+    expect(ownerSettingsRefusalNext('owner-auth-unavailable')).toContain('auth service')
   })
 
   it('keeps legacy non-network owner-settings writes working without owner delegate', async () => {
