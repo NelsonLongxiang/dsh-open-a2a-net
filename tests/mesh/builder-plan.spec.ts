@@ -1,0 +1,232 @@
+// @vitest-environment node
+/**
+ * #903 Slice (5) real-host mesh test:
+ * - Boots a real DSH host with `apply()` and verifies `GET /__dsh_a2a/superagent/builder?view=plan&id=<planId>`:
+ *   1. Beyond 20 blueprints (> INVENTORY_VIEW_LIMIT), `view=plan` returns the oldest matching blueprint with zero truncation
+ *      while `view=inventory` only returns the newest 20;
+ *   2. A request thread with no drafted blueprint yet is returned with `awaitingDraft: true`;
+ *   3. A scoped delegate carrying `builder.read` is admitted (200), while a scoped delegate without `builder.read` is refused
+ *      (403 `owner-delegate-scope`);
+ *   4. `collectPlan()` against this live host uses `plan-view` in 1 request with `ok: true, truncated: false`, and carries
+ *      no ops, diff, or request text.
+ */
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
+  return {
+    ...actual,
+    ensureTeamYglHome: async () => 'present',
+    ensureTeamYglProject: async () => 'present',
+    startWhenYglKnown: (start: () => void, d: Parameters<typeof actual.startWhenYglKnown>[1]) =>
+      actual.startWhenYglKnown(start, { ...d, read: async () => '0.126.0' }),
+  }
+})
+
+import { Context, Service } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import TimerService from '@deepseek-ai/cordis-plugin-timer'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { apply, type Config } from '../../src/index.ts'
+import { issueOwnerDelegate, OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import { BUILDER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
+import { collectPlan, INVENTORY_VIEW_LIMIT } from '../../cli/user-plan.mjs'
+import { MockGuiConnection, tmpHome } from './harness.ts'
+
+class ManyAgents extends Service {
+  map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+
+class MockPresets extends Service {
+  presets = new Map<unknown, string>()
+  constructor(ctx: Context) { super(ctx, 'agentPresets') }
+  inspectCompositions(agentCtx: unknown): ReadonlyArray<{ id: string }> {
+    const id = this.presets.get(agentCtx)
+    return id === undefined ? [] : [{ id }]
+  }
+}
+
+function makeAgent(id: string, name: string): Agent & { events: unknown[] } {
+  const events: unknown[] = []
+  return {
+    id: SessionId(id),
+    ctx: { sessionId: id },
+    status: 'idle',
+    session: { id: SessionId(id), events, title: name },
+    events,
+    followup(message: Record<string, unknown>): void { events.push({ type: 'user/message', time: Date.now(), data: message }) },
+    steer(message: Record<string, unknown>): void { events.push({ type: 'user/message', time: Date.now(), data: message }) },
+  } as unknown as Agent & { events: unknown[] }
+}
+
+const CONTROL_KEY = 'builder-plan-control-key'
+const BUILDER_ID = 'session-b0000000bbbb0099'
+const ROUTER_ID = 'session-a0000000aaaa0099'
+
+async function boot() {
+  const home = tmpHome()
+  mkdirSync(join(home, 'a2a'), { recursive: true })
+  const storePath = join(home, 'a2a', 'owner-delegates.json')
+  let seq = 0
+  const io = {
+    read: (p: string) => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
+    write: (p: string, v: string) => writeFileSync(p, v),
+    random: () => { const id = `del-plan-${++seq}`; return { token: `dshod_pl_${'p'.repeat(36)}_${seq}`, id } },
+    now: () => new Date(),
+  }
+  const legacyToken = issueOwnerDelegate(storePath, 'coord-legacy', 7, io).token
+  const readScopedToken = issueOwnerDelegate(storePath, 'coord-reader', 7, io, ['builder.read']).token
+  const wrongScopedToken = issueOwnerDelegate(storePath, 'coord-team', 7, io, ['team.read']).token
+
+  const ctx = new Context()
+  await ctx.plugin(TimerService)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(ManyAgents)
+  await ctx.plugin(MockPresets)
+  await ctx.plugin(MockGuiConnection)
+
+  const builder = makeAgent(BUILDER_ID, '组队顾问')
+  const router = makeAgent(ROUTER_ID, '总工')
+  const agents = ctx.get('agents') as unknown as ManyAgents
+  const presets = ctx.get('agentPresets') as unknown as MockPresets
+  agents.map.set(BUILDER_ID, builder)
+  agents.map.set(ROUTER_ID, router)
+  presets.presets.set(builder.ctx, BUILDER_PRESET)
+  presets.presets.set(router.ctx, ROUTER_PRESET)
+
+  apply(ctx, {
+    apiKey: CONTROL_KEY,
+    session: 'plan-test-host',
+    team: 'plan-test-node',
+    routeTimeoutMs: 5_000,
+    flushTimeoutMs: 300_000,
+    announce: true,
+    cardTtlMs: 172_800_000,
+    agentName: 'plan-test-host',
+    peers: [],
+    delegates: [],
+    sessionNodes: true,
+    wakeJoinedOnBoot: false,
+    dshHome: home,
+    superagent: true,
+    superagentStructuredConsent: false,
+  } as unknown as Config)
+
+  for (const a of [builder, router]) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  const server = ctx.get('webServer') as unknown as { port: number }
+  const baseUrl = `http://127.0.0.1:${String(server.port)}`
+
+  const api = (method: string, path: string, token: string, body?: unknown) =>
+    fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY, [OWNER_DELEGATE_HEADER]: token },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+  const tool = (name: string, args: Record<string, unknown>) =>
+    ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: builder } as never) as Promise<Record<string, any>>
+
+  return {
+    baseUrl, legacyToken, readScopedToken, wrongScopedToken, api, tool,
+    dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) },
+  }
+}
+
+describe('#903 Slice 5: real-host GET ?view=plan&id=<planId>', () => {
+  it('eliminates 20-item truncation, shows awaiting-draft threads, and honors builder.read scope', async () => {
+    const f = await boot()
+    try {
+      // 1. Thread 1 on plan-rollout: request + draft 1 blueprint (which will become older than the newest 20).
+      const req1 = await (await f.api('POST', '/__dsh_a2a/superagent/builder', f.legacyToken, {
+        action: 'request', builder: BUILDER_ID, scene: 'first rollout step', plan: 'plan-rollout', text: 'SECRET_PLAN_REQ_1',
+      })).json() as Record<string, any>
+      expect(req1.ok).toBe(true)
+      const bpFirst = await f.tool('superagent_blueprint_propose', {
+        summary: 'first rollout blueprint',
+        ops: [{ op: 'session.seatName.set', params: { session: ROUTER_ID, name: 'seat-first' } }],
+      })
+      expect(bpFirst.ok).toBe(true)
+
+      // 2. Draft 21 unrelated blueprints on another plan so bpFirst falls outside inventory's 20-item window.
+      const reqOther = await (await f.api('POST', '/__dsh_a2a/superagent/builder', f.legacyToken, {
+        action: 'request', builder: BUILDER_ID, scene: 'other work', plan: 'plan-noise', text: 'NOISE_REQ',
+      })).json() as Record<string, any>
+      expect(reqOther.ok).toBe(true)
+      for (let i = 0; i < INVENTORY_VIEW_LIMIT + 1; i++) {
+        const noise = await f.tool('superagent_blueprint_propose', {
+          summary: `noise-${String(i)}`,
+          ops: [{ op: 'session.seatName.set', params: { session: ROUTER_ID, name: `noise-${String(i)}` } }],
+        })
+        expect(noise.ok).toBe(true)
+      }
+
+      // 3. Thread 2 on plan-rollout: requested, NO blueprint drafted yet!
+      const reqPending = await (await f.api('POST', '/__dsh_a2a/superagent/builder', f.legacyToken, {
+        action: 'request', builder: BUILDER_ID, scene: 'second step awaiting draft', plan: 'plan-rollout', text: 'SECRET_PENDING_REQ',
+      })).json() as Record<string, any>
+      expect(reqPending.ok).toBe(true)
+
+      // Confirm inventory really IS truncated to 20 and misses bpFirst.
+      const inv = await (await f.api('GET', '/__dsh_a2a/superagent/builder?view=inventory', f.readScopedToken)).json() as Record<string, any>
+      expect(inv.staffing.length).toBe(INVENTORY_VIEW_LIMIT)
+      expect(inv.staffingTotal).toBe(INVENTORY_VIEW_LIMIT + 2)
+      expect(inv.staffing.some((e: { id: string }) => e.id === bpFirst.id)).toBe(false)
+
+      // Scoped delegate with builder.read succeeds on view=plan; wrong scope is refused 403.
+      const refused = await f.api('GET', '/__dsh_a2a/superagent/builder?view=plan&id=plan-rollout', f.wrongScopedToken)
+      expect(refused.status).toBe(403)
+      expect(await refused.json()).toMatchObject({ ok: false, code: 'owner-delegate-scope' })
+
+      const res = await f.api('GET', '/__dsh_a2a/superagent/builder?view=plan&id=plan-rollout', f.readScopedToken)
+      expect(res.status).toBe(200)
+      const body = await res.json() as Record<string, any>
+      expect(body.ok).toBe(true)
+      expect(body.plan.totalEntries).toBe(INVENTORY_VIEW_LIMIT + 2)
+      expect(body.plan.blueprints.map((b: { id: string }) => b.id)).toEqual([bpFirst.id])
+      expect(body.plan.threads).toHaveLength(2)
+      expect(body.plan.threads.find((t: { id: string }) => t.id === reqPending.id)).toMatchObject({
+        id: reqPending.id, builder: BUILDER_ID, scene: 'second step awaiting draft', awaitingDraft: true, blueprints: [],
+      })
+      expect(body.plan.threads.find((t: { id: string }) => t.id === req1.id)).toMatchObject({
+        id: req1.id, builder: BUILDER_ID, scene: 'first rollout step', awaitingDraft: false, blueprints: [bpFirst.id],
+      })
+      const rawBody = JSON.stringify(body)
+      expect(rawBody).not.toContain('SECRET_PLAN_REQ_1')
+      expect(rawBody).not.toContain('SECRET_PENDING_REQ')
+      expect(rawBody).not.toContain('seat-first')
+
+      // 4. Verify CLI collectPlan() uses plan-view in 1 request with ok:true, truncated:false.
+      let fetches = 0
+      const report = await collectPlan({
+        bases: [f.baseUrl],
+        plan: 'plan-rollout',
+        path: '/__dsh_a2a/superagent/builder',
+        read: async (path, base) => {
+          fetches += 1
+          const r = await fetch(`${base}${path}`, { headers: { 'x-api-key': CONTROL_KEY, [OWNER_DELEGATE_HEADER]: f.readScopedToken } })
+          const out = await r.json() as Record<string, any>
+          return r.status >= 400 || out.ok !== true ? { ok: false, home: base, code: String(out.code ?? `http-${String(r.status)}`), error: String(out.error ?? '') } : { home: base, ...out, ok: true }
+        },
+      })
+      expect(fetches).toBe(1)
+      expect(report).toMatchObject({
+        ok: true,
+        plan: 'plan-rollout',
+        summary: { nodes: 1, answered: 1, failed: 0, blueprints: 1, threads: 2, awaitingDraft: 1 },
+      })
+      expect(report.nodes[0]).toMatchObject({ source: 'plan-view', truncated: false, held: INVENTORY_VIEW_LIMIT + 2 })
+    } finally {
+      await f.dispose()
+    }
+  })
+})
