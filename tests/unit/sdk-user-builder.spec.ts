@@ -2,6 +2,7 @@
 /** #903 S1: the user client's builder methods — what they send, what they refuse locally, and that they never resend. */
 import { describe, expect, it, vi } from 'vitest'
 import { acceptScopedUserDelegate, createUserClient } from '../../src/sdk/user.ts'
+import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl } from '../../src/superagent/host/owner-proof.ts'
 import { builderBodyAction, ownerRouteAction, ownerRouteActions, validOwnerScope, type OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
 
 const BASE = 'https://node.example'
@@ -35,6 +36,25 @@ describe('the scope table (#903 S1)', () => {
   it('maps a body action to the one scope it needs, and an unknown one to none', () => {
     expect(['request', 'answer', 'review', 'withdraw'].map(builderBodyAction)).toEqual(['builder.request', 'builder.request', 'builder.review', 'builder.withdraw'])
     for (const other of ['approve', 'apply', 'toString', '', undefined, null, 1, ['review']]) expect(builderBodyAction(other), String(other)).toBeUndefined()
+  })
+})
+
+describe('the owner-proof door of the builder POST (#903 903-1a)', () => {
+  it('both layers admit a scope with any builder write and refuse one with none, before any body is read', () => {
+    const request = { method: 'POST', url: '/__dsh_a2a/superagent/builder', headers: { 'x-dsh-owner-delegate': 't' } }
+    const holding = (scope: readonly OwnerAction[]) => configureOwnerDelegates({ check: () => ({ ok: true, id: 'd1', name: 'D', scope }), audit: () => true })
+    try {
+      for (const action of ['builder.request', 'builder.review', 'builder.withdraw'] as const) {
+        holding([action])
+        expect(scopedOwnerControl(request), action).toBe(true)
+        expect(browserOwnerProof(undefined, request, { deferAudit: true }), action).toMatchObject({ ok: true, scope: [action] })
+      }
+      for (const scope of [['builder.read'], ['decision.decide', 'team.read'], []] as const) {
+        holding(scope)
+        expect(scopedOwnerControl(request), scope.join()).toBe(false)
+        expect(browserOwnerProof(undefined, request, { deferAudit: true }), scope.join()).toMatchObject({ ok: false, status: 403, code: 'owner-delegate-scope' })
+      }
+    } finally { configureOwnerDelegates(undefined) }
   })
 })
 
