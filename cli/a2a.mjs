@@ -1336,9 +1336,12 @@ async function cmdUser() {
   if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
-    const reason = rest.join(' '), score = Number(raw)
-    if (id === undefined || !/^[1-5]$/.test(raw ?? '') || reason.trim() === '') usage('usage: a2a user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]')
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', { teamId: team ?? '', id, score, reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }), out => console.log(out.ok ? '[user] delivery scored ' + id : '[user] score refused: ' + String(out.error ?? out.code)))
+    const reason = rest.join(' ')
+    if (id === undefined || raw === undefined || (!/^[1-5]$/.test(raw) && raw !== 'skip') || reason.trim() === '') usage('usage: a2a user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]')
+    const payload = raw === 'skip'
+      ? { teamId: team ?? '', id, disposition: 'skip', reason: reason.trim(), ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
+      : { teamId: team ?? '', id, score: Number(raw), reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', payload), out => console.log(out.ok ? (raw === 'skip' ? '[user] delivery marked unrated (skip) ' : '[user] delivery scored ') + id : '[user] score refused: ' + String(out.error ?? out.code)))
     return
   }
 async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
