@@ -302,16 +302,23 @@ function segments(command: string): string[] {
  */
 function endOfSub(command: string, from: number): number {
   let single = false, double = false, depth = 0
+  // The state of each enclosing $( ), outermost first.
+  const outer: Array<{ double: boolean; depth: number }> = []
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
     if (single) { if (ch === "'") single = false; continue }
     if (ch === '\\') { j++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '(') { outer.push({ double, depth }); double = false; depth = 0; j++; continue }
     if (double) continue
     if (ch === '(') depth++
-    else if (ch === ')') { if (depth === 0) return j; depth-- }
+    else if (ch === ')') {
+      if (depth > 0) { depth--; continue }
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      ;({ double, depth } = enclosing)
+    }
   }
   return command.length
 }
