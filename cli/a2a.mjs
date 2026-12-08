@@ -50,15 +50,15 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
-对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks [--readiness] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
 superagent: superagent request <text…> [--thread ID] · superagent reevaluate <trigger id> · superagent state   (owner credential: the team's workbench Source)
-user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user revoke <id> · user nodes
+user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -123,8 +123,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup'])
+const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--delegate'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1105,6 +1105,14 @@ async function cmdUserBuilder(words) {
  * not asked for. The plain listing reads only the open tickets and the member tools, so it asks for just those; `--json` with none of
  * the three is the whole state, as before. A host that predates the parameters ignores them and returns everything.
  */
+/** #64: the `originClaim` section as lines. Names come from other hosts, so each is printed quoted. */
+function printOriginClaim(reading) {
+  const q = value => JSON.stringify(String(value))
+  console.log(`origin-claim  since ${String(reading.since)}${reading.dropped > 0 ? `  not attributed ${String(reading.dropped)}` : ''}`)
+  for (const s of reading.sources ?? []) console.log(`  ${q(s.source)}  team ${q(s.team)}${s.verified === true ? '' : ' (claimed)'}  bound ${String(s.bound)}  unbound ${String(s.unbound)}  no-envelope ${String(s.noEnvelope)}`)
+  for (const u of reading.uncountable ?? []) console.log(`  uncountable  ${q(u.source)}  team ${q(u.team)}${u.noEnvelope > 0 ? `  no-envelope ${String(u.noEnvelope)}` : ''}`)
+}
+
 function userStatePath(team) {
   const query = []
   if (team !== undefined) query.push(`teamId=${encodeURIComponent(team)}`)
@@ -1214,6 +1222,21 @@ async function cmdUser() {
     await new Promise(() => {})
   }
   if (sub === 'list') { printOut(await userCall('GET', '/__dsh_a2a/owner-delegates'), out => { for (const r of out.delegates ?? []) console.log(`${String(r.id)}  ${String(r.name)}  ${r.revokedAt !== null ? `revoked ${String(r.revokedAt)}` : r.expiresAt === null ? 'no end' : `until ${String(r.expiresAt)}`}`) }); return }
+  if (sub === 'delegates') {
+    // #951: the audit the host already serves on its delegate listing, filtered and limited there.
+    const [op, ...rest] = words
+    const delegate = flag('--delegate'), limit = flag('--limit')
+    if (op !== 'audit' || rest.length !== 0 || (delegate !== undefined && delegate.trim() === '') || (limit !== undefined && !/^([1-9]\d?|1\d\d|200)$/.test(limit))) usage('usage: a2a user delegates audit [--delegate ID] [--limit N (1..200)]')
+    const query = new URLSearchParams({ audit: '1', ...(delegate !== undefined ? { delegate } : {}), ...(limit !== undefined ? { limit } : {}) })
+    const reply = await userCall('GET', `/__dsh_a2a/owner-delegates?${query.toString()}`)
+    const out = reply.ok === false ? reply : Array.isArray(reply.audit) ? { ok: true, audit: reply.audit } : { ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows' }
+    const text = value => String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
+    printOut(out, o => {
+      if (o.audit.length === 0) console.log('[user] no audit rows')
+      for (const row of o.audit) console.log([row.at, row.id ?? '-', row.name, `${String(row.method)} ${String(row.path)}`, ...['action', 'target', 'caller'].filter(key => row[key] !== undefined).map(key => `${key}=${String(row[key])}`)].map(text).join('  '))
+    })
+    return
+  }
   if (sub === 'revoke') { const [id] = words; if (id === undefined) usage('usage: a2a user revoke <id>'); printOut(await userCall('POST', '/__dsh_a2a/owner-delegates', { action: 'revoke', id }), out => console.log(out.ok ? `[user] ${id} revoked` : `[user] no live delegate ${id}`)); return }
   if (sub === 'node') { await cmdUserNode(words); return }
   if (sub === 'builder') { await cmdUserBuilder(words); return }
@@ -1310,7 +1333,7 @@ async function cmdUser() {
     }
     usage('usage: a2a user ticket (priority|stop|release-slot|supersede) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
     const reason = rest.join(' '), score = Number(raw)
@@ -1452,10 +1475,16 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
+  if (sub === 'request' && words.length === 2 && words[0] === 'status' && flag('--ticket') !== undefined) {
+    // #929: where one input of a ticket stands — the id a plain note's answer returned
+    if (team === undefined) usage('usage: a2a user request status --team ID --ticket ID <input id>')
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, ticket_id: flag('--ticket'), input_id: words[1] }), out => { const d = out.delivery ?? {}; console.log(`[user] ${String(out.inputId)} on ${String(out.ticketId)} · ${String(d.state)}${d.deliveredAt !== undefined ? ' · delivered ' + String(d.deliveredAt) : ''}${d.readAt !== undefined ? ' · read ' + String(d.readAt) : ''}`) })
+    return
+  }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
     // #929: where a request went — the tickets it became, their stage and latest report (a request whose text is just `status wb-…` is the only one this takes for a query)
     if (team === undefined) usage('usage: a2a user request status --team ID <trigger id>')
-    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, trigger_id: words[1] }), out => { console.log(`[user] ${String(out.triggerId)} · ${String(out.status)}`); for (const t of out.tickets ?? []) console.log(`  ${String(t.id)}  ${String(t.stage?.stage ?? '')}${t.stage?.outcome !== undefined ? ' ' + String(t.stage.outcome) : ''}${t.asking === true ? ' (asking)' : ''}  ${String(t.title)}${t.report !== undefined ? `\n    last report: ${String(t.report.state)} · ${String(t.report.summary)}` : ''}`) })
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, trigger_id: words[1] }), out => { console.log(`[user] ${String(out.triggerId)} · ${String(out.status)}`); for (const t of out.tickets ?? []) console.log(`  ${String(t.id)}  ${String(t.stage?.stage ?? '')}${t.stage?.outcome !== undefined ? ' ' + String(t.stage.outcome) : ''}${t.asking === true ? ' (asking)' : ''}  ${String(t.title)}${t.delivery !== undefined ? `\n    message: ${String(t.delivery.state)}${t.delivery.readAt !== undefined ? ' ' + String(t.delivery.readAt) : t.delivery.deliveredAt !== undefined ? ' ' + String(t.delivery.deliveredAt) : ''}` : ''}${t.report !== undefined ? `\n    last report: ${String(t.report.state)} · ${String(t.report.summary)}` : ''}`) })
     return
   }
   if (sub === 'request') { const text = words.join(' '); if (text === '' || team === undefined) usage('usage: a2a user request --team ID <text…>'); printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request', teamId: team, text }), out => console.log(`[user] ${String(out.result)} · trigger ${String(out.triggerId)} · thread ${String(out.thread)}`)); return }
@@ -1487,7 +1516,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
       die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
     }
-    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : out.note.inputId !== undefined ? ` · check later: a2a user request status --team ${team} --ticket ${ticket} ${String(out.note.inputId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
@@ -2383,6 +2412,14 @@ async function main() {
   }
   if (cmd === 'tasks') {
     const s = await state()
+    // #125: how far this host is from settlementAuth enforce; reads the same snapshot, changes nothing.
+    if (has('--readiness')) {
+      const { settlementReadiness, readinessLines } = await import('./settlement-readiness.mjs')
+      const report = settlementReadiness(s, Date.now())
+      if (has('--json')) console.log(JSON.stringify({ host: home(), ...report }, null, 2))
+      else for (const line of readinessLines(report, home())) console.log(line)
+      return
+    }
     const pending = s.tasks ?? []
     const dead = s.tasksDead ?? []
     const archived = s.archived ?? []
@@ -2415,6 +2452,8 @@ async function main() {
     const reminders=(s.tasks??[]).filter(t=>t.reminderAttempts!==undefined)
     if(reminders.length)console.log(`reconcile   ${reminders.length} task(s) reminded; ${reminders.filter(t=>t.repeatedlyUnreconciled).length} 多次提醒未对账; wait for target reconciliation, no automatic settlement`)
     console.log(`host        ${home()}  version=${String(s.version ?? '?')}  peers=${String((s.peers ?? []).length)}`)
+    const { consentWaitingLines } = await import('./consent-waiting.mjs')
+    for (const text of consentWaitingLines(s, home())) console.log(text)
     if (s.settlement?.enforceRefused) console.log(`settlement  mode=${String(s.settlement.mode)}; enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
     for (const p of s.peers ?? []) console.log(`  peer ${String(p.url).padEnd(34)} link=${String(p.link ?? 'stranger')}`)
     const inflight = s.inFlight ?? []

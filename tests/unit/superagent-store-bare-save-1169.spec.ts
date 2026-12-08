@@ -8,8 +8,8 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
-import { readFileSync, existsSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { JsonRepositories } from '../../src/superagent/host/store.ts'
 
@@ -48,8 +48,13 @@ describe('#1191 review: a bare save refuses when the store file is damaged', () 
     const store = new JsonRepositories(file)
     expect(() => store.tickets.save(ticket('t9'))).toThrow(/superagent store unreadable/)
     expect(readFileSync(file, 'utf8')).toBe(damaged)
-    // Nothing was left behind either: the atomic rename never ran.
-    expect(existsSync(file + '.tmp-x')).toBe(false)
+    // The rejected save must not leak into memory either: a guard placed after map.set would
+    // throw but leave the row behind, which the file/liveness assertions above cannot see.
+    expect(store.tickets.get('t9')).toBeUndefined()
+    expect(store.tickets.list()).toEqual([])
+    // Nothing was left behind on disk: only store.json exists (temp names carry a random UUID,
+    // so a fixed tmp name would make this assertion vacuous).
+    expect(readdirSync(dirname(file))).toEqual(['store.json'])
   })
   it('a read still works on a damaged store and reports nothing loaded', () => {
     const file = join(mkdtempSync(join(tmpdir(), 'damaged-ro-')), 'store.json')

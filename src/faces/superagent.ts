@@ -378,7 +378,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             } else if (fields.action === 'request') {
               send(200, sa.request(typeof fields.text === 'string' ? fields.text : '', typeof fields.thread === 'string' ? fields.thread : undefined, fields.via === 'cli' ? 'cli' : undefined))
             } else if (fields.action === 'request-status') {
-              send(200, sa.requestStatus(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
+              send(200, typeof fields.input_id === 'string' || typeof fields.ticket_id === 'string'
+                ? sa.inputStatus(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.input_id === 'string' ? fields.input_id : '')
+                : sa.requestStatus(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
             } else if (fields.action === 'answer') {
               if (!requireBrowserOwner(req, send)) return
               send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, typeof fields.questionVersion === 'string' ? fields.questionVersion : undefined))

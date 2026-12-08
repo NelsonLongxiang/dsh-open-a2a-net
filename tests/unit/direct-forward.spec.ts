@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdtempSync } from '../temp-dirs.ts'
 import { createDirectForward, ForwardBirths, forwardReceiptBasis, receiptOfAdmitted, receiptBypassLimitsFrom, RECEIPT_BYPASS_DEFAULTS, type ReceiptBypassLimits, teamReceiptBasis, type DirectForwardDeps, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { formatReceipt } from '../../src/receipt.ts'
@@ -453,6 +456,52 @@ describe('one-hop CLI forwarding', () => {
     expect(forwardReceiptBasis(undefined, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
     expect(forwardReceiptBasis({...row,team:'beta/aaaaaaaa',deliveredTo:'beta/aaaaaaaa'},'beta/aaaaaaaa',cli,claim)).toBe('peer-org:beta/aaaaaaaa')
     expect(forwardReceiptBasis({...row,auth:{receipt_target:'another-cli/0000000000000000'}},'beta/aaaaaaaa',cli,claim)).toBeUndefined()
+  })
+  it('#1201: a receiptless row takes a receipt only when a member answered it itself, and only from that member', () => {
+    const cli = request.caller
+    const claim = { caller: 'beta', bound: true, bodyBound: true as const, card: { publicKey: 'K' } }
+    const row: any = { taskId: 't', team: 'beta/canvas/ops', status: 'pending', forwarded: true, sender: { kind: 'cli', id: cli }, peerKey: 'K', receiverMembers: ['beta/aaaaaaaa', 'beta/bbbbbbbb'], receiptExpected: false, deliveredTo: 'beta/aaaaaaaa' }
+    expect(forwardReceiptBasis(row, 'beta/aaaaaaaa', cli, claim)).toBeUndefined() // receiptless for any other reason
+    const followed = { ...row, receiptFollows: true }
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, claim)).toBe('peer-org:beta/canvas/ops')
+    expect(forwardReceiptBasis(followed, 'beta/bbbbbbbb', cli, claim)).toBeUndefined() // another member of the same canvas
+    // A marked row that names no member opens to none of the listed ones; an owed forward still takes any of them.
+    expect(forwardReceiptBasis({ ...followed, deliveredTo: undefined }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
+    expect(forwardReceiptBasis({ ...row, receiptExpected: undefined, deliveredTo: undefined }, 'beta/bbbbbbbb', cli, claim)).toBe('peer-org:beta/canvas/ops')
+    expect(forwardReceiptBasis({ ...followed, status: 'dead' }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', 'other-cli/0000000000000000', claim)).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, { caller: 'beta', bound: true, card: { publicKey: 'K' } })).toBeUndefined()
+    expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, { ...claim, card: { publicKey: 'X' } })).toBeUndefined()
+  })
+  it('#1201: only a member\'s own final reply marks the row, and the mark survives a restart', async () => {
+    const final = { ...ok, task_status: 'TASK_STATE_COMPLETED' as const, replyFinal: true as const, deliveredTo: 'beta/aaaaaaaa' }
+    const born = async (answer: unknown) => {
+      const x = fixture([answer as A2aRouteResult])
+      await createDirectForward(x.deps)({ ...request, noWait: false })
+      return x.ledger.list()[0]
+    }
+    expect(await born(final)).toMatchObject({ receiptExpected: false, receiptFollows: true, deliveredTo: 'beta/aaaaaaaa' })
+    for (const answer of [
+      { ...final, replyFinal: undefined },
+      { ...final, deliveredTo: undefined },
+      { ...final, receipt: 'none' },
+      { ...final, receipt: 'mailbox' },
+      { ...final, task_status: 'TASK_STATE_DELIVERED' },
+    ]) expect((await born(answer))?.receiptFollows, JSON.stringify(answer)).toBeUndefined()
+
+    const path = join(mkdtempSync(join(tmpdir(), 'fwd-follows-')), 'tasks.json')
+    const birth = { forwarded: true as const, peerKey: 'K', peerHost: 'host', deliveredTo: 'beta/aaaaaaaa', receiptFollows: true as const }
+    const sender = { kind: 'cli' as const, id: request.caller }
+    const ledger = new TaskLedger(path)
+    ledger.trackReceiptless('followed', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, birth)
+    ledger.trackReceiptless('local-row', 'beta/canvas/ops', 'local', undefined, undefined, sender, birth)
+    ledger.trackReceiptless('not-forwarded', 'beta/canvas/ops', 'https://peer.test', undefined, undefined, sender, { ...birth, forwarded: undefined })
+    // Both as born and as read back: only a forwarded row to a remote peer carries the mark.
+    for (const book of [ledger, new TaskLedger(path)]) {
+      expect(book.find('followed')?.receiptFollows).toBe(true)
+      expect(book.find('local-row')?.receiptFollows).toBeUndefined()
+      expect(book.find('not-forwarded')?.receiptFollows).toBeUndefined()
+    }
   })
 })
 it.each([
