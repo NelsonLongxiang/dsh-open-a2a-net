@@ -5230,6 +5230,10 @@ export class SuperagentHost {
     try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
     return this.deliverables.score(proof, this.d.decisionTeamId || 'primary', id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
   }
+  skipDeliverable(proof: unknown, id: string, reason: unknown, feedback: unknown = ''): Record<string, unknown> {
+    try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
+    return this.deliverables.skip(proof, this.d.decisionTeamId || 'primary', id, reason, feedback ?? '', this.deliveryLabel())
+  }
   private deliveryRoot(id: string): string {
     const path = new Set<string>()
     for (let depth = 0; depth < 16; depth++) {

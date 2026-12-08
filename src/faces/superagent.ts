@@ -127,7 +127,9 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'body':
       return 'send a JSON object body with the documented fields and retry'
     case 'score':
-      return 'send an integer score from 1 to 5, with reason and feedback each at most 2000 characters, and retry'
+      return 'send either an integer score from 1 to 5 or disposition "skip" (never both, skip requires a nonblank reason), with reason and feedback each at most 2000 characters, and retry'
+    case 'reason':
+      return 'pass a non-empty reason string within the documented length limit and retry'
     case 'card':
       return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
     // #282 review round 3: codes the decision route passes through from the host, each with one clear next step.
@@ -643,17 +645,25 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (!body || typeof body !== 'object' || Array.isArray(body)) { send(400, { ok: false, code: 'body' }); return }
           const f = body as Record<string, unknown>
           if ((f.teamId !== undefined && typeof f.teamId !== 'string') || typeof f.id !== 'string' || f.id.length > 500
-            || !Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
-            || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))
             || (f.feedback !== undefined && (typeof f.feedback !== 'string' || f.feedback.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
+          const isSkip = f.disposition !== undefined
+          if (isSkip) {
+            if (f.disposition !== 'skip' || f.score !== undefined) { send(400, { ok: false, code: 'score' }); return }
+            if (typeof f.reason !== 'string' || f.reason.trim() === '' || f.reason.length > 2000) { send(400, { ok: false, code: 'reason', error: 'skip disposition requires a nonblank reason at most 2000 characters' }); return }
+          } else if (!Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
+            || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
           const teamId = typeof f.teamId === 'string' ? f.teamId : ''
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* refuse unavailable authentication */ }
-          const proof = deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, score: f.score as number, reason: f.reason as string ?? '', feedback: f.feedback as string ?? '' })
+          const proof = isSkip
+            ? deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, disposition: 'skip', reason: (f.reason as string).trim(), feedback: f.feedback as string ?? '' })
+            : deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, score: f.score as number, reason: f.reason as string ?? '', feedback: f.feedback as string ?? '' })
           if (!proof.ok) { send(proof.status, proof); return }
           const team = superagentTeams.get(teamId)
           if (!team) { send(404, { ok: false, code: 'team', error: 'no such team' }); return }
-          send(200, team.scoreDeliverable(proof.capability, f.id, f.score, f.reason, f.feedback))
+          send(200, isSkip
+            ? team.skipDeliverable(proof.capability, f.id, (f.reason as string).trim(), f.feedback)
+            : team.scoreDeliverable(proof.capability, f.id, f.score, f.reason, f.feedback))
         })
       }),
     }), 'a2a: delivery ledger face')
