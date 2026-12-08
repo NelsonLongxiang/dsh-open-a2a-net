@@ -19,6 +19,7 @@ import { qualifiedSessionMember, splitQualifiedMember } from '../canvas-member.t
 import { advertisedCanvasTeams, peerDirectoryRows } from '../peer-directory.ts'
 import { canvasMemberships, canvasOwners } from '../canvas-discovery.ts'
 import { peerContentMeta } from '../node-self.ts'
+import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
 import type { ZoneCardFetch } from '../zone.ts'
 import type { A2aClient, CardFetchOutcome } from '../a2a-client.ts'
 import type { CanvasStore } from '../canvas-store.ts'
@@ -71,6 +72,8 @@ export type DirectoryTeamRow = { memberRef?: string; team: string; session: stri
 
 /** Everything the information-plane tools capture from apply(). */
 export interface InfoToolsDeps {
+  /** #909 S4w: the alias hook for the descriptions of the tools the `a2a` root also serves; absent leaves every description as written. */
+  readonly alias?: DescriptionAlias
   /** Self-only team approval status, read live; no other session identities or settings. */
   readonly approvalOf?: (sessionId: string) => { approver: boolean; observer: boolean; delegationEnabled: boolean } | undefined
   readonly peerChannelsOf?: (sessionId: string) => Promise<readonly { id: string; ticketId: string; recipient: string; expiresAt: number }[]>
@@ -127,6 +130,7 @@ export interface InfoToolsDeps {
  * registry order the model sees must not change.
  */
 export function createInfoTools(deps: InfoToolsDeps) {
+  const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
   const {
     ctx, config, logger, session, lanIp, peerStore, taskLedger,
     joinedSessions, teamMemberships, canvasStore, exposureStore, idempotencyStore,
@@ -224,12 +228,11 @@ export function createInfoTools(deps: InfoToolsDeps) {
     // needs it.
     ctx.tools.register(defineTool({
       name: 'a2a_whoami',
-      description:
-        'One-call self-introspection on this host\'s A2A network: the calling session\'s node id, joined/live '
+      description: alias('a2a_whoami', 'One-call self-introspection on this host\'s A2A network: the calling session\'s node id, joined/live '
         + 'state, routable team handle, declared team memberships (roster + canvas), the owner\'s teamJoinAllowlist, '
         + 'the teamScope switch (routing and information), and this node\'s most recent refused join/leave attempts with reasons. '
         + 'Note: outbound routing never requires join — the originating session is always exempt (initiator face); '
-        + 'join buys presence, discovery, and being routed to.',
+        + 'join buys presence, discovery, and being routed to.'),
       parameters: {},
       output: {
         schema: {
@@ -343,8 +346,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
   function registerTeams(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_teams',
-      description:
-        'List or search reachable A2A teams: this host\'s own process team and joined session nodes first (marked [this host], '
+      description: alias('a2a_teams', 'List or search reachable A2A teams: this host\'s own process team and joined session nodes first (marked [this host], '
         + 'routable over loopback — same-host collaboration needs no peers), then teams across the tracked peer network '
         + 'with owner label, a recent-activity excerpt, the publishing host (origin: node label + LAN IP — the natural '
         + 'grouping when a fleet spans machines), and the session\'s working directory when shared. Pass query to filter '
@@ -355,7 +357,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         + '(issue #41: routing to its own group never loops home). Remote candidates still require the existing peer-link and '
         + 'receiver admission checks; a served-fresh canvasOrg is not itself a signature over membership. '
         + 'While teamScope is on (default), the listing follows YOUR collaboration circle: remote canvas rows name a joined session of this host, remote roster rows serve a joined team, and [this host] session rows show only your own row, your canvas teams, and sessions sharing a team with you — an exposed node id invites mis-routing, so the directory does not advertise strangers. The owner\'s GUI panel keeps the full plane; teamScope: false opens it for tools too. '
-        + 'Call this before a2a_route to pick a target team.',
+        + 'Call this before a2a_route to pick a target team.'),
       parameters: {
         query: { type: 'string', description: 'Optional keyword filter (case-insensitive substring over team/name/description).' },
       },
@@ -486,13 +488,12 @@ export function createInfoTools(deps: InfoToolsDeps) {
   function registerStatus(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_status',
-      description:
-        'Read-only A2A network health: the tracked peer fleet with quality scores, routes currently in flight '
+      description: alias('a2a_status', 'Read-only A2A network health: the tracked peer fleet with quality scores, routes currently in flight '
         + '(who is waiting on whom), and the recent routing activity ring (inbound and outbound outcomes). '
         + 'Includes the idempotency window occupancy (claims, replays, conflicts) behind the UNIQUE-ization '
         + 'traffic watch. '
         + 'While teamScope is on (default), peers / in-flight / activity narrow to the joined-team scope — local traffic and idempotency aggregates stay. '
-        + 'Use it to observe an ongoing collaboration or diagnose delivery instead of re-routing.',
+        + 'Use it to observe an ongoing collaboration or diagnose delivery instead of re-routing.'),
       parameters: {},
       output: {
         // gh#198: the host's own verdict on whether this result came from outside this host, persisted on tool/result.
@@ -679,11 +680,10 @@ export function createInfoTools(deps: InfoToolsDeps) {
   function registerTasks(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_tasks',
-      description:
-        'Read-only three-tier ledger of routed A2A tasks: pending rows still owed a receipt, rows '
+      description: alias('a2a_tasks', 'Read-only three-tier ledger of routed A2A tasks: pending rows still owed a receipt, rows '
         + 'auto-dead-lettered past the stale TTL, and the bounded archive of correlated '
         + '`[A2A receipt] task <task_id>` outcomes. Use it to reconcile dispatched async work instead of '
-        + 're-routing to ask for progress. answeredAt means the local target answered, not that the receipt arrived; that row stays owed but no longer occupies target queue capacity. acknowledgedAt means the target acknowledged the task (an acknowledged receipt): it stays owed until the result, outside the queue count, and expires 7 days after the acknowledgement instead of 24 hours after dispatch.',
+        + 're-routing to ask for progress. answeredAt means the local target answered, not that the receipt arrived; that row stays owed but no longer occupies target queue capacity. acknowledgedAt means the target acknowledged the task (an acknowledged receipt): it stays owed until the result, outside the queue count, and expires 7 days after the acknowledgement instead of 24 hours after dispatch.'),
       parameters: {},
       output: {
         // gh#198: the host's own verdict on whether this result came from outside this host, persisted on tool/result.
@@ -839,13 +839,12 @@ export function createInfoTools(deps: InfoToolsDeps) {
 
     ctx.tools.register(defineTool({
       name: 'a2a_probe',
-      description:
-        'Probe the tracked peer fleet for reachability and round-trip latency: one verified-card fetch per peer '
+      description: alias('a2a_probe', 'Probe the tracked peer fleet for reachability and round-trip latency: one verified-card fetch per peer '
         + '(the same fetch discovery uses), reporting reachable peers with their team and latency and unreachable '
         + 'ones with the failure reason. Pass url to probe one target instead of the whole fleet. '
         + 'While teamScope is on (default), the sweep covers only peers serving a joined team, and a single URL is refused unless its verified card proves service. '
         + 'Each probed row carries a verdict: reachable, slow (answered, but slower than maxLatencyMs), rejected (answered with a card that does not verify) or unreachable. The verdict covers the host card only, not whether a session there accepts work. '
-        + 'Use it before dispatching verification work or when routes fail over, instead of guessing which node is down.',
+        + 'Use it before dispatching verification work or when routes fail over, instead of guessing which node is down.'),
       parameters: {
         url: { type: 'string', description: 'Optional single peer base URL to probe; empty probes every tracked peer.' },
         maxLatencyMs: { type: 'number', description: `Latency above which a reachable peer is reported slow (default ${String(PROBE_MAX_LATENCY_MS)}, at most ${String(PROBE_MAX_LATENCY_CAP_MS)}).` },

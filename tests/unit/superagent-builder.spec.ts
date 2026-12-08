@@ -41,12 +41,12 @@ describe('#791: the builder checks itself and files issues through the owner', (
     const ctx = { tools: { register: (def: { name: string }) => { registered.set(def.name, def as never); return () => {} } } }
     const calls: string[][] = []
     let clock = 1_000
-    registerBuilderIssueTools(ctx as never, id => id === B, {
+    const issues = registerBuilderIssueTools(ctx as never, id => id === B, {
       gh: options.gh ?? (async args => { calls.push(args); return JSON.stringify({ number: 42, html_url: 'https://github.com/acme/docs/issues/42' }) }),
       repos: () => options.repos ?? ['acme/docs'], personMessage: () => person, now: () => clock,
     })
     const call = (name: string, args: unknown, as = B) => registered.get(name)!.execute(args, { agent: { id: as } })
-    return { call, calls, tick: (ms: number) => { clock += ms } }
+    return { call, calls, draftOpen: issues.draftOpen, tick: (ms: number) => { clock += ms } }
   }
   const draft = { repo: 'acme/docs', title: '组队后成员收不到派单', body: '复现：……；期望：……' }
 
@@ -63,8 +63,11 @@ describe('#791: the builder checks itself and files issues through the owner', (
 
     const agreed = tools({ id: 'm-1', atMs: 2_000, text: '提吧' })
     const r = await agreed.call('superagent_issue_propose', draft)
+    // #967: a draft is open until it is filed; an unknown one never is.
+    expect([agreed.draftOpen(String(r.id)), agreed.draftOpen('is-unknown')]).toEqual([true, false])
     const filed = await agreed.call('superagent_issue_file', { id: r.id })
     expect(filed).toMatchObject({ ok: true, filed: { number: 42, url: 'https://github.com/acme/docs/issues/42' } })
+    expect(agreed.draftOpen(String(r.id))).toBe(false)
     expect(agreed.calls).toHaveLength(1)
     expect(agreed.calls[0]!.slice(0, 4)).toEqual(['api', '-X', 'POST', 'repos/acme/docs/issues'])
     expect(agreed.calls[0]).toContain(`title=${draft.title}`)
