@@ -35,6 +35,12 @@ export function namesTicket(text: string, ticketId: string, about: TicketFace): 
   return [...numbers(text)].some(n => asked.has(n))
 }
 
+/** Whether `text` also names a number the ticket does not know: naming the ticket does not make such a line only its own. */
+export function namesOtherNumbers(text: string, about: TicketFace): boolean {
+  const asked = numbers([...about.named, ...about.referred].join('\n'))
+  return [...numbers(text)].some(n => !asked.has(n))
+}
+
 /**
  * @param summary - the member's own words.
  * @param ticketId - the ticket reported on.
