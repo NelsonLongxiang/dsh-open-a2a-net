@@ -273,3 +273,27 @@ describe('credential file names, read in one pass', () => {
     expect(run("const list = ['~/.netrc']\nother.forEach(entry => readFileSync(entry))")).toEqual([])
   })
 })
+
+describe('a command that reads nothing, whatever stands before it', () => {
+  it('a wrapper alone, or a lookup, is recorded only', () => {
+    recordedOnly('env | grep -c netrc ; echo ~/.netrc')
+    recordedOnly('timeout 5 ls ~/.ssh')
+    recordedOnly('command -v id_rsa')
+    recordedOnly('command -v cat ~/.netrc')
+  })
+  it('a property read in a filter raises no card', () => {
+    expect(card("jq 'select(.a.key)' data.json")).toEqual([])
+    expect(card("jq 'map(.row.token) | length' data.json")).toEqual([])
+  })
+  it('long chains and long runs of marks are walked once', () => {
+    const timed = (command: string): void => {
+      const started = performance.now()
+      credentialVerdict('bash', { command }, UNCAPPED)
+      expect(performance.now() - started, command.slice(0, 40)).toBeLessThan(1_500)
+    }
+    timed(`${'timeout 1 '.repeat(40_000)}cat .env`)
+    timed(`${'nice -n 1 '.repeat(40_000)}cat .env`)
+    timed(`cat .env${')'.repeat(80_000)}`)
+    timed(`${'a;'.repeat(40_000)}cat .env`)
+  })
+})

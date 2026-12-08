@@ -152,13 +152,37 @@ function openedByCommand(args: unknown): string[] {
   try { return namedByShell(command) } catch { return [] }
 }
 
+/** A word without the `)` that closes a group opened before it. */
+function withoutGroupEnd(word: string): string {
+  let extra = 0
+  for (const ch of word) if (ch === ')') extra++; else if (ch === '(') extra--
+  let to = word.length
+  while (extra > 0 && word[to - 1] === ')') { to--; extra-- }
+  return word.slice(0, to)
+}
+
+/** The words of a shell command as the shell ends them, in substitutions too: a name that ends at a mark is whole here. */
+function wordsAsRun(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out = depth < 3 ? substitutions(text).flatMap(inner => wordsAsRun(inner, depth + 1)) : []
+  for (const segment of segments(text)) for (const word of words(redirections(segment).command)) out.push(withoutGroupEnd(word))
+  return out
+}
+
+/** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
+function endedByCommand(args: unknown): string[] {
+  const command = field(args, ['command', 'CommandLine'])
+  if (command === undefined || !/[;|&()`<>]/.test(command)) return []
+  try { return wordsAsRun(command) } catch { return [] }
+}
+
 /** The kinds of sensitive place a tool call touches; empty when it touches none. */
 export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
   const opened = openedByCommand(args)
-  if (matchesFile(text) || opened.some(name => matchesFile(name))) kinds.push('credential-file')
+  if (matchesFile(text) || opened.some(name => matchesFile(name)) || endedByCommand(args).some(word => matchesFile(word))) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
@@ -504,7 +528,7 @@ function withoutHeredocs(command: string): string {
 }
 
 /** Programs that read what they are given (the content, not just the name), or copy or send it on. */
-const READS = new Set(['cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
+const READS = new Set(['sudoedit', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64', 'openssl', 'gpg', 'sha256sum', 'shasum', 'md5sum', 'cut', 'sort', 'uniq', 'tr', 'wc', 'diff', 'cmp', 'paste', 'fold', 'jq', 'yq', 'source', '.', 'cp', 'scp', 'sftp', 'rsync', 'mv', 'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'xz', 'dd', 'sqlite3', 'ssh', 'ssh-add', 'security', 'pbcopy', 'tee', 'xargs'])
 /** Programs whose first plain argument is a search pattern or script, not a file. */
 const PATTERN_FIRST = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'sed', 'awk'])
 /** Programs that make a request. */
@@ -642,10 +666,7 @@ function segments(command: string): string[] {
 }
 
 /** A flag whose value is a file the program reads, whatever the program does with its other arguments. */
-const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from)=(.+)$/
-
-/** `env`'s own options that take the next word with them. */
-const ENV_VALUE_OPTS = new Set(['-u', '--unset', '-C', '--chdir'])
+const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from|files-from|exclude-from|include-from|pathspec-from-file|password-file)=(.+)$/
 
 /** git's options before the subcommand that take the next word with them. */
 const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
@@ -753,7 +774,73 @@ function namedByShell(command: string, depth = 0): string[] {
 }
 
 /** Words that stand before the program a segment runs. */
-const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+
+/**
+ * A program that runs the program named after its own words: the short and long options that take a value, how many
+ * operands come before the program, and the options after which the words that follow are not a program to run.
+ */
+interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[] }
+const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself'], whole?: readonly string[]): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }), ...(whole === undefined ? {} : { whole }) })
+const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
+  ['env', wrapper('uCP', ['--unset', '--chdir'])],
+  // `sudo -e` edits the files that follow.
+  ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' }, ['--login'])],
+  ['doas', wrapper('aCu')],
+  ['timeout', wrapper('ks', ['--kill-after', '--signal'], 1)],
+  ['time', wrapper('of', ['--output', '--format'])],
+  ['nice', wrapper('n', ['--adjustment'])],
+  ['ionice', wrapper('cnpPu', ['--class', '--classdata', '--pid', '--pgid', '--uid'])],
+  ['stdbuf', wrapper('ioe', ['--input', '--output', '--error'])],
+  ['setsid', wrapper('')],
+  ['flock', wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1)],
+  ['chrt', wrapper('TPD', ['--sched-runtime', '--sched-period', '--sched-deadline'], 1)],
+  ['taskset', wrapper('', [], 1)],
+  ['exec', wrapper('a')],
+  // `command -v name` only looks a name up.
+  ['command', wrapper('', [], 0, { short: 'vV', long: [], as: 'command' })],
+])
+/**
+ * A wrapper is known by its bare name, or where the system keeps its programs: a script of the same name elsewhere is
+ * itself. `env` is known under any path.
+ */
+const SYSTEM_PROGRAM = /^(?:\/(?:usr\/(?:local\/)?)?s?bin\/|\/opt\/homebrew\/s?bin\/)?([^/]+)$/
+const wrapperOf = (head: string): Wrapper | undefined => WRAPPERS.get(head.endsWith('/env') ? 'env' : SYSTEM_PROGRAM.exec(head)?.[1] ?? '')
+
+/**
+ * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
+ * what stands there is not a program: it is what the program named by `as` is given.
+ */
+function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: number; as?: string } {
+  let at = from + 1, operands = own.operands, as: string | undefined
+  const found = (): { at: number; as?: string } => ({ at, ...(as === undefined ? {} : { as }) })
+  while (at < list.length) {
+    const item = list[at]!
+    if (item === '--') { at += 1 + operands; return found() }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) { at++; continue }
+    if (item.startsWith('--')) {
+      // A long option may be written short of its end; `whole` ones take no value, though they also begin one that does.
+      if (own.itself?.long.some(name => name.startsWith(item)) === true) as = own.itself.as
+      at += !item.includes('=') && own.whole?.includes(item) !== true && own.long.some(name => name.startsWith(item)) ? 2 : 1
+      continue
+    }
+    // A bare `-` is a flag too (`env -`).
+    if (item.startsWith('-')) {
+      // Letters written together: the first that takes a value takes the rest of the word, or the next word.
+      let takes = false
+      for (let i = 1; i < item.length; i++) {
+        if (own.short.includes(item[i]!)) { takes = i === item.length - 1; break }
+        if (own.itself?.short.includes(item[i]!) === true) as = own.itself.as
+      }
+      at += takes ? 2 : 1
+      continue
+    }
+    if (operands === 0) return found()
+    operands--
+    at++
+  }
+  return found()
+}
 
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
 function fromProgram(list: readonly string[]): string[] {
@@ -761,10 +848,12 @@ function fromProgram(list: readonly string[]): string[] {
   while (at < list.length) {
     const head = list[at]!.replace(/^[({]+/, '')
     if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
-    // `env [options] [NAME=value]… program`: the program is what runs. With no program, env only prints.
-    if (head === 'env' || head.endsWith('/env')) {
-      at++
-      while (at < list.length && (list[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[at]!))) at += ENV_VALUE_OPTS.has(list[at]!) ? 2 : 1
+    // `env … program`, `timeout 5 program` and the like: the program is what runs. With none, the wrapper reads nothing.
+    const own = wrapperOf(head)
+    if (own !== undefined) {
+      const next = wrappedAt(list, at, own)
+      if (next.as !== undefined) return [next.as, ...list.slice(next.at)]
+      at = next.at
       continue
     }
     return [head, ...list.slice(at + 1)]
@@ -879,7 +968,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
   let exportedYglHome: string | undefined
   for (const segment of segments(text)) {
     const { command: bare, targets } = redirections(segment)
-    const all = words(bare)
+    const all = words(bare).map(withoutGroupEnd)
     const w = fromProgram(all)
     // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
     let segYglHome: string | undefined
