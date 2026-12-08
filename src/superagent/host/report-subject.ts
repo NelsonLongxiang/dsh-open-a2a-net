@@ -22,17 +22,29 @@ function words(text: string): Set<string> {
   return out
 }
 
+/** What a ticket was asked as: its title and scope, and the messages and pull requests that reached it. */
+export interface TicketFace { readonly named: readonly string[]; readonly referred: readonly string[] }
+
+/**
+ * Whether `text` plainly names the ticket: its id, or one of the numbers the ticket names. The title's words are not
+ * enough here: this also decides whether an owner-side prompt is told it is not the ticket's.
+ */
+export function namesTicket(text: string, ticketId: string, about: TicketFace): boolean {
+  if (text.toLowerCase().includes(ticketId.slice(0, 8).toLowerCase())) return true
+  const asked = numbers([...about.named, ...about.referred].join('\n'))
+  return [...numbers(text)].some(n => asked.has(n))
+}
+
 /**
  * @param summary - the member's own words.
  * @param ticketId - the ticket reported on.
- * @param about - what the ticket was asked as: its title and scope, and the messages and pull requests that reached it.
+ * @param about - the ticket's face.
  */
-export function speaksOfTicket(summary: string, ticketId: string, about: { readonly named: readonly string[]; readonly referred: readonly string[] }): boolean {
-  if (summary.toLowerCase().includes(ticketId.slice(0, 8).toLowerCase())) return true
+export function speaksOfTicket(summary: string, ticketId: string, about: TicketFace): boolean {
+  if (namesTicket(summary, ticketId, about)) return true
   const asked = numbers([...about.named, ...about.referred].join('\n'))
   const topic = words(about.named.join('\n'))
   if (asked.size === 0 && topic.size === 0) return true
-  for (const n of numbers(summary)) if (asked.has(n)) return true
   const said = summary.toLowerCase()
   return [...topic].some(word => said.includes(word))
 }

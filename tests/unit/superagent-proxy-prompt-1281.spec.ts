@@ -72,6 +72,20 @@ describe('#1281 what the host remembers of a prompt', () => {
     await m.h.stop()
   })
 
+  it('a prompt that follows up by a number the ticket names is the ticket\'s own: no line, no mark', async () => {
+    const m = await makeTeam()
+    const id = await m.accept('决策卡拒收后重发，见 #1281')
+    for (const text of ['#1281 返修那处改一下', 'https://github.com/o/r/pull/1281 的评审意见处理一下']) {
+      expect(m.h.proxyPromptNotice('session-m', text)).toBeUndefined()
+      m.h.notedProxyPrompt('session-m', text)
+    }
+    expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toBeUndefined()
+    // Another number, or only a word of the title, is not naming it.
+    expect(m.h.proxyPromptNotice('session-m', '#9999 返修那处改一下')).toContain(id)
+    expect(m.h.proxyPromptNotice('session-m', '决策卡那边另有一件事')).toContain(id)
+    await m.h.stop()
+  })
+
   it.each([['parked', true], ['running', false]] as const)('a restart keeps the mark with the Assignment it keeps: a %s ticket asks afterwards: %s', async (state, asks) => {
     const m = await makeTeam()
     const id = await m.accept('决策卡拒收后重发')
