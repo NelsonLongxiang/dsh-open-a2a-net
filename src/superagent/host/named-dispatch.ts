@@ -43,9 +43,10 @@ export function answerChoice(delivered: string): typeof WAIT | typeof SWAP | und
 interface SeatRow { member: string; left?: string }
 interface Hold { wanted: string; why: string; asked?: string; answered?: 'wait'; choosing?: true }
 /** `reworks`: a rework ticket's original title (the first request's), so a return of a return is titled after that one. */
-interface Stored { seats: Record<string, SeatRow>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string>; reworkLinks?: Record<string, { previous: string | null; event: string }> }
+interface Stored { seats: Record<string, SeatRow>; movedSeats?: Record<string, string>; named: Record<string, string>; holds: Record<string, Hold>; reworks?: Record<string, string>; reworkLinks?: Record<string, { previous: string | null; event: string }> }
 /** How many rework tickets' original titles are kept. */
 const REWORKS_CAP = 500
+const MOVED_SEATS_CAP = 500
 const REWORK_TITLE = '打回重做'
 
 export interface NamedDeps {
@@ -67,6 +68,8 @@ export interface NamedDeps {
   readonly declares: (caller: string, capability: string) => boolean
   readonly setMember: (ticketId: string, member: string) => void
   readonly clearMember: (ticketId: string) => void
+  /** #1268: called after a seat moves from one member session to its replacement so queued/restarted affinity follows the seat. */
+  readonly onSeatMoved?: (previousMember: string, nextMember: string) => void
   readonly lastMemberOf: (ticketId: string) => string | undefined
   readonly fileQuestion: (ticketId: string, question: string) => void
   readonly profiled: () => boolean
@@ -83,7 +86,17 @@ export class NamedDispatch {
     try {
       if (existsSync(d.path)) {
         const raw = JSON.parse(readFileSync(d.path, 'utf8')) as Partial<Stored>
-        this.data = { seats: raw.seats ?? {}, named: raw.named ?? {}, holds: raw.holds ?? {}, ...(raw.reworks !== undefined ? { reworks: raw.reworks } : {}), ...(raw.reworkLinks !== undefined ? { reworkLinks: raw.reworkLinks } : {}) }
+        const movedSeats = raw.movedSeats !== undefined && typeof raw.movedSeats === 'object' && !Array.isArray(raw.movedSeats)
+          ? Object.fromEntries(Object.entries(raw.movedSeats).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1] !== ''))
+          : undefined
+        this.data = {
+          seats: raw.seats ?? {},
+          ...(movedSeats !== undefined && Object.keys(movedSeats).length > 0 ? { movedSeats } : {}),
+          named: raw.named ?? {},
+          holds: raw.holds ?? {},
+          ...(raw.reworks !== undefined ? { reworks: raw.reworks } : {}),
+          ...(raw.reworkLinks !== undefined ? { reworkLinks: raw.reworkLinks } : {}),
+        }
       }
     } catch { this.data = { seats: {}, named: {}, holds: {} }; this.lineageReadable = false }
   }
@@ -109,7 +122,15 @@ export class NamedDispatch {
         held.add(row.member)
         if (row.left !== undefined) { this.data.seats[id] = { member: row.member }; changed = true }
       } else if (row.left === undefined) { this.data.seats[id] = { ...row, left: now }; changed = true }
-      else if (Date.parse(now) - Date.parse(row.left) > SEAT_LEFT_KEEP_MS) { Reflect.deleteProperty(this.data.seats, id); changed = true }
+      else if (Date.parse(now) - Date.parse(row.left) > SEAT_LEFT_KEEP_MS) {
+        Reflect.deleteProperty(this.data.seats, id)
+        if (this.data.movedSeats !== undefined) {
+          for (const [oldMember, mappedSeat] of Object.entries(this.data.movedSeats)) {
+            if (mappedSeat === id) Reflect.deleteProperty(this.data.movedSeats, oldMember)
+          }
+        }
+        changed = true
+      }
     }
     for (const member of pool) {
       if (held.has(member)) continue
@@ -130,15 +151,46 @@ export class NamedDispatch {
     return Object.entries(this.data.seats).find(([, row]) => row.member === member && row.left === undefined)?.[0]
   }
 
+  /**
+   * #1268: follow `move-seat` replacements from a prior member session to the current holder of that seat.
+   * Returns `undefined` when `member` was never moved or the recorded seat no longer exists.
+   */
+  successorOf(member: string): string | undefined {
+    const moved = this.data.movedSeats
+    if (moved === undefined) return undefined
+    let current = member
+    const seen = new Set<string>([current])
+    for (;;) {
+      const seatId = moved[current]
+      if (seatId === undefined) return current === member ? undefined : current
+      const row = this.data.seats[seatId]
+      if (row === undefined || row.member === current || seen.has(row.member)) return undefined
+      current = row.member
+      seen.add(current)
+      if (moved[current] === undefined) return current
+    }
+  }
+
   /** The owner moves a seat to another member of the team (a replaced session keeps the seat). */
   moveSeat(from: string, to: string): { ok: true; seatId: string } | { ok: false; error: string } {
     const seatId = this.data.seats[from] !== undefined ? from : Object.entries(this.data.seats).find(([, row]) => row.member === from)?.[0]
     if (seatId === undefined) return { ok: false, error: `no seat ${from}` }
     const target = this.d.resolveMember(to)
     if (target === undefined) return { ok: false, error: `${to} is not a member of this team` }
+    const previousMember = this.data.seats[seatId]?.member
     for (const [id, row] of Object.entries(this.data.seats)) if (row.member === target && id !== seatId) Reflect.deleteProperty(this.data.seats, id)
     this.data.seats[seatId] = { member: target }
+    if (previousMember !== undefined && previousMember !== target) {
+      const nextMoved: Record<string, string> = { ...(this.data.movedSeats ?? {}) }
+      // Moving back to `target` clears any stale forwarding from `target` so successorOf cannot cycle.
+      Reflect.deleteProperty(nextMoved, target)
+      Reflect.deleteProperty(nextMoved, previousMember)
+      nextMoved[previousMember] = seatId
+      const entries = Object.entries(nextMoved)
+      this.data.movedSeats = entries.length > MOVED_SEATS_CAP ? Object.fromEntries(entries.slice(-MOVED_SEATS_CAP)) : nextMoved
+    }
     this.save()
+    if (previousMember !== undefined && previousMember !== target) this.d.onSeatMoved?.(previousMember, target)
     return { ok: true, seatId }
   }
 
