@@ -696,14 +696,21 @@ export class SuperagentHost {
   /**
    * #931: whether a ticket or context read hands `reader` text from a seat that holds outside content: a seat on another host,
    * or a local session the host has marked. The seats are those behind the session, tickets or decisions the answer names.
+   * A refused read, an empty decision list, and a ticket row of ids and states alone hand over nobody's words.
    */
-  readCarriesExternal(reader: string, answer: { session?: unknown; ticket?: unknown; tickets?: unknown; decisions?: unknown }): boolean {
+  readCarriesExternal(reader: string, answer: { ok?: unknown; session?: unknown; ticket?: unknown; tickets?: unknown; decisions?: unknown }): boolean {
+    if (answer.ok !== true) return false
     const rows = [answer.ticket, ...(Array.isArray(answer.tickets) ? answer.tickets : [])]
-    const tickets = rows.flatMap(row => { const id = (row as { id?: unknown } | null | undefined)?.id; return typeof id === 'string' ? [id] : [] })
+    const said = (text: unknown): boolean => typeof text === 'string' && text.trim() !== ''
+    const tickets = rows.flatMap(value => {
+      const row = value as { id?: unknown; report?: { summary?: unknown } | null; question?: unknown; cardNotices?: unknown } | null | undefined
+      const words = said(row?.report?.summary) || said(row?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
+      return typeof row?.id === 'string' && words ? [row.id] : []
+    })
     const seats = [
       typeof answer.session === 'string' ? answer.session : undefined,
       ...tickets.flatMap(id => [this.executor.memberOfTicket(id)?.member, this.executor.lastMemberOf(id)]),
-      Array.isArray(answer.decisions) ? this.settingsValue.router : undefined,
+      Array.isArray(answer.decisions) && answer.decisions.length > 0 ? this.settingsValue.router : undefined,
     ]
     return seats.some(seat => seat !== undefined && seat !== '' && seat !== reader && (this.peerRemote(seat) !== undefined || this.d.externalMarkOf?.(seat) === true))
   }

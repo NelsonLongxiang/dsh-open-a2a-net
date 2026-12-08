@@ -28,7 +28,8 @@ describe('#931 the seats behind a read', () => {
   it('a ticket, alone or in a list, carries its holder\'s mark', async () => {
     const marked = new Set<string>()
     const m = await team(marked)
-    const one = { ok: true, ticket: { id: m.ticket } }, many = { ok: true, tickets: [null, { id: 'unknown' }, { id: m.ticket }] }
+    const row = { id: m.ticket, report: { state: 'progress', summary: '做到一半' } }
+    const one = { ok: true, ticket: row }, many = { ok: true, tickets: [null, { id: 'unknown', question: '哪个？' }, row] }
     expect(m.h.readCarriesExternal('session-o', one)).toBe(false)
     marked.add(m.holder)
     expect(m.h.readCarriesExternal('session-o', one)).toBe(true)
@@ -44,17 +45,18 @@ describe('#931 the seats behind a read', () => {
     marked.add(m.holder)
     m.h.executor.clearMember(m.ticket)
     expect(m.h.executor.memberOfTicket(m.ticket)).toBeUndefined()
-    expect(m.h.readCarriesExternal('session-o', { tickets: [{ id: m.ticket }] })).toBe(true)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, tickets: [{ id: m.ticket, question: '用哪个？' }] })).toBe(true)
     await m.h.stop()
   }, 20_000)
 
   it('decisions are the router\'s text, a context read is the session it names, and an answer naming nothing is nothing', async () => {
     const marked = new Set<string>(['session-r'])
     const m = await team(marked)
-    expect(m.h.readCarriesExternal('session-o', { decisions: [] })).toBe(true)
-    expect(m.h.readCarriesExternal('session-o', { session: 'session-r' })).toBe(true)
-    expect(m.h.readCarriesExternal('session-o', { session: 'session-a' })).toBe(false)
-    expect(m.h.readCarriesExternal('session-o', {})).toBe(false)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, decisions: [{ id: 'd1' }] })).toBe(true)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, decisions: [] })).toBe(false)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, session: 'session-r' })).toBe(true)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, session: 'session-a' })).toBe(false)
+    expect(m.h.readCarriesExternal('session-o', { ok: true })).toBe(false)
     await m.h.stop()
   }, 20_000)
 
@@ -62,7 +64,29 @@ describe('#931 the seats behind a read', () => {
     const ref = 'far/0123abcd'
     const m = await team(new Set(), [{ ref, key: 'remote-key', url: 'https://member-host.example' }])
     expect(m.h.settings.remoteMembers.map(row => row.ref)).toEqual([ref])
-    expect(m.h.readCarriesExternal('session-o', { session: ref })).toBe(true)
+    expect(m.h.readCarriesExternal('session-o', { ok: true, session: ref })).toBe(true)
+    await m.h.stop()
+  }, 20_000)
+
+  it('a refused read hands nothing over, whatever it names', async () => {
+    const m = await team(new Set(['session-r']))
+    for (const ok of [false, undefined, 'true']) {
+      expect(m.h.readCarriesExternal('session-o', { ok, session: 'session-r', decisions: [{ id: 'd1' }] }), String(ok)).toBe(false)
+    }
+    await m.h.stop()
+  }, 20_000)
+
+  it('a ticket row of ids and states alone hands over no words; a report summary, a question or a card notice does', async () => {
+    const marked = new Set<string>()
+    const m = await team(marked)
+    marked.add(m.holder)
+    const reads = (row: Record<string, unknown>) => m.h.readCarriesExternal('session-o', { ok: true, ticket: { id: m.ticket, ...row } })
+    const bare = { title: '写文档', scope: '只写文档', stage: { stage: 'running' }, report: null, question: null, queue: null }
+    expect(reads(bare)).toBe(false)
+    expect(reads({ ...bare, report: { state: 'progress', summary: '  ' }, question: '', cardNotices: [] })).toBe(false)
+    expect(reads({ ...bare, report: { state: 'progress', summary: '做到一半' } })).toBe(true)
+    expect(reads({ ...bare, question: '用哪个？' })).toBe(true)
+    expect(reads({ ...bare, cardNotices: [{ id: 'card-notice:x', text: '停手' }] })).toBe(true)
     await m.h.stop()
   }, 20_000)
 
