@@ -9,10 +9,13 @@ const PATH = '/__dsh_a2a/superagent/builder'
 const A = 'https://a.example', B = 'https://b.example'
 const json = (status: number, value: unknown) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
 
-interface Node { blueprints: Record<string, unknown>[]; unreadable?: string[]; refuse?: string; listed?: number; total?: number | false }
-/** The two builder reads a node serves, as parsed bodies; the CLI and the SDK are fed from the same function. */
+interface Node { blueprints: Record<string, unknown>[]; unreadable?: string[]; refuse?: string; listed?: number; total?: number | false; planView?: Record<string, unknown> }
+/** The builder reads a node serves, as parsed bodies; the CLI and the SDK are fed from the same function. A node without `planView` is an older one. */
 function answer(node: Node, query: URLSearchParams): { status: number; body: Record<string, unknown> } {
   if (node.refuse !== undefined) return { status: 403, body: { ok: false, code: node.refuse, error: 'refused: ' + node.refuse } }
+  if (query.get('view') === 'plan') {
+    return node.planView === undefined ? { status: 400, body: { ok: false, code: 'view', error: 'view must be inventory or blueprint' } } : { status: 200, body: { ok: true, plan: node.planView } }
+  }
   if (query.get('view') === 'inventory') {
     return { status: 200, body: { ok: true, staffing: node.blueprints.slice(-(node.listed ?? INVENTORY_VIEW_LIMIT)).map(b => ({ id: b.id, state: b.state })), ...(node.total === false ? {} : { staffingTotal: node.total ?? node.blueprints.length }) } }
   }
@@ -65,6 +68,30 @@ describe('collectBuilderPlan', () => {
     ] satisfies Record<string, Node>[]) {
       const w = world(nodes)
       expect(await collectBuilderPlan([w.source(A), w.source(B)], 'plan-q4')).toStrictEqual(await w.cli([A, B], 'plan-q4'))
+    }
+  })
+
+  it('reads a node that serves the plan view in one GET, with its waiting requests, and matches the CLI beside an older node', async () => {
+    const planView = {
+      id: 'plan-q4', totalEntries: 41,
+      blueprints: [{ id: 'bp-1', state: 'awaiting', sha256: 'a'.repeat(12), summary: 'one', at: 't', review: { verdict: 'pass', stale: true }, valid: false, thread: 'br-1', card: { card: 'd-1', state: 'open', note: 'SECRET NOTE' }, ops: ['SECRET OP'] }, null],
+      threads: [{ id: 'br-1', builder: 'b', scene: 's'.repeat(200), createdAt: 'c', updatedAt: 'u', turns: 2, blueprints: ['bp-1', 7], awaitingDraft: false, messages: ['SECRET TEXT'] }, { id: 'br-2', builder: 'b', turns: -1 }],
+    }
+    const w = world({ [A]: { blueprints: [], planView }, [B]: { blueprints: [bp('bp-9', { state: 'done' })] } })
+    const report = await collectBuilderPlan([w.source(A), w.source(B)], 'plan-q4')
+    expect(report).toStrictEqual(await w.cli([A, B], 'plan-q4'))
+    expect(report).toMatchObject({ ok: true, summary: { blueprints: 2, threads: 2, awaitingDraft: 1, byState: { awaiting: 1, done: 1 } }, nodes: [{ source: 'plan-view', scanned: 41, truncated: false }, { source: 'inventory-fallback' }] })
+    expect(JSON.stringify(report)).not.toContain('SECRET')
+    expect(w.requests.filter(request => request.url.origin === A).map(request => request.url.search)).toEqual(['?view=plan&id=plan-q4'])
+  })
+
+  it('falls back only when the node refuses the view itself: any other refusal is that node\'s failed row', async () => {
+    for (const refuse of ['owner-delegate', 'owner-delegate-scope', 'unavailable', 'plan']) {
+      const w = world({ [A]: { blueprints: [bp('bp-1')], refuse } })
+      const report = await collectBuilderPlan([w.source(A)], 'plan-q4')
+      expect(report, refuse).toStrictEqual(await w.cli([A], 'plan-q4'))
+      expect(report, refuse).toMatchObject({ ok: false, nodes: [{ ok: false, code: refuse }] })
+      expect(w.requests.map(request => request.url.searchParams.get('view')), refuse).toEqual(['plan'])
     }
   })
 

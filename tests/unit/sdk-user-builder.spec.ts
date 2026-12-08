@@ -135,7 +135,7 @@ describe('createUserClient().builder', () => {
 
   it('offers no approve or apply method: carrying out a blueprint stays with the owner', () => {
     const c = scoped(['builder.read'], vi.fn<typeof globalThis.fetch>())
-    expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'request', 'review', 'thread', 'withdraw'])
+    expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'plan', 'request', 'review', 'thread', 'withdraw'])
   })
 
   it('sends review and withdraw as their own body actions, with only the fields given', async () => {

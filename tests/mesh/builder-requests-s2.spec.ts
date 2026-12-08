@@ -372,7 +372,7 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
     }
   })
 
-  it('#903 plan: a node that holds more blueprints than its inventory lists (the newest 20) is reported incomplete with exit code 1, not as a full roll-up', async () => {
+  it('#903 plan: with GET ?view=plan&id=<plan>, a node holding more than 20 blueprints returns a complete roll-up including the oldest entry', async () => {
     const f = await bootBuilderFixture()
     try {
       const reqOut = await f.runCli(['user', 'builder', 'request', '--builder', BUILDER_ID, '--scene', 'many', '--plan', 'plan-many', 'Draft many blueprints'])
@@ -383,12 +383,11 @@ describe('#903 S2: user-scope builder request, thread, answer, and TB4 consent b
         const more = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'filler ' + String(i), ops: [{ op: 'team.create', params: { canvas: 'ops-many-' + String(i), router: ROUTER_ID } }] })
         expect(more, JSON.stringify(more)).toMatchObject({ ok: true })
       }
-      // 22 blueprints on the node; the inventory view lists the newest 20, so the plan's own (the first) is not among them.
-      const failing = await f.runCli(['user', 'builder', 'plan', 'plan-many']).then(() => undefined, (error: { code?: number; stdout?: string }) => error)
-      expect(failing?.code).toBe(1)
-      const report = JSON.parse(String(failing?.stdout)) as { ok: boolean; summary: Record<string, number>; nodes: Array<{ ok: boolean; held: number | null; scanned: number; truncated: boolean }> }
-      expect(report).toMatchObject({ ok: false, summary: { answered: 1, failed: 0 } })
-      expect(report.nodes[0]).toMatchObject({ ok: true, held: 22, scanned: 20, truncated: true })
+      // 22 blueprints on the node; inventory still caps at 20, while GET ?view=plan returns all matching entries without truncation.
+      const report = await f.runCli(['user', 'builder', 'plan', 'plan-many']) as { ok: boolean; summary: Record<string, number>; nodes: Array<{ ok: boolean; source: string; held: number | null; scanned: number; truncated: boolean; blueprints: Array<{ id: string }> }> }
+      expect(report).toMatchObject({ ok: true, summary: { answered: 1, failed: 0, blueprints: 22 } })
+      expect(report.nodes[0]).toMatchObject({ ok: true, source: 'plan-view', held: 22, scanned: 22, truncated: false })
+      expect(report.nodes[0]!.blueprints.some(b => b.id === first.id)).toBe(true)
       expect(String(reqOut.id)).toMatch(/^br-/)
     } finally {
       await f.dispose()

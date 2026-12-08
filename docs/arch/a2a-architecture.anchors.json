@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "539b6915373fb7609ca6649ceededb2f0e7f8eb3e9dc2d3c879d08f7c85e274a",
+    "src/index.ts": "1fe9ae34fa9db7f2de94d479fe7f4b1598d2e45332a60cce351a918f3f12ea3c",
     "src/faces/admin.ts": "5cddc14f69c110af72314fad3712cb08e080963d5855432b313c7e1342020668",
     "src/canvas-store.ts": "a42b3cdb8b307137c56847510ba071adcc391db88a0544a30925855afcfd08a6",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",

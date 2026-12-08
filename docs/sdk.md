@@ -63,7 +63,7 @@ taskKind('roster-ab12cd34-1770000000000') // { kind: 'roster', host: 'ab12cd34' 
 
 ### 团队顾问方法（#903，`client.builder`）
 
-直达某个节点的组队顾问，四类动作各对应一个委托范围：`builder.read`（`inventory()`、`builders()`、`thread(id)`、`blueprint(id)`）、`builder.request`（`request({ builder, scene, text, plan? })` 起草需求、`answer({ id, text })` 回答顾问的提问）、`builder.review`（`review({ blueprint, sha256, verdict, notes? })`）和 `builder.withdraw`（`withdraw({ blueprint, reason? })`）。需求只是带宿主归属的起草请求，评审只是记录，都不是批准：蓝图仍须属主在节点上亲手同意。
+直达某个节点的组队顾问，四类动作各对应一个委托范围：`builder.read`（`inventory()`、`builders()`、`thread(id)`、`blueprint(id)`、`plan(planId)`）、`builder.request`（`request({ builder, scene, text, plan? })` 起草需求、`answer({ id, text })` 回答顾问的提问）、`builder.review`（`review({ blueprint, sha256, verdict, notes? })`）和 `builder.withdraw`（`withdraw({ blueprint, reason? })`）。需求只是带宿主归属的起草请求，评审只是记录，都不是批准：蓝图仍须属主在节点上亲手同意。
 
 - **每个客户端只绑定一个节点**（`baseUrl`），节点自己核委托、动作和有效期。不跟随重定向，不把凭据转给别的节点。
 - **范围分开**：四个动作互不蕴含。带范围的委托缺哪一项，对应方法在本地直接返回 `403 owner-delegate-scope`，不发请求；节点按请求体里的 `action` 核同一项，返回同一个拒绝。旧的不带范围的委托不在客户端核范围，由节点按原有规则判定，行为不变。
@@ -72,4 +72,4 @@ taskKind('roster-ab12cd34-1770000000000') // { kind: 'roster', host: 'ab12cd34' 
 - **写没完成按结果未知处理**：`request` / `answer` / `review` / `withdraw` 请求没有完成（网络断开、超时）时返回 `code: 'outcome-unknown'`，**客户端绝不自动重发**；先读回（`thread(id)`、`blueprint(id)` 或 `inventory()`），再决定是否重发。
 - 不做通用远程控制，不批准、不执行蓝图，不建会话。
 
-跨节点看同一份计划用独立导出的 `collectBuilderPlan([{ home, client }, …], planId)`：每个节点只用它自己的客户端读（需要 `builder.read`），不复用凭据、不写任何东西。结果与 `a2a-net user builder plan` 同形：读不到的节点和蓝图单列成行，节点持有的蓝图多于清单所列时标 `truncated`，此时 `ok` 为 `false`。还没出蓝图的需求看不到。
+跨节点看同一份计划用独立导出的 `collectBuilderPlan([{ home, client }, …], planId)`：每个节点只用它自己的客户端读（需要 `builder.read`），不复用凭据、不写任何东西。节点支持 `view=plan` 时一次读全，含还没出蓝图的请求线程；只有节点以 `code: 'view'` 拒绝该视图（旧节点）才退回清单加逐张蓝图，此时看不到无蓝图的请求，持有多于清单所列时标 `truncated`、`ok` 为 `false`。其他拒绝单列为该节点的失败行。结果与 `a2a-net user builder plan` 同形。

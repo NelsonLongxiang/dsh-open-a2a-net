@@ -114,6 +114,7 @@ export function createUserClient(options: UserClientOptions) {
     builders: async (): Promise<UserResult<{ builders: readonly Record<string, unknown>[] }>> => outOfScope('builder.read') ?? await send<{ builders: readonly Record<string, unknown>[] }>('GET', 'superagent/builder', { view: 'builders' }),
     thread: async (id: string): Promise<UserResult<{ thread: Record<string, unknown> }>> => outOfScope('builder.read') ?? blank({ id }) ?? await send<{ thread: Record<string, unknown> }>('GET', 'superagent/builder', { view: 'thread', id: id.trim() }),
     blueprint: async (id: string): Promise<UserResult<{ blueprint: Record<string, unknown> }>> => outOfScope('builder.read') ?? blank({ id }) ?? await send<{ blueprint: Record<string, unknown> }>('GET', 'superagent/builder', { view: 'blueprint', id: id.trim() }),
+    plan: async (id: string): Promise<UserResult<{ plan: Record<string, unknown> }>> => outOfScope('builder.read') ?? blank({ id }) ?? await send<{ plan: Record<string, unknown> }>('GET', 'superagent/builder', { view: 'plan', id: id.trim() }),
     request: async ({ builder: target, scene, text, plan }: BuilderRequestOptions): Promise<UserResult<{ id: string; builder: string; scene: string; plan?: string; delivered: true; at: string }>> => {
       const refused = outOfScope('builder.request') ?? blank({ builder: target, scene, text })
       if (refused !== undefined) return refused
@@ -166,29 +167,87 @@ export function createUserClient(options: UserClientOptions) {
 export type UserClient = ReturnType<typeof createUserClient>
 /** One node of a plan roll-up: the label you give it and the client made for it with that node's own delegate. */
 export interface BuilderPlanSource { home: string; client: Pick<UserClient, 'builder'> }
-export interface BuilderPlanBlueprint { id: string; state: string; sha256: string; summary: string; at: string; review: { verdict: string; stale: boolean } | null; valid: boolean; thread: string | null }
+export interface BuilderPlanBlueprint { id: string; state: string; sha256: string; summary: string; at: string; review: { verdict: string; stale: boolean } | null; valid: boolean; thread: string | null; card?: { card: string; state: string } }
+/** A request thread of the plan; only a node that serves the plan view reports these. */
+export interface BuilderPlanThread { id: string; builder: string; scene: string; createdAt: string; updatedAt: string; turns: number; blueprints: string[]; awaitingDraft: boolean }
 export type BuilderPlanNode =
   | { home: string; ok: false; code: string; error: string }
-  | { home: string; ok: true; scanned: number; held: number | null; truncated: boolean; blueprints: BuilderPlanBlueprint[]; unreadable: { id: string; code: string; error: string }[] }
-/** `ok` is true only when every node answered, every listed blueprint was read and no node held more than it listed. */
+  | { home: string; ok: true; source: 'plan-view' | 'inventory-fallback'; scanned: number; held: number | null; truncated: boolean; blueprints: BuilderPlanBlueprint[]; threads: BuilderPlanThread[]; unreadable: { id: string; code: string; error: string }[] }
+/** `ok` is true only when every node answered, every listed blueprint was read and no older node held more than it listed. */
 export interface BuilderPlanReport {
   ok: boolean
   plan: string
   notice: string
   nodes: BuilderPlanNode[]
-  summary: { nodes: number; answered: number; failed: number; blueprints: number; byState: Record<string, number> }
+  summary: { nodes: number; answered: number; failed: number; blueprints: number; threads: number; awaitingDraft: number; byState: Record<string, number> }
 }
 
-// The same limits and wording as `a2a-net user builder plan` (cli/user-plan.mjs); tests/unit/sdk-user-builder-plan.spec.ts compares the two.
+// The same limits, wording and row shapes as `a2a-net user builder plan` (cli/user-plan.mjs); tests/unit/sdk-user-builder-plan.spec.ts compares the two.
 const INVENTORY_VIEW_LIMIT = 20
 const PLAN_BLUEPRINTS_PER_NODE_MAX = 100
 const PLAN_NOTICE = 'A plan id is a label, not a permission: this lists what each node reports about its own blueprints. It approves nothing and carries no consent between nodes.'
 
+/** Keep the summary fields of one blueprint, whichever view it came from, and nothing else the node sent. */
+function planBlueprint(bp: Plain, fallbackId?: string, fallbackState?: unknown): BuilderPlanBlueprint {
+  const review = bp.review !== null && typeof bp.review === 'object' ? bp.review as Plain : undefined
+  const card = object(bp.card)
+  return {
+    id: String(bp.id ?? fallbackId ?? ''),
+    state: String(bp.state ?? fallbackState ?? '?'),
+    sha256: typeof bp.sha256 === 'string' ? bp.sha256.slice(0, 12) : '',
+    summary: typeof bp.summary === 'string' ? bp.summary.slice(0, 120) : '',
+    at: typeof bp.at === 'string' ? bp.at : '',
+    review: review === undefined ? null : { verdict: String(review.verdict ?? '?'), stale: review.stale === true || bp.reviewStale === true },
+    valid: typeof bp.valid === 'boolean' ? bp.valid : object(bp.validity)?.valid !== false,
+    thread: typeof bp.thread === 'string' ? bp.thread : (typeof bp.threadId === 'string' ? bp.threadId : null),
+    ...(typeof card?.card === 'string' ? { card: { card: card.card, state: String(card.state ?? '?') } } : {}),
+  }
+}
+
+function planThread(thread: Plain): BuilderPlanThread {
+  const blueprints = Array.isArray(thread.blueprints) ? thread.blueprints.filter((id): id is string => typeof id === 'string') : []
+  const turns = thread.turns
+  return {
+    id: String(thread.id ?? ''),
+    builder: String(thread.builder ?? ''),
+    scene: typeof thread.scene === 'string' ? thread.scene.slice(0, 120) : '',
+    createdAt: typeof thread.createdAt === 'string' ? thread.createdAt : '',
+    updatedAt: typeof thread.updatedAt === 'string' ? thread.updatedAt : '',
+    turns: typeof turns === 'number' && Number.isSafeInteger(turns) && turns >= 0 ? turns : 0,
+    blueprints,
+    awaitingDraft: typeof thread.awaitingDraft === 'boolean' ? thread.awaitingDraft : blueprints.length === 0,
+  }
+}
+
+const count = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+const objects = (value: unknown): Plain[] => Array.isArray(value) ? value.flatMap(row => row !== null && typeof row === 'object' ? [row as Plain] : []) : []
+
+/** A node without the plan view: its inventory, then each listed blueprint. */
+async function planFromInventory(home: string, client: BuilderPlanSource['client'], wanted: string): Promise<BuilderPlanNode> {
+  const inventory = await client.builder.inventory()
+  if (!inventory.ok) return { home, ok: false, code: inventory.code, error: inventory.error }
+  const listed = objects(inventory.staffing).flatMap(entry => typeof entry.id === 'string' ? [{ id: entry.id, state: entry.state }] : [])
+  const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
+  const held = count(inventory.staffingTotal)
+  const viewCut = held !== null ? held > listed.length : listed.length >= INVENTORY_VIEW_LIMIT
+  const blueprints: BuilderPlanBlueprint[] = []
+  const unreadable: { id: string; code: string; error: string }[] = []
+  for (const entry of scanned) {
+    const view = await client.builder.blueprint(entry.id)
+    if (!view.ok) { unreadable.push({ id: entry.id, code: view.code, error: view.error }); continue }
+    const bp = object(view.blueprint) ?? {}
+    if (bp.plan !== wanted) continue
+    blueprints.push(planBlueprint(bp, entry.id, entry.state))
+  }
+  return { home, ok: true, source: 'inventory-fallback', scanned: scanned.length, held, truncated: viewCut || listed.length > scanned.length, blueprints, threads: [], unreadable }
+}
+
 /**
- * #903: a read-only roll-up, per node, of the blueprints that belong to one plan. Each node is read through its own client
- * only; nothing is written and no credential or consent goes from one node to another. A node or a blueprint that cannot be
- * read stays as a row of its own. A request that has no blueprint yet is not visible here, and a node lists only its newest
- * blueprints, so a node that holds more marks its row `truncated`.
+ * #903: a read-only roll-up, per node, of the blueprints and request threads that belong to one plan. Each node is read
+ * through its own client only; nothing is written and no credential or consent goes from one node to another. A node that
+ * serves the plan view answers in one read, with no inventory cap and with the requests that have no blueprint yet. Only a
+ * node that refuses that view (`code: 'view'`) is read the older way, where a node holding more than it lists is marked
+ * `truncated`; any other refusal is that node's own failed row.
  */
 export async function collectBuilderPlan(sources: readonly BuilderPlanSource[], planId: string): Promise<BuilderPlanReport | UserFailure> {
   const wanted = typeof planId === 'string' ? planId.trim() : ''
@@ -196,37 +255,22 @@ export async function collectBuilderPlan(sources: readonly BuilderPlanSource[], 
   if (new Set(sources.map(source => source.home)).size !== sources.length) return fail(400, 'invalid-argument', 'each node is listed once: home labels must differ')
   const nodes: BuilderPlanNode[] = []
   for (const { home, client } of sources) {
-    const inventory = await client.builder.inventory()
-    if (!inventory.ok) { nodes.push({ home, ok: false, code: inventory.code, error: inventory.error }); continue }
-    const listed = Array.isArray(inventory.staffing) ? inventory.staffing.flatMap(row => { const entry = object(row); return typeof entry?.id === 'string' ? [{ id: entry.id, state: entry.state }] : [] }) : []
-    const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
-    const total = inventory.staffingTotal
-    const held = typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 ? total : null
-    const viewCut = held !== null ? held > listed.length : listed.length >= INVENTORY_VIEW_LIMIT
-    const blueprints: BuilderPlanBlueprint[] = []
-    const unreadable: { id: string; code: string; error: string }[] = []
-    for (const entry of scanned) {
-      const view = await client.builder.blueprint(entry.id)
-      if (!view.ok) { unreadable.push({ id: entry.id, code: view.code, error: view.error }); continue }
-      const bp = object(view.blueprint) ?? {}
-      if (bp.plan !== wanted) continue
-      const review = object(bp.review)
-      blueprints.push({
-        id: String(bp.id ?? entry.id),
-        state: String(bp.state ?? entry.state ?? '?'),
-        sha256: typeof bp.sha256 === 'string' ? bp.sha256.slice(0, 12) : '',
-        summary: typeof bp.summary === 'string' ? bp.summary.slice(0, 120) : '',
-        at: typeof bp.at === 'string' ? bp.at : '',
-        review: bp.review === null || bp.review === undefined ? null : { verdict: String(review?.verdict ?? '?'), stale: bp.reviewStale === true },
-        valid: object(bp.validity)?.valid !== false,
-        thread: typeof bp.threadId === 'string' ? bp.threadId : null,
-      })
+    const direct = await client.builder.plan(wanted)
+    const plan = direct.ok && direct.plan !== null && typeof direct.plan === 'object' ? direct.plan as Plain : undefined
+    if (plan !== undefined) {
+      const blueprints = objects(plan.blueprints).map(bp => planBlueprint(bp))
+      const held = count(plan.totalEntries) ?? blueprints.length
+      nodes.push({ home, ok: true, source: 'plan-view', scanned: held, held, truncated: false, blueprints, threads: objects(plan.threads).map(planThread), unreadable: [] })
+    } else if (!direct.ok && direct.code === 'view') {
+      nodes.push(await planFromInventory(home, client, wanted))
+    } else {
+      nodes.push({ home, ok: false, code: direct.ok ? 'failed' : direct.code, error: direct.ok ? 'the node did not answer' : direct.error })
     }
-    nodes.push({ home, ok: true, scanned: scanned.length, held, truncated: viewCut || listed.length > scanned.length, blueprints, unreadable })
   }
   const answered = nodes.flatMap(node => node.ok ? [node] : [])
   const complete = nodes.length > 0 && answered.length === nodes.length && answered.every(node => node.unreadable.length === 0 && !node.truncated)
   const byState: Record<string, number> = {}
   for (const node of answered) for (const bp of node.blueprints) byState[bp.state] = (byState[bp.state] ?? 0) + 1
-  return { ok: complete, plan: wanted, notice: PLAN_NOTICE, nodes, summary: { nodes: nodes.length, answered: answered.length, failed: nodes.length - answered.length, blueprints: answered.reduce((count, node) => count + node.blueprints.length, 0), byState } }
+  const sum = (of: (node: (typeof answered)[number]) => number) => answered.reduce((total, node) => total + of(node), 0)
+  return { ok: complete, plan: wanted, notice: PLAN_NOTICE, nodes, summary: { nodes: nodes.length, answered: answered.length, failed: nodes.length - answered.length, blueprints: sum(node => node.blueprints.length), threads: sum(node => node.threads.length), awaitingDraft: sum(node => node.threads.filter(thread => thread.awaitingDraft).length), byState } }
 }
