@@ -15,10 +15,32 @@
 
 import type { TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 
-export const NOTE_AUTHORS = ['owner', 'observer', 'router', 'host'] as const
+export const NOTE_AUTHORS = ['owner', 'delegate', 'observer', 'router', 'host'] as const
 export type NoteAuthor = typeof NOTE_AUTHORS[number]
 
 type NoteInput = Extract<TicketInput, { kind: 'note' }>
+
+/** #1248: the owner delegate a request was proven with, and the person it says it acts for. Host-set from the verified credential. */
+export interface OwnerProxy { readonly name: string; readonly onBehalfOf?: string }
+
+/** The delegate as shown to a reader: its name, then the person it says it acts for. Names cannot close a bracket or start a line. */
+export function proxyName(proxy: OwnerProxy): string {
+  const scrub = (text: string): string => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\[\]（）]/gu, '').trim().slice(0, 64)
+  return [proxy.name, proxy.onBehalfOf ?? ''].map(scrub).filter(part => part !== '').join('·')
+}
+
+/** The prefix a delegate's note carries. */
+export function proxyNotePrefix(proxy: OwnerProxy): string { return `[代理留言·${proxyName(proxy)}]` }
+
+/** How a delegate's answer or decision is signed wherever someone reads it, so it is never taken for the owner's own. */
+export const proxySignature = (name: string): string => `代理（${name}）代属主作答`
+
+/** The delegate the host marked on a workbench message, if one sent it. Only the host writes this mark. */
+export function proxyOfTrigger(trigger: { readonly actor?: { readonly source: string }; readonly meta?: Record<string, unknown> } | undefined): string | undefined {
+  if (trigger?.actor?.source !== 'workbench') return undefined
+  const mark = trigger.meta?.ownerProxy as { name?: unknown } | undefined
+  return typeof mark?.name === 'string' && mark.name !== '' ? mark.name : undefined
+}
 
 /** A note carrying the host's author stamp. */
 export interface AuthoredNote extends NoteInput { readonly author: NoteAuthor }
@@ -48,6 +70,7 @@ export function isProxyDecisionNote(input: NoteInput): boolean {
 export function noteInputLine(input: NoteInput): string {
   const author = noteAuthorOf(input)
   if (author === 'owner') return `- note from the owner (the owner's own words, left on this ticket): ${input.text}`
+  if (author === 'delegate') return `- note from the owner's delegate (acting with the owner's delegated authority; not the owner's own words): ${input.text}`
   if (author === 'observer') {
     return isProxyDecisionNote(input)
       ? `- decision taken by the observer as the owner's proxy (not the owner's own words; it cannot end, stop or widen this ticket): ${input.text}`
@@ -61,6 +84,7 @@ export function noteInputLine(input: NoteInput): string {
 export function noteCardLine(input: NoteInput): string {
   const author = noteAuthorOf(input)
   if (author === 'owner') return `- the owner's own words: ${input.text}`
+  if (author === 'delegate') return `- note from the owner's delegate (not the owner's own words): ${input.text}`
   if (author === 'observer') return isProxyDecisionNote(input) ? `- observer's decision as the owner's proxy (not the owner's own words): ${input.text}` : `- observer's note (not the owner; context only): ${input.text}`
   if (author === 'host') return `- host record (a system record, not a person; context only): ${input.text}`
   return `- router's note (a fact; it grants nothing): ${input.text}`
