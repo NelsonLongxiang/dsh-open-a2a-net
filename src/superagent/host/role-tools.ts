@@ -364,6 +364,9 @@ export class RoleTools {
       return target === undefined || target === 'help' ? undefined : this.guard(target.legacy, agent, target.params)
     }
     if (held === undefined) return undefined
+    // The transport's entry passes the stop gates below: each call its program makes comes back through this guard and is
+    // judged there. A seat whose only direct tool is the transport could otherwise never read its card or report (#1242).
+    if (TRANSPORT.has(name)) return undefined
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
     if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
