@@ -13,7 +13,7 @@ import { EventEmitter } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { runOf } from '../../src/superagent/host/executor.ts'
 import { ticketStage } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
-import { UNBIND_OPTION } from '../../src/superagent/host/decisions.ts'
+import { offersUnbind, UNBIND_OPTION } from '../../src/superagent/host/decisions.ts'
 import { OBSERVER_PRESET } from '../../src/superagent/host/role-tools.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
@@ -72,9 +72,10 @@ async function makeTeam(opts: {
   /** A ticket its member reported blocked, with the turn still open (the binding holds the slot). */
   const blocked = async (title: string, member = 'session-m1') => {
     const id = accept(title)
-    await waitBound(member, id)
+    const bound = await waitBound(member, id)
     h.executor.memberRead(member)
-    expect(h.report(member, { state: 'blocked', summary: BLOCKED }, id)).toMatchObject({ ok: true })
+    // The run travels with the report: a seat that has had a run consumed is only heard on its current one.
+    expect(h.report(member, { state: 'blocked', summary: BLOCKED }, id, undefined, runOf(bound))).toMatchObject({ ok: true })
     expect(stage(id)).toEqual({ stage: 'person', action: 'blocked' })
     return id
   }
@@ -151,6 +152,67 @@ describe('#1265 unbind-blocked', () => {
     }
   })
 
+  it('refuses a ticket whose member reported failed rather than blocked', async () => {
+    const m = await makeTeam()
+    try {
+      const id = m.accept('failed')
+      await m.waitBound('session-m1', id)
+      m.h.executor.memberRead('session-m1')
+      expect(m.h.report('session-m1', { state: 'failed', summary: 'cannot be done' }, id)).toMatchObject({ ok: true })
+      expect(unbind(m, id)).toMatchObject({ ok: false, code: 'not-blocked' })
+      expect(slotsUsed(m, 'session-m1')).toBe(1)
+    } finally { await m.h.stop() }
+  })
+
+  it('refuses while anything about the Assignment is still on its way, and keeps the binding', async () => {
+    const m = await makeTeam()
+    try {
+      const id = await m.blocked('in-flight')
+      const binding = m.h.executor.bindingOf('session-m1')!
+      const inner = m.h.executor as unknown as { delivering: Set<string>; resuming: Set<string>; background: Map<string, number> }
+      const refused = (code: string) => {
+        expect(unbind(m, id)).toMatchObject({ ok: false, code })
+        expect(m.h.executor.bindingOf('session-m1')).toBe(binding)
+      }
+
+      for (const card of ['sending', 'unknown'] as const) {
+        binding.card = card
+        refused('assignment-in-flight')
+      }
+      delete binding.card
+      binding.deferredAssign = true
+      refused('assignment-in-flight')
+      delete binding.deferredAssign
+
+      inner.delivering.add(binding.assignmentId)
+      refused('inputs-in-flight')
+      inner.delivering.delete(binding.assignmentId)
+
+      inner.resuming.add(binding.assignmentId)
+      refused('turn-resuming')
+      inner.resuming.delete(binding.assignmentId)
+
+      // The executor has its own background check, apart from the host's reading of the member's turn.
+      inner.background.set('session-m1', 1)
+      expect(m.h.executor.unbindable(id)).toMatchObject({ ok: false, code: 'background-jobs-active' })
+      inner.background.delete('session-m1')
+
+      const pending = vi.spyOn(m.h.deliverables, 'hasPendingTicket').mockImplementation(ticketId => ticketId === id)
+      refused('delivery-unconfirmed')
+      pending.mockRestore()
+
+      expect(unbind(m, id)).toMatchObject({ ok: true, unbound: true })
+    } finally { await m.h.stop() }
+  })
+
+  it('reads the option only on a router or observer card about a ticket', () => {
+    const card = { options: [UNBIND_OPTION, '继续等'], relatedTicketId: 't' }
+    for (const source of ['router', 'observer'] as const) expect(offersUnbind({ ...card, source })).toBe(true)
+    for (const source of ['ticket', 'health', 'tool', 'outbound', 'staffing', 'sender', 'peer-channel', 'blueprint'] as const) expect(offersUnbind({ ...card, source })).toBe(false)
+    expect(offersUnbind({ source: 'router', options: card.options })).toBe(false)
+    expect(offersUnbind({ ...card, source: 'router', options: ['继续等', '先停'] })).toBe(false)
+  })
+
   it('dispatches the ticket anew once a person answers, to a seat free at that time, carrying the answer', async () => {
     const m = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'] })
     try {
@@ -178,8 +240,14 @@ describe('#1265 unbind-blocked', () => {
 
     const after = await makeTeam({ home: before.home })
     try {
+      after.h.pass()
       await later()
       expect(after.h.executor.list().filter(b => b.ticketId === id)).toEqual([])
+      // Restart recovery neither parks it back on its old seat nor calls it lost, and no pass dispatches it early.
+      expect(after.h.executor.slotStateOf('session-m1').parkedTickets).toEqual([])
+      expect(after.ticket(id).delivery).toBeUndefined()
+      expect(after.ticket(id).assignments.at(-1)!.id).toBe(assignment)
+      expect(after.delivered.filter(d => d.ticketId === id)).toEqual([])
       expect(after.h.executor.isUnbound(assignment)).toBe(true)
       expect(after.stage(id)).toEqual({ stage: 'person', action: 'blocked' })
       expect(after.h.answer(id, 'here it is')).toMatchObject({ ok: true })
@@ -301,6 +369,13 @@ describe('#1265 unbind-blocked', () => {
       expect(slotsUsed(m, 'session-m1')).toBe(1)
       expect(post(control, { action: 'unbind-blocked', ticket_id: one, reason: 'r' }, asFull)).toMatchObject({ status: 200, body: { ok: true, unbound: true, record: { actor: 'delegate:del-full' } } })
       expect(readFileSync(audit, 'utf8')).toContain('ticket.unbind-blocked')
+
+      // A full delegate deciding the card is the same act, and leaves an audit line naming the card.
+      const three = await m.blocked('three', 'session-m1')
+      const delegated = m.h.proposeDecision('router', 'session-r', '摘掉第三张吗', { level: 'P2', options: [UNBIND_OPTION, '继续等'], recommended: UNBIND_OPTION }, 'r', undefined, { relatedTicketId: three }) as { id: string }
+      expect(post(decisions, { id: delegated.id, how: 'choose', option: UNBIND_OPTION }, asFull)).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true } } })
+      const line = readFileSync(audit, 'utf8').split('\n').find(row => row.includes(delegated.id) && row.includes('ticket.unbind-blocked'))
+      expect(line).toContain(three)
 
       const card = m.h.proposeDecision('router', 'session-r', '摘掉第二张吗', { level: 'P2', options: [UNBIND_OPTION, '继续等'], recommended: UNBIND_OPTION }, 'r', undefined, { relatedTicketId: two }) as { id: string }
       expect(post(decisions, { id: card.id, how: 'approve' }, asScoped)).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
