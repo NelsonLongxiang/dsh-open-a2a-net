@@ -61,6 +61,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
@@ -146,6 +147,7 @@ import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtim
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
 import { WindowMeasure } from './window-measure.ts'
+import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings } from './node-bind.ts'
@@ -1117,7 +1119,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(exec.name) ? `${exec.name}:error` : '') : toolTaint(exec.name, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  ctx.on('tools/post-execute', (exec, result, next) => { const named = effectiveToolName(exec.name, exec.arguments); const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(named) ? `${named}:error` : '') : toolTaint(named, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
   const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
@@ -2077,6 +2079,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        originClaimSources: () => originClaimSources(),
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
@@ -2379,6 +2382,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
+    originClaimSources: () => originClaimSources(),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -2591,7 +2595,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
+  // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure() : undefined
   const superagentRoleTools = new RoleTools({
+    ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
@@ -2614,7 +2621,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const cancel = startWhenYglKnown(() => { superagentTeams!.resumeHeld() }, { logger })
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
-    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
+    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id), progressive?.alias)
     // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
     if (config.superagentTeamRoleInPrompt === true) {
       teamRoleResolver = registerTeamRolePrompt(ctx.systemPrompt, {
@@ -2690,7 +2697,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
-      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
+      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
     registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
@@ -3511,6 +3518,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // close() writes anything left and marks the run clean; an unclean run's days are invalid on the next boot.
     ctx.effect(() => () => { clearInterval(timer); windowMeasure.close() }, 'a2a: OriginClaim window measure day tick')
   }
+  /** #64: the same traffic by source, since this process started; and the hosts no count can see. Measurement only. */
+  const originClaimMeter = new OriginClaimMeter()
+  const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
   /** Which verified callers missed, and the origin they dialled: what to add to originClaimAudiences (#64). */
   const boundMissRecent: Array<{ caller: string; audience: string; count: number; lastAt: number }> = []
   const noteBoundMiss = (miss: { caller: string; audience: string }): void => {
@@ -3580,6 +3590,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
     })
     if (!claim.ok && claim.reason !== 'absent') noteClaimReject(req, claim.reason)
+    // A CLI identity is its own source (claim.caller is then its full handle), not the home it signs through.
+    if (claim.ok) originClaimMeter.note(req, claim.bound ? 'bound' : 'unbound', claim.cli === true
+      ? { source: claim.caller, team: claim.caller.split('/')[0]!, verified: true, cli: true }
+      : { source: originOf(claim.callerUrl), team: claim.caller, verified: true })
     // superagent-root-team S5: what a verified remote CLI identity declares, for callerCapability (bounded, newest kept).
     if (claim.ok && claim.cli === true && claim.bound && typeof claim.caller === 'string') {
       const card = claim.card as { capabilities?: unknown; expiresAt?: unknown }
@@ -4040,7 +4054,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
       callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
-      bumpLegacyInbound: () => { legacyInboundCount += 1; windowMeasure.note('legacy') },
+      bumpLegacyInbound: (req, caller) => {
+        legacyInboundCount += 1; windowMeasure.note('legacy')
+        const zone = caller.split('/')[0]!.split('@')[0]! || 'anonymous'
+        originClaimMeter.note(req, 'noEnvelope', { source: zone, team: zone, verified: false })
+      },
       a2aCallerRefusal,
       a2aCallerAdmission,
       allowlistVersionNow,
@@ -4589,6 +4607,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
 
   const infoTools = createInfoTools({
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
@@ -5517,6 +5536,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #909 S4w: every legacy tool the root serves is registered now; enroll them and show the root to the roles that see enough of it.
+  progressive?.finish(ctx, superagentRoleTools, syncRoleTools)
   // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
   // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
   registerHostQuiet({

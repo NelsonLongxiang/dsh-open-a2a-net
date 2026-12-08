@@ -465,6 +465,9 @@ describe('one-hop CLI forwarding', () => {
     const followed = { ...row, receiptFollows: true }
     expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, claim)).toBe('peer-org:beta/canvas/ops')
     expect(forwardReceiptBasis(followed, 'beta/bbbbbbbb', cli, claim)).toBeUndefined() // another member of the same canvas
+    // A marked row that names no member opens to none of the listed ones; an owed forward still takes any of them.
+    expect(forwardReceiptBasis({ ...followed, deliveredTo: undefined }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
+    expect(forwardReceiptBasis({ ...row, receiptExpected: undefined, deliveredTo: undefined }, 'beta/bbbbbbbb', cli, claim)).toBe('peer-org:beta/canvas/ops')
     expect(forwardReceiptBasis({ ...followed, status: 'dead' }, 'beta/aaaaaaaa', cli, claim)).toBeUndefined()
     expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', 'other-cli/0000000000000000', claim)).toBeUndefined()
     expect(forwardReceiptBasis(followed, 'beta/aaaaaaaa', cli, { caller: 'beta', bound: true, card: { publicKey: 'K' } })).toBeUndefined()

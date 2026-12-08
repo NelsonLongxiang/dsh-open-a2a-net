@@ -39,6 +39,7 @@
 - 默认值：`originClaimWindow: false`、`originClaimUnboundWindow: true`（`src/config.ts`）。
 - 该键两处生效：签发处在窗口开着时才附带 v1 `X-A2A-Caller-Sig`（`src/index.ts` 的 `signOriginClaim(... unbound: ...)`）；接收处 `unboundOpen: config.originClaimUnboundWindow !== false`（同文件的 `verifyOriginClaim`）。
 - 度量：`WindowMeasure` 每个 UTC 日一个桶，记 `legacy`、`unbound`、`boundMiss`；缺桶、损坏桶、上次运行未干净结束的日子、以及上次最后记录到本次启动之间的日子都按未知处理，终止连续天数；保留 30 天，状态面显示最近 14 天。
+- 按来源（只计量，不参与判定）：`GET /__dsh_a2a/state` 的 `originClaimSources`（有团队的宿主另可用 `user state --only originClaim`），自进程启动起按来源分 `bound`、`unbound`、无信封计数；队名不在 `^[a-z0-9-]+$` 内的主机单列为 `uncountable`，它们不会出现在计数里，零不代表已迁移。
 - 读法：`GET /__dsh_a2a/state` 的 `originClaimWindow { since, zeroStreakDays, persisted, days[] }`，以及 `version`；`a2a-net status` 只打印一行 `window zero-days=N`，不含逐日明细。
 - `a2a-net user` 已有多节点读法：`userReadNode` 对每个已保存节点只读一次，失败的节点以独立行保留，退出码反映是否全部成功（#906 评审 B1 的约定，`user builder inventory --all` 即如此）。
 
