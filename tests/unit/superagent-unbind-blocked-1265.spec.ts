@@ -194,6 +194,8 @@ describe('#1265 unbind-blocked', () => {
       expect(unbind(m, id)).toMatchObject({ ok: true })
       m.h.retryTicket(id)
       expect(m.ticket(id).delivery).toBeUndefined()
+      // The retry does not describe the ticket as having lost its seat: it was unbound on purpose.
+      expect(m.ticket(id).inputs.filter(i => i.kind === 'note' && i.text.includes('no active or parked seat binding'))).toEqual([])
       await m.waitBound('session-m1', id)
     } finally { await m.h.stop() }
   })
