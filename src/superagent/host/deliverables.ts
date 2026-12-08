@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { consumeScoreProof } from './owner-proof.ts'
+import { consumeScoreProof, type DeliverableDisposition } from './owner-proof.ts'
 
 export interface DeliverableInput { result: string; to: string }
 export interface DeliverableRow {
@@ -12,7 +12,7 @@ export interface DeliverableRow {
   windowScope?: 'delivery-lifecycle'
   memberWindow?: { start: string; end: string } | null
   metadata?: { team: 'canvas-address' | 'unknown'; seat: 'stable-seat' | 'unknown'; memberWindow: 'assignment' | 'unsupported'; lifecycleWindow?: 'root-assignment' | 'ticket-created-at' }
-  ownerScore?: number; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string
+  ownerScore?: number; disposition?: DeliverableDisposition; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string
 }
 export interface ReadyDelivery {
   deliverableId: string; ticketIds: string[]; team: string | null; memberSession: string; seatId: string | null
@@ -41,7 +41,10 @@ export function parseDeliverable(value: unknown): DeliverableInput | undefined {
   return text(x.result, 500) && text(x.to, 200) ? { result: x.result.trim(), to: x.to.trim() } : undefined
 }
 function validRow(r: DeliverableRow): boolean {
-  return r !== null && typeof r === 'object' && text(r.deliverableId, 200) && Array.isArray(r.ticketIds)
+  if (r === null || typeof r !== 'object') return false
+  const scored = r.ownerScore !== undefined
+  const skipped = r.disposition === 'skip'
+  return text(r.deliverableId, 200) && Array.isArray(r.ticketIds)
     && r.ticketIds.includes(r.deliverableId) && r.ticketIds.every(x => text(x, 200))
     && (r.team === null || text(r.team, 500)) && text(r.memberSession, 500) && (r.seatId === null || text(r.seatId, 500))
     && (r.windowScope === undefined || r.windowScope === 'delivery-lifecycle')
@@ -50,10 +53,12 @@ function validRow(r: DeliverableRow): boolean {
     && r.window !== null && typeof r.window === 'object' && time(r.window.start) && time(r.window.end)
     && Date.parse(r.window.start) <= Date.parse(r.window.end) && time(r.at) && parseDeliverable(r) !== undefined
     && Number.isInteger(r.rework) && r.rework >= 0
-    && (r.ownerScore === undefined || Number.isInteger(r.ownerScore) && r.ownerScore >= 1 && r.ownerScore <= 5)
-    && (r.ownerReason === undefined || typeof r.ownerReason === 'string' && r.ownerReason.length <= 2000)
+    && (r.disposition === undefined || r.disposition === 'skip')
+    && (!scored || !skipped)
+    && (!scored || Number.isInteger(r.ownerScore) && r.ownerScore! >= 1 && r.ownerScore! <= 5)
+    && (skipped ? text(r.ownerReason, 2000) : r.ownerReason === undefined || typeof r.ownerReason === 'string' && r.ownerReason.length <= 2000)
     && (r.feedback === undefined || typeof r.feedback === 'string' && r.feedback.length <= 2000)
-    && (r.ownerScore === undefined ? r.scoredAt === undefined && r.scoredBy === undefined : time(r.scoredAt) && text(r.scoredBy, 500))
+    && (scored || skipped ? time(r.scoredAt) && text(r.scoredBy, 500) : r.scoredAt === undefined && r.scoredBy === undefined)
 }
 function validReady(p: ReadyDelivery): boolean {
   return p !== null && typeof p === 'object' && validRow({ ...p, window: { start: p.start, end: p.at }, ...p.input, rework: 0 })
@@ -234,10 +239,31 @@ export class DeliverableBook {
     const who = consumeScoreProof(proof, { team, id, score: value as number, reason, feedback })
     if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
     const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
-    if (row.ownerScore === value && (row.ownerReason ?? '') === reason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
-    const updated = { ...row, ownerScore: value as number, ownerReason: reason, feedback, scoredAt: this.now(), scoredBy: who }
+    if (row.disposition === undefined && row.ownerScore === value && (row.ownerReason ?? '') === reason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
+    const { disposition: _dropDisposition, ...base } = row
+    const updated: DeliverableRow = { ...base, ownerScore: value as number, ownerReason: reason, feedback, scoredAt: this.now(), scoredBy: who }
     try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
     catch { return { ok: false, code: 'storage', error: 'score audit intent retained, but delivery ledger save failed; score unconfirmed' } }
+    return { ok: true, deliverable: structuredClone(updated) }
+  }
+  /** #1244 / dsh-prompt-templates#140: mark an intermediate or non-gradable delivery as unrated ('skip') with a mandatory reason. */
+  skip(proof: unknown, team: string, id: string, reason: unknown, feedback: unknown = '', label?: string): Record<string, unknown> {
+    if (team !== this.scope) return { ok: false, code: 'team', error: 'score proof is for another team' }
+    if (!this.ready) return { ok: false, code: 'storage', error: 'delivery ledger unavailable' }
+    if (typeof reason !== 'string' || reason.trim() === '' || reason.length > 2000 || typeof feedback !== 'string' || feedback.length > 2000) {
+      return { ok: false, code: 'reason', error: 'skip disposition requires a nonblank reason at most 2000 characters; feedback at most 2000 characters' }
+    }
+    const cleanReason = reason.trim()
+    const row = this.resolve(id, label)
+    if (!row) return { ok: false, code: 'deliverable', error: 'unknown or ambiguous delivery number in this team' }
+    const who = consumeScoreProof(proof, { team, id, disposition: 'skip', reason: cleanReason, feedback })
+    if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
+    const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
+    if (row.disposition === 'skip' && row.ownerScore === undefined && row.ownerReason === cleanReason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
+    const { ownerScore: _dropScore, ...base } = row
+    const updated: DeliverableRow = { ...base, disposition: 'skip', ownerReason: cleanReason, feedback, scoredAt: this.now(), scoredBy: who }
+    try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
+    catch { return { ok: false, code: 'storage', error: 'skip audit intent retained, but delivery ledger save failed; disposition unconfirmed' } }
     return { ok: true, deliverable: structuredClone(updated) }
   }
 }

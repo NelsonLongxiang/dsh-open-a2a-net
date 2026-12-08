@@ -4,21 +4,32 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DeliverableBook } from '../../src/superagent/host/deliverables.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
-import { OwnerDelegates } from '../../src/superagent/host/owner-delegate.ts'
+import { issueOwnerDelegate, OWNER_DELEGATE_HEADER, OwnerDelegates } from '../../src/superagent/host/owner-delegate.ts'
 import { registerSuperagentFaces, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 const ID = '12345678abcdefabcdefabcdefabcdef', AT = '2026-11-25T00:00:00Z'
-beforeEach(() => { const dir = mkdtempSync(join(tmpdir(), 'delivery-face-')); configureOwnerDelegates(new OwnerDelegates(join(dir, 'delegates.json'), join(dir, 'audit.jsonl'))) })
+let delegateStorePath = ''
+let delegateSeq = 0
+const issueDelegate = (name: string, scope?: readonly import('../../src/superagent/host/owner-delegate-scope.ts').OwnerAction[]) =>
+  issueOwnerDelegate(delegateStorePath, name, 7, {
+    read: p => existsSync(p) ? readFileSync(p, 'utf8') : undefined,
+    write: (p, text) => writeFileSync(p, text, 'utf8'),
+    random: () => { const n = ++delegateSeq; return { id: `dlg-${n}`, token: `tok-${n}-${name}` } },
+    now: () => new Date(),
+  }, scope)
+beforeEach(() => { const dir = mkdtempSync(join(tmpdir(), 'delivery-face-')); delegateStorePath = join(dir, 'delegates.json'); configureOwnerDelegates(new OwnerDelegates(delegateStorePath, join(dir, 'audit.jsonl'))) })
 afterEach(() => { configureOwnerDelegates(undefined) })
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'delivery-face-ledger-')), book = new DeliverableBook(join(dir, 'deliverables.json'))
   book.complete(book.prepare({ deliverableId: ID, ticketIds: [ID], team: 'primary', memberSession: 'member', seatId: 'seat', start: AT, at: AT, reportingTicket: ID, assignmentId: 'a', input: { result: 'file.txt', to: 'owner' }, reworkEvents: [] }))
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   const score = vi.fn((proof, id, value, reason, feedback) => book.score(proof, 'primary', id, value, reason ?? '', feedback ?? ''))
+  const skip = vi.fn((proof, id, reason, feedback) => book.skip(proof, 'primary', id, reason, feedback ?? ''))
   const ownerCheck = vi.fn((req: IncomingMessage) => req.headers.cookie === 'owner-test=1' ? { peer: { id: 'owner' } } : { rejection: 401 })
-  const team = { deliverables: book, deliverableRows: () => book.list(), scoreDeliverable: score }
+  const team = { deliverables: book, deliverableRows: () => book.list(), scoreDeliverable: score, skipDeliverable: skip }
   const deps = { ctx: { effect: (use: () => unknown) => use(), get: () => ({ browserPeer: { id: 'owner' }, admit: ownerCheck }) },
     config: { team: 'test' }, superagentHost: team, superagentTeams: { get: (id = '') => id === '' ? team : undefined },
     controlRoute: (use: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => {
@@ -34,7 +45,7 @@ function fixture() {
     routes.get(req.url!)!(req, { writeHead: (n: number) => { status = n }, end: (s: string) => { data = JSON.parse(s) } } as unknown as ServerResponse)
     return { status, data }
   }
-  return { routes, send, book, score, ownerCheck }
+  return { routes, send, book, score, skip, ownerCheck }
 }
 describe('delivery ledger face registration', () => {
   it('registers the route and allows GET through the control gate alone', () => {
@@ -57,5 +68,31 @@ describe('delivery ledger face registration', () => {
     expect(f.send('DELETE').status).toBe(405)
     expect(f.send('POST', { teamId: 'other', id: ID, score: 5 }, { cookie: 'owner-test=1' }).status).toBe(404)
     expect(f.score).not.toHaveBeenCalled()
+  })
+  it('supports disposition: skip (#1244) with mandatory reason and identical owner/deliverable.score auth gates', () => {
+    const f = fixture(), body = { id: ID, disposition: 'skip', reason: '中间过程单，不参与计分' }
+    // Unauthenticated & control-missing refuse
+    expect(f.send('POST', body)).toMatchObject({ status: 401, data: { ok: false } })
+    expect(f.send('POST', body, { cookie: 'owner-test=1', 'x-control-test': 'no' })).toMatchObject({ status: 403 })
+    // Validation errors: missing/blank reason, unknown disposition, or score+disposition together
+    expect(f.send('POST', { id: ID, disposition: 'skip' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score', error: expect.stringMatching(/nonblank reason/) } })
+    expect(f.send('POST', { id: ID, disposition: 'skip', reason: '   ' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score', error: expect.stringMatching(/nonblank reason/) } })
+    expect(f.send('POST', { id: ID, disposition: 'other', reason: 'why' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score' } })
+    expect(f.send('POST', { id: ID, score: 4, disposition: 'skip', reason: 'both' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score' } })
+    // Unscoped legacy delegate and non-score scoped delegate cannot skip
+    const legacy = issueDelegate('legacy-agent')
+    const wrongScope = issueDelegate('reader', ['team.read'])
+    expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: legacy.token })).toMatchObject({ status: 403, data: { ok: false, code: 'owner-delegate-scope' } })
+    expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: wrongScope.token })).toMatchObject({ status: 403, data: { ok: false, code: 'owner-delegate-scope' } })
+    expect(f.skip).not.toHaveBeenCalled()
+    // Explicit deliverable.score delegate succeeds and marks disposition: skip with ownerScore unset
+    const scorer = issueDelegate('grader', ['deliverable.score'])
+    expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: scorer.token })).toMatchObject({ status: 200, data: { ok: true, deliverable: { disposition: 'skip', ownerReason: '中间过程单，不参与计分', scoredBy: `delegate:${scorer.record.id}` } } })
+    expect(f.book.list()[0]!.ownerScore).toBeUndefined()
+    expect(f.book.list()[0]!.disposition).toBe('skip')
+    // Browser owner can subsequently score it 4, clearing disposition
+    expect(f.send('POST', { id: ID, score: 4, reason: '复核改为正式交付' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 200, data: { ok: true, deliverable: { ownerScore: 4, scoredBy: 'browser-owner' } } })
+    expect(f.book.list()[0]!.disposition).toBeUndefined()
+    expect(f.book.list()[0]!.ownerScore).toBe(4)
   })
 })
