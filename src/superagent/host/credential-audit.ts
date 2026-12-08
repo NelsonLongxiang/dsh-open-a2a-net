@@ -301,8 +301,10 @@ export interface CredentialVerdict {
   readonly card: CredentialKind[]
   /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241); over the cap, a digest of the text. */
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
-  /** The command or program was longer than {@link ANALYSIS_CAP}: not analyzed, every kind counted. */
+  /** The command or program was not analyzed, every kind counted: longer than {@link ANALYSIS_CAP}, or {@link nested}. */
   readonly overCap?: true
+  /** Not analyzed because its words are cut out of strings too many times over, not for its length. */
+  readonly nested?: true
 }
 
 /**
@@ -883,6 +885,34 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped
 
 /** How many times one segment's words are cut again out of a string. */
 const INLINE_CUTS_MAX = 3
+/** What stands for the program of a segment that was cut more times than that. No program is named so. */
+const UNWALKED = '\u0000unwalked'
+
+/** The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. */
+function envWords(text: string): string[] {
+  const spaced = text.replace(/\\_/g, ' ')
+  let quote = ''
+  for (let i = 0; i < spaced.length; i++) {
+    const ch = spaced[i]!
+    if (quote !== '') { if (ch === quote) quote = '' }
+    else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '#' && (i === 0 || /\s/.test(spaced[i - 1]!))) return words(spaced.slice(0, i))
+  }
+  return words(spaced)
+}
+
+/** Whether somewhere in a command words are cut out of strings more times than are walked. */
+function cutsTooDeep(command: string, depth = 0): boolean {
+  const text = withoutHeredocs(command)
+  if (depth < 3 && substitutions(text).some(inner => cutsTooDeep(inner, depth + 1))) return true
+  return segments(text).some(segment => {
+    const w = fromProgram(words(redirections(segment).command))
+    if (w[0] === UNWALKED) return true
+    if (depth >= 3 || !SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) return false
+    const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+    return at >= 0 && w[at + 1] !== undefined && cutsTooDeep(w[at + 1]!, depth + 1)
+  })
+}
 
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
 function fromProgram(given: readonly string[]): string[] {
@@ -897,10 +927,9 @@ function fromProgram(given: readonly string[]): string[] {
       if (next.inline !== undefined) {
         // A shell's command is judged as `sh -c` is, with that walk's own limit on depth.
         if (own.inline!.by === 'shell') return ['sh', '-c', next.inline]
-        const cut = [...words(next.inline.replace(/\\_/g, ' ')), ...list.slice(next.at)]
-        // Strings cut into words again and again: past the limit it is not walked, and every word left counts as read.
-        if (++cuts > INLINE_CUTS_MAX) return ['cat', ...cut]
-        list = [head, ...cut]
+        // Strings cut into words again and again: past the limit the command is not walked (see cutsTooDeep).
+        if (++cuts > INLINE_CUTS_MAX) return [UNWALKED]
+        list = [head, ...envWords(next.inline), ...list.slice(next.at)]
         at = 0
         continue
       }
@@ -1363,11 +1392,14 @@ function fileTargets(args: unknown): string[] {
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
-  if (text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)) {
+  const tooLong = text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)
+  // Only `env` cuts a string into words, so only a command that names it is looked at.
+  const nested = !tooLong && text !== undefined && SHELL_TOOLS.has(tool) && text.includes('env') && cutsTooDeep(text)
+  if (text !== undefined && (tooLong || nested)) {
     // Nothing is known of what it opens, so only the same text again, run in the same directory, may share its card.
     const directory = field(args, ['workdir', 'cwd', 'Cwd']) ?? ''
     const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
-    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true }
+    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
   }
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }
