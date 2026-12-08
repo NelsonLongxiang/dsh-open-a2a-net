@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { registerAdminFaces, type AdminFaceDeps } from '../../src/faces/admin.ts'
+import { adminRefusalNext, registerAdminFaces, type AdminFaceDeps } from '../../src/faces/admin.ts'
 import { CANVAS_NOTIFY_DEBOUNCE_MS } from '../../src/faces/canvas-notify.ts'
 import { CanvasStore } from '../../src/canvas-store.ts'
 import { PeerStore } from '../../src/peer-store.ts'
@@ -77,8 +77,8 @@ describe('set-label', () => {
   })
   it('refuses an address-shaped, overlong or control-character label, an unknown team and a missing label, keeping the old one', async () => {
     await post({ action: 'set-label', name: 'alpha', label: '好' })
-    for (const label of ['dsh/66abc2cf', 'x'.repeat(65), 'a\nb', 7, '   ', '', null, undefined]) expect((await post({ action: 'set-label', name: 'alpha', ...(label === undefined ? {} : { label }) })).json).toMatchObject({ ok: false, code: 'label' })
-    expect((await post({ action: 'set-label', name: 'ghost', label: 'x' })).json).toMatchObject({ ok: false, code: 'no-team' })
+    for (const label of ['dsh/66abc2cf', 'x'.repeat(65), 'a\nb', 7, '   ', '', null, undefined]) expect((await post({ action: 'set-label', name: 'alpha', ...(label === undefined ? {} : { label }) })).json).toMatchObject({ ok: false, code: 'label', next: adminRefusalNext('label') })
+    expect((await post({ action: 'set-label', name: 'ghost', label: 'x' })).json).toMatchObject({ ok: false, code: 'no-team', next: adminRefusalNext('no-team') })
     expect(store.labelOf('alpha')).toBe('好')
   })
   it('clear removes it; the team name, the team list and the members are untouched', async () => {
