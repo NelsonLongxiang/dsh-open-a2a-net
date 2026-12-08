@@ -154,7 +154,7 @@ export function sessionSource(events: readonly unknown[], others: SessionLookups
     const e = event as { type?: unknown; data?: { name?: unknown; callId?: unknown; source?: { kind?: unknown; nodeReminder?: unknown; localSender?: unknown; rpcId?: unknown; senderSessionId?: unknown; sessionId?: unknown; references?: unknown } } } | null
     // An A2A tool call in the log (native or a run_code sub-dispatch) is remote evidence: it survives into a
     // fork's inherited prefix, and backs up a mark that was lost.
-    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string' && A2A_READ_TOOLS.has(e.data.name)) {
+    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string' && (A2A_READ_TOOLS.has(e.data.name) || e.data.name === 'a2a')) {
       if (e.type === 'tool/call' && e.data.callId !== undefined && localCalls.has(e.data.callId)) continue
       return { local: false, via: `tool:${e.data.name}`, evidence: true }
     }

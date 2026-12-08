@@ -17,6 +17,7 @@
  */
 import type { ScopeHint } from '../scope-hints.ts'
 import type { WindowMeasureView } from '../window-measure.ts'
+import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -39,9 +40,10 @@ import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
-import { parseSeatNames, writeHomeA2a, type OwnerSettings } from '../owner-settings.ts'
+import { homeA2aWrittenSinceBoot, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
+import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import { rosterOp } from '../roster-op.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
@@ -101,6 +103,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #731: how this host keeps its a2a journals private (per-file 0600, or the Windows directory ACL result). */
   readonly a2aDirPrivacy?: import('../windows-private-dir.ts').DirPrivacy
   readonly reminderDiagnostics?: () => unknown
+  /** #967: confirmations waiting for the owner's click; absent when structured consent is off. */
+  readonly ownerConsentWaiting?: () => import('../superagent/host/consent-waiting.ts').ConsentWaitingReport | undefined
   readonly nudgeEscalations?:()=>import('../nudge-observability.ts').NudgeEscalations
   readonly enforceRefused?: { reason: string; blockers: readonly string[] }
   /** #114 S6: observe (lazily) and return the /state `authorization` block. */
@@ -140,6 +144,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
+  readonly originClaimSources?: () => OriginClaimReading
   readonly unboundInboundCount: number
   readonly boundMissInboundCount: number
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
@@ -396,6 +402,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           receiptCapacity:taskLedger.receiptCapacityState(),
           nudgeEscalations:d.nudgeEscalations?.()??{queued:0,unavailable:0,failed:0},
           reconciliationReminders: d.reminderDiagnostics?.(),
+          // #967: for an operator without the web page — which proposal waits for the owner's click, since when, and where.
+          ownerConsentWaiting: d.ownerConsentWaiting?.(),
           tasks: taskLedger.list()
             .filter(task => task.status === 'pending')
             .map(task => ({
@@ -546,6 +554,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           legacyInbound: d.legacyInboundCount,
           // #64 step 2: the same counts by UTC day across restarts, and the streak of whole days at zero.
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
+          // #64: who sends which form, and the hosts whose names keep them out of every count.
+          ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,
@@ -830,12 +840,41 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // announce is boot-time
   // publishing, so its change lands on the next host restart and the
   // reply says so. Same key gate as every write face.
+  const sendOwnerJson = (res: ServerResponse, status: number, body: unknown): void => {
+    const payload = JSON.stringify(body)
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+    res.end(payload)
+  }
+  const currentNetworkState = (): { peers: string[]; originClaimByPeer: Record<string, unknown> } => {
+    const at = { ...(config as unknown as Record<string, unknown>), ...homeA2aWrittenSinceBoot(home) }
+    const peers = Array.isArray(at.peers) ? at.peers.filter((x): x is string => typeof x === 'string') : []
+    const rawByPeer = at.originClaimByPeer
+    const originClaimByPeer = rawByPeer !== null && typeof rawByPeer === 'object' && !Array.isArray(rawByPeer)
+      ? rawByPeer as Record<string, unknown>
+      : {}
+    return { peers, originClaimByPeer }
+  }
+  const proveOwnerSettings = (req: IncomingMessage, res: ServerResponse): DeferredOwnerProof | undefined => {
+    let connection: unknown
+    try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+    const proof = browserOwnerProof(connection, req, { deferAudit: true })
+    if (!proof.ok) { sendOwnerJson(res, proof.status, proof); return undefined }
+    return proof
+  }
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/owner-settings',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
       if (req.method === 'GET') {
-        const payload = JSON.stringify({
+        if (req.headers[OWNER_DELEGATE_HEADER] !== undefined) {
+          const proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+          if (!proof.commit({ action: 'network.peers.read', target: 'network.peers' })) {
+            sendOwnerJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
+            return
+          }
+        }
+        sendOwnerJson(res, 200, {
           ok: true,
           seatNames: { ...d.ownerSeatNames },
           teamJoinAllowlist: [...d.ownerAllowlist],
@@ -844,20 +883,31 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           teamScopeInfo: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
+          network: { peers: currentNetworkState().peers },
         })
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-        res.end(payload)
+        return
+      }
+      if (req.method !== 'POST') {
+        sendOwnerJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' })
         return
       }
       readJsonBody(req, res, (rawBody) => {
         const body = rawBody as Record<string, unknown>
+        const touchesNetwork = Object.hasOwn(body, 'network')
+        const hasDelegate = req.headers[OWNER_DELEGATE_HEADER] !== undefined
+        let proof: DeferredOwnerProof | undefined
+        if (touchesNetwork || hasDelegate) {
+          proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+        }
         const changes: OwnerSettings = {}
+        let peerOp: OwnerNetworkPeersOp | undefined
         if (Object.hasOwn(body, 'seatName') || Object.hasOwn(body, 'seatNames')) {
           const names = body.seatNames
           const parsedNames = parseSeatNames(names)
           if (Object.hasOwn(body, 'seatName') || parsedNames === undefined) {
-            const payload = JSON.stringify({ ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
-            res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(payload); return
+            sendOwnerJson(res, 400, { ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
+            return
           }
           changes.seatNames = parsedNames
         }
@@ -869,19 +919,36 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
         else if (typeof body.teamScopeInfo === 'boolean') changes.teamScope = body.teamScopeInfo
         if (typeof body.announce === 'boolean') changes.announce = body.announce
+        if (touchesNetwork) {
+          const netState = currentNetworkState()
+          const parsed = parseOwnerNetworkPeersOp(body.network, netState.peers, netState.originClaimByPeer)
+          if (!parsed.ok) {
+            sendOwnerJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.error })
+            return
+          }
+          peerOp = parsed.op
+          changes.network = { peers: peerOp.nextPeers }
+        }
         if (Object.keys(changes).length === 0) {
-          const payload = JSON.stringify({ ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool)' })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool), network.peers ({ add | remove })' })
           return
         }
         try {
-          // #812/#808: one shared home-layer write (src/owner-settings.ts writeHomeA2a), tested with a real file.
+          // #812/#808/#951 S4: one shared home-layer write (src/owner-settings.ts writeHomeA2a), audited before disk write when owner proof applies.
           const written = writeHomeA2a(home, changes, config as unknown as Record<string, unknown>, ConfigSchema({} as never) as unknown as Record<string, unknown>,
-            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } })
+            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } },
+            proof === undefined
+              ? undefined
+              : {
+                  beforeWrite: () => proof.commit(
+                    peerOp !== undefined
+                      ? { action: peerOp.action, target: peerOp.url, keys: Object.keys(changes) }
+                      : { action: 'owner-settings.write', keys: Object.keys(changes) },
+                  ),
+                })
           if (!written.ok) {
-            const payload = JSON.stringify({ ok: false, error: written.error })
-            res.writeHead(409, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload); return
+            sendOwnerJson(res, written.code === 'audit' ? 503 : 409, { ok: false, code: written.code, error: written.error })
+            return
           }
           const { restartNeeded } = written
           // Hot-apply the call-time owner keys.
@@ -890,14 +957,15 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           if (changes.teamScope !== undefined) { d.ownerTeamScopeInfo = changes.teamScope; d.ownerTeamScopeRouting = changes.teamScope }
           if (changes.announce !== undefined && changes.announce !== (config.announce === true)) d.ownerAnnounceRestartPending = true
           if (changes.announce !== undefined && changes.announce === (config.announce === true)) d.ownerAnnounceRestartPending = false
-          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending for announce' : ''})`)
-          const payload = JSON.stringify({ ok: true, restartNeeded, keys: Object.keys(changes) })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending' : ''})`)
+          sendOwnerJson(res, 200, {
+            ok: true,
+            restartNeeded,
+            keys: Object.keys(changes),
+            ...(peerOp !== undefined ? { network: { peers: peerOp.nextPeers } } : {}),
+          })
         } catch (error) {
-          const payload = JSON.stringify({ ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
         }
       })
     }),

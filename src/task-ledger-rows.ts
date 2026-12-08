@@ -456,11 +456,15 @@ export interface ReceiptResolvedInfo {
   readonly acknowledged?: true
 }
 
+/** #1210: who voided an orphan delivery: the logged-in browser owner, or an owner delegate token, named by the id its audit lines carry. */
+export type VoidActor={by:'owner-browser'}|{by:'owner-delegate';delegateId:string}
+/** One owner void, as kept for audit. Rows written before #1210 read `owner-browser` whichever way was taken. */
+export type DeliveryVoid={taskId:string;sessionId:string;at:number;reason:string}&VoidActor
 /** The persisted ledger document: the owed book plus its settled archive. */
 export interface TaskLedgerSnapshot {
   readonly dispatchReservations?:readonly {taskId:string;fingerprint:string;createdAt:number}[]
   /** #eb6d20df: orphan task deliveries the owner voided from the browser (audit, newest last, bounded). */
-  readonly deliveryVoids?:readonly {taskId:string;sessionId:string;at:number;reason:string;by:'owner-browser'}[]
+  readonly deliveryVoids?:readonly DeliveryVoid[]
   readonly receiptOutboxRestoreError?: true
   readonly receiptOutbox?: readonly import('./receipt-outbox.ts').ReceiptOutboxRecord[]
   readonly taskDeliveryRestoreError?: true

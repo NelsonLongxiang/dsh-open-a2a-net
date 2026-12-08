@@ -44,7 +44,7 @@ describe('#983 scoped ticket artifact source', () => {
     const parentAlias = join(f.root, 'parent-alias'); symlinkSync(parent, parentAlias, 'dir')
     const workspace = container ? join(parentAlias, 'workspace') : join(parentAlias, 'workspace', 'project')
     const localPath = join(...(container ? ['project'] : []), 'tmp', f.context.ticketId, 'a.txt')
-    const input = pathKind === 'relative' ? localPath : pathKind === 'workspace-absolute' ? join(workspace, localPath) : a
+    const input = pathKind === 'relative' ? localPath : pathKind === 'workspace-absolute' ? join(workspace, localPath) : realpathSync(a)
     const source = readTicketFileSources(workspace, f.context.ticketId, [input], 'owner/project')[0]!
     expect(source).toMatchObject({ project: realpathSync(project), name: 'a.txt', size: 3 })
     expect(new TextDecoder().decode(source.bytes)).toBe('one')
@@ -70,7 +70,7 @@ describe('#983 scoped ticket artifact source', () => {
   it('recognizes the declared ticket worktree below a container workspace without reading another task', () => {
     const f = fixture(), worktree = join(f.project, '.worktrees', f.context.ticketId), dir = join(worktree, 'tmp', f.context.ticketId)
     mkdirSync(dir, { recursive: true }); writeFileSync(join(worktree, 'package.json'), '{}'); writeFileSync(join(dir, 'artifact.txt'), 'owned')
-    expect(readTicketFileSources(f.root, f.context.ticketId, [join(dir, 'artifact.txt')], 'owner/project')[0]?.project).toBe(f.project)
+    expect(readTicketFileSources(f.root, f.context.ticketId, [join(dir, 'artifact.txt')], 'owner/project')[0]?.project).toBe(realpathSync(f.project))
     expect(() => readTicketFileSources(f.root, f.context.ticketId, [join(dir, 'artifact.txt')], 'owner/other')).toThrow('source-project-mismatch')
   })
 })
