@@ -74,7 +74,7 @@ describe('#eb6d20df: the owner voids genuine orphans, audited', () => {
   it('voids only what is an orphan now; the rest is refused and left as it is; the audit survives a restart', () => {
     const { ledger, f, now } = orphans()
     expect(ledger.receiptCapacityState(0).retained).toBe(3)
-    const out = ledger.voidOrphanDeliveries(['orphan-a', 'orphan-b', 'live', 'nope'], '13080 cleanup after review')
+    const out = ledger.voidOrphanDeliveries(['orphan-a', 'orphan-b', 'live', 'nope'], '13080 cleanup after review', { by: 'owner-browser' })
     expect(out.voided).toEqual(['orphan-a', 'orphan-b'])
     expect(out.refused.map(r => r.taskId)).toEqual(['live', 'nope'])
     expect(ledger.deliveryFor('orphan-a')).toMatchObject({ state: 'failed' })
@@ -82,7 +82,7 @@ describe('#eb6d20df: the owner voids genuine orphans, audited', () => {
     expect(ledger.receiptCapacityState(0)).toMatchObject({ retained: 1, voids: [{ taskId: 'orphan-a', sessionId: SESSION, at: now, reason: '13080 cleanup after review', by: 'owner-browser' }, { taskId: 'orphan-b' }] })
     const restored = new TaskLedger(f, { now: () => now })
     expect(restored.receiptCapacityState(0)).toMatchObject({ retained: 1, voids: [{ taskId: 'orphan-a' }, { taskId: 'orphan-b' }] })
-    expect(restored.voidOrphanDeliveries(['orphan-a'], 'again').refused[0]?.taskId).toBe('orphan-a')
+    expect(restored.voidOrphanDeliveries(['orphan-a'], 'again', { by: 'owner-browser' }).refused[0]?.taskId).toBe('orphan-a')
   })
 
   function route(connection: unknown, ledger: TaskLedger) {

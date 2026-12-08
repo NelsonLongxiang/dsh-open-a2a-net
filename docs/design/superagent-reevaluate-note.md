@@ -34,13 +34,17 @@ person's replay") and `Engine.note(ticketId, text)` ("a fact the main Session gi
   `note` input, delivered to its member as "note from the router: …". It informs and grants nothing (upstream marks a note an
   automatic input: it cannot end, stop or widen the ticket). An ended or unknown ticket is refused. It joins `ROUTER_TOOLS`;
   the router preset's persona and the candidate card mention it.
-  **#1049: a note has an author.** The host stamps `author` (`owner`, `observer`, `router` or `host`) on every note it writes,
+  **#1049: a note has an author.** The host stamps `author` (`owner`, `delegate`, `observer`, `router` or `host`) on every note it writes,
   from who actually called (never from the text), in the same unit of work as the engine's note, so a member never reads it
   unstamped. The member reads it by author: the owner's note as "note from the owner (the owner's own words…)", the
   observer's decision as "decision taken by the observer as the owner's proxy (not the owner's own words…)", the observer's
   plain note and the host's records as context from that source, and only the router's note keeps "a fact for this ticket; it
   grants nothing". The label changes nothing else: every note stays a non-authorizing, non-human input that cannot end, stop or
-  widen the ticket. A note written before the field has no author and reads as the router's, as it always did; the host's
+  widen the ticket. **#1248:** a note left through the owner channel is `owner` only when the browser owner's login sent it.
+  One proven with an owner delegate is `delegate`, prefixed `[代理留言·<delegate name>]` and read as not the owner's own words.
+  Only the attribution changes, not the effect: the delegate's note is never a message input and never marked `human`, and the
+  router reads `author` on the input. On a blocked or failed ticket it still releases the wait: the engine lifts a wait only for
+  a person's message, so the host records a `progress` report that says the delegate released it and what had been reported. A note written before the field has no author and reads as the router's, as it always did; the host's
   structural markers (`observerDecision`, `hostAutoDecision`) still win over any stamp, and a note's first author is kept.
 - **D5 Not exposed:** `dismiss` (a2a lists no `unavailable` decision as a standing problem, so there is nothing to dismiss)
   and `unsubscribe` (rare with a2a's Sources). They stay engine-only until a surface needs them.

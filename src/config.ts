@@ -70,6 +70,8 @@ export interface Config {
    * Off by default (`false`) so existing timestamp-gate deployments keep their current behavior.
    */
   readonly superagentStructuredConsent?: boolean
+  /** #909 S4w: register the single `a2a` entry (help + domain/action) next to the legacy tools; default off. */
+  readonly superagentProgressiveDisclosure?: boolean
   /** Human-facing name published on the agent card. */
   readonly agentName: string
   /**
@@ -314,6 +316,7 @@ export const Config: s<Config> = s.object({
   superagentTeamRoleInPrompt: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
+  superagentProgressiveDisclosure: s.boolean().default(false),
   agentName: s.string().default('DeepSeek Harness A2A node'),
   peers: s.array(s.string()).default([]),
   delegates: s.array(s.object({ name: s.string(), url: s.string(), publicKey: s.string().default('') })).default([]),

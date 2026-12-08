@@ -56,7 +56,7 @@ import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TR
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
-import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
+import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -329,6 +329,8 @@ export class SuperagentHost {
   private pushTimer: (() => void) | undefined
   /** Outbox messages being sent right now, so a pass never sends one twice at once. */
   private readonly sending = new Set<string>()
+  /** #1252: workbench replies a session or serving host already took: only recording `sent` may be retried, never the hand-over. */
+  private readonly handedOver = new Set<string>()
   private started = false
   /** Refusals at the team's edge by rule, and the latest ones (noteRefusal). */
   private readonly refusalCounts = new Map<string, number>()
@@ -1086,7 +1088,8 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    // #1252: the team host sends a reply again until it hears an answer.
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
     if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
       this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
@@ -2696,6 +2699,7 @@ export class SuperagentHost {
       decidedProjection = {
         at: card.decided.at,
         by: decidedBy,
+        ...(card.decided.delegate !== undefined ? { delegate: card.decided.delegate } : {}),
         ...(optionIndex !== undefined ? { optionIndex } : {}),
         ...(chosenOption !== undefined ? { option: chosenOption } : {}),
         text: firstLine,
@@ -2747,7 +2751,7 @@ export class SuperagentHost {
    * #1049: write a ticket note through the engine and stamp its author in the same unit of work. Delivery to the member runs
    * in a microtask after this returns, so the member never reads the note unstamped. The author is the caller's role, set by
    * the host at the write site; nothing in the note's text can choose it.
-   * @param author - owner, observer, router or host.
+   * @param author - owner, delegate (#1248), observer, router or host.
    * @throws what the engine throws: an unknown or ended ticket.
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
@@ -2774,6 +2778,10 @@ export class SuperagentHost {
         }
         return updated
       }
+      // #1248: a delegate's note has the effect the owner delegated but is not a person's message. The engine lifts a wait only
+      // for a person's message, so the host records that the delegate released it, keeping what the holder had reported.
+      const parked = author === 'delegate' && current !== undefined && !current.ended && waitsForPerson(current) ? current.assignments.at(-1)?.report : undefined
+      if (parked !== undefined) this.engine.report(ticketId, { state: 'progress', summary: clip(`[宿主记录] 属主代理放行停等；此前报告 ${parked.state}：${parked.summary}`, 2_000) })
       const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
       if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
@@ -4038,6 +4046,18 @@ export class SuperagentHost {
   }
 
   /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
+  }
+
+  /**
    * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
    * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
    * left alone. Returns how many cards were taken back.
@@ -4214,7 +4234,9 @@ export class SuperagentHost {
         return { ok: false, code: 'storage', retryable: true, error: 'decision book unavailable' }
       }
       try {
+        const signer = proxyOfTrigger(committed.trigger)
         this.decisions.decide(knownCard.id, {
+          ...(signer !== undefined ? { by: 'delegate' as const, delegate: signer } : {}),
           at: committed.at,
           text: committed.trigger.text,
           ...(committed.option !== undefined ? { option: committed.option } : {}),
@@ -4265,12 +4287,12 @@ export class SuperagentHost {
    * @param note - the owner's words, added to the decision or standing as it.
    * @returns what was filed, or why not.
    */
-  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
-    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner, expectedQuestionVersion)
+  decide(id: string, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
+    return this.decideCard(id, this.decisionCards().find(row => row.id === id), how, option, note, files, peerOwner, expectedQuestionVersion, proxy)
   }
 
   /** Shared owner-choice validation; an explicit ticket answer can name its still-open, observer-held card. */
-  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string): Record<string, unknown> {
+  private decideCard(id: string, card: (StoredCard & { readonly title?: string }) | undefined, how: unknown, option?: unknown, note?: unknown, files?: unknown, peerOwner = false, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
     if (card === undefined && peerOwner && how === 'choose') {
       const known = this.decisions.get(id), target = known?.observerBinding?.target
       if (known?.source === 'peer-channel' && target?.kind === 'peer-channel' && known.decided?.option === 0 && known.decided.by === undefined &&
@@ -4439,13 +4461,16 @@ export class SuperagentHost {
     const choice = optionAt >= 0 ? { option: optionAt } : {}
     const at = this.now()
     const { title: _title, ...stored } = card
+    // #1248: an owner delegate's decision has the owner's effect and is recorded as the delegate's.
+    const signer = proxy === undefined ? undefined : proxyName(proxy)
+    const decider = signer === undefined ? {} : { by: 'delegate' as const, delegate: signer }
     if (card.source === 'peer-channel') {
       if (!peerOwner) return reject({ ok: false, code: 'not-owner' })
       const target = card.observerBinding?.target
       if (target?.kind !== 'peer-channel' || optionAt === 0 && !this.observerTargetAvailable(card)) return reject({ ok: false, code: 'not-granted' })
       if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice' })
       try {
-        this.decisions.decide(card.id, { at, text: answer, ...choice }, stored)
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored)
         return { ok: true, granted: optionAt === 0 && this.issuePeerGrant(target, card, 'owner', at) }
       } catch { return { ok: false, code: 'storage' } }
     }
@@ -4457,19 +4482,19 @@ export class SuperagentHost {
       const cards = this.d.blueprintCards
       if (cards === undefined) return reject({ ok: false, code: 'unavailable', error: 'this host cannot run blueprint cards' })
       if (chosen === BLUEPRINT_DECLINE) {
-        try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { return { ok: false, code: 'storage' } }
+        try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { return { ok: false, code: 'storage' } }
         cards.declined(card.by, card.id)
         return { ok: true, approved: false }
       }
       const claimed = cards.claim(card.by, card.id)
       if (!claimed.ok) return reject({ ok: false, code: claimed.code, error: claimed.error })
-      try { this.decisions.decide(card.id, { at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
+      try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
       void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
       return { ok: true, approved: true, claimed: true }
     }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       this.healthReminders.decided(card.id, chosen, Date.parse(at))
@@ -4480,7 +4505,7 @@ export class SuperagentHost {
     }
     // Staffing changes (S1a): the team's confirmation of a change; the host's executor carries it out once all agree.
     if (card.source === 'staffing') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       this.d.staffingDecided?.(card.by, this, chosen === STAFFING_CONFIRM)
@@ -4489,7 +4514,7 @@ export class SuperagentHost {
     // Design M12: the owner takes, or not, one request from a sender the bot list does not hold.
     if (card.source === 'sender') {
       if (chosen === '') return reject({ ok: false, code: 'choice', error: 'choose whether to take this request' })
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       if (chosen === SENDER_DECLINE) { this.pass(); return { ok: true, taken: false } }
@@ -4503,7 +4528,7 @@ export class SuperagentHost {
     }
     // Design tool-requests T4: a tool request is applied to the team's grants, not ticketed.
     if (card.source === 'tool') {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       if (chosen.startsWith('批准')) this.grantTool(card.by)
@@ -4513,7 +4538,7 @@ export class SuperagentHost {
     if (card.source === 'outbound') {
       // Refuse before consuming the decision: re-enabling the Source can then approve this same card.
       if (chosen === OUTBOUND_APPROVE && (!this.settingsValue.sources.a2a || this.settingsValue.paused)) return reject({ ok: false, code: 'a2a-off', error: '团队来源已停用或暂停；原卡仍待批准，没有发出。' })
-      this.decisions.decide(card.id, { at, text: answer, ...choice, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
@@ -4544,6 +4569,7 @@ export class SuperagentHost {
           },
         },
         deferPass: true,
+        ...(proxy !== undefined ? { proxy } : {}),
       })
       if (!out.ok) return reject(out)
       // Ticket answer is now durably committed: promote pending attachments to canvas (never roll back on later errors).
@@ -4552,7 +4578,7 @@ export class SuperagentHost {
         return { ok: false, code: 'storage', retryable: true, error: `answer committed on ticket but attachment grant could not be persisted; retry to complete: ${granted.error}` }
       }
       try {
-        this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, triggerId: out.triggerId, ...withFiles }, stored)
       } catch {
         // Answer + canvas grants are already committed: keep attachments readable and let retry finalize the decision book.
         if (out.answered) this.questionTick()
@@ -4563,12 +4589,12 @@ export class SuperagentHost {
       this.pass()
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
     }
-    const filed = this.request(requestText)
+    const filed = this.request(requestText, undefined, undefined, signer === undefined ? undefined : { ownerProxy: { name: signer } })
     if (!filed.ok) return reject({ ok: false, code: 'refused', error: filed.error })
     const granted = grantAfterCommit()
     if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `request filed but attachment grant could not be persisted: ${granted.error}` }
     try {
-      this.decisions.decide(card.id, { at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
+      this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, triggerId: filed.triggerId, ...withFiles }, stored)
     } catch {
       return { ok: false, code: 'storage', retryable: true, error: 'request filed but decision book could not be saved; retry to complete' }
     }
@@ -4577,7 +4603,7 @@ export class SuperagentHost {
       this.notifyCardHolders(
         card,
         `card-notice:decided:${card.id}:${choice.option !== undefined ? String(choice.option) : 'text'}:${at}`,
-        `[决策卡停手注] 卡 ${card.id} 已由属主决为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${card.id} 执行，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
+        `[决策卡停手注] 卡 ${card.id} 已由${signer === undefined ? '属主决' : `${proxySignature(signer)}，决`}为「${chosenLabel}」，请按最新裁定核对当前工单，若与原预期不符或已决为不做请停止按 ${card.id} 执行，并用 a2a_ticket_read kind=card card_id=${card.id} 确认。`,
         at,
       )
     }
@@ -4718,8 +4744,8 @@ export class SuperagentHost {
       const hostAck = known.autoAck !== undefined && known.decided.at === known.autoAck.at && known.decided.text === AUTO_ACK_TEXT
       const by = known.decided.by ?? (hostAck ? 'host' : 'owner')
       const first = known.decided.text.split('\n')[0] ?? ''
-      now = { decided: { at: known.decided.at, by, text: first } }
-      where = `it was decided at ${known.decided.at}${by === 'owner' ? '' : ` by the ${by}`}: ${first}`
+      now = { decided: { at: known.decided.at, by, ...(known.decided.delegate !== undefined ? { delegate: known.decided.delegate } : {}), text: first } }
+      where = `it was decided at ${known.decided.at}${by === 'owner' ? '' : known.decided.delegate !== undefined ? ` by the owner's delegate ${known.decided.delegate}` : ` by the ${by}`}: ${first}`
     } else if (known?.ownerDecisionAttempt !== undefined) {
       where = 'the Owner decision is in progress or needs reconciliation'
     } else if (ticketId !== undefined) {
@@ -5214,6 +5240,10 @@ export class SuperagentHost {
     try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
     return this.deliverables.score(proof, this.d.decisionTeamId || 'primary', id, score, reason ?? '', feedback ?? '', this.deliveryLabel())
   }
+  skipDeliverable(proof: unknown, id: string, reason: unknown, feedback: unknown = ''): Record<string, unknown> {
+    try { this.recoverDeliveries() } catch { return { ok: false, code: 'storage', error: 'integration delivery is unconfirmed' } }
+    return this.deliverables.skip(proof, this.d.decisionTeamId || 'primary', id, reason, feedback ?? '', this.deliveryLabel())
+  }
   private deliveryRoot(id: string): string {
     const path = new Set<string>()
     for (let depth = 0; depth < 16; depth++) {
@@ -5341,6 +5371,7 @@ export class SuperagentHost {
    * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
    */
   private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    if (this.handedOver.has(row.message.id)) { this.recordReplySent(row.message.id); return }
     const proposer = this.workbenchProposerOf(row.message)
     if (proposer === undefined) {
       this.store.atomic(() => {
@@ -5371,31 +5402,40 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.store.atomic(() => {
-            const now = this.store.messages.get(row.message.id)
-            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-          })
+          this.handedOver.add(row.message.id)
+          this.recordReplySent(row.message.id)
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
       }, () => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
-      }).catch(() => {
-        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
     }
     if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
     this.sending.add(row.message.id)
     try {
-      if (this.d.deliverToSession(proposer.target, text) !== true) return
-      this.store.atomic(() => {
-        const now = this.store.messages.get(row.message.id)
-        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-      })
+      // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
+      const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
+      if (!(typeof out === 'boolean' ? out : out.ok)) return
+      this.handedOver.add(row.message.id)
+      this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
     } finally { this.sending.delete(row.message.id) }
+  }
+
+  /** #1252: record a handed-over reply as sent; a failed write is retried on a later pass without handing it over again. */
+  private recordReplySent(id: string): void {
+    try {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      this.handedOver.delete(id)
+    } catch {
+      this.d.logger.warn('superagent: workbench reply %s was delivered but its status could not be persisted', id)
+    }
   }
 
   /**
@@ -5591,7 +5631,8 @@ export class SuperagentHost {
       if (ticket.ended !== undefined || ticket.attention === undefined) return false
       const card = this.decisions.get(ticketCardId(ticket.id, ticket.attention.question))
       const decision = card?.decided, target = card?.observerBinding?.target
-      if (decision?.triggerId === undefined || decision.by !== undefined) return false
+      // A delegate's answer (#1248) is a person-level answer like the owner's; the host's and the observer's are not.
+      if (decision?.triggerId === undefined || (decision.by !== undefined && decision.by !== 'delegate')) return false
       if (this.store.triggers.get(decision.triggerId)?.human !== true) return false
       if (!ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === decision.triggerId)) return false
       if (target?.kind === 'ticket-answer') return target.ticketId === ticket.id && target.questionVersion === ticket.attention.id
@@ -6081,8 +6122,9 @@ export class SuperagentHost {
    * answers it by the option's text, id (o2) or number (2) with the text as its words, exactly as deciding the card does; a
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
+   * @param proxy - #1248: the owner delegate the request was proven with; absent when the browser owner sent it.
    */
-  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
     const body = text.trim()
     const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
@@ -6109,13 +6151,15 @@ export class SuperagentHost {
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
       const known = new Set(ticket.inputs.map(input => input.id))
-      try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      const author = proxy === undefined ? 'owner' : 'delegate'
+      const prefix = proxy === undefined ? '[属主留言]' : proxyNotePrefix(proxy)
+      try { this.noteAs(ticketId, `${prefix} ${body}`, author) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
       // #929 gap 2: say where the note stands now, from the fields the host already keeps (nothing new is stored). Delivery runs
       // right after this returns, so it usually reads `queued` here; `user request status <triggerId>` reads it again later.
       const after = this.store.tickets.get(ticketId)
       const written = after?.inputs.findLast(input => !known.has(input.id) && (input.kind === 'note' || input.kind === 'trigger'))
-      return { ok: true, noted: true, ticketId, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
+      return { ok: true, noted: true, ticketId, author, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
     }
     const cardId = ticketCardId(ticket.id, ticket.attention.question)
     if (hasFiles && (typeof expectedQuestionVersion !== 'string' || expectedQuestionVersion.trim() === '')) {
@@ -6137,7 +6181,7 @@ export class SuperagentHost {
         this.discardPendingFiles(cardId, files, expectedQuestionVersion ?? ticket.attention.id)
         return { ok: false, code: 'no-card', error: "that ticket's question is not a card with options; answer it with text alone" }
       }
-      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files, false, expectedQuestionVersion), card: open.id }
+      return { ...this.decideCard(open.id, open, 'choose', option, body === '' ? undefined : body, files, false, expectedQuestionVersion, proxy), card: open.id }
     }
     // #888 D3 / #1013: a question with an option that needs input is answered with --option (while observer-held it is not
     // in `user decisions`, so point directly to `user answer <ticket> --option`).
@@ -6152,9 +6196,9 @@ export class SuperagentHost {
           : `这个问题有需要填写的选项：用 user decide ${open.id} --option <选项文字|o2|2> [--note <说明>] [--file <路径>]（或 user answer … --option）作答，也可到决策页作答`,
       }
     }
-    if (open !== undefined) return this.decideCard(open.id, open, 'choose', undefined, body, files, false, expectedQuestionVersion)
+    if (open !== undefined) return this.decideCard(open.id, open, 'choose', undefined, body, files, false, expectedQuestionVersion, proxy)
     // Open plain question without a structured card: never silently drop attachments — verify read-only, commit answer, then grant.
-    if (!hasFiles) return this.attachAnswer(ticketId, body, ticket.attention.id)
+    if (!hasFiles) return this.attachAnswer(ticketId, body, ticket.attention.id, proxy !== undefined ? { proxy } : undefined)
     const parsed = decisionFiles(files)
     if (!parsed.ok) return parsed
     if (this.d.verifyDecisionFiles !== undefined) {
@@ -6177,6 +6221,7 @@ export class SuperagentHost {
     const out = this.attachAnswer(ticketId, fullBody, ticket.attention.id, {
       meta: { decisionAnswer: { cardId, questionVersion: ticket.attention.id, at, files: parsed.files, canvas: committedCanvas, teamId: committedTeamId } },
       deferPass: true,
+      ...(proxy !== undefined ? { proxy } : {}),
     })
     if (!out.ok) {
       this.discardPendingFiles(cardId, files, ticket.attention.id)
@@ -6206,8 +6251,10 @@ export class SuperagentHost {
    * The owner's words as a message on a new workbench Thread, attached to the ticket in one step so the router never gets it
    * as a candidate. #929: deciding the ticket's question card calls this, not `answer`, which refuses an unfilled card.
    */
-  private attachAnswer(ticketId: string, body: string, questionVersion?: string, opts?: { readonly meta?: Record<string, unknown>; readonly deferPass?: boolean }): { ok: true; triggerId: string; thread: string; answered: boolean } | { ok: false; code: string; error: string } {
-    const trigger = this.workbenchTrigger(body, undefined, undefined, opts?.meta)
+  private attachAnswer(ticketId: string, body: string, questionVersion?: string, opts?: { readonly meta?: Record<string, unknown>; readonly deferPass?: boolean; readonly proxy?: OwnerProxy }): { ok: true; triggerId: string; thread: string; answered: boolean } | { ok: false; code: string; error: string } {
+    // #1248: `human` stays what gives an answer its effect; the host's mark says a delegate gave it.
+    const meta = opts?.proxy === undefined ? opts?.meta : { ...opts.meta, ownerProxy: { name: proxyName(opts.proxy) } }
+    const trigger = this.workbenchTrigger(body, undefined, undefined, meta)
     let answered = false
     try {
       this.store.atomic(() => {
@@ -6225,11 +6272,11 @@ export class SuperagentHost {
   }
 
   /** The workbench Source: the owner's message, as one Trigger on a new Thread or on the Thread it continues. */
-  request(text: string, thread?: string, via?: WorkbenchVia): { ok: true; result: ReceiveResult; triggerId: string; thread: string } | { ok: false; error: string } {
+  request(text: string, thread?: string, via?: WorkbenchVia, meta?: Record<string, unknown>): { ok: true; result: ReceiveResult; triggerId: string; thread: string } | { ok: false; error: string } {
     const body = text.trim()
     const error = workbenchRequestError(body, thread)
     if (error !== undefined) return { ok: false, error }
-    const trigger = this.workbenchTrigger(body, thread, via)
+    const trigger = this.workbenchTrigger(body, thread, via, meta)
     try {
       const result = this.engine.receive(trigger)
       this.pass()
@@ -6252,6 +6299,23 @@ export class SuperagentHost {
     if (record !== undefined) return { state: 'delivered', deliveredAt: record.deliveredAt }
     if (input.kind === 'trigger' && input.deliveredTo !== undefined) return { state: 'delivered', ...(input.deliveredAt !== undefined ? { deliveredAt: input.deliveredAt } : {}) }
     return { state: 'unknown' }
+  }
+
+  /**
+   * #929 gap 2 leftover: where one input of a ticket stands, by ticket and input id. A plain note has no trigger id, so
+   * `requestStatus` cannot name it; the id `answer` returned (`note.inputId`) does. Reads what `inputDelivery` reads; stores nothing.
+   * @param ticketId - the ticket the note or trigger was left on.
+   * @param inputId - `note.inputId` from `answer`, or the id of a trigger input on that ticket.
+   * @returns the input's standing, or a refusal naming what is missing (`ticket`, `input`, `unknown`).
+   */
+  inputStatus(ticketId: string, inputId: string): Record<string, unknown> {
+    if (typeof ticketId !== 'string' || ticketId.trim() === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    if (typeof inputId !== 'string' || inputId.trim() === '') return { ok: false, code: 'input', error: 'input_id is required (the note.inputId an answer returned)' }
+    const ticket = this.store.tickets.get(ticketId)
+    const input = ticket?.inputs.find(candidate => candidate.id === inputId)
+    if (ticket === undefined || input === undefined) return { ok: false, code: 'unknown', error: 'no input with that id on that ticket' }
+    if (input.kind !== 'note' && input.kind !== 'trigger') return { ok: false, code: 'input', error: 'only a note or a trigger input has a delivery to read' }
+    return { ok: true, ticketId, inputId, delivery: this.inputDelivery(ticket, input) }
   }
 
   /**
@@ -6526,6 +6590,8 @@ export class SuperagentHost {
     // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
     // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
@@ -6637,6 +6703,12 @@ export class SuperagentHost {
   /** A ticket as the router reads it. */
   ticket(id: string): (Ticket & { stage: unknown }) | undefined {
     const ticket = this.store.tickets.get(id)
-    return ticket === undefined ? undefined : { ...ticket, stage: ticket.ended ? null : ticketStage(ticket) }
+    if (ticket === undefined) return undefined
+    // #1248: a reader of the ticket sees which messages a delegate sent, however they were attached to it.
+    const inputs = ticket.inputs.map(input => {
+      const delegate = input.kind === 'trigger' ? proxyOfTrigger(this.store.triggers.get(input.triggerId)) : undefined
+      return delegate === undefined ? input : { ...input, author: 'delegate' as const, delegate }
+    })
+    return { ...ticket, inputs, stage: ticket.ended ? null : ticketStage(ticket) }
   }
 }

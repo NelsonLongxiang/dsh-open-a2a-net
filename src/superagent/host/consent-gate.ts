@@ -8,6 +8,7 @@
  *   Model calls, RPC prompts, owner delegates, `a2a-owner-proxy`, and plain chat text (e.g. "不要做" / "先等等")
  *   can never confirm.
  * - Any content mutation after confirmation invalidates the confirmation (`content-changed`) and requires re-confirmation.
+ * - A record whose proposal can no longer be carried out is closed (`closeDead` with consent-liveness.ts: at a withdrawal and before the owner's consent face answers).
  * - When `superagentStructuredConsent` is explicitly `false`, callers keep the old D9/D10 timestamp gate (kept for one more
  *   version, then the owner decides whether to remove it).
  * - #967 S1 review: with a `path`, records survive a restart (one JSON document, written atomically after every change). A
@@ -327,6 +328,23 @@ export class StructuredConsentGate {
     this.records.set(k, settled)
     this.persist()
     return settled
+  }
+
+  /**
+   * #967: close the records nothing is left to decide on (`why` names the reason): `pending` or `approved` -> `cancelled`.
+   * An execution under way or over, and an owner's rejection, are left as they are.
+   */
+  closeDead(why: (record: ConsentRecord) => string | undefined): number {
+    let closed = 0
+    for (const [k, record] of this.records) {
+      if (record.status !== 'pending' && record.status !== 'approved') continue
+      const note = why(record)
+      if (note === undefined) continue
+      this.records.set(k, { ...record, status: 'cancelled', settledAt: this.now().toISOString(), outcomeNote: note.slice(0, 300) })
+      closed++
+    }
+    if (closed > 0) this.persist()
+    return closed
   }
 
   /** Consume a verified consent record after execution so it cannot be replayed. */

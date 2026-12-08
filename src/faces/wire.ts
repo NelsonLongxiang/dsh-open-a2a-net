@@ -170,7 +170,8 @@ export interface WireDeps {
   /** This host's own card URL (read when a request lands; set once the web server settles). */
   readonly ownCardUrl: string
   readonly recordActivity: (dir: 'in' | 'out', team: string, peer: string, ok: boolean) => void
-  readonly bumpLegacyInbound: () => void
+  /** An accepted request with no envelope: the request and the name it claims (unverified). */
+  readonly bumpLegacyInbound: (req: IncomingMessage, caller: string) => void
   /** #317: the peer-face key gate — this host's apiKey, or a link key from the verified peer it belongs to. */
   readonly peerKeyAdmits: (req: IncomingMessage, rawBody?: Uint8Array) => Promise<boolean>
   readonly a2aCallerRefusal: (caller: string, targetTeam?: string) => string | undefined
@@ -512,7 +513,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           send(200, { ok: false, error: `untrusted-origin: OriginClaim verification failed (${logClaim.reason}) — present a signed envelope or upgrade your node`, code: -32000, next: wireFaceRefusalNext('untrusted-origin') })
           return
         }
-        d.bumpLegacyInbound()
+        d.bumpLegacyInbound(req, caller)
       }
       recordActivity('in', 'log', caller, true)
       if (id.includes('/') || id.includes('\\') || id.includes('..')) {
@@ -901,7 +902,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
               res.end(payload)
               return
             }
-            d.bumpLegacyInbound()
+            d.bumpLegacyInbound(req, caller)
           }
           // A verified claim proves the caller only when its signed zone covers it (review of PR #134 P1),
           // and the host face only when it was signed from this very host (round 2: a zone name is not an origin).

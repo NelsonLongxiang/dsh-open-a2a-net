@@ -49,6 +49,9 @@ export function legacyAliasDescription(domain: string, action: string): string {
   return `Legacy alias: a2a ${domain}/${action}; help for params.`
 }
 
+/** Rewrites a legacy tool's full description to its alias when progressive disclosure is on (identity when off). */
+export type DescriptionAlias = (capabilityId: string, full: string) => string
+
 /** Root/transport names that `tool/request` must refuse BEFORE `already-yours` (#909 §2.3 B2). */
 export const ROOT_GRANT_REFUSED_NAMES: ReadonlySet<string> = new Set([A2A_ROOT_TOOL_NAME, 'run_code'])
 
