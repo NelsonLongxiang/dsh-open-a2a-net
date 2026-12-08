@@ -28,8 +28,8 @@ import {
   type BuilderRequestStore,
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
-import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
 import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
+import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
 import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000

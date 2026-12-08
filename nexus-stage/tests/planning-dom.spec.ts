@@ -257,8 +257,8 @@ describe('planning view DOM', () => {
     const { v } = view()
     const evil = '<img src=x onerror=alert(1)>'
     v.reconcile({
-      sessions: [{ id: 'sx', label: 'x', team: 'dsh/99999999', name: evil, joined: true, live: true, teams: ['dsh/ops'] }],
-      teams: [],
+      sessions: [{ id: 'sx', label: 'x', team: 'dsh/99999999', name: evil, joined: true, live: true }],
+      teams: [{ name: 'ops', team: 'dsh/canvas/ops', members: [{ id: 'sx' }] }],
       peerCount: 0,
     })
     const el = v.root.querySelector<HTMLElement>('.p-node[data-id="sx"]')!

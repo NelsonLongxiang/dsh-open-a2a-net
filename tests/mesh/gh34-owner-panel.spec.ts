@@ -44,7 +44,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('gh#34 owner-settings face (end-to-end)', () => {
-  it('GET reads, POST writes the patch layer + hot-applies allowlist/teamScope, announce flags restart', async () => {
+  it('GET reads, POST writes the patch layer + hot-applies teamScope, announce flags restart', async () => {
     const home = mkdtempSync(joinPath(tmpdir(), 'gh34-'))
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
@@ -72,8 +72,9 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       wakeJoinedOnBoot: false,
       dshHome: home,
       cardTtlMs: 172_800_000,
+      // A host from before #282 still has the key: it is ignored and no face echoes it.
       teamJoinAllowlist: ['dsh/initial'],
-    } as Config)
+    } as unknown as Config)
     ctx.emit('agent/created', { agent })
     const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
     await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/join`, {
@@ -83,36 +84,37 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       // GET: initial values (the literal config carries no teamScopeInfo —
       // undefined reads as the OPEN plane, same truthiness as the schema
       // default's read site).
-      const before = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { ok: boolean; teamJoinAllowlist: string[]; teamScope: boolean; teamScopeInfo: boolean; announce: boolean }
+      const before = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { ok: boolean; teamScope: boolean; teamScopeInfo: boolean; announce: boolean }
       expect(before.ok).toBe(true)
-      expect(before.teamJoinAllowlist).toEqual(['dsh/initial'])
+      expect(before).not.toHaveProperty('teamJoinAllowlist')
+      const listOnly = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamJoinAllowlist: ['dsh/review-gate'] }) })).json() as { ok: boolean; error?: string }
+      expect(listOnly.ok).toBe(false)
+      expect(listOnly.error).toContain('no recognized keys')
       expect(before.teamScope).toBe(false)
       expect(before.teamScopeInfo).toBe(false)
       expect(before.announce).toBe(true)
-      // POST: allowlist + teamScopeInfo (hot), announce flip (restart).
+      // POST: teamScope (hot), announce flip (restart).
       const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ teamJoinAllowlist: ['dsh/initial', 'dsh/review-gate'], teamScope: true, announce: false }),
+        body: JSON.stringify({ teamScope: true, announce: false }),
       })).json() as { ok: boolean; restartNeeded: boolean }
       expect(write.ok).toBe(true)
       expect(write.restartNeeded).toBe(true)
-      // The patch layer carries the three keys.
+      // The patch layer carries the keys.
       const patch = readFileSync(joinPath(home, 'cordis.patch.yml'), 'utf8')
       expect(patch).toContain("- id: a2a")
-      expect(patch).toContain("teamJoinAllowlist: ['dsh/initial', 'dsh/review-gate']")
+      // #812 carries every key the lower layers set into a new home block, an ignored one included, verbatim; no write reaches it.
+      expect(patch).toContain('teamJoinAllowlist: ["dsh/initial"]')
+      expect(patch).not.toContain('review-gate')
       expect(patch).toContain('teamScope: true')
       expect(patch).toContain('announce: false')
       // GET reflects the hot-applied values without a restart.
-      const after = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamJoinAllowlist: string[]; teamScope: boolean; teamScopeInfo: boolean; announce: boolean; announceRestartPending: boolean }
-      expect(after.teamJoinAllowlist).toEqual(['dsh/initial', 'dsh/review-gate'])
+      const after = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean; teamScopeInfo: boolean; announce: boolean; announceRestartPending: boolean }
       expect(after.teamScope).toBe(true)
       expect(after.teamScopeInfo).toBe(true)
       expect(after.announce).toBe(true) // boot value until restart
       expect(after.announceRestartPending).toBe(true)
-      // HOT-APPLY ①: whoami reads the new allowlist without a restart (roster self-join is retired, 2026-11-18).
-      const whoAllow = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { allowlist?: { patterns: string[] } }
-      expect(whoAllow?.allowlist?.patterns).toEqual(['dsh/initial', 'dsh/review-gate'])
-      // HOT-APPLY ②: the GET now reports scoping ON (the call-time read
+      // HOT-APPLY: the GET now reports scoping ON (the call-time read
       // flipped without a restart).
       const afterScoped = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean }
       expect(afterScoped.teamScope).toBe(true)

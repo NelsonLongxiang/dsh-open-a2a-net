@@ -64,7 +64,7 @@ interface OriginClaim {
                                 // zone/id8 envelope is bad-caller-shape —
                                 // session-level identity rides the body's
                                 // caller_session, judged by N3/S3 against
-                                // the published roster; a same-zone foreign
+                                // this host's own records; a same-zone foreign
                                 // host must not be able to sign a session
                                 // handle and prefix-match its way in)
   readonly callerUrl: string    // the caller's own card base URL
@@ -332,6 +332,7 @@ document's machinery.
 2. Card face: an anonymous or self-asserted name never reads
    sessionTeams/teamMemberships/lanIp; a verified linked caller always does.
    *[2026-10-27 note: the minimal face also withholds `canvasOrg` (gh#41).]*
+   *[#282 note: roster teams are removed; no card carries `teamMemberships`.]*
 3. Cancellation (`/a2a/cancel`) and the log face reuse this exact
    verification — no separate auth story.
    *[2026-10-27 note: no `/a2a/cancel` route exists. A remote cancel is a

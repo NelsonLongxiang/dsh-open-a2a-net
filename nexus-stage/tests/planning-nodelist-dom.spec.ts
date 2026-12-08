@@ -12,8 +12,8 @@ import { createPlanningView, type PlanningInput } from '../src/planning-view.ts'
 import type { CanvasAction } from '../src/canvas-ops.ts'
 
 const sessions = [
-  // Teamed by roster declaration only — no canvas frame holds it.
-  { id: 't1', label: 'T1', team: 'dsh/t1111111', name: 'teamed-one', joined: true, live: true, teams: ['dsh/ops'] },
+  // Sits in the canvas team below.
+  { id: 't1', label: 'T1', team: 'dsh/t1111111', name: 'teamed-one', joined: true, live: true },
   // Joined but teamless: no canvas card, the 未组队 group carries it.
   { id: 'u1', label: 'U1', team: 'dsh/u1111111', name: 'unteamed-one', joined: true, live: true },
   // Never joined: the 未入网 group with its 入网 gesture.
@@ -25,7 +25,7 @@ const input: PlanningInput = {
   peerCount: 1,
   peers: [{ url: 'http://10.20.30.10:13080', score: 0.9 }],
   remoteTeams: [
-    { team: 'peer/bb22cc33', name: 'remote-teamed', via: 'http://10.20.30.10:13080', origin: 'sess-156 (10.20.30.10)', teams: ['dsh/ops'] },
+    { team: 'peer/bb22cc33', name: 'remote-teamed', via: 'http://10.20.30.10:13080', origin: 'sess-156 (10.20.30.10)' },
     { team: 'peer/dd44ee55', name: 'remote-teameless', via: 'http://10.20.30.10:13080', origin: 'sess-156 (10.20.30.10)' },
   ],
 }
@@ -88,7 +88,7 @@ describe('teamed-only canvas + node list drawer', () => {
     v.reconcile(data); panel = v.root.querySelector('.p-nodelist')!; check(2)
     v.root.remove()
   })
-  it('unteamed joined sessions earn no canvas card; roster-teamed ones do', () => {
+  it('unteamed joined sessions earn no canvas card; canvas members do', () => {
     const { v } = view()
     v.reconcile(input)
     expect(v.root.querySelector('.p-node[data-id="t1"]')).not.toBeNull()
@@ -141,7 +141,7 @@ describe('teamed-only canvas + node list drawer', () => {
     expect(actions).toEqual([{ type: 'add-member', team: 'alpha', ids: ['u1'] }])
   })
 
-  it('the host selector switches to a peer view: remote rows read-only with the same teamed split', () => {
+  it('the host selector switches to a peer view: one read-only list, no team claim', () => {
     const { v } = view()
     v.reconcile(input)
     const panel = openPanel(v)
@@ -153,7 +153,11 @@ describe('teamed-only canvas + node list drawer', () => {
     const text = panel.textContent ?? ''
     expect(text).toContain('remote-teamed')
     expect(text).toContain('remote-teameless')
+    expect(text).toContain('远端会话 (2)')
     expect(text).toContain('只读')
+    // A peer publishes no teams for its sessions: none is called teamless.
+    expect(text).not.toContain('组队')
+    expect(text).not.toContain('无网络能力')
     // Remote rows carry no gesture buttons.
     expect(panel.querySelector('.p-listbtn')).toBeNull()
   })
@@ -169,8 +173,9 @@ describe('teamed-only canvas + node list drawer', () => {
       sessions: [
         sessions[0]!,
         sessions[1]!,
-        { ...sessions[2]!, joined: true, teams: ['dsh/ops'] },
+        { ...sessions[2]!, joined: true },
       ],
+      teams: [{ name: 'alpha', team: 'dsh/canvas/alpha', members: [{ id: 't1' }, { id: 'n1' }] }],
     })
     expect(panel.textContent).toContain('未入网 (0)')
     expect(panel.textContent).toContain('已组队 (2)')

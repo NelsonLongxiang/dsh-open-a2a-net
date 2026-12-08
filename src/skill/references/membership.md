@@ -15,9 +15,9 @@
 - A team is a canvas team (owner ruling 2026-11-18). There is no tool that
   joins or leaves one: the owner composes it on the workbench board, or the
   team builder (组队顾问) drafts a blueprint the owner agrees to.
-- Roster teams (`a2a/teams.json`) are retired: no session can declare one
-  any more. A roster declared before still counts for one version, and the
-  owner can still remove a member from it or dissolve it on the board.
+- Roster teams are removed. `a2a/teams.json` and the `teamJoinAllowlist`
+  config key are ignored; a host that still carries one gets a warning at
+  boot. Put those sessions in one canvas team instead.
 - Canvas teams (`<zone>/canvas/<name>`) are user-composed groups created in
   the planning view (建队) — any joined node can be a member; a node may sit
   in multiple teams.
@@ -28,8 +28,8 @@
   (`teamScope`, default true; explicit false opens routing and information together).
 - Inbound, same-zone caller (`<this zone>/<id8>`): `/a2a/direct` requires a
   SHARED team, judged at the TARGET level (F5, gh#26) — the caller's declared
-  set (roster ∪ canvas memberships) must intersect the target session's own
-  link set (its roster ∪ its canvas teams); a host-level link alone does not
+  set (canvas memberships) must intersect the target session's own
+  link set (its canvas teams); a host-level link alone does not
   open every session team. The process face (target = the bare zone) keeps
   the host-level exemption. Refusal text names declared vs target links.
 - Inbound, foreign-zone caller: admitted only through a canvas remote member
@@ -43,10 +43,9 @@
 ## Information-plane scoping (S5, default on)
 
 - The read-only fleet tools answer from the joined-team scope only
-  (`teamScope`, default true; the union of this host's roster
-  declarations): `a2a_teams` lists `[this host]` rows plus peer rows
-  serving a joined team (own name or roster declaration — the `note`
-  field explains the scope), `a2a_status` narrows peers/routes/activity
+  (`teamScope`, default true; what this host's canvas teams name):
+  `a2a_teams` lists `[this host]` rows plus peer rows in that scope (the
+  `note` field explains it), `a2a_status` narrows peers/routes/activity
   to that scope (local traffic stays), `a2a_probe` sweeps serving peers
   and refuses a single URL whose card cannot prove service.
 - `a2a_tasks` (this host's own dispatch ledger) stays unscoped — it is

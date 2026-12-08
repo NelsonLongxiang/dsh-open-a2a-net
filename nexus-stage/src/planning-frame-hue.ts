@@ -1,4 +1,4 @@
-/** Stable team hue shared by canvas and roster frames. */
+/** Stable team hue of a canvas frame. */
 import { FRAME_HUES } from './tokens'
 
 export function frameHue(name: string): { line: string; bg: string } {

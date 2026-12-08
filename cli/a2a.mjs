@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF] · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -373,7 +373,7 @@ async function state(optional = false) {
 
 // ── the plugin's core a2a tools, one line each (mirrors src registration; the team-only superagent tools are not mirrored) ─────
 const TOOL_CATALOG = [
-  ['a2a_whoami', '身份自省：节点 id、joined 状态、可路由句柄、roster/canvas 队、allowlist 效应'],
+  ['a2a_whoami', '身份自省：节点 id、joined 状态、可路由句柄、canvas 队'],
   ['a2a_report', '离网单向报告入监督读的报表环（无在场权——不带来发现/路由权）'],
   ['a2a_teams', '列/搜可达队：本机行+远端 peer 行（teamScopeInfo 开时跟随协作圈）'],
   ['a2a_route', '向远端队发消息并等回复（长任务用 async；context_id 续谈）'],
@@ -1337,7 +1337,42 @@ async function cmdUser() {
         : `[user] ${id}  superseded by ${replacement}${o.reconciled === false ? '  (committed, alignment pending: repeat with the same --operation-id)' : ''}${o.idempotent === true ? '  (already recorded)' : ''}`))
       return
     }
-    usage('usage: a2a user ticket (priority|stop|release-slot|supersede) --team ID <ticket id> --reason TEXT')
+    // #1265: the `unbind-blocked` control action, with the ticket's stage and seat read before and after it.
+    if (op === 'unbind-blocked') {
+      const unbindUsage = 'usage: a2a user ticket unbind-blocked --team ID <ticket id> [--note TEXT] [--approval REF]'
+      if (id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined) usage(unbindUsage)
+      const note = flag('--note') ?? reason
+      if (note !== undefined && note.trim() === '') usage(unbindUsage)
+      const approval = flag('--approval')
+      const readState = async () => {
+        const state = await userCall('GET', `/__dsh_a2a/superagent?teamId=${encodeURIComponent(team)}&only=tickets,executor&open=1&summary=1`)
+        if (!Array.isArray(state.tickets) || !Array.isArray(state.executor?.bindings)) return { ok: false, code: state.code ?? 'state-unread', error: state.error ?? 'the host did not return the tickets and executor state' }
+        const held = state.executor.bindings.find(b => b.ticketId === id)
+        const parked = (state.executor.slots ?? []).some(s => (s.parkedTickets ?? []).some(p => p.ticketId === id))
+        return {
+          stage: state.tickets.find(t => t.id === id)?.stage ?? null,
+          seat: held === undefined ? null : { member: held.member, held: parked ? 'parked' : 'active', assignmentId: held.assignmentId, run: held.run ?? held.at },
+        }
+      }
+      const stateLine = s => `${s.stage === null ? 'not an open ticket' : [s.stage.stage, s.stage.action].filter(Boolean).join('/')} · ${s.seat === null ? 'no seat' : `seat ${String(s.seat.member)} (${s.seat.held})`}`
+      const before = await readState()
+      if (before.ok === false) { printOut(before, () => {}); return }
+      const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'unbind-blocked', teamId: team, ticket_id: id, reason: note ?? 'unbound from a terminal', ...(approval !== undefined && approval.trim() !== '' ? { approval } : {}) })
+      const confirmed = reply.ok === true && reply.ticket_id === id && typeof reply.unbound === 'boolean'
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'unbind-blocked-unconfirmed', error: 'The host did not confirm this ticket as unbound; read its state before any retry.', ticket_id: id }
+      // A state read that fails after the host has acted must not hide what the host answered.
+      let after = null
+      if (reply.ok !== false) {
+        try { const read = await readState(); if (read.ok !== false) after = read } catch { /* reported as not read */ }
+      }
+      if (!has('--json')) {
+        console.log(`[user] ${id}  before: ${stateLine(before)}`)
+        if (reply.ok !== false) console.log(`[user] ${id}  after:  ${after === null ? 'not read; use `a2a-net user state`' : stateLine(after)}`)
+      }
+      printOut({ ...out, before, after }, o => console.log(o.unbound ? `[user] ${id}  unbound from ${String(o.member)}; it stays blocked until a person answers` : `[user] ${id}  already unbound`))
+      return
+    }
+    usage('usage: a2a user ticket (priority|stop|release-slot|supersede|unbind-blocked) --team ID <ticket id> [--reason TEXT]')
   }
   if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {

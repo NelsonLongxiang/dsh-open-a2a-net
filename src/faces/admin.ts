@@ -7,7 +7,7 @@
  * - stable bindings (stores, helpers, config) are destructured once below, so
  *   the route bodies read as they did in index.ts;
  * - the six `let` bindings the routes read or write go through accessors on
- *   `d` (`d.ownerAllowlist = …` writes back into index.ts), keeping the live
+ *   `d` (`d.ownerSeatNames = …` writes back into index.ts), keeping the live
  *   binding semantics of the closure; so does `cardCache`, which apply()
  *   declares after this registration (a destructure would hit its TDZ);
  * - `indexUrl` is index.ts's `import.meta.url`: the asset roots
@@ -44,13 +44,11 @@ import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPee
 import { Config as ConfigSchema } from '../config.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
-import { rosterOp } from '../roster-op.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
 import type { PeerStore } from '../peer-store.ts'
 import { resolveStageMount } from '../stage-mount.ts'
 import { ARCHIVE_CAP, archivedEndedBy, type TaskLedger } from '../task-ledger.ts'
-import type { TeamMembershipStore } from '../team-store.ts'
 import { MAX_LAYOUT_BODY_BYTES } from '../transport-caps.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
 import { queuedFor } from '../queue-guard.ts'
@@ -78,7 +76,6 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly refreshRemoteRows: () => void
   readonly joinedSessions: JoinedSessions
   readonly exposureStore: ExposureStore
-  readonly teamMemberships: TeamMembershipStore
   readonly cliDeposits: CliDepositStore
   /** superagent p1-mail-admission (M-2): the admission `caller` would get delivering to a deposited handle now. */
   readonly admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => Admission
@@ -155,7 +152,6 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
   ownerSeatNames: Record<string, string>
-  ownerAllowlist: string[]
   ownerTeamScopeInfo: boolean
   ownerTeamScopeRouting: boolean
   ownerAnnounceRestartPending: boolean
@@ -185,7 +181,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     refreshRemoteRows,
     joinedSessions,
     exposureStore,
-    teamMemberships,
     cliDeposits,
     canvasStore,
     layoutStore,
@@ -253,7 +248,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               // receipt-owing tasks wait on it (the gh#224 queue count) — the board's 工作中/空闲.
               status: liveStatusOf(agent),
               queued: queuedFor(taskLedger.list(), sessionTeamOf(agent)),
-              teams: [...teamMemberships.teamsOf(String(agent.id))],
               // #19 D3: the session's exposure tier (linked floor /
               // fleet opt-up) — readable on the state face.
               exposure: exposureStore.tierOf(String(agent.id)),
@@ -288,7 +282,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             memberRef: `${config.team}/${id8(id)}@${d.ownCanvasFingerprint}`,
             joined: true,
             live: false,
-            teams: [...teamMemberships.teamsOf(id)],
             // gh#152: same local lens as the live rows (handle-stored counts).
             ...(canvasTeamsOfSession(id).length > 0 ? { canvasTeams: canvasTeamsOfSession(id) } : {}),
           })
@@ -595,7 +588,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                 live: row.live === true,
                 joined: row.joined === true,
                 ...(typeof row.workspace === 'string' && row.workspace !== '' ? { workspace: row.workspace } : {}),
-                teams: [...teamMemberships.teamsOf(String(row.id))],
               })),
               ...(d.remoteRowsCache?.rows ?? []).map(row => ({
                 id: String(row.team),
@@ -606,26 +598,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
                 ...(row.workspace !== undefined && row.workspace !== '' ? { workspace: row.workspace } : {}),
                 ...(row.legacy === true ? { legacy: true } : {}),
                 ...(row.unreachable === true ? { unreachable: true } : {}),
-                teams: [...(row.teams ?? [])],
                 remote: true,
               })),
             ],
-            // S2: local team rosters rebuilt from member declarations.
-            teams: (() => {
-              const roster = new Map<string, string[]>()
-              for (const entry of teamMemberships.list()) {
-                for (const team of entry.teams) {
-                  const members = roster.get(team) ?? []
-                  members.push(entry.session)
-                  roster.set(team, members)
-                }
-              }
-              return [...roster.entries()].map(([team, members]) => ({
-                team,
-                members,
-                live: members.filter(member => liveRoots.has(member)).length,
-              }))
-            })(),
             // S4 audit face: join/leave attempts with outcomes — the
             // queryable half that rotating log lines cannot be.
             teamAudit: [...teamAuditRing],
@@ -679,10 +654,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         if (id !== '') sessionNodes.delete(id)
         joinedSessions.remove(id)
         // Leaving the network leaves every canvas team too: membership
-        // without join consent would be a routing backdoor. Team
-        // roster declarations die the same way (S2 consistency) — and so
-        // does a membership a fleet edit stored by the session's handle.
-        teamMemberships.dropSession(id)
+        // without join consent would be a routing backdoor — and so does
+        // a membership a fleet edit stored by the session's handle.
         const payload = JSON.stringify({ id })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
@@ -806,37 +779,13 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })
     }),
   }), 'a2a: fleet-canvas-op relay route')
-  // A roster owner gesture on the board (roster teams retired 2026-11-18: only remove-member and dissolve still apply).
-  ctx.effect(() => webServer.register({
-    kind: 'exact', path: '/__dsh_a2a/roster-op',
-    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      const send = (payload: Record<string, unknown>): void => {
-        const text = JSON.stringify(payload)
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) }); res.end(text)
-      }
-      if (req.method !== 'POST') { send({ ok: false, code: 'roster-method', error: 'POST required', next: adminRefusalNext('roster-method') }); return }
-      readJsonBody(req, res, body => {
-        try {
-          send(rosterOp({
-            zone: config.team, home, store: teamMemberships, joined: id => joinedSessions.has(id),
-            canvasExists: name => canvasStore.hasTeam(name) || canvasStore.hasTeam('roster:' + name),
-            allowlist: () => d.ownerAllowlist, setAllowlist: list => { d.ownerAllowlist = list },
-            audit: (action, team, id, ok, reason) => {
-              teamAuditRing.push({ at: Date.now(), action, team, id, ok, reason, actor: 'human:owner' })
-              if (teamAuditRing.length > 32) teamAuditRing.splice(0, teamAuditRing.length - 32)
-            },
-          }, body))
-        } catch (error) { d.logger.warn('roster-op failed: %s', String(error)); send({ ok: false, code: 'roster-unavailable', error: 'roster operation unavailable', next: adminRefusalNext('roster-unavailable') }) }
-      })
-    }),
-  }), 'a2a: owner roster route')
   // Owner ruling 2026-10-29 (single owner + mirror): tell linked peers to re-read this host's card on any canvas change.
   registerCanvasNotify(webServer, d)
   // gh#34 owner three-key panel: the remote build-out unlock knobs,
   // surfaced as a control face instead of "翻配置文件". GET reads the
   // effective values; POST writes the HOME patch layer (the
   // authoritative surface) AND hot-applies the two call-time keys
-  // (teamJoinAllowlist / teamScope, which covers routing and information);
+  // (teamScope, which covers routing and information);
   // announce is boot-time
   // publishing, so its change lands on the next host restart and the
   // reply says so. Same key gate as every write face.
@@ -877,7 +826,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         sendOwnerJson(res, 200, {
           ok: true,
           seatNames: { ...d.ownerSeatNames },
-          teamJoinAllowlist: [...d.ownerAllowlist],
           teamScope: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
           // A panel from before 2026-11-18 reads this name; it is the same one switch now.
           teamScopeInfo: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
@@ -910,10 +858,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             return
           }
           changes.seatNames = parsedNames
-        }
-        if (Array.isArray(body.teamJoinAllowlist)) {
-          const list = (body.teamJoinAllowlist as unknown[]).filter((name): name is string => typeof name === 'string' && name !== '' && name.length <= 128)
-          changes.teamJoinAllowlist = [...new Set(list)]
         }
         // One switch (owner ruling 2026-11-18); a panel from before writes the old name, which now means the same switch.
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
@@ -953,7 +897,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const { restartNeeded } = written
           // Hot-apply the call-time owner keys.
           if (changes.seatNames !== undefined) d.ownerSeatNames = changes.seatNames
-          if (changes.teamJoinAllowlist !== undefined) d.ownerAllowlist = [...changes.teamJoinAllowlist]
           if (changes.teamScope !== undefined) { d.ownerTeamScopeInfo = changes.teamScope; d.ownerTeamScopeRouting = changes.teamScope }
           if (changes.announce !== undefined && changes.announce !== (config.announce === true)) d.ownerAnnounceRestartPending = true
           if (changes.announce !== undefined && changes.announce === (config.announce === true)) d.ownerAnnounceRestartPending = false
@@ -976,7 +919,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // remembered intent): canvas routing only reaches sessions the user
   // put on the network by gesture — no routing backdoor over unjoined
   // sessions.
-  const canvasNameReserved = (name: string): boolean => reservedCanvasName(name, config.team, d.ownerAllowlist, teamMemberships)
+  const canvasNameReserved = reservedCanvasName
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/canvas',
@@ -1172,8 +1115,7 @@ function handedBack<T extends object>(out: T, code: string): T & { code?: string
 
 /**
  * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
- * roster-op, canvas-layout, fleet-canvas-op, a cli-deposit publish and the canvas route (its set-label owner-proof
- * reply comes from the shared proof and is left as that makes it); the other admin routes follow in later slices.
+ * canvas-layout, fleet-canvas-op and a cli-deposit publish; the other admin routes follow in later slices.
  * The cli-deposit `admission` query stays a bare `{ok:false}` on purpose: it never says why. Names no token or host.
  * @param code - the refusal's code.
  * @returns the step to take.
@@ -1182,8 +1124,6 @@ export function adminRefusalNext(code: string): string {
   switch (code) {
     case 'join-session': return 'send the id of a session that is live on this host, as GET /__dsh_a2a/state lists it under sessions'
     case 'leave-failed': return 'the session has not left the network: clear what the error names, then send the same leave again'
-    case 'roster-method': return 'send the roster operation to /__dsh_a2a/roster-op with POST'
-    case 'roster-unavailable': return 'read the host log line "roster-op failed" for the cause, re-read the roster from GET /__dsh_a2a/state, then retry'
     case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'
     case 'layout-action': return 'use action save (with layout) or reset; read the layout with GET'
     case 'fleet-input': return 'send peer (an http URL this host tracks), op (create | add-member | remove-member | remove) and name; only create may omit name'

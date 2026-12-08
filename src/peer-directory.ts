@@ -1,7 +1,7 @@
 /**
  * Project a verified peer card into directory rows and identify its own
- * advertised canvas teams (#159). The card's core is signed; sessionTeams,
- * teamMemberships, and canvasOrg are unsigned, serve-fresh claims. Nothing
+ * advertised canvas teams (#159). The card's core is signed; sessionTeams
+ * and canvasOrg are unsigned, serve-fresh claims. Nothing
  * here grants admission: the caller must still apply its existing scope and
  * the receiver must still enforce OriginClaim and target-level membership.
  *
@@ -104,34 +104,21 @@ export function peerDirectoryRows(card: A2aPeerCard, peer: string, includeCanvas
   // via = the peer URL the card was fetched from: the panel shows which
   // host:port each remote row came from, so an unknown node is traceable
   // to its publishing endpoint at a glance.
-  // legacy: the publisher's card carries no roster capability — a
-  // pre-roster node (0.5.43-). Rows from it are marked so the fleet
-  // audit (and the phase-2 teamed-only default flip) knows which peers
-  // never grow the roster face.
+  // legacy: the publisher's card carries no `roster` capability bit — a
+  // node of 0.5.43 or older. Rows from it are marked for the fleet audit.
   const legacy = (card.capabilities as { roster?: unknown } | undefined)?.roster !== true
   const rows: DirectoryTeamRow[] = [
     { team: card.team, session: card.session, name: card.name, description: '', origin, via: peer, ...(legacy ? { legacy } : {}) },
   ]
-  // Roster reader half: the card's unsigned teamMemberships map each
-  // published session team to its declared roster teams, so a remote
-  // node's teamed/teamless state is visible without visiting its host.
-  const rosterOf = new Map<string, string[]>()
-  for (const membership of card.teamMemberships ?? []) {
-    const list = rosterOf.get(membership.node) ?? []
-    list.push(membership.team)
-    rosterOf.set(membership.node, list)
-  }
   for (const entry of card.sessionTeams ?? []) {
     // A foreign canvas-shaped claim cannot masquerade as a session. A valid
     // own-zone session stays visible even if its zone ends in /canvas.
     if (!sessionAliasAllowed(card, entry.team)) continue
-    const declared = rosterOf.get(entry.team)
-    rows.push({ ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}), ...(declared !== undefined && declared.length > 0 ? { teams: declared } : {}) })
+    rows.push({ ...((card.capabilities as {canvasMemberProvenance?:unknown})?.canvasMemberProvenance===true && qualifiedSessionMember(entry.team,card.publicKey) ? {memberRef:qualifiedSessionMember(entry.team,card.publicKey)} : {}), team: entry.team, session: card.session, name: entry.name, description: entry.description, origin, via: peer, ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}), ...(legacy ? { legacy } : {}) })
   }
   const publishedSessions = new Set((card.sessionTeams ?? []).map(entry => entry.team))
   if (includeCanvas) for (const entry of advertisedCanvasTeams(card)) {
-    const declared = rosterOf.get(entry.team)
-    rows.push({ team: entry.team, session: card.session, name: entry.name, description: 'canvas team', kind: 'canvas' as const, owner: peer, memberCount: entry.members.length, origin, via: peer, ...(legacy ? { legacy } : {}), ...(declared !== undefined && declared.length > 0 ? { teams: declared } : {}), canvasMembers: entry.members.filter(ref => !publishedSessions.has(ref)) })
+    rows.push({ team: entry.team, session: card.session, name: entry.name, description: 'canvas team', kind: 'canvas' as const, owner: peer, memberCount: entry.members.length, origin, via: peer, ...(legacy ? { legacy } : {}), canvasMembers: entry.members.filter(ref => !publishedSessions.has(ref)) })
   }
   return rows
 }

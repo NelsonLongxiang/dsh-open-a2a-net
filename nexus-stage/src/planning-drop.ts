@@ -22,7 +22,7 @@ export function localXY(root: HTMLElement, ev: { clientX: number; clientY: numbe
 }
 
 /** Drop dispatch for a moved node drag: 入队 / 队内 y 排序. Leaving a team is an explicit menu action only. */
-export function dropDispatch(deps: DropDispatchDeps, gesture: { ids: readonly string[]; clicked: string; rosterOrigin?: string }, ev: { clientX: number; clientY: number }): void {
+export function dropDispatch(deps: DropDispatchDeps, gesture: { ids: readonly string[]; clicked: string }, ev: { clientX: number; clientY: number }): void {
   const p = localXY(deps.root, ev)
   const w = screenToWorld(deps.vp, p.x, p.y)
   const f = innermostFrameAt(new Map(deps.model.allFrames()), w)
@@ -40,7 +40,7 @@ export function dropDispatch(deps: DropDispatchDeps, gesture: { ids: readonly st
       deps.emitAction({ type: 'add-member', team: f, ids: fresh }) // 入队：不自动离原队（多对多）
       return
     }
-    // Reorder only for LOCAL single-card drops: dropping a peer card is a position move, never a roster write.
+    // Reorder only for LOCAL single-card drops: dropping a peer card is a position move, never a membership write.
     if (gesture.ids.length === 1 && deps.model.getNode(gesture.clicked)?.remote !== true) {
       const current = deps.model.teamMemberIds(f)
       const desired = yOrderedMembers(deps.model, f)
@@ -48,10 +48,5 @@ export function dropDispatch(deps: DropDispatchDeps, gesture: { ids: readonly st
         deps.emitAction({ type: 'reorder', team: f, ops: reorderOps(current, desired) })
       }
     }
-  }
-  // Canvas blank drops move only; leaving a roster frame explicitly retracts those declarations.
-  if (gesture.rosterOrigin !== undefined && f !== gesture.rosterOrigin) {
-    const leaving = gesture.ids.filter(id => deps.model.teamMemberIds(gesture.rosterOrigin!).includes(id))
-    if (leaving.length > 0) deps.emitAction({ type: 'remove-member', team: gesture.rosterOrigin, ids: leaving })
   }
 }

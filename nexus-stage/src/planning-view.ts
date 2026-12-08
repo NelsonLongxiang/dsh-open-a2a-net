@@ -48,7 +48,6 @@ import { boardBounds, fitBelowHud, hudBottomOf } from './planning-fit'
 import { WorldModel, nodeRect, deriveInitialFrame, homeTeams, planSeatClear, planTeamClusters, NODE_W, NODE_H } from './world'
 import { applyAction, settleAction, actionTeam, innermostFrameAt, reorderOps, yOrderedMembers, type CanvasAction } from './canvas-ops'
 import { frameHue } from './planning-frame-hue'
-import { rosterFrameTitle } from './planning-roster'
 import { createPlanningMenus } from './planning-menus'
 import { createNodeFlyer, mountBoardSearch } from './planning-search'
 import { applyBoardRelayout } from './planning-relayout'
@@ -362,10 +361,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       const title = el.querySelector<HTMLElement>('.ttl')!
       const cnt = el.querySelector<HTMLElement>('.cnt')!
       const route = el.querySelector<HTMLElement>('.route')!
-      const isRoster = rosterFramesRef.has(name)
-      const shownName = isRoster ? rosterFrameTitle(name) : name
-      if (title.textContent !== shownName) title.textContent = shownName
-      el.classList.toggle('is-roster', isRoster)
+      if (title.textContent !== name) title.textContent = name
       let members = 0
       let cross = 0
       for (const m of model.allNodes()) {
@@ -540,17 +536,10 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
   // gh#41: remote-frame registry (frame name → peer URL), refreshed by
   // reconcile and read by emitAction's serverAction to fork remote drops.
   let remoteFramesRef = new Map<string, string>()
-  let rosterFramesRef = new Set<string>()
   let reachability = unreachableRefs({})
   const dissolving = createDissolveGuard(deps.now)
 
   function emitAction(a: CanvasAction): void {
-    const roster = (a.type === 'create-team' && a.roster === true) || rosterFramesRef.has(actionTeam(a))
-    if (roster && a.type === 'remove-team' && !window.confirm(`解散网络队「${rosterFrameTitle(a.name)}」并撤回成员与白名单？`)) return
-    if (roster && a.type === 'reorder') { notice('error', 'roster 队不支持置顶路由'); return }
-    if (roster && (a.type === 'create-team' || a.type === 'add-member') && a.ids.some(id => model.getNode(id)?.remote === true || !lastSessions.some(s => s.id === id && s.joined === true))) {
-      notice('error', 'roster 只接受本机已入网会话，远端或未入网成员未写入'); return
-    }
     if (a.type === 'create-team' && a.ids.some(id => model.getNode(id)?.remote !== true && !lastSessions.some(s => s.id === id && s.joined === true))) {
       notice('error', '本机会话已离开网络或目录，请重新选择后组建团队'); return
     }
@@ -589,7 +578,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     // keeps OFF the model (no canvas card yet). The write actions read and
     // write memberships through the node table, so materialize those ids
     // from the last poll's inventory first — the next reconcile refreshes
-    // label/live/teams and keeps the saved-or-seat position.
+    // label/live and keeps the saved-or-seat position.
     if (a.type === 'add-member' || a.type === 'remove-member' || a.type === 'reorder' || a.type === 'create-team') {
       const ids = a.type === 'reorder' ? a.ops.map(op => op.id) : [...a.ids]
       for (const id of ids) {
@@ -602,20 +591,17 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
         model.upsertNode({
           id, x: seat.x, y: seat.y, label: s.label, team: s.team, name: s.name, description: s.description,
           live: s.live !== false, memberships: [],
-          ...(s.teams !== undefined && s.teams.length > 0 ? { teams: s.teams } : {}),
         })
       }
     }
-    if (roster && a.type === 'create-team') rosterFramesRef.add(a.name)
     const undo = applyAction(model, a)
     const team = actionTeam(a)
     pendingAdd(team)
     render()
-    const sent = serverAction(roster ? { ...a, roster: true } : a)
+    const sent = serverAction(a)
     void deps.onCanvasAction(sent).then(
       ok => {
         pendingRelease(team)
-        if (!ok && a.type === 'create-team' && roster) rosterFramesRef.delete(team)
         layoutDoc = settleAction(model, a, ok, undo, layoutDoc); markDirty(); dissolving.settled(sent, ok)
         render()
       },
@@ -624,7 +610,6 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
         // team's guard (and its optimistic state) forever — and per §3.4
         // 不吞错, the rollback surfaces to the user.
         pendingRelease(team)
-        if (a.type === 'create-team' && roster) rosterFramesRef.delete(team)
         layoutDoc = settleAction(model, a, false, undo, layoutDoc); markDirty(); dissolving.settled(sent, false)
         notice('error', '操作通道异常，已回滚')
         render()
@@ -648,7 +633,6 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     root, netBtn, signal, model,
     teams: () => lastTeams,
     joined: id => lastSessions.some(s => s.id === id && s.joined === true),
-    isRoster: name => rosterFramesRef.has(name),
     isRoot: name => lastTeams.find(t => t.name === name)?.root === true,
     anchorFor: (t) => (t.kind === 'node' ? nodeEls.get(t.id) : frameEls.get(t.name)) ?? null,
     emit: emitAction,
@@ -753,8 +737,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       const already = model.isSelected(id)
       if (!already && !ev.shiftKey) model.setSelection([id])
       const ids = ev.shiftKey || already ? (model.isSelected(id) ? model.selectedIds() : [...model.selectedIds(), id]) : [id]
-      const origin = innermostFrameAt(new Map(model.allFrames()), screenToWorld(vp, p.x, p.y))
-      gesture = { kind: 'node', clicked: id, ids, ...(origin && rosterFramesRef.has(origin) && model.teamMemberIds(origin).includes(id) ? { rosterOrigin: origin } : {}), last: screenToWorld(vp, p.x, p.y), moved: false, el: nodeEl }
+      gesture = { kind: 'node', clicked: id, ids, last: screenToWorld(vp, p.x, p.y), moved: false, el: nodeEl }
       nodeEl.classList.add('dragging')
     } else if (headEl !== null) {
       if (ev.button !== 0) return
@@ -1122,7 +1105,6 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     // gh#41: remote-frame registry shared with serverAction (drop fork).
     lastTeams = input.teams
     compose.update(input)
-    rosterFramesRef = new Set([...input.teams.filter(t => t.kind === 'roster').map(t => t.name), ...[...rosterFramesRef].filter(n => pendingTeams.has(n))])
     lastPeers = input.peers ?? []
     federation.setInFlight(input.inFlight ?? [])
     // Unjoined sessions have no node on the canvas — the panel-slim
@@ -1140,7 +1122,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       const payload = memberships.get(id) ?? []
       if (pendingTeams.size === 0) return payload
       const keep = payload.filter(m => !pendingTeams.has(m.team))
-      // In-flight teams read their in-membership from the team roster
+      // In-flight teams read their in-membership from the team's member list
       // (teamMemberIds), NOT from getNode(id).memberships: an optimistic
       // add can target a node the teamed gate kept OFF the model (no card
       // yet) — its membership lives only in the roster map, and dropping
@@ -1159,7 +1141,7 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
     let clusterSeats: Map<string, { x: number; y: number }> | undefined
     if (layoutDoc === undefined && !model.allNodes().some(n => n.remote !== true)) {
       const seatIds = input.sessions
-        .filter(s => s.joined === true && (resolveMemberships(s.id).length > 0 || (s.teams?.length ?? 0) > 0))
+        .filter(s => s.joined === true && resolveMemberships(s.id).length > 0)
         .map(s => s.id)
       syncViewSize()
       clusterSeats = planTeamClusters(input.teams, seatIds, viewW > 0 ? viewW : undefined)
@@ -1173,18 +1155,17 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
       if (s.joined !== true) continue
       // Teamed-only canvas (network-membership-display ruling): a joined
       // session earns a canvas node only with a team — canvas membership
-      // (optimistic-aware), a declared roster team, or a mirror frame's
+      // (optimistic-aware) or a mirror frame's
       // membership. Teamless joined sessions ride the node list's 未组队
       // group instead; sessions absent from `seen` are swept from the model below.
       const effective = resolveMemberships(s.id)
-      if (effective.length === 0 && (s.teams === undefined || s.teams.length === 0) && !mirrorMembers.has(s.id)) continue
+      if (effective.length === 0 && !mirrorMembers.has(s.id)) continue
       seen.add(s.id)
       if (model.getNode(s.id) !== undefined) {
         model.upsertNode({
           id: s.id, x: model.getNode(s.id)!.x, y: model.getNode(s.id)!.y,
           label: s.label, team: s.team, name: s.name, description: s.description, live: s.live !== false,
           memberships: effective,
-          ...(s.teams !== undefined && s.teams.length > 0 ? { teams: s.teams } : {}),
         })
       } else {
         const saved = layoutDoc?.nodes[s.id]
@@ -1198,7 +1179,6 @@ export function createPlanningView(deps: PlanningDeps): PlanningView {
         model.upsertNode({
           id: s.id, x, y, label: s.label, team: s.team, name: s.name, description: s.description, live: s.live !== false,
           memberships: effective,
-          ...(s.teams !== undefined && s.teams.length > 0 ? { teams: s.teams } : {}),
         })
       }
     }

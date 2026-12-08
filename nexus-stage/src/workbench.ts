@@ -111,8 +111,7 @@ export interface SessionRow {
   readonly live?: boolean
   /** Final scoped assembly lacks at least one registered node section (#174). */
   readonly nodePromptMissing?: boolean
-  readonly teams?: readonly string[]
-  /** Canvas teams this session is a member of (0.6.6 roster annotation). */
+  /** Canvas teams this session is a member of (0.6.6). */
   readonly canvasTeams?: readonly string[]
 }
 
@@ -126,7 +125,6 @@ export interface RemoteRow {
   readonly via?: string
   readonly workspace?: string
   readonly legacy?: boolean
-  readonly teams?: readonly string[]
   /** Canvas teams on this host that carry this remote handle as a member. */
   readonly canvasTeams?: readonly string[]
 }
@@ -197,7 +195,6 @@ export interface StateBody {
   readonly peerOrg?: readonly PeerOrgRow[]
   /** Production feedback 2026-11-14: the board's 协作提示 (parsed tolerantly by scope-hints-chip.ts). */
   readonly scopeHints?: unknown
-  readonly registry?: { teams?: ReadonlyArray<{ team: string; members: readonly string[]; live?: number }> }
   readonly archivedCount?: number
   /** Settled-archive split by verdict (the receipt outcome vocabulary — 'completed' | 'rejected' | 'failed' | … | 'abandoned' — or 'unclassified'). */
   readonly archivedSplit?: Readonly<Record<string, number>>
@@ -222,9 +219,9 @@ export interface WorkbenchDeps {
   /** gh#41 fleet planning: each tracked peer's published canvas org. */
   peerOrg?: readonly PeerOrgRow[]
   /** gh#34: read the owner three-key panel state (GET /__dsh_a2a/owner-settings). */
-  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamJoinAllowlist?: string[]; teamScope?: boolean; teamScopeInfo?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
+  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamScope?: boolean; teamScopeInfo?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
   /** gh#34: write owner panel changes; true on success (POST the same face). */
-  ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamJoinAllowlist?: string[]; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
+  ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
   /** Same-origin browser-owner request-recovery grant/revoke, never a peer proxy. */
   requestRecovery?(body: RecoveryJson): Promise<RecoveryJson>
   /** gh#41 fleet planning: regulate a REMOTE peer's canvas team (this host
@@ -403,12 +400,12 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   title.appendChild(versionBadge)
   header.appendChild(title)
   // gh#34 owner three-key panel: the header gear opens the inspector panel
-  // (teamJoinAllowlist / teamScope / announce) — 远程建联三件不再翻配置文件。
+  // (teamScope / announce) — 远程建联三件不再翻配置文件。
   const ownerBtn = el('button', 'wb-icon-btn wb-owner-btn')
   ownerBtn.type = 'button'
   ownerBtn.dataset.testid = 'wb-owner-btn'
   ownerBtn.setAttribute('aria-label', '主人设置')
-  ownerBtn.title = '主人设置：席位名 / 入网白名单 / 可见性 / 发布'
+  ownerBtn.title = '主人设置：席位名 / 可见性 / 发布'
   ownerBtn.textContent = '⚙'
   ownerBtn.addEventListener('click', () => { ownerPanelOpen = !ownerPanelOpen; if (!ownerPanelOpen) recoveryOwner?.invalidate(); renderOwnerPanel() })
   header.appendChild(ownerBtn)
@@ -897,7 +894,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   let seatEditor: HTMLElement | undefined
   let ownerPanelOpen = false
   const recoveryOwner = deps.requestRecovery ? createReceiverRecovery(deps.requestRecovery, () => ownerPanelOpen) : undefined
-  let ownerState: { seatNames: Record<string, string>; teamJoinAllowlist: string[]; teamScope: boolean; announce: boolean; announceRestartPending: boolean } | null = null
+  let ownerState: { seatNames: Record<string, string>; teamScope: boolean; announce: boolean; announceRestartPending: boolean } | null = null
   function renderOwnerPanel(): void {
     renderInspector()
     if (!ownerPanelOpen) return
@@ -907,7 +904,6 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       seatEditor = undefined
       ownerState = {
         seatNames: result.seatNames ?? {},
-        teamJoinAllowlist: result.teamJoinAllowlist ?? [],
         teamScope: (result.teamScope ?? result.teamScopeInfo) !== false,
         announce: result.announce === true,
         announceRestartPending: result.announceRestartPending === true,
@@ -948,40 +944,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       return { ok: false, error: result?.error ?? '保存失败' }
     })
     card.appendChild(seatEditor)
-    // ① 入网白名单（精确团队名增删）
-    const alHead = el('div', 'wb-side-head')
-    alHead.textContent = '入网白名单（精确团队名）'
-    card.appendChild(alHead)
-    for (const name of st.teamJoinAllowlist) {
-      const row = el('div', 'wb-member-row')
-      row.appendChild(el('span', 'wb-member-label')).textContent = name
-      const del = el('button', 'wb-member-remove')
-      del.type = 'button'
-      del.textContent = '移除'
-      del.addEventListener('click', () => {
-        void deps.ownerSettingsWrite?.({ teamJoinAllowlist: st.teamJoinAllowlist.filter(n => n !== name) }).then(() => renderOwnerPanel())
-      })
-      row.appendChild(del)
-      card.appendChild(row)
-    }
-    const addForm = el('div', 'wb-member-add')
-    const input = el('input', 'wb-member-manual')
-    input.type = 'text'
-    input.placeholder = 'dsh/团队名（精确，无通配）'
-    input.setAttribute('aria-label', '新增白名单团队名')
-    const addBtn = el('button', 'wb-member-submit')
-    addBtn.type = 'button'
-    addBtn.textContent = '加入'
-    const doAdd = (): void => {
-      const v = input.value.trim()
-      if (v === '' || st.teamJoinAllowlist.includes(v)) return
-      void deps.ownerSettingsWrite?.({ teamJoinAllowlist: [...st.teamJoinAllowlist, v] }).then(() => renderOwnerPanel())
-    }
-    addBtn.addEventListener('click', doAdd)
-    input.addEventListener('keydown', ev => { if (ev.key === 'Enter') doAdd() })
-    addForm.append(input, addBtn)
-    card.appendChild(addForm)
-    // ② 可见性开关 + 精度固化文案
+    // ① 可见性开关 + 精度固化文案
     const tsHead = el('div', 'wb-side-head')
     tsHead.textContent = '团队范围（teamScope）'
     card.appendChild(tsHead)
@@ -997,7 +960,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     const tsNote = el('div', 'wb-hint')
     tsNote.textContent = '一个开关管两件事（属主 2026-11-18）：目录只显示同队，路由也只允许发给同队。关上它，两件一起放开；入网（S3）与签名校验不受影响。'
     card.appendChild(tsNote)
-    // ③ 发布开关（重启生效）
+    // ② 发布开关（重启生效）
     const anHead = el('div', 'wb-side-head')
     anHead.textContent = '节点发布（announce）'
     card.appendChild(anHead)
