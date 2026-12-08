@@ -10,7 +10,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
 import { isConsentKind, type ConsentDecision, type ConsentRecord, type StructuredConsentGate } from '../superagent/host/consent-gate.ts'
 
 const CONSENT_BODY_MAX_BYTES = 16_384
@@ -96,6 +96,7 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
       const proof = browserOwnerProof(connection, req, { deferAudit: true })
       if (!proof.ok) { send(proof.status, { ...proof, next: consentRefusalNext(String(proof.code)) }); return }
       if (proof.delegate !== undefined) {
+        keepControlRefusal(req, 403, 'owner-ui-only') // #1213
         send(403, { ok: false, code: 'owner-ui-only', error: 'structured consent decisions require the browser owner UI; delegates cannot confirm', next: consentRefusalNext('owner-ui-only') })
         return
       }

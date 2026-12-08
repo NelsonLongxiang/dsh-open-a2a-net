@@ -72,6 +72,22 @@ export async function refreshPeerCard(d: Pick<CanvasNotifyDeps, 'cardCache' | 'c
   }
 }
 
+export type CanvasPingRefusalCode = 'canvas-ping-method' | 'canvas-ping-peer' | 'untrusted-origin' | 'canvas-ping-closing'
+
+/**
+ * #282 S1 R6: the one next step of a refused change ping. Fixed text: it says no more about this host than the error does.
+ * @param code - which refusal.
+ * @returns the step to take.
+ */
+export function canvasPingRefusalNext(code: CanvasPingRefusalCode): string {
+  switch (code) {
+    case 'canvas-ping-method': return 'send the ping to /a2a/canvas-changed with POST'
+    case 'canvas-ping-peer': return 'this host takes a ping only from a peer it tracks and has read a card from: have it add your URL as a peer, and send that same URL in X-A2A-Caller-URL'
+    case 'untrusted-origin': return 'fix what the reason in the error names (sign with the key on your card, as the team that card names, with a current time), then ping again'
+    case 'canvas-ping-closing': return 'ping again once this host is back'
+  }
+}
+
 /**
  * Register the receive face and subscribe the send side to the canvas store.
  * @param webServer - the settled host web server.
@@ -147,22 +163,23 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) })
         res.end(text)
       }
+      const refuse = (code: CanvasPingRefusalCode, error: string): void => { send({ ok: false, code, error, next: canvasPingRefusalNext(code) }) }
       // Retain only bounded raw ping bytes for Sig3 verification; cut off oversized uploads.
       let size = 0
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => { size += chunk.length; if (size > 4 * 1024) { req.destroy(); return } chunks.push(chunk) })
       req.on('end', () => {
         void (async () => {
-          if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
+          if (req.method !== 'POST') { refuse('canvas-ping-method', 'POST required'); return }
           // Tracked first, from the claimed URL: it must BE a tracked peer URL
           // whose card is already cached, so verifying the claim never fetches
           // anything a caller chose (no stranger host, no path on a peer).
           const claimed = String(req.headers['x-a2a-caller-url'] ?? '').replace(/\/$/, '')
           const tracked = claimed === '' ? [] : peerStore.list().filter(url => url.replace(/\/$/, '') === claimed && d.cardCache.get(url)?.card !== undefined)
-          if (tracked.length === 0) { send({ ok: false, error: 'caller is not a tracked peer of this host' }); return }
+          if (tracked.length === 0) { refuse('canvas-ping-peer', 'caller is not a tracked peer of this host'); return }
           const claim = await verifyOriginClaim(req, { rawBody: Buffer.concat(chunks) })
-          if (!claim.ok) { send({ ok: false, error: `untrusted-origin: OriginClaim verification failed (${claim.reason})` }); return }
-          if (disposed) { send({ ok: false, error: 'host is shutting down' }); return }
+          if (!claim.ok) { refuse('untrusted-origin', `untrusted-origin: OriginClaim verification failed (${claim.reason})`); return }
+          if (disposed) { refuse('canvas-ping-closing', 'host is shutting down'); return }
           // Rate limit without losing an update: a ping inside the gap is
           // deferred to one trailing refresh at the gap's end, never dropped.
           let refreshed = 0
