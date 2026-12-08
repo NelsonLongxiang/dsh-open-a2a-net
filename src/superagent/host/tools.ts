@@ -565,7 +565,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     inputs: { type: 'object', additionalProperties: true, description: '#888: Per option, what the owner must fill in to choose it: { "<option, copied exactly>": { kind: text | file | text+file, prompt: what to write or attach } }. Use it whenever an answer needs the owner\'s words or files, instead of an unmarked 「其他（请说明）」 option.' },
     files: { type: 'array', items: { type: 'string' }, description: 'Up to 16 files from your workspace the owner should look at to decide (paths relative to it). They show on the card for the owner to download.' },
     supersedes: { type: 'string', description: '#1125: Optional earlier router/observer card ID that this new card supersedes; marks the old card superseded and pushes a stop-hand note to holding seats referencing it.' },
-    ticket_id: { type: 'string', description: '#1125: Optional open ticket ID this card relates to, so its holder receives a stop-hand note when the card is decided, withdrawn, or superseded.' },
+    ticket_id: { type: 'string', description: '#1125: Optional open ticket ID this card relates to, so its holder receives a stop-hand note when the card is decided, withdrawn, or superseded. #1265: with a ticket_id, an option written exactly 「摘绑定保持 blocked」 makes the host take that blocked ticket off its seat when the owner chooses it.' },
   } as const
   type CardArgs = { question?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; reason?: string; files?: string[]; supersedes?: string; ticket_id?: string }
   const raise = (h: SuperagentHost, source: 'router' | 'observer', by: string, args: CardArgs): Record<string, JsonValue> => {
