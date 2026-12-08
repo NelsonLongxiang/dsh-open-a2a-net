@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** #282 S1 (R2a, R2b): join, leave, roster-op, canvas-layout, fleet-canvas-op and cli-publish refusals carry a code and one next step; status and error unchanged. */
+/** #282 S1 (R2a–R2d): join, leave, roster-op, canvas-layout, fleet-canvas-op, cli-publish and canvas refusals carry a code and one next step; status and error unchanged. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -7,9 +7,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { adminRefusalNext, registerAdminFaces } from '../../src/faces/admin.ts'
 import { LayoutStore } from '../../src/layout-store.ts'
+import { CANVAS_MEMBER_CAP, CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['join-session', 'leave-failed', 'roster-method', 'roster-unavailable', 'layout-document', 'layout-action', 'fleet-input', 'fleet-peer-untracked', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-failed', 'cli-publish']
+const CODES = ['join-session', 'leave-failed', 'roster-method', 'roster-unavailable', 'layout-document', 'layout-action', 'fleet-input', 'fleet-peer-untracked', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-failed', 'cli-publish', 'canvas-cli-member', 'canvas-home-lookup', 'canvas-exists', 'canvas-name', 'canvas-member-input', 'canvas-remove-failed', 'canvas-action', 'canvas-failed', 'canvas-confirm', 'canvas-suspended', 'label', 'no-team', 'read-only', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-remove', 'canvas-remove-member', 'canvas-root']
+// set-label hands back the store's own codes; only its fallback is written at the route.
+const STORE_CODES = ['no-team', 'read-only']
 
 function mount(over: Record<string, unknown> = {}) {
   const routes = new Map<string, Handler>()
@@ -26,7 +29,7 @@ function mount(over: Record<string, unknown> = {}) {
     liveRoots: new Map(),
     sessionNodes: new Map(),
     joinedSessions: { has: () => false, add: () => {}, remove: left },
-    teamMemberships: { dropSession: dropped },
+    teamMemberships: { dropSession: dropped, membersOf: () => [] },
     canvasStore: { onChange: () => () => {}, hasTeam: () => false },
     peerStore: { list: () => [] },
     cardCache: new Map(),
@@ -55,7 +58,9 @@ describe('#282 S1 admin refusals carry one next step', () => {
     const sites = [...source.matchAll(/code: '([a-z-]+)',[^\n]*?next: adminRefusalNext\('([a-z-]+)'\)/g)]
     for (const site of sites) expect(site[2]).toBe(site[1])
     expect([...cases].sort()).toEqual([...CODES].sort())
-    expect(sites.map(m => m[1]!).sort()).toEqual([...CODES].sort())
+    const handed = [...source.matchAll(/handedBack\((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*?, '([a-z-]+)'\)/g)].map(m => m[1]!)
+    expect([...sites.map(m => m[1]!), ...handed, ...STORE_CODES].sort()).toEqual([...CODES].sort())
+    expect(readFileSync('src/canvas-store.ts', 'utf8')).toContain("setLabel(name: string, label: unknown): { ok: true } | { ok: false; code: 'read-only' | 'no-team' | 'label'; error: string }")
     expect(new Set([...CODES, 'some-future-code'].map(adminRefusalNext)).size).toBe(CODES.length + 1)
     for (const code of CODES) expect(adminRefusalNext(code)).not.toMatch(/dshod_|\/Users\/|C:\\/)
   })
@@ -138,6 +143,107 @@ describe('#282 S1 admin refusals carry one next step', () => {
   it('fleet-canvas-op: the peer\'s own reply is passed through untouched', async () => {
     expect(await relay().call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: true, removed: false } })
     expect(await relay({ peerFetch: async () => new Response('{"ok":false,"error":"theirs"}', { status: 200 }) }).call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: false, error: 'theirs' } })
+  })
+
+  const canvas = '/__dsh_a2a/canvas'
+  const store = () => new CanvasStore(join(mkdtempSync(join(tmpdir(), 'admin-canvas-')), 'canvas-teams.json'))
+
+  it('canvas: create refusals keep their error and team list, still 200, nothing created', async () => {
+    const canvasStore = store()
+    const face = mount({ canvasStore })
+    expect(await face.call(canvas, { action: 'create', name: 'a/b' })).toEqual({ status: 200, body: { ...refusal('canvas-name', 'invalid, roster-reserved name or team cap reached'), created: false } })
+    expect((await face.call(canvas, { action: 'create', name: 'one' })).body).toEqual({ ok: true, name: 'one', created: true, teams: ['one'] })
+    expect(await face.call(canvas, { action: 'create', name: 'one', requireNew: true }))
+      .toEqual({ status: 200, body: { ...refusal('canvas-exists', 'a canvas team named one already exists: pick another name'), created: false, teams: ['one'] } })
+    expect(canvasStore.list()).toEqual(['one'])
+  })
+
+  it('canvas: what the create step says about names is what the store does', () => {
+    const canvasStore = store()
+    for (const bad of ['', 'x'.repeat(41), 'a/b', '123', 'a@0123abcd']) expect(canvasStore.create(bad), bad).toBeUndefined()
+    expect(canvasStore.create('x'.repeat(40))).toBe('x'.repeat(40))
+    for (let i = 1; i < 64; i += 1) expect(canvasStore.create(`team-${i}`)).toBe(`team-${i}`)
+    expect(canvasStore.create('one-more')).toBeUndefined()
+    for (const said of ['1 to 40', 'without "/"', 'not all digits', '@ and 8 hex digits', 'roster', '64 canvas teams']) expect(adminRefusalNext('canvas-name')).toContain(said)
+  })
+
+  it('canvas: cli-home-options without such a member, and a home lookup that fails', async () => {
+    const cliHomeOptions = vi.fn(async () => { throw new Error('peer down') })
+    const none = mount({ canvasStore: { onChange: () => () => {}, membersOf: () => [] }, cliHomeOptions })
+    expect(await none.call(canvas, { action: 'cli-home-options', name: 'one', id: 'agent/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('canvas-cli-member', 'an existing canvas CLI member is required') })
+    expect(cliHomeOptions).not.toHaveBeenCalled()
+    const member = mount({ canvasStore: { onChange: () => () => {}, membersOf: () => ['agent/0123456789abcdef'] }, cliHomeOptions })
+    expect(await member.call(canvas, { action: 'cli-home-options', name: 'one', id: 'agent/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('canvas-home-lookup', 'fresh home card lookup failed') })
+    expect(cliHomeOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('canvas: remove-member without name or id, a removal that throws (503), an unknown action and an unexpected failure (503)', async () => {
+    const revokeCanvasMember = vi.fn(() => { throw new Error('disk full') })
+    const face = mount({ canvasStore: store(), revokeCanvasMember })
+    for (const body of [{ action: 'remove-member', id: 'session-a' }, { action: 'remove-member', name: 'one' }])
+      expect(await face.call(canvas, body), JSON.stringify(body)).toEqual({ status: 200, body: refusal('canvas-member-input', 'name and id are required') })
+    expect(revokeCanvasMember).not.toHaveBeenCalled()
+    expect(await face.call(canvas, { action: 'remove-member', name: 'one', id: 'session-a' })).toEqual({ status: 503, body: refusal('canvas-remove-failed', 'Error: disk full') })
+    expect(await face.call(canvas, { action: 'wipe' })).toEqual({ status: 200, body: refusal('canvas-action', 'unknown action') })
+    // A root action on a host without the root-team face is unknown there, as the step says.
+    expect(await face.call(canvas, { action: 'set-root', name: 'one' })).toEqual({ status: 200, body: refusal('canvas-action', 'unknown action') })
+    const broken = mount({ canvasStore: { onChange: () => () => {}, list: () => { throw new Error('boom') } } })
+    expect(await broken.call(canvas, { action: 'create', name: 'one' })).toEqual({ status: 503, body: refusal('canvas-failed', 'Error: boom') })
+  })
+
+  const handed = (code: string, extra: Record<string, unknown>) => ({ ok: false, code, next: adminRefusalNext(code), ...extra })
+  const lines = { info: () => {}, warn: () => {}, error: () => {} }
+
+  it('canvas: a confirm-member and a suspended-slot refusal keep their error and the store state', async () => {
+    const canvasStore = store()
+    canvasStore.create('one')
+    const face = mount({ canvasStore, logger: lines, canvasMemberForWrite: async () => ({ ok: false, error: 'member is ambiguous' }) })
+    expect(await face.call(canvas, { action: 'confirm-member', name: 'one', id: 'zone/aaaaaaaa', replacement: 'zone/aaaaaaaa' }))
+      .toEqual({ status: 200, body: { ...handed('canvas-confirm', { error: 'member is ambiguous' }), ...canvasStore.state() } })
+    for (const action of ['restore-suspended', 'delete-suspended'])
+      expect(await face.call(canvas, { action, name: 'one', id: 'zone/aaaaaaaa', revision: -1, expected: [] }), action)
+        .toEqual({ status: 200, body: { ...handed('canvas-suspended', { error: 'canvas version, member slot or suspension records changed; refresh first' }), ...canvasStore.state() } })
+  })
+
+  it('canvas: add-member refused before the write, and a write the store does not take', async () => {
+    const canvasStore = store()
+    canvasStore.create('one')
+    const deps = { canvasStore, logger: lines, cliHomeForAdd: async () => ({ ok: true }) }
+    const refused = mount({ ...deps, canvasMemberForWrite: async () => ({ ok: false, error: 'select an existing linked seed/delegate owner' }) })
+    expect(await refused.call(canvas, { action: 'add-member', name: 'one', id: 'zone/aaaaaaaa' }))
+      .toEqual({ status: 200, body: handed('canvas-add-member', { error: 'select an existing linked seed/delegate owner' }) })
+    const taking = mount({ ...deps, canvasMemberForWrite: async (ref: string) => ({ ok: true, member: ref }) })
+    for (let i = 0; i < CANVAS_MEMBER_CAP; i += 1)
+      expect((await taking.call(canvas, { action: 'add-member', name: 'one', id: `zone/${i.toString(16).padStart(8, '0')}` })).body, String(i)).toEqual(expect.not.objectContaining({ next: expect.anything() }))
+    const full = await taking.call(canvas, { action: 'add-member', name: 'one', id: 'zone/ffffffff' })
+    expect(full).toEqual({ status: 200, body: handed('canvas-add-unsaved', { teams: ['one'], members: canvasStore.membersOf('one') }) })
+    expect(adminRefusalNext('canvas-add-unsaved')).toContain(`at most ${CANVAS_MEMBER_CAP}`)
+  })
+
+  it('canvas: a bare false from remove and remove-member stays bare of an error and gains the step; a removal carries neither', async () => {
+    const canvasStore = store()
+    canvasStore.create('one')
+    const face = mount({ canvasStore, logger: lines })
+    expect(await face.call(canvas, { action: 'remove', name: 'ghost' })).toEqual({ status: 200, body: handed('canvas-remove', { teams: ['one'] }) })
+    expect(await face.call(canvas, { action: 'remove-member', name: 'one', id: 'zone/aaaaaaaa' }))
+      .toEqual({ status: 200, body: handed('canvas-remove-member', { teams: ['one'], members: [] }) })
+    expect(await face.call(canvas, { action: 'remove', name: 'one' })).toEqual({ status: 200, body: { ok: true, teams: [] } })
+  })
+
+  it('canvas: root actions keep their error, a remove-team of no child has none, and a success carries neither', async () => {
+    const canvasStore = store()
+    canvasStore.create('one')
+    const face = mount({ canvasStore, logger: lines, canvasRoot: { store: canvasStore } })
+    expect(await face.call(canvas, { action: 'set-root' })).toEqual({ status: 200, body: { ...handed('canvas-root', { error: 'name (the root canvas team) is required' }), ...canvasStore.state() } })
+    expect((await face.call(canvas, { action: 'set-root', name: 'ghost', root: true })).body).toMatchObject(handed('canvas-root', { error: 'no canvas team ghost' }))
+    const none = await face.call(canvas, { action: 'remove-team', name: 'one', team: 'zone/canvas/other@0123abcd' })
+    expect(none.body).toMatchObject(handed('canvas-root', { roots: [], children: [] }))
+    const ok = await face.call(canvas, { action: 'set-root', name: 'one', root: true })
+    expect(ok.body).toMatchObject({ ok: true, roots: ['one'] })
+    expect(ok.body).not.toHaveProperty('next')
+    expect(ok.body).not.toHaveProperty('code')
   })
 
   it('cli-deposit: a refused publish carries the step; the unsigned admission query stays bare', async () => {

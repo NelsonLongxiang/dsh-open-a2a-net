@@ -424,11 +424,13 @@ describe('#903 P0 card: a delegate\'s request, a pass review, then the browser o
       const again = await review(f, mine.id, mine.sha, 'pass')
       expect(again.p0Card).toMatchObject({ ok: true })
       const cards = ((await json(await f.asOwner('GET', DECISIONS))).decisions as Array<Record<string, any>>).filter(c => c.source === 'blueprint')
-      expect(cards.map(c => c.id)).toContain(pass.p0Card.card)
-      expect(cards.find(c => c.id === pass.p0Card.card)).toMatchObject({ level: 'P0', by: mine.id, options: ['批准执行', '不执行'], recommended: '' })
-      expect(cards.find(c => c.id === again.p0Card.card)?.id).toBe(again.p0Card.card)
+      // The second pass is a newer review of the same blueprint: its card replaces the first on the owner's desk (#903 gap 2), so one stands.
+      expect(again.p0Card.superseded).toBe(pass.p0Card.card)
+      expect(again.p0Card.card).not.toBe(pass.p0Card.card)
+      expect(cards.map(c => c.id)).toEqual([again.p0Card.card])
+      expect(cards.find(c => c.id === again.p0Card.card)).toMatchObject({ level: 'P0', by: mine.id, options: ['批准执行', '不执行'], recommended: '' })
       // What the owner reads: the blueprint, who asked, the difference as the host sees it, the review and what voids the card.
-      const text = String(cards.find(c => c.id === pass.p0Card.card)?.reason)
+      const text = String(cards.find(c => c.id === again.p0Card.card)?.reason)
       for (const part of [mine.id, mine.sha.slice(0, 12), 'Orchestrator', 'ops-p0', 'checked', '72 小时', '只执行一次']) expect(text, part).toContain(part)
     } finally { await f.dispose() }
   })

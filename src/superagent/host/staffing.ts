@@ -25,6 +25,7 @@ import { GITHUB_REPOS_MAX, REPO_RE, parseSettings, type TeamSettings } from './p
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { normalizeOriginClaimByPeer } from '../../origin-claim-by-peer.ts'
 import { parseSeatNames } from '../../owner-settings.ts'
+import { formatRulesetHistoryNote, type BlueprintHistoryAttribution } from './blueprint-audit.ts'
 
 /**
  * #808 P4 (owner 2026-11-23: "all the parameters" means the A2A ones): the team's A2A settings a blueprint may set with
@@ -135,6 +136,8 @@ export interface StaffingDeps {
    * taken off the owner's desk and voided in the ledger, so no entry point can leave an orphan card behind.
    */
   readonly onWithdrawn?: (id: string, reason?: string) => void
+  /** #903 B7: optional delegate request thread + pass-review attribution for ruleset history lines. */
+  readonly blueprintAttribution?: (entry: StaffingEntry) => BlueprintHistoryAttribution | undefined
   readonly now: () => string
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   readonly team: (teamId: string) => StaffingTeam | undefined
@@ -686,9 +689,8 @@ export class StaffingExecutor {
   private async step(input: StaffingOpInput, resolve: (team: unknown) => string | undefined, created: Map<string, string>, onUndo: (fn: () => boolean | Promise<boolean>) => void, entry: StaffingEntry): Promise<{ ok: true; result?: Record<string, string> } | { ok: false; error: string }> {
     const p = input.params
     const by = 'staffing'
-    // TB4: each rule set the change writes gets one line in its history; an undo gets one too.
-    const drafted = entry.by.session !== undefined ? `由组队顾问蓝图 ${entry.id} 起草` : `编制变更 ${entry.id}（${entry.source}）`
-    const note = `${drafted}，主人确认于 ${entry.agreed?.at ?? this.d.now()}`
+    // TB4 / #903 B7: each rule set the change writes gets one line in its history (with request + pass-review attribution when present); an undo gets one too.
+    const { drafted, note } = formatRulesetHistoryNote(entry, entry.agreed?.at ?? this.d.now(), this.d.blueprintAttribution?.(entry))
     const history = (team: StaffingTeam, scope: string, reason: string): void => { try { team.recordRuleChange?.(scope, { by: entry.by.session !== undefined ? 'builder' : 'staffing', reason }) } catch { /* the history is a record, not the change */ } }
     if (input.op === 'team.create') {
       const canvas = p.canvas as string, router = p.router as string

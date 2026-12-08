@@ -29,6 +29,7 @@ import {
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
 import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
+import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
 import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
@@ -127,8 +128,8 @@ export interface BuilderBlueprintFaceDeps {
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
   /** #903 P0 card: raise (or find) the node-local card of a blueprint that now holds a pass review. */
   readonly raiseCard?: (id: string) => { ok: true; card: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string }
-  /** #903 P0 card: the card a blueprint has, and where it stands. */
-  readonly cardOf?: (id: string) => { card: string; state: string } | undefined
+  /** #903 P0 card / Slice 4: the card a blueprint has, with terminal & reconciliation state. */
+  readonly cardOf?: (id: string) => BuilderBlueprintCardState | { readonly card: string; readonly state: string } | undefined
   readonly now?: () => number
   /** #852 B0: this host's id (`<team>@<fingerprint>`) and, when it has one, a generation, for the read-only standing-authorization preview. Absent: the host binding is unprovable. */
   readonly hostIdentity?: () => { readonly id: string; readonly generation?: string }
@@ -204,6 +205,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           const entry = d.blueprints.getEntry(id)
           if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
           const nowMs = d.blueprints.now?.() ?? Date.now()
+          const p0Card = d.blueprints.cardOf?.(entry.id)
           send(200, {
             ok: true,
             blueprint: buildBlueprintView(entry, {
@@ -214,7 +216,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
               thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
               nowMs,
             }),
-            ...(d.blueprints.cardOf?.(entry.id) !== undefined ? { p0Card: d.blueprints.cardOf(entry.id) } : {}),
+            ...(p0Card !== undefined ? { p0Card } : {}),
           })
           return
         }
