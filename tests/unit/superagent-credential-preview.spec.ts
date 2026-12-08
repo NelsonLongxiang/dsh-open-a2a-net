@@ -12,6 +12,10 @@ describe('a preview of an audited call', () => {
     expect(preview).toContain('curl -H "Authorization: <redacted>" https://example.test/a')
   })
 
+  it('keeps the code after a header readable', () => {
+    expect(redactedPreview({ code: 'h.set("Authorization", token); read("notes.txt")' })).toContain('read("notes.txt")')
+  })
+
   it('shows the end of a long call', () => {
     expect(overCapPreview('bash', { command: `echo ${'x '.repeat(ANALYSIS_CAP)}; cat notes.txt` })).toContain('; cat notes.txt')
   })

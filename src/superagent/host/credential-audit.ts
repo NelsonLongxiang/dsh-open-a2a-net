@@ -174,22 +174,38 @@ const MARK = '\u0001'
 const blank = (value: string): string => MARK.repeat(value.length)
 
 /**
- * The value of an Authorization header, whole: what is inside the quotes that open it, or
- * else the rest of its line up to what would end a header in a command. The second form is a key on a line of its own
- * with its value on the next, which is how an argument object reads here.
+ * The value of an Authorization or x-api-key header, whole: what is inside the quotes that open it, or else the rest of
+ * its line up to what would end a header in a command. Between the name and the value: a separator, also after a
+ * subscript, or the "value" field of a name-and-value pair.
  */
-const AUTHORIZATION_VALUE = /(authorization(?:\\?["'`])?(?:[ \t]*[:=,][ \t]*(?:\r?\n[ \t]+)?|[ \t]+(?=(?:bearer|basic|token|digest|apikey)[ \t])))(?:(\\?["'`])(?=[ \t]*[^\s;|&<>)"'`])([^\r\n]*?)(?=\2|[\r\n]|$)|([^\s"'`;|&<>\\][^\r\n"'`;|&<>]*))/gi
-const AUTHORIZATION_LINE = /^((?:proxy-)?authorization\n)([^\r\n]+)/gim
+const HEADER_VALUE = /((?:authorization|x-api-key)(?:\\?["'`])?\]?(?:[ \t]*,\s*(?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|:=|[:=])[ \t]*|[ \t]*(?:===?|!==?|=>|:=|[:=,])[ \t]*(?:\r?\n[ \t]+)?|[ \t]+(?=(?:bearer|basic|token|digest|apikey)[ \t])))(?:(\\?["'`])(?=[ \t]*[^\s;|&<>)"'`])([^\r\n]*?)(?=\2|[\r\n]|$)|([^\s"'`;|&<>\\][^\r\n"'`;|&<>]*))/gi
+/** A header written inside one pair of quotes: its value runs to the quote that closes them, past any other kind. */
+const QUOTED_HEADER = /(["'])((?:proxy-)?(?:authorization|x-api-key)[ \t]*:[ \t]*)((?:[^"'\\\r\n]|\\.|(?!\1)["'])+)/gi
+/** A name-and-value pair with the value first. */
+const VALUE_BEFORE_NAME = /((?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?(["'`]))((?:(?!\2)[^\\\r\n])+)(?=\\?\2\s*,\s*(?:\\?["'`])?(?:name|key|header)(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?["'`](?:(?:proxy-)?authorization|x-api-key))/gi
+/** A key on a line of its own with its value on the next, which is how an argument object reads here. */
+const HEADER_LINE = /^((?:(?:proxy-)?authorization|x-api-key)\n(?:value\n)?)([^\r\n]+)/gim
+/** The strings joined on to a blanked one, with `+` or `.` or by standing against it, names between them or not. */
+const JOINED_ON = /(\u0001[ \t]*\\?["'`])((?:(?:[ \t]*[+.][ \t]*(?:[A-Za-z_$][\w$]*[ \t]*[+.][ \t]*)*)?\\?(["'`])(?:(?!\3)[^\\\r\n])*\\?\3)+)/g
+const STRING = /(["'`])((?:(?!\1)[^\\\r\n])*)(\\?\1)/g
 
 /** `text` with what looks like a secret value overwritten in place. */
 function masked(text: string): string {
   return text
-    .replace(AUTHORIZATION_LINE, (_all, key: string, value: string) => key + blank(value))
-    .replace(AUTHORIZATION_VALUE, (_all, name: string, quote: string | undefined, inside: string | undefined, bare: string | undefined) =>
+    .replace(HEADER_LINE, (_all, key: string, value: string) => key + blank(value))
+    .replace(QUOTED_HEADER, (_all, quote: string, name: string, value: string) => quote + name + blank(value))
+    .replace(VALUE_BEFORE_NAME, (_all, lead: string, _quote: string, value: string) => lead + blank(value))
+    .replace(HEADER_VALUE, (_all, name: string, quote: string | undefined, inside: string | undefined, bare: string | undefined) =>
       quote === undefined ? name + blank(bare!) : name + quote + blank(inside!))
+    .replace(JOINED_ON, (_all, lead: string, chain: string) => lead + chain.replace(STRING, (_one, open: string, value: string, close: string) => open + blank(value) + close))
     .replace(/\b(Bearer|Basic|token|password|passwd|secret|api[_-]?key|authorization)("?\s*[:=]\s*"?|\s+)([^\s"'&,}]{4,})/gi,
       (_all, name: string, between: string, value: string) => name + between + blank(value))
     .replace(/[A-Za-z0-9+/_-]{24,}={0,2}/g, blank)
+}
+
+/** A run of white space as one, so that padding cannot put a value out of reach of its name in a preview's window. */
+function compact(text: string): string {
+  return text.replace(/\s{2,}/g, run => !run.includes('\n') ? ' ' : /[ \t]$/.test(run) ? '\n ' : '\n')
 }
 
 /** A masked text as it is shown: each blanked run as one word, white space collapsed. */
@@ -224,12 +240,12 @@ function redactedEnd(text: string, size: number): string {
 
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
 export function redactedPreview(args: unknown, cap = 200): string {
-  return redacted(headOf(callText(args), Math.max(PREVIEW_WINDOW, cap * 4))).slice(0, cap)
+  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4))).slice(0, cap)
 }
 
 /** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
 export function overCapPreview(tool: string, args: unknown, each = 100): string {
-  const text = analyzedText(tool, args) ?? callText(args)
+  const text = compact(analyzedText(tool, args) ?? callText(args))
   return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW).slice(-each)}`
 }
 
