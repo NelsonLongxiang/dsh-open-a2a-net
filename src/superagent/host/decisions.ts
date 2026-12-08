@@ -133,6 +133,8 @@ export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => de
 
 /** One access a summary card stands for. */
 export interface CardAccess { readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string }
+/** How long an access kept on a summary card may wait to be written, so a burst of them is one write. */
+export const ACCESS_WRITE_MS = 1_000
 /** How many of the accesses it stands for a summary card keeps, the newest. */
 export const ACCESSES_KEPT = 50
 /** The proposer name of the card that stands for a session's accesses while its credential cards are at the limit. */
@@ -288,7 +290,26 @@ export class DecisionBook {
     return before - this.cards.length
   }
 
+  private pendingWrite: ReturnType<typeof setTimeout> | undefined
+  private writeFailed: ((error: unknown) => void) | undefined
+
+  /** Write what is waiting to be written, now. */
+  flush(): void {
+    if (this.pendingWrite !== undefined) this.save()
+  }
+
+  private saveSoon(failed: ((error: unknown) => void) | undefined): void {
+    this.writeFailed = failed
+    if (this.pendingWrite !== undefined) return
+    this.pendingWrite = setTimeout(() => {
+      try { this.flush() } catch (error) { this.writeFailed?.(error) }
+    }, ACCESS_WRITE_MS)
+    this.pendingWrite.unref?.()
+  }
+
   private save(): void {
+    // This write carries whatever was waiting.
+    if (this.pendingWrite !== undefined) { clearTimeout(this.pendingWrite); this.pendingWrite = undefined }
     if (!this.observerStorageReady) throw new Error('decision book unreadable')
     this.prune()
     mkdirSync(dirname(this.path), { recursive: true })
@@ -364,13 +385,16 @@ export class DecisionBook {
     return true
   }
 
-  /** Keeps one more access on an open summary card; `reason` rewrites the card's words for the new count. */
-  recordAccess(id: string, access: CardAccess, reason: (count: number) => string): boolean {
+  /**
+   * Keeps one more access on an open summary card; `reason` rewrites the card's words for the new count. The write waits
+   * up to {@link ACCESS_WRITE_MS} (or goes with the next one); `failed` hears a write that did not happen.
+   */
+  recordAccess(id: string, access: CardAccess, reason: (count: number) => string, failed?: (error: unknown) => void): boolean {
     const card = this.open().find(c => c.id === id)
     if (card === undefined) return false
     const accessCount = (card.accessCount ?? 0) + 1
     this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount, reason: reason(accessCount) } : c)
-    this.save()
+    this.saveSoon(failed)
     return true
   }
 
