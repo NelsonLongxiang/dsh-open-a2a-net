@@ -17,7 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { readObserverContext, type ObserverContextAudit } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
@@ -46,6 +46,7 @@ import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type Re
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
+import { namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
@@ -386,6 +387,7 @@ export class SuperagentHost {
       reportFor: (ticketId, member, state, summary) => { this.engine.report(ticketId, { state, summary: clip(summary, 2_000) }); this.relayReport(ticketId, state, summary); this.pass(); void member },
       ticket: id => this.store.tickets.get(id), trigger: id => this.store.triggers.get(id), logger: d.logger,
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
+      resolveSuccessor: member => this.named?.successorOf(member),
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -572,6 +574,7 @@ export class SuperagentHost {
       resolveMember: value => this.resolveMember(value), memberName: member => this.displayName(member),
       declares: (caller, capability) => d.callerDeclares?.(caller, capability) === true,
       setMember: (ticketId, member) => this.executor.setMember(ticketId, member), clearMember: ticketId => this.executor.clearMember(ticketId),
+      onSeatMoved: (previousMember, nextMember) => this.executor.remapMember(previousMember, nextMember),
       lastMemberOf: ticketId => this.executor.lastMemberOf(ticketId),
       fileQuestion: (ticketId, question) => this.decisions.forTicket({ ticketId, by: 'host', question, spec: { level: 'P1', options: [WAIT, SWAP], recommended: WAIT }, at: this.now() }),
       profiled: () => this.membersProfiled(), tellRouter: text => { const router = this.settingsValue.router; if (router !== undefined && router !== '') this.d.deliverToSession(router, `${text}\n${this.memberListLine()}`) },
@@ -873,6 +876,37 @@ export class SuperagentHost {
     if (resolved.kind === 'unattributed') return
     this.memberEvent(sessionId, 'idle', resolved.kind === 'run' ? resolved.run : undefined)
   }
+  /** #1281: what a ticket was asked as, for matching a prompt or a summary against it. */
+  private faceOf(ticket: Ticket): TicketFace {
+    const asked = ticket.inputs.flatMap(input => input.kind === 'trigger' ? [this.store.triggers.get(input.triggerId)?.text ?? ''] : input.kind === 'note' ? [input.text] : [])
+    return { named: [ticket.title, ticket.mandate.scope, this.store.triggers.get(ticket.origin.triggerId)?.text ?? ''], referred: [...asked, ...(ticket.follows ?? []).map(f => f.thread)] }
+  }
+  /** #1281: the open tickets a member holds that an owner-side prompt does not name: what the prompt asks is not theirs. */
+  private unnamedHeld(member: string, text: string): Ticket[] {
+    return this.executor.list().filter(b => b.member === member).map(b => this.store.tickets.get(b.ticketId))
+      .filter((t): t is Ticket => t !== undefined && t.ended === undefined && !namesTicket(text, t.id, this.faceOf(t)))
+  }
+  /** #1281: the line an owner-side prompt carries to a member holding a ticket it is not about. */
+  proxyPromptNotice(member: string, text: string): string | undefined {
+    const held = this.unnamedHeld(member, text)
+    if (held.length === 0) return undefined
+    const named = held.map(t => `${t.id}「${clip(t.title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '), 60)}」`).join('、')
+    return `[superagent] 这条代输入没有经工单，不是工单 ${named} 的输入。它的结果不要用 a2a_ticket_report 报进该单：直接在会话里回复；需要成单就用 a2a_ticket_request 提出。`
+  }
+  /** #1281: such a prompt was delivered. */
+  notedProxyPrompt(member: string, text: string): void { this.executor.markProxied(member, this.unnamedHeld(member, text).map(t => t.id)) }
+  /**
+   * #1281: a ready to ask about once: the seat took such a prompt while holding the ticket, and the summary says nothing
+   * of the ticket. The member repeats it with `confirm` when it is the ticket's own result.
+   */
+  readyNeedsConfirm(member: string, ticketId: string, summary: string): { readonly ok: false; readonly code: 'confirm-ticket'; readonly ticketId: string; readonly error: string } | undefined {
+    const held = this.executor.list().find(b => b.member === member && b.ticketId === ticketId)
+    const ticket = this.store.tickets.get(ticketId)
+    if (held?.proxied !== true || ticket === undefined || ticket.ended !== undefined) return undefined
+    if (speaksOfTicket(summary, ticket.id, this.faceOf(ticket))) return undefined
+    return { ok: false, code: 'confirm-ticket', ticketId, error: `这张单在你手上时收到过不属于它的代输入，而这份摘要看不出和工单 ${ticketId}「${clip(ticket.title, 60)}」有关。确实是本单的结果，就带 confirm: true 再报一次；是代输入那件事的结果，就不要报进本单：直接在会话里回复，或用 a2a_ticket_request 另开。` }
+  }
+
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */
@@ -1617,7 +1651,8 @@ export class SuperagentHost {
       if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
       // #1265: a ticket unbound on purpose is neither lost nor to be handed back to its old seat.
       if (this.executor.isUnbound(latest.id)) continue
-      const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const rawCandidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      const candidate = rawCandidate !== undefined ? (pool.includes(rawCandidate) ? rawCandidate : (this.named.successorOf(rawCandidate) ?? rawCandidate)) : undefined
       const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
       if (eligible) {
         const report = latest.report
@@ -1636,6 +1671,9 @@ export class SuperagentHost {
           const after = this.store.tickets.get(ticket.id)
           const current = after?.assignments.find(a => a.id === latest.id)
           if (after === undefined || after.ended !== undefined || current === undefined || current.state === 'ended') {
+            if (after !== undefined && after.ended === undefined && current?.state === 'ended' && current.endedReason === 'hostRestarted') {
+              this.executor.noteRestartInterrupted(ticket.id, candidate, latest.id, runOf(binding))
+            }
             this.executor.dropBinding(binding.assignmentId)
           }
         }
@@ -5049,17 +5087,31 @@ export class SuperagentHost {
         return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence requires valid head SHA, base, tree SHA, and verdict' }
       }
     }
-    let binding
+    let binding: ReturnType<MemberExecutor['bindingFor']>
+    let restartClaim: { readonly ticket: Ticket; readonly assignment: Assignment } | undefined
     if (run !== undefined) {
       const checked = this.executor.checkRun(member, ticketId, run)
       if (!checked.ok) {
-        return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
+        if (!checked.stale && checked.reason === 'restart-pending') {
+          restartClaim = this.executor.restartPendingFor(member, checked.ticketId)
+          if (restartClaim === undefined) {
+            return { ok: true, stale: true, reconciled: true, ticketId: checked.ticketId, stage: undefined }
+          }
+        } else {
+          return { ok: true, stale: true, reconciled: true, ticketId: ticketId ?? checked.consumed?.ticketId ?? '', stage: undefined }
+        }
+      } else {
+        binding = checked.binding
       }
-      binding = checked.binding
     } else if (ticketId !== undefined) {
       binding = this.executor.bindingFor(member, ticketId)
-      if (binding === undefined) return this.notYours(member, ticketId)
-      if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+      if (binding === undefined) {
+        restartClaim = this.executor.restartPendingFor(member, ticketId)
+        if (restartClaim === undefined) return this.notYours(member, ticketId)
+        if (this.executor.requiresRunAttribution(member, restartClaim.ticket.id)) {
+          return { ok: true, stale: true, reconciled: true, ticketId: restartClaim.ticket.id, stage: undefined }
+        }
+      } else if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
         return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
       }
     } else {
@@ -5076,47 +5128,76 @@ export class SuperagentHost {
       } else {
         // #1051: no run context and attribution not required — allow sole parked fallback after restart.
         binding = this.executor.soleParkedOf(member)
-        if (binding === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
-        if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
+        if (binding === undefined) {
+          restartClaim = this.executor.restartPendingFor(member)
+          if (restartClaim === undefined) return { ok: false, code: 'not-assigned', error: 'no ticket is assigned to this session' }
+        } else if (this.executor.isRunConsumed(runOf(binding)) !== undefined || this.executor.requiresRunAttribution(member, binding.ticketId)) {
           return { ok: true, stale: true, reconciled: true, ticketId: binding.ticketId, stage: undefined }
         }
       }
     }
-    const current = this.store.tickets.get(binding.ticketId)
-    if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, binding.assignmentId)) {
+    if (restartClaim !== undefined) {
+      if (this.executor.hasPendingReconcile() || this.settingsValue.paused || this.named.held(restartClaim.ticket.id) || this.splitHeld(restartClaim.ticket.id)) {
+        return {
+          ok: false,
+          code: 'restart-pending',
+          ticketId: restartClaim.ticket.id,
+          error: `ticket ${restartClaim.ticket.id} is held for post-restart reconciliation or pause and cannot accept a report yet. Read its current state via a2a_ticket_read (ticket_id=${restartClaim.ticket.id}) and report again once it resumes.`,
+        }
+      }
+    }
+    const targetTicketId = binding !== undefined ? binding.ticketId : restartClaim!.ticket.id
+    const targetAssignmentId = binding !== undefined ? binding.assignmentId : restartClaim!.assignment.id
+    const current = this.store.tickets.get(targetTicketId)
+    if (report.state === 'dropped' && current !== undefined && agentLedEnd(current, targetAssignmentId)) {
       return { ok: false, code: 'agent-cannot-end', error: 'an agent\'s message cannot end this ticket: only a person (or the owner\'s stop) can. Keep working within the scope, or report blocked with a question for the person.' }
     }
     // #1125 S2: do not let a member report ready on a ticket with an unread decision card stop-hand notice
     // (superseded, decided, withdrawn, or corrected) until it reads the card via a2a_ticket_read kind=card.
     if (report.state === 'ready') {
-      const pendingNotice = this.pendingCardNoticeForTicket(member, binding.ticketId)
+      const pendingNotice = this.pendingCardNoticeForTicket(member, targetTicketId)
       if (pendingNotice !== undefined) {
         return {
           ok: false,
           code: 'card-notice-unread',
-          ticketId: binding.ticketId,
+          ticketId: targetTicketId,
           cardId: pendingNotice.cardId,
           notice: pendingNotice.notice,
-          error: `ticket ${binding.ticketId} has an unacknowledged decision card stop-hand notice (${pendingNotice.cardId}): ${pendingNotice.notice} Inspect it via a2a_ticket_read kind=card card_id=${pendingNotice.cardId} first, or report dropped/blocked/failed.`,
+          error: `ticket ${targetTicketId} has an unacknowledged decision card stop-hand notice (${pendingNotice.cardId}): ${pendingNotice.notice} Inspect it via a2a_ticket_read kind=card card_id=${pendingNotice.cardId} first, or report dropped/blocked/failed.`,
         }
       }
     }
     const parsedPull = pullRequest !== undefined ? parsePullRequest(pullRequest) : undefined
     if (pullRequest !== undefined) {
-      const refused = this.followPullRequest(binding.ticketId, pullRequest)
+      const refused = this.followPullRequest(targetTicketId, pullRequest)
       if (refused !== undefined) return refused
     }
+    let rollbackRestartClaim: (() => void) | undefined
+    if (binding === undefined) {
+      try {
+        const claimed = this.executor.claimPendingForRestart(restartClaim!.ticket, restartClaim!.assignment, member)
+        binding = claimed.binding
+        rollbackRestartClaim = claimed.rollback
+      } catch (error) {
+        return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const resolvedBinding = binding
     let intent: string | undefined
     if (input !== undefined) {
       try {
         this.recoverDeliveries()
-        intent = this.deliverables.prepare(this.deliveryMetadata(binding.ticketId, binding.assignmentId, member, input))
-      } catch { return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' } }
+        intent = this.deliverables.prepare(this.deliveryMetadata(resolvedBinding.ticketId, resolvedBinding.assignmentId, member, input))
+      } catch {
+        rollbackRestartClaim?.()
+        return { ok: false, code: 'deliverable-storage', error: 'delivery ledger unavailable; report not accepted' }
+      }
     }
     let ticket: Ticket
     try {
       ticket = this.store.atomic(() => {
-        const accepted = this.engine.report(binding.ticketId, report)
+        if (restartClaim !== undefined) this.engine.assignmentStarted(resolvedBinding.ticketId, resolvedBinding.assignmentId)
+        const accepted = this.engine.report(resolvedBinding.ticketId, report)
         if (intent !== undefined) {
           // Existing TicketInput kind, no upstream/schema change. This witness commits with the accepted report.
           accepted.inputs.push(authoredNote({ id: 'deliverable-intent:' + intent, kind: 'note', text: 'Accepted final-delivery declaration', at: this.now() }, 'host'))
@@ -5125,6 +5206,7 @@ export class SuperagentHost {
         return accepted
       })
     } catch (error) {
+      rollbackRestartClaim?.()
       if (intent !== undefined) { try { this.deliverables.discard(intent) } catch { /* unmatched intent is never a row */ } }
       return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) }
     }

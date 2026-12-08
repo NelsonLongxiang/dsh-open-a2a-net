@@ -72,6 +72,8 @@ export interface MemberExecutorDeps {
   readonly capacity?: (member: string) => number
   /** superagent-root-team: a member whose work goes on through this host's restart (a child team on its own host). */
   readonly outlivesRestart?: (member: string) => boolean
+  /** #1268: follow `move-seat` replacements so restarted/queued tickets prefer the replacement session for the same seat. */
+  readonly resolveSuccessor?: (member: string) => string | undefined
 }
 
 /** Runs a prepare command: whether it exited 0, and the end of what it printed. */
@@ -103,6 +105,8 @@ interface Binding {
   card?: 'sending' | 'unknown'
   /** #965 T08 Rule B: workspace prepare completed while supersede reconcile barrier was active; deliver card once cleared. */
   deferredAssign?: true
+  /** #1281: an owner-side prompt that was not this ticket's reached the seat while it held this Assignment. */
+  proxied?: true
 }
 
 /** A binding's run id; bindings stored before runs had ids use their start time. */
@@ -229,6 +233,21 @@ export interface ConsumedRun {
   readonly assignmentId: string
   readonly member: string
   readonly operationId: string
+  readonly at: string
+}
+
+/** #1268: pre-restart member affinity recorded when a running assignment ends with `hostRestarted`. */
+export interface RestartOrigin {
+  readonly member: string
+  readonly fromAssignmentId: string
+  readonly at: string
+}
+
+/** #1268: pre-restart run id mapped to the open ticket so late pre-restart reports land on the restarted assignment. */
+export interface RestartedRun {
+  readonly ticketId: string
+  readonly member: string
+  readonly fromAssignmentId: string
   readonly at: string
 }
 
@@ -365,6 +384,10 @@ export class MemberExecutor implements Executor {
   private unbound: Record<string, UnboundTicket>
   /** #965 T08: consumed run generations (delivery-released or superseded) for stale-callback & replay isolation. */
   private consumedRuns: Record<string, ConsumedRun>
+  /** #1268: pre-restart preferred member per open ticket whose running assignment was interrupted by `hostRestarted`. */
+  private restartOrigin: Record<string, RestartOrigin>
+  /** #1268: pre-restart run ids from `hostRestarted` assignments so reports with old run ids land on the restarted assignment. */
+  private restartedRuns: Record<string, RestartedRun>
   /** #965 T08: host-persisted formal report/PR delivery witnesses keyed by run id. */
   private runDeliveries: Record<string, RunDeliveryWitness>
   /** #965 T08 Rule A: host-observed PR/merge snapshots keyed by `${ticketId}\0${thread}` (never set by member report). */
@@ -435,6 +458,8 @@ export class MemberExecutor implements Executor {
     this.slotReleases = stored.slotReleases ?? []
     this.unbound = stored.unbound ?? {}
     this.consumedRuns = stored.consumedRuns ?? {}
+    this.restartOrigin = stored.restartOrigin ?? {}
+    this.restartedRuns = stored.restartedRuns ?? {}
     this.runDeliveries = stored.runDeliveries ?? {}
     this.hostPrObservations = stored.hostPrObservations ?? {}
     for (const rec of this.slotReleases) {
@@ -511,10 +536,10 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; unbound?: Record<string, UnboundTicket>; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; unbound?: Record<string, UnboundTicket>; consumedRuns?: Record<string, ConsumedRun>; restartOrigin?: Record<string, RestartOrigin>; restartedRuns?: Record<string, RestartedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; unbound?: Record<string, unknown>; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; unbound?: Record<string, unknown>; consumedRuns?: Record<string, unknown>; restartOrigin?: Record<string, unknown>; restartedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -566,6 +591,21 @@ export class MemberExecutor implements Executor {
             && typeof v.member === 'string' && typeof v.operationId === 'string' && typeof v.at === 'string'
         }),
       )
+      const restartOrigin = Object.fromEntries(
+        Object.entries(raw.restartOrigin && typeof raw.restartOrigin === 'object' && !Array.isArray(raw.restartOrigin) ? raw.restartOrigin : {}).filter((entry): entry is [string, RestartOrigin] => {
+          const v = entry[1] as Partial<RestartOrigin> | null | undefined
+          return v !== null && typeof v === 'object'
+            && typeof v.member === 'string' && typeof v.fromAssignmentId === 'string' && typeof v.at === 'string'
+        }),
+      )
+      const restartedRuns = Object.fromEntries(
+        Object.entries(raw.restartedRuns && typeof raw.restartedRuns === 'object' && !Array.isArray(raw.restartedRuns) ? raw.restartedRuns : {}).filter((entry): entry is [string, RestartedRun] => {
+          const v = entry[1] as Partial<RestartedRun> | null | undefined
+          return v !== null && typeof v === 'object'
+            && typeof v.ticketId === 'string' && typeof v.member === 'string'
+            && typeof v.fromAssignmentId === 'string' && typeof v.at === 'string'
+        }),
+      )
       const runDeliveries = Object.fromEntries(
         Object.entries(raw.runDeliveries && typeof raw.runDeliveries === 'object' && !Array.isArray(raw.runDeliveries) ? raw.runDeliveries : {}).filter((entry): entry is [string, RunDeliveryWitness] => {
           const v = entry[1] as Partial<RunDeliveryWitness> | null | undefined
@@ -587,7 +627,7 @@ export class MemberExecutor implements Executor {
       return {
         workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos, ticketCards,
         ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}),
-        ticketPriorities, schedulingAudit, slotReleases, unbound, consumedRuns, runDeliveries, hostPrObservations, priorityStreak, lastMembers,
+        ticketPriorities, schedulingAudit, slotReleases, unbound, consumedRuns, restartOrigin, restartedRuns, runDeliveries, hostPrObservations, priorityStreak, lastMembers,
         ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}),
         ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}),
       }
@@ -608,6 +648,9 @@ export class MemberExecutor implements Executor {
     if (consumedEntries.length > CONSUMED_RUNS_CAP) {
       this.consumedRuns = Object.fromEntries(consumedEntries.slice(-CONSUMED_RUNS_CAP))
     }
+    this.restartOrigin = Object.fromEntries(Object.entries(this.restartOrigin).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
+    const restartedEntries = Object.entries(this.restartedRuns).filter(([, row]) => { const t = this.d.ticket(row.ticketId); return t !== undefined && !t.ended })
+    this.restartedRuns = Object.fromEntries(restartedEntries.length > CONSUMED_RUNS_CAP ? restartedEntries.slice(-CONSUMED_RUNS_CAP) : restartedEntries)
     const deliveryEntries = Object.entries(this.runDeliveries)
     if (deliveryEntries.length > CONSUMED_RUNS_CAP) {
       this.runDeliveries = Object.fromEntries(deliveryEntries.slice(-CONSUMED_RUNS_CAP))
@@ -621,7 +664,7 @@ export class MemberExecutor implements Executor {
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketCards: this.ticketCards, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, unbound: this.unbound, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketCards: this.ticketCards, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, unbound: this.unbound, consumedRuns: this.consumedRuns, restartOrigin: this.restartOrigin, restartedRuns: this.restartedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -674,14 +717,241 @@ export class MemberExecutor implements Executor {
     const named = Object.entries(this.ticketMembers).filter(([, m]) => m.named && m.member === member).map(([id]) => id)
     return [...new Set([...held, ...named])].filter(open)
   }
+  /** #1268: follow `move-seat` replacements only when `member` is absent from the active pool so live members are never hijacked. */
+  private resolvePreferred(member: string, members: readonly string[] = this.d.members()): string {
+    if (members.includes(member)) return member
+    return this.d.resolveSuccessor?.(member) ?? member
+  }
+
+  /**
+   * #1268: true iff the ticket's latest assignment was reached from `fromAssignmentId` solely through consecutive
+   * `hostRestarted` interruptions. Any non-restart retry/failure/reassignment breaks the chain so pre-restart
+   * reports can never complete a later assignment.
+   */
+  private isContinuousHostRestartChain(ticket: Ticket, fromAssignmentId: string): boolean {
+    const assignments = ticket.assignments
+    const fromIdx = assignments.findIndex(a => a.id === fromAssignmentId)
+    if (fromIdx < 0 || fromIdx >= assignments.length - 1) return false
+    for (let i = fromIdx; i < assignments.length - 1; i++) {
+      const row = assignments[i]!
+      if (row.state !== 'ended' || row.endedReason !== 'hostRestarted') return false
+    }
+    return true
+  }
+
+  /** #1268: drop restart-origin affinity and pre-restart run mappings for a ticket (e.g. after explicit reassignment or supersede). */
+  private clearRestartOrigin(ticketId: string): boolean {
+    let changed = false
+    if (this.restartOrigin[ticketId] !== undefined) {
+      Reflect.deleteProperty(this.restartOrigin, ticketId)
+      changed = true
+    }
+    for (const [run, row] of Object.entries(this.restartedRuns)) {
+      if (row.ticketId === ticketId) {
+        Reflect.deleteProperty(this.restartedRuns, run)
+        changed = true
+      }
+    }
+    return changed
+  }
+
+  /** #1268: record in-memory pre-restart member affinity and old run mapping when a running assignment ends with `hostRestarted`. */
+  private recordRestartInterrupted(ticketId: string, member: string, fromAssignmentId: string, oldRun?: string): void {
+    const members = this.d.members()
+    const held = this.ticketMembers[ticketId]
+    // If move-seat (remapMember) or an explicit naming already pointed this ticket at another member before restart, keep that target.
+    const sourceMember = held !== undefined && held.member !== member ? held.member : member
+    const preferred = this.resolvePreferred(sourceMember, members)
+    const at = new Date().toISOString()
+    if (held?.named === true) {
+      const namedPreferred = this.resolvePreferred(held.member, members)
+      if (namedPreferred !== held.member) this.ticketMembers[ticketId] = { member: namedPreferred, named: true }
+    } else {
+      this.ticketMembers[ticketId] = { member: preferred, named: false }
+    }
+    const existingOrigin = this.restartOrigin[ticketId]
+    const ticket = this.d.ticket(ticketId)
+    // Preserve the earliest origin in a consecutive hostRestarted chain so earlier pre-restart runs also stay valid across double restarts.
+    const keepChain = existingOrigin !== undefined
+      && this.resolvePreferred(existingOrigin.member, members) === preferred
+      && ticket !== undefined
+      && this.isContinuousHostRestartChain(ticket, existingOrigin.fromAssignmentId)
+    this.restartOrigin[ticketId] = {
+      member: preferred,
+      fromAssignmentId: keepChain ? existingOrigin.fromAssignmentId : fromAssignmentId,
+      at,
+    }
+    if (oldRun !== undefined && oldRun !== '') {
+      this.restartedRuns[oldRun] = { ticketId, member: preferred, fromAssignmentId, at }
+    }
+    delete this.lastMembers[ticketId]
+    this.lastMembers[ticketId] = preferred
+  }
+
+  /** #1268: persist pre-restart affinity & old run mapping after an orphaned running assignment is interrupted by `hostRestarted`. */
+  noteRestartInterrupted(ticketId: string, member: string, fromAssignmentId: string, oldRun?: string): void {
+    this.recordRestartInterrupted(ticketId, member, fromAssignmentId, oldRun)
+    this.save()
+  }
+
+  /** #1268: remap persisted member affinity/history when a seat moves from `from` to `to` via `move-seat`. */
+  remapMember(from: string, to: string): void {
+    if (from === to) return
+    let changed = false
+    for (const [ticketId, held] of Object.entries(this.ticketMembers)) {
+      if (held.member === from) {
+        this.ticketMembers[ticketId] = { ...held, member: to }
+        changed = true
+      }
+    }
+    for (const [ticketId, member] of Object.entries(this.lastMembers)) {
+      if (member === from) {
+        this.lastMembers[ticketId] = to
+        changed = true
+      }
+    }
+    for (const [ticketId, origin] of Object.entries(this.restartOrigin)) {
+      if (origin.member === from) {
+        this.restartOrigin[ticketId] = { ...origin, member: to }
+        changed = true
+      }
+    }
+    for (const [run, row] of Object.entries(this.restartedRuns)) {
+      if (row.member === from) {
+        this.restartedRuns[run] = { ...row, member: to }
+        changed = true
+      }
+    }
+    if (changed) {
+      this.save()
+      queueMicrotask(() => this.launch())
+    }
+  }
+
+  /** #1268: whether `member` still owns the pre-restart affinity for open `ticketId` on a continuous `hostRestarted` chain. */
+  private canUseRestartOrigin(ticketId: string, member: string): boolean {
+    const ticket = this.d.ticket(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) return false
+    const origin = this.restartOrigin[ticketId]
+    if (origin === undefined) return false
+    if (!this.isContinuousHostRestartChain(ticket, origin.fromAssignmentId)) {
+      if (this.clearRestartOrigin(ticketId)) {
+        try { this.save() } catch { /* best-effort stale cleanup */ }
+      }
+      return false
+    }
+    const members = this.d.members()
+    if (this.resolvePreferred(origin.member, members) !== member) return false
+    const held = this.ticketMembers[ticketId]
+    if (held !== undefined && this.resolvePreferred(held.member, members) !== member) return false
+    if ([...this.bindings, ...this.parked].some(b => b.ticketId === ticketId && b.member !== member)) return false
+    const out = this.d.excluded?.(ticketId) ?? []
+    return members.includes(member) && !out.includes(member)
+  }
+
+  /**
+   * #1268: locate a post-restart `pending` assignment waiting for `member` (either by explicit `ticketId`, or when
+   * `ticketId` is omitted and `member` has a unique eligible restart-pending ticket).
+   */
+  restartPendingFor(member: string, ticketId?: string): { readonly ticket: Ticket; readonly assignment: Assignment } | undefined {
+    const matchTicket = (id: string): { readonly ticket: Ticket; readonly assignment: Assignment } | undefined => {
+      if (!this.canUseRestartOrigin(id, member)) return undefined
+      const ticket = this.d.ticket(id)
+      const latest = ticket?.assignments.at(-1)
+      if (ticket === undefined || ticket.ended !== undefined || latest === undefined || latest.state !== 'pending') return undefined
+      return { ticket, assignment: latest }
+    }
+    if (ticketId !== undefined) return matchTicket(ticketId)
+    const matches: Array<{ readonly ticket: Ticket; readonly assignment: Assignment }> = []
+    for (const id of Object.keys(this.restartOrigin)) {
+      const hit = matchTicket(id)
+      if (hit !== undefined) matches.push(hit)
+    }
+    return matches.length === 1 ? matches[0] : undefined
+  }
+
+  /**
+   * #1268: atomically bind a post-restart `pending` assignment to its original (or `move-seat` successor) member so a
+   * pre-restart report can land on the current assignment. Uses an active slot when the member and team cap have room,
+   * or a parked binding when the member is currently busy on another ticket (preserving concurrency invariants).
+   */
+  claimPendingForRestart(ticket: Ticket, assignment: Assignment, member: string): { readonly binding: Binding; readonly rollback: () => void } {
+    const prevBindings = [...this.bindings]
+    const prevParked = [...this.parked]
+    const prevWaiting = [...this.waiting]
+    const prevRefused = this.refused.get(assignment.id)
+    const prevTicketMember = this.ticketMembers[ticket.id] === undefined ? undefined : { ...this.ticketMembers[ticket.id]! }
+    const prevLastMember = this.lastMembers[ticket.id]
+    const prevWorkspace = this.assignmentWorkspaces[assignment.id + ':' + member]
+
+    const rollback = (): void => {
+      this.bindings = prevBindings
+      this.parked = prevParked
+      this.waiting = prevWaiting
+      if (prevRefused !== undefined) this.refused.set(assignment.id, prevRefused)
+      else this.refused.delete(assignment.id)
+      if (prevTicketMember === undefined) Reflect.deleteProperty(this.ticketMembers, ticket.id)
+      else this.ticketMembers[ticket.id] = prevTicketMember
+      if (prevLastMember === undefined) Reflect.deleteProperty(this.lastMembers, ticket.id)
+      else this.lastMembers[ticket.id] = prevLastMember
+      if (prevWorkspace === undefined) Reflect.deleteProperty(this.assignmentWorkspaces, assignment.id + ':' + member)
+      else this.assignmentWorkspaces[assignment.id + ':' + member] = prevWorkspace
+      try { this.save() } catch { /* caller already handling failure */ }
+    }
+
+    const cap = this.d.maxConcurrent?.() ?? 0
+    const mode: 'active' | 'parked' = this.available(member) && (cap === 0 || this.bindings.length < cap) ? 'active' : 'parked'
+    const binding: Binding = { member, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run: newRun() }
+    this.waiting = this.waiting.filter(w => w.assignmentId !== assignment.id)
+    this.refused.delete(assignment.id)
+    this.captureWorkspace(assignment.id, member)
+    if (mode === 'active') this.bindings.push(binding)
+    else this.parked.push(binding)
+    if (this.ticketMembers[ticket.id]?.named !== true) this.ticketMembers[ticket.id] = { member, named: false }
+    delete this.lastMembers[ticket.id]
+    this.lastMembers[ticket.id] = member
+    try {
+      this.save()
+    } catch (error) {
+      rollback()
+      throw error
+    }
+    return { binding, rollback }
+  }
+
+  /** #1268: members specifically preferred by another currently-waiting ticket (named or restarted), so un-designated tickets pick idle peers first. */
+  private preferredWaitingMembers(excludeTicketId?: string, members: readonly string[] = this.d.members()): ReadonlySet<string> {
+    const reserved = new Set<string>()
+    for (const w of this.waiting) {
+      if (w.ticketId === excludeTicketId) continue
+      const held = this.ticketMembers[w.ticketId]
+      if (held === undefined) continue
+      const preferred = this.resolvePreferred(held.member, members)
+      const out = this.d.excluded?.(w.ticketId) ?? []
+      if (!out.includes(preferred)) reserved.add(preferred)
+    }
+    return reserved
+  }
+
   /** Members with no ticket bound — for a ticket of a repository, only that repository's members. */
   private free(ticketId?: string): string[] {
+    const members = this.d.members()
     const out = ticketId !== undefined ? this.d.excluded?.(ticketId) ?? [] : []
     const held = ticketId !== undefined ? this.ticketMembers[ticketId] : undefined
     // A session the owner took this work off is never offered it again, even when the router names it.
-    if (held !== undefined && !out.includes(held.member)) return this.d.members().filter(m => m === held.member && this.available(m))
+    if (held !== undefined) {
+      const preferred = this.resolvePreferred(held.member, members)
+      if (!out.includes(preferred)) {
+        if (members.includes(preferred)) return this.available(preferred) ? [preferred] : []
+        if (held.named) return []
+      }
+    }
     const repo = ticketId !== undefined ? this.ticketRepos[ticketId] : undefined
-    return this.d.members().filter(m => this.available(m) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    const candidates = members.filter(m => this.available(m) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    if (candidates.length <= 1) return candidates
+    const reserved = this.preferredWaitingMembers(ticketId, members)
+    if (reserved.size === 0) return candidates
+    return [...candidates.filter(m => !reserved.has(m)), ...candidates.filter(m => reserved.has(m))]
   }
 
   private available(member: string): boolean {
@@ -718,6 +988,10 @@ export class MemberExecutor implements Executor {
 
   /** The member the router named for a ticket (design D5). It waits for that member and goes to nobody else. */
   setMember(ticketId: string, member: string): void {
+    const origin = this.restartOrigin[ticketId]
+    if (origin !== undefined && this.resolvePreferred(origin.member) !== this.resolvePreferred(member)) {
+      this.clearRestartOrigin(ticketId)
+    }
     this.ticketMembers[ticketId] = { member, named: true }
     this.save()
     queueMicrotask(() => this.launch())
@@ -732,8 +1006,10 @@ export class MemberExecutor implements Executor {
 
   /** Named dispatch N4: the ticket is no longer kept for a member (the requester chose another one). */
   clearMember(ticketId: string): void {
-    if (this.ticketMembers[ticketId] === undefined) return
-    Reflect.deleteProperty(this.ticketMembers, ticketId)
+    const hadMember = this.ticketMembers[ticketId] !== undefined
+    if (hadMember) Reflect.deleteProperty(this.ticketMembers, ticketId)
+    const clearedOrigin = this.clearRestartOrigin(ticketId)
+    if (!hadMember && !clearedOrigin) return
     this.save()
   }
 
@@ -770,6 +1046,8 @@ export class MemberExecutor implements Executor {
     }
     const prevPriorityState = this.ticketPriorities[input.ticketId]
     const prevMemberState = existingMember === undefined ? undefined : { ...existingMember }
+    const prevRestartOrigin = { ...this.restartOrigin }
+    const prevRestartedRuns = { ...this.restartedRuns }
     const audit: SchedulingAuditEntry = {
       id: `sched-${randomBytes(6).toString('hex')}`,
       ticketId: input.ticketId,
@@ -790,8 +1068,15 @@ export class MemberExecutor implements Executor {
       }
     }
     if (input.member === null) {
-      if (existingMember?.named === true) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
+      if (existingMember?.named === true) {
+        Reflect.deleteProperty(this.ticketMembers, input.ticketId)
+        this.clearRestartOrigin(input.ticketId)
+      }
     } else if (typeof input.member === 'string') {
+      const origin = this.restartOrigin[input.ticketId]
+      if (origin !== undefined && this.resolvePreferred(origin.member) !== this.resolvePreferred(input.member)) {
+        this.clearRestartOrigin(input.ticketId)
+      }
       this.ticketMembers[input.ticketId] = { member: input.member, named: true }
     }
     this.schedulingAudit.push(audit)
@@ -803,6 +1088,8 @@ export class MemberExecutor implements Executor {
       else this.ticketPriorities[input.ticketId] = prevPriorityState
       if (prevMemberState === undefined) Reflect.deleteProperty(this.ticketMembers, input.ticketId)
       else this.ticketMembers[input.ticketId] = prevMemberState
+      this.restartOrigin = prevRestartOrigin
+      this.restartedRuns = prevRestartedRuns
       throw error
     }
     queueMicrotask(() => this.launch())
@@ -913,6 +1200,14 @@ export class MemberExecutor implements Executor {
     }
   }
 
+  /** #1281: remember, on each of these tickets' bindings of this member, that a prompt outside the ticket reached the seat. */
+  markProxied(member: string, ticketIds: readonly string[]): void {
+    const marked = [...this.bindings, ...this.parked].filter(b => b.member === member && ticketIds.includes(b.ticketId) && b.proxied !== true)
+    if (marked.length === 0) return
+    for (const binding of marked) binding.proxied = true
+    this.save()
+  }
+
   /** #965 T08: separate slot-occupancy projections across all configured members. */
   slotProjections(): readonly MemberSlotProjection[] {
     return this.d.members().map(member => this.slotStateOf(member))
@@ -920,18 +1215,40 @@ export class MemberExecutor implements Executor {
 
   /**
    * #965 T08 Rule A: verify whether a report/callback naming `run` still matches the live unconsumed binding.
+   * #1268: a pre-restart `hostRestarted` run from the original (or `move-seat` successor) member resolves onto the
+   * current live binding or reports `restart-pending` when the restarted assignment is still waiting for that member.
    * Any consumed or mismatched run is reported as `stale: true` so late callbacks reconcile without touching newer work.
    */
   checkRun(
     member: string,
     ticketId: string | undefined,
     run: string,
-  ): { readonly ok: true; readonly binding: Binding } | { readonly ok: false; readonly stale: true; readonly reason: 'run-consumed' | 'run-mismatch'; readonly consumed?: ConsumedRun } {
+  ):
+    | { readonly ok: true; readonly binding: Binding }
+    | { readonly ok: false; readonly stale: false; readonly reason: 'restart-pending'; readonly ticketId: string; readonly assignmentId: string }
+    | { readonly ok: false; readonly stale: true; readonly reason: 'run-consumed' | 'run-mismatch'; readonly consumed?: ConsumedRun } {
     const consumed = this.consumedRuns[run]
     if (consumed !== undefined) return { ok: false, stale: true, reason: 'run-consumed', consumed }
     const binding = ticketId === undefined ? this.bindingOf(member) : this.bindingFor(member, ticketId)
-    if (binding === undefined || runOf(binding) !== run) return { ok: false, stale: true, reason: 'run-mismatch' }
-    return { ok: true, binding }
+    if (binding !== undefined && runOf(binding) === run) return { ok: true, binding }
+    const restarted = this.restartedRuns[run]
+    if (restarted !== undefined && (ticketId === undefined || restarted.ticketId === ticketId) && this.canUseRestartOrigin(restarted.ticketId, member)) {
+      const ticket = this.d.ticket(restarted.ticketId)
+      if (ticket === undefined || ticket.ended !== undefined || !this.isContinuousHostRestartChain(ticket, restarted.fromAssignmentId)) {
+        return { ok: false, stale: true, reason: 'run-mismatch' }
+      }
+      const current = this.bindingFor(member, restarted.ticketId)
+      if (current !== undefined) {
+        const currentConsumed = this.consumedRuns[runOf(current)]
+        if (currentConsumed !== undefined) return { ok: false, stale: true, reason: 'run-consumed', consumed: currentConsumed }
+        return { ok: true, binding: current }
+      }
+      const latest = ticket.assignments.at(-1)
+      if (latest !== undefined && latest.state === 'pending') {
+        return { ok: false, stale: false, reason: 'restart-pending', ticketId: ticket.id, assignmentId: latest.id }
+      }
+    }
+    return { ok: false, stale: true, reason: 'run-mismatch' }
   }
 
   /**
@@ -1078,7 +1395,7 @@ export class MemberExecutor implements Executor {
       reason: input.reason,
       ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
     }
-    const before = { bindings: this.bindings, parked: this.parked, consumed: { ...this.consumedRuns }, releases: [...this.slotReleases], unbound: { ...this.unbound }, members: { ...this.ticketMembers } }
+    const before = { bindings: this.bindings, parked: this.parked, consumed: { ...this.consumedRuns }, releases: [...this.slotReleases], unbound: { ...this.unbound }, members: { ...this.ticketMembers }, restartOrigin: { ...this.restartOrigin }, restartedRuns: { ...this.restartedRuns } }
     this.bindings = this.bindings.filter(b => b.assignmentId !== binding.assignmentId)
     this.parked = this.parked.filter(b => b.assignmentId !== binding.assignmentId)
     this.consumedRuns[run] ??= { kind: 'unbind-blocked', ticketId: binding.ticketId, assignmentId: binding.assignmentId, member: binding.member, operationId: record.operationId, at: input.at }
@@ -1086,11 +1403,14 @@ export class MemberExecutor implements Executor {
     this.unbound[binding.ticketId] = { assignmentId: binding.assignmentId, member: binding.member, at: input.at }
     // The next dispatch takes whichever seat is free then, so the old holder is no longer kept for it.
     Reflect.deleteProperty(this.ticketMembers, binding.ticketId)
+    // #1268: nor is it kept by a host restart: no affinity, and no run from before one, brings the ticket back.
+    this.clearRestartOrigin(binding.ticketId)
     try {
       this.save()
     } catch (error) {
       this.bindings = before.bindings; this.parked = before.parked; this.consumedRuns = before.consumed
       this.slotReleases = before.releases; this.unbound = before.unbound; this.ticketMembers = before.members
+      this.restartOrigin = before.restartOrigin; this.restartedRuns = before.restartedRuns
       return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
     }
     this.deferredIdle.delete(binding.assignmentId); this.retries.delete(binding.assignmentId); this.chainSent.delete(binding.assignmentId); this.inputSentSeq.delete(binding.assignmentId)
@@ -1161,11 +1481,14 @@ export class MemberExecutor implements Executor {
     const prevReleases = [...this.slotReleases]
     const prevPriorities = Object.fromEntries(Object.entries(this.ticketPriorities).map(([k, v]) => [k, { ...v }]))
     const prevMembers = Object.fromEntries(Object.entries(this.ticketMembers).map(([k, v]) => [k, { ...v }]))
+    const prevRestartOrigin = { ...this.restartOrigin }
+    const prevRestartedRuns = { ...this.restartedRuns }
     const prevAudit = [...this.schedulingAudit]
 
     const wasActive = activeBinding !== undefined
     if (wasActive) this.bindings = this.bindings.filter(b => b !== activeBinding)
     else this.parked = this.parked.filter(b => b !== parkedBinding)
+    this.clearRestartOrigin(oldBinding.ticketId)
     this.consumedRuns[liveRun] = {
       kind: 'supersede',
       ticketId: oldBinding.ticketId,
@@ -1214,6 +1537,10 @@ export class MemberExecutor implements Executor {
           }
         }
         if (input.member !== undefined) {
+          const newOrigin = this.restartOrigin[input.newTicketId]
+          if (newOrigin !== undefined && this.resolvePreferred(newOrigin.member) !== this.resolvePreferred(input.member)) {
+            this.clearRestartOrigin(input.newTicketId)
+          }
           this.ticketMembers[input.newTicketId] = { member: input.member, named: true }
         }
         audit = {
@@ -1239,6 +1566,8 @@ export class MemberExecutor implements Executor {
       this.slotReleases = prevReleases
       this.ticketPriorities = prevPriorities
       this.ticketMembers = prevMembers
+      this.restartOrigin = prevRestartOrigin
+      this.restartedRuns = prevRestartedRuns
       this.schedulingAudit = prevAudit
       return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
     }
@@ -1313,12 +1642,13 @@ export class MemberExecutor implements Executor {
       // Ticket 877ca64f: the same exclusion free() applies, so a ticket nobody may take says so instead of "launching".
       const out = this.d.excluded?.(ticketId) ?? []
       const held = this.ticketMembers[ticketId]
+      const preferred = held !== undefined ? this.resolvePreferred(held.member, members) : undefined
       const base = {
         ticketId,
         assignmentId,
         priority,
         // #965: only a seat somebody named, and only while free() would still keep the ticket for it.
-        ...(held?.named === true && !out.includes(held.member) ? { designated: held.member } : {}),
+        ...(held?.named === true && preferred !== undefined && !out.includes(preferred) ? { designated: preferred } : {}),
         ...(pState !== undefined ? { priorityReason: pState.reason, priorityBy: pState.by, priorityAt: pState.at, ...(pState.approval !== undefined ? { priorityApproval: pState.approval } : {}) } : {}),
       }
       const free = (q: QueuedAssignment): QueuedAssignment => {
@@ -1330,9 +1660,12 @@ export class MemberExecutor implements Executor {
       if (this.d.paused?.() === true) return { ...base, reason: 'paused' }
       if (cap > 0 && this.bindings.length >= cap) return { ...base, reason: 'at-cap' }
       const excluded = (): QueuedAssignment => ({ ...base, reason: 'all-excluded', member: out[0]! })
-      if (held !== undefined && !out.includes(held.member)) {
-        if (!members.includes(held.member)) return { ...base, reason: 'member-absent', member: held.member }
-        return this.available(held.member) ? free({ ...base, reason: 'launching', member: held.member }) : { ...base, reason: 'member-busy', member: held.member }
+      if (held !== undefined && preferred !== undefined && !out.includes(preferred)) {
+        if (!members.includes(preferred)) {
+          if (held.named) return { ...base, reason: 'member-absent', member: preferred }
+        } else {
+          return this.available(preferred) ? free({ ...base, reason: 'launching', member: preferred }) : { ...base, reason: 'member-busy', member: preferred }
+        }
       }
       const repo = this.ticketRepos[ticketId]
       if (repo !== undefined) {
@@ -1353,8 +1686,15 @@ export class MemberExecutor implements Executor {
    * on each held assignment, so an earlier assignment's report cannot carry over to a new holder.
    */
   loadOf(member: string): { active: number; queued: number; blocked: number; waiting: number; since?: string } {
+    const members = this.d.members()
     const held = [...this.bindings, ...this.parked].filter(b => b.member === member)
-    const queued = new Set(this.waiting.filter(w => this.ticketMembers[w.ticketId]?.member === member).map(w => w.ticketId)).size
+    const queued = new Set(this.waiting.filter(w => {
+      const m = this.ticketMembers[w.ticketId]
+      if (m === undefined) return false
+      const preferred = this.resolvePreferred(m.member, members)
+      const out = this.d.excluded?.(w.ticketId) ?? []
+      return preferred === member && !out.includes(preferred) && members.includes(preferred)
+    }).map(w => w.ticketId)).size
     const tickets = new Set<string>()
     let blocked = 0, waiting = 0
     for (const binding of held) {
@@ -1384,12 +1724,26 @@ export class MemberExecutor implements Executor {
    * named a departed member for waits, and is returned so the router can choose again (design D7a).
    */
   membersLeft(pool: ReadonlySet<string>): string[] {
+    const poolList = [...pool]
     const orphaned: string[] = []
     let changed = false
     for (const [ticketId, held] of Object.entries(this.ticketMembers)) {
-      if (pool.has(held.member)) continue
+      const preferred = this.resolvePreferred(held.member, poolList)
+      if (pool.has(preferred)) {
+        if (preferred !== held.member) { this.ticketMembers[ticketId] = { ...held, member: preferred }; changed = true }
+        continue
+      }
       if (held.named) orphaned.push(ticketId)
       else { Reflect.deleteProperty(this.ticketMembers, ticketId); changed = true }
+    }
+    for (const [ticketId, origin] of Object.entries(this.restartOrigin)) {
+      const preferred = this.resolvePreferred(origin.member, poolList)
+      if (!pool.has(preferred)) {
+        if (this.clearRestartOrigin(ticketId)) changed = true
+      } else if (preferred !== origin.member) {
+        this.restartOrigin[ticketId] = { ...origin, member: preferred }
+        changed = true
+      }
     }
     if (changed) this.save()
     return orphaned
@@ -1582,7 +1936,9 @@ export class MemberExecutor implements Executor {
         if (launchedPriority === 'priority' && normalWaiting) this.priorityStreak += 1
         else this.priorityStreak = 0
         if (bound === undefined) { this.captureWorkspace(assignment.id, member); bound = { member, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run }; this.bindings.push(bound) }
-        if (this.ticketMembers[ticket.id] === undefined) this.ticketMembers[ticket.id] = { member, named: false }
+        if (this.ticketMembers[ticket.id]?.named !== true) this.ticketMembers[ticket.id] = { member, named: false }
+        const origin = this.restartOrigin[ticket.id]
+        if (origin !== undefined && this.resolvePreferred(origin.member) !== member) this.clearRestartOrigin(ticket.id)
         delete this.lastMembers[ticket.id]
         this.lastMembers[ticket.id] = member
         this.save()
@@ -1975,7 +2331,12 @@ export class MemberExecutor implements Executor {
       // a replaced Assignment frees its member, and the new one launches like any other (the engine queued it through start).
       const after = this.d.ticket(binding.ticketId)
       const current = after?.assignments.find(a => a.id === binding.assignmentId)
-      if (after === undefined || after.ended || current === undefined || current.state === 'ended') this.bindings = this.bindings.filter(b => b !== binding)
+      if (after === undefined || after.ended || current === undefined || current.state === 'ended') {
+        if (after !== undefined && !after.ended && current?.state === 'ended' && current.endedReason === 'hostRestarted') {
+          this.recordRestartInterrupted(ticket.id, binding.member, assignment.id, runOf(binding))
+        }
+        this.bindings = this.bindings.filter(b => b !== binding)
+      }
     }
     this.save()
     if (!this.hasPendingReconcile()) queueMicrotask(() => this.launch())

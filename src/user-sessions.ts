@@ -80,6 +80,10 @@ export interface UserSessionsDeps {
   role(id: string): SeatRole
   /** Mark a live session as holding text from beyond this host (the relay lineage mark). */
   taint(id: string): void
+  /** #1281: what the seat must know about the work it holds when a prompt reaches it from outside that work. */
+  ticketNotice?(id: string, text: string): string | undefined
+  /** #1281: such a prompt was delivered. */
+  prompted?(id: string, text: string): void
   readonly idem: PromptIdempotency
 }
 
@@ -223,9 +227,12 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
   const deliver = (): { ok: true; response: Record<string, unknown> } | UserRefusal => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
+    // A notice that cannot be made never stops the owner's line.
+    let notice: string | undefined
+    try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
     const message: UserMessage = {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
-      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf)}\n${text}` }],
+      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf)}\n${notice === undefined ? '' : `${notice}\n`}${text}` }],
       source: { kind: 'a2a-owner-proxy', delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), mode, ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }) },
     }
     // Registered after the audit line and before the delivery, in one synchronous stretch: a concurrent retry sees it, a throw below undoes it.
@@ -234,6 +241,7 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
       if (typeof input.callerTaint !== 'string' || input.callerTaint !== '') deps.taint(id)
       if (mode === 'queue') agent.followup(message); else agent.steer(message)
       if (mode === 'trigger') response.woken = readSeatStatus(deps.agent(id)) === 'running'
+      try { deps.prompted?.(id, text) } catch { /* the line is delivered; only the later question is lost */ }
     } catch (error) {
       if (typeof requestId === 'string') deps.idem.revoke(requestId)
       return refuse(500, 'deliver-failed', `delivery failed: ${error instanceof Error ? error.message : String(error)}`)

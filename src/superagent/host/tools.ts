@@ -354,6 +354,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The ticket this report is about: the id on its assignment card.' },
       state: { type: 'string', required: true, description: 'progress | waiting | ready | blocked | failed | dropped' },
+      confirm: { type: 'boolean', description: 'Only after the host answered confirm-ticket: this ready is this ticket\'s own result.' },
       summary: { type: 'string', required: true, description: 'What changed, with evidence; links for results.' },
       deliverable: { type: 'object', properties: { result: { type: 'string', required: true }, to: { type: 'string', required: true } }, additionalProperties: false, description: 'Only with ready: a usable final result handed to the owner/business recipient; {result: a link the recipient can open directly (GitHub, workbench page) or the result itself in brief — workspace-relative paths and file numbers cannot be opened by the owner, to: recipient}. Omit on pickup/transfer/review/intermediate reports.' },
       peer_channel: { type: 'object', additionalProperties: true, description: 'Request seven days of messaging to one teammate on this held ticket. Summary is the reason. Leave custom decision fields empty.' },
@@ -373,7 +374,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('ticket report', value) },
     presentCall: args => ({ card: 'generic', title: `ticket report: ${String(args.state)}`, kind: 'other', rawInput: args }),
-    execute: async (args: { ticket_id: string; state: string; summary: string; deliverable?: unknown; delivery_evidence?: { head?: string; base?: string; tree?: string; verdict?: string }; run_id?: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
+    execute: async (args: { ticket_id: string; state: string; summary: string; confirm?: boolean; deliverable?: unknown; delivery_evidence?: { head?: string; base?: string; tree?: string; verdict?: string }; run_id?: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
@@ -425,6 +426,9 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (remind !== undefined) return json(remind) as Record<string, JsonValue>
       // The ids ride in the summary, so the router and the owner see what the ticket left in the team's memory.
       const summary = ygl.length > 0 ? `${said}\nygl: ${ygl.join(', ')}` : said
+      // #1281: after a prompt outside this ticket, a ready that says nothing of the ticket is asked about once.
+      const unrelated = args.state === 'ready' && args.confirm !== true && h.settings.serves?.members.includes(me) !== true ? h.readyNeedsConfirm(me, ticketId, said) : undefined
+      if (unrelated !== undefined) return json(unrelated) as Record<string, JsonValue>
       const question = args.question === 'null' ? null : str(args.question)
       // A question reaches the owner as a decision card, so it must say what to decide between and what you would do (C1, C2).
       const decision = typeof question === 'string' ? parseDecision(args) : undefined
