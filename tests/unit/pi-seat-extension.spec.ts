@@ -5,7 +5,7 @@
  * fence are the code under test.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -130,28 +130,87 @@ describe('stale lock reclaim compares ownership (#688 re-review R1)', () => {
     expect(ext.holdsSeatLock(path, 'live')).toBe(true)
   })
 
+  it('a dead reclaim mutex is reclaimed atomically with no leftover guard or mutex files (#1266)', async () => {
+    const ext = await load(mkdtempSync(join(tmpdir(), 'pi-seat-')))
+    const path = ext.seatStatePath(A, HOST)
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(`${path}.lock`, JSON.stringify({ pid: deadPid(), token: 'dead-lock' }))
+    writeFileSync(`${path}.lock.reclaim`, JSON.stringify({ pid: deadPid(), token: 'dead-reclaim' }))
+    expect(ext.takeSeatLock(path, 'token-live')).toBe('taken')
+    expect(ext.holdsSeatLock(path, 'token-live')).toBe(true)
+    const leftovers = readdirSync(join(path, '..')).filter(name => name.includes('.reclaim') || name.includes('.new-') || name.includes('.stale-'))
+    expect(leftovers).toEqual([])
+  })
+
   it('real processes racing for one dead lock: exactly one takes it, and it still holds it after the others are done', async () => {
     const { spawn } = await import('node:child_process')
     const dir = mkdtempSync(join(tmpdir(), 'pi-seat-race-'))
     const path = join(dir, 'seat.json')
     // A file URL, not a path: import() of a Windows path (D:\…) is not a URL scheme it accepts (#688 C3).
     const module = new URL('../../pi/extension/a2a-seat.ts', import.meta.url).href
-    for (let round = 0; round < 5; round++) {
-      writeFileSync(`${path}.lock`, JSON.stringify({ pid: deadPid(), token: 'dead' }))
-      const start = Date.now() + 400
-      const child = `const m = await import(${JSON.stringify(module)}); while (Date.now() < ${String(start)}); const token = 't' + process.pid; const got = m.takeSeatLock(${JSON.stringify(path)}, token); await new Promise(r => setTimeout(r, 300)); console.log(JSON.stringify({ got, holds: m.holdsSeatLock(${JSON.stringify(path)}, token) })); if (got === 'taken') m.dropSeatLock(${JSON.stringify(path)}, token)`
-      const results = await Promise.all(Array.from({ length: 6 }, () => new Promise<{ got: string; holds: boolean }>((resolve, reject) => {
-        const p = spawn(process.execPath, ['--input-type=module', '-e', child], { stdio: ['ignore', 'pipe', 'pipe'] })
-        let out = '', err = ''
-        p.stdout.on('data', d => { out += String(d) })
+    // Two-phase stdin/stdout barrier (#1266): every child finishes importing first, then all contend simultaneously,
+    // and the winner keeps holding the lock until every contender has finished its attempt (no wall-clock drop race).
+    const child = [
+      `const m = await import(${JSON.stringify(module)});`,
+      `const rl = (await import('node:readline')).createInterface({ input: process.stdin });`,
+      `const nextLine = () => new Promise(res => rl.once('line', res));`,
+      `process.stdout.write('READY\\n');`,
+      `await nextLine();`,
+      `const token = 't' + process.pid;`,
+      `const got = m.takeSeatLock(${JSON.stringify(path)}, token);`,
+      `process.stdout.write('GOT ' + JSON.stringify({ got }) + '\\n');`,
+      `await nextLine();`,
+      `const holds = m.holdsSeatLock(${JSON.stringify(path)}, token);`,
+      `process.stdout.write('DONE ' + JSON.stringify({ got, holds }) + '\\n');`,
+      `if (got === 'taken') m.dropSeatLock(${JSON.stringify(path)}, token);`,
+      `rl.close();`,
+    ].join(' ')
+
+    for (let round = 0; round < 6; round++) {
+      writeFileSync(`${path}.lock`, JSON.stringify({ pid: deadPid(), token: `dead-${String(round)}` }))
+      if (round % 2 === 1) writeFileSync(`${path}.lock.reclaim`, JSON.stringify({ pid: deadPid(), token: `dead-mx-${String(round)}` }))
+      const workers = Array.from({ length: 8 }, () => {
+        const p = spawn(process.execPath, ['--input-type=module', '-e', child], { stdio: ['pipe', 'pipe', 'pipe'] })
+        let buf = '', err = ''
+        let onReady: (() => void) | undefined
+        let onGot: ((v: { got: string }) => void) | undefined
+        let onDone: ((v: { got: string; holds: boolean }) => void) | undefined
+        let fail: ((e: Error) => void) | undefined
+        const ready = new Promise<void>((res, rej) => { onReady = res; fail = rej })
+        const got = new Promise<{ got: string }>((res, rej) => { onGot = res; const prev = fail; fail = e => { prev?.(e); rej(e) } })
+        const done = new Promise<{ got: string; holds: boolean }>((res, rej) => { onDone = res; const prev = fail; fail = e => { prev?.(e); rej(e) } })
+        p.stdout.on('data', d => {
+          buf += String(d)
+          for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+            const line = buf.slice(0, nl).trim()
+            buf = buf.slice(nl + 1)
+            if (line === 'READY') onReady?.()
+            else if (line.startsWith('GOT ')) onGot?.(JSON.parse(line.slice(4)) as { got: string })
+            else if (line.startsWith('DONE ')) onDone?.(JSON.parse(line.slice(5)) as { got: string; holds: boolean })
+          }
+        })
         p.stderr.on('data', d => { err += String(d) })
-        p.on('close', code => { code === 0 ? resolve(JSON.parse(out.trim()) as { got: string; holds: boolean }) : reject(new Error(err)) })
-      })))
+        const closed = new Promise<void>((res, rej) => {
+          p.on('close', code => { code === 0 ? res() : (fail?.(new Error(err || `exit ${String(code)}`)), rej(new Error(err || `exit ${String(code)}`))) })
+        })
+        return { p, ready, got, done, closed }
+      })
+
+      await Promise.all(workers.map(w => w.ready))
+      for (const w of workers) w.p.stdin.write('go\n')
+      const gotResults = await Promise.all(workers.map(w => w.got))
+      for (const w of workers) w.p.stdin.write('check\n')
+      const results = await Promise.all(workers.map(w => w.done))
+      await Promise.all(workers.map(w => w.closed))
+
       const taken = results.filter(r => r.got === 'taken')
+      expect(gotResults.filter(r => r.got === 'unreadable'), JSON.stringify(gotResults)).toHaveLength(0)
       expect(taken, JSON.stringify(results)).toHaveLength(1)
       expect(taken[0]!.holds).toBe(true)
+      expect(results.filter(r => r.holds)).toHaveLength(1)
+      expect(readdirSync(dir)).toEqual([])
     }
-  }, 30_000)
+  }, 60_000)
 })
 
 describe('facts are scoped to their ticket and replay-safe (R2)', () => {

@@ -105,22 +105,43 @@ function readLock(lock: string): { pid: number; token: string } | 'unreadable' |
   } catch { return 'unreadable' }
 }
 
+/**
+ * Atomically publish `file` with the complete lock payload, failing cleanly if `file` already exists.
+ * Writing the full JSON into a sibling temp file first and linking it into place (`linkSync`) ensures no concurrent
+ * reader can ever observe a zero-byte or half-written lock file as `'unreadable'` (#1266).
+ */
 const create = (file: string, token: string): boolean => {
-  try { writeFileSync(file, JSON.stringify({ pid: process.pid, token }), { mode: 0o600, flag: 'wx' }); return true } catch (error) {
-    if ((error as { code?: string }).code !== 'EEXIST') throw error
-    return false
+  const payload = JSON.stringify({ pid: process.pid, token })
+  const tmp = `${file}.new-${process.pid}-${newId()}`
+  writeFileSync(tmp, payload, { mode: 0o600, flag: 'wx' })
+  try {
+    linkSync(tmp, file)
+    return true
+  } catch (error) {
+    const code = (error as { code?: string }).code
+    if (code === 'EEXIST') return false
+    if (code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EXDEV') {
+      try { writeFileSync(file, payload, { mode: 0o600, flag: 'wx' }); return true } catch (fallbackError) {
+        if ((fallbackError as { code?: string }).code === 'EEXIST') return false
+        throw fallbackError
+      }
+    }
+    throw error
+  } finally {
+    rmSync(tmp, { force: true })
   }
 }
 
 /**
- * Move `file` aside only if it still is the lock of `expected` (a dead holder's token). The move is checked afterwards: if
- * what was moved is not `expected`'s (another contender put a live lock there in between), it is put back with a hard link,
- * which never overwrites, and the move counts for nothing. #688 review R1: an atomic rename does not compare ownership.
+ * Move `file` aside only if it still is the lock of `expected` (a dead holder's token, or our own token on release).
+ * The move is checked afterwards: if what was moved is not `expected`'s (another contender put a live lock there in
+ * between), it is put back with a hard link, which never overwrites, and the move counts for nothing. #688 review R1:
+ * an atomic rename does not compare ownership.
  */
 export function moveAsideIf(file: string, expected: string): boolean {
   const before = readLock(file)
   if (before === undefined || before === 'unreadable' || before.token !== expected) return false
-  const aside = `${file}.stale-${newId()}`
+  const aside = `${file}.stale-${process.pid}-${newId()}`
   try { renameSync(file, aside) } catch { return false }
   const moved = readLock(aside)
   if (moved !== undefined && moved !== 'unreadable' && moved.token === expected) { rmSync(aside, { force: true }); return true }
@@ -130,8 +151,9 @@ export function moveAsideIf(file: string, expected: string): boolean {
 }
 
 /**
- * The seat's reclaim mutex: only its holder may move a dead consumer's lock aside. Taken by exclusive create; a mutex left
- * by a dead reclaimer is moved aside the same checked way. Released only by its holder.
+ * The seat's reclaim mutex: only its holder may move a dead consumer's lock aside. Taken by atomic exclusive create;
+ * a mutex left by a dead reclaimer is removed only by the single contender that wins a per-dead-token exclusive guard
+ * (#1266), so two contenders can never race `moveAsideIf` on the same mutex. Released only by its holder.
  */
 function takeReclaim(mutex: string, token: string): boolean {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -140,7 +162,16 @@ function takeReclaim(mutex: string, token: string): boolean {
     if (holder === 'unreadable') return false
     if (holder === undefined) continue
     if (alive(holder.pid)) return false
-    moveAsideIf(mutex, holder.token)
+    const guard = `${mutex}.dead-${createHash('sha256').update(holder.token).digest('hex').slice(0, 12)}`
+    if (!create(guard, token)) return false
+    try {
+      const again = readLock(mutex)
+      if (again !== undefined && again !== 'unreadable' && again.token === holder.token && !alive(again.pid)) {
+        moveAsideIf(mutex, holder.token)
+      }
+    } finally {
+      moveAsideIf(guard, token)
+    }
   }
   return false
 }
@@ -157,14 +188,30 @@ export function reclaimSeatLock(path: string, dead: string, token: string): void
     const again = readLock(lock)
     if (again !== undefined && again !== 'unreadable' && again.token === dead && !alive(again.pid)) moveAsideIf(lock, dead)
   } finally {
-    const held = readLock(mutex)
-    if (held !== undefined && held !== 'unreadable' && held.token === token) rmSync(mutex, { force: true })
+    moveAsideIf(mutex, token)
   }
 }
 
 /**
- * Take the seat's lock for `token`: exclusive create; a dead holder's lock is reclaimed under the reclaim mutex
- * ({@link reclaimSeatLock}) and the create tried again. Never overwrites a lock, never takes an unreadable one.
+ * Atomically reclaim a dead lock and install `token`'s lock while still holding the reclaim mutex (#1266).
+ * Returns true only when `token` won the exclusive `create(lock, token)` and holds the lock.
+ */
+function reclaimAndTake(path: string, dead: string, token: string): boolean {
+  const lock = `${path}.lock`, mutex = `${lock}.reclaim`
+  if (!takeReclaim(mutex, token)) return false
+  try {
+    const again = readLock(lock)
+    if (again === undefined || again === 'unreadable' || again.token !== dead || alive(again.pid)) return false
+    if (!moveAsideIf(lock, dead)) return false
+    return create(lock, token) && holdsSeatLock(path, token)
+  } finally {
+    moveAsideIf(mutex, token)
+  }
+}
+
+/**
+ * Take the seat's lock for `token`: atomic exclusive create; a dead holder's lock is reclaimed and replaced under the
+ * reclaim mutex ({@link reclaimAndTake}). Never overwrites a lock, never takes an unreadable one.
  * @returns 'taken', 'held' (a live consumer has it, or another contender is reclaiming it), or 'unreadable'.
  */
 export function takeSeatLock(path: string, token: string): 'taken' | 'held' | 'unreadable' {
@@ -177,7 +224,7 @@ export function takeSeatLock(path: string, token: string): 'taken' | 'held' | 'u
     if (holder === undefined) continue
     if (holder.token === token) return 'taken'
     if (alive(holder.pid)) return 'held'
-    reclaimSeatLock(path, holder.token, token)
+    if (reclaimAndTake(path, holder.token, token)) return 'taken'
   }
   return 'held'
 }
@@ -188,9 +235,9 @@ export function holdsSeatLock(path: string, token: string): boolean {
   return holder !== undefined && holder !== 'unreadable' && holder.token === token
 }
 
-/** Release the seat's lock only if `token` holds it. */
+/** Release the seat's lock only if `token` still owns it (checked move-aside, never raw unlink TOCTOU). */
 export function dropSeatLock(path: string, token: string): void {
-  if (holdsSeatLock(path, token)) { try { rmSync(`${path}.lock`) } catch { /* already gone */ } }
+  moveAsideIf(`${path}.lock`, token)
 }
 
 export default function a2aSeat(pi: ExtensionAPI): void {
