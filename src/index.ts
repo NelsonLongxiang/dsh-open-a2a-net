@@ -169,7 +169,8 @@ import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiri
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
-import { browserOwnerProof, configureOwnerDelegates, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
+import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
 import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
@@ -501,7 +502,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     let connection: unknown
     try { connection = ctx.get('connection') } catch { return false }
     // A delegate token never stands in for the control key: only a real browser login opens the route without it.
-    return browserOwnerProof(connection, req, { delegate: false }).ok
+    return browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
   }
 
   /**
@@ -536,6 +537,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function rejectControl(req: IncomingMessage, res: ServerResponse): void {
     const missingKey = config.apiKey !== '' && !isCrossSite(req)
     const code = missingKey ? 401 : 403
+    keepControlRefusal(req, code, missingKey ? 'control-key-missing' : 'untrusted-origin')
     const refusal = missingKey ? 'unauthorized' : 'untrusted-origin'
     const payload = JSON.stringify({ code: refusal, error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin', next: controlRefusalNext(refusal) })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -551,6 +553,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return (req: IncomingMessage, res: ServerResponse): void => {
       const scoped = scopedOwnerControl(req)
       if (scoped === false) {
+        keepControlRefusal(req, 403, 'owner-delegate-scope')
         res.writeHead(403, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ...scopeRefusal, next: controlRefusalNext('owner-delegate-scope') }))
         return
@@ -691,6 +694,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // The control API's user scope: tokens the owner issued with `a2a-net user issue` stand in for the browser owner.
   const ownerDelegates = new OwnerDelegates(join(home, 'a2a', 'owner-delegates.json'), join(home, 'a2a', 'owner-delegates-audit.jsonl'))
   configureOwnerDelegates(ownerDelegates)
+  // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
+  configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
   const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))
   // Node identity (docs/design/node-identity.md, N1): human-named nodes and their prompt versions.
   const nodeStore = new NodeStore(join(home, 'a2a'))

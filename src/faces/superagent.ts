@@ -679,7 +679,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* No browser Owner service. */ }
-          const owner = browserOwnerProof(connection, req, { delegate: false }).ok
+          const owner = browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { teamId?: unknown; id?: unknown; ticketId?: unknown; ticket_id?: unknown; text?: unknown; how?: unknown; generation?: unknown; questionVersion?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
@@ -725,7 +725,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           }
           if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
           if (fields.how === 'withdraw') {
-            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion))
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion, sender.proxy))
             return
           }
           if (peerCard) {
