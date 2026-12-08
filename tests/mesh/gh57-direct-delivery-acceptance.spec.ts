@@ -8,6 +8,8 @@
  * 2. Unadmitted remote CLI caller: refused by B's `remote-ref-cli` admission with nonzero CLI exit, zero delivery to B,
  *    and no stranded owed row on A.
  * 3. Rollback (`forwardDirect: false`): refuses locally without forwarding, naming `forwardDirect is off` and the owner host.
+ * 4. The forward counters (#1171) on real two-host traffic: a CLI forward counts on the home host only; a session's own
+ *    cross-host `a2a_route` settles without counting; a refused forward leaves them at zero.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -17,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { signCard } from '../../src/card.ts'
-import { bootNode, cliEnv, reservePort, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, reservePort, runContext, type MeshNode } from './harness.ts'
 
 beforeEach(() => vi.stubGlobal('WebSocket', function noSocket() { throw Error('no socket') }))
 afterEach(() => vi.unstubAllGlobals())
@@ -110,6 +112,8 @@ function readLedgerRows(home: string): Array<Record<string, any>> {
 const nodeState = async (node: MeshNode): Promise<any> =>
   await fetch(node.baseUrl + '/__dsh_a2a/state').then(async r => await r.json())
 
+const noForwards = { enabled: true, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 }
+
 describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)', () => {
   it('routes sync and async to a remote canvas via owner-host link only under default forwardDirect + enforce and settles receipts in CLI inbox', async () => {
     const { a, b, cliHome } = await setupHosts()
@@ -165,11 +169,47 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
       expect(b.steered).toHaveLength(0)
       const owed = readLedgerRows(a.home).find(row => row.taskId === taskId && row.status === 'pending')
       expect(owed).toBeUndefined()
+      // #57 probe P4: a forward the target refuses leaves no row, so nothing is counted either way.
+      expect((await nodeState(a)).forward).toEqual(noForwards)
     } finally {
       await a.dispose()
       await b.dispose()
     }
   }, 20_000)
+
+  it('#57 probe P2/P3: the home host counts a CLI forward once, and a session routing across hosts itself not at all', async () => {
+    const { a, b, cliHome } = await setupHosts()
+    try {
+      const forwarded = 'direct-gh57-count-01'
+      const out = await runCli(cliHome, ['route', 'beta/canvas/ops', '--task', forwarded, 'count this one'])
+      expect(out.code, out.stderr).toBe(0)
+      await vi.waitFor(async () => expect((await nodeState(a)).forward).toEqual({ ...noForwards, settled: 1, settledOnChain: 1 }), { timeout: 10_000 })
+      // The receiving host forwarded nothing.
+      expect((await nodeState(b)).forward).toEqual(noForwards)
+
+      // A session on A routes to B's member by itself: a cross-host row that settles by receipt, but no CLI forward.
+      const sender = a.agents.agent!
+      const senderId = String(sender.id)
+      const senderHandle = `alpha/${senderId.replace(/^session-/, '').slice(0, 8)}`
+      const memberHandle = `beta/${memberSessionId.replace(/^session-/, '').slice(0, 8)}`
+      await post(a, '/__dsh_a2a/join', { id: senderId })
+      await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'direct', id: senderId })
+      await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'direct', id: memberHandle })
+      await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'direct', id: memberSessionId })
+      await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'direct', id: senderHandle })
+      const routed = await a.ctx.tools.get('a2a_route')?.execute({ team: memberHandle, message: 'my own cross-host route', async: true }, runContext(sender)) as { ok: boolean; task_id?: string; error?: string }
+      expect(routed.ok, routed.error).toBe(true)
+      await vi.waitFor(async () => {
+        const row = ((await nodeState(a)).archived as Array<Record<string, any>>).find(r => r.taskId === routed.task_id)
+        expect(row).toMatchObject({ outcome: 'completed' })
+        expect(row!.forwarded).toBeUndefined()
+      }, { timeout: 10_000 })
+      expect((await nodeState(a)).forward).toEqual({ ...noForwards, settled: 1, settledOnChain: 1 })
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 40_000)
 
   it('honours forwardDirect: false rollback locally without forwarding to B', async () => {
     const { a, b, cliHome } = await setupHosts({ forwardDirect: false })
