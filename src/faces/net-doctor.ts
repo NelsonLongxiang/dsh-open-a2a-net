@@ -28,6 +28,21 @@ export const LINK_CHECKS_PER_MINUTE = 30
 const SOURCES_MAX = 1024
 const BODY_MAX = 4096
 
+/**
+ * #282 S1: one next step for each refusal of the two doctor faces that names its cause. The link-check 404 is not among
+ * them: it stays one bare answer, so that no refusal there says why, or that the face is there at all.
+ * @param code - the refusal's code.
+ * @returns the step to take.
+ */
+export function netDoctorRefusalNext(code: string): string {
+  switch (code) {
+    case 'method': return 'read this face with GET; add ?peer=<one of this host\'s configured peer URLs> to also ask that peer how it sees this host'
+    case 'peer-unknown': return 'pass peer exactly as it is written in this host\'s configured peers, or leave it out to read this host\'s own report'
+    case 'rate-limited': return 'wait a minute before asking again from this address; resending at once will be refused again'
+    default: return 'read the error in this reply, correct it and resend'
+  }
+}
+
 export interface NetDoctorFaceDeps {
   readonly ctx: Context
   readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
@@ -63,6 +78,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     hits.set(source, [...recent, at])
     return true
   }
+  const refuse = (res: ServerResponse, status: number, code: string, error: string): void => json(res, status, { ok: false, code, error, next: netDoctorRefusalNext(code) })
   // One answer for every refusal that is not a rate limit: a probe learns neither that the face exists for it nor which gate failed.
   const notFound = (res: ServerResponse): void => json(res, 404, { ok: false, error: 'not found' })
 
@@ -70,11 +86,11 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     kind: 'exact',
     path: '/__dsh_a2a/net-doctor',
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      if (req.method !== 'GET') { json(res, 405, { ok: false, error: 'GET is the only method on this face' }); return }
+      if (req.method !== 'GET') { refuse(res, 405, 'method', 'GET is the only method on this face'); return }
       const peer = new URL(req.url ?? '/', 'http://x').searchParams.get('peer') ?? ''
       if (peer === '') { json(res, 200, { ok: true, ...d.report() }); return }
       // Only a peer this host already has: the doctor is not a way to make this host call an arbitrary URL.
-      if (d.linkCheck === undefined || !d.peerConfigured(peer)) { json(res, 400, { ok: false, error: 'peer must be one of this host peers' }); return }
+      if (d.linkCheck === undefined || !d.peerConfigured(peer)) { refuse(res, 400, 'peer-unknown', 'peer must be one of this host peers'); return }
       d.linkCheck(peer).then(peerCheck => json(res, 200, { ok: true, ...d.report(), peerCheck }), (error: unknown) => json(res, 200, { ok: true, ...d.report(), peerCheck: { status: 'error', error: error instanceof Error ? error.message : String(error) } }))
     }),
   }), 'a2a: net doctor face')
@@ -84,7 +100,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     path: '/a2a/link-check',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       if (req.method !== 'POST') { notFound(res); return }
-      if (!takeCheck(req.socket.remoteAddress ?? 'unknown')) { json(res, 429, { ok: false, error: 'rate-limited' }); return }
+      if (!takeCheck(req.socket.remoteAddress ?? 'unknown')) { refuse(res, 429, 'rate-limited', 'rate-limited'); return }
       if (!d.keyPrecheck(req)) { notFound(res); return }
       const declared = String(req.headers['x-a2a-caller-url'] ?? '')
       if (declared === '' || !d.peerConfigured(declared)) { notFound(res); return }

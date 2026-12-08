@@ -138,6 +138,18 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
         expect(asyncRow!.settledBy?.chain_role).not.toBe('off-chain')
         expect(current.settlement.refusals).toEqual([])
       }, { timeout: 10_000 })
+
+      // #1201 (E1-1): the sync-answered task gets its receipt too, marked a duplicate of the reply the CLI already has,
+      // its row settles on-chain, and B no longer owes it.
+      await vi.waitFor(async () => {
+        const inbox = await runCli(cliHome, ['inbox', '--json'])
+        const mail = JSON.parse(inbox.stdout) as Array<{ text?: string; dup?: string }>
+        expect(mail.filter(row => String(row.text ?? '').includes(syncTask))).toMatchObject([{ dup: 'sync-answered' }])
+        const syncRow = ((await nodeState(a)).archived as Array<Record<string, any>>).find(row => row.taskId === syncTask)
+        expect(syncRow).toMatchObject({ endedBy: 'receipt', forwarded: true })
+        expect(syncRow!.settledBy?.chain_role).toBe('target-member')
+        expect(readLedgerRows(b.home).filter(row => row.status === 'pending')).toEqual([])
+      }, { timeout: 10_000 })
     } finally {
       await a.dispose()
       await b.dispose()
