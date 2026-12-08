@@ -120,7 +120,7 @@ const create = (file: string, token: string): boolean => {
   } catch (error) {
     const code = (error as { code?: string }).code
     if (code === 'EEXIST') return false
-    if (code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EXDEV') {
+    if (code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EXDEV' || code === 'EPERM') {
       try { writeFileSync(file, payload, { mode: 0o600, flag: 'wx' }); return true } catch (fallbackError) {
         if ((fallbackError as { code?: string }).code === 'EEXIST') return false
         throw fallbackError
@@ -150,10 +150,31 @@ export function moveAsideIf(file: string, expected: string): boolean {
   return false
 }
 
+/** How many contenders may die one after another holding a guard before the seat waits for a person. */
+const GUARD_SLOTS = 64
+
+/**
+ * Take the right to clear one dead reclaim mutex. A contender that died holding a guard leaves its file where it is, and
+ * the next one takes the following slot (#1267): a stale guard is never moved while others contend for it, so two live
+ * contenders can not both hold a guard while the mutex is still there. A live or unreadable holder of a slot means wait.
+ * @returns the guard taken and the dead ones passed on the way, or undefined.
+ */
+function takeGuard(base: string, token: string): { readonly guard: string; readonly dead: ReadonlyArray<{ readonly file: string; readonly token: string }> } | undefined {
+  const dead: Array<{ file: string; token: string }> = []
+  for (let slot = 0; slot < GUARD_SLOTS; slot++) {
+    const guard = slot === 0 ? base : `${base}.${String(slot)}`
+    if (create(guard, token)) return { guard, dead }
+    const holder = readLock(guard)
+    if (holder === undefined || holder === 'unreadable' || alive(holder.pid)) return undefined
+    dead.push({ file: guard, token: holder.token })
+  }
+  return undefined
+}
+
 /**
  * The seat's reclaim mutex: only its holder may move a dead consumer's lock aside. Taken by atomic exclusive create;
  * a mutex left by a dead reclaimer is removed only by the single contender that wins a per-dead-token exclusive guard
- * (#1266), so two contenders can never race `moveAsideIf` on the same mutex. Released only by its holder.
+ * ({@link takeGuard}, #1266), so two contenders can never race `moveAsideIf` on the same mutex. Released only by its holder.
  */
 function takeReclaim(mutex: string, token: string): boolean {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -163,14 +184,17 @@ function takeReclaim(mutex: string, token: string): boolean {
     if (holder === undefined) continue
     if (alive(holder.pid)) return false
     const guard = `${mutex}.dead-${createHash('sha256').update(holder.token).digest('hex').slice(0, 12)}`
-    if (!create(guard, token)) return false
+    const held = takeGuard(guard, token)
+    if (held === undefined) return false
     try {
       const again = readLock(mutex)
       if (again !== undefined && again !== 'unreadable' && again.token === holder.token && !alive(again.pid)) {
         moveAsideIf(mutex, holder.token)
       }
     } finally {
-      moveAsideIf(guard, token)
+      // Only after the mutex is dealt with are the guards removed, the dead ones passed on the way and then our own.
+      for (const stale of held.dead) moveAsideIf(stale.file, stale.token)
+      moveAsideIf(held.guard, token)
     }
   }
   return false

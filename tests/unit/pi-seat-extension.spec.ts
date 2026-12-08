@@ -5,6 +5,7 @@
  * fence are the code under test.
  */
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
@@ -19,6 +20,8 @@ const fail = (): Exec => ({ stdout: '', stderr: 'down', code: 1, killed: false }
 const tick = async (): Promise<void> => { for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r)) }
 /** A pid that is certainly not running (a child that has already exited). */
 const deadPid = (): number => spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid!
+/** The guard a contender takes before clearing the dead reclaim mutex of `token`; `slot` counts the guards left by contenders that died holding one. */
+const guardOf = (mutex: string, token: string, slot = 0): string => `${mutex}.dead-${createHash('sha256').update(token).digest('hex').slice(0, 12)}${slot === 0 ? '' : `.${String(slot)}`}`
 
 async function load(home: string) {
   vi.resetModules()
@@ -142,6 +145,54 @@ describe('stale lock reclaim compares ownership (#688 re-review R1)', () => {
     expect(leftovers).toEqual([])
   })
 
+  /** A dead consumer's lock and a dead reclaimer's mutex, with `guards` pids holding the successive guard slots. */
+  const abandoned = async (guards: number[]) => {
+    const ext = await load(mkdtempSync(join(tmpdir(), 'pi-seat-')))
+    const path = ext.seatStatePath(A, HOST)
+    mkdirSync(join(path, '..'), { recursive: true })
+    const mutex = `${path}.lock.reclaim`
+    writeFileSync(`${path}.lock`, JSON.stringify({ pid: deadPid(), token: 'dead-lock' }))
+    writeFileSync(mutex, JSON.stringify({ pid: deadPid(), token: 'dead-reclaim' }))
+    guards.forEach((pid, slot) => writeFileSync(guardOf(mutex, 'dead-reclaim', slot), JSON.stringify({ pid, token: `guard-${String(slot)}` })))
+    const leftovers = () => readdirSync(join(path, '..')).filter(name => name.includes('.reclaim') || name.includes('.new-') || name.includes('.stale-'))
+    return { ext, path, mutex, leftovers }
+  }
+
+  it.each([1, 3])('contenders that died holding the guard (%i of them) do not strand the seat: it is taken and nothing is left behind (#1267)', async count => {
+    const t = await abandoned(Array.from({ length: count }, deadPid))
+    expect(t.ext.takeSeatLock(t.path, 'token-live')).toBe('taken')
+    expect(t.ext.holdsSeatLock(t.path, 'token-live')).toBe(true)
+    expect(t.leftovers()).toEqual([])
+  })
+
+  it('a live contender holding a later guard slot is waited for, and no guard file is touched (#1267)', async () => {
+    const t = await abandoned([deadPid(), process.pid])
+    const files = () => t.leftovers().sort().map(name => [name, readFileSync(join(t.path, '..', name), 'utf8')])
+    const before = files()
+    expect(t.ext.takeSeatLock(t.path, 'token-late')).toBe('held')
+    expect(files()).toEqual(before)
+  })
+
+  it('a guard that cannot be read is waited for, not passed (#1267)', async () => {
+    const t = await abandoned([])
+    writeFileSync(guardOf(t.mutex, 'dead-reclaim'), 'not a guard')
+    expect(t.ext.takeSeatLock(t.path, 'token-late')).toBe('held')
+    expect(readFileSync(guardOf(t.mutex, 'dead-reclaim'), 'utf8')).toBe('not a guard')
+    expect(existsSync(guardOf(t.mutex, 'dead-reclaim', 1))).toBe(false)
+  })
+
+  it('takes the lock where the filesystem refuses hard links with EPERM', async () => {
+    vi.doMock('node:fs', async () => ({ ...await vi.importActual<typeof import('node:fs')>('node:fs'), linkSync: () => { throw Object.assign(new Error('links refused'), { code: 'EPERM' }) } }))
+    try {
+      const ext = await load(mkdtempSync(join(tmpdir(), 'pi-seat-')))
+      const path = ext.seatStatePath(A, HOST)
+      mkdirSync(join(path, '..'), { recursive: true })
+      expect(ext.takeSeatLock(path, 'me')).toBe('taken')
+      expect(ext.takeSeatLock(path, 'other')).toBe('held')
+      expect(readdirSync(join(path, '..')).filter(name => name.includes('.new-'))).toEqual([])
+    } finally { vi.doUnmock('node:fs'); vi.resetModules() }
+  })
+
   it('real processes racing for one dead lock: exactly one takes it, and it still holds it after the others are done', async () => {
     const { spawn } = await import('node:child_process')
     const dir = mkdtempSync(join(tmpdir(), 'pi-seat-race-'))
@@ -169,6 +220,8 @@ describe('stale lock reclaim compares ownership (#688 re-review R1)', () => {
     for (let round = 0; round < 6; round++) {
       writeFileSync(`${path}.lock`, JSON.stringify({ pid: deadPid(), token: `dead-${String(round)}` }))
       if (round % 2 === 1) writeFileSync(`${path}.lock.reclaim`, JSON.stringify({ pid: deadPid(), token: `dead-mx-${String(round)}` }))
+      // #1267: on some of those, a contender also died holding the guard, so all of them contend past it.
+      if (round % 4 === 3 || round === 5) writeFileSync(guardOf(`${path}.lock.reclaim`, `dead-mx-${String(round)}`), JSON.stringify({ pid: deadPid(), token: `dead-guard-${String(round)}` }))
       const workers = Array.from({ length: 8 }, () => {
         const p = spawn(process.execPath, ['--input-type=module', '-e', child], { stdio: ['pipe', 'pipe', 'pipe'] })
         let buf = '', err = ''
