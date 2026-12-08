@@ -68,4 +68,14 @@ describe('#931 R1a transcript provenance projection', () => {
     expect(turns[0]!.lines[0]!.origin.kind).toBe('schedule')
     expect(turns[1]!.lines[0]!.text).toBe('inside')
   })
+
+  it('skips a torn or foreign line and keeps what surrounds it', () => {
+    const turns = projectTranscriptProvenance(log(
+      line('turn/start', { turn: 2 }, 1),
+      '{"type":"user/mess',
+      'null',
+      line('assistant/message', { turn: 2, message: { content: [{ type: 'text', text: 'still read' }] } }, 2),
+    ))
+    expect(turns.map(t => t.lines.map(l => l.text))).toEqual([['still read']])
+  })
 })

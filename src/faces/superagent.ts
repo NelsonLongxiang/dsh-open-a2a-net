@@ -28,10 +28,11 @@ import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
-import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
-import { validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
+import { scopeRefusal, validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
+import type { OwnerProxy } from '../superagent/host/note-author.ts'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -126,7 +127,9 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'body':
       return 'send a JSON object body with the documented fields and retry'
     case 'score':
-      return 'send an integer score from 1 to 5, with reason and feedback each at most 2000 characters, and retry'
+      return 'send either an integer score from 1 to 5 or disposition "skip" (never both, skip requires a nonblank reason), with reason and feedback each at most 2000 characters, and retry'
+    case 'reason':
+      return 'pass a non-empty reason string within the documented length limit and retry'
     case 'card':
       return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
     // #282 review round 3: codes the decision route passes through from the host, each with one clear next step.
@@ -281,6 +284,16 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     if (!proof.ok) { send(proof.status, proof); return false }
     return true
   }
+  // #1248: an answer records who sent it, so it reads the principal from the same proof: no proxy means the browser owner.
+  const requireOwnerSender = (req: IncomingMessage, send: (status: number, value: unknown) => void): { proxy?: OwnerProxy } | undefined => {
+    let connection: unknown
+    try { connection = ctx.get('connection') } catch { /* inactive provider: the unavailable proof below refuses */ }
+    const proof = browserOwnerProof(connection, req, { deferAudit: true })
+    if (!proof.ok) { send(proof.status, proof); return undefined }
+    if (proof.delegate === undefined) return {}
+    if (!proof.commit({})) { send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' }); return undefined }
+    return { proxy: { name: proof.delegate.name, ...(proof.onBehalfOf !== undefined ? { onBehalfOf: proof.onBehalfOf.name } : {}) } }
+  }
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/superagent/diagnostics',
@@ -382,8 +395,9 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 ? sa.inputStatus(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.input_id === 'string' ? fields.input_id : '')
                 : sa.requestStatus(typeof fields.trigger_id === 'string' ? fields.trigger_id : ''))
             } else if (fields.action === 'answer') {
-              if (!requireBrowserOwner(req, send)) return
-              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, typeof fields.questionVersion === 'string' ? fields.questionVersion : undefined))
+              const sender = requireOwnerSender(req, send)
+              if (sender === undefined) return
+              send(200, sa.answer(typeof fields.ticket_id === 'string' ? fields.ticket_id : '', typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, typeof fields.questionVersion === 'string' ? fields.questionVersion : undefined, sender.proxy))
             } else if (fields.action === 'serve') {
               // Design v5 (D4): serve another host's team — the canvas team `<zone>/canvas/<name>@<fp8>`. The fingerprint picks
               // the linked peer whose signed card key it names and which advertises that canvas; that key is pinned, so only it
@@ -523,6 +537,26 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               })
               if (out.ok === true && out.reconciled === true) sa.pass()
               send(200, out)
+            } else if (fields.action === 'unbind-blocked') {
+              // #1265: take a person/blocked ticket off its seat — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.unbind-blocked', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '' })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.unbindBlocked({ ticketId: fields.ticket_id, reason: fields.reason, actor, ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}) })
+              if (out.ok === true && out.unbound === true) sa.pass()
+              send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               const ticket = fields.action === 'stop'
@@ -530,7 +564,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
-            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
+            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, unbind-blocked, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
           } catch (error) { send(200, { ok: false, code: 'internal-error', error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
@@ -631,17 +665,25 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (!body || typeof body !== 'object' || Array.isArray(body)) { send(400, { ok: false, code: 'body' }); return }
           const f = body as Record<string, unknown>
           if ((f.teamId !== undefined && typeof f.teamId !== 'string') || typeof f.id !== 'string' || f.id.length > 500
-            || !Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
-            || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))
             || (f.feedback !== undefined && (typeof f.feedback !== 'string' || f.feedback.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
+          const isSkip = f.disposition !== undefined
+          if (isSkip) {
+            if (f.disposition !== 'skip' || f.score !== undefined) { send(400, { ok: false, code: 'score' }); return }
+            if (typeof f.reason !== 'string' || f.reason.trim() === '' || f.reason.length > 2000) { send(400, { ok: false, code: 'reason', error: 'skip disposition requires a nonblank reason at most 2000 characters' }); return }
+          } else if (!Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
+            || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
           const teamId = typeof f.teamId === 'string' ? f.teamId : ''
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* refuse unavailable authentication */ }
-          const proof = deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, score: f.score as number, reason: f.reason as string ?? '', feedback: f.feedback as string ?? '' })
+          const proof = isSkip
+            ? deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, disposition: 'skip', reason: (f.reason as string).trim(), feedback: f.feedback as string ?? '' })
+            : deliverableScoreProof(connection, req, { team: teamId || 'primary', id: f.id, score: f.score as number, reason: f.reason as string ?? '', feedback: f.feedback as string ?? '' })
           if (!proof.ok) { send(proof.status, proof); return }
           const team = superagentTeams.get(teamId)
           if (!team) { send(404, { ok: false, code: 'team', error: 'no such team' }); return }
-          send(200, team.scoreDeliverable(proof.capability, f.id, f.score, f.reason, f.feedback))
+          send(200, isSkip
+            ? team.skipDeliverable(proof.capability, f.id, (f.reason as string).trim(), f.feedback)
+            : team.scoreDeliverable(proof.capability, f.id, f.score, f.reason, f.feedback))
         })
       }),
     }), 'a2a: delivery ledger face')
@@ -657,7 +699,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* No browser Owner service. */ }
-          const owner = browserOwnerProof(connection, req, { delegate: false }).ok
+          const owner = browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { teamId?: unknown; id?: unknown; ticketId?: unknown; ticket_id?: unknown; text?: unknown; how?: unknown; generation?: unknown; questionVersion?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
@@ -674,10 +716,11 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           }
           // #929 / #951 S1b: scoped ticket answer via `decision.decide` (bound strictly to the requested team).
           if (fields.how === 'answer') {
-            if (!requireBrowserOwner(req, send, true)) return
+            const sender = requireOwnerSender(req, send)
+            if (sender === undefined) return
             if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
             const ticketId = typeof fields.ticketId === 'string' ? fields.ticketId : typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
-            send(200, team.answer(ticketId, typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, questionVersion))
+            send(200, team.answer(ticketId, typeof fields.text === 'string' ? fields.text : '', typeof fields.option === 'string' ? fields.option : undefined, fields.files, questionVersion, sender.proxy))
             return
           }
           // #934 (comment 7179965170): check whether a waiting card belongs to another team on this instance,
@@ -692,15 +735,31 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           // #903 P0 card: a blueprint card is the browser owner's alone, like a peer-channel one: no owner delegate, whatever its scope.
           const blueprintCard = (team?.isBlueprintCard(id) ?? false) || waitingOnOtherTeam?.source === 'blueprint'
             || (otherTeamId !== undefined && (superagentTeams.get(otherTeamId === '' ? undefined : otherTeamId)?.isBlueprintCard(id) ?? false))
-          if (!requireBrowserOwner(req, send, !peerCard && !blueprintCard)) return
+          // #1248: where a delegate may decide at all, the decision records which one did.
+          const sender: { proxy?: OwnerProxy } | undefined = !peerCard && !blueprintCard ? requireOwnerSender(req, send) : requireBrowserOwner(req, send, false) ? {} : undefined
+          if (sender === undefined) return
           if (waitingOnOtherTeam !== undefined && otherTeamId !== undefined) {
             const error = otherTeamId === '' ? '这张卡属于主团队（teamId 为空），请不要传错 teamId' : `这张卡属于团队 ${otherTeamId}，请带 teamId`
             send(200, { ok: false, code: 'team', teamId: otherTeamId, error })
             return
           }
           if (team === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+          // #1265: a choice that unbinds a ticket is the control action itself, so it takes the same authority and audit line.
+          const unbindTicket = team.unbindTarget(id, fields.how, fields.option)
+          if (unbindTicket !== undefined) {
+            let connection: unknown
+            try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+            const proof = browserOwnerProof(connection, req, { deferAudit: true })
+            if (!proof.ok) { send(proof.status, proof); return }
+            // #1213: the proof let this scoped delegate through for the route, so this refusal is kept here.
+            if (proof.scopedDelegate === true) { keepControlRefusal(req, 403, scopeRefusal.code); send(scopeRefusal.status, scopeRefusal); return }
+            if (proof.delegate !== undefined && !proof.commit({ action: 'ticket.unbind-blocked', ticket_id: unbindTicket, card_id: id })) {
+              send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+              return
+            }
+          }
           if (fields.how === 'withdraw') {
-            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion))
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion, sender.proxy))
             return
           }
           if (peerCard) {
@@ -709,7 +768,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             }).catch(() => send(503, { ok: false, code: 'unavailable' }))
             return
           }
-          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, blueprintCard, questionVersion))
+          send(200, team.decide(id, fields.how, fields.option, fields.note, fields.files, blueprintCard, questionVersion, sender.proxy))
         })
       }),
     }), 'a2a: superagent decisions face')
