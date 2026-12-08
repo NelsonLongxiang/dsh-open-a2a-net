@@ -44,7 +44,10 @@ person's replay") and `Engine.note(ticketId, text)` ("a fact the main Session gi
   One proven with an owner delegate is `delegate`, prefixed `[代理留言·<delegate name>]` and read as not the owner's own words.
   Only the attribution changes, not the effect: the delegate's note is never a message input and never marked `human`, and the
   router reads `author` on the input. On a blocked or failed ticket it still releases the wait: the engine lifts a wait only for
-  a person's message, so the host records a `progress` report that says the delegate released it and what had been reported. A note written before the field has no author and reads as the router's, as it always did; the host's
+  a person's message, so the host records a `progress` report that says the delegate released it and what had been reported. A card withdrawn with an owner delegate is recorded the same way: `withdrawn.by` is `delegate` with its name, the ticket
+  note is tagged `[代理撤卡·<delegate name> …]`, the holders' stop notice says the delegate withdrew it, and finishing an
+  interrupted withdrawal keeps the first withdrawer. A card an approver decided is recorded as `decided.by: delegate` with the
+  approver's name. The browser owner's own withdrawal and decision are recorded as before. A note written before the field has no author and reads as the router's, as it always did; the host's
   structural markers (`observerDecision`, `hostAutoDecision`) still win over any stamp, and a note's first author is kept.
 - **D5 Not exposed:** `dismiss` (a2a lists no `unavailable` decision as a standing problem, so there is nothing to dismiss)
   and `unsubscribe` (rare with a2a's Sources). They stay engine-only until a surface needs them.

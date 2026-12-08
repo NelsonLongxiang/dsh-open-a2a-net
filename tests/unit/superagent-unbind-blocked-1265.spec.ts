@@ -15,7 +15,8 @@ import { runOf } from '../../src/superagent/host/executor.ts'
 import { ticketStage } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
 import { offersUnbind, UNBIND_OPTION } from '../../src/superagent/host/decisions.ts'
 import { OBSERVER_PRESET } from '../../src/superagent/host/role-tools.ts'
-import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { configureOwnerDelegates, configureOwnerRefusalAudit } from '../../src/superagent/host/owner-proof.ts'
+import { OwnerRefusalAudit } from '../../src/superagent/host/owner-refusal-audit.ts'
 import { OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { registerSuperagentFaces } from '../../src/faces/superagent.ts'
 
@@ -312,6 +313,8 @@ describe('#1265 unbind-blocked', () => {
     const scoped = issueOwnerDelegate(storePath, 'scoped', 7, { ...io, random: () => ({ id: 'del-scoped', token: 'dshod_scoped_token' }) }, ['decision.decide'])
     const audit = join(dir, 'audit.jsonl')
     configureOwnerDelegates(new OwnerDelegates(storePath, audit))
+    const refusals = join(dir, 'refusals.jsonl')
+    configureOwnerRefusalAudit(new OwnerRefusalAudit(refusals))
     const m = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'] })
     const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
     const connection = {
@@ -380,12 +383,15 @@ describe('#1265 unbind-blocked', () => {
 
       const card = m.h.proposeDecision('router', 'session-r', '摘掉第二张吗', { level: 'P2', options: [UNBIND_OPTION, '继续等'], recommended: UNBIND_OPTION }, 'r', undefined, { relatedTicketId: two }) as { id: string }
       expect(post(decisions, { id: card.id, how: 'approve' }, asScoped)).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
+      // The refused decision leaves its line in the owner surface's refusal trace (#1213).
+      expect(readFileSync(refusals, 'utf8').split('\n').filter(Boolean).map(row => JSON.parse(row) as Record<string, unknown>).filter(row => row.path === decisions)).toEqual([expect.objectContaining({ status: 403, code: 'owner-delegate-scope', cred: 'delegate' })])
       expect(post(decisions, { id: card.id, how: 'choose', option: 'o1' }, asScoped)).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
       expect(slotsUsed(m, 'session-m2')).toBe(1)
       expect(post(decisions, { id: card.id, how: 'choose', option: UNBIND_OPTION }, { cookie: 'owner=ok' })).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true, record: { actor: 'owner-decision' } } } })
       expect(slotsUsed(m, 'session-m2')).toBe(0)
     } finally {
       configureOwnerDelegates(undefined)
+      configureOwnerRefusalAudit(undefined)
       await m.h.stop()
     }
   })

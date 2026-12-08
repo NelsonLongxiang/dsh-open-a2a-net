@@ -200,7 +200,11 @@ function yglCardSteps(project: string | undefined, opts: { readonly scope?: stri
   const scope = caps.kbScope ? opts.scope : undefined
   const search = scope === undefined
     ? `domain kb action search on this ticket's subject with project ${named}`
-    : `domain kb action search on this ticket's subject with scope ${JSON.stringify(scope)} (this team's notes), then again with scope "" (notes from before team scopes)`
+    // #1231: an empty scope is NOT "everything": ygl-trees reads it as WHERE scope = '' (notes with no grant
+    // scope). A member told to search the team scope and then "with scope \"\"" reads the second call as the
+    // rest of the notes and sees 0 on a team whose notes all carry the team scope. Name the empty scope for
+    // what it is, and name omitting the scope as the way to read everything.
+    : `domain kb action search on this ticket's subject with scope ${JSON.stringify(scope)} (this team's notes); if you want the notes with no scope at all, pass scope "" (unattributed only, NOT every note — an empty scope is not a wildcard, and a team whose notes all carry the team scope returns nothing there); to read across every scope omit scope entirely`
   const first = caps.briefHonorsProject
     ? `- first: ${t.read} domain agent action brief with project ${named}, and ${search}; build on what earlier work found`
     : `- first: ${t.write} domain project action use name ${named} (it selects the project for your session only), then, as a separate call, ${t.read} domain agent action brief, and ${search}; build on what earlier work found`
@@ -230,4 +234,5 @@ export const YGL_CARD_LINES: readonly string[] = yglCardLines()
 /** The line on a router's candidate card that names the team's project (Y1c). */
 export const yglRouterLine = (project: string, scope?: string): string => scope === undefined
   ? `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; pass it as project when you search there before deciding.`
-  : `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; before deciding, search its kb notes with scope ${JSON.stringify(scope)}, then with scope "" (notes from before team scopes).`
+  // #1231: see yglCardSteps — an empty scope means unattributed only, never "all notes".
+  : `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; before deciding, search its kb notes with scope ${JSON.stringify(scope)}; for notes with no scope at all add scope "" (unattributed only — not every note); to read across every scope omit scope entirely.`

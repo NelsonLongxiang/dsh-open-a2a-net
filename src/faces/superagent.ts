@@ -28,7 +28,7 @@ import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
-import { browserOwnerProof, deliverableScoreProof, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { scopeRefusal, validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
@@ -699,7 +699,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* No browser Owner service. */ }
-          const owner = browserOwnerProof(connection, req, { delegate: false }).ok
+          const owner = browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { teamId?: unknown; id?: unknown; ticketId?: unknown; ticket_id?: unknown; text?: unknown; how?: unknown; generation?: unknown; questionVersion?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
@@ -751,14 +751,15 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
             const proof = browserOwnerProof(connection, req, { deferAudit: true })
             if (!proof.ok) { send(proof.status, proof); return }
-            if (proof.scopedDelegate === true) { send(scopeRefusal.status, scopeRefusal); return }
+            // #1213: the proof let this scoped delegate through for the route, so this refusal is kept here.
+            if (proof.scopedDelegate === true) { keepControlRefusal(req, 403, scopeRefusal.code); send(scopeRefusal.status, scopeRefusal); return }
             if (proof.delegate !== undefined && !proof.commit({ action: 'ticket.unbind-blocked', ticket_id: unbindTicket, card_id: id })) {
               send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
               return
             }
           }
           if (fields.how === 'withdraw') {
-            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion))
+            send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion, sender.proxy))
             return
           }
           if (peerCard) {
