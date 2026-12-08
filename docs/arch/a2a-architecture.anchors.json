@@ -20,7 +20,7 @@
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
     "src/faces/wire.ts": "584b3dc86423bc2aa9b42cadad86af3733e241afc727a6d395eff3db098347d6",
-    "src/faces/canvas-notify.ts": "e2c2c33c6504e4712fe652b01a76c3a7b228a4567c0a7cae9daecc80f5d3f137",
+    "src/faces/canvas-notify.ts": "a2d48ce350964c56545e23aa9f4a7355b51eca24f15c22c7770e6721dcf4c371",
     "src/task-auth.ts": "cbd1a68b532a1adbf0ba5c1146b274c47d16d50d7270ad87fa46e71ec3a569fd",
     "src/origin-claim.ts": "5e23ce6cc7b9cbd6ae3cc6c337d8959cf0be002e68c9ceb67053c0a2fabf611c",
     "src/tools/info.ts": "454bc6a25eba1c0c0326372f08b9bf47207c0ad365998c040df3ed7ba6a7ae42",
@@ -351,7 +351,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/canvas-notify.ts:80",
+      "ref": "src/faces/canvas-notify.ts:96",
       "expect": "export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps): void {"
     }
   ]

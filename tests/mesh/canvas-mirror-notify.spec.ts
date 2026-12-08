@@ -13,6 +13,7 @@ import { generateKeyPairSync, sign } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { canvasPingRefusalNext } from '../../src/faces/canvas-notify.ts'
 import { bootNode, reservePort, type MeshNode } from './harness.ts'
 
 beforeEach(() => {
@@ -135,11 +136,12 @@ describe('canvas single owner + mirror: change notification', () => {
       expect(m.posts).not.toContain('/a2a/canvas-changed')
 
       // No envelope at all: no caller URL, so not a tracked peer.
-      expect((await post(`${a.baseUrl}/a2a/canvas-changed`, {})).ok).toBe(false)
+      expect(await post(`${a.baseUrl}/a2a/canvas-changed`, {})).toEqual({ ok: false, code: 'canvas-ping-peer', error: 'caller is not a tracked peer of this host', next: canvasPingRefusalNext('canvas-ping-peer') })
       // M's URL with a bad signature: tracked, so the claim is checked — and fails.
       const forged = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, { ...m.envelope(), 'X-A2A-Caller-Sig': Buffer.alloc(64).toString('base64') })
       expect(forged.ok).toBe(false)
       expect(String(forged.error)).toMatch(/untrusted-origin/)
+      expect(forged).toMatchObject({ code: 'untrusted-origin', next: canvasPingRefusalNext('untrusted-origin') })
 
       // A signed stranger is refused before A fetches anything from it.
       const before = x.cardReads()
