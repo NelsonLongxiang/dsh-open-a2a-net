@@ -113,7 +113,7 @@ describe('#282 S1 request-recovery: the step matches what the journal really did
     expect(revokeRefusalCode(Error('unknown recovery request'))).toBe('revoke-unknown')
   })
   it('must-fix 2: a delegate token scoped to every owner action is still refused here, and the step says to use the browser owner, not another scope', async () => {
-    const all = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request']
+    const all = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw']
     const out = await mount()('POST', { action: 'revoke', request_id: 'r1' }, { [OWNER_DELEGATE_HEADER]: delegate(all) })
     expect(out).toMatchObject({ status: 403, body: { ok: false, code: 'owner-delegate-scope', next: requestRecoveryRefusalNext('owner-delegate-scope') } })
     expect(String(out.body.next)).toMatch(/cannot be used here/)

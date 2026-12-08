@@ -14,7 +14,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
-import { scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
+import { builderBodyAction, scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
   buildBlueprintView,
@@ -275,13 +275,15 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
         refuse(405, 'read-only', 'S1 is read-only: GET ?view=inventory or ?view=builders')
         return
       }
-      // #903 S1: the route table maps this POST to 'builder.request' (request, answer). Review and withdraw have no scope name yet,
-      // so a scoped delegate never reaches them; an unscoped legacy delegate and the browser owner are unchanged.
       const requester = proof.delegate !== undefined ? { id: proof.delegate.id, name: proof.delegate.name } : { id: null, name: 'browser-owner' }
       const requests = d.requests
       d.readJsonBody(req, res, (body) => {
         const fields = (body ?? {}) as Record<string, unknown>
-        if (proof.scopedDelegate === true && (fields.action === 'review' || fields.action === 'withdraw')) {
+        // #903 (903-1a): the door admits a scoped delegate holding any builder write; the body says which write this is, and the
+        // scope must carry exactly that one. An action the face does not serve ends at the 400 below. An unscoped legacy delegate
+        // and the browser owner carry no scope and are unchanged.
+        const needed = builderBodyAction(fields.action)
+        if (proof.scope !== undefined && needed !== undefined && !proof.scope.includes(needed)) {
           keepControlRefusal(req, 403, scopeRefusal.code) // #1213: this is the refusal the control route could not make (builder.request passed it)
           send(403, { ...scopeRefusal, next: builderRefusalNext(scopeRefusal.code) })
           return
