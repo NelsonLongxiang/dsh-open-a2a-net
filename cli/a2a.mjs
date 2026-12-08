@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -1105,6 +1105,14 @@ async function cmdUserBuilder(words) {
  * not asked for. The plain listing reads only the open tickets and the member tools, so it asks for just those; `--json` with none of
  * the three is the whole state, as before. A host that predates the parameters ignores them and returns everything.
  */
+/** #64: the `originClaim` section as lines. Names come from other hosts, so each is printed quoted. */
+function printOriginClaim(reading) {
+  const q = value => JSON.stringify(String(value))
+  console.log(`origin-claim  since ${String(reading.since)}${reading.dropped > 0 ? `  not attributed ${String(reading.dropped)}` : ''}`)
+  for (const s of reading.sources ?? []) console.log(`  ${q(s.source)}  team ${q(s.team)}${s.verified === true ? '' : ' (claimed)'}  bound ${String(s.bound)}  unbound ${String(s.unbound)}  no-envelope ${String(s.noEnvelope)}`)
+  for (const u of reading.uncountable ?? []) console.log(`  uncountable  ${q(u.source)}  team ${q(u.team)}${u.noEnvelope > 0 ? `  no-envelope ${String(u.noEnvelope)}` : ''}`)
+}
+
 function userStatePath(team) {
   const query = []
   if (team !== undefined) query.push(`teamId=${encodeURIComponent(team)}`)
@@ -1325,7 +1333,7 @@ async function cmdUser() {
     }
     usage('usage: a2a user ticket (priority|stop|release-slot|supersede) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
     const reason = rest.join(' '), score = Number(raw)
@@ -1467,6 +1475,12 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
+  if (sub === 'request' && words.length === 2 && words[0] === 'status' && flag('--ticket') !== undefined) {
+    // #929: where one input of a ticket stands — the id a plain note's answer returned
+    if (team === undefined) usage('usage: a2a user request status --team ID --ticket ID <input id>')
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, ticket_id: flag('--ticket'), input_id: words[1] }), out => { const d = out.delivery ?? {}; console.log(`[user] ${String(out.inputId)} on ${String(out.ticketId)} · ${String(d.state)}${d.deliveredAt !== undefined ? ' · delivered ' + String(d.deliveredAt) : ''}${d.readAt !== undefined ? ' · read ' + String(d.readAt) : ''}`) })
+    return
+  }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
     // #929: where a request went — the tickets it became, their stage and latest report (a request whose text is just `status wb-…` is the only one this takes for a query)
     if (team === undefined) usage('usage: a2a user request status --team ID <trigger id>')
@@ -1502,7 +1516,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
       die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
     }
-    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : out.note.inputId !== undefined ? ` · check later: a2a user request status --team ${team} --ticket ${ticket} ${String(out.note.inputId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
