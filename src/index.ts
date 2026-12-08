@@ -61,6 +61,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
@@ -146,6 +147,7 @@ import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtim
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
 import { WindowMeasure } from './window-measure.ts'
+import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings } from './node-bind.ts'
@@ -154,10 +156,13 @@ import { githubProbe } from './node-github.ts'
 import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint } from './node-self.ts'
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
-import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'; import { readSeatStatus } from './user-sessions.ts'
+import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
+import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
-import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
+import { consentWaiting } from './superagent/host/consent-waiting.ts'
+import { deadProposal } from './superagent/host/consent-liveness.ts'
+import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
 import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
@@ -177,7 +182,9 @@ import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
+import { projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
+import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
@@ -529,7 +536,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   function rejectControl(req: IncomingMessage, res: ServerResponse): void {
     const missingKey = config.apiKey !== '' && !isCrossSite(req)
     const code = missingKey ? 401 : 403
-    const payload = JSON.stringify({ error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin' })
+    const refusal = missingKey ? 'unauthorized' : 'untrusted-origin'
+    const payload = JSON.stringify({ code: refusal, error: missingKey ? 'unauthorized: X-API-Key required' : 'forbidden: untrusted origin', next: controlRefusalNext(refusal) })
     res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
     res.end(payload)
   }
@@ -544,7 +552,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const scoped = scopedOwnerControl(req)
       if (scoped === false) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(scopeRefusal))
+        res.end(JSON.stringify({ ...scopeRefusal, next: controlRefusalNext('owner-delegate-scope') }))
         return
       }
       if (scoped !== true && !controlAuthorized(req)) {
@@ -610,7 +618,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     req.on('end', () => {
       if (overflowed) {
         if (!res.writableEnded && !res.headersSent) {
-          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE })
+          const payload = JSON.stringify({ error: 'payload too large', code: WIRE_ERROR_PAYLOAD_TOO_LARGE, next: controlRefusalNext('too-large', maxBytes) })
           res.writeHead(413, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
         }
@@ -620,7 +628,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('control body must be a JSON object') // `null` crashed every route reading body.id
       } catch {
-        const payload = JSON.stringify({ error: 'malformed body' })
+        const payload = JSON.stringify({ code: 'malformed-body', error: 'malformed body', next: controlRefusalNext('malformed-body') })
         res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
@@ -633,12 +641,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const payload = JSON.stringify({
           error: 'text contains undecodable characters (U+FFFD) — fix the sender encoding and retry',
           code: WIRE_ERROR_TEXT_CORRUPTED,
+          next: controlRefusalNext('text-corrupted'),
         })
         res.writeHead(422, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
         return
       }
-      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end('{"error":"internal error"}') } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
+      try { use(body) } catch (error) { logger.warn('control route failed: %s', String(error)); if (!res.headersSent) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ code: 'internal-error', error: 'internal error', next: controlRefusalNext('internal-error') })) } else if (!res.writableEnded) res.end() } // runs in the reader's 'end' callback, outside the web server's guard: a throw here would exit the host
     })
   }
 
@@ -1116,7 +1125,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(exec.name) ? `${exec.name}:error` : '') : toolTaint(exec.name, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  ctx.on('tools/post-execute', (exec, result, next) => { const named = effectiveToolName(exec.name, exec.arguments); const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(named) ? `${named}:error` : '') : toolTaint(named, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
   const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
@@ -2042,6 +2051,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       registerAdminFaces(webServer, {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
+        ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
         a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, teamMemberships, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
@@ -2075,6 +2085,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        originClaimSources: () => originClaimSources(),
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
@@ -2308,6 +2319,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let staffing: StaffingExecutor | undefined
     // #903 P0 card: the node's blueprint cards, built with the builder face below (the teams' deps reach them lazily).
     let blueprintCards: BlueprintCards | undefined
+  let builderRequestsRef: BuilderRequestStore | undefined
   let teamMcpTools: TeamMcpTools | undefined
   const transcriptCache = new TranscriptCache()
   // #967 S1: on unless the owner wrote false, also when the config reaches apply() without the schema's default filled in.
@@ -2315,13 +2327,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #967 S1 review: consent records survive a restart, so an upgrade or a restart does not strand a pending proposal.
   const consentGate = new StructuredConsentGate(undefined, join(home, 'a2a', 'superagent', 'consent.json'))
   if (consentGate.loadError !== undefined) logger.warn('a2a: %s', consentGate.loadError)
+  // #967: a proposal that is over leaves nothing to decide. Its record is closed when it is withdrawn and before the owner's
+  // consent face lists or decides; the state face only leaves it out. A keeper that fails leaves the records as they were.
+  let issueDraftOpen: ((id: string) => boolean) | undefined
+  const deadConsent = (record: ConsentRecord): string | undefined => {
+    try { return deadProposal(record, { staffing: () => staffing, ruleChanges: () => superagentTeams?.all().map(team => team.ruleChanges), issueDraftOpen: id => issueDraftOpen?.(id) }) }
+    catch (error) { logger.warn('a2a: could not tell whether a consent record is still open: %s', String(error)); return undefined }
+  }
+  const closeDeadConsents = (): void => {
+    try { consentGate.closeDead(deadConsent) } catch (error) { logger.warn('a2a: structured consent records were not closed: %s', String(error)) }
+  }
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2377,6 +2399,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
+    originClaimSources: () => originClaimSources(),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -2481,6 +2504,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return { ok: true }
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
+    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
+    // No source kinds are named as an agent's (observerContextAgentKinds), so every user line stays redacted.
+    sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
@@ -2542,6 +2568,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #881 v2: a body reaches a session only after it is durably marked restricted (and tainted).
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
+    externalMarkOf: id => nodeTaint.of(id) !== '',
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
@@ -2567,6 +2594,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     list: (teamId?: string) => teamId === undefined ? superagentTeams?.all().flatMap(t => t.deliverableRows()) ?? [] : superagentTeams?.get(teamId)?.deliverableRows() ?? [],
     forSession: (sessionId: string) => superagentTeams?.all().flatMap(t => t.deliverableRows().filter(r => r.memberSession === sessionId)) ?? [],
     score: (proof: unknown, teamId: string, id: string, score: number, reason = '', feedback = '') => superagentTeams?.get(teamId)?.scoreDeliverable(proof, id, score, reason, feedback) ?? { ok: false, code: 'team' },
+    skip: (proof: unknown, teamId: string, id: string, reason: string, feedback = '') => superagentTeams?.get(teamId)?.skipDeliverable(proof, id, reason, feedback) ?? { ok: false, code: 'team' },
   } as never)
   // #951 S6: lets a plugin's own read-only route (dsh-prompt-templates /lessons/summary, #95) verify an owner delegate for
   // one action and seat against the same book and audit the control API uses.
@@ -2586,10 +2614,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onWithdrawn: (id, reason) => {
       superagentTeams?.all().forEach(team => team.voidBlueprintCard(id))
       blueprintCards?.withdrawn(id, reason)
+      closeDeadConsents()
+    },
+    blueprintAttribution: entry => {
+      const thread = builderRequestsRef?.boundThreadForBlueprint(entry.id, entry.by.session)
+      if (thread === undefined) return undefined
+      const review = builderRequestsRef?.reviewOf(entry.id)
+      const reviewer = review !== undefined && review.verdict === 'pass' && review.sha256 === entry.hash ? review.reviewer.name : undefined
+      return { threadId: thread.id, ...(reviewer !== undefined ? { reviewer } : {}) }
     }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
+  // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure() : undefined
   const superagentRoleTools = new RoleTools({
+    ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
@@ -2612,7 +2651,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const cancel = startWhenYglKnown(() => { superagentTeams!.resumeHeld() }, { logger })
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
-    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
+    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id), progressive?.alias)
     // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
     if (config.superagentTeamRoleInPrompt === true) {
       teamRoleResolver = registerTeamRolePrompt(ctx.systemPrompt, {
@@ -2657,7 +2696,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     // #903 S1: the owner's user scope reads the same inventory and lists the builder sessions (read-only).
     // #906 review B2: builders that are not loaded right now come from the host's own notes of what it saw loaded.
-    const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json'))
+    const builderRegistry = new BuilderRegistry(join(home, 'a2a', 'builder-sessions.json'), logger); const builderRequests = new BuilderRequestStore(join(home, 'a2a', 'builder-requests.json')); builderRequestsRef = builderRequests
     // #968 I2 (#1040 review): one reader of the host's real current state for the builder's tools and the owner's blueprint page.
     const builderDiff = hostDiffWiring({
       teams: superagentTeams!,
@@ -2680,22 +2719,23 @@ export function apply(ctx: Context, bootConfig: Config): void {
       now: () => Date.now(),
       ttlHours: BLUEPRINT_REVIEW_TTL_MS / 3_600_000,
       propose: (blueprint, question, reason) => superagentTeams!.get(undefined)?.proposeBlueprintCard(blueprint, question, reason),
+      withdraw: card => { superagentTeams!.get(undefined)?.withdrawBlueprintCard(card) },
       log: message => { logger.warn('a2a: blueprint card: %s', message) },
     }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
     whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
-withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : { card: row.card, state: row.state } } } }))
-    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
+withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
-      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
+      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
-    registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
+    issueDraftOpen = registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
-    })
+    }).draftOpen
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
@@ -3509,6 +3549,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // close() writes anything left and marks the run clean; an unclean run's days are invalid on the next boot.
     ctx.effect(() => () => { clearInterval(timer); windowMeasure.close() }, 'a2a: OriginClaim window measure day tick')
   }
+  /** #64: the same traffic by source, since this process started; and the hosts no count can see. Measurement only. */
+  const originClaimMeter = new OriginClaimMeter()
+  const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
   /** Which verified callers missed, and the origin they dialled: what to add to originClaimAudiences (#64). */
   const boundMissRecent: Array<{ caller: string; audience: string; count: number; lastAt: number }> = []
   const noteBoundMiss = (miss: { caller: string; audience: string }): void => {
@@ -3578,6 +3621,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
     })
     if (!claim.ok && claim.reason !== 'absent') noteClaimReject(req, claim.reason)
+    // A CLI identity is its own source (claim.caller is then its full handle), not the home it signs through.
+    if (claim.ok) originClaimMeter.note(req, claim.bound ? 'bound' : 'unbound', claim.cli === true
+      ? { source: claim.caller, team: claim.caller.split('/')[0]!, verified: true, cli: true }
+      : { source: originOf(claim.callerUrl), team: claim.caller, verified: true })
     // superagent-root-team S5: what a verified remote CLI identity declares, for callerCapability (bounded, newest kept).
     if (claim.ok && claim.cli === true && claim.bound && typeof claim.caller === 'string') {
       const card = claim.card as { capabilities?: unknown; expiresAt?: unknown }
@@ -4038,7 +4085,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
       callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
-      bumpLegacyInbound: () => { legacyInboundCount += 1; windowMeasure.note('legacy') },
+      bumpLegacyInbound: (req, caller) => {
+        legacyInboundCount += 1; windowMeasure.note('legacy')
+        const zone = caller.split('/')[0]!.split('@')[0]! || 'anonymous'
+        originClaimMeter.note(req, 'noEnvelope', { source: zone, team: zone, verified: false })
+      },
       a2aCallerRefusal,
       a2aCallerAdmission,
       allowlistVersionNow,
@@ -4587,6 +4638,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
 
   const infoTools = createInfoTools({
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
@@ -5515,6 +5567,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #909 S4w: every legacy tool the root serves is registered now; enroll them and show the root to the roles that see enough of it.
+  progressive?.finish(ctx, superagentRoleTools, syncRoleTools)
   // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
   // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
   registerHostQuiet({

@@ -309,6 +309,15 @@ function parseEntryLine(line: string, shape: (text: string) => string): Transcri
  * or unpaired; nothing is inferred from wording, team names or neighbouring lines.
  */
 export function projectTranscriptProvenance(logText: string, shape: (text: string) => string = text => text): TranscriptTurn[] {
+  const records = logText.split('\n').flatMap(line => {
+    if (line.trim() === '') return []
+    try { return [JSON.parse(line) as unknown] } catch { return [] }
+  })
+  return projectTranscriptEvents(records, shape)
+}
+
+/** {@link projectTranscriptProvenance} over events already parsed, such as a loaded session's own (#931 R1d). */
+export function projectTranscriptEvents(events: readonly unknown[], shape: (text: string) => string = text => text): TranscriptTurn[] {
   interface Open { turn: number | null; lines: TranscriptTurn['lines'][number][]; calls: Map<string, TranscriptToolCall> }
   const opened: Open[] = []
   let current: Open | undefined
@@ -318,10 +327,7 @@ export function projectTranscriptProvenance(logText: string, shape: (text: strin
     opened.push(current)
     return current
   }
-  for (const rawLine of logText.split('\n')) {
-    if (rawLine.trim() === '') continue
-    let record: unknown
-    try { record = JSON.parse(rawLine) } catch { continue }
+  for (const record of events) {
     if (typeof record !== 'object' || record === null) continue
     const event = record as { type?: unknown; time?: unknown; data?: unknown }
     const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>

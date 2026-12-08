@@ -1033,6 +1033,12 @@ async function cmdUserBuilder(words) {
       if (bp.summary) console.log(`  summary: ${String(bp.summary)}`)
       if (bp.review) console.log(`  review: ${String(bp.review.verdict)} by ${String(bp.review.reviewer?.name ?? '')} @ ${String(bp.review.at ?? '')}${bp.reviewStale ? ' (STALE)' : ''}${bp.review.notes ? ` — ${String(bp.review.notes)}` : ''}`)
       if (bp.validity && bp.validity.valid === false) console.log(`  invalid: ${(bp.validity.reasons ?? []).join('; ')}`)
+      if (out.p0Card && typeof out.p0Card === 'object') {
+        const c = out.p0Card
+        const flags = c.needsReconciliation === true ? '  NEEDS RECONCILIATION' : ''
+        const times = `${c.claimedAt ? `  claimed ${String(c.claimedAt)}` : ''}${c.finishedAt ? `  finished ${String(c.finishedAt)}` : ''}`
+        console.log(`  p0 card: ${String(c.card ?? '?')}  state ${String(c.state ?? '?')}${flags}${times}${c.note ? ` — ${String(c.note)}` : ''}`)
+      }
       for (const line of bp.diff ?? []) console.log(`  ${String(line)}`)
     })
     return
@@ -1105,6 +1111,14 @@ async function cmdUserBuilder(words) {
  * not asked for. The plain listing reads only the open tickets and the member tools, so it asks for just those; `--json` with none of
  * the three is the whole state, as before. A host that predates the parameters ignores them and returns everything.
  */
+/** #64: the `originClaim` section as lines. Names come from other hosts, so each is printed quoted. */
+function printOriginClaim(reading) {
+  const q = value => JSON.stringify(String(value))
+  console.log(`origin-claim  since ${String(reading.since)}${reading.dropped > 0 ? `  not attributed ${String(reading.dropped)}` : ''}`)
+  for (const s of reading.sources ?? []) console.log(`  ${q(s.source)}  team ${q(s.team)}${s.verified === true ? '' : ' (claimed)'}  bound ${String(s.bound)}  unbound ${String(s.unbound)}  no-envelope ${String(s.noEnvelope)}`)
+  for (const u of reading.uncountable ?? []) console.log(`  uncountable  ${q(u.source)}  team ${q(u.team)}${u.noEnvelope > 0 ? `  no-envelope ${String(u.noEnvelope)}` : ''}`)
+}
+
 function userStatePath(team) {
   const query = []
   if (team !== undefined) query.push(`teamId=${encodeURIComponent(team)}`)
@@ -1325,12 +1339,15 @@ async function cmdUser() {
     }
     usage('usage: a2a user ticket (priority|stop|release-slot|supersede) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
-    const reason = rest.join(' '), score = Number(raw)
-    if (id === undefined || !/^[1-5]$/.test(raw ?? '') || reason.trim() === '') usage('usage: a2a user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]')
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', { teamId: team ?? '', id, score, reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }), out => console.log(out.ok ? '[user] delivery scored ' + id : '[user] score refused: ' + String(out.error ?? out.code)))
+    const reason = rest.join(' ')
+    if (id === undefined || raw === undefined || (!/^[1-5]$/.test(raw) && raw !== 'skip') || reason.trim() === '') usage('usage: a2a user score <number> <1-5|skip> "<reason>" [--feedback TEXT] [--team ID]')
+    const payload = raw === 'skip'
+      ? { teamId: team ?? '', id, disposition: 'skip', reason: reason.trim(), ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
+      : { teamId: team ?? '', id, score: Number(raw), reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', payload), out => console.log(out.ok ? (raw === 'skip' ? '[user] delivery marked unrated (skip) ' : '[user] delivery scored ') + id : '[user] score refused: ' + String(out.error ?? out.code)))
     return
   }
 async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
@@ -2444,6 +2461,8 @@ async function main() {
     const reminders=(s.tasks??[]).filter(t=>t.reminderAttempts!==undefined)
     if(reminders.length)console.log(`reconcile   ${reminders.length} task(s) reminded; ${reminders.filter(t=>t.repeatedlyUnreconciled).length} 多次提醒未对账; wait for target reconciliation, no automatic settlement`)
     console.log(`host        ${home()}  version=${String(s.version ?? '?')}  peers=${String((s.peers ?? []).length)}`)
+    const { consentWaitingLines } = await import('./consent-waiting.mjs')
+    for (const text of consentWaitingLines(s, home())) console.log(text)
     if (s.settlement?.enforceRefused) console.log(`settlement  mode=${String(s.settlement.mode)}; enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
     for (const p of s.peers ?? []) console.log(`  peer ${String(p.url).padEnd(34)} link=${String(p.link ?? 'stranger')}`)
     const inflight = s.inFlight ?? []

@@ -173,10 +173,29 @@ describe('Y1e: a team kb scope (owner 2026-11-18)', () => {
     expect(mid).toContain('domain agent action brief with project "team-ops"')
     expect(mid).not.toContain('scope')
     const now = yglCardLines('team-ops', { scope: 'bench:team-ops', caps: yglCapabilitiesOf('0.126.0') }).join('\n')
-    expect(now).toContain('with scope "bench:team-ops" (this team\'s notes), then again with scope ""')
+    expect(now).toContain('with scope "bench:team-ops" (this team\'s notes)')
     expect(now).toContain('kb add what the next session should reuse, with scope "bench:team-ops"')
     expect(now).toContain('make no other project')
     expectOnlyTaskStepSelects(now)
+  })
+  it('#1231: an empty scope means "unattributed only", so the card must not send a member after it as if it were everything', () => {
+    // Measured in ygl-trees (packages/research/pipeline/src/reads.ts):
+    //   kbList(scope === undefined) -> every note
+    //   kbList("")                  -> WHERE scope = ''  (notes with no grant scope)
+    // The card told a member to search the team scope "then again with scope \"\" (notes from before team
+    // scopes)". Read as "and then the rest", it returns 0 for a team whose notes all carry the team scope,
+    // which is exactly how a team node reported "writes succeed, search and list return nothing" (#1231).
+    // The difference must stay visible, so the regression pins both halves: the empty scope is named as
+    // UNATTRIBUTED ONLY, and the way to read everything is named as no scope at all.
+    const card = yglCardLines('team-ops', { scope: 'bench:team-ops', caps: yglCapabilitiesOf('0.126.0') }).join('\n')
+    expect(card).toContain('with scope "bench:team-ops"')
+    expect(card).toContain('unattributed only')
+    expect(card).toContain('omit scope')
+    // It must never again describe the empty scope as the older notes at large.
+    expect(card).not.toContain('notes from before team scopes')
+    const router = yglRouterLine('team-ops', 'bench:team-ops')
+    expect(router).toContain('unattributed only')
+    expect(router).not.toContain('then with scope "" (notes from before team scopes)')
   })
   it('Y2: every card asks for a skill match first and a task for the ticket, todo to doing to done, with its id on the report', () => {
     const cards = {
@@ -208,6 +227,7 @@ describe('Y1e: a team kb scope (owner 2026-11-18)', () => {
   })
   it('the router line names the scope only when there is one', () => {
     expect(yglRouterLine('team-ops')).toContain('pass it as project')
-    expect(yglRouterLine('team-ops', 'bench:team-ops')).toContain('scope "bench:team-ops", then with scope ""')
+    // #1231: the scope is still named, but the empty scope is no longer offered as "then the rest".
+    expect(yglRouterLine('team-ops', 'bench:team-ops')).toContain('scope "bench:team-ops"')
   })
 })
