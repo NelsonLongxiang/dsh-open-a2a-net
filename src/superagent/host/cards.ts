@@ -22,6 +22,7 @@ import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { ASSISTANT_PRESET, MEMBER_PRESETS, OBSERVER_PRESET, ROUTER_PRESET, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, observerActor, observerOfActor, proposerKind, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { proxyOfTrigger, proxySignature } from './note-author.ts'
 import type { PersonMessage, WorkbenchVia } from './deps.ts'
 import { YGL_UNKNOWN, type YglCapabilities } from './ygl-home.ts'
 
@@ -110,7 +111,7 @@ export function candidateCard(candidate: Candidate, settings?: Pick<TeamSettings
     `[superagent candidate] eval ${candidate.evalId} · strength ${candidate.strength} · policy ${candidate.policyVersion}`,
     `thread ${candidate.thread.key}`,
     '',
-    ...candidate.triggers.flatMap(t => [`trigger ${t.id} · ${t.actor.source}:${t.actor.id}${t.addressed !== undefined ? ` · addressed (${t.addressed})` : ''} · ${t.at}${requeued.has(t.id) ? ' · judged before: a person asked for a fresh judgement of this message' : ''}`, clip(t.text), '']),
+    ...candidate.triggers.flatMap(t => [`trigger ${t.id} · ${proxyOfTrigger(t) !== undefined ? `${proxySignature(proxyOfTrigger(t)!)} (the owner's delegate, NOT the owner's own words) · ` : ''}${t.actor.source}:${t.actor.id}${t.addressed !== undefined ? ` · addressed (${t.addressed})` : ''} · ${t.at}${requeued.has(t.id) ? ' · judged before: a person asked for a fresh judgement of this message' : ''}`, clip(t.text), '']),
   ]
   // #172 keeps 已验证来源 for a bound root-card origin, so a linked CLI identity's message opens with 未验证（cli-identity）.
   // That line is the network's, and it read to the router as this team's verdict on a sender its scope had already checked.
@@ -199,7 +200,11 @@ function yglCardSteps(project: string | undefined, opts: { readonly scope?: stri
   const scope = caps.kbScope ? opts.scope : undefined
   const search = scope === undefined
     ? `domain kb action search on this ticket's subject with project ${named}`
-    : `domain kb action search on this ticket's subject with scope ${JSON.stringify(scope)} (this team's notes), then again with scope "" (notes from before team scopes)`
+    // #1231: an empty scope is NOT "everything": ygl-trees reads it as WHERE scope = '' (notes with no grant
+    // scope). A member told to search the team scope and then "with scope \"\"" reads the second call as the
+    // rest of the notes and sees 0 on a team whose notes all carry the team scope. Name the empty scope for
+    // what it is, and name omitting the scope as the way to read everything.
+    : `domain kb action search on this ticket's subject with scope ${JSON.stringify(scope)} (this team's notes); if you want the notes with no scope at all, pass scope "" (unattributed only, NOT every note — an empty scope is not a wildcard, and a team whose notes all carry the team scope returns nothing there); to read across every scope omit scope entirely`
   const first = caps.briefHonorsProject
     ? `- first: ${t.read} domain agent action brief with project ${named}, and ${search}; build on what earlier work found`
     : `- first: ${t.write} domain project action use name ${named} (it selects the project for your session only), then, as a separate call, ${t.read} domain agent action brief, and ${search}; build on what earlier work found`
@@ -229,4 +234,5 @@ export const YGL_CARD_LINES: readonly string[] = yglCardLines()
 /** The line on a router's candidate card that names the team's project (Y1c). */
 export const yglRouterLine = (project: string, scope?: string): string => scope === undefined
   ? `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; pass it as project when you search there before deciding.`
-  : `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; before deciding, search its kb notes with scope ${JSON.stringify(scope)}, then with scope "" (notes from before team scopes).`
+  // #1231: see yglCardSteps — an empty scope means unattributed only, never "all notes".
+  : `team memory: this team's ygl-trees project is ${JSON.stringify(project)}; before deciding, search its kb notes with scope ${JSON.stringify(scope)}; for notes with no scope at all add scope "" (unattributed only — not every note); to read across every scope omit scope entirely.`

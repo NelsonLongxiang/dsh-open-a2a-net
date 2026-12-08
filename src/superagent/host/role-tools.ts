@@ -266,7 +266,22 @@ export function scopeKeyOf(ctx: unknown): object | undefined {
   return undefined
 }
 
+/** The root `a2a` entry's name, as the guard and the visibility rules see it (#909 S4w). */
+export const ROOT_TOOL = 'a2a'
+
+/** What the S4w wiring tells the role rules about the root `a2a` tool; absent while progressive disclosure is off. */
+export interface RoleToolsProgressive {
+  /** Whether the root tool is registered on this host (true only once the wiring has finished enrolling). */
+  readonly rootRegistered: () => boolean
+  /** The legacy tool a root call resolves to, with its params; 'help' for a help call; undefined when it resolves to nothing. */
+  readonly targetOf: (args: unknown) => { readonly legacy: string; readonly params: unknown } | 'help' | undefined
+  /** Whether this caller sees enough enrolled actions for the root tool to be worth showing it. */
+  readonly rootVisible: (caller: { readonly role: Role | undefined; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[] }) => boolean
+}
+
 export interface RoleToolsDeps {
+  /** #909 S4w: present only when `superagentProgressiveDisclosure` is on. */
+  readonly progressive?: RoleToolsProgressive
   /** A local session's role in the team (or the team this host serves). */
   readonly roleOf: (sessionId: string) => Role | undefined
   readonly peerMessageOf?: (sessionId: string) => boolean
@@ -323,20 +338,41 @@ export class RoleTools {
     return undefined
   }
 
+  /** What a root `a2a` call is dispatched under: the role the agent acts in, the session that holds it, its grants and blocks (as the guard reads them). */
+  dispatchContextOf(agent: RoleAgent | undefined): { readonly role?: Role; readonly authoritySession?: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[] } {
+    const held = this.roleSessionOf(agent)
+    if (held === undefined) return { granted: [], blocked: [], allowedMcpServers: [] }
+    return {
+      role: held.role,
+      authoritySession: held.session,
+      granted: this.d.grantedOf?.(held.session) ?? [],
+      blocked: this.d.blockedOf?.(held.session) ?? [],
+      allowedMcpServers: held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : [],
+    }
+  }
+
   /** The global guard: a role session (or its subagent) calls only its role's tools. */
   guard(name: string, agent: RoleAgent | undefined, args?: unknown): string | undefined {
     const held = this.roleSessionOf(agent)
     if (name === PEER_CHANNEL_TOOL) {
       return (held?.role === 'member' || held?.role === 'observer') && held.session === String(agent?.id) && this.d.peerMessageOf?.(held.session) === true ? undefined : '[superagent] not-granted'
     }
+    // #909 S4w: a call through the root `a2a` is judged as the legacy tool it resolves to, by this very guard (stop-hand,
+    // card notice, role list, owner blocks, schedule targets), so the two doors cannot differ. A help call grants nothing.
+    if (name === ROOT_TOOL && this.d.progressive?.rootRegistered() === true) {
+      const target = this.d.progressive.targetOf(args)
+      return target === undefined || target === 'help' ? undefined : this.guard(target.legacy, agent, target.params)
+    }
     if (held === undefined) return undefined
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
-    if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
+    // The run_code transport is never refused here: every call it makes comes back through this guard on its own, and a
+    // seat that reaches its tools only through run_code (code mode) could otherwise never read the card or report (#1274).
+    if (halted !== undefined && !TRANSPORT.has(name) && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
     // #1125 S2: an unread decision card stop-hand notice (superseded/decided/withdrawn/corrected) blocks further execution
     // tools before the member's next tool call until the seat inspects the card via a2a_ticket_read kind=card or reports.
     const cardNotice = held.role === 'member' ? this.d.cardNoticeOf?.(held.session) : undefined
-    if (cardNotice !== undefined && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
+    if (cardNotice !== undefined && !TRANSPORT.has(name) && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
       return `[superagent] ${cardNotice.notice} (${name} is refused until you inspect card ${cardNotice.cardId} via a2a_ticket_read kind=card or report dropped/blocked/failed via a2a_ticket_report)`
     }
     const allowedMcp = held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : []
@@ -358,7 +394,9 @@ export class RoleTools {
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []
     const peerMessage = (role === 'member' || role === 'observer') && this.d.peerMessageOf?.(id) === true
     const assistantMcp = role === 'assistant' ? (this.d.assistantMcpServersOf?.(id) ?? []) : []
-    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${assistantMcp.join(',')}`
+    // #909 S4w: whether the root `a2a` is shown to this session (never while the switch is off, so nothing changes then).
+    const root = this.d.progressive?.rootRegistered() === true && this.d.progressive.rootVisible({ role, session: id, granted, blocked, allowedMcpServers: assistantMcp })
+    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${assistantMcp.join(',')}|${root}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
@@ -369,7 +407,7 @@ export class RoleTools {
     let tools: NonNullable<RoleAgent['ctx']>['tools']
     try { tools = agent.ctx?.tools } catch { return }
     if (tools === undefined) return
-    if (role === undefined) { this.hideTeamTools(id, agent, tools, key); return }
+    if (role === undefined) { this.hideTeamTools(id, agent, tools, key, root); return }
     // The registry refuses names it does not know, so restrict to the role's tools this agent can see — through its own
     // scope, which includes its preset's tools (bash, read, edit…). The global view misses them, and restricting to it
     // would hide a member's work tools. Without the scope key, visibility stays as it is: the guard is the rule.
@@ -383,16 +421,18 @@ export class RoleTools {
       try { names = tools.schemas?.(scope).map(tool => tool.name).filter(name => name.startsWith('mcp__') || name.startsWith('team__')) ?? [] } catch { /* guard still fails closed */ }
       const deny = [...new Set([...names, ...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
         .filter(name => roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined && has(name))
+      if (!root && has(ROOT_TOOL) && !deny.includes(ROOT_TOOL)) deny.push(ROOT_TOOL)
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }
     if (role === 'member' || role === 'observer') {
       // T6: a member or an observer sees everything its scope has but the boundary and the owner's blocks.
       const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))
+      if (!root && has(ROOT_TOOL)) deny.push(ROOT_TOOL)
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }
-    const allow = [...roleTools(role), ...granted].filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
+    const allow = [...roleTools(role), ...granted, ...(root ? [ROOT_TOOL] : [])].filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
     if (allow.length === 0) return
     if (this.short(role, allow)) { if (!this.warnedShort.has(id)) { this.warnedShort.add(id); this.d.logger.warn('superagent: %s (%s) does not see %s yet; its tools are made again at its next turn', id, role, roleTools(role).filter(name => TEAM_TOOLS.includes(name) && !allow.includes(name)).join(',')) } } else this.warnedShort.delete(id)
     try { this.applied.set(id, { role, key, allow, dispose: tools.restrict({ allow }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
@@ -404,10 +444,11 @@ export class RoleTools {
   }
 
   /** A session with no role: the names its scope has of the team's tools come off its list. */
-  private hideTeamTools(id: string, agent: RoleAgent, tools: NonNullable<NonNullable<RoleAgent['ctx']>['tools']>, key: string): void {
+  private hideTeamTools(id: string, agent: RoleAgent, tools: NonNullable<NonNullable<RoleAgent['ctx']>['tools']>, key: string, root: boolean): void {
     const scope = scopeKeyOf(agent.ctx)
     if (scope === undefined) return
     const deny = TEAM_TOOLS.filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
+    if (!root && (() => { try { return tools.get(ROOT_TOOL, scope) !== undefined } catch { return false } })()) deny.push(ROOT_TOOL)
     if (deny.length === 0) return
     try { this.applied.set(id, { role: undefined, key, dispose: tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: team tools of %s not hidden: %s', id, String(error)) }
   }

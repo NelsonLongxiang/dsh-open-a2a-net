@@ -85,6 +85,8 @@ export interface SuperagentHostDeps {
    * no card goes out with steps the version would change. Absent: ready.
    */
   readonly yglReady?: () => boolean
+  /** #64: inbound OriginClaim forms by source on this host; returned by `state()` only when `originClaim` is named. */
+  readonly originClaimSources?: () => import('../../origin-claim-meter.ts').OriginClaimReading
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
@@ -103,7 +105,7 @@ export interface SuperagentHostDeps {
   readonly canvasTaken?: (canvas: string, self: SuperagentHost) => boolean
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** Put text into a live local session as a follow-up; false when the session is not live here. Returning `{ ok, messageId }` binds the host-issued message id to the run at claim time (#965 T08). */
-  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }) => boolean | { readonly ok: boolean; readonly messageId?: string }
+  readonly deliverToSession: (sessionId: string, text: string, meta?: { readonly ticketId: string; readonly run?: string; readonly kind: 'assign' | 'input' | 'stop' }, options?: { /** #1252: the same text may be handed over again; keep at most one waiting copy. */ readonly oncePending?: boolean }) => boolean | { readonly ok: boolean; readonly messageId?: string }
   /** #965 T08 Rule A: optional host-side cleanup verifier (overrides default local worktree inspection; fail-closed when false or absent with no captured local workspace). */
   readonly verifyCleanup?: (input: { readonly ticketId: string; readonly assignmentId: string; readonly run: string; readonly member: string; readonly workspace?: string; readonly worktreeName: string }) => { readonly verified: boolean; readonly reason?: string; readonly checkedAt?: string }
   readonly peerTeamAddress?: (canvas: string) => string
@@ -118,6 +120,8 @@ export interface SuperagentHostDeps {
    * undefined when this host cannot read that session's log. Absent here, every context read answers `no-log`.
    */
   readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
+  /** #931: whether the host has marked a local session as holding content from outside this host. */
+  readonly externalMarkOf?: (sessionId: string) => boolean
   /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */

@@ -34,7 +34,7 @@ export function clipReason(reason: string, cap = RECENT_SCORE_REASON_CAP): strin
 export function recentScoreNotes(rows: readonly DeliverableRow[], session: string, idOf: (row: DeliverableRow) => string = row => row.deliverableId): string[] {
   const scored = rows
     .filter(row => row.memberSession === session)
-    .filter(row => row.ownerScore !== undefined && row.scoredAt !== undefined)
+    .filter(row => row.disposition !== 'skip' && row.ownerScore !== undefined && row.scoredAt !== undefined)
     .sort((a, b) => b.scoredAt!.localeCompare(a.scoredAt!) || b.at.localeCompare(a.at))
     .slice(0, RECENT_SCORE_COUNT)
   if (scored.length === 0) return []

@@ -672,6 +672,11 @@ describe('superagent engine in the a2a host', () => {
       await new Promise(r => setTimeout(r, 100))
       expect(m.R.steered.length).toBe(before)
       expect(await m.sa({ action: 'request-status', trigger_id: follow.triggerId })).toMatchObject({ ok: true, status: 'ticketed', tickets: [{ id: ticketId }] })
+      // #929 gap 2 leftover: the same endpoint reads one input by ticket and input id (the way a plain note, which has no trigger id, is read)
+      const followInput = s.tickets[0].inputs.find((i: any) => i.kind === 'trigger' && i.triggerId === follow.triggerId)
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId, input_id: followInput.id })).toMatchObject({ ok: true, ticketId, inputId: followInput.id, delivery: { state: expect.stringMatching(/^(queued|delivered|read|unknown)$/) } })
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId, input_id: 'no-such-input' })).toMatchObject({ ok: false, code: 'unknown' })
+      expect(await m.sa({ action: 'request-status', ticket_id: ticketId })).toMatchObject({ ok: false, code: 'input' })
 
       // 5) A second request: the router ignores it, with a reason; no ticket.
       const chat = await m.sa({ action: 'request', text: '今天天气怎么样' })
