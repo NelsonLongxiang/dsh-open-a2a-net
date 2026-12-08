@@ -444,6 +444,7 @@ export class SuperagentHost {
     this.decisionPush = new DecisionPush({
       on: () => this.settingsValue.decisionPush === true,
       holds: cardId => this.decisions?.get(cardId) !== undefined,
+      cardOf: cardId => this.decisions?.get(cardId),
       team: () => { const s = this.settings; if (s.canvas === undefined) return undefined; const router = s.router ?? s.members[0]; const zone = router === undefined ? undefined : (d.handleOf?.(router) ?? router).split('/')[0]; return zone === undefined || zone === '' ? undefined : { canvas: s.canvas, address: `${zone}/canvas/${s.canvas}` } },
       remotes: canvas => (d.canvasTeam?.(canvas)?.remote ?? []).map(r => r.ref),
       declares: (ref, capability) => d.memberDeclares?.(ref, capability) === true,

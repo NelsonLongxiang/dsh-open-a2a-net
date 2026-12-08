@@ -28,6 +28,8 @@ export const PUSH_REASON_MAX = 2000, PUSH_OPTION_MAX = 300, PUSH_FILE_NAME_MAX =
 const SHA256 = /^[0-9a-f]{64}$/
 /** How often the outbox is looked at, and how many events it keeps at most. */
 export const PUSH_TICK_MS = 10_000, PUSH_PENDING_MAX = 200
+/** How long a refusal that can clear waits before its card is sent again. */
+export const PUSH_RETRY_MS = 10 * 60_000
 export type PushEvent = 'created' | 'decided' | 'dropped'
 
 /** Which cards go by their source: the router's and the observer's own. A member's question on a ticket does not. */
@@ -117,7 +119,13 @@ export function decidedOption(text: string, options: readonly string[]): string 
 }
 
 /**
- * A refusal the market will repeat for the same body: drop it rather than retry (v1: 400, 401, 403, 429). Read from the
+ * A refusal that is about how the market saw the sender or how full it was (401, 403, 429), not about this body: it can
+ * clear (a roster arrives, the host's own address is set), so the card is sent again later. Read from the recorded reason.
+ */
+export const refusalMayClear = (why: string): boolean => /\bHTTP (401|403|429)\b|untrusted-origin|team-not-bound|too-many-waiting/.test(why)
+
+/**
+ * A refusal the market will repeat if asked again at once: take the event out of the outbox (v1: 400, 401, 403, 429). Read from the
  * status code when the error carries one, else from the HTTP status or the market's error code in its text — never from
  * a bare number, which could be a length or a count.
  */
@@ -145,6 +153,8 @@ export interface DecisionPushDeps {
   readonly assistantSeatId?: (by: string) => string | undefined
   /** Whether the host still holds the card (a refusal about a card the host no longer has is no longer a problem). */
   readonly holds: (cardId: string) => boolean
+  /** The card the host holds, to build its event again after a refusal that can clear. */
+  readonly cardOf: (cardId: string) => StoredCard | undefined
   readonly load: () => unknown
   readonly save: (kept: Kept) => void
   readonly nowMs: () => number
@@ -208,10 +218,24 @@ export class DecisionPush {
     this.persist()
   }
 
-  /** Send what waits, oldest first. A market refusal that would repeat drops the event as a problem; a transport failure keeps it. */
+  /**
+   * Queue again each card whose refusal can clear and is old enough, as the card stands now and with a newer revision.
+   * The problem stays until the market takes it; another refusal starts the wait over.
+   */
+  private requeueRefused(): void {
+    const kept = this.state()
+    for (const [cardId, refused] of Object.entries(kept.refused)) {
+      if (!refusalMayClear(refused.why) || this.d.nowMs() - Date.parse(refused.at) < PUSH_RETRY_MS || kept.pending.some(p => p.cardId === cardId)) continue
+      const card = this.d.cardOf(cardId)
+      if (card !== undefined) this.noted(card.withdrawn !== undefined ? 'dropped' : card.decided !== undefined ? 'decided' : 'created', card)
+    }
+  }
+
+  /** Send what waits, oldest first. A market refusal takes the event out as a problem; a transport failure keeps it. */
   async tick(): Promise<void> {
     if (this.sending) return
     if (!this.d.on()) { this.dropAll(); return }
+    this.requeueRefused()
     const kept = this.state()
     if (kept.pending.length === 0) return
     const team = this.d.team(), host = this.d.hostFingerprint()
@@ -242,7 +266,8 @@ export class DecisionPush {
 
   /**
    * The cards whose push was refused (by this host's checks or by the market) and that the host still holds: one health
-   * problem each (R7a: the observer first). A later push of the same card that goes through clears it.
+   * problem each (R7a: the observer first). A later push of the same card that goes through clears it, a new event of the
+   * card or the retry of a refusal that can clear.
    */
   problems(): Array<{ cardId: string; event: PushEvent; why: string }> {
     if (!this.d.on()) { this.dropAll(); return [] }
