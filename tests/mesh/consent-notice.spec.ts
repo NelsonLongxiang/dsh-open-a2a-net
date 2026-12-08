@@ -98,7 +98,7 @@ async function boot(consent: boolean | 'omit' = true, givenHome?: string) {
   const asVisitor = (method: string, path: string, body?: unknown) =>
     fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
   const tool = (name: string, agent: Agent, args: Record<string, unknown>) => ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
-  return { home, builder, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
+  return { home, builder, router, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
 }
 
 const json = async (res: Response) => (await res.json()) as Record<string, any>
@@ -244,5 +244,80 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
       expect((await after.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: id, contentHash: hash, decision: 'approve' })).status).toBe(200)
       expect(await after.tool('superagent_blueprint_apply', after.builder, { id })).toMatchObject({ ok: true })
     } finally { await after.dispose() }
+  })
+})
+
+describe('#967: a proposal that is over leaves nothing waiting for the owner', () => {
+  type Fixture = Awaited<ReturnType<typeof boot>>
+  const records = async (f: Fixture) => Object.fromEntries(((await json(await f.asOwner('GET', CONSENT))).records as Array<Record<string, any>>).map(r => [String(r.proposalId), r]))
+  const waiting = async (f: Fixture) => ((await json(await f.asOwner('GET', '/__dsh_a2a/state'))).ownerConsentWaiting.items as Array<{ proposalId: string }>).map(i => i.proposalId)
+  const propose = async (f: Fixture, n: string) => { const out = await f.tool('superagent_blueprint_propose', f.builder, proposeOps(n)); expect(out, JSON.stringify(out)).toMatchObject({ ok: true }); return { id: String(out.id), hash: String(out.consentHash) } }
+
+  it('a withdrawn blueprint is off the status face and closed on the consent face, and cannot be approved afterwards', async () => {
+    const f = await boot()
+    try {
+      const gone = await propose(f, 'gone'), kept = await propose(f, 'kept'), late = await propose(f, 'late')
+      expect(await waiting(f)).toEqual([gone.id, kept.id, late.id])
+      expect(await f.tool('superagent_blueprint_withdraw', f.builder, { id: gone.id })).toMatchObject({ ok: true })
+      // The status face is read first: it does not depend on the owner's page having been opened.
+      expect(await waiting(f)).toEqual([kept.id, late.id])
+      const listed = await records(f)
+      expect(listed[gone.id]).toMatchObject({ status: 'cancelled', outcomeNote: 'the blueprint is withdrawn' })
+      expect(listed[kept.id]).toMatchObject({ status: 'pending' })
+      // A click on a page drawn before the withdrawal, with no read in between.
+      expect(await f.tool('superagent_blueprint_withdraw', f.builder, { id: late.id })).toMatchObject({ ok: true })
+      const click = await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: late.id, contentHash: late.hash, decision: 'approve' })
+      expect(click.status).toBe(409)
+      expect(await json(click)).toMatchObject({ code: 'already-decided' })
+      expect(notices(f)).toHaveLength(0)
+    } finally { await f.dispose() }
+  })
+
+  it('a blueprint run through the owner route is closed on the owner page too', async () => {
+    const f = await boot()
+    try {
+      const run = await propose(f, 'run')
+      const agreed = await json(await f.asOwner('POST', '/__dsh_a2a/superagent/staffing', { action: 'agree', id: run.id }))
+      expect(agreed, JSON.stringify(agreed)).toMatchObject({ ok: true, entry: { state: 'done' } })
+      expect((await records(f))[run.id]).toMatchObject({ status: 'cancelled', outcomeNote: 'the blueprint is done' })
+    } finally { await f.dispose() }
+  })
+
+  it('a replaced or overtaken rule proposal closes, a live one and a live issue draft stay, and a restart closes the draft', async () => {
+    const f = await boot()
+    let restarted: Fixture | undefined
+    try {
+      // A team with a member that works in a repository, so that the builder may draft an issue about it.
+      const proposed = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'rules team', ops: [
+        { op: 'team.create', params: { canvas: 'ops-rules', router: ROUTER_ID } },
+        { op: 'member.add', params: { team: 'ops-rules', session: MEMBER_ID, profile: { role: 'dev', rules: [], repo: 'octo/demo' } } },
+      ] })
+      expect(proposed, JSON.stringify(proposed)).toMatchObject({ ok: true })
+      const team = { id: String(proposed.id), hash: String(proposed.consentHash) }
+      expect((await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: team.id, contentHash: team.hash, decision: 'approve' })).status).toBe(200)
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: team.id })).toMatchObject({ ok: true })
+      const teamId = String(((await json(await f.asOwner('GET', '/__dsh_a2a/superagent/teams'))).teams as Array<{ id: string; canvas?: string }>).find(row => row.canvas === 'ops-rules')!.id)
+      const router = f.router
+      const dispatch = async (text: string) => { const out = await f.tool('superagent_rules_propose', router, { scope: 'dispatch', text, reason: 'r' }); expect(out, JSON.stringify(out)).toMatchObject({ ok: true }); return String(out.proposal_id) }
+      const first = await dispatch('first text'), second = await dispatch('second text')
+      expect(await waiting(f)).toEqual([second])
+      expect((await records(f))[first]).toMatchObject({ status: 'cancelled', outcomeNote: 'the rule proposal was replaced or is gone' })
+
+      const saved = await json(await f.asOwner('POST', '/__dsh_a2a/superagent', { action: 'settings', teamId, settings: { dispatch: 'written by the owner', repos: { [MEMBER_ID]: 'octo/demo' } } }))
+      expect(saved, JSON.stringify(saved)).toMatchObject({ ok: true })
+      expect(await waiting(f)).toEqual([])
+      expect((await records(f))[second]).toMatchObject({ status: 'cancelled', outcomeNote: 'the rules changed after the proposal' })
+
+      const draft = await f.tool('superagent_issue_propose', f.builder, { repo: 'octo/demo', title: 't', body: 'b' })
+      expect(draft, JSON.stringify(draft)).toMatchObject({ ok: true })
+      const third = await dispatch('third text')
+      expect(await waiting(f)).toEqual([String(draft.id), third])
+
+      await f.close()
+      restarted = await boot(true, f.home)
+      // The rule proposal is on disk and stays; the issue draft lived in the stopped process.
+      expect(await waiting(restarted)).toEqual([third])
+      expect((await records(restarted))[String(draft.id)]).toMatchObject({ status: 'cancelled', outcomeNote: 'the issue draft is no longer open' })
+    } finally { if (restarted === undefined) await f.dispose(); else await restarted.dispose() }
   })
 })

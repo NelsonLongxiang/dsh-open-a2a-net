@@ -56,6 +56,8 @@ export interface ConsentFaceDeps {
   readonly readJsonBody: (req: IncomingMessage, res: ServerResponse, use: (body: Record<string, unknown>) => void, maxBytes?: number) => void
   readonly enabled: () => boolean
   readonly gate: StructuredConsentGate
+  /** #967: close the records of proposals that are over, before the owner is shown them or decides one. */
+  readonly closeDead?: () => void
   /** #852 D-2: told once after each decision that was recorded; whatever it does or throws never changes the answer. */
   readonly onDecided?: (record: ConsentRecord, decision: ConsentDecision) => void
 }
@@ -84,6 +86,7 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
           send(200, { ok: true, enabled: false, records: [] })
           return
         }
+        d.closeDead?.()
         const params = new URL(req.url ?? '/', 'http://x').searchParams
         const session = params.get('session') ?? undefined
         send(200, { ok: true, enabled: true, records: d.gate.list(session) })
@@ -108,6 +111,7 @@ export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void
         const contentHash = typeof fields.contentHash === 'string' ? fields.contentHash.trim().toLowerCase() : ''
         const decision = fields.decision
         if (decision !== 'approve' && decision !== 'reject') { send(400, { ok: false, code: 'decision', error: 'decision must be approve or reject', next: consentRefusalNext('decision') }); return }
+        d.closeDead?.()
         const out = d.gate.decide({
           kind: fields.kind,
           proposalId,
