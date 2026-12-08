@@ -4,7 +4,7 @@
   "scope": "Committed source only; no deployment inference",
   "sources": {
     "src/index.ts": "950fc964a84bf5ad23711c17091aa74bf4f62b2dc6f75d3072cfc8303a37ad68",
-    "src/faces/admin.ts": "3e3e49632e87a8f746e32de92f268f1a78063f8a9503ed98aba3dfad06d583c1",
+    "src/faces/admin.ts": "241ac50acf94f8a225d6b3fe1c92c03b3c4f968829e08c2330b14c726a03e593",
     "src/canvas-store.ts": "a42b3cdb8b307137c56847510ba071adcc391db88a0544a30925855afcfd08a6",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "4a24e0723803383abf249ec19222a823beec208905b5acba29417e2e9bf905a3",
@@ -14,7 +14,7 @@
     "nexus-stage/src/planning-search.ts": "d6f8b1a54ec36a047454163e6d32b43a124a1965fbbdda7d58fae34f37c2a7eb",
     "nexus-stage/src/planning-card-text.ts": "0c3d348721800f6539fefd88b4c506f97fd01a5584f2ef469df5493f31a0a696",
     "nexus-stage/src/planning-fit.ts": "cbda0255062632bd412deb2131c7a01e1e16ab9c72d2a70a32c362e108f8c07a",
-    "src/task-ledger.ts": "3c4f4df47f71905b080f4eb8e8ce972f2c6e415f039d0cc20ea13cae05205f2d",
+    "src/task-ledger.ts": "4d2ed95da312e227140b9bd1fcafd08a02303f7d32d26df96ada04b07ccdda98",
     "nexus-stage/src/world.ts": "8191581b4551b3b5ea3658a4a640fcb68cea0311d500743884de666441501cd0",
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
