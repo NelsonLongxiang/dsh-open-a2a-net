@@ -17,12 +17,12 @@
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
 const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
-  /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
+  /(^|[\s"'=/~@<:])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
   /[\w-]\.(pem|p12|key)(["'\s]|$)/,
-  /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
-  /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
-  /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
-  /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
+  /(^|[\s"'=/~@<:])\.a2a\//, /\bhost\.env\b/,
+  /(?:^|[\s"'=/~@<:])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
+  /(^|[\s"'=/~@<:])\.netrc\b/, /(^|[\s"'=/~@<:])\.npmrc\b/,
+  /\.config\/gh\b/, /(^|[\s"'=/~@<:])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~@<:])\.env(\.[a-z]+)?\b/,
   /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
@@ -295,6 +295,42 @@ function segments(command: string): string[] {
   return out
 }
 
+/** A flag whose value is a file the program reads, whatever the program does with its other arguments. */
+const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from)=(.+)$/
+
+/** `env`'s own options that take the next word with them. */
+const ENV_VALUE_OPTS = new Set(['-u', '--unset', '-C', '--chdir'])
+
+/** git's options before the subcommand that take the next word with them. */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
+
+/** Where git's subcommand stands, past its own options. */
+function gitSubcommandAt(rest: readonly string[]): number {
+  let i = 0
+  while (i < rest.length && rest[i]!.startsWith('-')) i += GIT_VALUE_OPTS.has(rest[i]!) ? 2 : 1
+  return i
+}
+
+/** The segment with a space before each unquoted `<` that redirects input, so that `cat<file` reads as `cat <file`. */
+function spacedInputRedirects(segment: string): string {
+  const out: string[] = []
+  let quote = ''
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!
+    if (quote !== '') {
+      out.push(ch)
+      if (quote === '"' && ch === '\\' && i + 1 < segment.length) out.push(segment[++i]!)
+      else if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[++i]!); continue }
+    else if (ch === '<' && !/[<0-9\s]/.test(segment[i - 1] ?? ' ') && !/[<(&=]/.test(segment[i + 1] ?? '')) out.push(' ')
+    out.push(ch)
+  }
+  return out.join('')
+}
+
 /** Words that stand before the program a segment runs. */
 const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
 
@@ -304,6 +340,13 @@ function fromProgram(list: readonly string[]): string[] {
   while (w.length > 0) {
     const head = w[0]!.replace(/^[({]+/, '')
     if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { w = w.slice(1); continue }
+    // `env [options] [NAME=value]… program`: the program is what runs. With no program, env only prints.
+    if (head === 'env' || head.endsWith('/env')) {
+      let i = 1
+      while (i < w.length && (w[i]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]!))) i += ENV_VALUE_OPTS.has(w[i]!) ? 2 : 1
+      w = w.slice(i)
+      continue
+    }
     w[0] = head
     break
   }
@@ -313,12 +356,20 @@ function fromProgram(list: readonly string[]): string[] {
 /** A flag that only leaves files out: its value is not something the program reads. */
 const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
 
+/** `value` without the quotes at either end. Walked from both ends: a pattern anchored at the end costs the square of a long run. */
+function unquoted(value: string): string {
+  let from = 0, to = value.length
+  while (from < to && (value[from] === '"' || value[from] === "'")) from++
+  while (to > from && (value[to - 1] === '"' || value[to - 1] === "'")) to--
+  return value.slice(from, to)
+}
+
 /** The values of `--flag=value` arguments, without their quotes. */
 function flagValues(rest: readonly string[]): string[] {
   const out: string[] = []
   for (const item of rest) {
     const m = /^--?([A-Za-z][\w.-]*)=(.+)$/.exec(item)
-    if (m !== null && !LEAVES_OUT_FLAG.test(m[1]!)) out.push(m[2]!.replace(/^["']+|["']+$/g, ''))
+    if (m !== null && !LEAVES_OUT_FLAG.test(m[1]!)) out.push(unquoted(m[2]!))
   }
   return out
 }
@@ -379,7 +430,7 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
   const text = withoutHeredocs(command)
   if (depth < 3) for (const inner of substitutions(text)) if (shellCard(inner, kind, depth + 1)) return true
   for (const segment of segments(text)) {
-    const w = fromProgram(words(segment))
+    const w = fromProgram(words(spacedInputRedirects(segment)))
     if (w.length === 0) continue
     const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
@@ -393,6 +444,7 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
         if (protectedHere(target)) return true
       }
     }
+    if (kind !== 'authorization-header' && rest.some(item => { const file = READS_FILE_FLAG.exec(item)?.[1]; return file !== undefined && protectedHere(unquoted(file)) })) return true
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) return true
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
@@ -432,7 +484,11 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
-    if (verb === 'git') { if (rest[0] !== undefined && GIT_READS.has(rest[0]) && plain.slice(1).some(protectedHere)) return true; continue }
+    if (verb === 'git') {
+      const at = gitSubcommandAt(rest)
+      if (GIT_READS.has(rest[at] ?? '') && rest.slice(at + 1).filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item)).some(protectedHere)) return true
+      continue
+    }
     if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
