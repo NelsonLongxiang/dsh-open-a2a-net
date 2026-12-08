@@ -66,17 +66,37 @@ describe('#1248: the sender of a note left through the owner channel', () => {
     } finally { await m.host.stop() }
   })
 
-  it('lets a delegate note reach a parked holder, labelled as the delegate\'s', async () => {
+  it('delivers a delegate note to a parked holder without marking anything as a person\'s', async () => {
     const m = await makeTeam()
     try {
       expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
       m.host.memberIdle('session-m')
       expect(waitsForPerson(m.host.store.tickets.get(m.ticketId)!)).toBe(true)
+      const before = m.host.store.tickets.get(m.ticketId)!.inputs.length
       expect(m.host.answer(m.ticketId, '配置已补', undefined, undefined, undefined, { name: 'sched' })).toMatchObject({ ok: true, noted: true, author: 'delegate' })
-      expect(waitsForPerson(m.host.store.tickets.get(m.ticketId)!)).toBe(false)
+      const after = m.host.store.tickets.get(m.ticketId)!
+      const added = after.inputs.slice(before)
+      expect(added.map(input => input.kind)).toEqual(['note'])
+      expect(added.some(input => (input as { human?: boolean }).human === true)).toBe(false)
+      // A delegate is not a person: the ticket still waits for one.
+      expect(waitsForPerson(after)).toBe(true)
       await vi.waitFor(() => { expect(m.toMember()).toContain('[代理留言·sched] 配置已补') })
-      expect(m.toMember()).toContain("message from the owner's delegate (acting with the owner's delegated authority; not the owner's own words)")
-      expect(m.toMember()).not.toContain('message from workbench:owner (a person):\n[代理留言')
+      expect(m.toMember()).toContain("note from the owner's delegate (acting for the owner, not the owner's own words")
+      expect(m.toMember()).not.toContain('workbench:owner (a person):\n[代理留言')
+    } finally { await m.host.stop() }
+  })
+
+  it('lets the router tell the owner\'s note from the delegate\'s by its source field', async () => {
+    const m = await makeTeam()
+    try {
+      const { registerSuperagentTools } = await import('../../src/superagent/host/tools.ts')
+      const registered = new Map<string, { execute(a: unknown, e: unknown): Promise<Record<string, any>> }>()
+      registerSuperagentTools({ tools: { register: (tool: { name: string }) => { registered.set(tool.name, tool as never) } } } as never, id => (m.host.roleOf(id) !== undefined ? m.host : undefined))
+      m.host.answer(m.ticketId, '代理的话', undefined, undefined, undefined, { name: 'sched' })
+      m.host.answer(m.ticketId, '属主的话')
+      const read = await registered.get('superagent_read')!.execute({ kind: 'ticket', ticket_id: m.ticketId }, { agent: { id: 'session-r' }, signal: new AbortController().signal })
+      const seen = (read.ticket.inputs as Array<{ kind: string; author?: string; text?: string; human?: boolean }>).filter(input => input.kind === 'note')
+      expect(seen.map(input => [input.author, input.text, input.human])).toEqual([['delegate', '[代理留言·sched] 代理的话', undefined], ['owner', '[属主留言] 属主的话', undefined]])
     } finally { await m.host.stop() }
   })
 

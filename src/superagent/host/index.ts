@@ -2754,9 +2754,8 @@ export class SuperagentHost {
       // `waitsForPerson` and reach the parked holder as a new delivery. Upstream `engine.note()` writes an
       // automatic `kind: 'note'` input that `Tickets.addInput` holds back while `waitsForPerson(ticket)` is true;
       // attaching a human workbench trigger delivers directly to the ticket (bypassing the router) and lifts the wait.
-      // #1248: a delegate holds the owner's delegated authority, so its note lifts the wait too; the trigger says whose it is.
-      if ((author === 'owner' || author === 'delegate') && current !== undefined && !current.ended && waitsForPerson(current)) {
-        const trigger = this.workbenchTrigger(text, undefined, undefined, author === 'delegate' ? { ownerProxy: true } : undefined)
+      if (author === 'owner' && current !== undefined && !current.ended && waitsForPerson(current)) {
+        const trigger = this.workbenchTrigger(text)
         this.engine.receive(trigger)
         this.engine.attach(ticketId, trigger.id)
         const updated = this.store.tickets.get(ticketId)!
@@ -2774,7 +2773,17 @@ export class SuperagentHost {
       }
       const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
-      if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
+      if (stampNewNote(ticket, known, text, author)) {
+        // #1248: a delegate's note reaches a parked holder too, but a delegate is not a person: it stays a note, so the
+        // ticket still waits for a person. Upstream holds it back, so the host queues and delivers it itself.
+        const held = author === 'delegate' && waitsForPerson(ticket)
+          ? ticket.inputs.find(input => !known.has(input.id) && input.kind === 'note' && !ticket.undelivered.includes(input.id))
+          : undefined
+        if (held !== undefined) ticket.undelivered.push(held.id)
+        this.store.tickets.save(ticket)
+        const running = held === undefined ? undefined : ticket.assignments.find(assignment => assignment.state === 'running')
+        if (running !== undefined) this.executor.deliver(ticket, running)
+      }
       return ticket
     })
   }

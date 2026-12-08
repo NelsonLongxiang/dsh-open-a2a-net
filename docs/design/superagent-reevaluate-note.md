@@ -42,8 +42,8 @@ person's replay") and `Engine.note(ticketId, text)` ("a fact the main Session gi
   grants nothing". The label changes nothing else: every note stays a non-authorizing, non-human input that cannot end, stop or
   widen the ticket. **#1248:** a note left through the owner channel is `owner` only when the browser owner's login sent it.
   One proven with an owner delegate is `delegate`, prefixed `[代理留言·<delegate name>]` and read as not the owner's own words.
-  The delegate keeps its authority: on a blocked or failed ticket its note still reaches the holder as a message, and that card
-  says it is the delegate's. A note written before the field has no author and reads as the router's, as it always did; the host's
+  A delegate is not a person: its note is never a message input and never marked `human`. On a blocked or failed ticket the
+  host still delivers the note to the holder, and the ticket keeps waiting for a person. The router reads `author` on the input. A note written before the field has no author and reads as the router's, as it always did; the host's
   structural markers (`observerDecision`, `hostAutoDecision`) still win over any stamp, and a note's first author is kept.
 - **D5 Not exposed:** `dismiss` (a2a lists no `unavailable` decision as a standing problem, so there is nothing to dismiss)
   and `unsubscribe` (rare with a2a's Sources). They stay engine-only until a surface needs them.
