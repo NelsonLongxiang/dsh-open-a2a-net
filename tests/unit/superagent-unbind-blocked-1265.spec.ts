@@ -373,7 +373,8 @@ describe('#1265 unbind-blocked', () => {
       // A full delegate deciding the card is the same act, and leaves an audit line naming the card.
       const three = await m.blocked('three', 'session-m1')
       const delegated = m.h.proposeDecision('router', 'session-r', '摘掉第三张吗', { level: 'P2', options: [UNBIND_OPTION, '继续等'], recommended: UNBIND_OPTION }, 'r', undefined, { relatedTicketId: three }) as { id: string }
-      expect(post(decisions, { id: delegated.id, how: 'choose', option: UNBIND_OPTION }, asFull)).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true } } })
+      // Its record names the delegate (#1248), not the owner.
+      expect(post(decisions, { id: delegated.id, how: 'choose', option: UNBIND_OPTION }, asFull)).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true, record: { actor: 'delegate:full' } } } })
       const line = readFileSync(audit, 'utf8').split('\n').find(row => row.includes(delegated.id) && row.includes('ticket.unbind-blocked'))
       expect(line).toContain(three)
 
@@ -381,7 +382,7 @@ describe('#1265 unbind-blocked', () => {
       expect(post(decisions, { id: card.id, how: 'approve' }, asScoped)).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
       expect(post(decisions, { id: card.id, how: 'choose', option: 'o1' }, asScoped)).toMatchObject({ status: 403, body: { code: 'owner-delegate-scope' } })
       expect(slotsUsed(m, 'session-m2')).toBe(1)
-      expect(post(decisions, { id: card.id, how: 'choose', option: UNBIND_OPTION }, { cookie: 'owner=ok' })).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true } } })
+      expect(post(decisions, { id: card.id, how: 'choose', option: UNBIND_OPTION }, { cookie: 'owner=ok' })).toMatchObject({ status: 200, body: { ok: true, unbind: { ok: true, unbound: true, record: { actor: 'owner-decision' } } } })
       expect(slotsUsed(m, 'session-m2')).toBe(0)
     } finally {
       configureOwnerDelegates(undefined)
