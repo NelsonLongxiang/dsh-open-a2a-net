@@ -694,6 +694,21 @@ export class SuperagentHost {
   private assistants(): string[] { return this.settings.members.filter(id => this.isAssistant(id)) }
 
   /**
+   * #931: whether a ticket or context read hands `reader` text from a seat that holds outside content: a seat on another host,
+   * or a local session the host has marked. The seats are those behind the session, tickets or decisions the answer names.
+   */
+  readCarriesExternal(reader: string, answer: { session?: unknown; ticket?: unknown; tickets?: unknown; decisions?: unknown }): boolean {
+    const rows = [answer.ticket, ...(Array.isArray(answer.tickets) ? answer.tickets : [])]
+    const tickets = rows.flatMap(row => { const id = (row as { id?: unknown } | null | undefined)?.id; return typeof id === 'string' ? [id] : [] })
+    const seats = [
+      typeof answer.session === 'string' ? answer.session : undefined,
+      ...tickets.flatMap(id => [this.executor.memberOfTicket(id)?.member, this.executor.lastMemberOf(id)]),
+      Array.isArray(answer.decisions) ? this.settingsValue.router : undefined,
+    ]
+    return seats.some(seat => seat !== undefined && seat !== '' && seat !== reader && (this.peerRemote(seat) !== undefined || this.d.externalMarkOf?.(seat) === true))
+  }
+
+  /**
    * #931 R1c: the observer's read of one teammate's recent turns or failures (`a2a_ticket_read { kind: 'context' }`),
    * over the R1b core. This host serves one team, so "the observer's team" is this one; the seat is the session's tool role
    * here (only router or member can be read). The audit row (metadata and byte count, never text) is appended to

@@ -118,6 +118,8 @@ export interface SuperagentHostDeps {
    * undefined when this host cannot read that session's log. Absent here, every context read answers `no-log`.
    */
   readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
+  /** #931: whether the host has marked a local session as holding content from outside this host. */
+  readonly externalMarkOf?: (sessionId: string) => boolean
   /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
