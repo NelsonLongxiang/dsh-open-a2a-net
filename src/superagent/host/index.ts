@@ -46,7 +46,7 @@ import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type Re
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
-import { namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
+import { namesOtherNumbers, namesTicket, speaksOfTicket, type TicketFace } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
@@ -879,10 +879,13 @@ export class SuperagentHost {
     const asked = ticket.inputs.flatMap(input => input.kind === 'trigger' ? [this.store.triggers.get(input.triggerId)?.text ?? ''] : input.kind === 'note' ? [input.text] : [])
     return { named: [ticket.title, ticket.mandate.scope, this.store.triggers.get(ticket.origin.triggerId)?.text ?? ''], referred: [...asked, ...(ticket.follows ?? []).map(f => f.thread)] }
   }
+  private openHeld(member: string): Ticket[] {
+    return this.executor.list().filter(b => b.member === member).map(b => this.store.tickets.get(b.ticketId))
+      .filter((t): t is Ticket => t !== undefined && t.ended === undefined)
+  }
   /** #1281: the open tickets a member holds that an owner-side prompt does not name: what the prompt asks is not theirs. */
   private unnamedHeld(member: string, text: string): Ticket[] {
-    return this.executor.list().filter(b => b.member === member).map(b => this.store.tickets.get(b.ticketId))
-      .filter((t): t is Ticket => t !== undefined && t.ended === undefined && !namesTicket(text, t.id, this.faceOf(t)))
+    return this.openHeld(member).filter(t => !namesTicket(text, t.id, this.faceOf(t)))
   }
   /** #1281: the line an owner-side prompt carries to a member holding a ticket it is not about. */
   proxyPromptNotice(member: string, text: string): string | undefined {
@@ -891,8 +894,11 @@ export class SuperagentHost {
     const named = held.map(t => `${t.id}「${clip(t.title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '), 60)}」`).join('、')
     return `[superagent] 这条代输入没有经工单，不是工单 ${named} 的输入。它的结果不要用 a2a_ticket_report 报进该单：直接在会话里回复；需要成单就用 a2a_ticket_request 提出。`
   }
-  /** #1281: such a prompt was delivered. */
-  notedProxyPrompt(member: string, text: string): void { this.executor.markProxied(member, this.unnamedHeld(member, text).map(t => t.id)) }
+  /** #1281: a prompt was delivered. One that names a held ticket beside other numbers is remembered too, without the line. */
+  notedProxyPrompt(member: string, text: string): void {
+    const outside = this.openHeld(member).filter(t => { const face = this.faceOf(t); return !namesTicket(text, t.id, face) || namesOtherNumbers(text, face) })
+    this.executor.markProxied(member, outside.map(t => t.id))
+  }
   /**
    * #1281: a ready to ask about once: the seat took such a prompt while holding the ticket, and the summary says nothing
    * of the ticket. The member repeats it with `confirm` when it is the ticket's own result.

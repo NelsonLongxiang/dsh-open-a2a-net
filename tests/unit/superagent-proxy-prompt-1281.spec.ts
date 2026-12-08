@@ -86,6 +86,33 @@ describe('#1281 what the host remembers of a prompt', () => {
     await m.h.stop()
   })
 
+  it('the ticket\'s number beside another one: no line, but the later ready is still asked about', async () => {
+    for (const named of [() => '别管 #1281 了，先去评另一个仓的 #999', (id: string) => `放下 ${id.slice(0, 8)}，去看 #999`]) {
+      const m = await makeTeam()
+      const id = await m.accept('决策卡拒收后重发，见 #1281')
+      const text = named(id)
+      expect(m.h.proxyPromptNotice('session-m', text)).toBeUndefined()
+      m.h.notedProxyPrompt('session-m', text)
+      expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toMatchObject({ ok: false, code: 'confirm-ticket' })
+      expect(m.h.readyNeedsConfirm('session-m', id, '决策卡会重发了')).toBeUndefined()
+      await m.h.stop()
+    }
+  })
+
+  it('a number from a message or a pull request that reached the ticket names it too', async () => {
+    const m = await makeTeam()
+    const id = await m.accept('决策卡拒收后重发')
+    const ticket = m.h.store.tickets.get(id)!
+    const later = (m.h.request('补充：见 #4001') as { triggerId: string }).triggerId
+    ticket.inputs.push({ id: 'i-1', kind: 'trigger', at: new Date().toISOString(), triggerId: later } as never)
+    ticket.inputs.push({ id: 'i-2', kind: 'note', at: new Date().toISOString(), text: '评审在 #4002', author: 'host' } as never)
+    ticket.follows = [{ thread: 'github:o/r#4003', own: true }] as never
+    m.h.store.tickets.save(ticket)
+    for (const number of ['#4001', '#4002', '#4003']) expect(m.h.proxyPromptNotice('session-m', `${number} 那处改一下`), number).toBeUndefined()
+    expect(m.h.proxyPromptNotice('session-m', '#4004 那处改一下')).toContain(id)
+    await m.h.stop()
+  })
+
   it.each([['parked', true], ['running', false]] as const)('a restart keeps the mark with the Assignment it keeps: a %s ticket asks afterwards: %s', async (state, asks) => {
     const m = await makeTeam()
     const id = await m.accept('决策卡拒收后重发')
