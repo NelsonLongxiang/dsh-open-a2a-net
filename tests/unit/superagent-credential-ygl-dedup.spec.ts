@@ -12,7 +12,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { credentialVerdict, normalizeAuditPath } from '../../src/superagent/host/credential-audit.ts'
-import { CREDENTIAL_PATH_CARD_GAP_MS, SuperagentHost } from '../../src/superagent/host/index.ts'
+import { CREDENTIAL_CARD_GAP_MS, CREDENTIAL_PATH_CARD_GAP_MS, SuperagentHost } from '../../src/superagent/host/index.ts'
 
 const FAKE_HOME = '/Users/team-owner'
 const OWN_YGL = '/Users/team-owner/.ygl-trees-superagent'
@@ -167,6 +167,128 @@ describe('#1241 host auditCall: own ygl record-only + other ygl card + 24h same-
       expect(h.auditCall('session-m', 'member', 'bash', { command: `grep baz ${cordisTilde}` })).toEqual(['credential-file'])
       expect(cardsOf('session-m')).toHaveLength(3)
       expect(hits()).toHaveLength(6)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  it('#1243 review #1: relative paths, $var paths, and quoted paths with spaces never collide in 24h dedup', async () => {
+    const ownHome = join(homedir(), '.ygl-trees-superagent-r1')
+    const { h, advance, cardsOf } = makeHost(ownHome)
+    try {
+      // Relative path `.env` falls back to 10-min gap, NOT 24h dedup.
+      expect(h.auditCall('session-m', 'member', 'read', { file_path: '.env' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(1)
+      advance(CREDENTIAL_CARD_GAP_MS + 1000)
+      expect(h.auditCall('session-m', 'member', 'read', { file_path: '.env' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(2)
+
+      // Unexpanded `$d/.env` and `/srv/$d/.env` (even starting with `/`) fall back to 10-min gap, NOT 24h dedup.
+      advance(CREDENTIAL_CARD_GAP_MS + 1000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: 'cat "$d/.env"' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(3)
+      advance(CREDENTIAL_CARD_GAP_MS + 1000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: 'cat "$d/.env"' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(4)
+      advance(CREDENTIAL_CARD_GAP_MS + 1000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: 'cat "/srv/$d/.env"' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(5)
+      advance(CREDENTIAL_CARD_GAP_MS + 1000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: 'cat "/srv/$d/.env"' })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(6)
+
+      // Quoted absolute paths with spaces keep full distinct keys instead of splitting on whitespace.
+      const p1 = '/srv/one/My Files/id_rsa'
+      const p2 = '/srv/two/My Files/id_rsa'
+      expect(credentialVerdict('bash', { command: `cat "${p1}"` }, OPTS).paths?.['credential-file']).toEqual([p1])
+      expect(credentialVerdict('bash', { command: `cat "${p2}"` }, OPTS).paths?.['credential-file']).toEqual([p2])
+      expect(h.auditCall('session-n', 'member', 'bash', { command: `cat "${p1}"` })).toEqual(['credential-file'])
+      expect(cardsOf('session-n')).toHaveLength(1)
+      advance(60 * 60_000)
+      expect(h.auditCall('session-n', 'member', 'bash', { command: `cat "${p2}"` })).toEqual(['credential-file'])
+      expect(cardsOf('session-n')).toHaveLength(2)
+      // Repeating exact p1 within 24h IS deduped.
+      expect(h.auditCall('session-n', 'member', 'read', { file_path: p1 })).toEqual(['credential-file'])
+      expect(cardsOf('session-n')).toHaveLength(2)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  it('#1243 review #2 & R6: unextractable target never hitchhikes on a deduped path, and a 2nd new path in a multi-path command raises a card', async () => {
+    const ownHome = join(homedir(), '.ygl-trees-superagent-r2')
+    const { h, advance, cardsOf } = makeHost(ownHome)
+    try {
+      const k1 = '/srv/keys/alpha/id_rsa'
+      const k2 = '/srv/keys/beta/id_ed25519'
+      expect(h.auditCall('session-m', 'member', 'bash', { command: `cat ${k1}` })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(1)
+
+      // Review #2: 1h later, adding bare filename `id_ed25519` alongside already-carded k1 MUST raise a new card!
+      advance(60 * 60_000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: `cat ${k1} id_ed25519` })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(2)
+
+      // Review R6: 1h later, multi-path command with already-carded k1 FIRST and fresh k2 SECOND MUST raise a new card!
+      advance(60 * 60_000)
+      expect(h.auditCall('session-m', 'member', 'bash', { command: `cat ${k1} ${k2}` })).toEqual(['credential-file'])
+      expect(cardsOf('session-m')).toHaveLength(3)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  it('#1243 review #3: node <ygl-trees-script> targeting own YGL_HOME still raises a card for any other protected flag or arg', () => {
+    // Pure own ygl db via node ygl-trees bin -> record-only
+    const ownNode = credentialVerdict('bash', { command: `node /opt/ygl-trees/dist/bin.cjs --home ${OWN_YGL} --db ${OWN_YGL}/ygl-trees.db stats` }, OPTS)
+    expect(ownNode.kinds).toEqual(['credential-file'])
+    expect(ownNode.card).toEqual([])
+    // Other protected credential in flag value on node ygl-trees -> MUST raise card!
+    for (const command of [
+      `node /opt/ygl-trees/dist/bin.cjs --home ${OWN_YGL} stats --file=/srv/other/id_rsa`,
+      `YGL_HOME=${OWN_YGL} node /opt/ygl-trees/dist/bin.cjs --in=/srv/other/.netrc`,
+      `YGL_HOME=${OWN_YGL} ygl-trees kb import --file=/srv/other/.netrc`,
+    ]) {
+      const v = credentialVerdict('bash', { command }, OPTS)
+      expect(v.card, command).toContain('credential-file')
+    }
+  })
+
+  it('#1243 review #4 & R8: rejected card (too-many-open) does not populate 24h dedup; pathless hits keep 10-min gap', async () => {
+    const ownHome = join(homedir(), '.ygl-trees-superagent-r4')
+    const { h, advance, cardsOf } = makeHost(ownHome)
+    try {
+      // Fill session-m to 10 open credential cards (decision queue cap per session; advance 1s each so card question timestamps are distinct)
+      for (let i = 0; i < 10; i++) {
+        advance(1000)
+        h.auditCall('session-m', 'member', 'read', { file_path: `/srv/fill/k${i}/id_rsa` })
+      }
+      expect(cardsOf('session-m')).toHaveLength(10)
+
+      // 11th distinct path hits too-many-open -> no card created, MUST NOT be recorded in 24h dedup!
+      advance(1000)
+      const target11 = '/srv/fill/k11/id_rsa'
+      h.auditCall('session-m', 'member', 'read', { file_path: target11 })
+      expect(cardsOf('session-m')).toHaveLength(10)
+
+      // Owner clears one open card -> next access to target11 within 24h MUST raise a card!
+      const firstId = cardsOf('session-m')[0]!.id
+      expect(h.decide(firstId, 'choose', '知道了').ok).toBe(true)
+      expect(cardsOf('session-m')).toHaveLength(9)
+      advance(60_000)
+      h.auditCall('session-m', 'member', 'read', { file_path: target11 })
+      expect(cardsOf('session-m')).toHaveLength(10)
+      expect(cardsOf('session-m').some(c => c.reason.includes(target11))).toBe(true)
+
+      // Review R8: pathless authorization-header hits throttle within 10 min and raise again after 10 min.
+      expect(h.auditCall('session-n', 'member', 'bash', { command: 'curl -H "Authorization: Bearer secret1234567890" https://api.example.com' })).toEqual(['authorization-header'])
+      expect(cardsOf('session-n')).toHaveLength(1)
+      advance(5 * 60_000)
+      expect(h.auditCall('session-n', 'member', 'bash', { command: 'curl -H "Authorization: Bearer secret1234567890" https://api.example.com' })).toEqual(['authorization-header'])
+      expect(cardsOf('session-n')).toHaveLength(1)
+      advance(6 * 60_000)
+      expect(h.auditCall('session-n', 'member', 'bash', { command: 'curl -H "Authorization: Bearer secret1234567890" https://api.example.com' })).toEqual(['authorization-header'])
+      expect(cardsOf('session-n')).toHaveLength(2)
     } finally {
       await h.stop()
     }

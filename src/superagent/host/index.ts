@@ -339,7 +339,8 @@ export class SuperagentHost {
   private readonly exclusionsPath: string
   private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; recordOnly?: true }> = []
   private readonly credentialCardAt = new Map<string, number>()
-  private readonly credentialPathCard = new Map<string, { at: number; card?: string }>()
+  // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
+  private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -5739,14 +5740,20 @@ export class SuperagentHost {
       const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用触及${what}（${at}）`, reason: `宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
-      if (out.ok) card = out.id
-      if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
-        this.credentialCardAt.set(`${session}|${pathlessKinds.join(',')}`, nowMs)
-      }
-      for (const kind of raiseKinds) {
-        const kindPaths = paths?.[kind]
-        if (kindPaths === undefined) continue
-        for (const path of kindPaths) this.credentialPathCard.set(`${session}|${kind}|${path}`, { at: nowMs, ...(card !== undefined ? { card } : {}) })
+      if (out.ok) {
+        card = out.id
+        if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
+          this.credentialCardAt.set(`${session}|${pathlessKinds.join(',')}`, nowMs)
+        }
+        // Prune expired 24h dedup entries on write so the map stays bounded over long host uptimes.
+        for (const [k, entry] of this.credentialPathCard) {
+          if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialPathCard.delete(k)
+        }
+        for (const kind of raiseKinds) {
+          const kindPaths = paths?.[kind]
+          if (kindPaths === undefined) continue
+          for (const path of kindPaths) this.credentialPathCard.set(`${session}|${kind}|${path}`, { at: nowMs, card })
+        }
       }
     }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
