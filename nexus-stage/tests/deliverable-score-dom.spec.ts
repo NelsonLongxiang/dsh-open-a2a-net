@@ -67,4 +67,27 @@ describe('delivery owner scoring on the actual ticket card', () => {
     finish({ ok: true }); await flush()
     expect(refresh).not.toHaveBeenCalled(); expect(pane.root.textContent).not.toContain('已评分')
   })
+  it('renders skip disposition as 不评 and keeps the score reason input empty (#1246 review #2)', async () => {
+    const score = vi.fn(async () => ({ ok: true })), refresh = vi.fn()
+    const pane = createSuperagentPane({ act: vi.fn(async () => ({ ok: true })), refresh, scoreDeliverable: score })
+    const skippedRow = {
+      deliverableId: ticket.id, displayId: 'Team-final-ti', ticketIds: [ticket.id],
+      result: 'interim draft', to: 'owner', rework: 0,
+      disposition: 'skip' as const, ownerReason: '<img src=x onerror=alert(1)> 中间过程单',
+      skippedAt: '2026-11-25T01:00:00Z', skippedBy: 'browser-owner',
+      window: { start: '2026-11-23T00:00:00Z', end: '2026-11-25T00:00:00Z' },
+    }
+    document.body.appendChild(pane.root)
+    pane.update(state({ deliverables: [skippedRow] }), [], Date.now()); pane.select('tickets')
+    expect(pane.root.textContent).toContain('不评')
+    expect(pane.root.textContent).toContain('中间过程单')
+    expect(pane.root.textContent).not.toContain('未评分')
+    expect(pane.root.querySelector('img')).toBeNull()
+    const reason = pane.root.querySelector<HTMLInputElement>('input[aria-label^="交付评分理由"]')!
+    expect(reason.value).toBe('')
+    const buttons = [...pane.root.querySelectorAll<HTMLButtonElement>('button[aria-label*="评分"]')]
+    expect(buttons.every(b => b.getAttribute('aria-pressed') === 'false')).toBe(true)
+    buttons[3]!.click(); await flush()
+    expect(score).toHaveBeenCalledWith({ teamId: '1234abcd', id: ticket.id, score: 4, reason: '' })
+  })
 })
