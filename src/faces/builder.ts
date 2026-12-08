@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
 import { scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
 import {
@@ -28,6 +28,7 @@ import {
   type BuilderRequestStore,
 } from '../superagent/host/builder-requests.ts'
 import type { StaffingEntry } from '../superagent/host/staffing.ts'
+import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
 import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
@@ -124,8 +125,8 @@ export interface BuilderBlueprintFaceDeps {
   readonly withdraw: (id: string, reason?: string) => { ok: true; entry: StaffingEntry } | { ok: false; code: string; error: string }
   /** #903 P0 card: raise (or find) the node-local card of a blueprint that now holds a pass review. */
   readonly raiseCard?: (id: string) => { ok: true; card: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string }
-  /** #903 P0 card: the card a blueprint has, and where it stands. */
-  readonly cardOf?: (id: string) => { card: string; state: string } | undefined
+  /** #903 P0 card / Slice 4: the card a blueprint has, with terminal & reconciliation state. */
+  readonly cardOf?: (id: string) => BuilderBlueprintCardState | { readonly card: string; readonly state: string } | undefined
   readonly now?: () => number
   /** #852 B0: this host's id (`<team>@<fingerprint>`) and, when it has one, a generation, for the read-only standing-authorization preview. Absent: the host binding is unprovable. */
   readonly hostIdentity?: () => { readonly id: string; readonly generation?: string }
@@ -201,6 +202,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           const entry = d.blueprints.getEntry(id)
           if (entry === undefined) { refuse(404, 'no-blueprint', `no blueprint ${id}`); return }
           const nowMs = d.blueprints.now?.() ?? Date.now()
+          const p0Card = d.blueprints.cardOf?.(entry.id)
           send(200, {
             ok: true,
             blueprint: buildBlueprintView(entry, {
@@ -211,7 +213,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
               thread: d.requests?.store.boundThreadForBlueprint(entry.id, entry.by.session),
               nowMs,
             }),
-            ...(d.blueprints.cardOf?.(entry.id) !== undefined ? { p0Card: d.blueprints.cardOf(entry.id) } : {}),
+            ...(p0Card !== undefined ? { p0Card } : {}),
           })
           return
         }
@@ -252,6 +254,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
       d.readJsonBody(req, res, (body) => {
         const fields = (body ?? {}) as Record<string, unknown>
         if (proof.scopedDelegate === true && (fields.action === 'review' || fields.action === 'withdraw')) {
+          keepControlRefusal(req, 403, scopeRefusal.code) // #1213: this is the refusal the control route could not make (builder.request passed it)
           send(403, { ...scopeRefusal, next: builderRefusalNext(scopeRefusal.code) })
           return
         }
@@ -355,6 +358,7 @@ export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void
           if (proof.delegate !== undefined) {
             const thread = requests.store.boundThreadForBlueprint(entry.id, entry.by.session)
             if (thread === undefined || thread.requester.id === null || thread.requester.id !== proof.delegate.id) {
+              keepControlRefusal(req, 403, 'not-requester')
               refuse(403, 'not-requester', `delegate ${proof.delegate.name} did not request blueprint ${entry.id}`)
               return
             }

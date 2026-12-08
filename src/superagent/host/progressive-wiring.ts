@@ -4,7 +4,8 @@
  * Switch off: nothing here runs, no `a2a` tool is registered and no description changes. Switch on: one dispatcher serves the
  * enrolled actions (`blueprint` through its own S1 option, `ticket` and `self`/`network` from the legacy tools already
  * registered), the root `a2a` tool is registered next to the legacy ones, and the legacy tools those actions replace carry
- * their ≤58-character alias. Legacy names stay callable. A root call is judged by the role guard as the legacy tool it
+ * their ≤58-character alias
+ * (except {@link KEEPS_FULL_TEXT}). Legacy names stay callable. A root call is judged by the role guard as the legacy tool it
  * resolves to, and its result is marked for peer content as that tool's would be, so the root cannot be a way round either.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/progressive-wiring
  */
@@ -29,6 +30,9 @@ export const PILOT_ALIASES: ReadonlyMap<string, string> = new Map([
   ...TICKET_PILOT_ACTIONS.map(action => [ticketCapabilityId(action), legacyAliasDescription('ticket', action)] as const),
   ...SELF_NETWORK_PILOT_ACTIONS.map(([domain, action]) => [selfNetworkCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
 ])
+
+/** Enrolled but keeping their full text: a session that gets no root may still call them (router, assistant: `a2a_whoami`). */
+export const KEEPS_FULL_TEXT: ReadonlySet<string> = new Set(['a2a_whoami'])
 
 /**
  * What a root call resolves to, by the dispatcher's own parser: the legacy tool and params of an action, 'help', or nothing
@@ -77,7 +81,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
   }
   return {
     dispatcher,
-    alias: (id, full) => PILOT_ALIASES.get(id) ?? full,
+    alias: (id, full) => (KEEPS_FULL_TEXT.has(id) ? full : PILOT_ALIASES.get(id) ?? full),
     builderOptions: { progressiveDisclosure: true, dispatcher },
     roleHooks,
     finish(ctx, roleTools, resync) {

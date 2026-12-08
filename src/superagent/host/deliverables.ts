@@ -65,6 +65,14 @@ function clearSkipDisposition(row: DeliverableRow): Omit<DeliverableRow, 'dispos
   const { disposition: _d, ownerReason: _r, feedback: _f, scoredAt: _sa, scoredBy: _sb, skippedAt: _ka, skippedBy: _kb, ...rest } = row
   return rest
 }
+/** A host without 'skip' that scores a skipped row (after a rollback) writes its score beside the old skip fields. The
+ *  later score stands; any other mix of the two stays invalid. */
+function settleLaterScore(row: DeliverableRow): DeliverableRow {
+  if (row?.disposition !== 'skip' || row.ownerScore === undefined || !time(row.scoredAt) || !time(row.skippedAt) || !text(row.skippedBy, 500)
+    || Date.parse(row.scoredAt!) < Date.parse(row.skippedAt!)) return row
+  const { disposition: _d, skippedAt: _a, skippedBy: _b, ...scored } = row
+  return scored
+}
 function validReady(p: ReadyDelivery): boolean {
   return p !== null && typeof p === 'object' && validRow({ ...p, window: { start: p.start, end: p.at }, ...p.input, rework: 0 })
     && text(p.assignmentId, 200) && text(p.reportingTicket, 200) && (p.memberStart === undefined || p.memberStart === null || time(p.memberStart) && Date.parse(p.memberStart) <= Date.parse(p.at))
@@ -87,6 +95,7 @@ export class DeliverableBook {
     if (!existsSync(path)) return
     try {
       const x = JSON.parse(readFileSync(path, 'utf8')) as Store
+      if (Array.isArray(x?.rows)) x.rows = x.rows.map(settleLaterScore)
       if (x?.version !== 1 || !Array.isArray(x.rows) || !Array.isArray(x.pending) || !x.events || typeof x.events !== 'object' || Array.isArray(x.events)
         || x.rows.some(row => !validRow(row) || !Array.isArray(x.events[row.deliverableId]) || !x.events[row.deliverableId]!.every(e => text(e, 500)))
         || x.pending.some(p => !p || !validReady(p) || !text(p.intentId, 100))
