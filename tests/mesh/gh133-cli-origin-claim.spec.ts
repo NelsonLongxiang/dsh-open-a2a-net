@@ -65,6 +65,9 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       // The claim names the full handle, so it covers exactly this identity (review of PR #135 P1).
       expect(row?.auth).toMatchObject({ caller: HANDLE, proof: 'cli-identity', claim: { caller: HANDLE, origin: new URL(a.baseUrl).origin }, via: 'cli-deposit' })
       expect(state.legacyInbound).toBe(legacyBefore)
+      // #64: a CLI identity is its own source, by handle, not the home it signs through.
+      const { originClaimSources } = state as unknown as { originClaimSources: { sources: Array<Record<string, unknown>> } }
+      expect(originClaimSources.sources).toContainEqual(expect.objectContaining({ source: HANDLE, team: HANDLE.split('/')[0], verified: true, cli: true, bound: 1, unbound: 0 }))
     } finally {
       await a.dispose()
     }

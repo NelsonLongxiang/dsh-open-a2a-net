@@ -4038,6 +4038,18 @@ export class SuperagentHost {
   }
 
   /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
+  }
+
+  /**
    * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
    * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
    * left alone. Returns how many cards were taken back.
@@ -6517,6 +6529,8 @@ export class SuperagentHost {
     // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
     // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()

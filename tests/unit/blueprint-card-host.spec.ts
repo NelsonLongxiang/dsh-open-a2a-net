@@ -36,6 +36,25 @@ describe('#903 P0 blueprint card on the host', () => {
     await t.h.stop()
   })
 
+  it('withdrawBlueprintCard takes back that one undecided blueprint card and no other: not a second card of the same blueprint, not another blueprint\'s, not a card of another source (#903 gap 2)', async () => {
+    const t = await team()
+    const second = t.h.proposeBlueprintCard('bp-1111', '批准执行编制蓝图 bp-1111（新评审）？', '差异……')!
+    const other = t.h.proposeBlueprintCard('bp-2222', '批准执行编制蓝图 bp-2222？', '差异……')!
+    const health = (t.h as unknown as { decisions: { propose: (c: Record<string, unknown>) => { ok: boolean; id: string } } }).decisions.propose({ source: 'health', by: 'check:x', question: '自检', reason: 'r', at: (t.h as unknown as { now: () => string }).now(), spec: { level: 'P2', options: ['知道了'], recommended: '知道了' } })
+    expect(health.ok).toBe(true)
+    const open = () => t.h.decisionCards().map(c => c.id)
+    expect(open()).toEqual(expect.arrayContaining([t.id, second, other, health.id]))
+    expect(t.h.withdrawBlueprintCard(t.id)).toBe(true)
+    expect(open()).not.toContain(t.id)
+    expect(open()).toEqual(expect.arrayContaining([second, other, health.id]))
+    // already taken back, unknown, and a card of another source: nothing happens
+    expect(t.h.withdrawBlueprintCard(t.id)).toBe(false)
+    expect(t.h.withdrawBlueprintCard('d-nope')).toBe(false)
+    expect(t.h.withdrawBlueprintCard(health.id)).toBe(false)
+    expect(open()).toEqual(expect.arrayContaining([second, other, health.id]))
+    await t.h.stop()
+  })
+
   it('only the decision the browser owner\'s proof carries approves: the plain call, which any other route makes, is refused and nothing is claimed', async () => {
     const t = await team()
     expect(t.h.decide(t.id, 'choose', BLUEPRINT_APPROVE, '我批')).toMatchObject({ ok: false, code: 'not-owner' })
