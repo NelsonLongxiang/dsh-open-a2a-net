@@ -3,11 +3,11 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ensureTeamYglHome, ensureTeamYglProject, refreshYglCapabilities, teamYglHome, teamYglProject, teamYglScope, yglCapabilitiesOf, YGL_DB_FILE, type YglRun } from '../../src/superagent/host/ygl-home.ts'
 import { yglCardLines, yglRouterLine } from '../../src/superagent/host/cards.ts'
+import { evaluate } from '@deepseek-ai/cordis-plugin-loader'
 
 /** Y1d: the card's first step; a card without one fails here instead of passing vacuously. */
 const firstStep = (card: string): string => {
@@ -60,9 +60,12 @@ describe('the team ygl-trees workspace', () => {
         expect(normalise(old({ env })), 'the old spelling disagrees here, so the check below is not vacuous').not.toBe(normalise(host))
       }
       for (const expression of expressions) {
-        // The preset's !!js runs in the host process, where require exists; give the evaluator the same.
-        const evaluate = new Function('process', 'require', `return (${expression})`)
-        const presetHome = evaluate({ env }, createRequire(import.meta.url))
+        // #1251 review: evaluate through the LOADER's own evaluate (the one the runtime uses), with the same
+        // context shape it gets there: { process } and nothing else. No require is in scope there — the
+        // first version of this fix used require("node:os") and only passed here because this test handed
+        // the evaluator a require the host never provides; on the loader it threw ReferenceError with all
+        // three env keys unset, exactly the environment this fix targets.
+        const presetHome = evaluate({ process: { ...process, env } }, expression)
         expect(normalise(presetHome), `preset ${expression} on ${JSON.stringify(env)}`).toBe(normalise(host))
       }
     }
