@@ -26,6 +26,13 @@ describe('#967 consentWaiting', () => {
     expect(JSON.stringify(report)).not.toMatch(/secret|cccc/)
   })
 
+  it('reads only: the records and the array it was given are as they were', () => {
+    const records = [record('a', 5), record('b', 9, 'approved'), record('c', 20)]
+    const before = JSON.stringify(records)
+    consentWaiting(records, NOW, false)
+    expect(JSON.stringify(records)).toBe(before)
+  })
+
   it('keeps the whole count past the listed ones, says when the saved records were unreadable, and survives a bad time', () => {
     const many = Array.from({ length: CONSENT_WAITING_MAX + 3 }, (_, n) => record(`p${n}`, n + 1))
     const report = consentWaiting(many, NOW, true)
