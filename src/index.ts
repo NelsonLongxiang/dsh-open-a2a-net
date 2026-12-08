@@ -2340,7 +2340,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
