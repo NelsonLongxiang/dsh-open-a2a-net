@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { consumeScoreProof } from './owner-proof.ts'
+import { consumeScoreProof, type DeliverableDisposition } from './owner-proof.ts'
 
 export interface DeliverableInput { result: string; to: string }
 export interface DeliverableRow {
@@ -12,7 +12,7 @@ export interface DeliverableRow {
   windowScope?: 'delivery-lifecycle'
   memberWindow?: { start: string; end: string } | null
   metadata?: { team: 'canvas-address' | 'unknown'; seat: 'stable-seat' | 'unknown'; memberWindow: 'assignment' | 'unsupported'; lifecycleWindow?: 'root-assignment' | 'ticket-created-at' }
-  ownerScore?: number; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string
+  ownerScore?: number; disposition?: DeliverableDisposition; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string; skippedAt?: string; skippedBy?: string
 }
 export interface ReadyDelivery {
   deliverableId: string; ticketIds: string[]; team: string | null; memberSession: string; seatId: string | null
@@ -41,7 +41,10 @@ export function parseDeliverable(value: unknown): DeliverableInput | undefined {
   return text(x.result, 500) && text(x.to, 200) ? { result: x.result.trim(), to: x.to.trim() } : undefined
 }
 function validRow(r: DeliverableRow): boolean {
-  return r !== null && typeof r === 'object' && text(r.deliverableId, 200) && Array.isArray(r.ticketIds)
+  if (r === null || typeof r !== 'object') return false
+  const scored = r.ownerScore !== undefined
+  const skipped = r.disposition === 'skip'
+  return text(r.deliverableId, 200) && Array.isArray(r.ticketIds)
     && r.ticketIds.includes(r.deliverableId) && r.ticketIds.every(x => text(x, 200))
     && (r.team === null || text(r.team, 500)) && text(r.memberSession, 500) && (r.seatId === null || text(r.seatId, 500))
     && (r.windowScope === undefined || r.windowScope === 'delivery-lifecycle')
@@ -50,10 +53,25 @@ function validRow(r: DeliverableRow): boolean {
     && r.window !== null && typeof r.window === 'object' && time(r.window.start) && time(r.window.end)
     && Date.parse(r.window.start) <= Date.parse(r.window.end) && time(r.at) && parseDeliverable(r) !== undefined
     && Number.isInteger(r.rework) && r.rework >= 0
-    && (r.ownerScore === undefined || Number.isInteger(r.ownerScore) && r.ownerScore >= 1 && r.ownerScore <= 5)
-    && (r.ownerReason === undefined || typeof r.ownerReason === 'string' && r.ownerReason.length <= 2000)
+    && (r.disposition === undefined || r.disposition === 'skip')
+    && (!scored || !skipped)
+    && (!scored || Number.isInteger(r.ownerScore) && r.ownerScore! >= 1 && r.ownerScore! <= 5)
+    && (skipped ? text(r.ownerReason, 2000) : r.ownerReason === undefined || typeof r.ownerReason === 'string' && r.ownerReason.length <= 2000)
     && (r.feedback === undefined || typeof r.feedback === 'string' && r.feedback.length <= 2000)
-    && (r.ownerScore === undefined ? r.scoredAt === undefined && r.scoredBy === undefined : time(r.scoredAt) && text(r.scoredBy, 500))
+    && (scored ? time(r.scoredAt) && text(r.scoredBy, 500) : r.scoredAt === undefined && r.scoredBy === undefined)
+    && (skipped ? time(r.skippedAt) && text(r.skippedBy, 500) : r.skippedAt === undefined && r.skippedBy === undefined)
+}
+function clearSkipDisposition(row: DeliverableRow): Omit<DeliverableRow, 'disposition' | 'ownerReason' | 'feedback' | 'scoredAt' | 'scoredBy' | 'skippedAt' | 'skippedBy'> {
+  const { disposition: _d, ownerReason: _r, feedback: _f, scoredAt: _sa, scoredBy: _sb, skippedAt: _ka, skippedBy: _kb, ...rest } = row
+  return rest
+}
+/** A host without 'skip' that scores a skipped row (after a rollback) writes its score beside the old skip fields. The
+ *  later score stands; any other mix of the two stays invalid. */
+function settleLaterScore(row: DeliverableRow): DeliverableRow {
+  if (row?.disposition !== 'skip' || row.ownerScore === undefined || !time(row.scoredAt) || !time(row.skippedAt) || !text(row.skippedBy, 500)
+    || Date.parse(row.scoredAt!) < Date.parse(row.skippedAt!)) return row
+  const { disposition: _d, skippedAt: _a, skippedBy: _b, ...scored } = row
+  return scored
 }
 function validReady(p: ReadyDelivery): boolean {
   return p !== null && typeof p === 'object' && validRow({ ...p, window: { start: p.start, end: p.at }, ...p.input, rework: 0 })
@@ -77,6 +95,7 @@ export class DeliverableBook {
     if (!existsSync(path)) return
     try {
       const x = JSON.parse(readFileSync(path, 'utf8')) as Store
+      if (Array.isArray(x?.rows)) x.rows = x.rows.map(settleLaterScore)
       if (x?.version !== 1 || !Array.isArray(x.rows) || !Array.isArray(x.pending) || !x.events || typeof x.events !== 'object' || Array.isArray(x.events)
         || x.rows.some(row => !validRow(row) || !Array.isArray(x.events[row.deliverableId]) || !x.events[row.deliverableId]!.every(e => text(e, 500)))
         || x.pending.some(p => !p || !validReady(p) || !text(p.intentId, 100))
@@ -161,7 +180,8 @@ export class DeliverableBook {
       const events = [...new Set(group.flatMap(p => p.reworkEvents))]
       const start = old?.row.window.start ?? group.map(p => p.start).sort()[0]!
       const sameSeat = group.every(p => p.seatId === first.seatId)
-      const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: i.root,
+      const baseOld = old ? (old.row.disposition === 'skip' ? clearSkipDisposition(old.row) : old.row) : {}
+      const row: DeliverableRow = { ...baseOld, deliverableId: i.root,
         ticketIds: [...new Set([i.root, ...(old?.row.ticketIds ?? []), ...i.children, ...group.flatMap(p => p.ticketIds)])], team: first.team,
         memberSession: first.memberSession, seatId: sameSeat ? first.seatId : null,
         window: { start, end: i.at }, at: old?.row.at ?? i.at, ...i.input,
@@ -201,7 +221,8 @@ export class DeliverableBook {
     let kept: KeptRow
     if (old && (newEvents.length === 0 || old.row.deliverableId !== p.deliverableId && old.row.ticketIds.includes(p.deliverableId))) kept = old // duplicate ready is a no-op, including the window and score
     else {
-      const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: p.deliverableId,
+      const baseOld = old ? (old.row.disposition === 'skip' ? clearSkipDisposition(old.row) : old.row) : {}
+      const row: DeliverableRow = { ...baseOld, deliverableId: p.deliverableId,
         ticketIds: [...new Set([p.deliverableId, ...(old?.row.ticketIds ?? []), ...p.ticketIds])], team: p.team,
         memberSession: p.memberSession, seatId: p.seatId,
         window: { start: old?.row.window.start ?? p.start, end: p.at }, at: old?.row.at ?? p.at,
@@ -234,10 +255,31 @@ export class DeliverableBook {
     const who = consumeScoreProof(proof, { team, id, score: value as number, reason, feedback })
     if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
     const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
-    if (row.ownerScore === value && (row.ownerReason ?? '') === reason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
-    const updated = { ...row, ownerScore: value as number, ownerReason: reason, feedback, scoredAt: this.now(), scoredBy: who }
+    if (row.disposition === undefined && row.ownerScore === value && (row.ownerReason ?? '') === reason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
+    const { disposition: _dropDisposition, skippedAt: _dropSkippedAt, skippedBy: _dropSkippedBy, ...base } = row
+    const updated: DeliverableRow = { ...base, ownerScore: value as number, ownerReason: reason, feedback, scoredAt: this.now(), scoredBy: who }
     try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
     catch { return { ok: false, code: 'storage', error: 'score audit intent retained, but delivery ledger save failed; score unconfirmed' } }
+    return { ok: true, deliverable: structuredClone(updated) }
+  }
+  /** #1244 / dsh-prompt-templates#140: mark an intermediate or non-gradable delivery as unrated ('skip') with a mandatory reason. */
+  skip(proof: unknown, team: string, id: string, reason: unknown, feedback: unknown = '', label?: string): Record<string, unknown> {
+    if (team !== this.scope) return { ok: false, code: 'team', error: 'score proof is for another team' }
+    if (!this.ready) return { ok: false, code: 'storage', error: 'delivery ledger unavailable' }
+    if (typeof reason !== 'string' || reason.trim() === '' || reason.length > 2000 || typeof feedback !== 'string' || feedback.length > 2000) {
+      return { ok: false, code: 'reason', error: 'skip disposition requires a nonblank reason at most 2000 characters; feedback at most 2000 characters' }
+    }
+    const cleanReason = reason.trim()
+    const row = this.resolve(id, label)
+    if (!row) return { ok: false, code: 'deliverable', error: 'unknown or ambiguous delivery number in this team' }
+    const who = consumeScoreProof(proof, { team, id, disposition: 'skip', reason: cleanReason, feedback })
+    if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
+    const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
+    if (row.disposition === 'skip' && row.ownerScore === undefined && row.ownerReason === cleanReason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
+    const { ownerScore: _dropScore, scoredAt: _dropScoredAt, scoredBy: _dropScoredBy, ...base } = row
+    const updated: DeliverableRow = { ...base, disposition: 'skip', ownerReason: cleanReason, feedback, skippedAt: this.now(), skippedBy: who }
+    try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
+    catch { return { ok: false, code: 'storage', error: 'skip audit intent retained, but delivery ledger save failed; disposition unconfirmed' } }
     return { ok: true, deliverable: structuredClone(updated) }
   }
 }
