@@ -40,7 +40,7 @@ describe('cardText', () => {
     const text = cardText(entry(), review(), { id: 'del-1', name: 'Orchestrator' }, ['team.create ops', '  现在：（无）'], 72)
     expect(text.question).toContain('bp-1111')
     expect(text.question).toContain(HASH.slice(0, 12))
-    for (const part of ['team.create ops', '现在：（无）', 'Orchestrator', 'Reviewer', 'pass', 'checked the diff', 'primary|team r3', '72 小时', '内容哈希变化', '只执行一次', '不自动重试', '观察者']) expect(text.reason, part).toContain(part)
+    for (const part of ['team.create ops', '现在：（无）', 'Orchestrator', 'Reviewer', 'pass', 'checked the diff', 'primary|team r3', '72 小时', '内容哈希变化', '只执行一次', '不自动重试', '观察者', '不执行', '出新内容哈希的蓝图']) expect(text.reason, part).toContain(part)
     expect(text.reason).not.toContain(HASH)
   })
   it('cuts a long difference and says how many lines it left out', () => {
@@ -138,10 +138,12 @@ describe('BlueprintCardLedger', () => {
   })
 })
 
-function world(over: { entry?: unknown; review?: unknown; thread?: unknown; staffing?: boolean; agree?: () => Promise<unknown>; propose?: (...a: string[]) => string | undefined; validity?: { revision?: number } } = {}) {
+function world(over: { entry?: unknown; review?: unknown; thread?: unknown; staffing?: boolean; agree?: () => Promise<unknown>; propose?: (...a: string[]) => string | undefined; withdraw?: (card: string) => void; validity?: { revision?: number } } = {}) {
   const state = { off: false, entry: 'entry' in over ? over.entry : entry(), review: 'review' in over ? over.review : review(), thread: 'thread' in over ? over.thread : thread(), now: Date.parse('2026-12-06T12:00:00.000Z'), revision: over.validity?.revision ?? 3 }
   const agree = vi.fn(over.agree ?? (async () => ({ ok: true, entry: { state: 'done' } })))
   const propose = vi.fn(over.propose ?? (() => 'd-1'))
+  const withdraw = vi.fn(over.withdraw ?? (() => {}))
+  const logged: string[] = []
   const deps: BlueprintCardDeps = {
     staffing: () => over.staffing === false || state.off ? undefined : ({ get: () => state.entry, agree } as never),
     reviewOf: () => state.review as never,
@@ -151,10 +153,11 @@ function world(over: { entry?: unknown; review?: unknown; thread?: unknown; staf
     now: () => state.now,
     ttlHours: 72,
     propose,
-    log: () => {},
+    withdraw,
+    log: message => { logged.push(message) },
   }
   const cards = new BlueprintCards(deps, new BlueprintCardLedger(ledgerPath()))
-  return { cards, state, agree, propose }
+  return { cards, state, agree, propose, withdraw, logged }
 }
 
 describe('BlueprintCards', () => {
@@ -253,6 +256,54 @@ describe('BlueprintCards', () => {
     w.cards.raise('bp-1111')
     w.state.review = review({ at: '2026-12-06T11:45:00.000Z' })
     expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-2', superseded: 'd-1' })
+    expect(w.cards.claim('bp-1111', 'd-1')).toMatchObject({ ok: false })
+    expect(w.cards.claim('bp-1111', 'd-2')).toMatchObject({ ok: true })
+  })
+  it('a card that a new review supersedes is taken off the owner\'s desk once, and only that card; a first card, or a reused one, withdraws nothing (#903 gap 2)', () => {
+    const w = world(); w.propose.mockReturnValueOnce('d-1').mockReturnValueOnce('d-2')
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-1' })
+    expect(w.withdraw).not.toHaveBeenCalled()
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-1', reused: true })
+    expect(w.withdraw).not.toHaveBeenCalled()
+    w.state.review = review({ at: '2026-12-06T11:45:00.000Z' })
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-2', superseded: 'd-1' })
+    expect(w.withdraw.mock.calls).toEqual([['d-1']])
+    // taken off BEFORE the new card is raised: raised first, an unchanged question would hand the old card back
+    expect(w.withdraw.mock.invocationCallOrder[0]).toBeLessThan(w.propose.mock.invocationCallOrder[1]!)
+    // raising again on the same review finds the card that stands and withdraws nothing more
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-2', reused: true })
+    expect(w.withdraw).toHaveBeenCalledTimes(1)
+  })
+  it('a new review after the owner declined the old card withdraws nothing: only a card that still stands is taken off the desk', () => {
+    const w = world(); w.propose.mockReturnValueOnce('d-1').mockReturnValueOnce('d-2')
+    w.cards.raise('bp-1111'); w.cards.declined('bp-1111', 'd-1')
+    w.state.review = review({ at: '2026-12-06T11:45:00.000Z' })
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-2' })
+    expect(w.withdraw).not.toHaveBeenCalled()
+  })
+  it('when the newer review cannot raise its card, the old card is off the desk and its row no longer says it stands; the next try raises one', () => {
+    const w = world(); w.propose.mockReturnValueOnce('d-1').mockReturnValueOnce(undefined).mockReturnValueOnce('d-3')
+    w.cards.raise('bp-1111')
+    w.state.review = review({ at: '2026-12-06T11:45:00.000Z' })
+    expect(w.cards.raise('bp-1111')).toMatchObject({ ok: false, code: 'no-team' })
+    expect(w.withdraw.mock.calls).toEqual([['d-1']])
+    expect(w.cards.ledger.get('bp-1111')).toMatchObject({ state: 'superseded', card: 'd-1' })
+    expect(w.cards.claim('bp-1111', 'd-1')).toMatchObject({ ok: false })
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-3' })
+    expect(w.cards.claim('bp-1111', 'd-3')).toMatchObject({ ok: true })
+  })
+  it('a card the ledger could not record is taken off the desk again, so no card stands that an approval would refuse', () => {
+    const w = world(); w.propose.mockReturnValueOnce('d-1')
+    vi.spyOn(w.cards.ledger, 'add').mockReturnValueOnce({ ok: false, code: 'not-saved', error: 'disk' })
+    expect(w.cards.raise('bp-1111')).toMatchObject({ ok: false, code: 'not-saved' })
+    expect(w.withdraw.mock.calls).toEqual([['d-1']])
+  })
+  it('a card that could not be taken off the desk is logged, the new card stands, and the old one is still void in the ledger', () => {
+    const w = world({ withdraw: () => { throw new Error('desk gone') } }); w.propose.mockReturnValueOnce('d-1').mockReturnValueOnce('d-2')
+    w.cards.raise('bp-1111')
+    w.state.review = review({ at: '2026-12-06T11:45:00.000Z' })
+    expect(w.cards.raise('bp-1111')).toEqual({ ok: true, card: 'd-2', superseded: 'd-1' })
+    expect(w.logged.some(line => line.includes('d-1') && line.includes('desk gone'))).toBe(true)
     expect(w.cards.claim('bp-1111', 'd-1')).toMatchObject({ ok: false })
     expect(w.cards.claim('bp-1111', 'd-2')).toMatchObject({ ok: true })
   })

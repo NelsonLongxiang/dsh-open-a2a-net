@@ -17,6 +17,7 @@
  */
 import type { ScopeHint } from '../scope-hints.ts'
 import type { WindowMeasureView } from '../window-measure.ts'
+import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -39,9 +40,10 @@ import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
-import { parseSeatNames, writeHomeA2a, type OwnerSettings } from '../owner-settings.ts'
+import { homeA2aWrittenSinceBoot, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
-import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
+import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import { rosterOp } from '../roster-op.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
@@ -101,6 +103,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #731: how this host keeps its a2a journals private (per-file 0600, or the Windows directory ACL result). */
   readonly a2aDirPrivacy?: import('../windows-private-dir.ts').DirPrivacy
   readonly reminderDiagnostics?: () => unknown
+  /** #967: confirmations waiting for the owner's click; absent when structured consent is off. */
+  readonly ownerConsentWaiting?: () => import('../superagent/host/consent-waiting.ts').ConsentWaitingReport | undefined
   readonly nudgeEscalations?:()=>import('../nudge-observability.ts').NudgeEscalations
   readonly enforceRefused?: { reason: string; blockers: readonly string[] }
   /** #114 S6: observe (lazily) and return the /state `authorization` block. */
@@ -140,6 +144,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
+  readonly originClaimSources?: () => OriginClaimReading
   readonly unboundInboundCount: number
   readonly boundMissInboundCount: number
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
@@ -396,6 +402,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           receiptCapacity:taskLedger.receiptCapacityState(),
           nudgeEscalations:d.nudgeEscalations?.()??{queued:0,unavailable:0,failed:0},
           reconciliationReminders: d.reminderDiagnostics?.(),
+          // #967: for an operator without the web page — which proposal waits for the owner's click, since when, and where.
+          ownerConsentWaiting: d.ownerConsentWaiting?.(),
           tasks: taskLedger.list()
             .filter(task => task.status === 'pending')
             .map(task => ({
@@ -546,6 +554,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           legacyInbound: d.legacyInboundCount,
           // #64 step 2: the same counts by UTC day across restarts, and the streak of whole days at zero.
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
+          // #64: who sends which form, and the hosts whose names keep them out of every count.
+          ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,
@@ -830,12 +840,41 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // announce is boot-time
   // publishing, so its change lands on the next host restart and the
   // reply says so. Same key gate as every write face.
+  const sendOwnerJson = (res: ServerResponse, status: number, body: unknown): void => {
+    const payload = JSON.stringify(body)
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+    res.end(payload)
+  }
+  const currentNetworkState = (): { peers: string[]; originClaimByPeer: Record<string, unknown> } => {
+    const at = { ...(config as unknown as Record<string, unknown>), ...homeA2aWrittenSinceBoot(home) }
+    const peers = Array.isArray(at.peers) ? at.peers.filter((x): x is string => typeof x === 'string') : []
+    const rawByPeer = at.originClaimByPeer
+    const originClaimByPeer = rawByPeer !== null && typeof rawByPeer === 'object' && !Array.isArray(rawByPeer)
+      ? rawByPeer as Record<string, unknown>
+      : {}
+    return { peers, originClaimByPeer }
+  }
+  const proveOwnerSettings = (req: IncomingMessage, res: ServerResponse): DeferredOwnerProof | undefined => {
+    let connection: unknown
+    try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+    const proof = browserOwnerProof(connection, req, { deferAudit: true })
+    if (!proof.ok) { sendOwnerJson(res, proof.status, proof); return undefined }
+    return proof
+  }
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/owner-settings',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
       if (req.method === 'GET') {
-        const payload = JSON.stringify({
+        if (req.headers[OWNER_DELEGATE_HEADER] !== undefined) {
+          const proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+          if (!proof.commit({ action: 'network.peers.read', target: 'network.peers' })) {
+            sendOwnerJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
+            return
+          }
+        }
+        sendOwnerJson(res, 200, {
           ok: true,
           seatNames: { ...d.ownerSeatNames },
           teamJoinAllowlist: [...d.ownerAllowlist],
@@ -844,20 +883,31 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           teamScopeInfo: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
+          network: { peers: currentNetworkState().peers },
         })
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-        res.end(payload)
+        return
+      }
+      if (req.method !== 'POST') {
+        sendOwnerJson(res, 405, { ok: false, code: 'method', error: 'GET or POST only' })
         return
       }
       readJsonBody(req, res, (rawBody) => {
         const body = rawBody as Record<string, unknown>
+        const touchesNetwork = Object.hasOwn(body, 'network')
+        const hasDelegate = req.headers[OWNER_DELEGATE_HEADER] !== undefined
+        let proof: DeferredOwnerProof | undefined
+        if (touchesNetwork || hasDelegate) {
+          proof = proveOwnerSettings(req, res)
+          if (proof === undefined) return
+        }
         const changes: OwnerSettings = {}
+        let peerOp: OwnerNetworkPeersOp | undefined
         if (Object.hasOwn(body, 'seatName') || Object.hasOwn(body, 'seatNames')) {
           const names = body.seatNames
           const parsedNames = parseSeatNames(names)
           if (Object.hasOwn(body, 'seatName') || parsedNames === undefined) {
-            const payload = JSON.stringify({ ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
-            res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(payload); return
+            sendOwnerJson(res, 400, { ok: false, error: 'seatNames must map full local session ids to nonempty display names (max 64 characters, no controls); clear by omitting the id' })
+            return
           }
           changes.seatNames = parsedNames
         }
@@ -869,19 +919,36 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
         else if (typeof body.teamScopeInfo === 'boolean') changes.teamScope = body.teamScopeInfo
         if (typeof body.announce === 'boolean') changes.announce = body.announce
+        if (touchesNetwork) {
+          const netState = currentNetworkState()
+          const parsed = parseOwnerNetworkPeersOp(body.network, netState.peers, netState.originClaimByPeer)
+          if (!parsed.ok) {
+            sendOwnerJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.error })
+            return
+          }
+          peerOp = parsed.op
+          changes.network = { peers: peerOp.nextPeers }
+        }
         if (Object.keys(changes).length === 0) {
-          const payload = JSON.stringify({ ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool)' })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool), network.peers ({ add | remove })' })
           return
         }
         try {
-          // #812/#808: one shared home-layer write (src/owner-settings.ts writeHomeA2a), tested with a real file.
+          // #812/#808/#951 S4: one shared home-layer write (src/owner-settings.ts writeHomeA2a), audited before disk write when owner proof applies.
           const written = writeHomeA2a(home, changes, config as unknown as Record<string, unknown>, ConfigSchema({} as never) as unknown as Record<string, unknown>,
-            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } })
+            { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } },
+            proof === undefined
+              ? undefined
+              : {
+                  beforeWrite: () => proof.commit(
+                    peerOp !== undefined
+                      ? { action: peerOp.action, target: peerOp.url, keys: Object.keys(changes) }
+                      : { action: 'owner-settings.write', keys: Object.keys(changes) },
+                  ),
+                })
           if (!written.ok) {
-            const payload = JSON.stringify({ ok: false, error: written.error })
-            res.writeHead(409, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload); return
+            sendOwnerJson(res, written.code === 'audit' ? 503 : 409, { ok: false, code: written.code, error: written.error })
+            return
           }
           const { restartNeeded } = written
           // Hot-apply the call-time owner keys.
@@ -890,14 +957,15 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           if (changes.teamScope !== undefined) { d.ownerTeamScopeInfo = changes.teamScope; d.ownerTeamScopeRouting = changes.teamScope }
           if (changes.announce !== undefined && changes.announce !== (config.announce === true)) d.ownerAnnounceRestartPending = true
           if (changes.announce !== undefined && changes.announce === (config.announce === true)) d.ownerAnnounceRestartPending = false
-          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending for announce' : ''})`)
-          const payload = JSON.stringify({ ok: true, restartNeeded, keys: Object.keys(changes) })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending' : ''})`)
+          sendOwnerJson(res, 200, {
+            ok: true,
+            restartNeeded,
+            keys: Object.keys(changes),
+            ...(peerOp !== undefined ? { network: { peers: peerOp.nextPeers } } : {}),
+          })
         } catch (error) {
-          const payload = JSON.stringify({ ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
-          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
-          res.end(payload)
+          sendOwnerJson(res, 200, { ok: false, error: `patch-layer write failed: ${error instanceof Error ? error.message : String(error)}` })
         }
       })
     }),
@@ -926,23 +994,23 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const proof = localChoice && originalHandle !== `${config.team}/${id8(replacement)}` ? { ok: false as const, error: 'local confirmation must match this host zone and the original handle' } : await d.canvasMemberForWrite(replacement, request.peer)
             const out = proof.ok ? canvasStore.confirmMember(name, id, proof.member, proof.ownerKey, request.revision, request.expectedOwner) : proof
             logger.info('canvas provenance owner confirmation actor=owner-control at=%s team=%s old=%s new=%s ownerKey=%s ok=%s', new Date().toISOString(), name, id, proof.ok ? proof.member : replacement, proof.ok ? proof.ownerKey ?? 'local-id' : 'unconfirmed', out.ok)
-            payload = JSON.stringify({ ...out, ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(out, 'canvas-confirm'), ...canvasStore.state() })
           } else if (action === 'restore-suspended' || action === 'delete-suspended') {
             const request = body as { name?: unknown; id?: unknown; revision?: unknown; expected?: unknown }
             const name = typeof request.name === 'string' ? request.name : '', id = typeof request.id === 'string' ? request.id : ''
             const out = canvasStore.regulateSuspended(action === 'restore-suspended' ? 'restore' : 'delete', name, id, request.revision, request.expected)
             logger.info('canvas suspended owner operation %s %s %s: %s', action, name, id, out.ok)
-            payload = JSON.stringify({ ...out, ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(out, 'canvas-suspended'), ...canvasStore.state() })
           } else if (action === 'cli-home-options') {
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
-            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, error: 'an existing canvas CLI member is required' })
+            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, code: 'canvas-cli-member', error: 'an existing canvas CLI member is required', next: adminRefusalNext('canvas-cli-member') })
             else {
               try { payload = JSON.stringify({ ok: true, ...await d.cliHomeOptions(id) }) }
-              catch { payload = JSON.stringify({ ok: false, error: 'fresh home card lookup failed' }) }
+              catch { payload = JSON.stringify({ ok: false, code: 'canvas-home-lookup', error: 'fresh home card lookup failed', next: adminRefusalNext('canvas-home-lookup') }) }
             }
           } else if (isRootAction(action) && d.canvasRoot !== undefined) {
-            payload = JSON.stringify({ ...await rootAction(action, body as Record<string, unknown>, d.canvasRoot), ...canvasStore.state() })
+            payload = JSON.stringify({ ...handedBack(await rootAction(action, body as Record<string, unknown>, d.canvasRoot), 'canvas-root'), ...canvasStore.state() })
           } else if (action === 'create') {
             const name = typeof body.name === 'string' ? body.name : ''
             // #650: requireNew refuses a team that is already here; `created` says whether this call made the team.
@@ -950,8 +1018,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const before = new Set(canvasStore.list())
             const stored = canvasNameReserved(name) ? undefined : canvasStore.create(name, { requireNew })
             payload = JSON.stringify(stored !== undefined ? { ok: true, name: stored, created: !before.has(stored), teams: canvasStore.list() }
-              : requireNew && before.has(name.trim()) ? { ok: false, created: false, error: `a canvas team named ${name.trim()} already exists: pick another name`, teams: canvasStore.list() }
-              : { ok: false, created: false, error: 'invalid, roster-reserved name or team cap reached' })
+              : requireNew && before.has(name.trim()) ? { ok: false, created: false, code: 'canvas-exists', error: `a canvas team named ${name.trim()} already exists: pick another name`, next: adminRefusalNext('canvas-exists'), teams: canvasStore.list() }
+              : { ok: false, created: false, code: 'canvas-name', error: 'invalid, roster-reserved name or team cap reached', next: adminRefusalNext('canvas-name') })
           } else if (action === 'set-label') {
             // #953: a team's display label is the owner's to set (an owner delegate or the browser login on top of the control key);
             // the name, which is the routable address, never changes.
@@ -965,33 +1033,33 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             // A missing label is a mistake, not a clear: clearing is asked for with clear: true.
             const out = !clear && (raw === undefined || raw === null || raw === '') ? { ok: false as const, code: 'label' as const, error: 'label is required (or clear: true to remove it)' } : canvasStore.setLabel(name, clear ? undefined : raw)
             logger.info('canvas label owner operation set-label team=%s clear=%s ok=%s', name, clear, out.ok)
-            payload = JSON.stringify(out.ok ? { ok: true, name, label: canvasStore.labelOf(name) ?? null, teams: canvasStore.list() } : out)
+            payload = JSON.stringify(out.ok ? { ok: true, name, label: canvasStore.labelOf(name) ?? null, teams: canvasStore.list() } : handedBack(out, 'label'))
           } else if (action === 'remove') {
             const name = typeof body.name === 'string' ? body.name : ''
-            payload = JSON.stringify({ ok: canvasStore.remove(name), teams: canvasStore.list() })
+            payload = JSON.stringify(handedBack({ ok: canvasStore.remove(name), teams: canvasStore.list() }, 'canvas-remove'))
           } else if (action === 'add-member') {
             // #808: one shared write, so the team builder's blueprint passes exactly this gate (src/canvas-member-write.ts).
             const out = await addCanvasMember({ canvasStore, canvasNameReserved, localMember: id => sessionNodes.has(id) || joinedSessions.has(id),
               memberForWrite: d.canvasMemberForWrite, ...(d.teamCanvasRefusal !== undefined ? { teamCanvasRefusal: d.teamCanvasRefusal } : {}), cliHomeForAdd: d.cliHomeForAdd },
             typeof body.name === 'string' ? body.name : '', typeof body.id === 'string' ? body.id : '', { peer: (body as { peer?: unknown }).peer, home: (body as { home?: unknown }).home })
             const name = typeof body.name === 'string' ? body.name : ''
-            payload = JSON.stringify(!out.ok ? (out.stored === false ? { ok: false, teams: canvasStore.list(), members: canvasStore.membersOf(name) } : out) : out.provenance === 'unknown' ? { ok: true, members: canvasStore.membersOf(name), provenance: 'unknown' } : { ok: true, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
+            payload = JSON.stringify(!out.ok ? (out.stored === false ? handedBack({ ok: false, teams: canvasStore.list(), members: canvasStore.membersOf(name) }, 'canvas-add-unsaved') : handedBack(out, 'canvas-add-member')) : out.provenance === 'unknown' ? { ok: true, members: canvasStore.membersOf(name), provenance: 'unknown' } : { ok: true, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
           } else if (action === 'remove-member') {
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
             if (name === '' || id === '') {
-              payload = JSON.stringify({ ok: false, error: 'name and id are required' })
+              payload = JSON.stringify({ ok: false, code: 'canvas-member-input', error: 'name and id are required', next: adminRefusalNext('canvas-member-input') })
             } else {
               // gh#131: removing a local session removes its handle-stored slot too.
               let removed = false
-              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, error: String(error) }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
-              payload = JSON.stringify({ ok: removed, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
+              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, code: 'canvas-remove-failed', error: String(error), next: adminRefusalNext('canvas-remove-failed') }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
+              payload = JSON.stringify(handedBack({ ok: removed, teams: canvasStore.list(), members: canvasStore.membersOf(name) }, 'canvas-remove-member'))
             }
           } else {
-            payload = JSON.stringify({ ok: false, error: 'unknown action' })
+            payload = JSON.stringify({ ok: false, code: 'canvas-action', error: 'unknown action', next: adminRefusalNext('canvas-action') })
           }
         } catch (error) {
-          const failure = JSON.stringify({ ok: false, error: String(error) })
+          const failure = JSON.stringify({ ok: false, code: 'canvas-failed', error: String(error), next: adminRefusalNext('canvas-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(failure); return
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -1094,9 +1162,18 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   }), 'a2a: nexus-stage page')
 }
 
+/** A refusal a helper hands back to the canvas route: it keeps its own code when it has one and gains the next step; a success is untouched. */
+function handedBack<T extends object>(out: T, code: string): T & { code?: string; next?: string } {
+  const row = out as { ok?: unknown; code?: unknown }
+  if (row.ok !== false) return out
+  const own = typeof row.code === 'string' ? row.code : code
+  return { ...out, code: own, next: adminRefusalNext(own) }
+}
+
 /**
  * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
- * roster-op, canvas-layout, fleet-canvas-op and a cli-deposit publish; the other admin routes follow in later slices.
+ * roster-op, canvas-layout, fleet-canvas-op, a cli-deposit publish and the canvas route (its set-label owner-proof
+ * reply comes from the shared proof and is left as that makes it); the other admin routes follow in later slices.
  * The cli-deposit `admission` query stays a bare `{ok:false}` on purpose: it never says why. Names no token or host.
  * @param code - the refusal's code.
  * @returns the step to take.
@@ -1116,6 +1193,24 @@ export function adminRefusalNext(code: string): string {
     case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
     case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
+    case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
+    case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
+    case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'
+    case 'canvas-name': return 'send a name of 1 to 40 characters without "/", not all digits, not ending in @ and 8 hex digits and not a roster team\'s; at 64 canvas teams, remove one first'
+    case 'canvas-member-input': return 'send both name (the canvas team) and id (the member), as GET /__dsh_a2a/state lists them under canvas.teams'
+    case 'canvas-remove-failed': return 'the member may or may not have been removed: clear what the error names, re-read canvas.teams from GET /__dsh_a2a/state, then retry'
+    case 'canvas-action': return 'use create, remove, add-member, remove-member, set-label, confirm-member, restore-suspended, delete-suspended or cli-home-options (set-root, add-team, remove-team and set-team-slots need the root-team face)'
+    case 'canvas-failed': return 'the change may be partly applied: re-read canvas from GET /__dsh_a2a/state, clear what the error names, then retry'
+    case 'canvas-confirm': return 're-read canvas from GET /__dsh_a2a/state and clear what the error names, then send confirm-member again with its revision and, as expectedOwner, that slot\'s ownerKey under canvas.memberSlots (null when it has none)'
+    case 'canvas-suspended': return 're-read canvas from GET /__dsh_a2a/state and clear what the error names, then send again with its revision and, as expected, that slot\'s records under canvas.retainedMembers'
+    case 'label': return 'send label as plain text of 1 to 64 characters, without control characters and not shaped like an address (a/b), or send clear: true to remove it'
+    case 'no-team': return 'send name as a team GET /__dsh_a2a/state lists under canvas.teams'
+    case 'read-only': return 'the canvas store takes no writes: repair what canvas.error in GET /__dsh_a2a/state names, restart this host, then send the request again'
+    case 'canvas-add-member': return 'nothing was added: clear what the error names (a member is a joined session here, a handle a linked host lists, or a CLI handle with its home), then send add-member again'
+    case 'canvas-add-unsaved': return 'the store did not take the member: a team holds at most 32, a slot of unknown owner needs confirm-member, and a conflicting owner key is refused; check this team under canvas.teams, then retry'
+    case 'canvas-remove': return 'if teams in this reply no longer lists it there is nothing to remove; otherwise restore or delete its suspended members first (restore-suspended, delete-suspended), then remove it again'
+    case 'canvas-remove-member': return 'if members in this reply no longer lists it there is nothing to remove; otherwise send the id as canvas.teams lists it; a suspended slot takes delete-suspended, a local session is removed only while joined'
+    case 'canvas-root': return 'clear what the error names if there is one (remove-team without one: that team was not a child), check the root and its children under canvas.teams in GET /__dsh_a2a/state, then send again'
     default: return 'read the error in this reply, correct it and resend'
   }
 }
