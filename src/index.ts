@@ -181,6 +181,7 @@ import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
+import { projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
@@ -2501,6 +2502,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return { ok: true }
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
+    // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
+    // No source kinds are named as an agent's (observerContextAgentKinds), so every user line stays redacted.
+    sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.
