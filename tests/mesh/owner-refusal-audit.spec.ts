@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import type { OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
 import { credentialFingerprint } from '../../src/superagent/host/owner-refusal-audit.ts'
-import { bootNode, tmpHome } from './harness.ts'
+import { bootNode, MockGuiConnection, tmpHome } from './harness.ts'
 
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>(),
@@ -81,6 +81,32 @@ describe('#1213 owner refusal trace on a booted host', () => {
       for (const secret of [reader.token, legacy.token, controlKey, 'BODY-SECRET', 'secret-body-field', '?id=']) expect(f.raw()).not.toContain(secret)
       // the accepted-use audit did not move
       expect(f.accepted()).toBe(accepted)
+    } finally { await f.n.dispose() }
+  })
+
+  it('with the browser login service present, asking who is calling records nothing: only a refusal does', async () => {
+    const f = await fixture()
+    try {
+      await f.n.ctx.plugin(MockGuiConnection)
+      // The decisions read asks whether the caller is the browser owner, to add a section; a CLI caller is served all the same.
+      expect((await f.send('/__dsh_a2a/superagent/decisions', { key: true })).status).toBe(200)
+      // The control gate asks the same of a request without the key; outside the owner surface its refusal is not kept.
+      expect((await f.send('/__dsh_a2a/state')).status).toBe(401)
+      expect(f.refusals()).toEqual([])
+      // On the owner surface the line says what refused it, not that the question was asked.
+      expect((await f.send('/__dsh_a2a/user/sessions')).status).toBe(401)
+      expect(f.refusals().map(r => [r.status, r.code, r.path])).toEqual([[401, 'control-key-missing', '/__dsh_a2a/user/sessions']])
+    } finally { await f.n.dispose() }
+  })
+
+  it('keeps the refusal of a full delegate where only the browser owner may confirm', async () => {
+    const f = await fixture()
+    try {
+      const full = f.issue()
+      const res = await f.send('/__dsh_a2a/superagent/consent', { token: full.token, key: true, method: 'POST' })
+      expect(res.status).toBe(403)
+      expect(await res.json()).toMatchObject({ code: 'owner-ui-only' })
+      expect(f.refusals()).toEqual([expect.objectContaining({ status: 403, code: 'owner-ui-only', path: '/__dsh_a2a/superagent/consent', cred: 'delegate', fp: credentialFingerprint(full.token) })])
     } finally { await f.n.dispose() }
   })
 

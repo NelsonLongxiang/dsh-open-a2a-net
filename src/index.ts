@@ -500,7 +500,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     let connection: unknown
     try { connection = ctx.get('connection') } catch { return false }
     // A delegate token never stands in for the control key: only a real browser login opens the route without it.
-    return browserOwnerProof(connection, req, { delegate: false }).ok
+    return browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
   }
 
   /**

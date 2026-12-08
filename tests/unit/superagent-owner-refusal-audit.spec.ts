@@ -48,7 +48,7 @@ describe('#1213 what a refusal leaves', () => {
     expect(rows[0]!.fp).toMatch(/^[0-9a-f]{12}$/)
     const text = readFileSync(t.refusalPath, 'utf8')
     for (const secret of ['guessed-token-value', 'QUERY-SECRET', 'api_key', 'content-type']) expect(text).not.toContain(secret)
-    expect(statSync(t.refusalPath).mode & 0o777).toBe(0o600)
+    if (process.platform !== 'win32') expect(statSync(t.refusalPath).mode & 0o777).toBe(0o600)
   })
 
   it.each(['unknown', 'revoked', 'expired'] as const)('a %s delegate token is 403 owner-delegate with its reason', reason => {

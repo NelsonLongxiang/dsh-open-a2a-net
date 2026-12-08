@@ -177,12 +177,13 @@ function requestAuditFields(
 }
 
 /**
+ * `probe` (#1213) is for a caller that only asks who is calling and refuses nothing on the answer: it keeps no refusal.
  * Verify the original request as the Host's authenticated browser owner. Never rebuild its authority, trust proxy headers
  * independently, copy credentials to another request, or accept an API operator merely because it is authenticated.
  */
 export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, options: { readonly delegate?: boolean; readonly deferAudit: true }): DeferredOwnerProof | Extract<BrowserOwnerProof, { ok: false }>
-export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, options?: { readonly delegate?: boolean }): BrowserOwnerProof
-export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, options: { readonly delegate?: boolean; readonly deferAudit?: boolean } = {}): BrowserOwnerProof | DeferredOwnerProof {
+export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, options?: { readonly delegate?: boolean; readonly probe?: boolean }): BrowserOwnerProof
+export function browserOwnerProof(connection: unknown, request: Pick<IncomingMessage, 'headers'> & Partial<Pick<IncomingMessage, 'method' | 'url'>>, options: { readonly delegate?: boolean; readonly deferAudit?: boolean; readonly probe?: boolean } = {}): BrowserOwnerProof | DeferredOwnerProof {
   const routeAction = ownerRouteAction(request)
   const baseAudit = requestAuditFields(request, routeAction)
   const caller = typeof baseAudit.caller === 'string' ? baseAudit.caller : undefined
@@ -216,13 +217,13 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     if (admission === null || typeof admission !== 'object') return unavailable()
     if ('rejection' in admission) {
       if (admission.rejection !== 401 && admission.rejection !== 403) return unavailable()
-      keepRefusal(request, admission.rejection, 'owner-proof', admission.rejection === 401 ? 'no-login' : 'origin-check')
+      if (options.probe !== true) keepRefusal(request, admission.rejection, 'owner-proof', admission.rejection === 401 ? 'no-login' : 'origin-check')
       return { ok: false, status: admission.rejection, code: 'owner-proof', error: admission.rejection === 401
         ? '此请求没有有效的 DSH 浏览器登录，请在当前访问地址重新登录后重试。'
         : '此请求未通过 DSH 的 Host/Origin 来源校验，未执行操作。' }
     }
     if (typeof admission.peer?.id !== 'string' || admission.peer.id === '') return unavailable()
-    if (admission.peer.id !== host.browserPeer.id) { keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
+    if (admission.peer.id !== host.browserPeer.id) { if (options.probe !== true) keepRefusal(request, 403, 'owner-proof', 'not-browser-peer'); return { ok: false, status: 403, code: 'owner-proof', error: '此操作只允许已登录的 DSH 浏览器主人；API 凭据不能代替浏览器主人确认。' } }
     return options.deferAudit === true ? deferred({ id: null, name: 'browser-owner' }, undefined) : { ok: true }
   } catch {
     // A disposed/unavailable provider must not authorize the write, and its error may contain sensitive request details.
