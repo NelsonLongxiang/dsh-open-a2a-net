@@ -341,6 +341,84 @@ describe('T8: on the host', () => {
     await m.h.stop()
   })
 
+  const MINUTES = (n: number) => n * 60_000
+  const refusing = (status: number) => Object.assign(new Error(`direct route to peer failed: Error: A2A HTTP ${String(status)} untrusted`), { statusCode: status })
+
+  it.each([401, 403, 429])('a %i refusal is tried again later, and the problem clears once the market takes the card', async status => {
+    let refuse = false
+    const m = await team({ send: () => { if (refuse) throw refusing(status) } })
+    const c = m.h.proposeDecision('observer', 'session-o', '问题', spec, 'r') as { id: string }
+    await m.h.decisionPush.tick()
+    refuse = true
+    expect(m.h.decide(c.id, 'choose', '乙')).toMatchObject({ ok: true })
+    await m.h.decisionPush.tick()
+    expect(m.refusedProblems()).toHaveLength(1)
+    const decidedRev = m.h.decisionPush.pending()
+    expect(decidedRev).toEqual([])
+    m.sent.length = 0
+
+    // Not before the interval, however often the outbox is looked at.
+    refuse = false
+    m.clock.ms += MINUTES(9)
+    await m.h.decisionPush.tick()
+    expect(m.sent).toEqual([])
+    expect(m.refusedProblems()).toHaveLength(1)
+
+    m.clock.ms += MINUTES(2)
+    await m.h.decisionPush.tick()
+    expect(m.bodies()).toEqual([expect.objectContaining({ event: 'decided', rev: expect.any(Number), card: expect.objectContaining({ id: c.id, decided_option: '乙' }) })])
+    expect(m.refusedProblems()).toEqual([])
+    m.clock.ms += MINUTES(30)
+    await m.h.decisionPush.tick()
+    expect(m.sent).toHaveLength(1)
+    await m.h.stop()
+  })
+
+  it('a card still refused waits another interval, stays one problem, and holds nothing else up', async () => {
+    let refused = ''
+    let attempts = 0
+    const m = await team({ send: (_ref, text) => { if (bodyOf(text).card.id === refused || refused === '') { attempts++; throw refusing(401) } } })
+    const first = m.h.proposeDecision('observer', 'session-o', '被拒的', spec, 'r') as { id: string }
+    await m.h.decisionPush.tick()
+    refused = first.id
+    m.clock.ms += MINUTES(11)
+    await m.h.decisionPush.tick()
+    expect(attempts).toBe(2)
+    m.h.proposeDecision('observer', 'session-o', '后来的', spec, 'r')
+    await m.h.decisionPush.tick()
+    expect(attempts).toBe(2)
+    expect(m.bodies().map(b => b.event)).toEqual(['created'])
+    expect(m.refusedProblems()).toHaveLength(1)
+    await m.h.stop()
+  })
+
+  it('a card refused before a restart is tried again after it, with a newer revision', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-push-refused-restart-'))
+    let first = 0
+    const m = await team({ home, send: (_ref, text) => { first = bodyOf(text).rev as number; throw refusing(401) } })
+    const c = m.h.proposeDecision('observer', 'session-o', '问题', spec, 'r') as { id: string }
+    await m.h.decisionPush.tick()
+    await m.h.stop()
+    const n = await team({ home, clock: { ms: m.clock.ms + MINUTES(11) } })
+    await n.h.decisionPush.tick()
+    expect(n.bodies()).toEqual([expect.objectContaining({ event: 'created', card: expect.objectContaining({ id: c.id }) })])
+    expect(n.bodies()[0]!.rev).toBeGreaterThan(first)
+    expect(n.refusedProblems()).toEqual([])
+    await n.h.stop()
+  })
+
+  it('a refusal about the card itself is never tried again', async () => {
+    let attempts = 0
+    const m = await team({ send: () => { attempts++; throw Object.assign(new Error('A2A HTTP 400: decision-card-invalid'), { statusCode: 400 }) } })
+    m.h.proposeDecision('observer', 'session-o', '问题', spec, 'r')
+    await m.h.decisionPush.tick()
+    m.clock.ms += MINUTES(60)
+    await m.h.decisionPush.tick()
+    expect(attempts).toBe(1)
+    expect(m.refusedProblems()).toHaveLength(1)
+    await m.h.stop()
+  })
+
   it('#766 review 4 (N5): revisions never go back — a restart reads them, and a lost state file starts from the clock', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-push-rev-'))
     const clock = { ms: T0 }
