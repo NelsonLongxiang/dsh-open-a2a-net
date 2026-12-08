@@ -328,6 +328,8 @@ export class SuperagentHost {
   private pushTimer: (() => void) | undefined
   /** Outbox messages being sent right now, so a pass never sends one twice at once. */
   private readonly sending = new Set<string>()
+  /** #1252: workbench replies a session or serving host already took: only recording `sent` may be retried, never the hand-over. */
+  private readonly handedOver = new Set<string>()
   private started = false
   /** Refusals at the team's edge by rule, and the latest ones (noteRefusal). */
   private readonly refusalCounts = new Map<string, number>()
@@ -1083,7 +1085,8 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    // #1252: the team host sends a reply again until it hears an answer.
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
     if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
       this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
@@ -4035,6 +4038,18 @@ export class SuperagentHost {
   }
 
   /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
+  }
+
+  /**
    * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
    * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
    * left alone. Returns how many cards were taken back.
@@ -5338,6 +5353,7 @@ export class SuperagentHost {
    * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
    */
   private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    if (this.handedOver.has(row.message.id)) { this.recordReplySent(row.message.id); return }
     const proposer = this.workbenchProposerOf(row.message)
     if (proposer === undefined) {
       this.store.atomic(() => {
@@ -5368,31 +5384,40 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.store.atomic(() => {
-            const now = this.store.messages.get(row.message.id)
-            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-          })
+          this.handedOver.add(row.message.id)
+          this.recordReplySent(row.message.id)
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
       }, () => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
-      }).catch(() => {
-        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
     }
     if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
     this.sending.add(row.message.id)
     try {
-      if (this.d.deliverToSession(proposer.target, text) !== true) return
-      this.store.atomic(() => {
-        const now = this.store.messages.get(row.message.id)
-        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-      })
+      // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
+      const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
+      if (!(typeof out === 'boolean' ? out : out.ok)) return
+      this.handedOver.add(row.message.id)
+      this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
     } finally { this.sending.delete(row.message.id) }
+  }
+
+  /** #1252: record a handed-over reply as sent; a failed write is retried on a later pass without handing it over again. */
+  private recordReplySent(id: string): void {
+    try {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      this.handedOver.delete(id)
+    } catch {
+      this.d.logger.warn('superagent: workbench reply %s was delivered but its status could not be persisted', id)
+    }
   }
 
   /**
@@ -6216,6 +6241,23 @@ export class SuperagentHost {
   }
 
   /**
+   * #929 gap 2 leftover: where one input of a ticket stands, by ticket and input id. A plain note has no trigger id, so
+   * `requestStatus` cannot name it; the id `answer` returned (`note.inputId`) does. Reads what `inputDelivery` reads; stores nothing.
+   * @param ticketId - the ticket the note or trigger was left on.
+   * @param inputId - `note.inputId` from `answer`, or the id of a trigger input on that ticket.
+   * @returns the input's standing, or a refusal naming what is missing (`ticket`, `input`, `unknown`).
+   */
+  inputStatus(ticketId: string, inputId: string): Record<string, unknown> {
+    if (typeof ticketId !== 'string' || ticketId.trim() === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    if (typeof inputId !== 'string' || inputId.trim() === '') return { ok: false, code: 'input', error: 'input_id is required (the note.inputId an answer returned)' }
+    const ticket = this.store.tickets.get(ticketId)
+    const input = ticket?.inputs.find(candidate => candidate.id === inputId)
+    if (ticket === undefined || input === undefined) return { ok: false, code: 'unknown', error: 'no input with that id on that ticket' }
+    if (input.kind !== 'note' && input.kind !== 'trigger') return { ok: false, code: 'input', error: 'only a note or a trigger input has a delivery to read' }
+    return { ok: true, ticketId, inputId, delivery: this.inputDelivery(ticket, input) }
+  }
+
+  /**
    * #929 gap 2: where a request went. `request` hands back a trigger id and a thread and nothing about what became of it; this
    * answers from the store: the tickets that message started or reached, each with its stage and what it last reported, or that
    * the router has not judged it yet, that the Source's scope filter turned it away, or that it was judged and no ticket came of it. Read only: it changes nothing and says
@@ -6487,6 +6529,8 @@ export class SuperagentHost {
     // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
     // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()

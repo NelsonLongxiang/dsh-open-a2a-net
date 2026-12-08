@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, writeFileSync, symlinkSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -304,13 +304,14 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
     const f=await team();let reopened:SuperagentHost|undefined
     try {
       await f.approve()
-      expect(f.h.executor.workspaceFor(sender,f.ticket)).toBe(f.project)
+      const canonicalProject = realpathSync(f.project)
+      expect(f.h.executor.workspaceFor(sender,f.ticket)).toBe(canonicalProject)
       const foreign=join(f.project,'..','other-project'), dir=join(foreign,'tmp',f.ticket)
       mkdirSync(dir,{recursive:true});writeFileSync(join(foreign,'package.json'),'{}');writeFileSync(join(dir,'outside.bin'),'SYNTHETIC_OUTSIDE_DISPATCH_ROOT')
       f.setWorkspace(foreign)
       expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Changed cwd is not new authority',files:[join('tmp',f.ticket,'outside.bin')],file_to:receiver})).toMatchObject({ok:false,code:'source-path-denied'})
       expect(f.store.grantsBy(sender)).toHaveLength(0)
-      reopened=f.open();expect(reopened.executor.workspaceFor(sender,f.ticket)).toBe(f.project)
+      reopened=f.open();expect(reopened.executor.workspaceFor(sender,f.ticket)).toBe(canonicalProject)
       const worktree=join(f.project,'.worktrees',f.ticket), owned=join(worktree,'tmp',f.ticket)
       mkdirSync(owned,{recursive:true});writeFileSync(join(owned,'owned.bin'),f.bytes);f.setWorkspace(worktree)
       expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Relative owned artifact',files:[join('tmp',f.ticket,'owned.bin')],file_to:receiver})).toMatchObject({ok:true,delivery:{state:'granted'}})
