@@ -6,7 +6,7 @@ Each node serves `/.well-known/agent-card.json`: a signed core (identity +
 capability flags) plus unsigned serve-fresh fields.
 
 - An anonymous fetch gets the MINIMAL card: no `sessionTeams`,
-  `teamMemberships`, `canvasOrg` or `lanIp`.
+  `canvasOrg` or `lanIp`.
 - The full card goes only to a caller that presents an OriginClaim envelope
   (`X-A2A-Caller` / `-Url` / `-Ts` / `-Sig`, signed with the caller's card
   key — the audience-unbound legacy form, accepted while the host's

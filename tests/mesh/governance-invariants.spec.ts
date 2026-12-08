@@ -7,7 +7,6 @@
  * N3 rewrite); V5's policy question (allowlist patterns) is an owner
  * ruling, not code.
  */
-import { TeamMembershipStore } from '../../src/team-store.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { request } from 'node:http'
@@ -122,11 +121,11 @@ class FakeAgentsService extends Service {
 }
 
 describe('V4 inverted (N2): no model tool declares team membership (roster self-join retired 2026-11-18)', () => {
-  it('no join tool exists; a roster declared before still reaches the card for one version', async () => {
+  it('no join tool exists; an old roster file and allowlist put nothing on the card (#282)', async () => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-gov-v4-'))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['agent-1', 'agent-2'] }))
-    new TeamMembershipStore(join(home, 'a2a', 'teams.json')).add('agent-1', 'dsh/review-gate')
+    writeFileSync(join(home, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session: 'agent-1', teams: ['dsh/review-gate'] }] }))
     const ctx = new Context()
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
@@ -139,7 +138,7 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
       peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, wakePrewarmDelayMs: 0, wakePrewarmQuietMs: 0,
       wakeBootStaggerMs: 3_000, teamJoinAllowlist: ['dsh/review-gate'], stateColdRowsTtlMs: 5_000,
       cardCacheTtlMs: 60_000, cardCacheNegativeTtlMs: 30_000, remoteRowsTtlMs: 15_000, dshHome: home, cardTtlMs: 172_800_000,
-    } as Config)
+    } as unknown as Config)
     const agents = ctx.get('agents') as unknown as FakeAgentsService
     const live = { id: SessionId('agent-1'), session: { events: [] }, steer: vi.fn() } as unknown as Agent
     agents.agent = live
@@ -148,7 +147,7 @@ describe('V4 inverted (N2): no model tool declares team membership (roster self-
     try {
       expect(ctx.tools.get('a2a_team_join')).toBeUndefined()
       const card = JSON.parse(await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`, { headers: envelopeFor(home, port, 'dsh') })).text()) as { teamMemberships?: Array<{ node: string; team: string }> }
-      expect(card.teamMemberships).toEqual([{ node: 'dsh/agent-1', team: 'dsh/review-gate' }])
+      expect(card).not.toHaveProperty('teamMemberships')
     } finally {
       await ctx.fiber.dispose()
     }

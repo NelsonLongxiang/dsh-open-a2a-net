@@ -5,6 +5,24 @@
 
 > 2026-11-10（#569）：预览版从 npm 回读、核对通过后，立即单独提交一次「记录已发布」：把该版本一节的标题改成「已发布到 npm 的 preview 标签」，并写上状态行（标签指向的提交、npm 发布时间、shasum、integrity、回读结果）。不要等到下一版发版时才顺手改。
 
+## 下一版（未发布）
+
+### 升级注意（破坏性变化）
+
+- **名册队整套删除（#282）**：0.8.1-preview.27 起名册不能再新增，已有名册当时说明「本版仍然认」。现在 `a2a/teams.json` 与配置键 `teamJoinAllowlist` 不再参与任何判定。
+  - **谁会受影响**：只靠共享名册互通、又没有同在一个画布团队的会话。
+  - **会看到什么**：入站按「同队准入」拒收，`error` 里写明 `declares no team membership` 或 `shares no team with target`，`next` 指向画布团队；出站以 `team-scoped routing is on …` 拒绝。宿主启动时，只要还带着非空的 `a2a/teams.json` 或 `teamJoinAllowlist`，日志各记一条警告并给出下一步。旧配置照常加载，不报错。
+  - **怎样改用画布团队**：属主在工作台 `/__dsh_a2a_nexus/` 选中这些会话卡片「建队」，或请组队顾问出蓝图。跨主机的成员按完整句柄加进画布团队。改好后删掉 `teams.json` 和 `teamJoinAllowlist` 这一行。
+  - **升级前**：先把名册里的关系建成画布团队再升级，可以不中断；靠名册准入的在途任务先结清。
+- **删掉的接口与字段（#282）**：
+  - 路由 `/__dsh_a2a/roster-op`。
+  - `/__dsh_a2a/owner-settings` 不再回也不再收 `teamJoinAllowlist`；只带这一个键的写入按「没有认得的键」拒绝。
+  - `/__dsh_a2a/state`：会话行与目录行的 `teams`、`registry.teams`。
+  - 名片不再发布 `teamMemberships`，收到对端发布的也忽略。能力位 `roster` 保留，对端仍按原义读它。
+  - `a2a_whoami`：`teams.roster` 与 `allowlist`；`a2a_teams` 行的 `teams`。
+  - 看板上的名册框与主人设置里的入网白名单编辑。
+- **保留的**：以 `roster:` 开头的画布队名仍不可用（旧布局按它存框）；历史记录里的准入规则名 `roster-shared` 照常读取，但不再产生。
+
 ## 0.8.9（正式版，已发布到 npm 的 `latest` 标签）
 
 - 状态（2026-12-07 按标签与 npmjs 读回核正）：标签 `v0.8.9` 指向发布提交 `1fa1ed4175abc2b4b393ca3642dce2f5fb942ad1`（父为属主钉定的截点 `next/0.8@2a9b983b`，#1192 的合并提交；发布提交快进推到 `next/0.8`）。npmjs 发布时间 `2026-12-07T22:39:20.306Z`；`dist.shasum=3f0ed3eecfbb664cdd5108171e06109b9684be8e`，`dist.integrity=sha512-2a3wUjKtlhuooBXeG6+0d1bA0Gvw7xE0D6VZryjlvxegNX86Vq7odLEIYA9cnaj+H22dEb0N9FS5Q6zNJcLoYA==`。包 `nelsonlongxiang-dsh-open-a2a-net-0.8.9.tgz`：2,839,785 字节，560 个文件，sha256 `9ccdc4ed3b3b77d0485b9794088ff570efd1a80d70049d24f428da7ec412f327`；从 npmjs 下载后重算 sha1、sha256 与本地打包一致，全新目录安装后 `a2a-net --version` 输出 `0.8.9`。打包环境：Windows、Node v24.12.0、pnpm 11.28.5。发布命令按[发布闸门](release-gate.md)第 3 条带 `--@nelsonlongxiang:registry=https://registry.npmjs.org/`（只带 `--registry` 会被作用域配置改投内网源）。GitHub 上没有对应的 Release 条目。

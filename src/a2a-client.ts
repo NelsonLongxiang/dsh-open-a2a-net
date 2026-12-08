@@ -38,7 +38,7 @@ export interface A2aClientOptions {
   /**
    * Zone handle stamped as `X-A2A-Caller` on card GETs (gh#7 G1): peers
    * serve the FULL card only to named callers — anonymous fetchers get the
-   * minimal discovery card without sessionTeams/teamMemberships/lanIp.
+   * minimal discovery card without sessionTeams/lanIp.
    * Empty omits the header (anonymous posture).
    */
   readonly cardCaller: string

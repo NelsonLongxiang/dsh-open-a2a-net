@@ -52,7 +52,7 @@ import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
 import { createDirectForward, ForwardBirths, receiptBypassLimitsFrom } from './direct-forward.ts'
-import { TeamMembershipStore } from './team-store.ts'
+import { retiredRosterWarnings } from './retired-roster.ts'
 import { PeerStore } from './peer-store.ts'
 import { SelfReferralFilter } from './self-suppress.ts'
 import { resolveStageMount } from './stage-mount.ts'
@@ -781,10 +781,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // 'fleet' opt-up. D4 (成文): group visibility = strictest member tier;
   // v1 ships no group-level knob by design.
   const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))
-  // gh#34 owner three-key panel hot-apply state: allowlist and teamScopeInfo
-  // are read at call time, so the panel's write applies WITHOUT a restart;
+  // gh#34 owner panel hot-apply state: teamScopeInfo is read at call time, so the panel's write applies WITHOUT a restart;
   // announce is boot-time publishing (restart pending flag for the UI).
-  let ownerAllowlist: string[] = [...(config.teamJoinAllowlist ?? [])]
   let ownerSeatNames = loadSeatNames(config.seatNames ?? {}, reason => logger.warn(reason))
   ctx.tools.guard(exec => exec.name.startsWith('a2a_') && exec.arguments !== null && typeof exec.arguments === 'object' && (Object.hasOwn(exec.arguments, 'seatName') || Object.hasOwn(exec.arguments, 'seatNames')) ? 'seatName is human-owned; use the workbench owner settings, not model tools' : undefined)
   // Truthiness matches the ORIGINAL read site (`if (config.teamScopeInfo)`):
@@ -796,10 +794,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let ownerTeamScopeRouting = (config.teamScope ?? config.teamScopeRouting) === true
   if (config.teamScope === undefined && (config.teamScopeInfo === false || config.teamScopeRouting === false)) logger.warn('a2a: teamScopeInfo / teamScopeRouting are deprecated; set teamScope (one switch for routing and information)')
   let ownerAnnounceRestartPending = false
-  // S2: node-declared team memberships — the roster half of the
-  // team-roster iteration. Joins ride the allowlist-gated tools; the store
-  // is the durable declaration the card publishes and the state face reads.
-  const teamMemberships = new TeamMembershipStore(join(home, 'a2a', 'teams.json'))
+  for (const line of retiredRosterWarnings(config as unknown as Record<string, unknown>, join(home, 'a2a', 'teams.json'))) logger.warn(line)
   // gh#45 CLI 户口: deposited CLI identities (one key, multiple registrations,
   // ≤4h online by owner ruling — expiry auto-deregisters).
   const cliDeposits = new CliDepositStore(join(home, 'a2a', 'cli-deposits.json'))
@@ -1298,9 +1293,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // joined session matches"). Safety without the deletion: wake refuses
       // archived intents (:804), card assembly and the state cold rows filter
       // them, the reconciler skips them, and JOIN_CAP bounds the file.
-      // S2 consistency: an archived node's roster declarations die with it
-      // — a left node keeps no team membership.
-      teamMemberships.dropSession(id)
       // S4 audit face: record the prune-visible event (silent intent
       // deletion is exactly what made this incident hard to evidence).
       recordTeamAudit('archive-prune', `archived node pruned from join surface: ${id8(id)}`, id, true)
@@ -2037,7 +2029,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             at: now,
             rows: all
               .filter(row => row.local !== true)
-              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}), ...(row.teams !== undefined && row.teams.length > 0 ? { teams: [...row.teams] } : {}) })),
+              .map(row => ({ team: row.team, name: row.name, ...(row.memberRef !== undefined ? {memberRef:row.memberRef} : {}), ...(row.origin !== undefined ? { origin: row.origin } : {}), ...(row.via !== undefined ? { via: row.via } : {}), ...(row.workspace !== undefined ? { workspace: row.workspace } : {}), ...(row.legacy === true ? { legacy: true } : {}), ...(row.unreachable === true ? { unreachable: true } : {}) })),
           }
         })
         .catch(() => {})
@@ -2051,7 +2043,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, teamMemberships, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -2093,8 +2085,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
-        get ownerAllowlist() { return ownerAllowlist },
-        set ownerAllowlist(v) { ownerAllowlist = v },
         get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
         set ownerTeamScopeInfo(v) { ownerTeamScopeInfo = v },
         get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
@@ -2124,9 +2114,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // async: wait:false is honored (steer + delivered, no final hold);
         // the signed capability turns async dialing into a deterministic
         // check instead of a timeout race against pre-0.5.2 peers.
-        // roster: the team-roster face (card
-        // teamMemberships, team-scope routing admission) ships — peers read
-        // its absence as a pre-roster legacy node (0.5.43 and older).
+        // roster: kept although roster teams are removed (#282) — it says team-scope routing admission ships, and peers
+        // read its absence as a legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
         capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
@@ -2178,11 +2167,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // card: name/team/session/capabilities/records/signature stay.
           // #312/#324 F1: peers requires a verified caller that we explicitly seed
           // or already link; unrelated self-signed strangers get no topology.
-          // Meanwhile sessionTeams/teamMemberships/lanIp are
-          // omitted — session membership and rosters are collaboration
-          // facts, not discovery facts. Named determination does NOT
-          // require a shared team: demanding roster symmetry before the
-          // roster exchange would self-lock (ruling text). The signature
+          // Meanwhile sessionTeams/lanIp are
+          // omitted — session membership is a collaboration
+          // fact, not a discovery fact. Named determination does NOT
+          // require a shared team (ruling text). The signature
           // covers the same signed core either way; only the unsigned
           // served-fresh fields differ.
           const cardUrl = new URL(req.url ?? '/', 'http://x')
@@ -2230,14 +2218,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
             // dangle silently; re-publish (same handle) un-tombstones.
             ...cliDeposits.directoryRows().map(row => exposureRow(row.team, { name: row.name, description: row.description, offline: row.offline })),
           ]
-          const memberships = teamMemberships.list().flatMap(entry =>
-            entry.teams.map(team => ({ node: `${config.team}/${id8(entry.session)}`, team })))
           const body = JSON.stringify({
             ...currentCard,
             // #324 F1: possession of an arbitrary self-signed identity is not a local relationship.
             ...(showPeers ? { peers: peerStore.list() } : {}),
             ...(named && sessionTeams.length > 0 ? { sessionTeams } : {}),
-            ...(named && memberships.length > 0 ? { teamMemberships: memberships } : {}),
             // gh#41 fleet planning (owner ruling: any peer composes and
             // regulates): the host's own canvas org rides the FULL card as a
             // served-fresh unsigned field — linked peers render each other's
@@ -2600,8 +2585,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   ctx.provide('a2aTickets' as never, {
     hasOpenTicket: (sessionId: string): boolean | undefined => holdsOpenTicket(superagentTeams?.all(), sessionId),
   } as never)
-  if (superagentTeams !== undefined) staffing = createStaffing({ hostId: () => `${config.team}@${ownCanvasFingerprint}`, path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
-    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); teamMemberships.dropSession(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
+  if (superagentTeams !== undefined) staffing = createStaffing({ hostId: () => `${config.team}@${ownCanvasFingerprint}`, path: join(home, 'a2a', 'superagent', 'staffing.json'), teams: superagentTeams, canvasStore, canvasNameReserved,
+    sessionValid: id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, presetOf: sessionPresetOf, memberForWrite: (id, peer) => canvasMemberForWrite(id, peer), cliHomeForAdd, cliDeposited: h => cliDeposits.directoryRows().some(row => row.team === h), a2aHome: home, a2aConfig: config as unknown as Record<string, unknown>, sessionOps: { join: id => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, error: `no live local session ${id}` }; mountSessionNode(agent); joinedSessions.add(id); return { ok: true } }, leave: id => { try { revokeCanvasMember(id, 'leave') } catch { return false } sessionNodes.delete(id); joinedSessions.remove(id); return true }, joined: id => joinedSessions.has(id) }, seatNames: { read: () => ownerSeatNames, write: names => { const out = writeHomeA2a(home, { seatNames: names }, config as unknown as Record<string, unknown>, Config({} as never) as unknown as Record<string, unknown>, { exists: existsSync, read: p => readFileSync(p, 'utf8'), write: (p, s) => writeFileSync(p, s, 'utf8'), mkdir: p => { mkdirSync(p, { recursive: true }) } }); if (!out.ok) return { ok: false, error: out.error }; ownerSeatNames = names; return { ok: true } } },
     sessionTitles: { read: id => { const agent = liveRoots.get(id); if (agent === undefined) return { live: false }; const title = ctx.get('sessionTitle')?.get(agent.session)?.title; return title !== undefined ? { live: true, title } : { live: true } }, rename: (id, title) => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return { ok: false, error: `no live local session ${id} or no session-title service` }; try { return { ok: true, title: titles.rename(agent.session, title).title } } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } } }, reset: async id => { const agent = liveRoots.get(id), titles = ctx.get('sessionTitle'); if (agent === undefined || titles === undefined) return false; try { await titles.refresh(agent.session) } catch { return false } return titles.get(agent.session)?.source.kind !== 'user' }, available: () => ctx.get('sessionTitle') !== undefined },
     teamCanvasRefusal: (canvas, member) => superagentTeams.canvasMemberRefusal(canvas, member, sessionPresetOf), revokeCanvasMember: (id, reason, name) => revokeCanvasMember(id, reason, name),
     logger,
@@ -3760,11 +3745,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   /**
    * W1/W2 shared-team admission core (pure over the host's stores): a
    * same-zone zone/id8 caller passes when it holds a team this host's
-   * records also hold. The caller's basis is its roster declarations UNION
-   * its canvas memberships (W2②: canvas teammates share a team by being in
-   * the team — the roster is not the only link record); the host's basis is
-   * the routable set (bare zone, joined handles, canvas names) union other
-   * sessions' declarations. Used by both the inbound faces and the local
+   * records also hold. The caller's basis is its canvas memberships (W2②:
+   * canvas teammates share a team by being in the team); the host's basis is
+   * the routable set (bare zone, joined handles, canvas names). Used by both the inbound faces and the local
    * dispatch candidate so the two paths can never diverge.
    */
   // gh#114 S1: the admission rules live in src/task-auth.ts as one pure
@@ -3776,7 +3759,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     get teamScopeRouting() { return ownerTeamScopeRouting },
     id8,
     canvasTeamOf,
-    memberships: () => teamMemberships.list(),
     joined: () => joinedSessions.list(),
     canvasNames: () => canvasStore.list(),
     canvasTeamsOf: sessionId => canvasTeamsOfSession(sessionId),
@@ -3914,7 +3896,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const foreignSigner = signerKey !== undefined && signerKey !== ownKey
     const records = { ...admissionRecords,
       callerJoined: () => admissionRecords.joined().filter(id => !foreignSigner || config.team + '/' + id8(id) !== caller),
-      callerMemberships: () => admissionRecords.memberships().filter(row => !foreignSigner || config.team + '/' + id8(row.session) !== caller),
       callerCanvasMembersOf: (name: string) => {
         const effective = new Set(members(name))
         return canvasStore.membersOf(name).flatMap(ref => {
@@ -3954,7 +3935,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       zone: config.team,
       scope: [ownerTeamScopeRouting, config.originClaimWindow === true],
       joined: joinedSessions.list().map(handle),
-      roster: teamMemberships.list().flatMap(entry => entry.teams.map(team => [handle(entry.session), team] as const)),
       // Local members by their handle (design §2.3), remote refs as they are stored.
       canvas: canvasStore.list().map(name => [canvasTeamOf(name), canvasStore.membersOf(name).map(m => (m.includes('/') ? m : handle(m)))] as const),
       cli: cliDeposits.list().map(row => row.handle),
@@ -4062,7 +4042,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       sidebarClaims: (team, message) => sidebarSends.claims(team, message),
       teamMailboxOf: team => teamMailboxOf(team),
       teamAddressRefusal: (team, message) => teamAddressRefusal(team, message),
-      canvasNameReserved: name => canvasNameReserved(name, config.team, ownerAllowlist, teamMemberships),
+      canvasNameReserved,
       sessionNodes,
       joinedSessions,
       idempotencyStore,
@@ -4369,7 +4349,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   // Design v5: the team's pool is its canvas team's; a canvas change is a pool change.
   if (superagentHost !== undefined) ctx.effect(() => canvasStore.onChange(() => { for (const team of superagentTeams!.all()) team.poolChanged() }), 'a2a: superagent team canvas')
   ctx.effect(() => joinedSessions.onChange(() => observeAuthorization('joined')), 'a2a: S6 joined observer')
-  ctx.effect(() => teamMemberships.onChange(() => observeAuthorization('roster')), 'a2a: S6 roster observer')
   observeAuthorization('boot')
 
   /** Security headers omit all unsigned peer display metadata. */
@@ -4635,13 +4614,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
     ctx, config, logger, session, lanIp, get ownCardUrl() { return ownCardUrl }, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)), peerStore, taskLedger,
     inFlightRoutes, recentActivity, joinedSessions, sessionNodes, canvasStore,
-    teamMemberships, exposureStore, idempotencyStore, cardCache,
+    exposureStore, idempotencyStore, cardCache,
     id8, sessionTeamOf,
     nodeMetadataOf, canvasTeamOf, memoizedCardFetch, mapBounded,
     // Hot-applied owner settings: getters keep the tools' call-time read live.
     // Passing these by value snapshots the apply-scope lets and silently
-    // disables owner-settings hot-apply (whoami allowlist / teams scoping).
-    get ownerAllowlist() { return ownerAllowlist },
+    // disables owner-settings hot-apply (teams scoping).
     get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
     get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
     teamAuditRing, reportRing, a2aJoinGateRefusal, observeAuthorization,
@@ -4652,11 +4630,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
   const actTools = createActTools({
     ctx, config, logger, sessionNodes, joinedSessions,
-    teamMemberships, exposureStore, reportRing, recordTeamAudit,
+    exposureStore, reportRing, recordTeamAudit,
     a2aJoinGateRefusal, id8, routeTrunk,
-    // Owner-settings hot-apply REBINDS this let: the getter keeps the tool
-    // module's call-time read live instead of snapshotting at construction.
-    get ownerAllowlist() { return ownerAllowlist },
   })
   actTools.registerExposure()
 
@@ -4921,11 +4896,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     return superagentTeams?.all().some(host => host.a2aAddress === handle && (host.outboundAuthorizes(team) || host.childAuthorizes(team) || host.admittedRoots().includes(team))) === true
   }
   const senderScopeRecords: OutboundScopeRecords = {
-    zone: config.team, id8, teamsOf: id => teamMemberships.teamsOf(id), membersOf: team => teamMemberships.membersOf(team),
+    zone: config.team, id8,
     canvasNames: () => canvasStore.list(), canvasMembers: name => canvasStore.membersOf(name), canvasTeam: canvasTeamOf,
     // A local member sits by its session id: map it to its handle too, as inbound admission does (sameZoneAdmission matches
-    // either shape), so two canvas teammates on this host can route to each other's handle — what a shared roster used to
-    // cover before roster self-join was retired (owner ruling 2026-11-18).
+    // either shape), so two canvas teammates on this host can route to each other's handle.
     memberHandle: ref => splitQualifiedMember(ref)?.handle ?? (ref.includes('/') ? ref : `${config.team}/${id8(ref)}`),
     peerOrgs: function* () { for (const hit of cardCache.values()) if (hit.card?.canvasOrg) yield hit.card.canvasOrg.map(row=>({...row,members:row.members.map(ref=>splitQualifiedMember(ref)&&localHandleResolver()(ref)!==undefined?splitQualifiedMember(ref)!.handle:ref)})) },
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),

@@ -11,8 +11,8 @@ function board(link: 'linked' | 'stranger' | undefined, verified?: boolean) {
   const v = createPlanningView({ onDirty: vi.fn(), onLampClick: vi.fn(), onCanvasAction: async () => true })
   document.body.appendChild(v.root)
   v.reconcile({
-    sessions: [{ id: 'a', label: 'A', team: 't/a', joined: true, live: true, teams: ['t/ops'] }],
-    teams: [],
+    sessions: [{ id: 'a', label: 'A', team: 't/a', joined: true, live: true }],
+    teams: [{ name: 'ops', team: 't/canvas/ops', members: [{ id: 'a' }] }],
     peerCount: 1,
     peers: [{ url: VIA, ...(link !== undefined ? { link } : {}), ...(verified !== undefined ? { verified } : {}) }],
     remoteTeams: [{ team: 'dsh/aaaa1111', name: '采购员', via: VIA }],

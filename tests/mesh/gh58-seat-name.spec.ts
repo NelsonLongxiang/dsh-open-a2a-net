@@ -59,15 +59,14 @@ describe('#58 human-owned seat labels', () => {
     expect((await fetch(n.baseUrl + '/__dsh_a2a/owner-settings').then(r => r.json()) as any).seatNames).toEqual({ [ID]: '开发席' })
   })
 
-  it('seat-name-only owner writes preserve existing allowlist, scope, announce and unrelated patch settings', async () => {
-    const n = await setup({ teamJoinAllowlist: ['dsh/review'], teamScopeInfo: false })
-    await post(n, '/__dsh_a2a/owner-settings', { teamJoinAllowlist: ['dsh/review'], teamScopeInfo: false, announce: false })
+  it('seat-name-only owner writes preserve existing scope, announce and unrelated patch settings', async () => {
+    const n = await setup({ teamScopeInfo: false })
+    await post(n, '/__dsh_a2a/owner-settings', { teamScopeInfo: false, announce: false })
     const before = await fetch(n.baseUrl + '/__dsh_a2a/owner-settings').then(r => r.json()) as any
     await post(n, '/__dsh_a2a/owner-settings', { seatNames: { [ID]: '开发席' } })
     const after = await fetch(n.baseUrl + '/__dsh_a2a/owner-settings').then(r => r.json()) as any
     expect(after).toEqual({ ...before, seatNames: { [ID]: '开发席' } })
     const yaml = readFileSync(join(n.home, 'cordis.patch.yml'), 'utf8')
-    expect(yaml).toContain("teamJoinAllowlist: ['dsh/review']")
     expect(yaml).toContain('teamScope: false')
     expect(yaml).toContain('announce: false')
   })
