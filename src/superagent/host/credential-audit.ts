@@ -152,13 +152,37 @@ function openedByCommand(args: unknown): string[] {
   try { return namedByShell(command) } catch { return [] }
 }
 
+/** A word without the `)` that closes a group opened before it. */
+function withoutGroupEnd(word: string): string {
+  let extra = 0
+  for (const ch of word) if (ch === ')') extra++; else if (ch === '(') extra--
+  let to = word.length
+  while (extra > 0 && word[to - 1] === ')') { to--; extra-- }
+  return word.slice(0, to)
+}
+
+/** The words of a shell command as the shell ends them, in substitutions too: a name that ends at a mark is whole here. */
+function wordsAsRun(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out = depth < 3 ? substitutions(text).flatMap(inner => wordsAsRun(inner, depth + 1)) : []
+  for (const segment of segments(text)) for (const word of words(redirections(segment).command)) out.push(withoutGroupEnd(word))
+  return out
+}
+
+/** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
+function endedByCommand(args: unknown): string[] {
+  const command = field(args, ['command', 'CommandLine'])
+  if (command === undefined || !/[;|&()`<>]/.test(command)) return []
+  try { return wordsAsRun(command) } catch { return [] }
+}
+
 /** The kinds of sensitive place a tool call touches; empty when it touches none. */
 export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
   const opened = openedByCommand(args)
-  if (matchesFile(text) || opened.some(name => matchesFile(name))) kinds.push('credential-file')
+  if (matchesFile(text) || opened.some(name => matchesFile(name)) || endedByCommand(args).some(word => matchesFile(word))) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
@@ -596,10 +620,7 @@ function segments(command: string): string[] {
 }
 
 /** A flag whose value is a file the program reads, whatever the program does with its other arguments. */
-const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from)=(.+)$/
-
-/** `env`'s own options that take the next word with them. */
-const ENV_VALUE_OPTS = new Set(['-u', '--unset', '-C', '--chdir'])
+const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from|files-from|exclude-from|include-from|pathspec-from-file|password-file)=(.+)$/
 
 /** git's options before the subcommand that take the next word with them. */
 const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
@@ -707,7 +728,36 @@ function namedByShell(command: string, depth = 0): string[] {
 }
 
 /** Words that stand before the program a segment runs. */
-const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+const BEFORE_PROGRAM = new Set(['nohup', 'command', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+
+/** A program that runs the program named after its own words: which options take the next word, and how many operands come first. */
+interface Wrapper { readonly values: ReadonlySet<string>; readonly operands: number }
+const wrapper = (values: readonly string[], operands = 0): Wrapper => ({ values: new Set(values), operands })
+const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
+  ['env', wrapper(['-u', '--unset', '-C', '--chdir'])],
+  ['sudo', wrapper(['-u', '--user', '-g', '--group', '-h', '--host', '-p', '--prompt', '-C', '-D', '--chdir', '-r', '-t', '-T', '-U'])],
+  ['timeout', wrapper(['-k', '--kill-after', '-s', '--signal'], 1)],
+  ['time', wrapper(['-o', '--output', '-f', '--format'])],
+  ['nice', wrapper(['-n', '--adjustment'])],
+  ['ionice', wrapper(['-c', '--class', '-n', '--classdata'])],
+  ['stdbuf', wrapper(['-i', '-o', '-e'])],
+  ['setsid', wrapper([])],
+  ['exec', wrapper(['-a'])],
+])
+
+/** Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. */
+function wrappedAt(list: readonly string[], from: number, own: Wrapper): number {
+  let at = from + 1, operands = own.operands
+  while (at < list.length) {
+    const item = list[at]!
+    if (item === '--') return at + 1 + operands
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) at++
+    else if (item.startsWith('-')) at += own.values.has(item) ? 2 : 1
+    else if (operands > 0) { operands--; at++ }
+    else return at
+  }
+  return list.length
+}
 
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
 function fromProgram(list: readonly string[]): string[] {
@@ -715,12 +765,9 @@ function fromProgram(list: readonly string[]): string[] {
   while (at < list.length) {
     const head = list[at]!.replace(/^[({]+/, '')
     if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
-    // `env [options] [NAME=value]… program`: the program is what runs. With no program, env only prints.
-    if (head === 'env' || head.endsWith('/env')) {
-      at++
-      while (at < list.length && (list[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[at]!))) at += ENV_VALUE_OPTS.has(list[at]!) ? 2 : 1
-      continue
-    }
+    // `env … program`, `timeout 5 program` and the like: the program is what runs. With none, the wrapper reads nothing.
+    const own = WRAPPERS.get(head.slice(head.lastIndexOf('/') + 1))
+    if (own !== undefined) { at = wrappedAt(list, at, own); continue }
     return [head, ...list.slice(at + 1)]
   }
   return []
@@ -833,7 +880,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
   let exportedYglHome: string | undefined
   for (const segment of segments(text)) {
     const { command: bare, targets } = redirections(segment)
-    const all = words(bare)
+    const all = words(bare).map(withoutGroupEnd)
     const w = fromProgram(all)
     // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
     let segYglHome: string | undefined
