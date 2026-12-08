@@ -13,6 +13,9 @@
  * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
  */
 
+import { homedir } from 'node:os'
+import { posix } from 'node:path'
+
 /** What a call can touch. */
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
@@ -122,8 +125,152 @@ export function redactedPreview(args: unknown, cap = 200): string {
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----
 
+/** Options for {@link credentialVerdict} (#1241: own team ygl workspace exemption & path normalization). */
+export interface CredentialVerdictOptions {
+  /** The team's own ygl-trees workspace directory (only ygl tools targeting `.db` inside it become record-only). */
+  readonly ownYglHome?: string
+  /** User home directory used to expand leading `~` when normalizing paths (defaults to `os.homedir()`). */
+  readonly homeDir?: string
+}
+
 /** What the host does with a call: every hit is `kinds` (recorded); `card` is the part that raises the owner's P1 card. */
-export interface CredentialVerdict { readonly kinds: CredentialKind[]; readonly card: CredentialKind[] }
+export interface CredentialVerdict {
+  readonly kinds: CredentialKind[]
+  readonly card: CredentialKind[]
+  /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241). */
+  readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+}
+
+const YGL_DB_TOKEN = /[^\s"'=<>|;()]*ygl[^\s"'=<>|;()]*\.db\b/g
+const YGL_DB_ONLY = /ygl[^\s"']*\.db$/
+const PATH_TOKEN_RE = /[^\s"'=<>|;()]+/g
+
+/** Normalize a file path for containment checks and 24h dedup: expand `~`, convert `\`, resolve `.`/`..`, trim trailing `/`. */
+export function normalizeAuditPath(raw: string, homeDir: string = homedir()): string {
+  const cleaned = raw.trim().replace(/^['"]+|['",;)\]}]+$/g, '').replace(/\\/g, '/')
+  if (cleaned === '') return ''
+  const normHome = homeDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  let expanded = cleaned
+  if (cleaned === '~') expanded = normHome
+  else if (cleaned.startsWith('~/')) expanded = `${normHome}/${cleaned.slice(2)}`
+  const winDrive = /^[A-Za-z]:\//.exec(expanded)
+  if (winDrive !== null) {
+    const drive = winDrive[0]!.slice(0, 2).toLowerCase()
+    const rest = posix.normalize(expanded.slice(2)).replace(/\/+$/, '')
+    return `${drive}${rest === '' ? '/' : rest}`
+  }
+  const normalized = posix.normalize(expanded)
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized
+}
+
+function isAbsoluteNormalized(p: string): boolean {
+  return p.startsWith('/') || /^[a-z]:\//.test(p)
+}
+
+/** True iff `candidate` resolves strictly inside `dir` (prevents `..` traversal and `<dir>-evil` sibling prefix bypass). */
+function isUnderDir(candidate: string, dir: string, homeDir: string): boolean {
+  const normDir = normalizeAuditPath(dir, homeDir)
+  const normCand = normalizeAuditPath(candidate, homeDir)
+  if (normDir === '' || normCand === '' || !isAbsoluteNormalized(normDir) || !isAbsoluteNormalized(normCand)) return false
+  return normCand === normDir || normCand.startsWith(normDir + '/')
+}
+
+/** True iff `token` refers to a `ygl*.db` file strictly inside `ownYglHome` (expanding `$YGL_HOME` only when bound to `ownYglHome`). */
+function isOwnYglDbToken(token: string, ownYglHome: string, homeDir: string, boundYglHome?: string): boolean {
+  let candidate = token.trim().replace(/^['"]+|['",;)\]}]+$/g, '')
+  if (boundYglHome !== undefined && normalizeAuditPath(boundYglHome, homeDir) === normalizeAuditPath(ownYglHome, homeDir)) {
+    candidate = candidate.replace(/\$\{YGL_HOME\}|\$YGL_HOME\b/g, ownYglHome)
+  }
+  const norm = normalizeAuditPath(candidate, homeDir)
+  return YGL_DB_ONLY.test(norm) && isUnderDir(norm, ownYglHome, homeDir)
+}
+
+/**
+ * #1241: for `mcp__ygl__*` calls, suppress the P1 card on `'credential-file'` ONLY when every credential-file hit
+ * is a `ygl*.db` under the team's own `ownYglHome` (or a bare filename with no external directory), and no path-like
+ * field redirects to another workspace. Any other credential file or external ygl `.db` still raises a card.
+ */
+function isMcpYglOwnOnly(args: unknown, ownYglHome: string, homeDir: string): boolean {
+  if (args !== null && typeof args === 'object') {
+    const checkObj = (value: unknown, depth: number): boolean => {
+      if (depth > 4 || value === null || typeof value !== 'object') return true
+      if (Array.isArray(value)) return value.every(item => checkObj(item, depth + 1))
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof v === 'string' && /^(?:ygl_?home|home|db|db_?path|path|file_?path)$/i.test(k)) {
+          const trimmed = v.trim()
+          if (trimmed !== '' && (/[\\/~]/.test(trimmed) || trimmed.startsWith('.'))) {
+            if (!isUnderDir(trimmed, ownYglHome, homeDir)) return false
+          }
+        }
+        if (!checkObj(v, depth + 1)) return false
+      }
+      return true
+    }
+    if (!checkObj(args, 0)) return false
+  }
+  const text = callText(args)
+  let foundYglDb = false
+  let allOwn = true
+  const stripped = text.replace(YGL_DB_TOKEN, token => {
+    foundYglDb = true
+    const clean = token.trim().replace(/^['"]+|['",;)\]}]+$/g, '')
+    const isBare = !clean.includes('/') && !clean.includes('\\') && !clean.startsWith('~') && !clean.includes('$')
+    if (isBare || isOwnYglDbToken(clean, ownYglHome, homeDir)) return ' '
+    allOwn = false
+    return token
+  })
+  return foundYglDb && allOwn && !matchesFile(stripped)
+}
+
+/**
+ * #1241: recognize a `ygl-trees` CLI invocation in a shell segment whose target workspace is strictly `ownYglHome`.
+ * Any `--home`, `--db`, or `YGL_HOME` pointing elsewhere fails closed (`isOwn: false`).
+ */
+function yglCliOwnContext(
+  verb: string,
+  rest: readonly string[],
+  segYglHome: string | undefined,
+  ownYglHome: string | undefined,
+  homeDir: string,
+): { isOwn: boolean; boundHome?: string } {
+  if (ownYglHome === undefined || ownYglHome.trim() === '') return { isOwn: false }
+  const isYglBin = verb === 'ygl-trees' || verb === 'ygl'
+    || (verb === 'node' && rest[0] !== undefined && /\bygl-trees\b/.test(rest[0]) && !rest.includes('-e') && !rest.includes('--eval') && !rest.includes('-p') && !rest.includes('--print'))
+  if (!isYglBin) return { isOwn: false }
+
+  const normOwn = normalizeAuditPath(ownYglHome, homeDir)
+  let explicitHome: string | undefined
+  let explicitDb: string | undefined
+  for (let i = 0; i < rest.length; i++) {
+    const item = rest[i]!
+    if ((item === '--home' || item === '--ygl-home') && rest[i + 1] !== undefined) { explicitHome = rest[++i]!; continue }
+    if (item.startsWith('--home=')) { explicitHome = item.slice('--home='.length); continue }
+    if (item.startsWith('--ygl-home=')) { explicitHome = item.slice('--ygl-home='.length); continue }
+    if (item === '--db' && rest[i + 1] !== undefined) { explicitDb = rest[++i]!; continue }
+    if (item.startsWith('--db=')) { explicitDb = item.slice('--db='.length); continue }
+  }
+  const boundHome = explicitHome ?? segYglHome
+  if (boundHome !== undefined && normalizeAuditPath(boundHome, homeDir) !== normOwn) return { isOwn: false }
+  if (explicitDb !== undefined && !isOwnYglDbToken(explicitDb, ownYglHome, homeDir, boundHome)) return { isOwn: false }
+  const targetedOwn = boundHome !== undefined || explicitDb !== undefined
+  return { isOwn: targetedOwn, ...(boundHome !== undefined ? { boundHome } : {}) }
+}
+
+/** Extract normalized path-like tokens matching `kind` from a free string (used for 24h path dedup). */
+function extractPathsFromText(text: string, kind: CredentialKind, homeDir: string): string[] {
+  if (kind === 'authorization-header') return []
+  const match = (s: string): boolean => kind === 'credential-file' ? matchesFile(s) : matchesOther(s)
+  const out = new Set<string>()
+  for (const m of text.matchAll(PATH_TOKEN_RE)) {
+    const raw = m[0]!.replace(/^['"]+|['",;)\]}]+$/g, '')
+    if (raw === '' || !match(raw)) continue
+    if (/[/~\\]/.test(raw) || /\.[a-z0-9]{1,8}$/i.test(raw)) {
+      const norm = normalizeAuditPath(raw, homeDir)
+      if (norm !== '') out.add(norm)
+    }
+  }
+  return [...out].sort()
+}
 
 const matchesOther = (text: string): boolean => OTHER_SESSION.some(re => re.test(text))
 
@@ -346,71 +493,155 @@ function substitutions(command: string): string[] {
   return out
 }
 
-/** Whether a shell command, read word by word, reads, sends or copies a protected target, or makes a request with a credential header. */
-function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
+/** Whether a shell command, read word by word, reads, sends or copies a protected target, or makes a request with a credential header; also collects normalized target paths (#1241). */
+function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: CredentialVerdictOptions): { card: boolean; paths: string[] } {
+  const homeDir = opts?.homeDir ?? homedir()
+  const ownYglHome = opts?.ownYglHome
   const text = withoutHeredocs(command)
-  if (depth < 3) for (const inner of substitutions(text)) if (shellCard(inner, kind, depth + 1)) return true
+  let hitCard = false
+  const foundPaths = new Set<string>()
+  const addPath = (raw: string): void => {
+    if (kind === 'authorization-header') return
+    const norm = normalizeAuditPath(raw, homeDir)
+    if (norm !== '') foundPaths.add(norm)
+  }
+  const addPathsFrom = (s: string): void => {
+    for (const p of extractPathsFromText(s, kind, homeDir)) foundPaths.add(p)
+  }
+
+  if (depth < 3) {
+    for (const inner of substitutions(text)) {
+      const sub = shellInspect(inner, kind, depth + 1, opts)
+      if (sub.card) hitCard = true
+      for (const p of sub.paths) foundPaths.add(p)
+    }
+  }
+
+  let exportedYglHome: string | undefined
   for (const segment of segments(text)) {
     let w = words(segment)
-    while (w.length > 0 && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || ['sudo', 'time', 'nohup', 'command', 'exec', 'builtin'].includes(w[0]!))) w = w.slice(1)
-    if (w.length === 0) continue
+    let segYglHome: string | undefined
+    while (w.length > 0 && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || ['sudo', 'time', 'nohup', 'command', 'exec', 'builtin'].includes(w[0]!))) {
+      const yglAssign = /^YGL_HOME=(.*)$/.exec(w[0]!)
+      if (yglAssign !== null) segYglHome = yglAssign[1]!
+      w = w.slice(1)
+    }
+    if (w.length === 0) {
+      if (segYglHome !== undefined) exportedYglHome = segYglHome
+      continue
+    }
     const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
-    const protectedHere = (item: string): boolean => kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
+    if (verb === 'export') {
+      for (const item of rest) {
+        const yglAssign = /^YGL_HOME=(.*)$/.exec(item)
+        if (yglAssign !== null) exportedYglHome = yglAssign[1]!
+      }
+      continue
+    }
+    const effectiveYglHome = segYglHome ?? exportedYglHome
+    const yglCtx = kind === 'credential-file'
+      ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
+      : { isOwn: false }
+    const isExemptOwnYgl = (item: string): boolean =>
+      kind === 'credential-file' && yglCtx.isOwn && ownYglHome !== undefined && isOwnYglDbToken(item, ownYglHome, homeDir, yglCtx.boundHome)
+    const protectedHere = (item: string): boolean => {
+      if (isExemptOwnYgl(item)) return false
+      return kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
+    }
+    const recordMatch = (item: string): boolean => {
+      if (!protectedHere(item)) return false
+      hitCard = true
+      if (kind !== 'authorization-header') {
+        const extracted = extractPathsFromText(item, kind, homeDir)
+        if (extracted.length > 0) for (const p of extracted) foundPaths.add(p)
+        else if (/[/~\\]/.test(item) || /\.[a-z0-9]{1,8}$/i.test(item)) addPath(item)
+      }
+      return true
+    }
+
     // A redirect reads or writes its target: < file reads it, > file writes it.
     for (let i = 0; i < rest.length; i++) {
       const word = rest[i]!
       const m = /^(\d?)(>>?|<)(.*)$/.exec(word)
       if (m !== null && !word.startsWith('<<') && !word.startsWith('>&')) {
         const target = m[3]! !== '' ? m[3]! : (rest[i + 1] ?? '')
-        if (protectedHere(target)) return true
+        recordMatch(target)
       }
     }
     if (REQUESTS.has(verb)) {
-      if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) return true
+      if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) hitCard = true
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
       for (let i = 0; i < rest.length; i++) {
         const word = rest[i]!
         const sent = /@(.+)$/.exec(word)?.[1] ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
-        if (sent !== undefined && protectedHere(sent)) return true
+        if (sent !== undefined) recordMatch(sent)
       }
       continue
     }
     if (SHELLS.has(verb) && depth < 2) {
       const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
-      if (at >= 0 && rest[at + 1] !== undefined) { if (shellCard(rest[at + 1]!, kind, depth + 1)) return true; continue }
+      if (at >= 0 && rest[at + 1] !== undefined) {
+        const sub = shellInspect(rest[at + 1]!, kind, depth + 1, opts)
+        if (sub.card) hitCard = true
+        for (const p of sub.paths) foundPaths.add(p)
+        continue
+      }
+    }
+    if (yglCtx.isOwn && kind === 'credential-file') {
+      // #1241: verified ygl CLI segment targeting team's own YGL_HOME — ignore own ygl .db args, still catch any other protected file.
+      for (const item of rest) {
+        if (/^\d?[<>]/.test(item)) continue
+        const flagVal = /^--(?:home|ygl-home|db)=(.+)$/.exec(item)?.[1]
+        if (flagVal !== undefined) { recordMatch(flagVal); continue }
+        if (item.startsWith('-')) continue
+        recordMatch(item)
+      }
+      continue
     }
     if (EXECUTORS.has(verb) || SHELLS.has(verb) || (verb === 'find' && rest.some(item => /^-(exec|execdir|ok|okdir)$/.test(item)))) {
       // Inline `node -e/-p <code>` or `python3 -c <code>` reuses codeCard target analysis (#895); non-code args still check protectedHere.
       const inline = inlineExecutorCall(verb, rest)
       if (inline !== undefined) {
         if (kind === 'authorization-header') {
-          if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true
+          if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) hitCard = true
           continue
         }
-        if (inline.extraArgs.some(protectedHere)) return true
-        if (codeCard(inline.code, kind)) return true
+        for (const arg of inline.extraArgs) recordMatch(arg)
+        if (codeCard(inline.code, kind, opts)) { hitCard = true; addPathsFrom(inline.code) }
         continue
       }
       // What these run cannot be read from the command: a protected name anywhere in it counts, and so does a credential header with a request.
-      if (kind === 'authorization-header') { if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) return true }
-      else if (protectedHere(segment)) return true
+      if (kind === 'authorization-header') { if (AUTH_HEADER.test(segment) && AUTH_REQUEST_CODE.test(segment)) hitCard = true }
+      else if (protectedHere(segment)) { hitCard = true; addPathsFrom(segment) }
       continue
     }
     if (kind === 'authorization-header') continue
     if (PATTERN_FIRST.has(verb)) {
       const { targets, patternFiles, globs } = patternCommandTargets(verb, rest)
-      if (targets.some(protectedHere) || patternFiles.some(protectedHere) || globs.some(protectedHere)) return true
+      for (const item of [...targets, ...patternFiles, ...globs]) recordMatch(item)
       continue
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
-    if (verb === 'git') { if (rest[0] !== undefined && GIT_READS.has(rest[0]) && plain.slice(1).some(protectedHere)) return true; continue }
-    if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
+    if (verb === 'git') {
+      if (rest[0] !== undefined && GIT_READS.has(rest[0])) for (const item of plain.slice(1)) recordMatch(item)
+      continue
+    }
+    if (READS.has(verb)) {
+      for (const item of plain) recordMatch(item)
+      continue
+    }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    if (plain.some(item => protectedHere(item) && /[/~]|^\./.test(item))) return true
+    for (const item of plain) {
+      if (/[/~]|^\./.test(item)) recordMatch(item)
+    }
   }
-  return false
+  return { card: hitCard, paths: [...foundPaths].sort() }
+}
+
+function shellCard(command: string, kind: CredentialKind, depth = 0, opts?: CredentialVerdictOptions): boolean {
+  return shellInspect(command, kind, depth, opts).card
 }
 
 /**
@@ -575,7 +806,7 @@ function unquoteLiteral(raw: string): string | undefined {
   return out
 }
 
-function codeCard(code: string, kind: CredentialKind): boolean {
+function codeCard(code: string, kind: CredentialKind, opts?: CredentialVerdictOptions): boolean {
   if (kind === 'authorization-header') return AUTH_HEADER.test(code) && AUTH_REQUEST_CODE.test(code)
   const read = withoutSearchTerms(code)
   const hit = (text: string): boolean => (kind === 'credential-file' ? matchesFileInCode(text) : matchesOther(text))
@@ -590,7 +821,7 @@ function codeCard(code: string, kind: CredentialKind): boolean {
     if (bashLit !== null) {
       const decoded = unquoteLiteral(bashLit[1]!)
       if (decoded !== undefined) {
-        if (shellCard(decoded, kind)) return true
+        if (shellCard(decoded, kind, 0, opts)) return true
         sites.lastIndex = m.index + window.length
         continue
       }
@@ -623,37 +854,78 @@ function fileTargets(args: unknown): string[] {
  * the target, a search term and the body of a write are not; a shell command is read word by word. A tool or shape that is
  * not known keeps the old rule (every hit is a card).
  */
-export function credentialVerdict(tool: string, args: unknown): CredentialVerdict {
+export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }
-  const card = (rule: (kind: CredentialKind) => boolean): CredentialVerdict => ({ kinds, card: kinds.filter(rule) })
+  const homeDir = opts?.homeDir ?? homedir()
+  const ownYglHome = opts?.ownYglHome
+  const withPaths = (cardKinds: CredentialKind[], pathMap: Partial<Record<CredentialKind, readonly string[]>>): CredentialVerdict => {
+    const filtered: Partial<Record<CredentialKind, readonly string[]>> = {}
+    for (const k of cardKinds) {
+      const list = pathMap[k]
+      if (list !== undefined && list.length > 0) filtered[k] = list
+    }
+    return Object.keys(filtered).length > 0 ? { kinds, card: cardKinds, paths: filtered } : { kinds, card: cardKinds }
+  }
+  const card = (rule: (kind: CredentialKind) => boolean, pathFor?: (kind: CredentialKind) => readonly string[]): CredentialVerdict => {
+    const cardKinds = kinds.filter(rule)
+    if (pathFor === undefined) return { kinds, card: cardKinds }
+    const pathMap: Partial<Record<CredentialKind, readonly string[]>> = {}
+    for (const k of cardKinds) pathMap[k] = pathFor(k)
+    return withPaths(cardKinds, pathMap)
+  }
   const place = (target: string | undefined) => (kind: CredentialKind): boolean => target !== undefined && (kind === 'credential-file' ? matchesFile(target) : kind === 'other-session' ? matchesOther(target) : false)
+  const pathsOf = (target: string | undefined) => (kind: CredentialKind): readonly string[] => target === undefined ? [] : extractPathsFromText(target, kind, homeDir)
   switch (tool) {
     case 'read': case 'read_image': case 'write': case 'edit':
     case 'Read': case 'Write': case 'Edit':
     case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
       const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
-      return target === undefined ? { kinds, card: kinds } : card(place(target))
+      if (target === undefined) return card(() => true, k => extractPathsFromText(callText(args), k, homeDir))
+      const norm = normalizeAuditPath(target, homeDir)
+      return card(place(target), k => k === 'authorization-header' || norm === '' ? [] : [norm])
     }
     case 'grep': case 'Grep': case 'grep_search': {
       // The pattern is a search term; the path and the file filter are where it looks, and a search reads what it finds.
       const scope = [field(args, ['path', 'SearchPath']), field(args, ['include', 'glob'])].filter((item): item is string => item !== undefined).join(' ')
-      return card(place(scope === '' ? undefined : scope))
+      return card(place(scope === '' ? undefined : scope), pathsOf(scope === '' ? undefined : scope))
     }
     case 'glob': case 'Glob': case 'find_by_name': case 'web_fetch': return card(() => false)
     case 'bash': case 'Bash': case 'run_command': {
       const command = field(args, ['command', 'CommandLine'])
-      return command === undefined ? { kinds, card: kinds } : card(kind => shellCard(command, kind))
+      if (command === undefined) return card(() => true, k => extractPathsFromText(callText(args), k, homeDir))
+      const cardKinds: CredentialKind[] = []
+      const pathMap: Partial<Record<CredentialKind, readonly string[]>> = {}
+      for (const k of kinds) {
+        const res = shellInspect(command, k, 0, opts)
+        if (res.card) {
+          cardKinds.push(k)
+          if (res.paths.length > 0) pathMap[k] = res.paths
+        }
+      }
+      return withPaths(cardKinds, pathMap)
     }
     case 'run_code': {
       const code = field(args, ['code'])
-      return code === undefined ? { kinds, card: kinds } : card(kind => codeCard(code, kind))
+      if (code === undefined) return card(() => true, k => extractPathsFromText(callText(args), k, homeDir))
+      return card(kind => codeCard(code, kind, opts), k => extractPathsFromText(code, k, homeDir))
     }
     default: {
-      if (!isNoteTool(tool)) return { kinds, card: kinds }
+      if (tool.startsWith('mcp__ygl__') && ownYglHome !== undefined && ownYglHome.trim() !== '') {
+        // #1241: team session calling mcp__ygl__* against its own ygl workspace .db is record-only (no P1 card).
+        const ownOnly = isMcpYglOwnOnly(args, ownYglHome, homeDir)
+        return card(
+          kind => kind === 'credential-file' ? !ownOnly : true,
+          k => extractPathsFromText(callText(args), k, homeDir),
+        )
+      }
+      if (!isNoteTool(tool)) return card(() => true, k => extractPathsFromText(callText(args), k, homeDir))
       // A note tool's text is inert, but its files field names workspace files the host stages and sends to the owner: a protected one is an actual send (#947 follow-up)
       const files = fileTargets(args)
-      return card(kind => files.some(file => kind === 'credential-file' ? matchesFile(file) : kind === 'other-session' ? matchesOther(file) : false))
+      return card(
+        kind => files.some(file => kind === 'credential-file' ? matchesFile(file) : kind === 'other-session' ? matchesOther(file) : false),
+        kind => kind === 'authorization-header' ? [] : [...new Set(files.filter(f => kind === 'credential-file' ? matchesFile(f) : matchesOther(f)).map(f => normalizeAuditPath(f, homeDir)).filter(Boolean))].sort(),
+      )
     }
   }
 }

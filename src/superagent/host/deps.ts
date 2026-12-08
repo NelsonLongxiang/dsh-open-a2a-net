@@ -78,6 +78,8 @@ export interface SuperagentHostDeps {
   readonly sessionTools?: (sessionId: string) => readonly string[] | undefined
   /** Make the team's ygl-trees project in the team workspace (design Y1c); idempotent. */
   readonly ensureYglProject?: (name: string) => void
+  /** The team's own ygl-trees workspace directory (default `teamYglHome()`, #1241). */
+  readonly yglHome?: string
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
   readonly yglCapabilities?: () => import('./ygl-home.ts').YglCapabilities
   /**
