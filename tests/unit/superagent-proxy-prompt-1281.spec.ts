@@ -26,6 +26,7 @@ describe('#1281 whether a summary speaks of its ticket', () => {
 })
 
 async function makeTeam(home = mkdtempSync(join(tmpdir(), 'sa-1281-')), fresh = true) {
+  const { runOf } = await import('../../src/superagent/host/executor.ts')
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const workspace = mkdtempSync(join(tmpdir(), 'sa-1281-ws-'))
@@ -43,7 +44,11 @@ async function makeTeam(home = mkdtempSync(join(tmpdir(), 'sa-1281-')), fresh = 
     await vi.waitFor(() => { expect(h.executor.bindingOf('session-m')?.ticketId).toBe(id); expect(h.executor.bindingOf('session-m')?.card).toBeUndefined() })
     return id
   }
-  return { h, home, accept }
+  const park = (id: string): void => {
+    h.executor.memberRead('session-m')
+    expect(h.report('session-m', { state: 'waiting', summary: 'later' }, id, undefined, runOf(h.executor.bindingOf('session-m')!))).toMatchObject({ ok: true })
+  }
+  return { h, home, accept, park }
 }
 
 describe('#1281 what the host remembers of a prompt', () => {
@@ -61,9 +66,26 @@ describe('#1281 what the host remembers of a prompt', () => {
     m.h.notedProxyPrompt('session-m', '别的事')
     expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toMatchObject({ ok: false, code: 'confirm-ticket' })
     expect(m.h.readyNeedsConfirm('session-m', id, '决策卡会重发了')).toBeUndefined()
-    // Kept with the binding, on disk. A restart starts a new Assignment, which the mark does not follow.
+    // Kept with the binding, on disk.
     const kept = JSON.parse(readFileSync(join(m.home, 'superagent', 'executor.json'), 'utf8')) as { bindings: Array<{ ticketId: string; proxied?: boolean }> }
     expect(kept.bindings.find(binding => binding.ticketId === id)?.proxied).toBe(true)
     await m.h.stop()
+  })
+
+  it.each([['parked', true], ['running', false]] as const)('a restart keeps the mark with the Assignment it keeps: a %s ticket asks afterwards: %s', async (state, asks) => {
+    const m = await makeTeam()
+    const id = await m.accept('决策卡拒收后重发')
+    if (state === 'parked') m.park(id)
+    else m.h.executor.memberRead('session-m')
+    m.h.notedProxyPrompt('session-m', '别的事')
+    if (state === 'parked') m.h.executor.memberIdle('session-m', { quiet: true, text: '' })
+    const before = m.h.store.tickets.get(id)!.assignments.at(-1)!.id
+    await m.h.stop()
+
+    const n = await makeTeam(m.home, false)
+    await vi.waitFor(() => { expect(n.h.executor.list().some(b => b.ticketId === id)).toBe(true) })
+    expect(n.h.store.tickets.get(id)!.assignments.at(-1)!.id === before).toBe(asks)
+    expect(n.h.readyNeedsConfirm('session-m', id, '帮助行补好了') !== undefined).toBe(asks)
+    await n.h.stop()
   })
 })
