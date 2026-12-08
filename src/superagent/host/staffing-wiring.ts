@@ -45,6 +45,8 @@ export interface StaffingWiring {
   readonly logger: { info(format: string, ...args: unknown[]): void; warn(format: string, ...args: unknown[]): void }
   /** #903 P1: passed straight to the executor; called once a blueprint is withdrawn and that is saved. */
   readonly onWithdrawn?: (id: string, reason?: string) => void
+  /** #903 (3): passed straight to the executor; called once a change is refused or has run. */
+  readonly onEnded?: (id: string, state: string) => void
   /** #903 B7: delegate request thread + pass-review attribution for ruleset history lines. */
   readonly blueprintAttribution?: (entry: StaffingEntry) => BlueprintHistoryAttribution | undefined
 }
@@ -59,11 +61,13 @@ export function createStaffing(w: StaffingWiring): StaffingExecutor {
     memberOfSeat: seatId => team.named.memberOfSeat(seatId),
     ticketOf: session => team.executor.ticketsOf(session)[0],
     proposeStaffingCard: (changeId, question, reason, level) => team.proposeStaffingCard(changeId, question, reason, level),
+    withdrawStaffingCard: cardId => { team.withdrawStaffingCard(cardId) },
     ruleRevision: scope => team.ruleChanges.revision(scope as never),
     recordRuleChange: (scope, change) => { team.ruleChanges.applied(scope as never, { at: new Date().toISOString(), by: change.by, reason: change.reason }) },
   })
   return new StaffingExecutor({
     onWithdrawn: w.onWithdrawn,
+    onEnded: w.onEnded,
     blueprintAttribution: w.blueprintAttribution,
     path: w.path,
     now: () => new Date().toISOString(),
