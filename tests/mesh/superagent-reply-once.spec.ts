@@ -3,6 +3,7 @@
  * #1252 end to end on the real plugin wiring: a member whose queue is not being taken gets one copy of a superagent reply,
  * however often the host passes over its outbox.
  */
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,6 +25,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
+import { deliveryFingerprint } from '../../src/task-delivery.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { MockGuiConnection, mockGuiLogin, tmpHome } from './harness.ts'
 
@@ -103,6 +105,9 @@ describe('#1252: one copy of a reply in a busy member\'s queue', () => {
 
       const replies = () => M.queued.filter(row => row.text.startsWith('[superagent reply]'))
       await vi.waitFor(() => { expect(replies()).toHaveLength(1) }, { timeout: 8_000 })
+      // The plugin wiring passes the once-only flag down, so the queued message carries the id derived from its content.
+      const once = 'once:' + deliveryFingerprint(M_ID, replies()[0]!.text, 'dsh', undefined)
+      expect(replies()[0]!.id).toBe('a2a-followup-' + createHash('sha256').update(once).digest('hex'))
       // A session load flushes its waiting replies at once, the same work a later pass does.
       for (let i = 0; i < 5; i++) ctx.emit('agent/created', { agent: M })
       await new Promise(resolve => setTimeout(resolve, 200))
