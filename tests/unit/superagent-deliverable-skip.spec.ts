@@ -274,6 +274,36 @@ describe('deliverable skip ("不评") disposition (#1244 / dsh-prompt-templates#
     }
   })
 
+  it('reads a score a rolled-back host wrote over a skipped row: the later score stands (#1244)', () => {
+    const f = makeFixture()
+    const id = 'eeee1111ffff2222aaaa3333bbbb4444'
+    f.addRow(id)
+    const p = f.mint({ team: 'primary', id, disposition: 'skip', reason: '过程单', feedback: '' })
+    expect(f.book.skip(p, 'primary', id, '过程单', '').ok).toBe(true)
+    const raw = JSON.parse(readFileSync(f.ledgerPath, 'utf8'))
+    const skippedAt = raw.rows[0].skippedAt as string
+    // The prior release's score() spreads the row it read and adds only its own fields.
+    for (const scoredAt of [skippedAt, '2026-12-09T00:00:00.000Z']) {
+      const clone = structuredClone(raw)
+      Object.assign(clone.rows[0], { ownerScore: 4, ownerReason: '看过了', feedback: '', scoredAt, scoredBy: 'browser-owner' })
+      writeFileSync(f.ledgerPath, JSON.stringify(clone))
+      const loaded = new DeliverableBook(f.ledgerPath, () => '2026-12-10T00:00:00.000Z', 'primary')
+      expect(loaded.ready).toBe(true)
+      const row = loaded.list()[0]!
+      expect(row).toMatchObject({ ownerScore: 4, ownerReason: '看过了', scoredAt, scoredBy: 'browser-owner' })
+      expect(row).not.toHaveProperty('disposition')
+      expect(row).not.toHaveProperty('skippedAt')
+      expect(row).not.toHaveProperty('skippedBy')
+      // The next write keeps only the settled shape.
+      const again = f.mint({ team: 'primary', id, score: 5, reason: '改判', feedback: '' })
+      expect(loaded.score(again, 'primary', id, 5, '改判', '').ok).toBe(true)
+      const saved = JSON.parse(readFileSync(f.ledgerPath, 'utf8')).rows[0]
+      expect(saved).not.toHaveProperty('disposition')
+      expect(saved).not.toHaveProperty('skippedAt')
+      expect(new DeliverableBook(f.ledgerPath).ready).toBe(true)
+    }
+  })
+
   it('excludes skipped rows from recentScoreNotes without consuming any of the 3 feedback slots', () => {
     const f = makeFixture()
     // 3 real scored rows + 2 newer skipped rows for the same member
