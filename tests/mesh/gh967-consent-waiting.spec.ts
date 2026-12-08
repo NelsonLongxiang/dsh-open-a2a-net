@@ -1,6 +1,6 @@
 /** #967: on a real host, a pending confirmation is readable on the state face and in `a2a-net status`, with no browser. */
 import { execFile } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { describe, expect, it } from 'vitest'
@@ -39,6 +39,14 @@ describe('#967: confirmations waiting for the owner, read without a browser', ()
     expect(out.status).toContain("consent     1 waiting for the owner's click, oldest 2h 0m")
     expect(out.status).toContain('waiting   blueprint bp-waiting  session session-builder')
     expect(out.status).toMatch(/click {5}http.*待你确认执行/)
+  }, 30_000)
+
+  it('reading changes nothing: the saved records are byte for byte what they were, decided ones included', async () => {
+    const saved = JSON.stringify({ v: 1, records: [row('bp-waiting', 'pending'), row('bp-done', 'executed'), row('bp-agreed', 'approved')] })
+    const home = seeded(saved)
+    const out = await read({ home })
+    expect(out.state.ownerConsentWaiting.count).toBe(1)
+    expect(readFileSync(join(home, 'a2a', 'superagent', 'consent.json'), 'utf8')).toBe(saved)
   }, 30_000)
 
   it('says the list may be short when the saved records cannot be read', async () => {
