@@ -63,7 +63,7 @@ import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
-import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
+import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, transportOnly, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
 import { ReconciliationReminders, type ReminderAgent } from './reconciliation-reminders.ts'
 import { ReconciliationInbox } from './reconciliation-inbox.ts'
@@ -2616,6 +2616,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
     cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
+    transportOnlyOf: agent => transportOnly(ctx.tools, agent),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     logger,
   })

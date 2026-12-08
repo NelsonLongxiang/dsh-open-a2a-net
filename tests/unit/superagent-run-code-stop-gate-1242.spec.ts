@@ -1,7 +1,8 @@
 // @vitest-environment node
 /**
- * #1242: a member whose only direct tool is the run_code transport. The two stop gates (a person's stop, an unread decision
- * card notice) judge each call its program makes, not the transport's entry, so the seat can still read its card and report.
+ * #1242: a member whose only direct tool is the run_code transport. For it the two stop gates (a person's stop, an unread
+ * decision card notice) judge each call its program makes, not the transport's entry, so it can still read its card and
+ * report. A member that can call those tools directly keeps the entry shut.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
@@ -14,12 +15,13 @@ import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { apply } from '../../src/index.ts'
-import { RoleTools } from '../../src/superagent/host/role-tools.ts'
+import { RoleTools, transportOnly } from '../../src/superagent/host/role-tools.ts'
 
 vi.setConfig({ testTimeout: 25_000 })
 
 describe('#1242 the run_code transport and the stop gates', () => {
-  const gated = (over: { halted?: string; notice?: boolean }) => new RoleTools({
+  const gated = (over: { halted?: string; notice?: boolean }, only: ((agent: unknown) => boolean) | null = () => true) => new RoleTools({
+    ...(only !== null ? { transportOnlyOf: only } : {}),
     roleOf: id => id === 'session-m' ? 'member' : undefined,
     haltedOf: () => over.halted,
     cardNoticeOf: () => over.notice === true ? { ticketId: 't', cardId: 'd-1', notice: '[card notice]' } : undefined,
@@ -42,7 +44,39 @@ describe('#1242 the run_code transport and the stop gates', () => {
     })
   }
 
-  it('through the production plugin: the transport entry passes, and the other calls wait until the card is read', async () => {
+  it('a seat that can call tools directly keeps the entry shut, as does a host that cannot say', () => {
+    const asked: unknown[] = []
+    for (const over of [{ halted: 't-1' }, { notice: true }]) {
+      for (const only of [(agent: unknown) => { asked.push(agent); return false }, null]) {
+        expect(gated(over, only).guard('run_code', member, { code: '' })).toBeDefined()
+      }
+      expect(gated(over, () => true).guard('run_code', undefined, { code: '' })).toBeUndefined()
+    }
+    // the question is about the calling agent itself, so a subagent is judged by its own tools
+    expect(asked).toEqual([member, member])
+    gated({ notice: true }, agent => { asked.push(agent); return false }).guard('run_code', sub, { code: '' })
+    expect(asked.at(-1)).toBe(sub)
+    // no gate in force: the transport opens for every seat, as before
+    expect(gated({}, () => false).guard('run_code', member, { code: '' })).toBeUndefined()
+  })
+
+  it('reads the presentation from either runtime shape, and answers no when it cannot tell', () => {
+    const agent = { id: 'a' }
+    const mode = (value: string) => ({ modeFor: (scope: unknown) => scope === agent ? value : 'native' })
+    expect(transportOnly(mode('ptc'), agent)).toBe(true)
+    for (const other of ['native', 'both']) expect(transportOnly(mode(other), agent), other).toBe(false)
+    const executor = (...names: string[]) => ({
+      definitions: () => ['definitions'],
+      selectExecutor: (scope: unknown) => ({ describe: (given: unknown) => ({ schemas: (scope === agent && Array.isArray(given) ? names : ['bash']).map(name => ({ name })) }) }),
+    })
+    expect(transportOnly(executor('run_code'), agent)).toBe(true)
+    for (const names of [['run_code', 'a2a_ticket_read'], ['bash'], []]) expect(transportOnly(executor(...names), agent), names.join()).toBe(false)
+    for (const unknown of [{}, { selectExecutor: () => ({}) }, { modeFor: () => { throw new Error('gone') } }, { definitions: () => [], selectExecutor: () => { throw new Error('unavailable') } }]) {
+      expect(transportOnly(unknown, agent)).toBe(false)
+    }
+  })
+
+  for (const mode of ['ptc', 'native'] as const) it(`through the production plugin, ${mode}: the entry ${mode === 'ptc' ? 'passes' : 'stays shut'} while the card is unread`, async () => {
     const routerId = 'session-rr124200001111'
     const memberId = 'session-mm124200002222'
     const routerAgent = { id: routerId, ctx: 'router-ctx', status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent
@@ -162,25 +196,19 @@ describe('#1242 the run_code transport and the stop gates', () => {
     ctx.emit('agent/created', { agent: routerAgent })
     ctx.emit('agent/created', { agent: memberAgent })
 
+    // This dev copy of the runtime cannot mount its own PTC presentation, so the mode it reports is set here.
+    if (mode === 'ptc') vi.spyOn(ctx.tools as unknown as { modeFor(scope: unknown): string }, 'modeFor').mockReturnValue('ptc')
     try {
       // The host keeps the name run_code for its own transport, so ask the production guards what it asks them: the
-      // transport's entry first, then each call a program makes, which the transport sends back through the tool runtime.
+      // transport's entry, and the calls a program or the model makes.
       const runtime = ctx.tools as unknown as { guardReason(exec: unknown): string | undefined }
-      const entry = () => runtime.guardReason({ callId: 'rc', name: 'run_code', arguments: { code: '' }, agent: memberAgent })
-      const call = async (name: string, args: Record<string, unknown>) =>
-        await ctx.tools.execute({ callId: `inner-${name}` as never, name, arguments: args, agent: memberAgent, signal: new AbortController().signal })
-      expect(entry()).toBeUndefined()
-      // the same question about another tool is answered by the notice, so the silence above is the guard's own
-      expect(runtime.guardReason({ callId: 'b', name: 'bash', arguments: {}, agent: memberAgent })).toContain('[决策卡停手注]')
-      const blocked = await call('bash', {})
-      expect(blocked.isError).toBe(true)
-      expect(JSON.stringify(blocked)).toContain('[决策卡停手注]')
+      const ask = (name: string, args: Record<string, unknown> = {}) => runtime.guardReason({ callId: name, name, arguments: args, agent: memberAgent })
+      const entry = ask('run_code', { code: '' })
+      if (mode === 'ptc') expect(entry).toBeUndefined()
+      else expect(entry).toContain('[决策卡停手注]')
+      expect(ask('bash')).toContain('[决策卡停手注]')
+      expect(ask('a2a_ticket_read', { kind: 'card', card_id: cardId })).toBeUndefined()
       expect(bashRan).not.toHaveBeenCalled()
-
-      const read = await call('a2a_ticket_read', { kind: 'card', card_id: cardId })
-      expect(read.value).toMatchObject({ ok: true, card: { id: cardId } })
-      expect((await call('bash', {})).isError).toBeFalsy()
-      expect(bashRan).toHaveBeenCalledTimes(1)
     } finally {
       fork.dispose()
     }

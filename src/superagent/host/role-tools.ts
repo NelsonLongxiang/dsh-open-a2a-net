@@ -176,6 +176,25 @@ export function memberBoundary(role: Role, name: string): boolean {
 /** The tool runtime's own transport (programmatic tool calling); never restricted, every inner call is guarded. */
 const TRANSPORT = new Set(['run_code'])
 
+/**
+ * #1242: whether the model of `agent` can call nothing directly but the transport, as the host's tool runtime presents it: the
+ * presentation mode (hosts up to 0.2.1) or the selected executor's model-facing tools (0.2.2). A runtime of neither shape,
+ * or one that cannot answer, is not transport-only, so the stop gates keep the entry shut.
+ */
+export function transportOnly(runtime: unknown, agent: unknown): boolean {
+  const tools = runtime as {
+    modeFor?: (scope: unknown) => unknown
+    definitions?: (scope: unknown) => unknown
+    selectExecutor?: (scope: unknown) => { describe(definitions: unknown): { schemas: ReadonlyArray<{ name: string }> } }
+  }
+  try {
+    if (typeof tools.modeFor === 'function') return tools.modeFor(agent) === 'ptc'
+    if (typeof tools.selectExecutor !== 'function' || typeof tools.definitions !== 'function') return false
+    const direct = tools.selectExecutor(agent).describe(tools.definitions(agent)).schemas
+    return direct.length > 0 && direct.every(schema => TRANSPORT.has(schema.name))
+  } catch { return false }
+}
+
 export function roleTools(role: Role): readonly string[] {
   return role === 'router' ? ROUTER_TOOLS : role === 'builder' ? BUILDER_TOOLS : role === 'assistant' ? ASSISTANT_TOOLS : role === 'observer' ? OBSERVER_TOOLS : MEMBER_TOOLS
 }
@@ -295,6 +314,8 @@ export interface RoleToolsDeps {
   readonly haltedOf?: (sessionId: string) => string | undefined
   /** #1125 S2: unacknowledged decision card stop-hand notice on an open ticket held by this member. */
   readonly cardNoticeOf?: (sessionId: string) => { readonly ticketId: string; readonly cardId: string; readonly notice: string } | undefined
+  /** #1242: whether this agent's model can call nothing directly but the transport (see `transportOnly`). */
+  readonly transportOnlyOf?: (agent: RoleAgent) => boolean
   /** A grantable tool was refused: the host may raise a request and say so in the refusal (T3). */
   readonly onRefused?: (sessionId: string, role: Role, name: string) => string | undefined
   /** A loaded agent by session id (for a subagent's parents). */
@@ -364,9 +385,10 @@ export class RoleTools {
       return target === undefined || target === 'help' ? undefined : this.guard(target.legacy, agent, target.params)
     }
     if (held === undefined) return undefined
-    // The transport's entry passes the stop gates below: each call its program makes comes back through this guard and is
-    // judged there. A seat whose only direct tool is the transport could otherwise never read its card or report (#1242).
-    if (TRANSPORT.has(name)) return undefined
+    // #1242: a seat whose only direct tool is the transport could never read its card or report if the stop gates below shut
+    // the entry, so for it the entry passes and each call its program makes comes back through this guard. A seat that can
+    // call those tools directly keeps the entry shut.
+    if (TRANSPORT.has(name) && agent !== undefined && this.d.transportOnlyOf?.(agent) === true) return undefined
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
     if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
