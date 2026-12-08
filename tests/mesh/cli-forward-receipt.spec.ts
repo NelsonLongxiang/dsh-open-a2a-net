@@ -325,6 +325,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       expect(dup).toMatchObject({ dup: 'sync-answered' })
       expect(dup.text).toContain('roundtrip completed at B') // kept in full
       expect(fresh.dup).toBeUndefined()
+      // #57 probe P2: with the member linked, the sync-answered forward's receipt settles its receiptless row, so both count.
+      await vi.waitFor(async () => expect((await state(a)).forward).toEqual({ enabled: true, settled: 2, settledOnChain: 2, settledOffChain: 0, refused: 0 }), { timeout: 5000 })
       const inbox = await cli(home, ['inbox'])
       expect(inbox.code, inbox.stderr).toBe(0)
       const line = (task: string): string => inbox.stdout.split('\n').find(l => l.includes('task ' + task)) ?? ''
