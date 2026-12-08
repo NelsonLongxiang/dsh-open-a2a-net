@@ -5,8 +5,8 @@ of network. Each step says WHO acts (owner or agent) and how to CHECK it
 before moving on: most "it doesn't route" reports are a skipped check.
 
 **Owner acts vs agent acts.** Installing the plugin, writing config,
-restarting, joining a session to the network, adding exact names to
-`teamJoinAllowlist`, and building canvas teams are human acts (the network
+restarting, joining a session to the network, and building canvas teams
+are human acts (the network
 is human-established, gh#7 N1 / gh#11 N7). An agent prepares the exact
 config, asks the owner to apply it, then verifies with the model tools. Never
 drive the loopback control routes from a shell to do the owner's part:
@@ -41,11 +41,11 @@ The owner can open the workbench header ⚙, select a local session under “会
 4. Give the sessions a shared team (`teamScope` is on by default, so a
    teamless session has no network): a canvas team. In the workbench
    `/__dsh_a2a_nexus/` select the session cards → 建队, or ask the team
-   builder (组队顾问). Roster teams are retired (owner ruling 2026-11-18).
+   builder (组队顾问). Roster teams are removed.
 
 **Agent, verify:**
 - `a2a_whoami`: `node.joined: true`, the handle `<zone>/<id8>`, and the
-  team under `teams.roster` or `teams.canvas`.
+  team under `teams.canvas`.
 - `a2a_teams`: the other session's handle is listed.
 - One sync round:
   `a2a_route { team: "<other handle>", message: "ping: reply 'pong'" }`.
@@ -85,8 +85,7 @@ Do section 1 on both hosts first. Then the **owner**, on BOTH hosts:
    restart.
 4. **Link the sessions across hosts with a canvas team.** Hosts default to
    the same zone name (`team: 'dsh'`), so a remote caller `dsh/<id8>`
-   resolves to no local session. A roster declaration cannot admit it,
-   because the roster holds this host's own sessions only. The record that
+   resolves to no local session. The record that
    admits it is a **canvas team naming both exact handles**. Build it in the
    workbench (建队 with the local session, then add the remote handle):
    - on the host that receives rounds, or

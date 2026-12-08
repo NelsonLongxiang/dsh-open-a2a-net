@@ -1,5 +1,4 @@
 // @vitest-environment node
-/** #282 S1 (R2a–R2d): join, leave, roster-op, canvas-layout, fleet-canvas-op, cli-publish and canvas refusals carry a code and one next step; status and error unchanged. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -10,14 +9,12 @@ import { LayoutStore } from '../../src/layout-store.ts'
 import { CANVAS_MEMBER_CAP, CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['join-session', 'leave-failed', 'roster-method', 'roster-unavailable', 'layout-document', 'layout-action', 'fleet-input', 'fleet-peer-untracked', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-failed', 'cli-publish', 'canvas-cli-member', 'canvas-home-lookup', 'canvas-exists', 'canvas-name', 'canvas-member-input', 'canvas-remove-failed', 'canvas-action', 'canvas-failed', 'canvas-confirm', 'canvas-suspended', 'label', 'no-team', 'read-only', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-remove', 'canvas-remove-member', 'canvas-root']
-// set-label hands back the store's own codes; only its fallback is written at the route.
+const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
 const STORE_CODES = ['no-team', 'read-only']
 
 function mount(over: Record<string, unknown> = {}) {
   const routes = new Map<string, Handler>()
   const layoutStore = new LayoutStore(join(mkdtempSync(join(tmpdir(), 'admin-face-')), 'canvas-layout.json'))
-  const dropped = vi.fn()
   const left = vi.fn()
   registerAdminFaces({ register: (row: { path: string; handler: Handler }) => { routes.set(row.path, row.handler); return () => {} } } as never, {
     ctx: { effect: (fn: () => unknown) => fn(), get: () => undefined, on: () => () => {} },
@@ -29,12 +26,10 @@ function mount(over: Record<string, unknown> = {}) {
     liveRoots: new Map(),
     sessionNodes: new Map(),
     joinedSessions: { has: () => false, add: () => {}, remove: left },
-    teamMemberships: { dropSession: dropped, membersOf: () => [] },
     canvasStore: { onChange: () => () => {}, hasTeam: () => false },
     peerStore: { list: () => [] },
     cardCache: new Map(),
     layoutStore,
-    ownerAllowlist: [],
     teamAuditRing: [],
     revokeCanvasMember: () => true,
     ...over,
@@ -46,7 +41,7 @@ function mount(over: Record<string, unknown> = {}) {
       end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown> }) },
     })
   })
-  return { call, layoutStore, dropped, left }
+  return { call, layoutStore, left }
 }
 const refusal = (code: string, error: string) => ({ ok: false, code, error, next: adminRefusalNext(code) })
 
@@ -73,18 +68,10 @@ describe('#282 S1 admin refusals carry one next step', () => {
     const face = mount({ revokeCanvasMember: () => { throw new Error('disk full') } })
     expect(await face.call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 503, body: refusal('leave-failed', 'Error: disk full') })
     expect(face.left).not.toHaveBeenCalled()
-    expect(face.dropped).not.toHaveBeenCalled()
   })
 
   it('a leave that works carries neither code nor next', async () => {
     expect(await mount().call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 200, body: { id: 'session-a' } })
-  })
-
-  it('roster-op: a wrong method and an unexpected failure, both still 200', async () => {
-    expect(await mount().call('/__dsh_a2a/roster-op', undefined, 'GET')).toEqual({ status: 200, body: refusal('roster-method', 'POST required') })
-    // A body whose every read throws makes the operation fail unexpectedly.
-    const broken = mount({ readJsonBody: (_req: unknown, _res: unknown, use: (body: unknown) => void) => { use(new Proxy({}, { get: () => { throw new Error('boom') } })) } })
-    expect(await broken.call('/__dsh_a2a/roster-op', {})).toEqual({ status: 200, body: refusal('roster-unavailable', 'roster operation unavailable') })
   })
 
   it('canvas-layout: a bad document and an unknown action, both still 200, nothing stored', async () => {

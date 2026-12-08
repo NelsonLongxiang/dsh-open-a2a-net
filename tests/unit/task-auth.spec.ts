@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
-  VIA_OF, allowlistVersion, callerAdmission, canonicalAllowlist, joinedFaceAdmission, nextOf, refusalOf, sameZoneAdmission, buildAuthorization, recheckRemoteCliAuthorization,
+  ADMISSION_RULES, VIA_OF, allowlistVersion, callerAdmission, canonicalAllowlist, joinedFaceAdmission, nextOf, refusalOf, sameZoneAdmission, buildAuthorization, recheckRemoteCliAuthorization,
   type AdmissionRecords, type AdmissionRule, type AllowlistInputs, type PeerOrgEntry,
 } from '../../src/task-auth.ts'
 
@@ -17,7 +17,6 @@ const C = 'cccccccc-3333'
 
 interface World {
   scopeOff?: boolean
-  memberships?: { session: string; teams: string[] }[]
   joined?: string[]
   canvas?: Record<string, string[]>
   orgs?: PeerOrgEntry[][]
@@ -33,7 +32,6 @@ function records(w: World = {}): AdmissionRecords {
     teamScopeRouting: w.scopeOff !== true,
     id8: id => id.slice(0, 8),
     canvasTeamOf: name => `${ZONE}/canvas/${name}`,
-    memberships: () => w.memberships ?? [],
     joined: () => w.joined ?? [],
     canvasNames: () => Object.keys(canvas),
     canvasTeamsOf: sessionId => Object.keys(canvas).filter(name => canvas[name]!.includes(sessionId)),
@@ -58,9 +56,9 @@ describe('gh#114 S1: every admission rule, with its basis', () => {
     expect(callerAdmission(records(), ZONE)).toEqual({ ok: true, via: 'host-face', rule: 'host-face', basis: [] })
   })
 
-  it('roster-shared: a declared team another local session also declares', () => {
-    const r = records({ memberships: [{ session: A, teams: ['dsh/team-x'] }, { session: B, teams: ['dsh/team-x'] }], joined: [A, B] })
-    expect(callerAdmission(r, 'dsh/aaaaaaaa')).toEqual({ ok: true, via: 'joined-session', rule: 'roster-shared', basis: ['dsh/team-x'] })
+  it('roster-shared is no longer decided (#282) but stays in the closed set, so records written before still read', () => {
+    expect(ADMISSION_RULES).toContain('roster-shared')
+    expect(VIA_OF['roster-shared']).toBe('joined-session')
   })
 
   it('canvas-shared: canvas membership is a link record (W2②); the target-level basis is the shared canvas', () => {
@@ -69,9 +67,9 @@ describe('gh#114 S1: every admission rule, with its basis', () => {
   })
 
   it('the rule is the first branch that hit, and basis keeps every shared team', () => {
-    const r = records({ memberships: [{ session: A, teams: ['dsh/canvas/ops'] }], joined: [A, B], canvas: { ops: [A, B], qa: [A, B] } })
+    const r = records({ joined: [A, B], canvas: { ops: [A, B], qa: [A, B] } })
     const v = callerAdmission(r, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')
-    expect(v).toMatchObject({ rule: 'roster-shared', basis: ['dsh/canvas/ops', 'dsh/canvas/qa'] })
+    expect(v).toMatchObject({ rule: 'canvas-shared', basis: ['dsh/canvas/ops', 'dsh/canvas/qa'] })
   })
 
   it('remote-ref-samezone: a same-zone handle with no local session, on a canvas remote ref (#43)', () => {
@@ -80,7 +78,7 @@ describe('gh#114 S1: every admission rule, with its basis', () => {
   })
 
   it('peer-org: a warm card org naming the caller and one of this host\'s handles (gh#71 ②)', () => {
-    const r = records({ joined: [A], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/eeeeeeee', 'dsh/aaaaaaaa'] }]], memberships: [{ session: A, teams: ['dsh/canvas/far'] }] })
+    const r = records({ joined: [A], canvas: { far: [A] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/eeeeeeee', 'dsh/aaaaaaaa'] }]] })
     expect(callerAdmission(r, 'dsh/eeeeeeee')).toEqual({ ok: true, via: 'peer-org', rule: 'peer-org', basis: ['peer-org:dsh/canvas/far'] })
   })
 
@@ -136,12 +134,15 @@ describe('gh#114 S1: every admission rule, with its basis', () => {
   })
 })
 
+/** A cached peer org naming the caller and one of this host's handles, under a team this host does not have. */
+const lonelyOrg: PeerOrgEntry[][] = [[{ team: 'dsh/lonely', members: ['dsh/eeeeeeee', 'dsh/aaaaaaaa'] }]]
+
 describe('gh#114 S1: refusal texts are the faces\' texts, byte for byte', () => {
   it('anonymous, teamless, unroutable, target-level, foreign, free-form', () => {
     expect(refusalOf(callerAdmission(records(), ''))).toBe('caller_session is required — anonymous deliveries are refused (S3 phase-3b). Pass caller_session as <zone>/<id8>.')
-    expect(refusalOf(callerAdmission(records(), 'dsh/99999999'))).toBe('caller "dsh/99999999" declares no team membership on this host\'s roster — a teamless node has no network (S3 phase-3 admission). Declare a shared team on both ends, or route through a teamed member.')
-    expect(refusalOf(callerAdmission(records({ memberships: [{ session: A, teams: ['dsh/lonely'] }], joined: [A] }), 'dsh/aaaaaaaa')))
-      .toBe('caller "dsh/aaaaaaaa" declares teams [dsh/lonely] — none is routable on this node (shared-team admission). Declare a shared team on both ends, or route through a teamed member.')
+    expect(refusalOf(callerAdmission(records(), 'dsh/99999999'))).toBe('caller "dsh/99999999" declares no team membership on this host — a teamless node has no network (S3 phase-3 admission). Put both ends in one canvas team, or route through a teamed member.')
+    expect(refusalOf(callerAdmission(records({ joined: [A], orgs: lonelyOrg }), 'dsh/eeeeeeee')))
+      .toBe('caller "dsh/eeeeeeee" declares teams [dsh/lonely] — none is routable on this node (shared-team admission). Put both ends in one canvas team, or route through a teamed member.')
     expect(refusalOf(callerAdmission(records({ joined: [A, B, C], canvas: { ops: [A, C], qa: [B] } }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')))
       .toBe('caller "dsh/aaaaaaaa" shares no team with target "dsh/bbbbbbbb" — declared [dsh/canvas/ops], target links [dsh/canvas/qa] (F5 target-level admission: a host-level link alone does not open every session team).')
     expect(refusalOf(callerAdmission(records(), 'qa/11112222'))).toBe('caller "qa/11112222" has no operator-established link on this node — cross-host admission requires a canvas remote membership this host\'s operator added (N3/N4: the caller\'s own card claims are self-description, not links). Ask this host\'s operator to add the member in the A2A workbench, or route through a linked member.')
@@ -149,12 +150,12 @@ describe('gh#114 S1: refusal texts are the faces\' texts, byte for byte', () => 
   })
 
   it('a target-level peer-org link opens the target, is labelled peer-org, and never adds to the caller\'s declared list', () => {
-    const r = records({ joined: [A, B], memberships: [{ session: A, teams: ['dsh/canvas/far'] }], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
+    const r = records({ joined: [A, B], canvas: { far: [A] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
     // Only the cached org links the target: without the cache this is refused, so the rule is peer-org (review of PR #126 P2).
     expect(sameZoneAdmission(r, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toEqual({ ok: true, via: 'peer-org', rule: 'peer-org', basis: ['peer-org:dsh/canvas/far'] })
-    // When the target's own roster also holds the team, the firm basis wins.
-    const firm = records({ joined: [A, B], memberships: [{ session: A, teams: ['dsh/canvas/far'] }, { session: B, teams: ['dsh/canvas/far'] }], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
-    expect(sameZoneAdmission(firm, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toMatchObject({ rule: 'roster-shared', basis: ['dsh/canvas/far'] })
+    // When this host's own canvas also holds the target, the firm basis wins.
+    const firm = records({ joined: [A, B], canvas: { far: [A, B] }, orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
+    expect(sameZoneAdmission(firm, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toMatchObject({ rule: 'canvas-shared', basis: ['dsh/canvas/far'] })
     const lonely = records({ joined: [A, B], orgs: [[{ team: 'dsh/canvas/far', members: ['dsh/aaaaaaaa', 'dsh/bbbbbbbb'] }]] })
     expect(refusalOf(sameZoneAdmission(lonely, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb'))).toMatch(/^caller "dsh\/aaaaaaaa" declares no team membership/)
   })
@@ -164,7 +165,7 @@ describe('#282 S1: every admission refusal names one next step', () => {
   it('anonymous, teamless, unroutable, target-level, foreign, remote CLI, free-form', () => {
     expect(nextOf(callerAdmission(records(), ''))).toContain('caller_session')
     expect(nextOf(callerAdmission(records(), 'dsh/99999999'))).toContain('put dsh/99999999 in a canvas team')
-    expect(nextOf(callerAdmission(records({ memberships: [{ session: A, teams: ['dsh/lonely'] }], joined: [A] }), 'dsh/aaaaaaaa'))).toContain('A2A workbench')
+    expect(nextOf(callerAdmission(records({ joined: [A], orgs: lonelyOrg }), 'dsh/eeeeeeee'))).toContain('A2A workbench')
     expect(nextOf(callerAdmission(records({ joined: [A, B, C], canvas: { ops: [A, C], qa: [B] } }), 'dsh/aaaaaaaa', 'dsh/bbbbbbbb'))).toContain('with dsh/bbbbbbbb')
     expect(nextOf(callerAdmission(records(), 'qa/11112222', 'dsh/aaaaaaaa'))).toContain('put qa/11112222 in a canvas team with dsh/aaaaaaaa')
     expect(nextOf(callerAdmission(records(), 'ops-cli/a1b2c3d4e5f60718'))).toContain('canvas team')
@@ -184,11 +185,11 @@ describe('gh#128: a canvas target is judged at target level (F5), not host level
       .toBe('caller "dsh/aaaaaaaa" shares no team with target "dsh/canvas/qa" — declared [dsh/canvas/ops], target links [dsh/canvas/qa] (F5 target-level admission: a host-level link alone does not open every session team).')
   })
 
-  it('a member of the canvas, and a caller sharing a roster team with one of its members, still get in', () => {
-    const r = records({ joined: [A, B, C], canvas: { ops: [A, B], qa: [B] }, memberships: [{ session: B, teams: ['dsh/team-x'] }, { session: C, teams: ['dsh/team-x'] }] })
-    expect(callerAdmission(r, 'dsh/bbbbbbbb', 'dsh/canvas/qa')).toMatchObject({ ok: true, rule: 'roster-shared' })
+  it('a member of the canvas gets in; a joined session outside it does not', () => {
+    const r = records({ joined: [A, B, C], canvas: { ops: [A, B], qa: [B] } })
+    expect(callerAdmission(r, 'dsh/bbbbbbbb', 'dsh/canvas/qa')).toMatchObject({ ok: true, rule: 'canvas-shared', basis: ['dsh/canvas/qa'] })
     expect(callerAdmission(r, 'dsh/aaaaaaaa', 'dsh/canvas/ops')).toEqual({ ok: true, via: 'canvas-member', rule: 'canvas-shared', basis: ['dsh/canvas/ops'] })
-    expect(callerAdmission(r, 'dsh/cccccccc', 'dsh/canvas/qa')).toMatchObject({ ok: true, rule: 'roster-shared', basis: ['dsh/team-x'] })
+    expect(refusalOf(callerAdmission(r, 'dsh/cccccccc', 'dsh/canvas/qa'))).toMatch(/^caller "dsh\/cccccccc" declares no team membership/)
   })
 
   it('review of PR #129: a local session the canvas stores by handle (gh#41 fleet edit) is a member, as caller and as target', () => {
@@ -196,9 +197,6 @@ describe('gh#128: a canvas target is judged at target level (F5), not host level
     expect(joinedFaceAdmission(r, 'dsh/aaaaaaaa', 'dsh/canvas/ops')).toMatchObject({ ok: true, rule: 'canvas-shared', basis: ['dsh/canvas/ops'] })
     expect(callerAdmission(r, 'dsh/bbbbbbbb', 'dsh/canvas/ops')).toMatchObject({ ok: true, rule: 'canvas-shared' })
     expect(callerAdmission(r, 'dsh/aaaaaaaa', 'dsh/bbbbbbbb')).toMatchObject({ ok: true, rule: 'canvas-shared', basis: ['dsh/canvas/ops'] })
-    // A handle-stored member's roster teams link the canvas target too.
-    const roster = records({ joined: [A, B, C], canvas: { ops: ['dsh/bbbbbbbb'] }, memberships: [{ session: B, teams: ['dsh/team-x'] }, { session: C, teams: ['dsh/team-x'] }] })
-    expect(callerAdmission(roster, 'dsh/cccccccc', 'dsh/canvas/ops')).toMatchObject({ ok: true, rule: 'roster-shared', basis: ['dsh/team-x'] })
   })
 
   it('a remote member ref of the canvas gets in; an unknown canvas name keeps the host-level basis', () => {
@@ -213,36 +211,35 @@ describe('gh#114 S1: allowlist version (golden vectors)', () => {
     zone: 'dsh',
     scope: [true, true],
     joined: ['dsh/bbbbbbbb', 'dsh/aaaaaaaa', 'dsh/aaaaaaaa'],
-    roster: [['dsh/aaaaaaaa', 'dsh/team-x'], ['dsh/aaaaaaaa', 'dsh/team-x']],
     canvas: [['dsh/canvas/ops', ['dsh/bbbbbbbb', 'dsh/aaaaaaaa']]],
     cli: ['review-seat/f62b3c7aa9f44276'],
     links: ['http://100.64.0.10:13080'],
   }
 
   it('canonical JSON: fixed key order, sorted and deduplicated arrays, no whitespace', () => {
-    expect(canonicalAllowlist(inputs)).toBe('{"zone":"dsh","scope":[true,true],"joined":["dsh/aaaaaaaa","dsh/bbbbbbbb"],"roster":[["dsh/aaaaaaaa","dsh/team-x"]],"canvas":[["dsh/canvas/ops",["dsh/aaaaaaaa","dsh/bbbbbbbb"]]],"cli":["review-seat/f62b3c7aa9f44276"],"links":["http://100.64.0.10:13080"]}')
+    expect(canonicalAllowlist(inputs)).toBe('{"zone":"dsh","scope":[true,true],"joined":["dsh/aaaaaaaa","dsh/bbbbbbbb"],"roster":[],"canvas":[["dsh/canvas/ops",["dsh/aaaaaaaa","dsh/bbbbbbbb"]]],"cli":["review-seat/f62b3c7aa9f44276"],"links":["http://100.64.0.10:13080"]}')
   })
 
   it('the version is al1: + 16 hex, stable under input order, and moves with any input', () => {
     const v = allowlistVersion(inputs)
-    expect(v).toBe('al1:9eb79c134d3fc171') // computed independently: python3 hashlib.sha256 over the canonical string above
+    expect(v).toBe('al1:1ab553de702f4108') // computed independently: python3 hashlib.sha256 over the canonical string above
     expect(allowlistVersion({ ...inputs, joined: [...inputs.joined].reverse(), canvas: [['dsh/canvas/ops', ['dsh/aaaaaaaa', 'dsh/bbbbbbbb']]] })).toBe(v)
     expect(allowlistVersion({ ...inputs, cli: [] })).not.toBe(v)
     expect(allowlistVersion({ ...inputs, scope: [true, false] })).not.toBe(v)
   })
 
   it('a canvas team listed twice is one team: members are unioned, so order never matters (review of PR #126 P2)', () => {
-    const base = { zone: 'dsh', scope: [true, true] as const, joined: [], roster: [], cli: [], links: [] }
+    const base = { zone: 'dsh', scope: [true, true] as const, joined: [], cli: [], links: [] }
     const ab = allowlistVersion({ ...base, canvas: [['dsh/canvas/ops', ['dsh/a']], ['dsh/canvas/ops', ['dsh/b']]] })
     expect(allowlistVersion({ ...base, canvas: [['dsh/canvas/ops', ['dsh/b']], ['dsh/canvas/ops', ['dsh/a']]] })).toBe(ab)
     expect(allowlistVersion({ ...base, canvas: [['dsh/canvas/ops', ['dsh/a', 'dsh/b']]] })).toBe(ab)
   })
 
   it('non-ASCII: UTF-16 code-unit order, no normalization (golden vector)', () => {
-    const v = allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/😀', 'dsh/！', 'dsh/é'], roster: [], canvas: [['dsh/canvas/ops', ['dsh/b', 'dsh/a']]], cli: [], links: [] })
+    const v = allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/😀', 'dsh/！', 'dsh/é'], canvas: [['dsh/canvas/ops', ['dsh/b', 'dsh/a']]], cli: [], links: [] })
     // Computed independently: python3, sorted by s.encode('utf-16-be'), json.dumps(ensure_ascii=False, separators=(',', ':')), sha256.
     expect(v).toBe('al1:7bba72a05146248e')
-    expect(allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/cafe\u0301'], roster: [], canvas: [], cli: [], links: [] }))
-      .not.toBe(allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/café'], roster: [], canvas: [], cli: [], links: [] }))
+    expect(allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/cafe\u0301'], canvas: [], cli: [], links: [] }))
+      .not.toBe(allowlistVersion({ zone: 'dsh', scope: [true, false], joined: ['dsh/café'], canvas: [], cli: [], links: [] }))
   })
 })

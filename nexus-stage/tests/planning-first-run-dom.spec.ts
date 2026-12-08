@@ -150,10 +150,10 @@ describe('first-run board', () => {
     expect(narrow.get(ids[4]!)!.y).toBeGreaterThan(narrow.get(ids[3]!)!.y)
   })
 
-  it('planTeamClusters seats roster-only sessions in a trailing cluster, clear of the teams', () => {
-    const seats = planTeamClusters(teams, [...ids, 'roster-only'])
+  it('planTeamClusters seats teamless ids in a trailing cluster, clear of the teams', () => {
+    const seats = planTeamClusters(teams, [...ids, 'no-team'])
     expect(seats.size).toBe(ids.length + 1)
-    const lone = seats.get('roster-only')!
+    const lone = seats.get('no-team')!
     for (const id of ids) expect(seats.get(id)!.x).toBeLessThan(lone.x)
   })
 

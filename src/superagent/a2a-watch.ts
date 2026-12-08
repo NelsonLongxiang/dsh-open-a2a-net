@@ -24,7 +24,7 @@ export const TRUSTED_PROOFS: ReadonlySet<string> = new Set(['origin-claim', 'in-
 /**
  * The host admission rules that are an operator's link (S36; p3 design Q1): a canvas both share, a pinned remote ref, or a
  * CLI identity deposited through this host's control route, or a session of a host the operator linked asking a superagent
- * team (superagent-intake, owner ruling 2026-11-14). roster-shared is not one — members join a roster themselves.
+ * team (superagent-intake, owner ruling 2026-11-14). roster-shared (records from before roster teams were removed) is not one — members joined a roster themselves.
  */
 export const LINK_RULES: ReadonlySet<string> = new Set(['canvas-shared', 'remote-ref-samezone', 'remote-ref-foreign', 'remote-ref-cli', 'cli-deposit', 'superagent-intake'])
 /** S27 L1: task ids this Source sends start with this; a row carrying one is never taken in (filtered as loop). */

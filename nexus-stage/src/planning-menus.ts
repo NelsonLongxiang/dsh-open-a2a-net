@@ -8,7 +8,6 @@
  * @module nexus-stage/planning-menus
  */
 import { reorderOps, type CanvasAction } from './canvas-ops'
-import { rosterFrameName, rosterFrameTitle } from './planning-roster'
 import type { PlanningSession, PlanningTeam } from './planning-types'
 import type { WorldModel } from './world'
 
@@ -24,7 +23,6 @@ export interface MenusDeps {
   /** Canvas teams from the latest poll. */
   teams(): ReadonlyArray<PlanningTeam>
   joined(id: string): boolean
-  isRoster(frame: string): boolean
   /** superagent-root-team S3: whether the frame's team is marked a root (for 设为/取消 root). */
   isRoot(frame: string): boolean
   /** The card or frame-head element a menu re-focuses on close. */
@@ -52,7 +50,6 @@ export interface PlanningMenus {
 
 export function createPlanningMenus(d: MenusDeps): PlanningMenus {
   const { root, netBtn, signal, model } = d
-  const titleOf = (frame: string): string => d.isRoster(frame) ? rosterFrameTitle(frame) : frame
 
   // ── 建队：selection → 命名对话框 → create-team ──
   function selectedByY(): string[] {
@@ -147,7 +144,6 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     const nameError = (): string | null => {
       const name = input.value.trim()
       if (name === '' || name.length > 40 || name.includes('/') || name.startsWith('roster:') || /^\d+$/.test(name)) return '队名需 1..40 字，不含“/”、通配符或保留前缀，不为纯数字'
-      if (model.getFrame(rosterFrameName(name)) !== undefined) return '同名 roster 队已存在，不能创建 canvas 队'
       if (ids.some(id => model.getNode(id)?.remote !== true && !d.joined(id))) return '本机会话已离开网络或目录，请重新选择后组建团队'
       return null
     }
@@ -158,7 +154,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
       close()
       if (model.getFrame(name) !== undefined) {
         // Duplicate name: host create is idempotent-ok, but the optimistic
-        // create-team would WIPE the existing roster and overwrite its saved
+        // create-team would WIPE the existing members and overwrite its saved
         // frame rect. Join instead — same wire result, nothing destroyed.
         d.notice('info', `已加入现有团队「${name}」`)
         d.emit({ type: 'add-member', team: name, ids })
@@ -283,10 +279,10 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
     el.setAttribute('aria-label', '团队操作')
     let items: HTMLButtonElement[] = []
     if (target.kind === 'frame') {
-      items = [menuItem(`解散团队「${titleOf(target.name)}」`, true, () => d.emit({ type: 'remove-team', name: target.name }))]
+      items = [menuItem(`解散团队「${target.name}」`, true, () => d.emit({ type: 'remove-team', name: target.name }))]
       // superagent-root-team S3: the owner marks a team as a root (or unmarks it) right where the team lives.
       const root = d.isRoot(target.name)
-      items.push(menuItem(root ? `取消根团队「${titleOf(target.name)}」` : `设为根团队「${titleOf(target.name)}」`, true, () => d.emit({ type: 'set-root', name: target.name, root: !root })))
+      items.push(menuItem(root ? `取消根团队「${target.name}」` : `设为根团队「${target.name}」`, true, () => d.emit({ type: 'set-root', name: target.name, root: !root })))
       items.push(...d.frameItems?.(target.name) ?? [])
     } else {
       const id = target.id
@@ -312,17 +308,13 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
         for (const t of d.teams()) {
           if (level === 'join') {
             const already = (model.getNode(id)?.memberships.some(m => m.team === t.name)) ?? true
-            const allowed = !d.isRoster(t.name) || (d.joined(id) && model.getNode(id)?.remote !== true)
-            const item = menuItem(already ? `${titleOf(t.name)}（已加入）` : titleOf(t.name), !already && allowed, () => d.emit({ type: 'add-member', team: t.name, ids: [id] }))
-            if (!allowed) item.title = 'roster 只接受本机已入网会话'
-            items.push(item)
+            items.push(menuItem(already ? `${t.name}（已加入）` : t.name, !already, () => d.emit({ type: 'add-member', team: t.name, ids: [id] })))
           } else if (level === 'leave') {
             const member = (model.getNode(id)?.memberships.some(m => m.team === t.name)) ?? false
-            items.push(menuItem(titleOf(t.name), member, () => d.emit({ type: 'remove-member', team: t.name, ids: [id] })))
+            items.push(menuItem(t.name, member, () => d.emit({ type: 'remove-member', team: t.name, ids: [id] })))
           } else {
             const member = (model.getNode(id)?.memberships.some(m => m.team === t.name)) ?? false
-            if (d.isRoster(t.name)) continue
-            items.push(menuItem(titleOf(t.name), member, () => {
+            items.push(menuItem(t.name, member, () => {
               const current = model.teamMemberIds(t.name)
               const desired = [id, ...current.filter(x => x !== id)]
               d.emit({ type: 'reorder', team: t.name, ops: reorderOps(current, desired) })
@@ -334,7 +326,7 @@ export function createPlanningMenus(d: MenusDeps): PlanningMenus {
         if (level === 'leave') {
           const local = new Set(d.teams().map(t => t.name))
           for (const m of model.getNode(id)?.memberships ?? []) {
-            if (!local.has(m.team)) items.push(menuItem(titleOf(m.team), true, () => d.emit({ type: 'remove-member', team: m.team, ids: [id] })))
+            if (!local.has(m.team)) items.push(menuItem(m.team, true, () => d.emit({ type: 'remove-member', team: m.team, ids: [id] })))
           }
         }
       }

@@ -4,7 +4,8 @@
  * replaced. OLD = the three closures copied verbatim from 078cd9f
  * src/index.ts:2660-2838 (only `config`/stores renamed to a world object) —
  * frozen on purpose: a change to admission text or behaviour must update
- * this copy deliberately. NEW = src/task-auth.ts behind a copy of the
+ * this copy deliberately (#282 removed the roster reads and reworded the
+ * two refusals that named it). NEW = src/task-auth.ts behind a copy of the
  * `admissionRecords` adapter in src/index.ts.
  */
 import { describe, expect, it } from 'vitest'
@@ -13,7 +14,6 @@ import { callerAdmission, joinedFaceAdmission, refusalOf, sameZoneAdmission, typ
 // ---- host-shaped stores ----------------------------------------------------
 interface W {
   config: { team: string; teamScopeRouting: boolean }
-  memberships: { session: string; teams: string[] }[]
   joined: string[]
   canvas: { name: string; members: string[] }[]
   cardCache: Map<string, { card?: unknown }>
@@ -28,7 +28,6 @@ function id8(id: string): string { // verbatim src/index.ts:1259
 }
 function stores(w: W) {
   const config = w.config
-  const teamMemberships = { list: () => w.memberships }
   const joinedSessions = { list: () => w.joined }
   const canvasStore = {
     list: (): readonly string[] => w.canvas.map(t => t.name),
@@ -40,25 +39,17 @@ function stores(w: W) {
   const cardCache = w.cardCache
   const sessionNodes = w.sessionNodes
   const cliDeposits = { get: (h: string) => (w.cli.has(h) ? { h } : undefined) }
-  return { config, teamMemberships, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits }
+  return { config, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits }
 }
 
 // ---- OLD (verbatim from base) -----------------------------------------------
 function makeOld(w: W) {
-  const { config, teamMemberships, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits } = stores(w)
+  const { config, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits } = stores(w)
   function sameZoneSharedTeamRefusal(caller: string, targetTeam?: string): string | undefined {
     const declared = new Set<string>()
     let callerSessionId: string | undefined
-    for (const entry of teamMemberships.list()) {
-      if (`${config.team}/${id8(entry.session)}` === caller) {
-        callerSessionId = entry.session
-        for (const t of entry.teams) declared.add(t)
-      }
-    }
-    if (callerSessionId === undefined) {
-      for (const id of joinedSessions.list()) {
-        if (`${config.team}/${id8(id)}` === caller) { callerSessionId = id; break }
-      }
+    for (const id of joinedSessions.list()) {
+      if (`${config.team}/${id8(id)}` === caller) { callerSessionId = id; break }
     }
     if (callerSessionId !== undefined) {
       for (const name of canvasStore.teamsOf(callerSessionId)) declared.add(canvasTeamOf(name))
@@ -81,12 +72,7 @@ function makeOld(w: W) {
     const routable = new Set<string>([config.team])
     for (const id of joinedSessions.list()) routable.add(`${config.team}/${id8(id)}`)
     for (const name of canvasStore.list()) routable.add(canvasTeamOf(name))
-    const otherLocalDeclarations = new Set<string>()
-    for (const entry of teamMemberships.list()) {
-      if (`${config.team}/${id8(entry.session)}` === caller) continue
-      for (const t of entry.teams) otherLocalDeclarations.add(t)
-    }
-    const shared = [...declared].some(t => routable.has(t) || otherLocalDeclarations.has(t))
+    const shared = [...declared].some(t => routable.has(t))
     if (targetTeam !== undefined && targetTeam !== config.team) {
       let targetLinks: Set<string> | undefined
       // Deliberate update (gh#128): a canvas target resolves as a canvas before the id8 slice.
@@ -94,12 +80,8 @@ function makeOld(w: W) {
       const targetId8 = !targetIsCanvas && targetTeam.startsWith(`${config.team}/`) ? targetTeam.slice(config.team.length + 1) : undefined
       if (targetId8 !== undefined) {
         const targetSession = joinedSessions.list().find(sessionId => id8(sessionId) === targetId8)
-          ?? teamMemberships.list().find(entry => id8(entry.session) === targetId8)?.session
         if (targetSession !== undefined) {
           targetLinks = new Set<string>()
-          for (const entry of teamMemberships.list()) {
-            if (entry.session === targetSession) for (const t of entry.teams) targetLinks.add(t)
-          }
           for (const name of canvasStore.teamsOf(targetSession)) targetLinks.add(canvasTeamOf(name))
           for (const name of canvasStore.list()) if (canvasStore.membersOf(name).includes(targetTeam)) targetLinks.add(canvasTeamOf(name))
           for (const cached of cardCache.values()) {
@@ -115,22 +97,19 @@ function makeOld(w: W) {
         const canvasName = canvasStore.list().find(name => canvasTeamOf(name) === targetTeam)
         if (canvasName !== undefined) {
           targetLinks = new Set<string>([targetTeam])
-          for (const memberId of canvasStore.membersOf(canvasName)) {
-            for (const entry of teamMemberships.list()) if (entry.session === memberId || `${config.team}/${id8(entry.session)}` === memberId) for (const t of entry.teams) targetLinks.add(t)
-          }
         }
       }
       if (targetLinks !== undefined) {
         if ([...declared].some(t => targetLinks!.has(t))) return undefined
         return declared.size === 0
-          ? `caller "${caller}" declares no team membership on this host's roster — a teamless node has no network (S3 phase-3 admission). Declare a shared team on both ends, or route through a teamed member.`
+          ? `caller "${caller}" declares no team membership on this host — a teamless node has no network (S3 phase-3 admission). Put both ends in one canvas team, or route through a teamed member.`
           : `caller "${caller}" shares no team with target "${targetTeam}" — declared [${[...declared].join(', ')}], target links [${[...targetLinks].join(', ')}] (F5 target-level admission: a host-level link alone does not open every session team).`
       }
     }
     if (shared) return undefined
     return declared.size === 0
-      ? `caller "${caller}" declares no team membership on this host's roster — a teamless node has no network (S3 phase-3 admission). Declare a shared team on both ends, or route through a teamed member.`
-      : `caller "${caller}" declares teams [${[...declared].join(', ')}] — none is routable on this node (shared-team admission). Declare a shared team on both ends, or route through a teamed member.`
+      ? `caller "${caller}" declares no team membership on this host — a teamless node has no network (S3 phase-3 admission). Put both ends in one canvas team, or route through a teamed member.`
+      : `caller "${caller}" declares teams [${[...declared].join(', ')}] — none is routable on this node (shared-team admission). Put both ends in one canvas team, or route through a teamed member.`
   }
   const joinedFaceCallerShape = /^[a-z0-9-]+\/[0-9a-f]{8}$/i
   function joinedFaceAdmissionRefusal(callerSession: string | undefined, targetTeam?: string): string | undefined {
@@ -171,13 +150,12 @@ function makeOld(w: W) {
 
 // ---- NEW adapter (copy of PR index.ts:2665-2689) ----------------------------
 function makeRecords(w: W): AdmissionRecords {
-  const { config, teamMemberships, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits } = stores(w)
+  const { config, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits } = stores(w)
   return {
     zone: config.team,
     get teamScopeRouting() { return config.teamScopeRouting },
     id8,
     canvasTeamOf,
-    memberships: () => teamMemberships.list(),
     joined: () => joinedSessions.list(),
     canvasNames: () => canvasStore.list(),
     canvasTeamsOf: sessionId => canvasStore.teamsOf(sessionId),
@@ -202,7 +180,6 @@ const some = <T>(xs: readonly T[], p = 0.35): T[] => xs.filter(() => rnd() < p)
 
 const SESSIONS = ['aaaaaaaa-1111', 'aaaaaaaa-2222' /* id8 collision */, 'session-bbbbbbbb-3', 'cccccccc', 'import-ddddddddeeee', 'agent-1', 'AAAAAAAA-9']
 const CANVAS = ['ops', 'qa', 'far', 'x']
-const TEAMS = ['dsh', 'dsh/team-x', 'dsh/team-y', 'dsh/canvas/ops', 'dsh/canvas/qa', 'dsh/canvas/far', 'dsh/aaaaaaaa', 'dsh/bbbbbbbb', 'qa/team', 'dsh/canvas/nope']
 const REMOTES = ['dsh/dddddddd', 'dsh/eeeeeeee', 'qa/11112222', 'dsh/aaaaaaaa', 'other/abcdef01', 'dsh/canvas/ops']
 const CALLERS = ['', 'dsh', 'DSH', 'dsh/aaaaaaaa', 'dsh/AAAAAAAA', 'dsh/bbbbbbbb', 'dsh/cccccccc', 'dsh/dddddddd', 'dsh/eeeeeeee', 'dsh/99999999', 'qa/11112222', 'other/abcdef01', 'DSH/aaaaaaaa',
   'agent-1', 'dsh/agent-1', 'aaaaaaaa-1111', 'node-7', '7', 'ops-cli/a1b2c3d4e5f60718', 'someone', 'dsh/import-dd', 'dsh/import-dddddddd', 'dsh/canvas/ops']
@@ -221,8 +198,6 @@ const ORG_ENTRIES: unknown[] = [
 
 function world(): W {
   const joined = some(SESSIONS, 0.5)
-  const memberships = some(SESSIONS, 0.45).map(s => ({ session: s, teams: some(TEAMS, 0.25) }))
-  if (rnd() < 0.2 && memberships.length > 0) memberships.push({ session: memberships[0]!.session, teams: some(TEAMS, 0.3) }) // duplicate roster rows
   const canvas = some(CANVAS, 0.6).map(name => ({ name, members: [...some(SESSIONS, 0.3), ...some(REMOTES, 0.25)] }))
   const cardCache = new Map<string, { card?: unknown }>()
   const nCards = Math.floor(rnd() * 3)
@@ -234,7 +209,7 @@ function world(): W {
   for (const id of some(['node-7', 7, 'agent-1', 'dsh/aaaaaaaa'], 0.3)) sessionNodes.set(String(id), { id })
   return {
     config: { team: 'dsh', teamScopeRouting: rnd() > 0.1 },
-    memberships, joined, canvas, cardCache, sessionNodes,
+    joined, canvas, cardCache, sessionNodes,
     cli: new Set(some(['ops-cli/a1b2c3d4e5f60718', 'someone'], 0.3)),
   }
 }
@@ -275,7 +250,7 @@ describe('gh#114 S1 differential: the replaced closures vs task-auth', () => {
   }, 60_000)
 
   it('reads happen at call time (records object built once, world mutated after)', () => {
-    const w: W = { config: { team: 'dsh', teamScopeRouting: true }, memberships: [], joined: [], canvas: [], cardCache: new Map(), sessionNodes: new Map(), cli: new Set() }
+    const w: W = { config: { team: 'dsh', teamScopeRouting: true }, joined: [], canvas: [], cardCache: new Map(), sessionNodes: new Map(), cli: new Set() }
     const rec = makeRecords(w)
     expect(callerAdmission(rec, 'x').ok).toBe(false)
     w.config.teamScopeRouting = false
@@ -286,8 +261,7 @@ describe('gh#114 S1 differential: the replaced closures vs task-auth', () => {
     w.cli.add('y'); expect(callerAdmission(rec, 'y')).toMatchObject({ ok: true, rule: 'cli-deposit' })
     w.joined.push('aaaaaaaa-1'); w.canvas.push({ name: 'ops', members: ['aaaaaaaa-1', 'qa/11112222'] })
     expect(callerAdmission(rec, 'qa/11112222')).toMatchObject({ ok: true, rule: 'remote-ref-foreign' })
-    w.cardCache.set('u', { card: { canvasOrg: [{ team: 'T', members: ['dsh/eeeeeeee', 'dsh/aaaaaaaa'] }] } })
-    w.memberships.push({ session: 'aaaaaaaa-1', teams: ['T'] })
+    w.cardCache.set('u', { card: { canvasOrg: [{ team: 'dsh/canvas/ops', members: ['dsh/eeeeeeee', 'dsh/aaaaaaaa'] }] } })
     expect(callerAdmission(rec, 'dsh/eeeeeeee')).toMatchObject({ ok: true, rule: 'peer-org' })
   })
 
