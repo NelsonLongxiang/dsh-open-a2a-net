@@ -1838,6 +1838,12 @@ describe('a2a session nodes (opt-in join)', () => {
       return woken
     })
     ctx.provide('sessionController', { resolveAgent: async (id: string) => ({ agent: await materialize(id) }) } as never)
+    // A route that reaches the wake reads the archived set once (the registry is an optional neighbour, read structurally) just
+    // before it joins or starts the materialization, so the count of those reads says how many requests got that far.
+    let wakeReads = 0
+    const archivedIds: string[] = []
+    Object.defineProperty(archivedIds, 'map', { value: (...args: Parameters<string[]['map']>) => { wakeReads += 1; return Array.prototype.map.apply(archivedIds, args) } })
+    ctx.provide('workspaceRegistry', { archivedSessionIds: archivedIds })
     apply(ctx, makeConfig({ sessionNodes: true, dshHome: home }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     const route = (team: string): Promise<Response> => globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
@@ -1848,7 +1854,15 @@ describe('a2a session nodes (opt-in join)', () => {
     // response can settle before the shared wake releases.
     const a = route('dsh/agent-1')
     const b = route('dsh/agent-1')
-    await new Promise(resolve => setTimeout(resolve, 30))
+    // Wait until both requests have reached the wake and the wake has started, not for a fixed 30 ms: under load that is too short for the first request to
+    // get there (the count then reads 0), and too short a window for the second to show up at all. The wake is gated, so a second
+    // materialization (no single-flight) is counted here, before the release; after the release the second request would find
+    // the woken agent live and never wake, so the closing count alone could not tell.
+    const baseline = wakeReads
+    await vi.waitFor(() => {
+      expect(wakeReads - baseline).toBeGreaterThanOrEqual(2)
+      expect(materialize).toHaveBeenCalled()
+    }, { timeout: 15_000, interval: 10 })
     expect(materialize).toHaveBeenCalledTimes(1)
     release?.()
     await expect(a.then(response => response.json())).resolves.toMatchObject({ delivered: true })
