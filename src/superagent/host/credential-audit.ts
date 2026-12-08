@@ -764,12 +764,12 @@ const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', '
  * A program that runs the program named after its own words: the short and long options that take a value, how many
  * operands come before the program, and the options after which the words that follow are not a program to run.
  */
-interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string } }
-const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself']): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }) })
+interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[] }
+const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself'], whole?: readonly string[]): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }), ...(whole === undefined ? {} : { whole }) })
 const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
   ['env', wrapper('uCP', ['--unset', '--chdir'])],
   // `sudo -e` edits the files that follow.
-  ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' })],
+  ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' }, ['--login'])],
   ['doas', wrapper('aCu')],
   ['timeout', wrapper('ks', ['--kill-after', '--signal'], 1)],
   ['time', wrapper('of', ['--output', '--format'])],
@@ -803,9 +803,9 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: n
     if (item === '--') { at += 1 + operands; return found() }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) { at++; continue }
     if (item.startsWith('--')) {
-      // A long option may be written short of its end.
+      // A long option may be written short of its end; `whole` ones take no value, though they also begin one that does.
       if (own.itself?.long.some(name => name.startsWith(item)) === true) as = own.itself.as
-      at += !item.includes('=') && own.long.some(name => name.startsWith(item)) ? 2 : 1
+      at += !item.includes('=') && own.whole?.includes(item) !== true && own.long.some(name => name.startsWith(item)) ? 2 : 1
       continue
     }
     // A bare `-` is a flag too (`env -`).
