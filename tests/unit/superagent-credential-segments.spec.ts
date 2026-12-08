@@ -279,6 +279,7 @@ describe('a command that reads nothing, whatever stands before it', () => {
     recordedOnly('env | grep -c netrc ; echo ~/.netrc')
     recordedOnly('timeout 5 ls ~/.ssh')
     recordedOnly('command -v id_rsa')
+    recordedOnly('command -v cat ~/.netrc')
   })
   it('a property read in a filter raises no card', () => {
     expect(card("jq 'select(.a.key)' data.json")).toEqual([])
