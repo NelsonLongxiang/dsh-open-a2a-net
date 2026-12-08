@@ -1,7 +1,7 @@
 /**
  * #967: whether the proposal behind a consent record can still be carried out. A proposal ends in more ways than being
  * withdrawn (replaced, refused, run through another confirmation, lost with a restart), and none of them is a decision on
- * the record, so it is asked of the proposal's own keeper when the records are read rather than hooked on each way out.
+ * the record, so it is asked of the proposal's own keeper when the records are looked at rather than hooked on each way out.
  * A keeper that is not there yet answers nothing: its records stay as they are.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/consent-liveness
  */

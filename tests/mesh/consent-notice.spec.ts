@@ -4,7 +4,7 @@
  * builder session as a host note. The note is not consent: before the decision nothing is sent and `apply` is refused; after
  * an approval `apply` goes through with no one typing anything; after a rejection it stays refused.
  */
-import { mkdirSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -250,23 +250,38 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
 describe('#967: a proposal that is over leaves nothing waiting for the owner', () => {
   type Fixture = Awaited<ReturnType<typeof boot>>
   const records = async (f: Fixture) => Object.fromEntries(((await json(await f.asOwner('GET', CONSENT))).records as Array<Record<string, any>>).map(r => [String(r.proposalId), r]))
+  const onDisk = (f: Fixture) => readFileSync(join(f.home, 'a2a', 'superagent', 'consent.json'), 'utf8')
+  const savedStatus = (f: Fixture, id: string) => (JSON.parse(onDisk(f)).records as Array<{ proposalId: string; status: string }>).find(r => r.proposalId === id)?.status
   const waiting = async (f: Fixture) => ((await json(await f.asOwner('GET', '/__dsh_a2a/state'))).ownerConsentWaiting.items as Array<{ proposalId: string }>).map(i => i.proposalId)
   const propose = async (f: Fixture, n: string) => { const out = await f.tool('superagent_blueprint_propose', f.builder, proposeOps(n)); expect(out, JSON.stringify(out)).toMatchObject({ ok: true }); return { id: String(out.id), hash: String(out.consentHash) } }
 
-  it('a withdrawn blueprint is off the status face and closed on the consent face, and cannot be approved afterwards', async () => {
+  it('a withdrawal closes the record at once; the status face drops it and the owner cannot approve it afterwards', async () => {
     const f = await boot()
     try {
       const gone = await propose(f, 'gone'), kept = await propose(f, 'kept'), late = await propose(f, 'late')
       expect(await waiting(f)).toEqual([gone.id, kept.id, late.id])
       expect(await f.tool('superagent_blueprint_withdraw', f.builder, { id: gone.id })).toMatchObject({ ok: true })
-      // The status face is read first: it does not depend on the owner's page having been opened.
+      // Saved as closed by the withdrawal itself, before anything is read.
+      expect([savedStatus(f, gone.id), savedStatus(f, kept.id)]).toEqual(['cancelled', 'pending'])
       expect(await waiting(f)).toEqual([kept.id, late.id])
       const listed = await records(f)
       expect(listed[gone.id]).toMatchObject({ status: 'cancelled', outcomeNote: 'the blueprint is withdrawn' })
       expect(listed[kept.id]).toMatchObject({ status: 'pending' })
-      // A click on a page drawn before the withdrawal, with no read in between.
+      // A click on a page drawn before the withdrawal.
       expect(await f.tool('superagent_blueprint_withdraw', f.builder, { id: late.id })).toMatchObject({ ok: true })
       const click = await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: late.id, contentHash: late.hash, decision: 'approve' })
+      expect(click.status).toBe(409)
+      expect(await json(click)).toMatchObject({ code: 'already-decided' })
+      expect(notices(f)).toHaveLength(0)
+    } finally { await f.dispose() }
+  })
+
+  it('a click on a proposal that ended some other way is refused, with no read in between', async () => {
+    const f = await boot()
+    try {
+      const run = await propose(f, 'click')
+      expect(await json(await f.asOwner('POST', '/__dsh_a2a/superagent/staffing', { action: 'agree', id: run.id }))).toMatchObject({ ok: true })
+      const click = await f.asOwner('POST', CONSENT, { kind: 'blueprint', proposalId: run.id, contentHash: run.hash, decision: 'approve' })
       expect(click.status).toBe(409)
       expect(await json(click)).toMatchObject({ code: 'already-decided' })
       expect(notices(f)).toHaveLength(0)
@@ -300,7 +315,11 @@ describe('#967: a proposal that is over leaves nothing waiting for the owner', (
       const router = f.router
       const dispatch = async (text: string) => { const out = await f.tool('superagent_rules_propose', router, { scope: 'dispatch', text, reason: 'r' }); expect(out, JSON.stringify(out)).toMatchObject({ ok: true }); return String(out.proposal_id) }
       const first = await dispatch('first text'), second = await dispatch('second text')
+      const before = onDisk(f)
       expect(await waiting(f)).toEqual([second])
+      // The status face only leaves the replaced one out: it writes nothing.
+      expect(onDisk(f)).toBe(before)
+      expect(savedStatus(f, first)).toBe('pending')
       expect((await records(f))[first]).toMatchObject({ status: 'cancelled', outcomeNote: 'the rule proposal was replaced or is gone' })
 
       const saved = await json(await f.asOwner('POST', '/__dsh_a2a/superagent', { action: 'settings', teamId, settings: { dispatch: 'written by the owner', repos: { [MEMBER_ID]: 'octo/demo' } } }))

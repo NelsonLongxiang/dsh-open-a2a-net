@@ -8,7 +8,7 @@
  *   Model calls, RPC prompts, owner delegates, `a2a-owner-proxy`, and plain chat text (e.g. "不要做" / "先等等")
  *   can never confirm.
  * - Any content mutation after confirmation invalidates the confirmation (`content-changed`) and requires re-confirmation.
- * - A record whose proposal can no longer be carried out is closed (`closeDead`, asked by consent-liveness.ts before reads).
+ * - A record whose proposal can no longer be carried out is closed (`closeDead` with consent-liveness.ts: at a withdrawal and before the owner's consent face answers).
  * - When `superagentStructuredConsent` is explicitly `false`, callers keep the old D9/D10 timestamp gate (kept for one more
  *   version, then the owner decides whether to remove it).
  * - #967 S1 review: with a `path`, records survive a restart (one JSON document, written atomically after every change). A

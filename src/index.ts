@@ -159,7 +159,7 @@ import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
 import { deadProposal } from './superagent/host/consent-liveness.ts'
-import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
+import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
 import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
@@ -2044,7 +2044,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       registerAdminFaces(webServer, {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
-        ownerConsentWaiting: () => { if (!structuredConsent) return undefined; closeDeadConsents(); return consentWaiting(consentGate.list(), Date.now(), consentGate.loadError !== undefined) },
+        ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
         a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, teamMemberships, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
@@ -2318,11 +2318,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #967 S1 review: consent records survive a restart, so an upgrade or a restart does not strand a pending proposal.
   const consentGate = new StructuredConsentGate(undefined, join(home, 'a2a', 'superagent', 'consent.json'))
   if (consentGate.loadError !== undefined) logger.warn('a2a: %s', consentGate.loadError)
-  // #967: before the records are read, those of proposals that are over are closed. A failure leaves them as they were.
+  // #967: a proposal that is over leaves nothing to decide. Its record is closed when it is withdrawn and before the owner's
+  // consent face lists or decides; the state face only leaves it out. A keeper that fails leaves the records as they were.
   let issueDraftOpen: ((id: string) => boolean) | undefined
+  const deadConsent = (record: ConsentRecord): string | undefined => {
+    try { return deadProposal(record, { staffing: () => staffing, ruleChanges: () => superagentTeams?.all().map(team => team.ruleChanges), issueDraftOpen: id => issueDraftOpen?.(id) }) }
+    catch (error) { logger.warn('a2a: could not tell whether a consent record is still open: %s', String(error)); return undefined }
+  }
   const closeDeadConsents = (): void => {
-    try { consentGate.closeDead(record => deadProposal(record, { staffing: () => staffing, ruleChanges: () => superagentTeams?.all().map(team => team.ruleChanges), issueDraftOpen: id => issueDraftOpen?.(id) })) }
-    catch (error) { logger.warn('a2a: structured consent records were not swept: %s', String(error)) }
+    try { consentGate.closeDead(deadConsent) } catch (error) { logger.warn('a2a: structured consent records were not closed: %s', String(error)) }
   }
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
@@ -2595,6 +2599,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onWithdrawn: (id, reason) => {
       superagentTeams?.all().forEach(team => team.voidBlueprintCard(id))
       blueprintCards?.withdrawn(id, reason)
+      closeDeadConsents()
     }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
