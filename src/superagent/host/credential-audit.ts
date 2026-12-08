@@ -19,22 +19,57 @@ import { posix } from 'node:path'
 /** What a call can touch. */
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
-const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
+const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
   /[\w-]\.(pem|p12|key)(["'\s]|$)/,
   /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
   /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
   /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
   /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
-  /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
+  inOneWord(/\/keys?\//, rest => /\.(json|pem|key)\b/.test(rest)), /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
   // and the ygl workspace database files.
-  /\bcli\.json\b/, /\.dsh\/state\//, /\.dsh\/profiles\/[^\s"']*cordis[^\s"'/]*\.ya?ml/, /ygl[^\s"']*\.db\b/,
+  /\bcli\.json\b/, /\.dsh\/state\//, inOneWord(/\.dsh\/profiles\//, rest => rest.split('/').some(part => after(part, /cordis/, /\.ya?ml/))), inOneWord(/ygl/, rest => /\.db\b/.test(rest)),
 ]
+/**
+ * The answer of /head[^\s"']*tail/, read once per word: the text is cut at spaces and quotes, `head` is found at its first
+ * place in a word and `tail` is asked about what follows it.
+ */
+function inOneWord(head: RegExp, tail: (rest: string) => boolean): Pick<RegExp, 'test'> {
+  return { test: text => text.split(/[\s"']/).some(word => { const found = head.exec(word); return found !== null && tail(word.slice(found.index + found[0].length)) }) }
+}
+/** Whether `tail` occurs anywhere after the first `head` of `text`. */
+function after(text: string, head: RegExp, tail: RegExp): boolean {
+  const found = head.exec(text)
+  return found !== null && tail.test(text.slice(found.index + found[0].length))
+}
 const SECRETS_DIR = /\/secrets?(\/|["'\s]|$)/
-const SECRETS_TOKEN = /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g
-const REPO_SECRETS_SOURCE = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\/(?:[^\s"'=]*\/)?secrets?(?:\/[^\s"']*)?\.(?:[cm]?[jt]sx?|md)$/i
+/**
+ * Every /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g match of `text`, in one pass: a match starts where its run of characters
+ * does, takes the last `/secret` of that run, and when a `/` follows it goes on to the next space or quote.
+ */
+function secretsTokens(text: string): string[] {
+  const out: string[] = []
+  const run = /[^\s"'=]+/g
+  const below = /[^\s"']*/y
+  for (let found = run.exec(text); found !== null; found = run.exec(text)) {
+    const at = found[0].lastIndexOf('/secret')
+    if (at < 0) continue
+    let end = found.index + at + (found[0][at + 7] === 's' ? 8 : 7)
+    if (text[end] === '/') {
+      below.lastIndex = end
+      below.exec(text)
+      end = run.lastIndex = below.lastIndex
+    }
+    out.push(text.slice(found.index, end))
+  }
+  return out
+}
+// A repository source or doc file, asked of a `secretsTokens` match: such a match ends in one of these suffixes only when
+// its `secret(s)` is a folder, so the two ends are all there is to look at.
+const REPO_ROOT = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\//i
+const SOURCE_SUFFIX = /\.(?:[cm]?[jt]sx?|md)$/i
 const SECRETS_CONFIG_NAME = /(?:^|\/)(?:config|credentials?|prod|secrets?)\.[^/]+$/i
 const TEST_FILE_SUFFIX = /\.(?:spec|test)\.[cm]?[jt]sx?$/i
 const PROTECTED_ROOT = /(^|\/)(\.ssh|\.a2a|\.aws|\.dsh|\.config|\.claude|etc|run|var)\/|\/(private\/)?tmp\/claude-\d+\//
@@ -51,10 +86,10 @@ const OTHER_SESSION: readonly RegExp[] = [/\/(private\/)?tmp\/claude-\d+\//, /\.
 function matchesFile(text: string): boolean {
   if (CREDENTIAL_FILE_STRICT.some(re => re.test(text))) return true
   if (!SECRETS_DIR.test(text)) return false
-  const tokens = text.match(SECRETS_TOKEN)
-  if (tokens === null || tokens.length === 0) return true
+  const tokens = secretsTokens(text)
+  if (tokens.length === 0) return true
   return tokens.some(tok => !(
-    REPO_SECRETS_SOURCE.test(tok)
+    REPO_ROOT.test(tok) && SOURCE_SUFFIX.test(tok)
     && !PROTECTED_ROOT.test(tok)
     && (TEST_FILE_SUFFIX.test(tok) || !SECRETS_CONFIG_NAME.test(tok))
   ))
@@ -104,12 +139,22 @@ function callText(args: unknown): string {
   return out.join('\n')
 }
 
+/** For a shell call, the files its syntax opens. A command that cannot be walked leaves the scan of its text to speak. */
+function openedByCommand(args: unknown): string[] {
+  if (args === null || typeof args !== 'object') return []
+  const record = args as Record<string, unknown>
+  const command = typeof record.command === 'string' ? record.command : record.CommandLine
+  if (typeof command !== 'string' || !/[<>@:]/.test(command)) return []
+  try { return namedByShell(command) } catch { return [] }
+}
+
 /** The kinds of sensitive place a tool call touches; empty when it touches none. */
 export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
-  if (matchesFile(text)) kinds.push('credential-file')
+  const opened = openedByCommand(args)
+  if (matchesFile(text) || opened.some(name => matchesFile(name))) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
@@ -141,12 +186,36 @@ export interface CredentialVerdict {
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
 }
 
-const YGL_DB_TOKEN = /[^\s"'=<>|;()]*ygl[^\s"'=<>|;()]*\.db\b/g
-const YGL_DB_ONLY = /ygl[^\s"']*\.db$/
+/** `value` without the quotes in front of it, and the quotes and closing marks behind it. Walked from both ends. */
+function unwrapped(value: string): string {
+  let from = 0, to = value.length
+  while (from < to && (value[from] === '"' || value[from] === "'")) from++
+  while (to > from && '\'",;)]}'.includes(value[to - 1]!)) to--
+  return value.slice(from, to)
+}
+
+/**
+ * `text` with each ygl database name handed to `replace`: in a run free of separators, from its start through the last
+ * `.db` that follows `ygl`. One pass over each run: a pattern with a wildcard on both sides costs the square of a long one.
+ */
+function replaceYglDbTokens(text: string, replace: (token: string) => string): string {
+  return text.replace(/[^\s"'=<>|;()]+/g, run => {
+    const ygl = run.indexOf('ygl')
+    let end = -1
+    for (let at = ygl < 0 ? -1 : run.indexOf('.db', ygl + 3); at >= 0; at = run.indexOf('.db', at + 1)) {
+      if (!/\w/.test(run[at + 3] ?? '')) end = at + 3
+    }
+    return end < 0 ? run : replace(run.slice(0, end)) + run.slice(end)
+  })
+}
+/** The answer of /ygl[^\s"']*\.db$/: the text ends in `.db` and its last word has `ygl` before that. */
+function endsInYglDb(text: string): boolean {
+  return text.endsWith('.db') && text.slice(0, -3).split(/[\s"']/).at(-1)!.includes('ygl')
+}
 
 /** Normalize a file path for containment checks and 24h dedup: expand `~`, convert `\`, resolve `.`/`..`, trim trailing `/`. */
 export function normalizeAuditPath(raw: string, homeDir: string = homedir()): string {
-  const cleaned = raw.trim().replace(/^['"]+|['",;)\]}]+$/g, '').replace(/\\/g, '/')
+  const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
   if (cleaned === '') return ''
   const normHome = homeDir.replace(/\\/g, '/').replace(/\/+$/, '')
   let expanded = cleaned
@@ -176,12 +245,12 @@ function isUnderDir(candidate: string, dir: string, homeDir: string): boolean {
 
 /** True iff `token` refers to a `ygl*.db` file strictly inside `ownYglHome` (expanding `$YGL_HOME` only when bound to `ownYglHome`). */
 function isOwnYglDbToken(token: string, ownYglHome: string, homeDir: string, boundYglHome?: string): boolean {
-  let candidate = token.trim().replace(/^['"]+|['",;)\]}]+$/g, '')
+  let candidate = unwrapped(token.trim())
   if (boundYglHome !== undefined && normalizeAuditPath(boundYglHome, homeDir) === normalizeAuditPath(ownYglHome, homeDir)) {
     candidate = candidate.replace(/\$\{YGL_HOME\}|\$YGL_HOME\b/g, ownYglHome)
   }
   const norm = normalizeAuditPath(candidate, homeDir)
-  return YGL_DB_ONLY.test(norm) && isUnderDir(norm, ownYglHome, homeDir)
+  return endsInYglDb(norm) && isUnderDir(norm, ownYglHome, homeDir)
 }
 
 /**
@@ -210,9 +279,9 @@ function isMcpYglOwnOnly(args: unknown, ownYglHome: string, homeDir: string): bo
   const text = callText(args)
   let foundYglDb = false
   let allOwn = true
-  const stripped = text.replace(YGL_DB_TOKEN, token => {
+  const stripped = replaceYglDbTokens(text, token => {
     foundYglDb = true
-    const clean = token.trim().replace(/^['"]+|['",;)\]}]+$/g, '')
+    const clean = unwrapped(token.trim())
     const isBare = !clean.includes('/') && !clean.includes('\\') && !clean.startsWith('~') && !clean.includes('$')
     if (isBare || isOwnYglDbToken(clean, ownYglHome, homeDir)) return ' '
     allOwn = false
@@ -257,7 +326,7 @@ function yglCliOwnContext(
 
 /** Return a canonical dedup key ONLY for unambiguous absolute or `~`-rooted paths without `$` shell variables (#1243 review #1). */
 function dedupPathOf(raw: string, homeDir: string): string | undefined {
-  const cleaned = raw.trim().replace(/^['"]+|['",;)\]}]+$/g, '').replace(/\\/g, '/')
+  const cleaned = unwrapped(raw.trim()).replace(/\\/g, '/')
   if (cleaned === '' || cleaned.includes('$')) return undefined
   if (!(cleaned === '~' || cleaned.startsWith('~/') || cleaned.startsWith('/') || /^[A-Za-z]:\//.test(cleaned))) return undefined
   const norm = normalizeAuditPath(cleaned, homeDir)
@@ -464,11 +533,163 @@ function segments(command: string): string[] {
     }
     if (ch === '"' || ch === "'") { quote = ch; current += ch; continue }
     const next = command[i + 1] ?? '', prev = command[i - 1] ?? ''
-    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && !/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))
+    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && (next === '&' || (!/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))))
     if (split) { out.push(current); current = ''; if ((ch === '|' || ch === '&') && next === ch) i++; continue }
     current += ch
   }
   out.push(current)
+  return out
+}
+
+/** A flag whose value is a file the program reads, whatever the program does with its other arguments. */
+const READS_FILE_FLAG = /^--(?:from-file|to-file|files0-from)=(.+)$/
+
+/** `env`'s own options that take the next word with them. */
+const ENV_VALUE_OPTS = new Set(['-u', '--unset', '-C', '--chdir'])
+
+/** git's options before the subcommand that take the next word with them. */
+const GIT_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'])
+
+/** Where git's subcommand stands, past its own options. */
+function gitSubcommandAt(rest: readonly string[]): number {
+  let i = 0
+  while (i < rest.length && rest[i]!.startsWith('-')) i += GIT_VALUE_OPTS.has(rest[i]!) ? 2 : 1
+  return i
+}
+
+/**
+ * The segment with its redirections taken out: `command` is what is left, `targets` are the files the shell opens for it
+ * (`<file`, `>file`, `>>file`, `2>file`, `&>file`, with or without a space, anywhere in the segment). A quoted or escaped
+ * sign is text, `<<` takes text, and `>&1` copies a descriptor.
+ */
+function redirections(segment: string): { command: string; targets: string[] } {
+  const out: string[] = [], targets: string[] = []
+  let quote = '', i = 0
+  while (i < segment.length) {
+    const ch = segment[i]!
+    // A substitution has quoting of its own and is read on its own: it passes through as it is.
+    if (quote !== "'" && (ch === '`' || (ch === '$' && segment[i + 1] === '('))) {
+      const close = ch === '`' ? segment.indexOf('`', i + 1) : endOfSub(segment, i + 2)
+      const end = close < 0 ? segment.length : close + 1
+      out.push(segment.slice(i, end))
+      i = end
+      continue
+    }
+    if (quote !== '') {
+      if (quote === '"' && ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+      if (ch === quote) quote = ''
+      out.push(ch); i++
+      continue
+    }
+    if (ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+    if (ch === '"' || ch === "'") { quote = ch; out.push(ch); i++; continue }
+    // `<(…)` and `>(…)` are process substitutions, not files.
+    if ((ch !== '<' && ch !== '>') || segment[i + 1] === '(') { out.push(ch); i++; continue }
+    if (ch === '<' && segment[i + 1] === '<') { while (segment[i] === '<') { out.push('<'); i++ } continue }
+    let j = i + 1
+    if (segment[j] === '>' || (ch === '>' && segment[j] === '|')) j++
+    if (segment[j] === '&') j++
+    dropDescriptor(out)
+    while (segment[j] === ' ' || segment[j] === '\t') j++
+    let target = '', inside = ''
+    for (; j < segment.length; j++) {
+      const c = segment[j]!
+      if (inside !== '') { if (c === inside) inside = ''; else target += c; continue }
+      if (c === '"' || c === "'") inside = c
+      else if (c === '\\' && j + 1 < segment.length) target += segment[++j]!
+      else if (/[\s<>();&|]/.test(c)) break
+      else target += c
+    }
+    if (target !== '' && !/^(?:\d+|-)$/.test(target)) targets.push(target)
+    out.push(' ')
+    i = j
+  }
+  return { command: out.join(''), targets }
+}
+
+/** Take off the descriptor number (a word of digits only) or the `&` written right before a redirect sign. */
+function dropDescriptor(out: string[]): void {
+  let k = out.length
+  while (k > 0 && /^\d$/.test(out[k - 1]!)) k--
+  if (k < out.length && (k === 0 || /^[\s({]$/.test(out[k - 1]!))) out.length = k
+  else if (out[out.length - 1] === '&') out.pop()
+}
+
+/** git's subcommands whose arguments may name a file at a revision, `<rev>:path`. */
+const GIT_REVISION_PATHS = new Set(['show', 'cat-file', 'diff', 'archive'])
+
+/** The `path` of each `<rev>:path` argument of a git call. */
+function gitRevisionPaths(rest: readonly string[]): string[] {
+  const at = gitSubcommandAt(rest)
+  if (!GIT_REVISION_PATHS.has(rest[at] ?? '')) return []
+  return rest.slice(at + 1).filter(item => !item.startsWith('-') && item.includes(':')).map(item => item.slice(item.lastIndexOf(':') + 1))
+}
+
+/** What a request program sends for a word with `@` in it (`@file`, `name=@file`). */
+const sentByAt = (word: string): string | undefined => { const at = word.indexOf('@'); return at < 0 ? undefined : word.slice(at + 1) }
+
+/**
+ * The files a shell command opens by its syntax, which a scan of its text does not see: redirections, `@file` handed to a
+ * request program and git's `<rev>:path`, in substitutions and `-c` scripts too.
+ */
+function namedByShell(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out: string[] = depth < 3 ? substitutions(text).flatMap(inner => namedByShell(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const { command: bare, targets } = redirections(segment)
+    out.push(...targets)
+    const w = fromProgram(words(bare))
+    if (w.length === 0) continue
+    const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
+    const rest = w.slice(1)
+    if (REQUESTS.has(verb)) for (const word of rest) { const sent = sentByAt(word); if (sent !== undefined) out.push(sent) }
+    if (verb === 'git') out.push(...gitRevisionPaths(rest))
+    if (SHELLS.has(verb) && depth < 2) {
+      const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
+      if (at >= 0 && rest[at + 1] !== undefined) out.push(...namedByShell(rest[at + 1]!, depth + 1))
+    }
+  }
+  return out
+}
+
+/** Words that stand before the program a segment runs. */
+const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+
+/** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
+function fromProgram(list: readonly string[]): string[] {
+  let at = 0
+  while (at < list.length) {
+    const head = list[at]!.replace(/^[({]+/, '')
+    if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
+    // `env [options] [NAME=value]… program`: the program is what runs. With no program, env only prints.
+    if (head === 'env' || head.endsWith('/env')) {
+      at++
+      while (at < list.length && (list[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[at]!))) at += ENV_VALUE_OPTS.has(list[at]!) ? 2 : 1
+      continue
+    }
+    return [head, ...list.slice(at + 1)]
+  }
+  return []
+}
+
+/** A flag that only leaves files out: its value is not something the program reads. */
+const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
+
+/** `value` without the quotes at either end. Walked from both ends: a pattern anchored at the end costs the square of a long run. */
+function unquoted(value: string): string {
+  let from = 0, to = value.length
+  while (from < to && (value[from] === '"' || value[from] === "'")) from++
+  while (to > from && (value[to - 1] === '"' || value[to - 1] === "'")) to--
+  return value.slice(from, to)
+}
+
+/** The values of `--flag=value` arguments, without their quotes. */
+function flagValues(rest: readonly string[]): string[] {
+  const out: string[] = []
+  for (const item of rest) {
+    const m = /^--?([A-Za-z][\w.-]*)=(.+)$/.exec(item)
+    if (m !== null && !LEAVES_OUT_FLAG.test(m[1]!)) out.push(unquoted(m[2]!))
+  }
   return out
 }
 
@@ -479,16 +700,23 @@ function segments(command: string): string[] {
  */
 function endOfSub(command: string, from: number): number {
   let single = false, double = false, depth = 0
+  // The state of each enclosing $( ), outermost first.
+  const outer: Array<{ double: boolean; depth: number }> = []
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
     if (single) { if (ch === "'") single = false; continue }
     if (ch === '\\') { j++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '(') { outer.push({ double, depth }); double = false; depth = 0; j++; continue }
     if (double) continue
     if (ch === '(') depth++
-    else if (ch === ')') { if (depth === 0) return j; depth-- }
+    else if (ch === ')') {
+      if (depth > 0) { depth--; continue }
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      ;({ double, depth } = enclosing)
+    }
   }
   return command.length
 }
@@ -550,26 +778,17 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
 
   let exportedYglHome: string | undefined
   for (const segment of segments(text)) {
-    let w = words(segment)
+    const { command: bare, targets } = redirections(segment)
+    const all = words(bare)
+    const w = fromProgram(all)
+    // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
     let segYglHome: string | undefined
-    while (w.length > 0 && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || ['sudo', 'time', 'nohup', 'command', 'exec', 'builtin'].includes(w[0]!))) {
-      const yglAssign = /^YGL_HOME=(.*)$/.exec(w[0]!)
+    for (const word of all.slice(0, all.length - w.length)) {
+      const yglAssign = /^YGL_HOME=(.*)$/.exec(word)
       if (yglAssign !== null) segYglHome = yglAssign[1]!
-      w = w.slice(1)
     }
-    if (w.length === 0) {
-      if (segYglHome !== undefined) exportedYglHome = segYglHome
-      continue
-    }
-    const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
+    const verb = (w[0]?.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
-    if (verb === 'export') {
-      for (const item of rest) {
-        const yglAssign = /^YGL_HOME=(.*)$/.exec(item)
-        if (yglAssign !== null) exportedYglHome = yglAssign[1]!
-      }
-      continue
-    }
     const effectiveYglHome = segYglHome ?? exportedYglHome
     const yglCtx = kind === 'credential-file'
       ? yglCliOwnContext(verb, rest, effectiveYglHome, ownYglHome, homeDir)
@@ -578,7 +797,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
       kind === 'credential-file' && yglCtx.isOwn && ownYglHome !== undefined && isOwnYglDbToken(item, ownYglHome, homeDir, yglCtx.boundHome)
     const stripOwnYglTokens = (s: string): string => {
       if (!(kind === 'credential-file' && yglCtx.isOwn && ownYglHome !== undefined)) return s
-      return s.replace(YGL_DB_TOKEN, tok => isOwnYglDbToken(tok, ownYglHome, homeDir, yglCtx.boundHome) ? ' ' : tok)
+      return replaceYglDbTokens(s, tok => isOwnYglDbToken(tok, ownYglHome, homeDir, yglCtx.boundHome) ? ' ' : tok)
     }
     const protectedHere = (item: string): boolean => {
       if (isExemptOwnYgl(item)) return false
@@ -594,20 +813,26 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
 
     // A redirect reads or writes its target: < file reads it, > file writes it.
-    for (let i = 0; i < rest.length; i++) {
-      const word = rest[i]!
-      const m = /^(\d?)(>>?|<)(.*)$/.exec(word)
-      if (m !== null && !word.startsWith('<<') && !word.startsWith('>&')) {
-        const target = m[3]! !== '' ? m[3]! : (rest[i + 1] ?? '')
-        recordMatch(target)
-      }
+    for (const target of targets) recordMatch(target)
+    if (w.length === 0) {
+      if (segYglHome !== undefined) exportedYglHome = segYglHome
+      continue
     }
+    if (verb === 'export') {
+      for (const item of rest) {
+        const yglAssign = /^YGL_HOME=(.*)$/.exec(item)
+        if (yglAssign !== null) exportedYglHome = yglAssign[1]!
+      }
+      continue
+    }
+    if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) { hitCard = true; unresolved = true }
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
       for (let i = 0; i < rest.length; i++) {
         const word = rest[i]!
-        const sent = /@(.+)$/.exec(word)?.[1] ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
+        const sent = sentByAt(word) ?? /^(?:--upload-file|--post-file|--body-file)=(.+)$/.exec(word)?.[1]
+          ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
         if (sent !== undefined) recordMatch(sent)
       }
       continue
@@ -664,7 +889,9 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     const plain = rest.filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item))
     if (verb === 'git') {
-      if (rest[0] !== undefined && GIT_READS.has(rest[0])) for (const item of plain.slice(1)) recordMatch(item)
+      const at = gitSubcommandAt(rest)
+      if (GIT_READS.has(rest[at] ?? '')) for (const item of rest.slice(at + 1)) { if (!item.startsWith('-') && !/^\d?[<>]/.test(item)) recordMatch(item) }
+      for (const path of gitRevisionPaths(rest)) recordMatch(path)
       continue
     }
     if (READS.has(verb)) {
@@ -673,12 +900,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    for (const item of rest) {
-      if (/^\d?[<>]/.test(item)) continue
-      const flagVal = /^--?[A-Za-z0-9_-]+=(.+)$/.exec(item)?.[1]
-      const candidate = flagVal ?? (item.startsWith('-') ? undefined : item)
-      if (candidate !== undefined && /[/~]|^\./.test(candidate)) recordMatch(candidate)
-    }
+    for (const item of [...plain, ...flagValues(rest)]) { if (/[/~]|^\./.test(item)) recordMatch(item) }
   }
   return { card: hitCard, paths: unresolved ? [] : [...foundPaths].sort(), unresolved }
 }
@@ -777,7 +999,8 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
   const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
   // Scan to the top-level '=' using the same balanced-pattern splitter as paramNames; the first '}' may be nested.
   const destructure = /(?:const|let|var)\s*(?=\{)/g
-  const callback = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
+  // The receiver is taken from the start of its run of name characters, after any digits or dots.
+  const callback = /(?<![\w$.])[\d.]*([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
   for (let pass = 0; pass < 3; pass++) {
     let m: RegExpExecArray | null
     decl.lastIndex = 0
