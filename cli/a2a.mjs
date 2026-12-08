@@ -2452,6 +2452,8 @@ async function main() {
     const reminders=(s.tasks??[]).filter(t=>t.reminderAttempts!==undefined)
     if(reminders.length)console.log(`reconcile   ${reminders.length} task(s) reminded; ${reminders.filter(t=>t.repeatedlyUnreconciled).length} 多次提醒未对账; wait for target reconciliation, no automatic settlement`)
     console.log(`host        ${home()}  version=${String(s.version ?? '?')}  peers=${String((s.peers ?? []).length)}`)
+    const { consentWaitingLines } = await import('./consent-waiting.mjs')
+    for (const text of consentWaitingLines(s, home())) console.log(text)
     if (s.settlement?.enforceRefused) console.log(`settlement  mode=${String(s.settlement.mode)}; enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
     for (const p of s.peers ?? []) console.log(`  peer ${String(p.url).padEnd(34)} link=${String(p.link ?? 'stranger')}`)
     const inflight = s.inFlight ?? []

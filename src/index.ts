@@ -159,7 +159,9 @@ import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'; import { readSeatStatus } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
-import { StructuredConsentGate } from './superagent/host/consent-gate.ts'
+import { consentWaiting } from './superagent/host/consent-waiting.ts'
+import { deadProposal } from './superagent/host/consent-liveness.ts'
+import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
 import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
@@ -2044,6 +2046,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       registerAdminFaces(webServer, {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
+        ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
         a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, teamMemberships, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
@@ -2318,6 +2321,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // #967 S1 review: consent records survive a restart, so an upgrade or a restart does not strand a pending proposal.
   const consentGate = new StructuredConsentGate(undefined, join(home, 'a2a', 'superagent', 'consent.json'))
   if (consentGate.loadError !== undefined) logger.warn('a2a: %s', consentGate.loadError)
+  // #967: a proposal that is over leaves nothing to decide. Its record is closed when it is withdrawn and before the owner's
+  // consent face lists or decides; the state face only leaves it out. A keeper that fails leaves the records as they were.
+  let issueDraftOpen: ((id: string) => boolean) | undefined
+  const deadConsent = (record: ConsentRecord): string | undefined => {
+    try { return deadProposal(record, { staffing: () => staffing, ruleChanges: () => superagentTeams?.all().map(team => team.ruleChanges), issueDraftOpen: id => issueDraftOpen?.(id) }) }
+    catch (error) { logger.warn('a2a: could not tell whether a consent record is still open: %s', String(error)); return undefined }
+  }
+  const closeDeadConsents = (): void => {
+    try { consentGate.closeDead(deadConsent) } catch (error) { logger.warn('a2a: structured consent records were not closed: %s', String(error)) }
+  }
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
@@ -2590,6 +2603,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onWithdrawn: (id, reason) => {
       superagentTeams?.all().forEach(team => team.voidBlueprintCard(id))
       blueprintCards?.withdrawn(id, reason)
+      closeDeadConsents()
     }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
@@ -2691,18 +2705,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }, new BlueprintCardLedger(join(home, 'a2a', 'blueprint-cards.json')))
     whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
 withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : { card: row.card, state: row.state } } } }))
-    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
+    whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
       onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
-    registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
+    issueDraftOpen = registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
-    })
+    }).draftOpen
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
