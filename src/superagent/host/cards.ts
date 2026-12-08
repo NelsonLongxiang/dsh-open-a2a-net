@@ -22,6 +22,7 @@ import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import { ASSISTANT_PRESET, MEMBER_PRESETS, OBSERVER_PRESET, ROUTER_PRESET, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, observerActor, observerOfActor, proposerKind, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
+import { proxyOfTrigger, proxySignature } from './note-author.ts'
 import type { PersonMessage, WorkbenchVia } from './deps.ts'
 import { YGL_UNKNOWN, type YglCapabilities } from './ygl-home.ts'
 
@@ -110,7 +111,7 @@ export function candidateCard(candidate: Candidate, settings?: Pick<TeamSettings
     `[superagent candidate] eval ${candidate.evalId} · strength ${candidate.strength} · policy ${candidate.policyVersion}`,
     `thread ${candidate.thread.key}`,
     '',
-    ...candidate.triggers.flatMap(t => [`trigger ${t.id} · ${t.actor.source}:${t.actor.id}${t.addressed !== undefined ? ` · addressed (${t.addressed})` : ''} · ${t.at}${requeued.has(t.id) ? ' · judged before: a person asked for a fresh judgement of this message' : ''}`, clip(t.text), '']),
+    ...candidate.triggers.flatMap(t => [`trigger ${t.id} · ${proxyOfTrigger(t) !== undefined ? `${proxySignature(proxyOfTrigger(t)!)} (the owner's delegate, NOT the owner's own words) · ` : ''}${t.actor.source}:${t.actor.id}${t.addressed !== undefined ? ` · addressed (${t.addressed})` : ''} · ${t.at}${requeued.has(t.id) ? ' · judged before: a person asked for a fresh judgement of this message' : ''}`, clip(t.text), '']),
   ]
   // #172 keeps 已验证来源 for a bound root-card origin, so a linked CLI identity's message opens with 未验证（cli-identity）.
   // That line is the network's, and it read to the router as this team's verdict on a sender its scope had already checked.
