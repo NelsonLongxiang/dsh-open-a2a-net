@@ -50,7 +50,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
-对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks [--readiness] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
@@ -58,7 +58,7 @@ superagent: superagent request <text…> [--thread ID] · superagent reevaluate 
 user:     user issue [--name N] [--days D] [--dsh-home DIR] · user import --token-file F · user pair [--name N] [--days D] · user list · user delegates audit [--delegate ID] [--limit N] · user revoke <id> · user nodes
           · user score <number> <1-5> "<reason>" [--feedback TEXT] [--team ID]
           · user teams · user state --team ID [--only SECTIONS] [--open-only] [--summary] [--summary-max N] · user watch --team ID [--focus REGEX] [--interval 60] [--max-retries 3] [--json] · user decisions · user decide <card id> (--approve | --option TEXT|o2|2 [--note T] [--file PATH] [--file-ref REF] | --withdraw --reason TEXT [--question-version QV | --confirm-current]) · user withdraw <card id> --reason TEXT [--team ID] [--question-version QV | --confirm-current]
-          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
+          · user canvas label <name> (<label…> | --clear) · user request --team ID <text…> · user request status --team ID <trigger id> · user request status --team ID --ticket ID <input id> · user sessions [--team T] · user session read <id> [--before N] [--limit N] [--chars N] · user session state <id> · user session prompt <id> (--steer|--queue|--wake) [--request-id R] -- <text…> · user session stop <id> [--request-id R] · user session release arm <id> (--steer|--queue|--wake) --when idle:N|at:ISO [--expires-hours H] [--request-id R] -- <text…> · user session release withdraw <release id> · user session release list [<id>] · user answer --team ID <ticket id> [<text…>] [--option O] [--file PATH] [--file-ref REF] · user ticket priority --team ID <ticket id> [--level priority|normal] [--member SEAT|--clear-member] --reason TEXT [--approval REF] · user ticket stop --team ID <ticket id> --reason TEXT · user ticket release-slot --team ID <ticket id> --operation-id ID --assignment ID --run RUN --pr REF --head SHA --base SHA --tree SHA --verdict PASS|FAIL|MERGED --cleanup --reason TEXT [--approval REF] · user ticket supersede --team ID <old ticket id> --replacement <ticket id> --operation-id ID --run RUN --shared-ref REF --reason TEXT [--approval REF] [--member SEAT] [--level priority|normal] · user api <GET|POST> <path> [--data JSON|@file]
           · user node status [--all] · user node install <tgz> [--restart] [--force-deps] · user node rollback [backup id] [--restart] · user node restart
           · user builder inventory [--all] · list [--all] · plan · request · thread · answer · show · review · withdraw   (the team builders)
           · user window [--all] [--expect <file>] [--json]   (read-only evidence pack for closing the OriginClaim unbound window, #64)
@@ -124,7 +124,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--delegate'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -1475,6 +1475,12 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     printOut(await userCall('POST', '/__dsh_a2a/superagent/decisions', { teamId: targetTeamId, id, how: has('--approve') ? 'approve' : 'choose', ...(qv !== undefined ? { questionVersion: qv } : {}), ...(flag('--option') !== undefined ? { option: flag('--option') } : {}), ...(flag('--note') !== undefined ? { note: flag('--note') } : {}), ...(refs.length > 0 ? { files: refs } : {}) }), () => console.log(`[user] ${id} decided`))
     return
   }
+  if (sub === 'request' && words.length === 2 && words[0] === 'status' && flag('--ticket') !== undefined) {
+    // #929: where one input of a ticket stands — the id a plain note's answer returned
+    if (team === undefined) usage('usage: a2a user request status --team ID --ticket ID <input id>')
+    printOut(await userCall('POST', '/__dsh_a2a/superagent', { action: 'request-status', teamId: team, ticket_id: flag('--ticket'), input_id: words[1] }), out => { const d = out.delivery ?? {}; console.log(`[user] ${String(out.inputId)} on ${String(out.ticketId)} · ${String(d.state)}${d.deliveredAt !== undefined ? ' · delivered ' + String(d.deliveredAt) : ''}${d.readAt !== undefined ? ' · read ' + String(d.readAt) : ''}`) })
+    return
+  }
   if (sub === 'request' && words.length === 2 && words[0] === 'status' && /^wb-[0-9a-f-]{36}$/.test(words[1])) {
     // #929: where a request went — the tickets it became, their stage and latest report (a request whose text is just `status wb-…` is the only one this takes for a query)
     if (team === undefined) usage('usage: a2a user request status --team ID <trigger id>')
@@ -1510,7 +1516,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
       die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
     }
-    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
+    printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : out.note.inputId !== undefined ? ` · check later: a2a user request status --team ${team} --ticket ${ticket} ${String(out.note.inputId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
   }
   // #953: a canvas team's display label (display only; the team's name stays its address). Owner delegate or browser login.
@@ -2406,6 +2412,14 @@ async function main() {
   }
   if (cmd === 'tasks') {
     const s = await state()
+    // #125: how far this host is from settlementAuth enforce; reads the same snapshot, changes nothing.
+    if (has('--readiness')) {
+      const { settlementReadiness, readinessLines } = await import('./settlement-readiness.mjs')
+      const report = settlementReadiness(s, Date.now())
+      if (has('--json')) console.log(JSON.stringify({ host: home(), ...report }, null, 2))
+      else for (const line of readinessLines(report, home())) console.log(line)
+      return
+    }
     const pending = s.tasks ?? []
     const dead = s.tasksDead ?? []
     const archived = s.archived ?? []

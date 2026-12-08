@@ -193,6 +193,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `superagent` | `true` | superagent（设计 v4，团队模型 v5）：在本主机运行 superagent 自己的领域引擎（原样引入的上游 `src/core`）。绑定团队前保持空闲；`false` 关闭。团队就是一支画布团队：属主在画布上组队（总工与成员，本机或其他主机），再在 `/__dsh_a2a/superagent` 绑定画布、指定总工和允许的发送者；团队的 A2A 地址就是画布地址 `<zone>/canvas/<名字>`。总工与成员分别使用插件自带的 `superagent-router` / `superagent-member` 智能体预设；见 [`superagent.md`](src/skill/references/superagent.md)。 |
 | `superagentTeamRoleInPrompt` | `false` | 可选开关（#961 S1）：开启后通过常驻系统提示词段 `a2a:team-role`（order 8900，`{{a2a_team_role}}`）提供团队角色与规则定义，并在工单消息中省略已常驻的重复角色/规则正文。仅当宿主此刻能为该会话渲染常驻段时才省略（#961 S2）；渲染失败或该会话在此无团队角色时，该条消息保留原有定义行，并按会话记一条日志。这只说明宿主能渲染该段，不证明某一步模型请求收到了它；预设人设保持静态，默认关闭。 |
 | `superagentStructuredConsent` | `true` | 绑定内容哈希的属主结构化确认闸门（#967 G2/G3），覆盖 `superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口：普通对话回复（如「不要做」）永不放行，必须经浏览器属主在 `/__dsh_a2a/superagent/consent` 显式确认。自 #967 S1 起默认开。没有浏览器属主入口的宿主须显式设为 `false`，沿用旧的时间戳闸门（属主之后的留言）一个版本。 |
+| `superagentProgressiveDisclosure` | `false` | #909 S4w。为 `true` 时，在旧工具之外注册单一入口 `a2a`（先 `action: help`，再 `domain`/`action`/`params`），并把它所替代的旧工具（`ticket`、`self`、`network`、`blueprint` 的动作）说明缩成一行别名；旧名仍可调用。某个角色看得到的这类动作不足两个时不给它 `a2a`。每次 `a2a` 调用都由角色守卫按它解析到的旧工具判定，结果也按该旧工具的方式标记对端内容。关闭时不注册、不改任何说明。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |

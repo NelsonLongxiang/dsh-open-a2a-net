@@ -61,6 +61,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
 import { assistantMcpServersOf } from './superagent/host/assistant-mcp.ts'
@@ -225,7 +226,7 @@ export const name = 'a2a'
 export const inject = ['tools', 'timer', 'systemPrompt']
 
 import { Config } from './config.ts'
-import { canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
+import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
 export { Config }
@@ -1117,7 +1118,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(exec.name) ? `${exec.name}:error` : '') : toolTaint(exec.name, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  ctx.on('tools/post-execute', (exec, result, next) => { const named = effectiveToolName(exec.name, exec.arguments); const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(named) ? `${named}:error` : '') : toolTaint(named, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
   const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
@@ -2592,7 +2593,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }, })
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
+  // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure() : undefined
   const superagentRoleTools = new RoleTools({
+    ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
@@ -2615,7 +2619,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const cancel = startWhenYglKnown(() => { superagentTeams!.resumeHeld() }, { logger })
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
-    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id))
+    registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id), progressive?.alias)
     // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
     if (config.superagentTeamRoleInPrompt === true) {
       teamRoleResolver = registerTeamRolePrompt(ctx.systemPrompt, {
@@ -2691,7 +2695,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
-      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } })
+      onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
     // #791: the builder drafts an issue; the host files it with the operator's gh after the owner's own typed message.
     registerBuilderIssueTools(ctx, id => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET, {
       gh: defaultGh,
@@ -4601,6 +4605,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
 
   const infoTools = createInfoTools({
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
     approvalOf: id => { const h = superagentTeams?.ofSession(id); return h === undefined ? undefined : { approver: h.isDecisionApprover(id), observer: h.isObserver(id), delegationEnabled: h.settings.observerDecides?.armedAt !== undefined && !h.settings.paused } },
     nudgeEscalations:()=>nudgeObservations.snapshot(),
     peerChannelsOf: id => superagentTeams?.ofSession(id)?.refreshPeerGrants(id) ?? Promise.resolve([]),
@@ -4794,7 +4799,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
  */
 const routeVerdict = (team: string, failures: readonly string[], candidateCount: number): { ok: false; error: string; code: number; next?: string } => {
     const ambiguous = failures.find(failure => failure.startsWith('ambiguous: '))
-    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004 }
+    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004, next: ambiguousCanvasNext(team) }
     if (candidateCount > 0) {
       return {
         ok: false,
@@ -5529,6 +5534,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   infoTools.registerStatus()
   infoTools.registerTasks()
   infoTools.registerProbe()
+  // #909 S4w: every legacy tool the root serves is registered now; enroll them and show the root to the roles that see enough of it.
+  progressive?.finish(ctx, superagentRoleTools, syncRoleTools)
   // #1048: member-readable, strictly allowlisted host quietness check (running / queued / inFlight).
   // `liveRoots` is already a superset of `sessionNodes` (every mountSessionNode adds a live root and disposal removes both).
   registerHostQuiet({
