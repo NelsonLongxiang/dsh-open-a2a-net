@@ -54,6 +54,8 @@ describe('a --flag=value argument is read like any other argument', () => {
   it('an unknown program handed a protected path in a flag raises the card', () => {
     carded('mytool --input=~/.netrc')
     carded('mytool --input=.netrc')
+    carded('mytool --input=".env"')
+    carded("mytool --input='.netrc'")
     carded(`mytool import --file=${KEY}`)
     carded('mytool --config="/home/dev/.a2a/cli.json"')
     carded(`mytool -i=${KEY}`)
