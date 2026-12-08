@@ -165,14 +165,24 @@ function withoutGroupEnd(word: string): string {
 function wordsAsRun(command: string, depth = 0): string[] {
   const text = withoutHeredocs(command)
   const out = depth < 3 ? substitutions(text).flatMap(inner => wordsAsRun(inner, depth + 1)) : []
-  for (const segment of segments(text)) for (const word of words(redirections(segment).command)) out.push(withoutGroupEnd(word))
+  for (const segment of segments(text)) {
+    const list = words(redirections(segment).command)
+    // `\_` is how `env -S` writes a space.
+    for (const word of list) for (const part of word.split('\\_')) out.push(withoutGroupEnd(part))
+    // The string a shell is given is a command of its own: its words end at its own marks.
+    const w = fromProgram(list)
+    if (depth < 3 && SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) {
+      const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...wordsAsRun(w[at + 1]!, depth + 1))
+    }
+  }
   return out
 }
 
 /** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
 function endedByCommand(args: unknown): string[] {
   const command = field(args, ['command', 'CommandLine'])
-  if (command === undefined || !/[;|&()`<>]/.test(command)) return []
+  if (command === undefined || !/[;|&()`<>]|\\_/.test(command)) return []
   try { return wordsAsRun(command) } catch { return [] }
 }
 
@@ -780,10 +790,13 @@ const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', '
  * A program that runs the program named after its own words: the short and long options that take a value, how many
  * operands come before the program, and the options after which the words that follow are not a program to run.
  */
-interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[] }
+interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[]; readonly inline?: Inline }
+/** An option whose value is a string run as a command: by a shell, or cut into more of the wrapper's own words. */
+interface Inline { readonly short: string; readonly long: string; readonly by: 'shell' | 'words' }
 const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself'], whole?: readonly string[]): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }), ...(whole === undefined ? {} : { whole }) })
+const runs = (own: Wrapper, inline: Inline): Wrapper => ({ ...own, inline })
 const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
-  ['env', wrapper('uCP', ['--unset', '--chdir'])],
+  ['env', runs(wrapper('uCP', ['--unset', '--chdir']), { short: 'S', long: '--split-string', by: 'words' })],
   // `sudo -e` edits the files that follow.
   ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' }, ['--login'])],
   ['doas', wrapper('aCu')],
@@ -793,7 +806,7 @@ const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
   ['ionice', wrapper('cnpPu', ['--class', '--classdata', '--pid', '--pgid', '--uid'])],
   ['stdbuf', wrapper('ioe', ['--input', '--output', '--error'])],
   ['setsid', wrapper('')],
-  ['flock', wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1)],
+  ['flock', runs(wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1), { short: 'c', long: '--command', by: 'shell' })],
   ['chrt', wrapper('TPD', ['--sched-runtime', '--sched-period', '--sched-deadline'], 1)],
   ['taskset', wrapper('', [], 1)],
   ['exec', wrapper('a')],
@@ -808,17 +821,42 @@ const SYSTEM_PROGRAM = /^(?:\/(?:usr\/(?:local\/)?)?s?bin\/|\/opt\/homebrew\/s?b
 const wrapperOf = (head: string): Wrapper | undefined => WRAPPERS.get(head.endsWith('/env') ? 'env' : SYSTEM_PROGRAM.exec(head)?.[1] ?? '')
 
 /**
- * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
- * what stands there is not a program: it is what the program named by `as` is given.
+ * The string an inline option is given: written against the option (`value`), or else the word after it. A quoted one
+ * written against the option was split at its spaces, so it is put together again up to its closing quote.
  */
-function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: number; as?: string } {
+function inlineValue(list: readonly string[], at: number, value: string): { text: string; next: number } {
+  if (value === '') return { text: list[at + 1] ?? '', next: at + 2 }
+  const quote = value[0] === '"' || value[0] === "'" ? value[0] : ''
+  if (quote === '') return { text: value, next: at + 1 }
+  let end = at
+  const closed = (word: string, from: number): boolean => word.length > from && word.endsWith(quote)
+  if (!closed(value, 1)) for (end = at + 1; end < list.length - 1 && !closed(list[end]!, 0); end++);
+  const joined = [value, ...list.slice(at + 1, end + 1)].join(' ')
+  return { text: joined.slice(1, joined.endsWith(quote) ? -1 : undefined), next: end + 1 }
+}
+
+interface Wrapped { at: number; as?: string; inline?: string }
+
+/**
+ * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
+ * what stands there is not a program: it is what the program named by `as` is given. With `inline`, the wrapper runs that
+ * string, and the words from `at` follow it.
+ */
+function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped {
   let at = from + 1, operands = own.operands, as: string | undefined
-  const found = (): { at: number; as?: string } => ({ at, ...(as === undefined ? {} : { as }) })
+  const found = (): Wrapped => ({ at, ...(as === undefined ? {} : { as }) })
+  const given = (value: string): Wrapped => {
+    const { text, next } = inlineValue(list, at, value)
+    return { at: next, inline: text.replace(/\\(["\\])/g, '$1') }
+  }
   while (at < list.length) {
     const item = list[at]!
     if (item === '--') { at += 1 + operands; return found() }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) { at++; continue }
     if (item.startsWith('--')) {
+      const equals = item.indexOf('=')
+      const name = equals < 0 ? item : item.slice(0, equals)
+      if (own.inline?.long.startsWith(name) === true) return given(equals < 0 ? '' : item.slice(equals + 1))
       // A long option may be written short of its end; `whole` ones take no value, though they also begin one that does.
       if (own.itself?.long.some(name => name.startsWith(item)) === true) as = own.itself.as
       at += !item.includes('=') && own.whole?.includes(item) !== true && own.long.some(name => name.startsWith(item)) ? 2 : 1
@@ -830,6 +868,7 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: n
       let takes = false
       for (let i = 1; i < item.length; i++) {
         if (own.short.includes(item[i]!)) { takes = i === item.length - 1; break }
+        if (own.inline?.short === item[i]) return given(item.slice(i + 1))
         if (own.itself?.short.includes(item[i]!) === true) as = own.itself.as
       }
       at += takes ? 2 : 1
@@ -842,9 +881,12 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: n
   return found()
 }
 
+/** How many times one segment's words are cut again out of a string. */
+const INLINE_CUTS_MAX = 3
+
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
-function fromProgram(list: readonly string[]): string[] {
-  let at = 0
+function fromProgram(given: readonly string[]): string[] {
+  let list = given, at = 0, cuts = 0
   while (at < list.length) {
     const head = list[at]!.replace(/^[({]+/, '')
     if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
@@ -852,6 +894,16 @@ function fromProgram(list: readonly string[]): string[] {
     const own = wrapperOf(head)
     if (own !== undefined) {
       const next = wrappedAt(list, at, own)
+      if (next.inline !== undefined) {
+        // A shell's command is judged as `sh -c` is, with that walk's own limit on depth.
+        if (own.inline!.by === 'shell') return ['sh', '-c', next.inline]
+        const cut = [...words(next.inline.replace(/\\_/g, ' ')), ...list.slice(next.at)]
+        // Strings cut into words again and again: past the limit it is not walked, and every word left counts as read.
+        if (++cuts > INLINE_CUTS_MAX) return ['cat', ...cut]
+        list = [head, ...cut]
+        at = 0
+        continue
+      }
       if (next.as !== undefined) return [next.as, ...list.slice(next.at)]
       at = next.at
       continue
@@ -972,7 +1024,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     const w = fromProgram(all)
     // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
     let segYglHome: string | undefined
-    for (const word of all.slice(0, all.length - w.length)) {
+    for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
       const yglAssign = /^YGL_HOME=(.*)$/.exec(word)
       if (yglAssign !== null) segYglHome = yglAssign[1]!
     }
