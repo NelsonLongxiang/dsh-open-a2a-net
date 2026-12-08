@@ -38,7 +38,7 @@ describe('#1291 a route to an archived session', () => {
     } finally { await n.dispose() }
   }, 30_000)
 
-  it('after a state read took the node down, a restored session is reachable again', async () => {
+  it.each([false, true])('after a state read took the node down, a restored session is reachable again (a state read first: %s)', async read => {
     const n = await bootNode({ name: 'pruned1291', session: 'pruned1291', team: 'dsh', agentId: id, sessionNodes: true })
     try {
       const registry = { archivedSessionIds: [] as string[] }
@@ -49,7 +49,10 @@ describe('#1291 a route to an archived session', () => {
       expect((await fetch(n.baseUrl + '/__dsh_a2a/state')).status).toBe(200)
       expect((await route('into the archive')).error).toContain('it is archived')
       registry.archivedSessionIds = []
-      expect((await fetch(n.baseUrl + '/__dsh_a2a/state')).status).toBe(200)
+      if (read) {
+        const state = await (await fetch(n.baseUrl + '/__dsh_a2a/state')).json() as { sessions: Array<{ id: string; joined: boolean }> }
+        expect(state.sessions.find(row => row.id === id)).toMatchObject({ joined: true })
+      }
       const after = await route('after the restore')
       expect(after.ok, after.error).toBe(true)
     } finally { await n.dispose() }
