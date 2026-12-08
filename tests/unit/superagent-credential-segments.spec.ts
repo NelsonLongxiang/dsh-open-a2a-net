@@ -215,3 +215,27 @@ describe('words before a program are passed over in one walk', () => {
     carded(`${'A=1 '.repeat(20)}env -i B=2 cat id_rsa`)
   })
 })
+
+describe('long runs in the path handling used for dedup', () => {
+  const opts = { ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
+  const timed = (name: string, tool: string, args: Record<string, unknown>): void => {
+    const started = performance.now()
+    credentialVerdict(tool, args, opts)
+    expect(performance.now() - started, name).toBeLessThan(1_500)
+  }
+  it('quotes and closing marks after a protected path', () => {
+    timed('quotes', 'bash', { command: `cat "/h/.netrc${"'".repeat(80_000)}x"` })
+    timed('closers', 'read', { file_path: `/h/.netrc${')'.repeat(80_000)}x` })
+  })
+  it('one long word beside the team ygl database', () => {
+    timed('cli', 'bash', { command: `node /x/ygl-trees --home ${opts.ownYglHome} ${'a'.repeat(80_000)} ${opts.ownYglHome}/ygl.db` })
+    timed('mcp', 'mcp__ygl__read', { q: 'a'.repeat(80_000), db: `${opts.ownYglHome}/ygl-trees.db` })
+  })
+  it('keeps reading the team database as before', () => {
+    const own = (db: string) => credentialVerdict('mcp__ygl__read', { db }, opts).card
+    expect(own(`${opts.ownYglHome}/ygl-trees.db`)).toEqual([])
+    expect(own(`${opts.ownYglHome}/a.ygl.db.backup.db`)).toEqual([])
+    expect(own('/home/dev/other/ygl-trees.db')).toContain('credential-file')
+    expect(credentialVerdict('read', { file_path: `"/home/dev/.netrc",)` }, opts).paths).toEqual({ 'credential-file': ['/home/dev/.netrc'] })
+  })
+})
