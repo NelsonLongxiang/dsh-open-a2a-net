@@ -9,7 +9,7 @@
  *    fetches the synthetic attachment via `a2a_file_fetch`, non-members are refused (`not-granted`), rejected/stale submits
  *    leave zero newly visible grants, foreign-team refs are refused, and attachments are never silently dropped.
  * 3. Withdrawal state & holder delivery: withdrawing a ticket card atomically clears same-generation attention and delivers
- *    the `[属主撤卡 ...]` notice to the ticket holder (`M.steered`); retrying returns `stale` with zero duplicate delivery.
+ *    the delegate-signed withdrawal notice to the ticket holder (`M.steered`); retrying returns `stale` with zero duplicate delivery.
  */
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -417,17 +417,17 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const stateAfterWithdraw = (await m.get('/__dsh_a2a/superagent')).body
       expect(stateAfterWithdraw.tickets.find((t: any) => t.id === ticketId).attention).toBeUndefined()
       await vi.waitFor(() => {
-        expect(m.M.steered.some(msg => msg.includes(`[属主撤卡 ${tCard.id}`) && msg.includes('Requirement dropped by owner'))).toBe(true)
+        expect(m.M.steered.some(msg => msg.includes(`[代理撤卡·MinimalDecider ${tCard.id}`) && msg.includes('Requirement dropped by owner'))).toBe(true)
       }, { timeout: 8_000 })
 
       // Retrying withdraw returns stale with withdrawn state and sends ZERO duplicate notice to holder M.
-      const countBeforeRetry = m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${tCard.id}`)).length
+      const countBeforeRetry = m.M.steered.filter(msg => msg.includes(`[代理撤卡·MinimalDecider ${tCard.id}`)).length
       const retryWithdraw = await m.post('/__dsh_a2a/superagent/decisions', {
         teamId: '', id: tCard.id, how: 'withdraw', reason: 'duplicate',
       }, { 'X-DSH-Owner-Delegate': m.minimalDelegate.token })
       expect(retryWithdraw.body).toMatchObject({ ok: false, code: 'stale', now: { state: 'withdrawn' } })
       await new Promise(resolveWait => setTimeout(resolveWait, 100))
-      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${tCard.id}`)).length).toBe(countBeforeRetry)
+      expect(m.M.steered.filter(msg => msg.includes(`[代理撤卡·MinimalDecider ${tCard.id}`)).length).toBe(countBeforeRetry)
 
       // Formal CLI withdraw retry with --question-version: when a card is no longer waiting, omitting --question-version
       // refuses and prompts verification instead of blindly retargeting.
@@ -461,7 +461,7 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       expect(firstCliFail.status).not.toBe(0)
       expect(firstCliFail.stderr).toContain(`--question-version ${qv1}`)
       await vi.waitFor(() => {
-        expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}@${qv1}]`))).toHaveLength(1)
+        expect(m.M.steered.filter(msg => msg.includes(`[代理撤卡·MinimalDecider ${v1Card.id}@${qv1}]`))).toHaveLength(1)
       }, { timeout: 8_000 })
 
       // Member re-asks the EXACT SAME question text -> opens generation qv2 sharing the SAME card ID!
@@ -497,7 +497,7 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       // Verify qv2 is 100% UNCHANGED on the waiting board and holder M received ZERO notice for qv2!
       const stillLiveV2 = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)
       expect(stillLiveV2).toMatchObject({ id: v2Card.id, questionVersion: v2Card.questionVersion })
-      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}`))).toHaveLength(1)
+      expect(m.M.steered.filter(msg => msg.includes(`[代理撤卡·MinimalDecider ${v1Card.id}`))).toHaveLength(1)
 
       // Both formal CLI withdraw entrypoints pinned to --question-version <qv1> recover v1 without touching v2 or duplicating notice!
       const cliRetry1 = await m.runCli(['user', 'withdraw', v1Card.id, '--team', '', '--question-version', qv1, '--reason', 'retry-reason', '--json'])
@@ -525,7 +525,7 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const liveAfterCliRetry = ((await m.get('/__dsh_a2a/superagent/decisions')).body.decisions as Array<{ id: string; ticketId?: string; questionVersion?: string }>).find(c => c.ticketId === ticketId)
       expect(liveAfterCliRetry).toMatchObject({ id: v2Card.id, questionVersion: v2Card.questionVersion })
       await new Promise(resolveWait => setTimeout(resolveWait, 100))
-      expect(m.M.steered.filter(msg => msg.includes(`[属主撤卡 ${v1Card.id}`))).toHaveLength(1)
+      expect(m.M.steered.filter(msg => msg.includes(`[代理撤卡·MinimalDecider ${v1Card.id}`))).toHaveLength(1)
 
       // Explicitly confirming a NEW withdrawal of live qv2 via --confirm-current succeeds cleanly!
       const confirmNewV2 = await m.runCli(['user', 'withdraw', v2Card.id, '--confirm-current', '--reason', 'withdraw-live-v2', '--json'])
@@ -626,7 +626,7 @@ describe('#929 remaining user CLI items: minimal-delegate auth closure, attachme
       const persisted = JSON.parse(readFileSync(join(m.home, 'a2a', 'superagent', 'decisions.json'), 'utf8')) as Array<Record<string, any>>
       const row = persisted.find(c => c.id === cardId)!
       expect(row.decided).toBeUndefined()
-      expect(row.withdrawn).toMatchObject({ by: 'owner', reason: 'Superseded by newer plan' })
+      expect(row.withdrawn).toMatchObject({ by: 'delegate', delegate: 'MinimalDecider', reason: 'Superseded by newer plan' })
 
       // Staging onto an already-withdrawn card is rejected (409 stale).
       const staleStage = await fetch(`${m.baseUrl}/__dsh_a2a/superagent/decisions/file?teamId=&id=${encodeURIComponent(cardId)}&name=late.txt`, {
