@@ -642,7 +642,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       readJsonBody(req, res, (body) => {
         const agent = typeof body.id === 'string' ? liveRoots.get(body.id) : undefined
         if (agent === undefined) {
-          const payload = JSON.stringify({ error: 'no live session with that id' })
+          const payload = JSON.stringify({ code: 'join-session', error: 'no live session with that id', next: adminRefusalNext('join-session') })
           res.writeHead(404, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
@@ -663,7 +663,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         const id = typeof body.id === 'string' ? body.id : ''
         // gh#131: read while the session is still joined — its own handle reads as it only then.
         try { if (id !== '') d.revokeCanvasMember(id, 'leave') } catch (error) {
-          const payload = JSON.stringify({ ok: false, error: String(error) })
+          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: String(error), next: adminRefusalNext('leave-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
         }
         if (id !== '') sessionNodes.delete(id)
@@ -804,7 +804,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         const text = JSON.stringify(payload)
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) }); res.end(text)
       }
-      if (req.method !== 'POST') { send({ ok: false, error: 'POST required' }); return }
+      if (req.method !== 'POST') { send({ ok: false, code: 'roster-method', error: 'POST required', next: adminRefusalNext('roster-method') }); return }
       readJsonBody(req, res, body => {
         try {
           send(rosterOp({
@@ -816,7 +816,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               if (teamAuditRing.length > 32) teamAuditRing.splice(0, teamAuditRing.length - 32)
             },
           }, body))
-        } catch (error) { d.logger.warn('roster-op failed: %s', String(error)); send({ ok: false, error: 'roster operation unavailable' }) }
+        } catch (error) { d.logger.warn('roster-op failed: %s', String(error)); send({ ok: false, code: 'roster-unavailable', error: 'roster operation unavailable', next: adminRefusalNext('roster-unavailable') }) }
       })
     }),
   }), 'a2a: owner roster route')
@@ -1023,12 +1023,12 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         }
         if (action === 'save') {
           const accepted = layoutStore.save((body as { layout?: unknown }).layout)
-          const payload = JSON.stringify(accepted ? { ok: true, layout: layoutStore.get() } : { ok: false, error: 'payload is not a version-1 layout document' })
+          const payload = JSON.stringify(accepted ? { ok: true, layout: layoutStore.get() } : { ok: false, code: 'layout-document', error: 'payload is not a version-1 layout document', next: adminRefusalNext('layout-document') })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
         }
-        const payload = JSON.stringify({ ok: false, error: 'unknown action' })
+        const payload = JSON.stringify({ ok: false, code: 'layout-action', error: 'unknown action', next: adminRefusalNext('layout-action') })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       }, MAX_LAYOUT_BODY_BYTES)
@@ -1092,4 +1092,22 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       }
     },
   }), 'a2a: nexus-stage page')
+}
+
+/**
+ * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
+ * roster-op and canvas-layout; the other admin routes follow in later slices. Names no token, path or host.
+ * @param code - the refusal's code.
+ * @returns the step to take.
+ */
+export function adminRefusalNext(code: string): string {
+  switch (code) {
+    case 'join-session': return 'send the id of a session that is live on this host, as GET /__dsh_a2a/state lists it under sessions'
+    case 'leave-failed': return 'the session has not left the network: clear what the error names, then send the same leave again'
+    case 'roster-method': return 'send the roster operation to /__dsh_a2a/roster-op with POST'
+    case 'roster-unavailable': return 'read the host log line "roster-op failed" for the cause, re-read the roster from GET /__dsh_a2a/state, then retry'
+    case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'
+    case 'layout-action': return 'use action save (with layout) or reset; read the layout with GET'
+    default: return 'read the error in this reply, correct it and resend'
+  }
 }
