@@ -80,7 +80,7 @@ function seedOldRoster(home: string, rosters: Record<string, readonly string[]>)
   writeFileSync(join(home, 'a2a', 'teams.json'), JSON.stringify({ memberships: Object.entries(rosters).map(([session, teams]) => ({ session, teams })) }))
 }
 
-async function mountHost(overrides: Partial<Config> = {}, canvas: Record<string, readonly string[]> = {}, oldRoster: Record<string, readonly string[]> = {}): Promise<{ ctx: Context; port: number; route: ToolDefinition | undefined }> {
+async function mountHost(overrides: Partial<Config> = {}, canvas: Record<string, readonly string[]> = {}, oldRoster: Record<string, readonly string[]> = {}, warnings?: string[]): Promise<{ ctx: Context; port: number; route: ToolDefinition | undefined }> {
   const home = mkdtempSync(join(tmpdir(), 'a2a-team-s3-'))
   mkdirSync(join(home, 'a2a'), { recursive: true })
   writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['agent-1'] }))
@@ -92,6 +92,11 @@ async function mountHost(overrides: Partial<Config> = {}, canvas: Record<string,
   await ctx.plugin(TimerService)
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   await ctx.plugin(FakeAgentsService)
+  // levels.default admits warn.
+  if (warnings !== undefined) {
+    (ctx.logger as unknown as { exporter(sink: { colors: number; levels: { default: number }; export: (message: { name: string; type: string; args: unknown[] }) => void }): unknown })
+      .exporter({ colors: 0, levels: { default: 3 }, export: message => { if (message.name === 'a2a' && message.type === 'warn') warnings.push(message.args.map(String).join(' ')) } })
+  }
   ctx.provide('sessionPersistence', {
     list: async () => [{ id: SessionId('agent-1') }],
   } as unknown as import('@deepseek-ai/dsh-session-persistence').SessionPersistence)
@@ -128,6 +133,21 @@ describe('roster teams are removed (#282)', () => {
       expect(state.registry).not.toHaveProperty('teams')
       for (const row of state.sessions) expect(row).not.toHaveProperty('teams')
     } finally { await ctx.fiber.dispose() }
+  })
+})
+
+describe('boot tells a host that still carries roster inputs (#282)', () => {
+  it('warns once for the allowlist and once for the roster file; a clean host is told nothing', async () => {
+    const carried: string[] = []
+    const old = { teamJoinAllowlist: ['dsh/review-gate'] } as unknown as Partial<Config>
+    const stale = await mountHost(old, {}, { 'agent-1': ['dsh/review-gate'] }, carried)
+    await stale.ctx.fiber.dispose()
+    expect(carried.filter(line => line.includes('teamJoinAllowlist is ignored'))).toHaveLength(1)
+    expect(carried.filter(line => line.includes('teams.json is ignored'))).toHaveLength(1)
+    const clean: string[] = []
+    const fresh = await mountHost({}, {}, {}, clean)
+    await fresh.ctx.fiber.dispose()
+    expect(clean.filter(line => line.includes('roster'))).toEqual([])
   })
 })
 
