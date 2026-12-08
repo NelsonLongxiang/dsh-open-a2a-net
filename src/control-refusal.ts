@@ -1,0 +1,25 @@
+/**
+ * #282 S1 R5: the refusals of the shared control gate (`controlRoute` and `readJsonBody` in src/index.ts), each with one
+ * next step. Names no key value, file or host.
+ * @module @nelsonlongxiang/dsh-open-a2a-net/control-refusal
+ */
+
+export type ControlRefusalCode = 'unauthorized' | 'untrusted-origin' | 'owner-delegate-scope' | 'too-large' | 'malformed-body' | 'text-corrupted' | 'internal-error'
+
+/**
+ * The one next step of a control-gate refusal.
+ * @param code - which refusal.
+ * @param maxBytes - the route's body cap, said by `too-large`.
+ * @returns the step to take.
+ */
+export function controlRefusalNext(code: ControlRefusalCode, maxBytes?: number): string {
+  switch (code) {
+    case 'unauthorized': return 'send this node\'s apiKey in the X-API-Key header, or use the page from the owner\'s logged-in browser'
+    case 'untrusted-origin': return 'do not call from another site\'s page; a node without an apiKey takes only direct loopback calls (no proxy) or its owner\'s logged-in browser, so set an apiKey to call from elsewhere'
+    case 'owner-delegate-scope': return 'use a delegate whose scope covers this action, or send the request without a delegate from the owner\'s logged-in browser'
+    case 'too-large': return `send a JSON body of at most ${maxBytes === undefined ? 'the route\'s' : String(maxBytes)} bytes; this one was not read`
+    case 'malformed-body': return 'send one JSON object as the body, not an array, a string or null'
+    case 'text-corrupted': return 'send the text as intact UTF-8 (fix the sender\'s encoding), then send the request again; nothing was stored'
+    case 'internal-error': return 'read the host log line "control route failed" for the cause and check what the request already changed before sending it again'
+  }
+}

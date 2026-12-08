@@ -56,7 +56,7 @@ import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TR
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
-import { authoredNote, stampNewNote, type NoteAuthor } from './note-author.ts'
+import { authoredNote, proxyNotePrefix, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -328,6 +328,8 @@ export class SuperagentHost {
   private pushTimer: (() => void) | undefined
   /** Outbox messages being sent right now, so a pass never sends one twice at once. */
   private readonly sending = new Set<string>()
+  /** #1252: workbench replies a session or serving host already took: only recording `sent` may be retried, never the hand-over. */
+  private readonly handedOver = new Set<string>()
   private started = false
   /** Refusals at the team's edge by rule, and the latest ones (noteRefusal). */
   private readonly refusalCounts = new Map<string, number>()
@@ -1083,7 +1085,8 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
-    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' })
+    // #1252: the team host sends a reply again until it hears an answer.
+    const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
     if (ok && typeof out === 'object' && typeof out.messageId === 'string' && out.messageId !== '' && runId !== undefined && (op === 'assign' || op === 'input')) {
       this.recordDeliveredSessionMessage(local, out.messageId, tid, runId)
@@ -2744,7 +2747,7 @@ export class SuperagentHost {
    * #1049: write a ticket note through the engine and stamp its author in the same unit of work. Delivery to the member runs
    * in a microtask after this returns, so the member never reads the note unstamped. The author is the caller's role, set by
    * the host at the write site; nothing in the note's text can choose it.
-   * @param author - owner, observer, router or host.
+   * @param author - owner, delegate (#1248), observer, router or host.
    * @throws what the engine throws: an unknown or ended ticket.
    */
   noteAs(ticketId: string, text: string, author: NoteAuthor): Ticket {
@@ -2771,6 +2774,10 @@ export class SuperagentHost {
         }
         return updated
       }
+      // #1248: a delegate's note has the effect the owner delegated but is not a person's message. The engine lifts a wait only
+      // for a person's message, so the host records that the delegate released it, keeping what the holder had reported.
+      const parked = author === 'delegate' && current !== undefined && !current.ended && waitsForPerson(current) ? current.assignments.at(-1)?.report : undefined
+      if (parked !== undefined) this.engine.report(ticketId, { state: 'progress', summary: clip(`[宿主记录] 属主代理放行停等；此前报告 ${parked.state}：${parked.summary}`, 2_000) })
       const known = new Set((current?.inputs ?? []).map(input => input.id))
       const ticket = this.engine.note(ticketId, text)
       if (stampNewNote(ticket, known, text, author)) this.store.tickets.save(ticket)
@@ -4032,6 +4039,18 @@ export class SuperagentHost {
   proposeBlueprintCard(blueprint: string, question: string, reason: string): string | undefined {
     const out = this.decisions.propose({ source: 'blueprint', by: blueprint, question: clip(question, 400), reason: clip(reason, 3_000), at: this.now(), spec: { level: 'P0', options: [BLUEPRINT_APPROVE, BLUEPRINT_DECLINE], recommended: '' } })
     return out.ok ? out.id : undefined
+  }
+
+  /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
   }
 
   /**
@@ -5342,6 +5361,7 @@ export class SuperagentHost {
    * Leaves status `pending` when unloaded or delivery fails, and marks `sent` only after real delivery succeeds.
    */
   private deliverWorkbenchProposerReply(row: StoredMessage): void {
+    if (this.handedOver.has(row.message.id)) { this.recordReplySent(row.message.id); return }
     const proposer = this.workbenchProposerOf(row.message)
     if (proposer === undefined) {
       this.store.atomic(() => {
@@ -5372,31 +5392,40 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.store.atomic(() => {
-            const now = this.store.messages.get(row.message.id)
-            if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-          })
+          this.handedOver.add(row.message.id)
+          this.recordReplySent(row.message.id)
           return
         }
         this.d.logger.warn('superagent: workbench reply %s to remote member %s remains pending', row.message.id, proposer.target)
       }, () => {
         this.d.logger.warn('superagent: workbench reply %s to remote member %s failed; remains pending', row.message.id, proposer.target)
-      }).catch(() => {
-        this.d.logger.warn('superagent: workbench reply %s status could not be persisted; remains pending', row.message.id)
       }).finally(() => { this.sending.delete(row.message.id) })
       return
     }
     if (this.d.sessionLoaded !== undefined && !this.d.sessionLoaded(proposer.target)) return
     this.sending.add(row.message.id)
     try {
-      if (this.d.deliverToSession(proposer.target, text) !== true) return
-      this.store.atomic(() => {
-        const now = this.store.messages.get(row.message.id)
-        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
-      })
+      // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
+      const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
+      if (!(typeof out === 'boolean' ? out : out.ok)) return
+      this.handedOver.add(row.message.id)
+      this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
     } finally { this.sending.delete(row.message.id) }
+  }
+
+  /** #1252: record a handed-over reply as sent; a failed write is retried on a later pass without handing it over again. */
+  private recordReplySent(id: string): void {
+    try {
+      this.store.atomic(() => {
+        const now = this.store.messages.get(id)
+        if (now?.status === 'pending') this.store.messages.save({ ...now, retry: undefined, status: 'sent', sentAt: this.now() })
+      })
+      this.handedOver.delete(id)
+    } catch {
+      this.d.logger.warn('superagent: workbench reply %s was delivered but its status could not be persisted', id)
+    }
   }
 
   /**
@@ -6046,8 +6075,9 @@ export class SuperagentHost {
    * answers it by the option's text, id (o2) or number (2) with the text as its words, exactly as deciding the card does; a
    * ticket with no open question takes the owner's note for its holder instead of a refusal.
    * @param option - an option of the ticket's question card, when the answer picks one.
+   * @param proxy - #1248: the owner delegate the request was proven with; absent when the browser owner sent it.
    */
-  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string): Record<string, unknown> {
+  answer(ticketId: string, text: string, option?: string, files?: unknown, expectedQuestionVersion?: string, proxy?: OwnerProxy): Record<string, unknown> {
     const body = text.trim()
     const hasFiles = Array.isArray(files) ? files.length > 0 : typeof files === 'string' && files.trim() !== ''
     if (body.length > 20_000) return { ok: false, code: 'text', error: 'text is at most 20000 characters' }
@@ -6074,13 +6104,15 @@ export class SuperagentHost {
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
       const known = new Set(ticket.inputs.map(input => input.id))
-      try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
+      const author = proxy === undefined ? 'owner' : 'delegate'
+      const prefix = proxy === undefined ? '[属主留言]' : proxyNotePrefix(proxy)
+      try { this.noteAs(ticketId, `${prefix} ${body}`, author) } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
       // #929 gap 2: say where the note stands now, from the fields the host already keeps (nothing new is stored). Delivery runs
       // right after this returns, so it usually reads `queued` here; `user request status <triggerId>` reads it again later.
       const after = this.store.tickets.get(ticketId)
       const written = after?.inputs.findLast(input => !known.has(input.id) && (input.kind === 'note' || input.kind === 'trigger'))
-      return { ok: true, noted: true, ticketId, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
+      return { ok: true, noted: true, ticketId, author, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
     }
     const cardId = ticketCardId(ticket.id, ticket.attention.question)
     if (hasFiles && (typeof expectedQuestionVersion !== 'string' || expectedQuestionVersion.trim() === '')) {
@@ -6508,6 +6540,8 @@ export class SuperagentHost {
     // #1164: what the store and pass() have cost since this process started. Only when named: its counters move with every
     // read, so the full state stays the same twice running. Not part of `health`: it raises no card.
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
+    // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
+    if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
