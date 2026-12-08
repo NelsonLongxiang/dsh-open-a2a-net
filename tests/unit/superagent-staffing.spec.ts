@@ -28,6 +28,7 @@ function world(options: { failAdd?: string; failUndo?: boolean; busy?: string } 
       memberOfSeat: seat => t.seats[seat],
       ticketOf: session => options.busy === session ? 'ticket-busy' : undefined,
       proposeStaffingCard: (change, question, _reason, level) => { t.cards.push({ change, question, level }); return `card-${String(t.cards.length)}` },
+      withdrawStaffingCard: card => { calls.push(`takeback:${id}:${card}`) },
     }
   }
   let deps: StaffingDeps = {
@@ -269,5 +270,60 @@ describe('member.retire: the team builder takes a member off a team (owner rulin
     }
     expect(w.calls.filter(c => c.startsWith('member-:'))).toEqual([])
     expect(await w.x.submit({ id: 'mk', source: 'market:market/0123456789abcdef', by: {}, ops: [{ op: 'member.retire', params: { team: 't-old', seatId: 'seat-0000abcd' } }] })).toMatchObject({ ok: false, code: 'not-yet' })
+  })
+})
+
+describe('#903 (3): an approval that covers teams, and the cards of a change that is over', () => {
+  const two = (id: string): StaffingChange => ({ id, source: 'owner-local', by: { session: 'session-builder-0000' }, summary: '两队', ops: [
+    { op: 'team.rules.set', params: { team: 't-old', scope: 'dispatch', value: 'after' } },
+    { op: 'team.rules.set', params: { team: 't-two', scope: 'dispatch', value: 'after' } },
+  ] })
+  function setup() {
+    const w = world()
+    w.teams.set('t-two', { canvas: 'two', router: 'session-88888888-yyyy', rules: [], dispatch: 'before', profiles: {}, seats: {}, cards: [] })
+    const ended: Array<[string, string]> = []
+    w.deps = { ...w.deps, onEnded: (id, state) => { ended.push([id, state]) } }
+    const x = new StaffingExecutor(w.deps)
+    const taken = () => w.calls.filter(call => call.startsWith('takeback:')).sort()
+    return { w, x, ended, taken }
+  }
+
+  it('covers only the teams named, takes their cards back, and waits for a team it does not name', async () => {
+    const t = setup()
+    await t.x.submit(two('c-1'))
+    expect(await t.x.agree('c-1', 'P0 card d-1', { covers: ['t-old', 't-none'] })).toMatchObject({ ok: true, entry: { state: 'awaiting' } })
+    expect(t.x.get('c-1')!.cards).toEqual({ 't-old': { card: 'card-1', state: 'confirmed', via: 'P0 card d-1' }, 't-two': { card: 'card-1', state: 'open' } })
+    expect(t.taken()).toEqual(['takeback:t-old:card-1'])
+    expect(t.ended).toEqual([])
+    await t.x.cardDecided('c-1', 't-two', true)
+    expect(t.x.get('c-1')!.state).toBe('done')
+    expect(t.ended).toEqual([['c-1', 'done']])
+  })
+
+  it('covering every team runs at once; an agreement that covers none runs nothing until the cards are decided', async () => {
+    const t = setup()
+    await t.x.submit(two('c-2'))
+    await t.x.agree('c-2', 'owner message')
+    expect(t.x.get('c-2')!.state).toBe('awaiting')
+    expect(t.taken()).toEqual([])
+    expect(await t.x.agree('c-2', 'P0 card d-2', { covers: ['t-old', 't-two'] })).toMatchObject({ ok: true, entry: { state: 'done' } })
+    expect(t.taken()).toEqual(['takeback:t-old:card-1', 'takeback:t-two:card-1'])
+  })
+
+  it('a refusal or a withdrawal takes the other open cards back', async () => {
+    const refused = setup()
+    await refused.x.submit(two('c-3'))
+    await refused.x.cardDecided('c-3', 't-old', false)
+    expect(refused.taken()).toEqual(['takeback:t-two:card-1'])
+    expect(refused.ended).toEqual([['c-3', 'refused']])
+    const byBuilder = setup()
+    await byBuilder.x.submit(two('c-4'))
+    expect(byBuilder.x.withdraw('c-4', 'session-builder-0000')).toEqual({ ok: true })
+    expect(byBuilder.taken()).toEqual(['takeback:t-old:card-1', 'takeback:t-two:card-1'])
+    const byOwner = setup()
+    await byOwner.x.submit(two('c-5'))
+    await byOwner.x.cardDecided('c-5', 't-old', true)
+    expect(byOwner.x.withdrawByOwner('c-5')).toMatchObject({ ok: true })
+    expect(byOwner.taken()).toEqual(['takeback:t-two:card-1'])
   })
 })

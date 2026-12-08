@@ -2621,6 +2621,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       blueprintCards?.withdrawn(id, reason)
       closeDeadConsents()
     },
+    onEnded: (id, state) => { superagentTeams?.all().forEach(team => team.voidBlueprintCard(id)); blueprintCards?.ended(id, `the blueprint is ${state}`) },
     blueprintAttribution: entry => {
       const thread = builderRequestsRef?.boundThreadForBlueprint(entry.id, entry.by.session)
       if (thread === undefined) return undefined
