@@ -4,7 +4,7 @@ import { DEFAULT_HOP_BUDGET, guardHeader, mintGuard } from './recursion-guard.ts
 import { briefOf, type OutboundBirth, type TaskLedger, type TaskRecord } from './task-ledger.ts'
 import { parseReceipt, receiptTaskId } from './receipt.ts'
 import {peerPayloadFingerprint} from './idempotency-store.ts'
-import { splitCanvasOwner } from './canvas-id.ts'
+import { ambiguousCanvasNext, splitCanvasOwner } from './canvas-id.ts'
 import { splitQualifiedMember } from './canvas-member.ts'
 import { claimCovers, type TaskAuthorization } from './task-auth.ts'
 import type { A2aPeerCard, A2aRouteResult } from './types.ts'
@@ -197,7 +197,9 @@ export function createDirectForward(d: DirectForwardDeps) {
           if (parseReceipt(request.message) !== null) return { ...result, receipt: 'none' }
           if (result.ok && result.bridge !== undefined) return { ...result, receipt: 'none' }
           const deliveredTo = result.ok ? result.deliveredTo : undefined
-          const birth: OutboundBirth = { ...(result.ok&&typeof result.consumed==='boolean'?{consumed:result.consumed}:{}), forwarded: true, ...(request.auth !== undefined ? { auth: request.auth } : {}), ...(peerCard?.publicKey ? { peerKey: peerCard.publicKey } : {}), ...(peerCard?.session ? { peerHost: peerCard.session } : {}), ...(deliveredTo !== undefined ? { deliveredTo } : {}), ...(receivers !== undefined ? { receiverMembers: receivers } : {}) }
+          // #1201: a member's own final reply (the peer says `reply_final`) is still followed by that member's receipt (#298).
+          const receiptFollows = result.ok && result.replyFinal === true && result.task_status === 'TASK_STATE_COMPLETED' && result.receipt === undefined
+          const birth: OutboundBirth = { ...(result.ok&&typeof result.consumed==='boolean'?{consumed:result.consumed}:{}), forwarded: true, ...(receiptFollows ? { receiptFollows: true as const } : {}), ...(request.auth !== undefined ? { auth: request.auth } : {}), ...(peerCard?.publicKey ? { peerKey: peerCard.publicKey } : {}), ...(peerCard?.session ? { peerHost: peerCard.session } : {}), ...(deliveredTo !== undefined ? { deliveredTo } : {}), ...(receivers !== undefined ? { receiverMembers: receivers } : {}) }
           // Exactly one outbound row. A completed sync response is receiptless bookkeeping.
           if (result.ok && result.receiverBookkeeping!=='failed' && (result.task_status === 'TASK_STATE_COMPLETED'&&(result.replyFinal===true||result.bridge==='native-teams'||result.receipt==='mailbox') || result.receipt === 'none')) d.ledger.trackReceiptless(request.taskId, plainTeam, url, request.contextId, briefOf(request.message), { kind: 'cli', id: request.caller }, birth)
           else d.ledger.track(request.taskId, plainTeam, url, request.contextId, briefOf(request.message), { kind: 'cli', id: request.caller }, birth)
@@ -212,14 +214,15 @@ export function createDirectForward(d: DirectForwardDeps) {
       }catch{retained=true;return {ok:false,acceptance:'unknown',task_id:request.taskId,error:'original forwarded dispatch or final ledger commit is unresolved; reconcile the original task, do not resend',code:-32000}}finally{release();if(reserved&&!retained)try{d.ledger.releaseDispatch(request.taskId)}catch{/* original persisted reservation remains, never authorizes replay */}}
     }
     const noReceiver = failures.some(f => f.includes('lists no receiving member'))
-    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : undefined
+    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : undefined
     return { ok: false, code: -32004, task_id: request.taskId, ...(!dispatchAttempted ? { delivery: 'not-sent' as const } : {}), error: 'forwarding to "' + request.team + '" failed: ' + (failures.join('; ') || 'no eligible peer candidate'), ...(next !== undefined ? { next } : {}), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) }
   }
 }
 
 /**
  * #282 S3 (same team authorizes): the admission basis for a receipt delivered to a local CLI mailbox
- * from a member the home never linked — only for that CLI's own pending forward, only from a receiver
+ * from a member the home never linked — only for that CLI's own pending forward (owing a receipt, or sync-answered with
+ * its receipt still to come), only from a receiver
  * frozen at birth, only when the body-bound (Sig3) claim's card key is the frozen peer key. Anything else:
  * undefined. Trust assumption (design D2): the selected owner host is honest about its own canvas — it may
  * list any label as a receiver, including one of this host's session labels in the same zone.
@@ -227,7 +230,10 @@ export function createDirectForward(d: DirectForwardDeps) {
 export function forwardReceiptBasis(row: TaskRecord | undefined, caller: string, cliHandle: string, claim: { readonly caller: string; readonly bound: boolean; readonly bodyBound?: true; readonly card: { readonly publicKey: string } }): string | undefined {
   // The signer's zone must cover the caller label: B never signs for another zone's member (review of #287 M4).
   if (!claimCovers(caller, claim.caller)) return undefined
-  if (row === undefined || row.status !== 'pending' || row.forwarded !== true || row.sender?.kind !== 'cli' || row.sender.id !== cliHandle || (row.auth!==undefined&&row.auth.receipt_target!==cliHandle) || row.receiptExpected===false) return undefined
+  if (row === undefined || row.status !== 'pending' || row.forwarded !== true || row.sender?.kind !== 'cli' || row.sender.id !== cliHandle || (row.auth!==undefined&&row.auth.receipt_target!==cliHandle)) return undefined
+  // A receiptless row takes no receipt, except one born of a member's own sync reply (#1201); that row names the member
+  // in deliveredTo, so only that member passes the receiver test below.
+  if (row.receiptExpected === false && row.receiptFollows !== true) return undefined
   // Body-bound (Sig3) only: a stripped Sig3 would let a captured envelope carry another body (review of #287 P3-1).
   if (!claim.bound || claim.bodyBound !== true || row.peerKey === undefined || claim.card.publicKey !== row.peerKey) return undefined
   // A legacy canvas deliveredTo is never a receiver; a direct session target equal to row.team is valid.
