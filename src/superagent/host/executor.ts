@@ -1385,7 +1385,7 @@ export class MemberExecutor implements Executor {
       reason: input.reason,
       ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
     }
-    const before = { bindings: this.bindings, parked: this.parked, consumed: { ...this.consumedRuns }, releases: [...this.slotReleases], unbound: { ...this.unbound }, members: { ...this.ticketMembers } }
+    const before = { bindings: this.bindings, parked: this.parked, consumed: { ...this.consumedRuns }, releases: [...this.slotReleases], unbound: { ...this.unbound }, members: { ...this.ticketMembers }, restartOrigin: { ...this.restartOrigin }, restartedRuns: { ...this.restartedRuns } }
     this.bindings = this.bindings.filter(b => b.assignmentId !== binding.assignmentId)
     this.parked = this.parked.filter(b => b.assignmentId !== binding.assignmentId)
     this.consumedRuns[run] ??= { kind: 'unbind-blocked', ticketId: binding.ticketId, assignmentId: binding.assignmentId, member: binding.member, operationId: record.operationId, at: input.at }
@@ -1393,11 +1393,14 @@ export class MemberExecutor implements Executor {
     this.unbound[binding.ticketId] = { assignmentId: binding.assignmentId, member: binding.member, at: input.at }
     // The next dispatch takes whichever seat is free then, so the old holder is no longer kept for it.
     Reflect.deleteProperty(this.ticketMembers, binding.ticketId)
+    // #1268: nor is it kept by a host restart: no affinity, and no run from before one, brings the ticket back.
+    this.clearRestartOrigin(binding.ticketId)
     try {
       this.save()
     } catch (error) {
       this.bindings = before.bindings; this.parked = before.parked; this.consumedRuns = before.consumed
       this.slotReleases = before.releases; this.unbound = before.unbound; this.ticketMembers = before.members
+      this.restartOrigin = before.restartOrigin; this.restartedRuns = before.restartedRuns
       return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
     }
     this.deferredIdle.delete(binding.assignmentId); this.retries.delete(binding.assignmentId); this.chainSent.delete(binding.assignmentId); this.inputSentSeq.delete(binding.assignmentId)

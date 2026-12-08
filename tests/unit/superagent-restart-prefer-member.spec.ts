@@ -641,4 +641,52 @@ describe('#1268 restart recovery prefers original member and accepts pre-restart
     expect(m4.wrongIdRefusals(h5)).toBe(0)
     await h5.stop()
   })
+
+  it('drops the restart affinity when a blocked ticket is unbound, so the old seat and its pre-restart run cannot take it back (#1265)', async () => {
+    const { runOf } = await import('../../src/superagent/host/executor.ts')
+    const m = await boot({ members: () => ['session-a', 'session-b'] })
+    const t1 = m.accept('重启后阻塞再摘绑定')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(t1) })
+    const r1 = m.h.executor.bindingOf('session-a')!.run!
+    const h2 = await m.restart(m.h)
+    await vi.waitFor(() => { expect(h2.executor.bindingFor('session-a', t1)?.card).toBeUndefined(); expect(h2.executor.bindingFor('session-a', t1)).toBeDefined() })
+    expect(h2.report('session-a', { state: 'blocked', summary: 'waiting for a person' }, t1, undefined, runOf(h2.executor.bindingFor('session-a', t1)!))).toMatchObject({ ok: true })
+    const affinity = (): { origin: unknown; runs: unknown[] } => {
+      const raw = JSON.parse(readFileSync(join(m.home, 'superagent', 'executor.json'), 'utf8')) as { restartOrigin?: Record<string, unknown>; restartedRuns?: Record<string, { ticketId: string }> }
+      return { origin: raw.restartOrigin?.[t1], runs: Object.values(raw.restartedRuns ?? {}).filter(row => row.ticketId === t1) }
+    }
+    expect(affinity().origin).toBeDefined()
+    expect(affinity().runs).toHaveLength(1)
+
+    // An unbind that cannot be saved changes nothing, the affinity included.
+    const inner = h2.executor as unknown as { save(): void }
+    const save = vi.spyOn(inner, 'save').mockImplementation(() => { throw new Error('disk full') })
+    expect(h2.unbindBlocked({ ticketId: t1, reason: 'free the seat', actor: 'browser-owner' })).toMatchObject({ ok: false, code: 'storage-error' })
+    save.mockRestore()
+    inner.save()
+    expect(affinity().origin).toBeDefined()
+    expect(affinity().runs).toHaveLength(1)
+
+    expect(h2.unbindBlocked({ ticketId: t1, reason: 'free the seat', actor: 'browser-owner' })).toMatchObject({ ok: true, unbound: true })
+    expect(affinity()).toEqual({ origin: undefined, runs: [] })
+    const stays = (host: typeof h2): void => {
+      expect(host.report('session-a', { state: 'ready', summary: 'pre-restart run' }, t1, undefined, r1)).toMatchObject({ ok: true, stale: true })
+      expect(host.report('session-a', { state: 'ready', summary: 'no run' }, t1)).not.toMatchObject({ ok: true, stage: { stage: 'person', action: 'review' } })
+      expect(host.store.tickets.get(t1)!.ended).toBeUndefined()
+      expect(host.executor.list().filter(b => b.ticketId === t1)).toEqual([])
+    }
+    stays(h2)
+
+    const h3 = await m.restart(h2)
+    stays(h3)
+    // The old seat is busy with other work, so the answered ticket goes to the seat that is free.
+    const other = m.accept('占住甲', 'session-a', h3)
+    await vi.waitFor(() => { expect(h3.executor.bindingOf('session-a')?.ticketId).toBe(other) })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(h3.answer(t1, 'here is what was missing')).toMatchObject({ ok: true })
+    await vi.waitFor(() => { expect(h3.executor.bindingFor('session-b', t1)).toBeDefined() })
+    expect(h3.report('session-a', { state: 'ready', summary: 'pre-restart run after the answer' }, t1, undefined, r1)).toMatchObject({ ok: true, stale: true })
+    expect(h3.store.tickets.get(t1)!.ended).toBeUndefined()
+    await h3.stop()
+  })
 })
