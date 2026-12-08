@@ -281,10 +281,24 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'upstream', nodeName, method: 'GET', path: `/plugins/dsh-prompt-templates/lessons/summary?${q.toString()}` }
   }
 
-  // /nodes/<name>/delegates/audit (#951 S3)
+  // /nodes/<name>/delegates/audit (#951 S3): the host serves the audit on its delegate listing; only the rows are answered.
   if (rest.length === 2 && rest[0] === 'delegates' && rest[1] === 'audit') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /delegates/audit is not allowed` }
-    return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/owner-delegates/audit${copyParams(searchParams, ['delegate_id', 'limit'])}` }
+    const q = new URLSearchParams({ audit: '1' })
+    // `delegate_id` was this route's earlier spelling; the host's is `delegate`.
+    const delegate = searchParams.get('delegate') ?? searchParams.get('delegate_id')
+    if (delegate !== null) q.set('delegate', delegate)
+    const limit = searchParams.get('limit')
+    if (limit !== null) q.set('limit', limit)
+    return {
+      kind: 'upstream',
+      nodeName,
+      method: 'GET',
+      path: `/__dsh_a2a/owner-delegates?${q.toString()}`,
+      projectResponse: (out) => (out !== null && typeof out === 'object' && out.ok === false ? out
+        : Array.isArray(out?.audit) ? { ok: true, audit: out.audit }
+          : { ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows' }),
+    }
   }
 
   return { kind: 'error', status: 404, code: 'not-found', error: 'unknown user-serve route' }
