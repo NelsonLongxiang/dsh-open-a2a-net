@@ -128,6 +128,14 @@ only form verified:
    envelope made for one route does not verify on another.
 3. Card fetch, key check, `card.team === caller` and ts skew are as in §3.
 
+**External nodes.** A sender that is not a DSH host signs for itself. Once a
+receiver closes its unbound window it must sign the bound form (and the body
+form of §2.2 when it sends a body): a node that signs only
+`X-A2A-Caller-Sig` is then refused with `unbound-closed`.
+`examples/external-node/origin-claim.mjs` is a signer for both forms using
+Node built-ins only; the node also has to serve its card at
+`<callerUrl>/.well-known/agent-card.json`.
+
 **Unbound window** (`originClaimUnboundWindow`, default `true`):
 
 | | window open | window closed |
