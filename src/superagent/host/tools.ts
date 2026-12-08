@@ -15,6 +15,7 @@ import type { SuperagentHost } from './index.ts'
 import { OBSERVER_OPEN_MAX, proposerKind } from './policy.ts'
 import { grantableTool, memberBoundary, roleTools } from './role-tools.ts'
 import { parseDecision } from './decisions.ts'
+import type { DescriptionAlias } from './tool-manifest.ts'
 import { COMPLETED_WITHOUT_TICKET } from './receipts.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -177,9 +178,10 @@ export function attentionText(text: string, question: string): string {
 export const SAID_CAP = 12_000
 
 /** #881 v2: whether a read result carried an outbound result body, persisted on tool/result for the taint backstop. */
+const ticketReadMeta = (args: unknown, value: unknown): { a2aOutboundBody: boolean; a2aCarriedMark?: true } => ({ ...outboundBodyMeta(args, value), ...((value as { carries_external?: unknown } | null)?.carries_external === true ? { a2aCarriedMark: true as const } : {}) })
 export const outboundBodyMeta = (args: unknown, value: unknown): { a2aOutboundBody: boolean } => ({ a2aOutboundBody: (args as { kind?: unknown } | null)?.kind === 'outbound_result' && typeof (value as { body?: unknown } | null)?.body === 'string' })
 
-export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string) => SuperagentHost | undefined): void {
+export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string) => SuperagentHost | undefined, alias: DescriptionAlias = (_id, full) => full): void {
   /** The team the calling session has a role in. */
   const host = (exec: { agent?: { id: unknown } }): SuperagentHost | undefined => exec.agent === undefined ? undefined : teamOf(String(exec.agent.id))
   /** The host, when the calling session is the team's router; undefined otherwise. */
@@ -348,7 +350,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_report',
-    description: 'Team member only: report on the superagent ticket assigned to you (upstream orchestrator_report). state: progress (something changed the person must know), waiting (you wait for a Trigger), ready (the result can be reviewed or used — put the pull request link in the summary), blocked or failed (you cannot go on), dropped (nothing to do). question: one concrete question when the ticket owner must decide; null clears an open one.',
+    description: alias('a2a_ticket_report', 'Team member only: report on the superagent ticket assigned to you (upstream orchestrator_report). state: progress (something changed the person must know), waiting (you wait for a Trigger), ready (the result can be reviewed or used — put the pull request link in the summary), blocked or failed (you cannot go on), dropped (nothing to do). question: one concrete question when the ticket owner must decide; null clears an open one.'),
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The ticket this report is about: the id on its assignment card.' },
       state: { type: 'string', required: true, description: 'progress | waiting | ready | blocked | failed | dropped' },
@@ -605,7 +607,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_request',
-    description: `Team member or observer: propose work you noticed that nobody has asked for yet; you need not hold a ticket. Say in text what needs doing and why. The host files it in your name, as an agent's request and never a person's, and the router decides whether to accept, attach or ignore it and who works it. Filing it does not assign it to you or let you start it, and it does not end, stop, change or widen any ticket (a question about your own ticket goes on a2a_ticket_report; another team's help on a2a_outbound_request). An identical open text returns the same request; at most ${String(OBSERVER_OPEN_MAX)} of yours may be open at once.`,
+    description: alias('a2a_ticket_request', `Team member or observer: propose work you noticed that nobody has asked for yet; you need not hold a ticket. Say in text what needs doing and why. The host files it in your name, as an agent's request and never a person's, and the router decides whether to accept, attach or ignore it and who works it. Filing it does not assign it to you or let you start it, and it does not end, stop, change or widen any ticket (a question about your own ticket goes on a2a_ticket_report; another team's help on a2a_outbound_request). An identical open text returns the same request; at most ${String(OBSERVER_OPEN_MAX)} of yours may be open at once.`),
     parameters: { text: { type: 'string', required: true, description: 'What needs doing and why, for the router and the member who gets it.' } },
     output: { ...anyProps, render: (_args, value) => said('a2a_ticket_request', value) },
     presentCall: () => ({ card: 'generic', title: 'a2a_ticket_request', kind: 'other', rawInput: {} }),
@@ -623,7 +625,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // R7b (workbench-market 18, #880): the observer answers on a ticket with a note; it can only leave the note.
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_note',
-    description: 'Team observer only: leave a note on one of this team\'s open tickets. It reaches the member holding the ticket as a fact for the work, like the router\'s notes; it grants nothing and cannot change, stop or reassign the ticket. Use it to answer a question with the background the member lacks, or to point to where the data already is. To settle a question the host passed you, put its [提问 <ticket>] token in the text.',
+    description: alias('a2a_ticket_note', 'Team observer only: leave a note on one of this team\'s open tickets. It reaches the member holding the ticket as a fact for the work, like the router\'s notes; it grants nothing and cannot change, stop or reassign the ticket. Use it to answer a question with the background the member lacks, or to point to where the data already is. To settle a question the host passed you, put its [提问 <ticket>] token in the text.'),
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The open ticket of this team.' },
       text: { type: 'string', required: true, description: 'The note, at most 4000 characters.' },
@@ -799,9 +801,15 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   // A member reads its own tickets, an observer its team's tickets and decisions; nobody but the router reads candidates or
   // acts on tickets through this (owner 2026-11-10: a scheduled turn reads where things stand before it acts).
+  const sayingCarried = <A, E extends { agent?: { id: unknown } }>(read: (args: A, exec: E) => Promise<Record<string, JsonValue>>) => async (args: A, exec: E): Promise<Record<string, JsonValue>> => {
+    const out = await read(args, exec)
+    const h = host(exec)
+    const me = exec.agent === undefined ? undefined : String(exec.agent.id)
+    return h !== undefined && me !== undefined && h.readCarriesExternal(me, out) ? { ...out, carries_external: true } : out
+  }
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_read',
-    description: 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.',
+    description: alias('a2a_ticket_read', 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.'),
     parameters: {
       kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session; for kind context (observer): the router or member of this team whose recent work to read.' },
@@ -814,9 +822,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       card_id: { type: 'string', description: 'For kind card: the decision card ID to inspect (read-only status, decided option, and supersededBy).' },
       task_id: { type: 'string', description: 'For kind outbound_result: the outbound request task.' },
     },
-    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_ticket_read', value), presentationMeta: outboundBodyMeta },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_ticket_read', value), presentationMeta: ticketReadMeta },
     presentCall: args => ({ card: 'generic', title: `a2a_ticket_read ${String(args.kind)}`, kind: 'read', rawInput: args }),
-    execute: async (args: { kind?: string; ticket_id?: string; card_id?: string; task_id?: string; session_id?: string; since?: string; source?: string; limit?: number; view?: string; turns?: number }, exec): Promise<Record<string, JsonValue>> => {
+    // #931: the answer says so when its text comes from a seat holding outside content, so the reader takes the mark.
+    execute: sayingCarried(async (args: { kind?: string; ticket_id?: string; card_id?: string; task_id?: string; session_id?: string; since?: string; source?: string; limit?: number; view?: string; turns?: number }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h !== undefined && me !== undefined && args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(me, args.ticket_id)) as Record<string, JsonValue>
@@ -866,13 +875,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         return json(await h.promptTemplates(args.kind, { ...(args.session_id !== undefined ? { session_id: String(args.session_id) } : {}), ...(args.since !== undefined ? { since: String(args.since) } : {}), ...(args.source !== undefined ? { source: String(args.source) } : {}), ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}) })) as Record<string, JsonValue>
       }
       return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, library, templates or interventions' }
-    },
+    }),
   }))
 
   // PR-F (upstream orchestrator_ack / orchestrator_trigger_handback): a member takes up, or hands back, a person's message that
   // reached its ticket, by the trigger id its card shows.
   const takeUpTool = (name: 'a2a_ticket_ack' | 'a2a_ticket_handback', op: 'ack' | 'handback', description: string, textName: 'text' | 'reason', textHelp: string) => defineTool({
-    name, description,
+    name, description: alias(name, description),
     parameters: {
       trigger_id: { type: 'string', required: true, description: 'The trigger id the assignment or input card shows for that message.' },
       [textName]: { type: 'string', required: true, description: textHelp },

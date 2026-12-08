@@ -104,7 +104,7 @@ export function localRoute<T extends object>(value: T): T { return Object.assign
  * tool sets last (so a peer reply cannot set it); anything else defaults to remote.
  */
 export function peerContentOf(name: string, value: unknown): boolean {
-  const v = value as { ok?: unknown; peer_content?: unknown; tasks?: unknown; archive?: unknown; teams?: unknown; peers?: unknown; inFlight?: unknown; activity?: unknown; results?: unknown } | null
+  const v = value as { ok?: unknown; carries_external?: unknown; peer_content?: unknown; tasks?: unknown; archive?: unknown; teams?: unknown; peers?: unknown; inFlight?: unknown; activity?: unknown; results?: unknown } | null
   if (v === null || typeof v !== 'object') return false
   const rows = (x: unknown): unknown[] => (Array.isArray(x) ? x : [])
   const remotePeer = (row: unknown): boolean => (row as { peer?: unknown } | null)?.peer !== 'local'
@@ -118,6 +118,8 @@ export function peerContentOf(name: string, value: unknown): boolean {
   if (name === 'a2a_teams') return rows(v.teams).some(row => (row as { local?: unknown } | null)?.local !== true)
   if (name === 'a2a_status') return rows(v.peers).length > 0 || rows(v.inFlight).some(remotePeer) || rows(v.activity).some(remotePeer)
   if (name === 'a2a_probe') return rows(v.results).length > 0
+  // #931: a ticket or context read says so itself when its text is from a seat holding outside content (host-written).
+  if (name === 'a2a_ticket_read') return v.carries_external === true
   return false
 }
 
@@ -126,7 +128,7 @@ export function peerContentOf(name: string, value: unknown): boolean {
  * carries nothing from outside this host ({@link peerContentOf}).
  */
 export function toolTaint(name: string, value: unknown): string {
-  return A2A_READ_TOOLS.has(name) && peerContentOf(name, value) ? name.replace('_', '-') : ''
+  return (A2A_READ_TOOLS.has(name) || name === 'a2a_ticket_read') && peerContentOf(name, value) ? name.replace('_', '-') : ''
 }
 
 /** The `tool/result` meta the A2A tools persist, so the log backstop reads the same verdict ({@link sessionSource}). */
@@ -145,16 +147,18 @@ export function sessionSource(events: readonly unknown[], others: SessionLookups
   // older log has none either: both stay evidence.
   const localCalls = new Set<unknown>()
   for (const event of events) {
-    const r = event as { type?: unknown; data?: { message?: { toolCallId?: unknown; isError?: unknown }; meta?: { a2aPeerContent?: unknown; a2aOutboundBody?: unknown } } } | null
+    const r = event as { type?: unknown; data?: { message?: { toolCallId?: unknown; isError?: unknown }; meta?: { a2aPeerContent?: unknown; a2aOutboundBody?: unknown; a2aCarriedMark?: unknown } } } | null
     // #881 v2: a result that carried another team's outbound result body (host-written meta) is remote evidence.
     if (r?.type === 'tool/result' && r.data?.meta?.a2aOutboundBody === true) return { local: false, via: 'outbound-result', evidence: true }
+    // #931: a read that handed over text from a marked seat (host-written meta) is evidence too, so a fork keeps it.
+    if (r?.type === 'tool/result' && r.data?.meta?.a2aCarriedMark === true) return { local: false, via: 'carried-mark', evidence: true }
     if (r?.type === 'tool/result' && r.data?.meta?.a2aPeerContent === false && r.data.message?.isError !== true) localCalls.add(r.data.message?.toolCallId)
   }
   for (const event of events) {
     const e = event as { type?: unknown; data?: { name?: unknown; callId?: unknown; source?: { kind?: unknown; nodeReminder?: unknown; localSender?: unknown; rpcId?: unknown; senderSessionId?: unknown; sessionId?: unknown; references?: unknown } } } | null
     // An A2A tool call in the log (native or a run_code sub-dispatch) is remote evidence: it survives into a
     // fork's inherited prefix, and backs up a mark that was lost.
-    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string' && A2A_READ_TOOLS.has(e.data.name)) {
+    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string' && (A2A_READ_TOOLS.has(e.data.name) || e.data.name === 'a2a')) {
       if (e.type === 'tool/call' && e.data.callId !== undefined && localCalls.has(e.data.callId)) continue
       return { local: false, via: `tool:${e.data.name}`, evidence: true }
     }
