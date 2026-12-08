@@ -4,7 +4,7 @@
   "scope": "Committed source only; no deployment inference",
   "sources": {
     "src/index.ts": "539b6915373fb7609ca6649ceededb2f0e7f8eb3e9dc2d3c879d08f7c85e274a",
-    "src/faces/admin.ts": "01433175923387ad8dda07ece530eef5e34c9f7ed9a9a6dee76b428a0c231082",
+    "src/faces/admin.ts": "6a0f969ef209ceb88df7e11497f72431fca6c5fb4a75f143c9a1203334e6a089",
     "src/canvas-store.ts": "a42b3cdb8b307137c56847510ba071adcc391db88a0544a30925855afcfd08a6",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "4a24e0723803383abf249ec19222a823beec208905b5acba29417e2e9bf905a3",

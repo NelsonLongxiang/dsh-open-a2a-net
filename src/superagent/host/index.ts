@@ -6069,9 +6069,14 @@ export class SuperagentHost {
       if (hasFiles) return { ok: false, code: 'no-question', error: 'that ticket has no open question to attach files to; attachments are not accepted on a plain note' }
       if (body === '') return { ok: false, code: 'text', error: 'text is required, at most 20000 characters' }
       // #929: no question to answer, but the owner may still leave the holder a note (a new delivery, as an observer's note is).
+      const known = new Set(ticket.inputs.map(input => input.id))
       try { this.noteAs(ticketId, `[属主留言] ${body}`, 'owner') } catch (error) { return { ok: false, code: 'refused', error: error instanceof Error ? error.message : String(error) } }
       this.pass()
-      return { ok: true, noted: true, ticketId }
+      // #929 gap 2: say where the note stands now, from the fields the host already keeps (nothing new is stored). Delivery runs
+      // right after this returns, so it usually reads `queued` here; `user request status <triggerId>` reads it again later.
+      const after = this.store.tickets.get(ticketId)
+      const written = after?.inputs.findLast(input => !known.has(input.id) && (input.kind === 'note' || input.kind === 'trigger'))
+      return { ok: true, noted: true, ticketId, ...(after !== undefined && written !== undefined ? { note: { inputId: written.id, ...(written.kind === 'trigger' ? { triggerId: written.triggerId } : {}), delivery: this.inputDelivery(after, written) } } : {}) }
     }
     const cardId = ticketCardId(ticket.id, ticket.attention.question)
     if (hasFiles && (typeof expectedQuestionVersion !== 'string' || expectedQuestionVersion.trim() === '')) {
@@ -6194,6 +6199,23 @@ export class SuperagentHost {
   }
 
   /**
+   * #929 gap 2: where one input of a ticket stands with its holder, from fields the host already keeps. `read` once the holder's
+   * session took it into a step (a trigger's `readAt`, a note's record in the executor); `queued` while it waits in the ticket's
+   * undelivered list; `delivered` once it was handed to the holder and not yet read; `unknown` when none of these says (held back,
+   * or written before the records existed). Read only.
+   * @returns the standing, with the times the records hold.
+   */
+  inputDelivery(ticket: Ticket, input: TicketInput): { state: 'queued' | 'delivered' | 'read' | 'unknown'; deliveredAt?: string; readAt?: string } {
+    const record = input.kind === 'note' ? this.executor.noteTimes(ticket.id)[input.id] : undefined
+    const readAt = input.kind === 'trigger' ? (typeof input.readAt === 'string' ? input.readAt : undefined) : record?.readAt
+    if (readAt !== undefined) return { state: 'read', readAt, ...(record?.deliveredAt !== undefined ? { deliveredAt: record.deliveredAt } : {}) }
+    if (ticket.undelivered.includes(input.id)) return { state: 'queued' }
+    if (record !== undefined) return { state: 'delivered', deliveredAt: record.deliveredAt }
+    if (input.kind === 'trigger' && input.deliveredTo !== undefined) return { state: 'delivered', ...(input.deliveredAt !== undefined ? { deliveredAt: input.deliveredAt } : {}) }
+    return { state: 'unknown' }
+  }
+
+  /**
    * #929 gap 2: where a request went. `request` hands back a trigger id and a thread and nothing about what became of it; this
    * answers from the store: the tickets that message started or reached, each with its stage and what it last reported, or that
    * the router has not judged it yet, that the Source's scope filter turned it away, or that it was judged and no ticket came of it. Read only: it changes nothing and says
@@ -6209,8 +6231,10 @@ export class SuperagentHost {
       .filter(ticket => ticket.origin.triggerId === triggerId || ticket.origin.triggerIds.includes(triggerId) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId))
       .map(ticket => {
         const report = ticket.assignments.findLast(assignment => assignment.report)?.report
+        // #929 gap 2: where this request's own message stands with the holder, when it reached the ticket as an input
+        const sent = ticket.inputs.find(input => input.kind === 'trigger' && input.triggerId === triggerId)
         const stage = ticket.ended ? { stage: 'ended', outcome: ticket.ended.outcome } : ticketStage(ticket)
-        return { id: ticket.id, title: ticket.title, stage, ...(report !== undefined ? { report: { state: report.state, summary: clip(report.summary, 500), at: report.at } } : {}), ...(ticket.attention !== undefined && ticket.ended === undefined ? { asking: true } : {}) }
+        return { id: ticket.id, title: ticket.title, stage, ...(report !== undefined ? { report: { state: report.state, summary: clip(report.summary, 500), at: report.at } } : {}), ...(ticket.attention !== undefined && ticket.ended === undefined ? { asking: true } : {}), ...(sent !== undefined ? { delivery: this.inputDelivery(ticket, sent) } : {}) }
       })
     // ticketed: it started or reached a ticket; filtered: the Source's scope filter turned it away; no-ticket: the router decided and no ticket came of it; pending: nobody has decided yet
     const status = tickets.length > 0 ? 'ticketed' : disposition?.filtered !== undefined ? 'filtered' : disposition?.decisionId !== undefined ? 'no-ticket' : 'pending'
