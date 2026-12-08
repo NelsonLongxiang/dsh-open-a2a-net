@@ -679,7 +679,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
           let connection: unknown
           try { connection = ctx.get('connection') } catch { /* No browser Owner service. */ }
-          const owner = browserOwnerProof(connection, req, { delegate: false }).ok
+          const owner = browserOwnerProof(connection, req, { delegate: false, probe: true }).ok
           send(200, { ...(owner ? { observerDecisions: superagentTeams.observerDecisionBoard() } : {}), decisions: superagentTeams.decisionCards().map(card => ({ ...card, ...inputFlags(card), ...optionIdFlags(card), ...(typeof card.team === 'string' && card.team !== '' ? { address: `${config.team}/canvas/${card.team}` } : {}) })), health: superagentTeams.health() }); return }
         readJsonBody(req, res, (body) => {
           const fields = body as { teamId?: unknown; id?: unknown; ticketId?: unknown; ticket_id?: unknown; text?: unknown; how?: unknown; generation?: unknown; questionVersion?: unknown; option?: unknown; note?: unknown; reason?: unknown; files?: unknown }
