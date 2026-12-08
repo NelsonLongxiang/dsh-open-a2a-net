@@ -288,3 +288,28 @@ describe('constants', () => {
     expect([BLUEPRINT_APPROVE, BLUEPRINT_DECLINE]).toEqual(['批准执行', '不执行'])
   })
 })
+
+describe('#903 (3): what the card covers', () => {
+  const touching = () => entry({ cards: { primary: { card: 'c-1', state: 'open' }, 't-2': { card: 'c-2', state: 'open' } }, ops: [{ op: 'team.rules.set', params: { team: 'primary' } }, { op: 'member.add', params: { team: 't-2' } }, { op: 'member.retire', params: { team: 't-2' } }] } as never)
+
+  it('lists each touched team and its changes above the difference, so a long difference cannot push them out', () => {
+    const text = cardText(touching(), review(), { id: 'del-1', name: 'O' }, Array.from({ length: 80 }, (_, i) => 'x'.repeat(100) + String(i)), 72).reason
+    expect(text).toContain('- primary：team.rules.set')
+    expect(text).toContain('- t-2：member.add、member.retire')
+    expect(text.indexOf('- t-2：')).toBeLessThan(text.indexOf('差异与影响'))
+    expect(cardText(entry(), review(), { id: 'del-1', name: 'O' }, [], 72).reason).not.toContain('涉及已有团队')
+  })
+
+  it('records what the card covers and hands exactly that to the executor', async () => {
+    const w = world({ entry: touching() })
+    w.cards.raise('bp-1111'); w.cards.claim('bp-1111', 'd-1'); await w.cards.run('bp-1111', 'd-1', 'via')
+    expect(w.cards.ledger.get('bp-1111')).toMatchObject({ covers: ['primary', 't-2'], state: 'done' })
+    expect(w.agree).toHaveBeenCalledWith('bp-1111', 'via', { covers: ['primary', 't-2'] })
+  })
+
+  it.each(['failed', 'partial', 'refused'])('a change that ends %s is not recorded as done', async state => {
+    const w = world({ agree: async () => ({ ok: true, entry: { state, reason: 'why' } }) })
+    w.cards.raise('bp-1111'); w.cards.claim('bp-1111', 'd-1'); await w.cards.run('bp-1111', 'd-1', 'via')
+    expect(w.cards.ledger.get('bp-1111')).toMatchObject({ state: 'failed', note: state + ': why' })
+  })
+})

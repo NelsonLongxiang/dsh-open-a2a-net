@@ -432,7 +432,7 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
       }
       return { ok: true, ...entryView(out.entry), ...(consentHash !== undefined ? { consentHash } : {}), diff: diffText,
         next: consentHash !== undefined
-          ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_blueprint_apply。'
+          ? '已登记结构化确认（绑定内容哈希）：等主人在界面点击「同意执行」后，再调用 superagent_blueprint_apply。' + (cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：还要在这些团队的页面上确认卡片。` : '')
           : cards.length > 0 ? `改动涉及已有团队 ${cards.join('、')}：主人同意后，还要在这些团队的页面上确认卡片。` : '主人在本会话里亲口同意后，调用 superagent_blueprint_apply。' }
     },
     apply: async (args, exec) => {

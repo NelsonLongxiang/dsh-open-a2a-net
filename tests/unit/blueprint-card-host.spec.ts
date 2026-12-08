@@ -111,3 +111,16 @@ describe('#903 P0 blueprint card on the host', () => {
     await t.h.stop()
   })
 })
+
+describe('#903 (3): taking a confirmation card back', () => {
+  it('removes an undecided staffing card and leaves a card of any other source', async () => {
+    const t = await team()
+    const staffing = t.h.proposeStaffingCard('bp-1111', '确认？', '改动', 'P1')!
+    t.h.withdrawStaffingCard(t.id)
+    expect(t.h.decisionCards().map(c => c.id)).toEqual(expect.arrayContaining([t.id, staffing]))
+    t.h.withdrawStaffingCard(staffing)
+    expect(t.h.decisionCards().map(c => c.id)).not.toContain(staffing)
+    expect(t.h.decisionCards().map(c => c.id)).toContain(t.id)
+    await t.h.stop()
+  })
+})

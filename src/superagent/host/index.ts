@@ -5552,6 +5552,9 @@ export class SuperagentHost {
     return out.ok ? out.id : undefined
   }
 
+  /** Take back one undecided confirmation card of a change: it is covered, or the change is over. */
+  withdrawStaffingCard(cardId: string): void { if (this.decisions.get(cardId)?.source === 'staffing') this.decisions.withdraw(cardId) }
+
   /** The router decided (a routing call): its turns work again, and a failure it had is over. */
   routerDecided(): void { this.routerFailure = undefined }
 

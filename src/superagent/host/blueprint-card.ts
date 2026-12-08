@@ -49,16 +49,22 @@ export function cardEligibility(input: EligibilityInput): { readonly ok: true; r
 
 const DIFF_LINES_MAX = 60
 
+/** The existing teams a change touches: each has a confirmation card of its own, which an approval of the P0 card stands in for. */
+export const coveredTeams = (entry: Pick<StaffingEntry, 'cards'>): string[] => Object.keys(entry.cards ?? {})
+
 /** The card's question and reason: what the owner is asked, the difference and its reach, the review it rests on, and what voids it. */
 export function cardText(entry: StaffingEntry, review: BlueprintReviewRecord, requester: { readonly id: string; readonly name: string }, diff: readonly string[], ttlHours: number): { readonly question: string; readonly reason: string } {
   const summary = (entry.summary ?? '').replace(/\s+/g, ' ').trim() || entry.id
   const sha = entry.hash.slice(0, 12)
   const shown = diff.slice(0, DIFF_LINES_MAX)
   const bases = Object.entries(entry.bases ?? {}).map(([key, revision]) => `${key} r${String(revision)}`)
+  // #903 (3): placed above the difference, so a long difference cannot push out what this one approval also confirms.
+  const teams = coveredTeams(entry).map(team => `- ${team}：${entry.ops.filter(input => input.params.team === team).map(input => input.op).join('、')}`)
   const reason = [
     `蓝图 ${entry.id}（内容哈希 ${sha}）：${summary}`,
     `来源：属主代理「${requester.name}」的需求；代理的需求不算同意，只有你在浏览器里批准才执行。`,
     '',
+    ...(teams.length > 0 ? ['涉及已有团队（批准本卡同时代替这些团队的确认卡，当场执行，那些团队卡随即撤下）：', ...teams, ''] : []),
     '差异与影响：',
     ...(shown.length > 0 ? shown : ['（没有差异行）']),
     ...(diff.length > shown.length ? [`……另有 ${String(diff.length - shown.length)} 行，见蓝图视图。`] : []),
@@ -80,6 +86,8 @@ export interface CardRecord {
   readonly sha256: string
   readonly reviewAt: string
   readonly requester: string
+  /** #903 (3): the existing teams whose confirmation this card's text says it stands in for. Absent: none, or a card raised before that. */
+  readonly covers?: readonly string[]
   state: CardState
   readonly at: string
   claimedAt?: string
@@ -220,7 +228,8 @@ export class BlueprintCards {
     const text = cardText(entry, review, eligible.requester, this.d.diff(entry), this.d.ttlHours)
     const card = this.d.propose(entry.id, text.question, text.reason)
     if (card === undefined) return { ok: false, code: 'no-team', error: 'this node has no superagent team to hold the card; approve the blueprint in the builder session' }
-    const added = this.ledger.add({ blueprint: entry.id, card, sha256: entry.hash, reviewAt: review.at, requester: eligible.requester.id })
+    const covers = coveredTeams(entry)
+    const added = this.ledger.add({ blueprint: entry.id, card, sha256: entry.hash, reviewAt: review.at, requester: eligible.requester.id, ...(covers.length > 0 ? { covers } : {}) })
     if (!added.ok) return added
     return { ok: true, card, ...(added.superseded !== undefined ? { superseded: added.superseded } : {}) }
   }
@@ -250,9 +259,13 @@ export class BlueprintCards {
     const staffing = this.d.staffing()
     if (staffing === undefined) { this.ledger.finish(blueprint, card, 'failed', 'no staffing executor'); return }
     try {
-      const out = await staffing.agree(blueprint, via)
+      // Only what the owner read on this card is covered: a card raised without that line leaves the team cards to be decided.
+      const covers = this.ledger.get(blueprint)?.covers
+      const out = covers === undefined ? await staffing.agree(blueprint, via) : await staffing.agree(blueprint, via, { covers })
       if (!out.ok) { this.ledger.finish(blueprint, card, 'failed', `${out.code}: ${out.error}`); this.d.log(`blueprint ${blueprint} was not run: ${out.error}`); return }
-      this.ledger.finish(blueprint, card, 'done', out.entry.state)
+      const { state, reason } = out.entry
+      if (state === 'failed' || state === 'partial' || state === 'refused') this.ledger.finish(blueprint, card, 'failed', `${state}: ${reason ?? ''}`)
+      else this.ledger.finish(blueprint, card, 'done', state)
     } catch (error) {
       this.ledger.finish(blueprint, card, 'uncertain', String((error as Error)?.message ?? error))
       this.d.log(`blueprint ${blueprint}: the result is not known (${String((error as Error)?.message ?? error)}); it is not retried`)
@@ -267,9 +280,14 @@ export class BlueprintCards {
    * from this moment, not from the moment the owner tries to approve it. Returns the card that was void, if one was open.
    */
   withdrawn(blueprint: string, reason?: string): string | undefined {
+    return this.ended(blueprint, reason === undefined ? 'the blueprint was withdrawn' : `the blueprint was withdrawn: ${reason}`)
+  }
+
+  /** The blueprint is over by some other way than this card: an open card is void. Returns that card, if one was open. */
+  ended(blueprint: string, note: string): string | undefined {
     const row = this.ledger.get(blueprint)
     if (row === undefined || row.state !== 'open') return undefined
-    this.ledger.void(blueprint, row.card, reason === undefined ? 'the blueprint was withdrawn' : `the blueprint was withdrawn: ${reason}`)
+    this.ledger.void(blueprint, row.card, note.slice(0, 500))
     return row.card
   }
 }
