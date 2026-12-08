@@ -39,7 +39,25 @@ export interface DecisionCard {
   /** #888 D5: the host took the recommendation on the owner's setting; the owner may still decide it. */
   readonly autoApproved?: { readonly at: string; readonly minutes: number }
   readonly observerResult?: { generation: string; name: string; role?: 'observer' | 'approver'; at: string; state: string; option: string; reason: string; canCorrect: boolean; correction?: string; controlOptions: string[] }
+  /** #1289: on a credential summary card, the accesses it stands for (newest first as the host keeps them), with their count. */
+  readonly accessCount?: number
+  readonly accesses?: readonly CardAccess[]
 }
+
+/** #1289: one access a credential summary card stands for: when, which tool, which kinds, and the host's masked preview. */
+export interface CardAccess { readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string }
+
+/** #1289: how many accesses the host keeps on a summary card (src/superagent/host/decisions.ts ACCESSES_KEPT). */
+export const ACCESSES_KEPT = 50
+
+/** #1289: the proposer name the host gives the card that stands for a session's accesses (src/superagent/host/decisions.ts). */
+export const CREDENTIAL_FULL_BY = 'credential-full:'
+
+/**
+ * #1289: whether this is the card that stands for a session's credential accesses while its cards are at the limit. It is
+ * the only card that carries an access list; every other card shows none, whatever the payload holds.
+ */
+export const isCredentialSummary = (raw: Json): boolean => raw.source === 'health' && typeof raw.by === 'string' && raw.by.startsWith(CREDENTIAL_FULL_BY)
 
 export interface CardInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }
 const INPUT_KINDS = ['text', 'file', 'text+file']
@@ -98,7 +116,19 @@ export function cardOf(raw: unknown): DecisionCard | undefined {
     ...(typeof result.correction === 'string' ? { correction: result.correction } : {}),
     controlOptions: Array.isArray(result.controlOptions) ? result.controlOptions.filter((choice): choice is string => typeof choice === 'string' && options.includes(choice)) : [],
   }
-  if (observerResult === undefined && r.source !== 'router' && r.source !== 'observer' && !(r.source === 'ticket' && Object.keys(inputs).length > 0)) return undefined
+  const isSummary = isCredentialSummary(r)
+  if (observerResult === undefined && r.source !== 'router' && r.source !== 'observer' && !(r.source === 'ticket' && Object.keys(inputs).length > 0)
+    && !isSummary) return undefined
+  // #1289: a credential summary card keeps what it stands for. Only the four masked fields are read; a record that is not a
+  // string in the shape the host writes is dropped (records are data), and the list is capped at what the host keeps.
+  const accesses = isSummary
+    ? (Array.isArray(r.accesses) ? r.accesses : []).flatMap((raw): CardAccess[] => {
+      const a = (raw ?? {}) as Json
+      if (typeof a.at !== 'string' || typeof a.tool !== 'string' || typeof a.preview !== 'string') return []
+      const kinds = Array.isArray(a.kinds) ? a.kinds.filter((k): k is string => typeof k === 'string') : []
+      return [{ at: a.at, tool: a.tool, kinds, preview: a.preview }]
+    }).slice(-ACCESSES_KEPT)
+    : undefined
   const files = Array.isArray(r.files) ? r.files.flatMap(f => {
     const x = (f ?? {}) as Json
     return typeof x.sha256 === 'string' && SHA256.test(x.sha256) && typeof x.name === 'string' && typeof x.size === 'number' ? [{ sha256: x.sha256, size: x.size, name: x.name }] : []
@@ -109,6 +139,7 @@ export function cardOf(raw: unknown): DecisionCard | undefined {
     ...(typeof r.address === 'string' && r.address !== '' ? { address: r.address } : {}), inputs,
     ...(observerResult === undefined ? {} : { observerResult }),
     ...(r.autoApproved !== null && typeof r.autoApproved === 'object' && typeof (r.autoApproved as Json).at === 'string' && typeof (r.autoApproved as Json).minutes === 'number' ? { autoApproved: { at: (r.autoApproved as Json).at as string, minutes: (r.autoApproved as Json).minutes as number } } : {}),
+    ...(accesses === undefined || accesses.length === 0 ? {} : { accesses, ...(typeof r.accessCount === 'number' && Number.isFinite(r.accessCount) ? { accessCount: r.accessCount } : {}) }),
   }
 }
 
@@ -133,6 +164,38 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   if (className !== undefined) node.className = className
   if (text !== undefined) node.textContent = text
   return node
+}
+
+/** The hour a record was taken, in the reader's own zone (the host writes UTC). */
+const accessTime = (at: string): string => {
+  const ms = Date.parse(at)
+  if (!Number.isFinite(ms)) return at
+  const d = new Date(ms)
+  const two = (n: number): string => String(n).padStart(2, '0')
+  return `${String(d.getFullYear())}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`
+}
+
+/**
+ * #1289: the accesses a credential summary card stands for, folded away until asked for. Each row shows when, which tool,
+ * which kinds and the host's masked preview — the preview is the host's, shown as given: this bundle never re-derives or
+ * unmask it, and there is no field here for an unmasked value to travel in.
+ */
+function accessLogNode(card: DecisionCard): HTMLElement {
+  const accesses = card.accesses ?? []
+  const details = el('details', 'wb-sa-access-log')
+  const total = card.accessCount !== undefined && card.accessCount > accesses.length ? `，共 ${String(card.accessCount)} 次` : ''
+  details.append(el('summary', 'wb-sa-access-log-head', `访问记录 ${String(accesses.length)} 条${total}`))
+  const list = el('ol', 'wb-sa-access-list')
+  for (const access of accesses) {
+    const row = el('li', 'wb-sa-access-row')
+    row.append(el('time', 'wb-sa-access-at', accessTime(access.at)), el('span', 'wb-sa-access-tool', access.tool))
+    if (access.kinds.length > 0) row.append(el('span', 'wb-sa-access-kinds', access.kinds.join('、')))
+    // The masked preview is the host's, shown as given. It sits on its own line so a cut of a command keeps its shape.
+    row.append(el('code', 'wb-sa-access-preview', access.preview))
+    list.append(row)
+  }
+  details.append(list)
+  return details
 }
 
 export interface DecisionsGroup {
@@ -207,6 +270,7 @@ export function createDecisionsGroup(deps: DecisionsDeps): DecisionsGroup {
     if (card.title !== undefined) top.append(el('span', 'wb-sa-decision-ticket', `工单「${card.title}」`))
     node.append(top, el('div', 'wb-sa-decision-question', card.question))
     if (card.reason !== undefined) node.append(el('div', 'wb-sa-hint', `理由：${card.reason}`))
+    if (card.accesses !== undefined && card.accesses.length > 0) node.append(accessLogNode(card))
     if (card.autoApproved !== undefined) node.append(el('div', 'wb-sa-hint wb-sa-auto-approved', `已自动采纳「${card.recommended}」：${String(card.autoApproved.minutes)} 分钟没人处理，宿主于 ${card.autoApproved.at} 按你的设置采纳（不是你本人的决定），仍可改判`))
     const options = el('div', 'wb-sa-decision-options')
     options.setAttribute('role', 'radiogroup')
