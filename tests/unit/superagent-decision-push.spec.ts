@@ -407,6 +407,24 @@ describe('T8: on the host', () => {
     await n.h.stop()
   })
 
+  it('a retry that cannot reach the market waits in the outbox once, however long it takes', async () => {
+    let mode: 'refuse' | 'down' | 'up' = 'refuse'
+    const m = await team({ send: () => { if (mode === 'refuse') throw refusing(401); if (mode === 'down') throw new Error('ECONNREFUSED') } })
+    const c = m.h.proposeDecision('observer', 'session-o', '问题', spec, 'r') as { id: string }
+    await m.h.decisionPush.tick()
+    mode = 'down'
+    for (let i = 0; i < 3; i++) {
+      m.clock.ms += MINUTES(11)
+      await m.h.decisionPush.tick()
+      expect(m.h.decisionPush.pending()).toEqual([expect.objectContaining({ cardId: c.id, event: 'created' })])
+    }
+    mode = 'up'
+    await m.h.decisionPush.tick()
+    expect(m.h.decisionPush.pending()).toEqual([])
+    expect(m.refusedProblems()).toEqual([])
+    await m.h.stop()
+  })
+
   it('a refusal about the card itself is never tried again', async () => {
     let attempts = 0
     const m = await team({ send: () => { attempts++; throw Object.assign(new Error('A2A HTTP 400: decision-card-invalid'), { statusCode: 400 }) } })
