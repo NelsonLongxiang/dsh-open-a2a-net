@@ -6216,6 +6216,23 @@ export class SuperagentHost {
   }
 
   /**
+   * #929 gap 2 leftover: where one input of a ticket stands, by ticket and input id. A plain note has no trigger id, so
+   * `requestStatus` cannot name it; the id `answer` returned (`note.inputId`) does. Reads what `inputDelivery` reads; stores nothing.
+   * @param ticketId - the ticket the note or trigger was left on.
+   * @param inputId - `note.inputId` from `answer`, or the id of a trigger input on that ticket.
+   * @returns the input's standing, or a refusal naming what is missing (`ticket`, `input`, `unknown`).
+   */
+  inputStatus(ticketId: string, inputId: string): Record<string, unknown> {
+    if (typeof ticketId !== 'string' || ticketId.trim() === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    if (typeof inputId !== 'string' || inputId.trim() === '') return { ok: false, code: 'input', error: 'input_id is required (the note.inputId an answer returned)' }
+    const ticket = this.store.tickets.get(ticketId)
+    const input = ticket?.inputs.find(candidate => candidate.id === inputId)
+    if (ticket === undefined || input === undefined) return { ok: false, code: 'unknown', error: 'no input with that id on that ticket' }
+    if (input.kind !== 'note' && input.kind !== 'trigger') return { ok: false, code: 'input', error: 'only a note or a trigger input has a delivery to read' }
+    return { ok: true, ticketId, inputId, delivery: this.inputDelivery(ticket, input) }
+  }
+
+  /**
    * #929 gap 2: where a request went. `request` hands back a trigger id and a thread and nothing about what became of it; this
    * answers from the store: the tickets that message started or reached, each with its stage and what it last reported, or that
    * the router has not judged it yet, that the Source's scope filter turned it away, or that it was judged and no ticket came of it. Read only: it changes nothing and says
