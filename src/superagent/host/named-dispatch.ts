@@ -133,8 +133,12 @@ export class NamedDispatch {
       }
     }
     for (const member of pool) {
-      if (held.has(member)) continue
+      if (held.has(member)) {
+        if (this.data.movedSeats?.[member] !== undefined) { Reflect.deleteProperty(this.data.movedSeats, member); changed = true }
+        continue
+      }
       this.data.seats[`seat-${randomBytes(4).toString('hex')}`] = { member }
+      if (this.data.movedSeats?.[member] !== undefined) Reflect.deleteProperty(this.data.movedSeats, member)
       changed = true
     }
     if (changed) this.save()
@@ -152,10 +156,11 @@ export class NamedDispatch {
   }
 
   /**
-   * #1268: follow `move-seat` replacements from a prior member session to the current holder of that seat.
-   * Returns `undefined` when `member` was never moved or the recorded seat no longer exists.
+   * #1268: follow `move-seat` replacements from a departed/seatless prior member session to the current holder of that seat.
+   * Returns `undefined` when `member` currently holds an active seat of its own, was never moved, or the seat no longer exists.
    */
   successorOf(member: string): string | undefined {
+    if (this.seatIdOf(member) !== undefined) return undefined
     const moved = this.data.movedSeats
     if (moved === undefined) return undefined
     let current = member

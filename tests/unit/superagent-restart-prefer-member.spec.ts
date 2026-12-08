@@ -38,10 +38,10 @@ async function boot(options: { members?: () => string[]; home?: string; deliver?
   }
   h.start()
 
-  const accept = (text: string, member?: string): string => {
-    const asked = h.request(text) as { triggerId: string }
-    h.pass()
-    const out = routeItem(h, {
+  const accept = (text: string, member?: string, host: typeof h = h): string => {
+    const asked = host.request(text) as { triggerId: string }
+    host.pass()
+    const out = routeItem(host, {
       trigger_id: asked.triggerId,
       kind: 'accept',
       title: text,
@@ -441,5 +441,204 @@ describe('#1268 restart recovery prefers original member and accepts pre-restart
     expect(h2.report('session-b', { state: 'ready', summary: 'old seat hijack' }, t1)).toMatchObject({ ok: false, code: 'not-yours' })
     expect(h2.report('session-c', { state: 'ready', summary: 'successor finished' }, t1)).toMatchObject({ ok: true, ticketId: t1 })
     await h2.stop()
+  })
+
+  it('keeps new dispatches naming the prior member on that member when it stays in the team after move-seat', async () => {
+    const m = await boot({ members: () => ['session-a', 'session-b', 'session-c'] })
+    m.h.pass()
+    const seatB = m.h.named.seatIdOf('session-b')!
+    expect(seatB).toMatch(/^seat-/)
+    expect(m.h.named.moveSeat(seatB, 'session-c')).toEqual({ ok: true, seatId: seatB })
+
+    // Immediately after move-seat (before syncSeats runs on pass()), setMember directly for session-b must still go to session-b.
+    const tImmediate = m.accept('换席后立刻指名旧成员', 'session-a')
+    await vi.waitFor(() => { expect(m.h.executor.bindingFor('session-a', tImmediate)).toBeDefined() })
+    expect(m.h.report('session-a', { state: 'ready', summary: 'done' }, tImmediate)).toMatchObject({ ok: true })
+    // Create a pending ticket via engine without running pass() after moveSeat:
+    const rawAsked = m.h.request('未 syncSeats 直接指名旧成员') as { triggerId: string }
+    m.h.pass()
+    const seatBNow = m.h.named.seatIdOf('session-b')!
+    expect(m.h.named.moveSeat(seatBNow, 'session-c')).toEqual({ ok: true, seatId: seatBNow })
+    // Directly accept for session-b WITHOUT calling pass() first (session-b has no seat yet, only pool membership!).
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    const outDirect = routeItem(m.h, { trigger_id: rawAsked.triggerId, kind: 'accept', title: '未 syncSeats 直接指名旧成员', scope: 's', reason: 'r', member: 'session-b' } as never) as { ok: true; ticket_id: string }
+    expect(outDirect.ok).toBe(true)
+    await vi.waitFor(() => {
+      expect(m.h.executor.bindingFor('session-b', outDirect.ticket_id)).toBeDefined()
+    })
+    expect(m.h.executor.bindingFor('session-c', outDirect.ticket_id)).toBeUndefined()
+    expect(m.h.report('session-b', { state: 'ready', summary: 'done on b' }, outDirect.ticket_id)).toMatchObject({ ok: true })
+
+    // After syncSeats mints a new seat for session-b, successorOf stops forwarding and naming session-b stays on session-b.
+    m.h.pass()
+    const newSeatB = m.h.named.seatIdOf('session-b')
+    expect(newSeatB).toMatch(/^seat-/)
+    expect(newSeatB).not.toBe(seatBNow)
+    expect(m.h.named.successorOf('session-b')).toBeUndefined()
+    const tAfterSync = m.accept('换席并 syncSeats 后指名旧成员', 'session-b')
+    await vi.waitFor(() => {
+      expect(m.h.executor.bindingFor('session-b', tAfterSync)).toBeDefined()
+    })
+    expect(m.h.executor.bindingFor('session-c', tAfterSync)).toBeUndefined()
+    await m.h.stop()
+  })
+
+  it('rejects pre-restart run and pending claim after a non-restart retry breaks the hostRestarted chain, while preserving double-restart chains', async () => {
+    // Subcase 1: a runs A1 (R1) -> restart -> A2 on a -> a fails -> retryTicket creates A3 -> R1 must be stale and must NOT complete A3.
+    const m = await boot({ members: () => ['session-a', 'session-b'] })
+    const t1 = m.accept('重启后再失败重试')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(t1) })
+    const r1 = m.h.executor.bindingOf('session-a')!.run!
+
+    const h2 = await m.restart(m.h)
+    await vi.waitFor(() => {
+      expect(h2.store.tickets.get(t1)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+      expect(h2.executor.bindingFor('session-a', t1)).toBeDefined()
+    })
+    expect(h2.report('session-a', { state: 'failed', summary: 'failed after restart' }, t1)).toMatchObject({ ok: true })
+    h2.memberIdle('session-a')
+    await vi.waitFor(() => { expect(h2.executor.bindingOf('session-a')).toBeUndefined() })
+
+    // Create A3 via retryTicket while paused first to verify A3 pending cannot be claimed by unattributed report either.
+    expect(h2.saveSettings({ canvas: 'team', router: 'session-r', paused: true }, () => true)).toMatchObject({ ok: true })
+    h2.retryTicket(t1)
+    expect(h2.store.tickets.get(t1)!.assignments.map(a => a.state)).toEqual(['ended', 'ended', 'pending'])
+    expect(h2.report('session-a', { state: 'ready', summary: 'pre-restart unattributed on A3 pending' }, t1)).toMatchObject({ ok: false, code: 'not-yours' })
+    expect(h2.report('session-a', { state: 'ready', summary: 'pre-restart old run on A3 pending' }, t1, undefined, r1)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(h2.store.tickets.get(t1)!.ended).toBeUndefined()
+
+    // Unpause so A3 launches on session-a; old R1 must STILL be stale and leave A3 open!
+    expect(h2.saveSettings({ canvas: 'team', router: 'session-r', paused: false }, () => true)).toMatchObject({ ok: true })
+    h2.executor.launch()
+    await vi.waitFor(() => {
+      expect(h2.store.tickets.get(t1)!.assignments.map(a => a.state)).toEqual(['ended', 'ended', 'running'])
+      expect(h2.executor.bindingFor('session-a', t1)).toBeDefined()
+    })
+    const staleRes = h2.report('session-a', { state: 'ready', summary: 'stale r1 on A3' }, t1, undefined, r1)
+    expect(staleRes).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(h2.store.tickets.get(t1)!.ended).toBeUndefined()
+    await h2.stop()
+
+    // Subcase 2: consecutive double restart (A1 hostRestarted -> A2 hostRestarted -> A3) keeps R1 persisted and valid on A3.
+    const m2 = await boot({ members: () => ['session-a', 'session-b'] })
+    const t2 = m2.accept('连续两次重启保持旧 run')
+    await vi.waitFor(() => { expect(m2.h.executor.bindingOf('session-a')?.ticketId).toBe(t2) })
+    const firstRun = m2.h.executor.bindingOf('session-a')!.run!
+
+    const hMid = await m2.restart(m2.h)
+    await vi.waitFor(() => {
+      expect(hMid.store.tickets.get(t2)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+    })
+    const hFinal = await m2.restart(hMid)
+    await vi.waitFor(() => {
+      expect(hFinal.store.tickets.get(t2)!.assignments.map(a => a.state)).toEqual(['ended', 'ended', 'running'])
+      expect(hFinal.executor.bindingFor('session-a', t2)).toBeDefined()
+    })
+    const okRes = hFinal.report('session-a', { state: 'ready', summary: 'finished with firstRun after double restart' }, t2, undefined, firstRun)
+    expect(okRes).toMatchObject({ ok: true, ticketId: t2 })
+    expect((okRes as { stale?: boolean }).stale).toBeUndefined()
+    expect(hFinal.store.tickets.get(t2)!.ended?.outcome).toBe('completed')
+    await hFinal.stop()
+  })
+
+  it('enforces concurrency, reconcile-blocked, run-attribution, consumed-run, and clearMember guards on restart claims', async () => {
+    // 1. Busy member claiming pending restart binds as parked (never consumes a second active execution slot).
+    const m = await boot({ members: () => ['session-a', 'session-b'] })
+    const t0 = m.accept('占槽停泊单')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(t0) })
+    m.h.memberIdle('session-a')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')).toBeUndefined() })
+    const t1 = m.accept('重启待认领单')
+    await vi.waitFor(() => { expect(m.h.executor.bindingOf('session-a')?.ticketId).toBe(t1) })
+    const oldRun = m.h.executor.bindingOf('session-a')!.run!
+    expect(m.h.saveSettings({ canvas: 'team', router: 'session-r', paused: true }, () => true)).toMatchObject({ ok: true })
+    m.h.engine.note(t0, 'wake t0')
+    await m.h.stop()
+
+    const sPath = join(m.home, 'superagent', 'settings.json')
+    const s = JSON.parse(readFileSync(sPath, 'utf8')) as Record<string, unknown>
+    s.paused = false
+    writeFileSync(sPath, JSON.stringify(s))
+
+    const h2 = m.startFresh()
+    await vi.waitFor(() => {
+      expect(h2.executor.bindingOf('session-a')?.ticketId).toBe(t0)
+      expect(h2.executor.queued()).toEqual([expect.objectContaining({ ticketId: t1, reason: 'member-busy', member: 'session-a' })])
+    })
+    expect(h2.report('session-a', { state: 'progress', summary: 'working while parked' }, t1)).toMatchObject({ ok: true, ticketId: t1 })
+    const slot = h2.executor.slotStateOf('session-a')
+    expect(slot.executionSlotsUsed).toBe(1)
+    expect(slot.activeBindings.map(b => b.ticketId)).toEqual([t0])
+    expect(slot.parkedTickets.map(b => b.ticketId)).toContain(t1)
+
+    // 2. clearMember clears restartOrigin so subsequent oldRun cannot map onto the ticket once cleared (on a separate pending ticket).
+    h2.executor.clearMember(t1)
+    expect(h2.report('session-a', { state: 'ready', summary: 'old run after clearMember' }, t1, undefined, oldRun)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(h2.store.tickets.get(t1)!.ended).toBeUndefined()
+    await h2.stop()
+
+    // 3. T08 consumed current run blocks pre-restart old run, and requiresRunAttribution blocks unattributed pending claim.
+    const m3 = await boot({ members: () => ['session-a', 'session-b'] })
+    const t3 = m3.accept('T08 已消费新 run 隔离')
+    await vi.waitFor(() => { expect(m3.h.executor.bindingOf('session-a')?.ticketId).toBe(t3) })
+    const rOld = m3.h.executor.bindingOf('session-a')!.run!
+    const h3 = await m3.restart(m3.h)
+    await vi.waitFor(() => {
+      expect(h3.executor.bindingFor('session-a', t3)).toBeDefined()
+    })
+    const liveBinding = h3.executor.bindingFor('session-a', t3)!
+    await vi.waitFor(() => { expect(h3.store.tickets.get(t3)!.undelivered).toHaveLength(0) })
+    h3.executor.memberRead('session-a', liveBinding.run)
+    const rel = h3.executor.releaseDeliveredSlot({
+      operationId: 'op-t3-rel',
+      ticketId: t3,
+      assignmentId: liveBinding.assignmentId,
+      run: liveBinding.run!,
+      reason: 'formal delivery',
+      actor: 'owner',
+      at: new Date().toISOString(),
+      evidence: {
+        pr: 'https://github.com/owner/repo/pull/1',
+        head: '1234567890abcdef',
+        base: 'next/0.8',
+        tree: 'fedcba0987654321',
+        verdict: 'PASS',
+        cleanup: true,
+      },
+    })
+    expect(rel.ok).toBe(true)
+    // Old pre-restart run must be rejected as stale once the current run was consumed!
+    expect(h3.report('session-a', { state: 'ready', summary: 'late old run after release' }, t3, undefined, rOld)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(h3.store.tickets.get(t3)!.ended).toBeUndefined()
+
+    // While requiresRunAttribution(session-a) is true, an unattributed report on a genuinely unbound pending restart ticket reconciles as stale instead of claiming.
+    const t4 = m3.accept('无 run 归属守卫', 'session-a', h3)
+    await vi.waitFor(() => { expect(h3.executor.bindingOf('session-a')?.ticketId).toBe(t4) })
+    expect(h3.saveSettings({ canvas: 'team', router: 'session-r', paused: true }, () => true)).toMatchObject({ ok: true })
+    await h3.stop()
+    const h4 = m3.startFresh()
+    expect(h4.store.tickets.get(t4)!.assignments.map(a => a.state)).toEqual(['ended', 'pending'])
+    expect(h4.executor.bindingFor('session-a', t4)).toBeUndefined()
+    expect(h4.report('session-a', { state: 'ready', summary: 'unattributed when attribution required' }, t4)).toMatchObject({ ok: true, stale: true, reconciled: true })
+    expect(h4.store.tickets.get(t4)!.ended).toBeUndefined()
+    await h4.stop()
+
+    // 4. Reconcile-blocked (`hasPendingReconcile()`) returns `restart-pending` without starting the pending assignment or recording wrong-id.
+    const m4 = await boot({ members: () => ['session-a', 'session-b'] })
+    const t5 = m4.accept('对账挂起态不认领')
+    await vi.waitFor(() => { expect(m4.h.executor.bindingOf('session-a')?.ticketId).toBe(t5) })
+    expect(m4.h.saveSettings({ canvas: 'team', router: 'session-r', paused: true }, () => true)).toMatchObject({ ok: true })
+    await m4.h.stop()
+    const h5 = m4.startFresh()
+    expect(h5.store.tickets.get(t5)!.assignments.map(a => a.state)).toEqual(['ended', 'pending'])
+    expect(h5.executor.bindingFor('session-a', t5)).toBeUndefined()
+    // Unpause while reconcile-blocked: only hasPendingReconcile() holds the pending restart assignment.
+    vi.spyOn(h5.executor, 'hasPendingReconcile').mockReturnValue(true)
+    expect(h5.saveSettings({ canvas: 'team', router: 'session-r', paused: false }, () => true)).toMatchObject({ ok: true })
+    const heldRes = h5.report('session-a', { state: 'progress', summary: 'during supersede reconcile' }, t5)
+    expect(heldRes).toMatchObject({ ok: false, code: 'restart-pending', ticketId: t5 })
+    expect(h5.store.tickets.get(t5)!.assignments.at(-1)!.state).toBe('pending')
+    expect(m4.wrongIdRefusals(h5)).toBe(0)
+    await h5.stop()
   })
 })

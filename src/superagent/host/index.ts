@@ -1587,7 +1587,7 @@ export class SuperagentHost {
       if (latest === undefined || latest.state !== 'running') continue
       if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
       const rawCandidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
-      const candidate = rawCandidate !== undefined ? (this.named.successorOf(rawCandidate) ?? rawCandidate) : undefined
+      const candidate = rawCandidate !== undefined ? (pool.includes(rawCandidate) ? rawCandidate : (this.named.successorOf(rawCandidate) ?? rawCandidate)) : undefined
       const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
       if (eligible) {
         const report = latest.report

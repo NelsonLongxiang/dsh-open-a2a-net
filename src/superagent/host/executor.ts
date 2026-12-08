@@ -659,9 +659,26 @@ export class MemberExecutor implements Executor {
     const named = Object.entries(this.ticketMembers).filter(([, m]) => m.named && m.member === member).map(([id]) => id)
     return [...new Set([...held, ...named])].filter(open)
   }
-  /** #1268: follow `move-seat` replacements so preferred/restarted member resolution lands on the current seat holder. */
-  private resolvePreferred(member: string): string {
+  /** #1268: follow `move-seat` replacements only when `member` is absent from the active pool so live members are never hijacked. */
+  private resolvePreferred(member: string, members: readonly string[] = this.d.members()): string {
+    if (members.includes(member)) return member
     return this.d.resolveSuccessor?.(member) ?? member
+  }
+
+  /**
+   * #1268: true iff the ticket's latest assignment was reached from `fromAssignmentId` solely through consecutive
+   * `hostRestarted` interruptions. Any non-restart retry/failure/reassignment breaks the chain so pre-restart
+   * reports can never complete a later assignment.
+   */
+  private isContinuousHostRestartChain(ticket: Ticket, fromAssignmentId: string): boolean {
+    const assignments = ticket.assignments
+    const fromIdx = assignments.findIndex(a => a.id === fromAssignmentId)
+    if (fromIdx < 0 || fromIdx >= assignments.length - 1) return false
+    for (let i = fromIdx; i < assignments.length - 1; i++) {
+      const row = assignments[i]!
+      if (row.state !== 'ended' || row.endedReason !== 'hostRestarted') return false
+    }
+    return true
   }
 
   /** #1268: drop restart-origin affinity and pre-restart run mappings for a ticket (e.g. after explicit reassignment or supersede). */
@@ -682,16 +699,30 @@ export class MemberExecutor implements Executor {
 
   /** #1268: record in-memory pre-restart member affinity and old run mapping when a running assignment ends with `hostRestarted`. */
   private recordRestartInterrupted(ticketId: string, member: string, fromAssignmentId: string, oldRun?: string): void {
-    const preferred = this.resolvePreferred(member)
-    const at = new Date().toISOString()
+    const members = this.d.members()
     const held = this.ticketMembers[ticketId]
+    // If move-seat (remapMember) or an explicit naming already pointed this ticket at another member before restart, keep that target.
+    const sourceMember = held !== undefined && held.member !== member ? held.member : member
+    const preferred = this.resolvePreferred(sourceMember, members)
+    const at = new Date().toISOString()
     if (held?.named === true) {
-      const namedPreferred = this.resolvePreferred(held.member)
+      const namedPreferred = this.resolvePreferred(held.member, members)
       if (namedPreferred !== held.member) this.ticketMembers[ticketId] = { member: namedPreferred, named: true }
     } else {
       this.ticketMembers[ticketId] = { member: preferred, named: false }
     }
-    this.restartOrigin[ticketId] = { member: preferred, fromAssignmentId, at }
+    const existingOrigin = this.restartOrigin[ticketId]
+    const ticket = this.d.ticket(ticketId)
+    // Preserve the earliest origin in a consecutive hostRestarted chain so earlier pre-restart runs also stay valid across double restarts.
+    const keepChain = existingOrigin !== undefined
+      && this.resolvePreferred(existingOrigin.member, members) === preferred
+      && ticket !== undefined
+      && this.isContinuousHostRestartChain(ticket, existingOrigin.fromAssignmentId)
+    this.restartOrigin[ticketId] = {
+      member: preferred,
+      fromAssignmentId: keepChain ? existingOrigin.fromAssignmentId : fromAssignmentId,
+      at,
+    }
     if (oldRun !== undefined && oldRun !== '') {
       this.restartedRuns[oldRun] = { ticketId, member: preferred, fromAssignmentId, at }
     }
@@ -739,17 +770,25 @@ export class MemberExecutor implements Executor {
     }
   }
 
-  /** #1268: whether `member` still owns the pre-restart affinity for open `ticketId` (not reassigned, not excluded, still in pool). */
+  /** #1268: whether `member` still owns the pre-restart affinity for open `ticketId` on a continuous `hostRestarted` chain. */
   private canUseRestartOrigin(ticketId: string, member: string): boolean {
     const ticket = this.d.ticket(ticketId)
     if (ticket === undefined || ticket.ended !== undefined) return false
     const origin = this.restartOrigin[ticketId]
-    if (origin === undefined || this.resolvePreferred(origin.member) !== member) return false
+    if (origin === undefined) return false
+    if (!this.isContinuousHostRestartChain(ticket, origin.fromAssignmentId)) {
+      if (this.clearRestartOrigin(ticketId)) {
+        try { this.save() } catch { /* best-effort stale cleanup */ }
+      }
+      return false
+    }
+    const members = this.d.members()
+    if (this.resolvePreferred(origin.member, members) !== member) return false
     const held = this.ticketMembers[ticketId]
-    if (held !== undefined && this.resolvePreferred(held.member) !== member) return false
+    if (held !== undefined && this.resolvePreferred(held.member, members) !== member) return false
     if ([...this.bindings, ...this.parked].some(b => b.ticketId === ticketId && b.member !== member)) return false
     const out = this.d.excluded?.(ticketId) ?? []
-    return this.d.members().includes(member) && !out.includes(member)
+    return members.includes(member) && !out.includes(member)
   }
 
   /**
@@ -823,13 +862,13 @@ export class MemberExecutor implements Executor {
   }
 
   /** #1268: members specifically preferred by another currently-waiting ticket (named or restarted), so un-designated tickets pick idle peers first. */
-  private preferredWaitingMembers(excludeTicketId?: string): ReadonlySet<string> {
+  private preferredWaitingMembers(excludeTicketId?: string, members: readonly string[] = this.d.members()): ReadonlySet<string> {
     const reserved = new Set<string>()
     for (const w of this.waiting) {
       if (w.ticketId === excludeTicketId) continue
       const held = this.ticketMembers[w.ticketId]
       if (held === undefined) continue
-      const preferred = this.resolvePreferred(held.member)
+      const preferred = this.resolvePreferred(held.member, members)
       const out = this.d.excluded?.(w.ticketId) ?? []
       if (!out.includes(preferred)) reserved.add(preferred)
     }
@@ -843,7 +882,7 @@ export class MemberExecutor implements Executor {
     const held = ticketId !== undefined ? this.ticketMembers[ticketId] : undefined
     // A session the owner took this work off is never offered it again, even when the router names it.
     if (held !== undefined) {
-      const preferred = this.resolvePreferred(held.member)
+      const preferred = this.resolvePreferred(held.member, members)
       if (!out.includes(preferred)) {
         if (members.includes(preferred)) return this.available(preferred) ? [preferred] : []
         if (held.named) return []
@@ -852,7 +891,7 @@ export class MemberExecutor implements Executor {
     const repo = ticketId !== undefined ? this.ticketRepos[ticketId] : undefined
     const candidates = members.filter(m => this.available(m) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
     if (candidates.length <= 1) return candidates
-    const reserved = this.preferredWaitingMembers(ticketId)
+    const reserved = this.preferredWaitingMembers(ticketId, members)
     if (reserved.size === 0) return candidates
     return [...candidates.filter(m => !reserved.has(m)), ...candidates.filter(m => reserved.has(m))]
   }
@@ -1128,15 +1167,18 @@ export class MemberExecutor implements Executor {
     if (binding !== undefined && runOf(binding) === run) return { ok: true, binding }
     const restarted = this.restartedRuns[run]
     if (restarted !== undefined && (ticketId === undefined || restarted.ticketId === ticketId) && this.canUseRestartOrigin(restarted.ticketId, member)) {
+      const ticket = this.d.ticket(restarted.ticketId)
+      if (ticket === undefined || ticket.ended !== undefined || !this.isContinuousHostRestartChain(ticket, restarted.fromAssignmentId)) {
+        return { ok: false, stale: true, reason: 'run-mismatch' }
+      }
       const current = this.bindingFor(member, restarted.ticketId)
       if (current !== undefined) {
         const currentConsumed = this.consumedRuns[runOf(current)]
         if (currentConsumed !== undefined) return { ok: false, stale: true, reason: 'run-consumed', consumed: currentConsumed }
         return { ok: true, binding: current }
       }
-      const ticket = this.d.ticket(restarted.ticketId)
-      const latest = ticket?.assignments.at(-1)
-      if (ticket !== undefined && !ticket.ended && latest !== undefined && latest.state === 'pending') {
+      const latest = ticket.assignments.at(-1)
+      if (latest !== undefined && latest.state === 'pending') {
         return { ok: false, stale: false, reason: 'restart-pending', ticketId: ticket.id, assignmentId: latest.id }
       }
     }
@@ -1460,7 +1502,7 @@ export class MemberExecutor implements Executor {
       // Ticket 877ca64f: the same exclusion free() applies, so a ticket nobody may take says so instead of "launching".
       const out = this.d.excluded?.(ticketId) ?? []
       const held = this.ticketMembers[ticketId]
-      const preferred = held !== undefined ? this.resolvePreferred(held.member) : undefined
+      const preferred = held !== undefined ? this.resolvePreferred(held.member, members) : undefined
       const base = {
         ticketId,
         assignmentId,
@@ -1509,7 +1551,7 @@ export class MemberExecutor implements Executor {
     const queued = new Set(this.waiting.filter(w => {
       const m = this.ticketMembers[w.ticketId]
       if (m === undefined) return false
-      const preferred = this.resolvePreferred(m.member)
+      const preferred = this.resolvePreferred(m.member, members)
       const out = this.d.excluded?.(w.ticketId) ?? []
       return preferred === member && !out.includes(preferred) && members.includes(preferred)
     }).map(w => w.ticketId)).size
@@ -1542,10 +1584,11 @@ export class MemberExecutor implements Executor {
    * named a departed member for waits, and is returned so the router can choose again (design D7a).
    */
   membersLeft(pool: ReadonlySet<string>): string[] {
+    const poolList = [...pool]
     const orphaned: string[] = []
     let changed = false
     for (const [ticketId, held] of Object.entries(this.ticketMembers)) {
-      const preferred = this.resolvePreferred(held.member)
+      const preferred = this.resolvePreferred(held.member, poolList)
       if (pool.has(preferred)) {
         if (preferred !== held.member) { this.ticketMembers[ticketId] = { ...held, member: preferred }; changed = true }
         continue
@@ -1554,7 +1597,7 @@ export class MemberExecutor implements Executor {
       else { Reflect.deleteProperty(this.ticketMembers, ticketId); changed = true }
     }
     for (const [ticketId, origin] of Object.entries(this.restartOrigin)) {
-      const preferred = this.resolvePreferred(origin.member)
+      const preferred = this.resolvePreferred(origin.member, poolList)
       if (!pool.has(preferred)) {
         if (this.clearRestartOrigin(ticketId)) changed = true
       } else if (preferred !== origin.member) {
