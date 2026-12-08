@@ -1,11 +1,11 @@
 import type { IncomingMessage } from 'node:http'
 
-const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request'] as const
+const ACTIONS = ['session.list', 'session.read', 'session.prompt', 'session.stop', 'team.read', 'decision.decide', 'deliverable.score', 'lesson.read', 'builder.read', 'builder.request', 'builder.review', 'builder.withdraw'] as const
 export type OwnerAction = typeof ACTIONS[number]
 
-// #903 S1: 'builder.read' opens the team builder's read views (inventory, builders, thread, blueprint) and 'builder.request' its
-// request and answer posts. Review and withdraw have no scope name yet: a scoped delegate is refused there (the builder face
-// checks the body's action, which a path table cannot see), and an unscoped legacy delegate keeps its authority.
+// #903 (decision 903-1a): the team builder has four separate actions. 'builder.read' opens its read views (inventory, builders,
+// thread, blueprint), 'builder.request' its request and answer posts, 'builder.review' a blueprint review and 'builder.withdraw'
+// a withdrawal. None implies another, and an unscoped legacy delegate keeps its authority.
 // 'lesson.read' (#951 S6) has no route here: dsh-prompt-templates serves /lessons/summary and asks the host's
 // a2aOwnerDelegate service (owner-delegate-verifier.ts) to verify the delegate for that one action and seat.
 
@@ -29,6 +29,25 @@ const routes = new Map<string, OwnerAction>([
 /** Omission retains legacy authority. An invalid present scope must fail closed. */
 export function validOwnerScope(value: unknown): value is readonly OwnerAction[] {
   return Array.isArray(value) && value.every(action => ACTIONS.some(allowed => allowed === action))
+}
+
+// One POST path carries all the builder's writes, named by the body's `action`, which a path table cannot see. The door therefore
+// admits a delegate holding any of them, and the builder face then requires exactly the one its body names (builderBodyAction).
+const BUILDER_POST_ACTIONS: readonly OwnerAction[] = ['builder.request', 'builder.review', 'builder.withdraw']
+
+/** The actions that open a route's door: one, or for the builder POST any of its write actions; none for an unmapped route. */
+export function ownerRouteActions(req: Partial<Pick<IncomingMessage, 'method' | 'url'>>): readonly OwnerAction[] {
+  if (req.method === 'POST' && req.url?.split('?')[0] === '/__dsh_a2a/superagent/builder') return BUILDER_POST_ACTIONS
+  const action = ownerRouteAction(req)
+  return action === undefined ? [] : [action]
+}
+
+/** The action a builder POST body asks for; undefined for an action the face does not serve (it answers 400). */
+export function builderBodyAction(action: unknown): OwnerAction | undefined {
+  if (action === 'request' || action === 'answer') return 'builder.request'
+  if (action === 'review') return 'builder.review'
+  if (action === 'withdraw') return 'builder.withdraw'
+  return undefined
 }
 
 /** Match the literal HTTP method and path. A query cannot change the action. */

@@ -61,12 +61,15 @@ taskKind('roster-ab12cd34-1770000000000') // { kind: 'roster', host: 'ab12cd34' 
 
 客户端提供会话列表、分页读取、插话、排队、停止和团队决卡。返回结构化错误，写操作不重试，会话正文不缓存。凭据由调用方持有。节点拒绝范围外动作，调用方的人员授权须在市场服务端判定。
 
-### 团队顾问方法（#903 S1，`client.builder`）
+### 团队顾问方法（#903，`client.builder`）
 
-直达某个节点的组队顾问，只读与提需求两类，对应两个新的委托动作：`builder.read`（`inventory()`、`builders()`、`thread(id)`、`blueprint(id)`）和 `builder.request`（`request({ builder, scene, text, plan? })` 起草需求、`answer({ id, text })` 回答顾问的提问）。需求只是带宿主归属的起草请求，不是批准：顾问起草的蓝图仍须属主在节点上亲手同意。
+直达某个节点的组队顾问，四类动作各对应一个委托范围：`builder.read`（`inventory()`、`builders()`、`thread(id)`、`blueprint(id)`）、`builder.request`（`request({ builder, scene, text, plan? })` 起草需求、`answer({ id, text })` 回答顾问的提问）、`builder.review`（`review({ blueprint, sha256, verdict, notes? })`）和 `builder.withdraw`（`withdraw({ blueprint, reason? })`）。需求只是带宿主归属的起草请求，评审只是记录，都不是批准：蓝图仍须属主在节点上亲手同意。
 
 - **每个客户端只绑定一个节点**（`baseUrl`），节点自己核委托、动作和有效期。不跟随重定向，不把凭据转给别的节点。
-- **范围分开**：带范围的委托缺 `builder.read` 时读方法、缺 `builder.request` 时写方法，在本地直接返回 `403 owner-delegate-scope`，不发请求；节点对同样的越权也返回同一个拒绝。旧的不带范围的委托不在客户端核范围，由节点按原有规则判定，行为不变。
-- **评审与撤回不在这里**：SDK 没有 review / withdraw 方法，也没有对应的范围名；带范围的委托调用这两个动作一律被节点拒绝（`owner-delegate-scope`）。其粒度待属主裁定（见 #903 设计页 0.4）。
-- **写没完成按结果未知处理**：`request` / `answer` 请求没有完成（网络断开、超时）时返回 `code: 'outcome-unknown'`，**客户端绝不自动重发**；先 `thread(id)` 读回，或看 `inventory()`，再决定是否重发。
+- **范围分开**：四个动作互不蕴含。带范围的委托缺哪一项，对应方法在本地直接返回 `403 owner-delegate-scope`，不发请求；节点按请求体里的 `action` 核同一项，返回同一个拒绝。旧的不带范围的委托不在客户端核范围，由节点按原有规则判定，行为不变。
+- **评审与撤回**：`review` 绑定读到的完整 `sha256`，`verdict` 为 `pass` / `changes` / `reject`；`pass` 评审会让节点照原规则给浏览器属主出 P0 卡，SDK 不能决这张卡。`withdraw` 只撤待批蓝图，且代理只能撤自己需求产出的蓝图（别人的返回 `403 not-requester`），所以通常要和 `builder.request` 发给同一份委托。
+- **旧节点**：不认识 `builder.review` / `builder.withdraw` 的节点在配对时拒绝该范围（`checkUserScopeEcho` 得不到原样回显），直接按失败处理，不要退回不带范围的委托。节点一旦发出带这两项的委托又降级，旧版本读不懂该条委托记录，按无此委托拒绝。
+- **写没完成按结果未知处理**：`request` / `answer` / `review` / `withdraw` 请求没有完成（网络断开、超时）时返回 `code: 'outcome-unknown'`，**客户端绝不自动重发**；先读回（`thread(id)`、`blueprint(id)` 或 `inventory()`），再决定是否重发。
 - 不做通用远程控制，不批准、不执行蓝图，不建会话。
+
+跨节点看同一份计划用独立导出的 `collectBuilderPlan([{ home, client }, …], planId)`：每个节点只用它自己的客户端读（需要 `builder.read`），不复用凭据、不写任何东西。结果与 `a2a-net user builder plan` 同形：读不到的节点和蓝图单列成行，节点持有的蓝图多于清单所列时标 `truncated`，此时 `ok` 为 `false`。还没出蓝图的需求看不到。

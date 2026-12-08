@@ -2,7 +2,7 @@
 /** #903 S1: the user client's builder methods — what they send, what they refuse locally, and that they never resend. */
 import { describe, expect, it, vi } from 'vitest'
 import { acceptScopedUserDelegate, createUserClient } from '../../src/sdk/user.ts'
-import { ownerRouteAction, validOwnerScope, type OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
+import { builderBodyAction, ownerRouteAction, ownerRouteActions, validOwnerScope, type OwnerAction } from '../../src/superagent/host/owner-delegate-scope.ts'
 
 const BASE = 'https://node.example'
 const json = (status: number, value: unknown) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
@@ -19,11 +19,22 @@ describe('the scope table (#903 S1)', () => {
     expect(ownerRouteAction({ method: 'DELETE', url: '/__dsh_a2a/superagent/builder' })).toBeUndefined()
     expect(ownerRouteAction({ method: 'GET', url: '/__dsh_a2a/superagent/builder/other' })).toBeUndefined()
   })
-  it('accepts the two new names and still refuses any name that is not an action (no review or withdraw scope yet)', () => {
-    expect(validOwnerScope(['builder.read', 'builder.request'])).toBe(true)
-    expect(validOwnerScope(['builder.review'])).toBe(false)
-    expect(validOwnerScope(['builder.withdraw'])).toBe(false)
+  it('accepts the four builder names and still refuses any name that is not an action', () => {
+    expect(validOwnerScope(['builder.read', 'builder.request', 'builder.review', 'builder.withdraw'])).toBe(true)
     expect(validOwnerScope(['builder'])).toBe(false)
+    expect(validOwnerScope(['builder.approve'])).toBe(false)
+    expect(validOwnerScope(['builder.answer'])).toBe(false)
+  })
+  it('opens the builder POST door to any of the three write actions and to no other; every other route keeps its one action', () => {
+    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/superagent/builder?x=1' })).toEqual(['builder.request', 'builder.review', 'builder.withdraw'])
+    expect(ownerRouteActions({ method: 'GET', url: '/__dsh_a2a/superagent/builder?view=inventory' })).toEqual(['builder.read'])
+    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/superagent/decisions' })).toEqual(['decision.decide'])
+    expect(ownerRouteActions({ method: 'POST', url: '/__dsh_a2a/superagent/builder/other' })).toEqual([])
+    expect(ownerRouteActions({ method: 'DELETE', url: '/__dsh_a2a/superagent/builder' })).toEqual([])
+  })
+  it('maps a body action to the one scope it needs, and an unknown one to none', () => {
+    expect(['request', 'answer', 'review', 'withdraw'].map(builderBodyAction)).toEqual(['builder.request', 'builder.request', 'builder.review', 'builder.withdraw'])
+    for (const other of ['approve', 'apply', 'toString', '', undefined, null, 1, ['review']]) expect(builderBodyAction(other), String(other)).toBeUndefined()
   })
 })
 
@@ -102,9 +113,62 @@ describe('createUserClient().builder', () => {
     expect(await refused.builder.request({ builder: 'm1', scene: 's', text: 't' })).toEqual({ ok: false, status: 409, code: 'not-builder', error: 'target session is not a live team builder session' })
   })
 
-  it('has no review or withdraw method: those stay with the owner', () => {
+  it('offers no approve or apply method: carrying out a blueprint stays with the owner', () => {
     const c = scoped(['builder.read'], vi.fn<typeof globalThis.fetch>())
-    expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'request', 'thread'])
+    expect(Object.keys(c.builder).sort()).toEqual(['answer', 'blueprint', 'builders', 'inventory', 'request', 'review', 'thread', 'withdraw'])
+  })
+
+  it('sends review and withdraw as their own body actions, with only the fields given', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json(200, { ok: true }))
+    const reviewer = scoped(['builder.review'], fetch)
+    const withdrawer = scoped(['builder.withdraw'], fetch)
+    const sha = 'a'.repeat(64)
+    await reviewer.builder.review({ blueprint: ' bp-1 ', sha256: ' ' + sha + ' ', verdict: 'changes', notes: 'narrow it' })
+    await reviewer.builder.review({ blueprint: 'bp-1', sha256: sha, verdict: 'pass' })
+    await withdrawer.builder.withdraw({ blueprint: ' bp-1 ', reason: 'superseded' })
+    await withdrawer.builder.withdraw({ blueprint: 'bp-1' })
+    expect(fetch.mock.calls.map(call => JSON.parse(String((call[1] as RequestInit).body)))).toStrictEqual([
+      { action: 'review', blueprint: 'bp-1', sha256: sha, verdict: 'changes', notes: 'narrow it' },
+      { action: 'review', blueprint: 'bp-1', sha256: sha, verdict: 'pass' },
+      { action: 'withdraw', blueprint: 'bp-1', reason: 'superseded' },
+      { action: 'withdraw', blueprint: 'bp-1' },
+    ])
+    for (const call of fetch.mock.calls) {
+      expect(String(call[0])).toBe(BASE + '/__dsh_a2a/superagent/builder')
+      expect((call[1] as RequestInit).method).toBe('POST')
+    }
+  })
+
+  it('review and withdraw each need their own action: request, read and each other do not imply them; blanks never leave', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json(200, { ok: true }))
+    const input = { blueprint: 'bp-1', sha256: 'a'.repeat(64), verdict: 'pass' as const }
+    for (const scope of [['builder.read', 'builder.request', 'builder.withdraw'], ['session.list']] as const) {
+      expect(await scoped(scope, fetch).builder.review(input)).toEqual({ ok: false, status: 403, code: 'owner-delegate-scope', error: 'the scoped delegate does not carry builder.review' })
+    }
+    for (const scope of [['builder.read', 'builder.request', 'builder.review'], ['session.list']] as const) {
+      expect(await scoped(scope, fetch).builder.withdraw({ blueprint: 'bp-1' })).toEqual({ ok: false, status: 403, code: 'owner-delegate-scope', error: 'the scoped delegate does not carry builder.withdraw' })
+    }
+    const both = scoped(['builder.review', 'builder.withdraw'], fetch)
+    expect(await both.builder.request({ builder: 'b1', scene: 's', text: 't' })).toMatchObject({ ok: false, code: 'owner-delegate-scope' })
+    for (const blank of [{ ...input, blueprint: ' ' }, { ...input, sha256: '' }, { ...input, verdict: '' as 'pass' }]) {
+      expect(await both.builder.review(blank)).toMatchObject({ ok: false, status: 400, code: 'invalid-argument' })
+    }
+    expect(await both.builder.withdraw({ blueprint: ' ' })).toMatchObject({ ok: false, status: 400, code: 'invalid-argument', error: 'blueprint is required' })
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('a review or withdrawal that did not complete is outcome-unknown, says to read the blueprint back, and is not resent', async () => {
+    const lost = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new Error('socket hang up'))
+    const c = scoped(['builder.review', 'builder.withdraw'], lost)
+    for (const out of [await c.builder.review({ blueprint: 'bp-1', sha256: 'a'.repeat(64), verdict: 'pass' }), await c.builder.withdraw({ blueprint: 'bp-1' })]) {
+      expect(out).toMatchObject({ ok: false, status: 0, code: 'outcome-unknown' })
+      expect(!out.ok && out.error).toContain('read the blueprint back')
+    }
+    expect(lost).toHaveBeenCalledTimes(2)
+    // A node that does not know the new scopes answers with its own refusal; the client reports it and does not fall back.
+    const old = vi.fn<typeof globalThis.fetch>(async () => json(403, { ok: false, code: 'owner-delegate-scope', error: 'not in scope' }))
+    expect(await scoped(['builder.withdraw'], old).builder.withdraw({ blueprint: 'bp-1' })).toEqual({ ok: false, status: 403, code: 'owner-delegate-scope', error: 'not in scope' })
+    expect(old).toHaveBeenCalledTimes(1)
   })
 
   it('#1088 Slice 2: team(teamId?, query?) forwards only/open/summaryMax/summary and stays unchanged when omitted', async () => {

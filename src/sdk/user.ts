@@ -45,6 +45,12 @@ export interface DecisionOptions { id: string; teamId?: string; how: string; opt
 export interface BuilderRequestOptions { builder: string; scene: string; text: string; plan?: string }
 /** #903 S1: an answer to a builder's question on an existing request thread. */
 export interface BuilderAnswerOptions { id: string; text: string }
+/** #903: a review of one awaiting blueprint, bound to the full sha256 the reviewer read. A review is not an approval. */
+export interface BuilderReviewOptions { blueprint: string; sha256: string; verdict: 'pass' | 'changes' | 'reject'; notes?: string }
+/** #903: withdraw an awaiting blueprint. A delegate can only withdraw a blueprint its own request produced. */
+export interface BuilderWithdrawOptions { blueprint: string; reason?: string }
+export type BuilderReviewResult = { review: Record<string, unknown>; blueprint: { id: string; state: string; sha256: string }; p0Card?: Record<string, unknown> }
+export type BuilderWithdrawResult = { id: string; state: string; reason?: string }
 export type UserPromptResult = { id: string; mode: 'steer' | 'queue'; delivered: 'steered' | 'queued'; request_id?: string; replayed?: true }
 export type UserStopResult = { id: string; stopped: boolean; replayed?: true }
 
@@ -94,12 +100,12 @@ export function createUserClient(options: UserClientOptions) {
     return missing === undefined ? undefined : fail(400, 'invalid-argument', missing[0] + ' is required')
   }
   /**
-   * A write that did not complete may or may not have reached the builder. The client never resends: the caller reads the
-   * thread (or the inventory) back and decides.
+   * A write that did not complete may or may not have reached the node. The client never resends: the caller reads the
+   * thread (or the blueprint, or the inventory) back and decides.
    */
-  function writeOutcome<T>(result: UserResult<T>): UserResult<T> {
+  function writeOutcome<T>(result: UserResult<T>, readBack = 'thread'): UserResult<T> {
     return !result.ok && result.status === 0 && result.code === 'node-unavailable'
-      ? fail(0, 'outcome-unknown', 'the request did not complete and may or may not have reached the node: read the thread back before sending again; this client never resends')
+      ? fail(0, 'outcome-unknown', 'the request did not complete and may or may not have reached the node: read the ' + readBack + ' back before sending again; this client never resends')
       : result
   }
 
@@ -117,6 +123,16 @@ export function createUserClient(options: UserClientOptions) {
       const refused = outOfScope('builder.request') ?? blank({ id, text })
       if (refused !== undefined) return refused
       return writeOutcome(await send<{ id: string; builder: string; delivered: true; at: string }>('POST', 'superagent/builder', undefined, { action: 'answer', id: id.trim(), text }))
+    },
+    review: async ({ blueprint, sha256, verdict, notes }: BuilderReviewOptions): Promise<UserResult<BuilderReviewResult>> => {
+      const refused = outOfScope('builder.review') ?? blank({ blueprint, sha256, verdict })
+      if (refused !== undefined) return refused
+      return writeOutcome(await send<BuilderReviewResult>('POST', 'superagent/builder', undefined, { action: 'review', blueprint: blueprint.trim(), sha256: sha256.trim(), verdict, ...(notes !== undefined ? { notes } : {}) }), 'blueprint')
+    },
+    withdraw: async ({ blueprint, reason }: BuilderWithdrawOptions): Promise<UserResult<BuilderWithdrawResult>> => {
+      const refused = outOfScope('builder.withdraw') ?? blank({ blueprint })
+      if (refused !== undefined) return refused
+      return writeOutcome(await send<BuilderWithdrawResult>('POST', 'superagent/builder', undefined, { action: 'withdraw', blueprint: blueprint.trim(), ...(reason !== undefined ? { reason } : {}) }), 'blueprint')
     },
   }
 
@@ -145,4 +161,72 @@ export function createUserClient(options: UserClientOptions) {
     decisions: () => send<{ decisions: readonly Record<string, unknown>[] }>('GET', 'superagent/decisions'),
     decide: (decision: DecisionOptions) => { const { id, teamId, how, option, note } = decision; return send<Record<string, unknown>>('POST', 'superagent/decisions', undefined, { id, teamId, how, option, note }) },
   }
+}
+
+export type UserClient = ReturnType<typeof createUserClient>
+/** One node of a plan roll-up: the label you give it and the client made for it with that node's own delegate. */
+export interface BuilderPlanSource { home: string; client: Pick<UserClient, 'builder'> }
+export interface BuilderPlanBlueprint { id: string; state: string; sha256: string; summary: string; at: string; review: { verdict: string; stale: boolean } | null; valid: boolean; thread: string | null }
+export type BuilderPlanNode =
+  | { home: string; ok: false; code: string; error: string }
+  | { home: string; ok: true; scanned: number; held: number | null; truncated: boolean; blueprints: BuilderPlanBlueprint[]; unreadable: { id: string; code: string; error: string }[] }
+/** `ok` is true only when every node answered, every listed blueprint was read and no node held more than it listed. */
+export interface BuilderPlanReport {
+  ok: boolean
+  plan: string
+  notice: string
+  nodes: BuilderPlanNode[]
+  summary: { nodes: number; answered: number; failed: number; blueprints: number; byState: Record<string, number> }
+}
+
+// The same limits and wording as `a2a-net user builder plan` (cli/user-plan.mjs); tests/unit/sdk-user-builder-plan.spec.ts compares the two.
+const INVENTORY_VIEW_LIMIT = 20
+const PLAN_BLUEPRINTS_PER_NODE_MAX = 100
+const PLAN_NOTICE = 'A plan id is a label, not a permission: this lists what each node reports about its own blueprints. It approves nothing and carries no consent between nodes.'
+
+/**
+ * #903: a read-only roll-up, per node, of the blueprints that belong to one plan. Each node is read through its own client
+ * only; nothing is written and no credential or consent goes from one node to another. A node or a blueprint that cannot be
+ * read stays as a row of its own. A request that has no blueprint yet is not visible here, and a node lists only its newest
+ * blueprints, so a node that holds more marks its row `truncated`.
+ */
+export async function collectBuilderPlan(sources: readonly BuilderPlanSource[], planId: string): Promise<BuilderPlanReport | UserFailure> {
+  const wanted = typeof planId === 'string' ? planId.trim() : ''
+  if (wanted === '') return fail(400, 'invalid-argument', 'planId is required')
+  if (new Set(sources.map(source => source.home)).size !== sources.length) return fail(400, 'invalid-argument', 'each node is listed once: home labels must differ')
+  const nodes: BuilderPlanNode[] = []
+  for (const { home, client } of sources) {
+    const inventory = await client.builder.inventory()
+    if (!inventory.ok) { nodes.push({ home, ok: false, code: inventory.code, error: inventory.error }); continue }
+    const listed = Array.isArray(inventory.staffing) ? inventory.staffing.flatMap(row => { const entry = object(row); return typeof entry?.id === 'string' ? [{ id: entry.id, state: entry.state }] : [] }) : []
+    const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
+    const total = inventory.staffingTotal
+    const held = typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 ? total : null
+    const viewCut = held !== null ? held > listed.length : listed.length >= INVENTORY_VIEW_LIMIT
+    const blueprints: BuilderPlanBlueprint[] = []
+    const unreadable: { id: string; code: string; error: string }[] = []
+    for (const entry of scanned) {
+      const view = await client.builder.blueprint(entry.id)
+      if (!view.ok) { unreadable.push({ id: entry.id, code: view.code, error: view.error }); continue }
+      const bp = object(view.blueprint) ?? {}
+      if (bp.plan !== wanted) continue
+      const review = object(bp.review)
+      blueprints.push({
+        id: String(bp.id ?? entry.id),
+        state: String(bp.state ?? entry.state ?? '?'),
+        sha256: typeof bp.sha256 === 'string' ? bp.sha256.slice(0, 12) : '',
+        summary: typeof bp.summary === 'string' ? bp.summary.slice(0, 120) : '',
+        at: typeof bp.at === 'string' ? bp.at : '',
+        review: bp.review === null || bp.review === undefined ? null : { verdict: String(review?.verdict ?? '?'), stale: bp.reviewStale === true },
+        valid: object(bp.validity)?.valid !== false,
+        thread: typeof bp.threadId === 'string' ? bp.threadId : null,
+      })
+    }
+    nodes.push({ home, ok: true, scanned: scanned.length, held, truncated: viewCut || listed.length > scanned.length, blueprints, unreadable })
+  }
+  const answered = nodes.flatMap(node => node.ok ? [node] : [])
+  const complete = nodes.length > 0 && answered.length === nodes.length && answered.every(node => node.unreadable.length === 0 && !node.truncated)
+  const byState: Record<string, number> = {}
+  for (const node of answered) for (const bp of node.blueprints) byState[bp.state] = (byState[bp.state] ?? 0) + 1
+  return { ok: complete, plan: wanted, notice: PLAN_NOTICE, nodes, summary: { nodes: nodes.length, answered: answered.length, failed: nodes.length - answered.length, blueprints: answered.reduce((count, node) => count + node.blueprints.length, 0), byState } }
 }
