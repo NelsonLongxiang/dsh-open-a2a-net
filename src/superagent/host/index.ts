@@ -17,8 +17,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { readObserverContext, type ObserverContextAudit } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
+import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
 import { ProgressReceipts } from './progress.ts'
@@ -527,15 +528,18 @@ export class SuperagentHost {
       ...reviewRoute(this.a2a),
       note: (ticketId, text) => { try { this.noteAs(ticketId, text, 'host'); this.pass() } catch (error) { this.d.logger.warn('superagent: review verdict of %s not noted: %s', ticketId, String(error)) } },
     })
-    this.engine = new Engine({
+    this.engine = new ThreadRoutedEngine({
       repo: this.store,
       policy: () => teamPolicy(this.settings, { taken: triggerId => this.senderChoice(triggerId) === 'taken' }),
       scope: teamScope(() => this.settingsValue),
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
-      emit: event => { if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id) },
+      emit: event => {
+        if (event.type === 'ticket.resumed') { this.noteReopened(event.data as { ticketId: string; triggerId: string }); return }
+        if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id)
+      },
       ...(d.now !== undefined ? { now: d.now } : {}),
-    })
+    }, this.store)
     this.root = new RootDispatch({
       path: join(dir, 'root.json'), now: () => this.now(), logger: d.logger,
       route: (address, text, context) => this.a2a.routeAs(address, text, context),
@@ -6252,6 +6256,15 @@ export class SuperagentHost {
       this.pass()
     }
     return { ok: true, triggerId: trigger.id, thread: trigger.threads[0]!.id, answered }
+  }
+
+  /** #1270: an ended ticket that resumed says why on itself, so a shared Thread's doing is visible. */
+  private noteReopened(resumed: { readonly ticketId: string; readonly triggerId: string }): void {
+    const trigger = this.store.triggers.get(resumed.triggerId)
+    if (trigger === undefined) return
+    const note = reopenedNote(resumed.ticketId, trigger, this.store)
+    this.d.logger.info('superagent: ticket %s reopened: %s', resumed.ticketId, note)
+    try { this.noteAs(resumed.ticketId, note, 'host') } catch (error) { this.d.logger.warn('superagent: reopening of %s not noted: %s', resumed.ticketId, String(error)) }
   }
 
   /** The workbench Source: the owner's message, as one Trigger on a new Thread or on the Thread it continues. */

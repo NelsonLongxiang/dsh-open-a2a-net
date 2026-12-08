@@ -36,6 +36,8 @@ export class JsonRepositories implements Repositories {
   private triggerRows = new Map<string, Trigger>()
   private dispositionRows = new Map<string, TriggerDisposition>()
   private threadRows = new Map<string, Thread>()
+  /** #1270: ticket ids left out of Thread reads for the length of one intake; saves keep their subscriptions. */
+  private hidden: ReadonlySet<string> | undefined
   private ticketRows = new Map<string, Ticket>()
   private decisionRows = new Map<string, Decision>()
   private outboxRows = new Map<string, StoredMessage>()
@@ -184,9 +186,26 @@ export class JsonRepositories implements Repositories {
     /** Zero-clone trigger timestamp lookup for hot receipt horizon checks (#990). */
     atOf: (id: string): string | undefined => this.triggerRows.get(id)?.at,
   }
+  /** #1270: run `work` with these tickets absent from every Thread it reads; what they subscribe to is unchanged. */
+  withoutSubscribers<T>(ticketIds: ReadonlySet<string>, work: () => T): T {
+    if (ticketIds.size === 0) return work()
+    const before = this.hidden
+    this.hidden = ticketIds
+    try { return work() } finally { this.hidden = before }
+  }
   readonly threads = {
-    get: (key: string): Thread | undefined => this.clone(this.threadRows.get(key)),
-    save: (thread: Thread): void => { this.put(2, this.threadRows, thread.key, thread) },
+    get: (key: string): Thread | undefined => {
+      const thread = this.clone(this.threadRows.get(key))
+      if (thread !== undefined && this.hidden !== undefined) thread.subscriptions = thread.subscriptions.filter(id => !this.hidden!.has(id))
+      return thread
+    },
+    save: (thread: Thread): void => {
+      const kept = this.hidden === undefined ? undefined : this.threadRows.get(thread.key)?.subscriptions
+      // A copy read above lacks the hidden ids: put them back where they were.
+      const subscriptions = kept === undefined ? undefined
+        : [...kept.filter(id => this.hidden!.has(id) || thread.subscriptions.includes(id)), ...thread.subscriptions.filter(id => !kept.includes(id))]
+      this.put(2, this.threadRows, thread.key, subscriptions === undefined ? thread : { ...thread, subscriptions })
+    },
     list: (): Thread[] => this.meter.fullClone(() => [...this.threadRows.values()].map(this.clone)),
     /** Filter before cloning so hot callers never deep-clone idle historical threads (#990). */
     where: (predicate: (thread: Readonly<Thread>) => boolean): Thread[] => {
