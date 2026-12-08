@@ -459,6 +459,14 @@ until the host restarts (a restart with the same config re-runs it and turns
 enforce back on once the blockers are gone); configuration on disk is
 unchanged — the downgrade to observe happens in memory only.
 
+`a2a-net tasks --readiness [--json]` says how far this one host is from `settlementAuth: enforce` (#125). It reads the same
+state snapshot and changes nothing. Items: the reported version (older than 0.6.38 fails; otherwise unknown, since the
+loaded build and its load time are not on the state face), whether anything is being judged (`off` fails), enforce blockers
+and a boot-time refusal, off-chain settlements or would-be refusals in the last 7 days, and legacy settlements in the last
+24 hours. The verdict is `blocked`, `unproven` or `switched`, never "ready": the host keeps a bounded archive and refusal
+ring, so one reading can show a condition is unmet but not that a multi-day one holds. Exit code 0 means it was read, not
+that the host may be switched. Run it on each host.
+
 `whoami`, `teams [query]`, `status`, `tasks`, `probe` read the home host's
 state face (key-gated on a keyed host). `--json` prints raw rows for
 `whoami`, `teams`, `status`, `tasks`, `probe`, `route`, `report`, `inbox` and

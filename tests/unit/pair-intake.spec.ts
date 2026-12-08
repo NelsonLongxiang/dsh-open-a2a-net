@@ -6,6 +6,7 @@ import { encodePublicKey } from '../../src/card.ts'
 import {
   hostKeyFingerprint, inviteMatchesKey, INVITE_ADDRESSES_MAX, INVITE_TTL_MS, PairInviteBook,
   PendingPairs, PENDING_MAX, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS,
+  PairRateLimit, PAIR_RATE_PER_SOURCE, PAIR_RATE_TOTAL, PAIR_RATE_WINDOW_MS,
 } from '../../src/pair-intake.ts'
 
 const key = () => encodePublicKey(generateKeyPairSync('ed25519').publicKey)
@@ -152,5 +153,32 @@ describe('#838 S2a-2 pending proposals', () => {
     fill(list, 2)
     ;(list.list() as unknown[]).length = 0
     expect(list.list()).toHaveLength(2)
+  })
+})
+
+describe('#838 S2a-3 request rate', () => {
+  it('admits five a minute from one source, refuses the sixth, and leaves other sources alone', () => {
+    const limit = new PairRateLimit(clock().now)
+    expect([PAIR_RATE_WINDOW_MS, PAIR_RATE_PER_SOURCE, PAIR_RATE_TOTAL]).toEqual([60_000, 5, 30])
+    for (let n = 0; n < 5; n++) expect(limit.admit('192.0.2.1'), String(n)).toBeUndefined()
+    expect(limit.admit('192.0.2.1')).toBe('source-rate')
+    expect(limit.admit('192.0.2.2')).toBeUndefined()
+  })
+
+  it('admits the 30th in a minute and refuses the 31st, whatever the source', () => {
+    const limit = new PairRateLimit(clock().now)
+    for (let n = 0; n < 30; n++) expect(limit.admit('192.0.2.' + String(n)), String(n)).toBeUndefined()
+    expect(limit.admit('192.0.2.200')).toBe('total-rate')
+  })
+
+  it('frees a place when a request is a full minute old, and refusals take none', () => {
+    const time = clock()
+    const limit = new PairRateLimit(time.now)
+    for (let n = 0; n < 5; n++) limit.admit('192.0.2.1')
+    time.add(PAIR_RATE_WINDOW_MS - 1)
+    for (let n = 0; n < 20; n++) expect(limit.admit('192.0.2.1')).toBe('source-rate')
+    time.add(1)
+    for (let n = 0; n < 5; n++) expect(limit.admit('192.0.2.1'), String(n)).toBeUndefined()
+    expect(limit.admit('192.0.2.1')).toBe('source-rate')
   })
 })

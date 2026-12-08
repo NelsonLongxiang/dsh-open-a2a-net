@@ -225,7 +225,7 @@ export const name = 'a2a'
 export const inject = ['tools', 'timer', 'systemPrompt']
 
 import { Config } from './config.ts'
-import { canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
+import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
 export { Config }
@@ -4782,7 +4782,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
  */
 const routeVerdict = (team: string, failures: readonly string[], candidateCount: number): { ok: false; error: string; code: number; next?: string } => {
     const ambiguous = failures.find(failure => failure.startsWith('ambiguous: '))
-    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004 }
+    if (candidateCount === 0 && ambiguous !== undefined) return { ok: false, error: ambiguous, code: -32004, next: ambiguousCanvasNext(team) }
     if (candidateCount > 0) {
       return {
         ok: false,
