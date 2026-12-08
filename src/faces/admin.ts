@@ -1004,10 +1004,10 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           } else if (action === 'cli-home-options') {
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
-            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, error: 'an existing canvas CLI member is required' })
+            if (!CLI_HANDLE_RE.test(id) || !canvasStore.membersOf(name).includes(id)) payload = JSON.stringify({ ok: false, code: 'canvas-cli-member', error: 'an existing canvas CLI member is required', next: adminRefusalNext('canvas-cli-member') })
             else {
               try { payload = JSON.stringify({ ok: true, ...await d.cliHomeOptions(id) }) }
-              catch { payload = JSON.stringify({ ok: false, error: 'fresh home card lookup failed' }) }
+              catch { payload = JSON.stringify({ ok: false, code: 'canvas-home-lookup', error: 'fresh home card lookup failed', next: adminRefusalNext('canvas-home-lookup') }) }
             }
           } else if (isRootAction(action) && d.canvasRoot !== undefined) {
             payload = JSON.stringify({ ...await rootAction(action, body as Record<string, unknown>, d.canvasRoot), ...canvasStore.state() })
@@ -1018,8 +1018,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const before = new Set(canvasStore.list())
             const stored = canvasNameReserved(name) ? undefined : canvasStore.create(name, { requireNew })
             payload = JSON.stringify(stored !== undefined ? { ok: true, name: stored, created: !before.has(stored), teams: canvasStore.list() }
-              : requireNew && before.has(name.trim()) ? { ok: false, created: false, error: `a canvas team named ${name.trim()} already exists: pick another name`, teams: canvasStore.list() }
-              : { ok: false, created: false, error: 'invalid, roster-reserved name or team cap reached' })
+              : requireNew && before.has(name.trim()) ? { ok: false, created: false, code: 'canvas-exists', error: `a canvas team named ${name.trim()} already exists: pick another name`, next: adminRefusalNext('canvas-exists'), teams: canvasStore.list() }
+              : { ok: false, created: false, code: 'canvas-name', error: 'invalid, roster-reserved name or team cap reached', next: adminRefusalNext('canvas-name') })
           } else if (action === 'set-label') {
             // #953: a team's display label is the owner's to set (an owner delegate or the browser login on top of the control key);
             // the name, which is the routable address, never changes.
@@ -1048,18 +1048,18 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const name = typeof body.name === 'string' ? body.name : ''
             const id = typeof body.id === 'string' ? body.id : ''
             if (name === '' || id === '') {
-              payload = JSON.stringify({ ok: false, error: 'name and id are required' })
+              payload = JSON.stringify({ ok: false, code: 'canvas-member-input', error: 'name and id are required', next: adminRefusalNext('canvas-member-input') })
             } else {
               // gh#131: removing a local session removes its handle-stored slot too.
               let removed = false
-              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, error: String(error) }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
+              try { removed = isRemoteMemberRef(id) ? (!canvasStore.isSuspended(name, id) && canvasStore.removeMember(name, id)) : d.revokeCanvasMember(id, 'remove', name) } catch (error) { payload = JSON.stringify({ ok: false, code: 'canvas-remove-failed', error: String(error), next: adminRefusalNext('canvas-remove-failed') }); res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return }
               payload = JSON.stringify({ ok: removed, teams: canvasStore.list(), members: canvasStore.membersOf(name) })
             }
           } else {
-            payload = JSON.stringify({ ok: false, error: 'unknown action' })
+            payload = JSON.stringify({ ok: false, code: 'canvas-action', error: 'unknown action', next: adminRefusalNext('canvas-action') })
           }
         } catch (error) {
-          const failure = JSON.stringify({ ok: false, error: String(error) })
+          const failure = JSON.stringify({ ok: false, code: 'canvas-failed', error: String(error), next: adminRefusalNext('canvas-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(failure); return
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
@@ -1164,7 +1164,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
 
 /**
  * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
- * roster-op, canvas-layout, fleet-canvas-op and a cli-deposit publish; the other admin routes follow in later slices.
+ * roster-op, canvas-layout, fleet-canvas-op, a cli-deposit publish and the refusals the canvas route words itself
+ * (those a helper hands back to it follow in a later slice, as do the other admin routes).
  * The cli-deposit `admission` query stays a bare `{ok:false}` on purpose: it never says why. Names no token or host.
  * @param code - the refusal's code.
  * @returns the step to take.
@@ -1184,6 +1185,14 @@ export function adminRefusalNext(code: string): string {
     case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
     case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
+    case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
+    case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
+    case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'
+    case 'canvas-name': return 'send a name of 1 to 40 characters without "/", not all digits, not ending in @ and 8 hex digits and not a roster team\'s; at 64 canvas teams, remove one first'
+    case 'canvas-member-input': return 'send both name (the canvas team) and id (the member), as GET /__dsh_a2a/state lists them under canvas.teams'
+    case 'canvas-remove-failed': return 'the member may or may not have been removed: clear what the error names, re-read canvas.teams from GET /__dsh_a2a/state, then retry'
+    case 'canvas-action': return 'use create, remove, add-member, remove-member, set-label, confirm-member, restore-suspended, delete-suspended or cli-home-options (set-root, add-team, remove-team and set-team-slots need the root-team face)'
+    case 'canvas-failed': return 'the change may be partly applied: re-read canvas from GET /__dsh_a2a/state, clear what the error names, then retry'
     default: return 'read the error in this reply, correct it and resend'
   }
 }

@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** #282 S1 (R2a, R2b): join, leave, roster-op, canvas-layout, fleet-canvas-op and cli-publish refusals carry a code and one next step; status and error unchanged. */
+/** #282 S1 (R2a, R2b, R2c): join, leave, roster-op, canvas-layout, fleet-canvas-op, cli-publish and the canvas route's own refusals carry a code and one next step; status and error unchanged. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -7,9 +7,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { adminRefusalNext, registerAdminFaces } from '../../src/faces/admin.ts'
 import { LayoutStore } from '../../src/layout-store.ts'
+import { CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['join-session', 'leave-failed', 'roster-method', 'roster-unavailable', 'layout-document', 'layout-action', 'fleet-input', 'fleet-peer-untracked', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-failed', 'cli-publish']
+const CODES = ['join-session', 'leave-failed', 'roster-method', 'roster-unavailable', 'layout-document', 'layout-action', 'fleet-input', 'fleet-peer-untracked', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-failed', 'cli-publish', 'canvas-cli-member', 'canvas-home-lookup', 'canvas-exists', 'canvas-name', 'canvas-member-input', 'canvas-remove-failed', 'canvas-action', 'canvas-failed']
 
 function mount(over: Record<string, unknown> = {}) {
   const routes = new Map<string, Handler>()
@@ -26,7 +27,7 @@ function mount(over: Record<string, unknown> = {}) {
     liveRoots: new Map(),
     sessionNodes: new Map(),
     joinedSessions: { has: () => false, add: () => {}, remove: left },
-    teamMemberships: { dropSession: dropped },
+    teamMemberships: { dropSession: dropped, membersOf: () => [] },
     canvasStore: { onChange: () => () => {}, hasTeam: () => false },
     peerStore: { list: () => [] },
     cardCache: new Map(),
@@ -138,6 +139,54 @@ describe('#282 S1 admin refusals carry one next step', () => {
   it('fleet-canvas-op: the peer\'s own reply is passed through untouched', async () => {
     expect(await relay().call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: true, removed: false } })
     expect(await relay({ peerFetch: async () => new Response('{"ok":false,"error":"theirs"}', { status: 200 }) }).call(fleet, { peer, op: 'remove', name: 'n' })).toEqual({ status: 200, body: { ok: false, error: 'theirs' } })
+  })
+
+  const canvas = '/__dsh_a2a/canvas'
+  const store = () => new CanvasStore(join(mkdtempSync(join(tmpdir(), 'admin-canvas-')), 'canvas-teams.json'))
+
+  it('canvas: create refusals keep their error and team list, still 200, nothing created', async () => {
+    const canvasStore = store()
+    const face = mount({ canvasStore })
+    expect(await face.call(canvas, { action: 'create', name: 'a/b' })).toEqual({ status: 200, body: { ...refusal('canvas-name', 'invalid, roster-reserved name or team cap reached'), created: false } })
+    expect((await face.call(canvas, { action: 'create', name: 'one' })).body).toEqual({ ok: true, name: 'one', created: true, teams: ['one'] })
+    expect(await face.call(canvas, { action: 'create', name: 'one', requireNew: true }))
+      .toEqual({ status: 200, body: { ...refusal('canvas-exists', 'a canvas team named one already exists: pick another name'), created: false, teams: ['one'] } })
+    expect(canvasStore.list()).toEqual(['one'])
+  })
+
+  it('canvas: what the create step says about names is what the store does', () => {
+    const canvasStore = store()
+    for (const bad of ['', 'x'.repeat(41), 'a/b', '123', 'a@0123abcd']) expect(canvasStore.create(bad), bad).toBeUndefined()
+    expect(canvasStore.create('x'.repeat(40))).toBe('x'.repeat(40))
+    for (let i = 1; i < 64; i += 1) expect(canvasStore.create(`team-${i}`)).toBe(`team-${i}`)
+    expect(canvasStore.create('one-more')).toBeUndefined()
+    for (const said of ['1 to 40', 'without "/"', 'not all digits', '@ and 8 hex digits', 'roster', '64 canvas teams']) expect(adminRefusalNext('canvas-name')).toContain(said)
+  })
+
+  it('canvas: cli-home-options without such a member, and a home lookup that fails', async () => {
+    const cliHomeOptions = vi.fn(async () => { throw new Error('peer down') })
+    const none = mount({ canvasStore: { onChange: () => () => {}, membersOf: () => [] }, cliHomeOptions })
+    expect(await none.call(canvas, { action: 'cli-home-options', name: 'one', id: 'agent/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('canvas-cli-member', 'an existing canvas CLI member is required') })
+    expect(cliHomeOptions).not.toHaveBeenCalled()
+    const member = mount({ canvasStore: { onChange: () => () => {}, membersOf: () => ['agent/0123456789abcdef'] }, cliHomeOptions })
+    expect(await member.call(canvas, { action: 'cli-home-options', name: 'one', id: 'agent/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('canvas-home-lookup', 'fresh home card lookup failed') })
+    expect(cliHomeOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('canvas: remove-member without name or id, a removal that throws (503), an unknown action and an unexpected failure (503)', async () => {
+    const revokeCanvasMember = vi.fn(() => { throw new Error('disk full') })
+    const face = mount({ canvasStore: store(), revokeCanvasMember })
+    for (const body of [{ action: 'remove-member', id: 'session-a' }, { action: 'remove-member', name: 'one' }])
+      expect(await face.call(canvas, body), JSON.stringify(body)).toEqual({ status: 200, body: refusal('canvas-member-input', 'name and id are required') })
+    expect(revokeCanvasMember).not.toHaveBeenCalled()
+    expect(await face.call(canvas, { action: 'remove-member', name: 'one', id: 'session-a' })).toEqual({ status: 503, body: refusal('canvas-remove-failed', 'Error: disk full') })
+    expect(await face.call(canvas, { action: 'wipe' })).toEqual({ status: 200, body: refusal('canvas-action', 'unknown action') })
+    // A root action on a host without the root-team face is unknown there, as the step says.
+    expect(await face.call(canvas, { action: 'set-root', name: 'one' })).toEqual({ status: 200, body: refusal('canvas-action', 'unknown action') })
+    const broken = mount({ canvasStore: { onChange: () => () => {}, list: () => { throw new Error('boom') } } })
+    expect(await broken.call(canvas, { action: 'create', name: 'one' })).toEqual({ status: 503, body: refusal('canvas-failed', 'Error: boom') })
   })
 
   it('cli-deposit: a refused publish carries the step; the unsigned admission query stays bare', async () => {
