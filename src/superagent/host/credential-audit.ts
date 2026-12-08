@@ -287,11 +287,39 @@ function segments(command: string): string[] {
     }
     if (ch === '"' || ch === "'") { quote = ch; current += ch; continue }
     const next = command[i + 1] ?? '', prev = command[i - 1] ?? ''
-    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && !/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))
+    const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && (next === '&' || (!/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))))
     if (split) { out.push(current); current = ''; if ((ch === '|' || ch === '&') && next === ch) i++; continue }
     current += ch
   }
   out.push(current)
+  return out
+}
+
+/** Words that stand before the program a segment runs. */
+const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'builtin', '!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do'])
+
+/** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
+function fromProgram(list: readonly string[]): string[] {
+  let w = [...list]
+  while (w.length > 0) {
+    const head = w[0]!.replace(/^[({]+/, '')
+    if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { w = w.slice(1); continue }
+    w[0] = head
+    break
+  }
+  return w
+}
+
+/** A flag that only leaves files out: its value is not something the program reads. */
+const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
+
+/** The values of `--flag=value` arguments, without their quotes. */
+function flagValues(rest: readonly string[]): string[] {
+  const out: string[] = []
+  for (const item of rest) {
+    const m = /^--?([A-Za-z][\w.-]*)=(.+)$/.exec(item)
+    if (m !== null && !LEAVES_OUT_FLAG.test(m[1]!)) out.push(m[2]!.replace(/^["']+|["']+$/g, ''))
+  }
   return out
 }
 
@@ -351,8 +379,7 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
   const text = withoutHeredocs(command)
   if (depth < 3) for (const inner of substitutions(text)) if (shellCard(inner, kind, depth + 1)) return true
   for (const segment of segments(text)) {
-    let w = words(segment)
-    while (w.length > 0 && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]!) || ['sudo', 'time', 'nohup', 'command', 'exec', 'builtin'].includes(w[0]!))) w = w.slice(1)
+    const w = fromProgram(words(segment))
     if (w.length === 0) continue
     const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
@@ -371,7 +398,8 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
       for (let i = 0; i < rest.length; i++) {
         const word = rest[i]!
-        const sent = /@(.+)$/.exec(word)?.[1] ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
+        const sent = /@(.+)$/.exec(word)?.[1] ?? /^(?:--upload-file|--post-file|--body-file)=(.+)$/.exec(word)?.[1]
+          ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
         if (sent !== undefined && protectedHere(sent)) return true
       }
       continue
@@ -408,7 +436,7 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
     if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
     if (QUIET.has(verb)) continue
     // An unknown program given a path to a protected place: it may read it, so it counts (a bare word does not).
-    if (plain.some(item => protectedHere(item) && /[/~]|^\./.test(item))) return true
+    if ([...plain, ...flagValues(rest)].some(item => protectedHere(item) && /[/~]|^\./.test(item))) return true
   }
   return false
 }
