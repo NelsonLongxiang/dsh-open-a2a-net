@@ -698,7 +698,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const homeCleared = out.ok && canvasStore.clearCliHomeForLocal(out.handle)
           payload = JSON.stringify(out.ok
             ? { ok: true, handle: out.handle, expiresAt: out.expiresAt, ...(homeCleared ? { homeCleared: true } : {}), cardUrl: `${d.ownCardUrl}/a2a/cli/${encodeURIComponent(out.handle)}` }
-            : { ok: false, error: out.error })
+            : { ok: false, code: 'cli-publish', error: out.error, next: adminRefusalNext('cli-publish') })
         } else if (action === 'admission') {
           // superagent p1-mail-admission (M-2): how `caller` would be admitted to this identity NOW. Answered only to the
           // identity itself — the query is signed with its deposit's key (the control key alone is not enough) — and only
@@ -749,17 +749,17 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           res.end(payload)
         }
         if (peerUrl === '' || !/^https?:\/\//.test(peerUrl) || !['create', 'add-member', 'remove-member', 'remove'].includes(opV) || (opV !== 'create' && nameV === '')) {
-          send(JSON.stringify({ ok: false, error: 'peer (http url), op (create | add-member | remove-member | remove), and name are required' }))
+          send(JSON.stringify({ ok: false, code: 'fleet-input', error: 'peer (http url), op (create | add-member | remove-member | remove), and name are required', next: adminRefusalNext('fleet-input') }))
           return
         }
         if (!peerStore.list().includes(peerUrl)) {
-          send(JSON.stringify({ ok: false, error: `peer ${peerUrl} is not tracked — regulate tracked peers only` }))
+          send(JSON.stringify({ ok: false, code: 'fleet-peer-untracked', error: `peer ${peerUrl} is not tracked — regulate tracked peers only`, next: adminRefusalNext('fleet-peer-untracked') }))
           return
         }
         try {
           const target = peerUrl.replace(/\/$/, '') + '/a2a/canvas-op'
           const proof = opV === 'add-member' ? await d.canvasMemberForWrite(idV, memberPeer) : undefined
-          if (proof && !proof.ok) { send(JSON.stringify(proof)); return }
+          if (proof && !proof.ok) { send(JSON.stringify({ ...proof, code: 'fleet-member', next: adminRefusalNext('fleet-member') })); return }
           const selectedId = proof?.ok ? (proof.member.includes('/') ? proof.member : `${config.team}/${id8(proof.member)}@${d.ownCanvasFingerprint}`) : idV !== '' && !isRemoteMemberRef(idV) && (sessionNodes.has(idV) || joinedSessions.has(idV)) ? `${config.team}/${id8(idV)}@${d.ownCanvasFingerprint}` : idV
           const body = JSON.stringify({ op: opV, name: nameV, ...(opV === 'add-member' || opV === 'remove-member' ? { id: selectedId } : {}) })
           const reply = await d.peerFetch(target, {
@@ -773,7 +773,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // #320: a JSON body cannot turn a failed/redirected HTTP operation into success.
           if (!reply.ok || reply.status < 200 || reply.status >= 300) {
             void reply.body?.cancel().catch(() => {})
-            send(JSON.stringify({ ok: false, status: reply.status, error: `peer ${peerUrl} answered HTTP ${String(reply.status)} — fleet canvas operation failed` }))
+            send(JSON.stringify({ ok: false, status: reply.status, code: 'fleet-peer-http', error: `peer ${peerUrl} answered HTTP ${String(reply.status)} — fleet canvas operation failed`, next: adminRefusalNext('fleet-peer-http') }))
             return
           }
           const raw = await reply.text()
@@ -788,10 +788,10 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           } catch {
             // A non-JSON reply is a peer WITHOUT the canvas-op face (a
             // pre-gh41 build) or a proxy page — name the shape honestly.
-            send(JSON.stringify({ ok: false, error: `peer ${peerUrl} answered HTTP ${String(reply.status)} without JSON — it likely runs a build without the fleet canvas-op face (pre gh#41); upgrade it, or regulate its teams on that host directly` }))
+            send(JSON.stringify({ ok: false, code: 'fleet-peer-not-json', error: `peer ${peerUrl} answered HTTP ${String(reply.status)} without JSON — it likely runs a build without the fleet canvas-op face (pre gh#41); upgrade it, or regulate its teams on that host directly`, next: adminRefusalNext('fleet-peer-not-json') }))
           }
         } catch (error) {
-          send(JSON.stringify({ ok: false, error: `fleet op failed: ${error instanceof Error ? error.message : String(error)}` }))
+          send(JSON.stringify({ ok: false, code: 'fleet-failed', error: `fleet op failed: ${error instanceof Error ? error.message : String(error)}`, next: adminRefusalNext('fleet-failed') }))
         }
       })
     }),
@@ -1096,7 +1096,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
 
 /**
  * #282 S1: one next step for each admin refusal that carries a `code` from this mapper. Covered so far: join, leave,
- * roster-op and canvas-layout; the other admin routes follow in later slices. Names no token, path or host.
+ * roster-op, canvas-layout, fleet-canvas-op and a cli-deposit publish; the other admin routes follow in later slices.
+ * The cli-deposit `admission` query stays a bare `{ok:false}` on purpose: it never says why. Names no token or host.
  * @param code - the refusal's code.
  * @returns the step to take.
  */
@@ -1108,6 +1109,13 @@ export function adminRefusalNext(code: string): string {
     case 'roster-unavailable': return 'read the host log line "roster-op failed" for the cause, re-read the roster from GET /__dsh_a2a/state, then retry'
     case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'
     case 'layout-action': return 'use action save (with layout) or reset; read the layout with GET'
+    case 'fleet-input': return 'send peer (an http URL this host tracks), op (create | add-member | remove-member | remove) and name; only create may omit name'
+    case 'fleet-peer-untracked': return 'send peer exactly as GET /__dsh_a2a/state lists it under peers, or add it to the tracked peers of this host first'
+    case 'fleet-member': return 'clear what the error says about the member, then send the same add-member again; nothing was sent to the peer'
+    case 'fleet-peer-http': return 'check that the peer is up and accepts this host (its link and keys), re-read its canvas to see what landed, then retry'
+    case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
+    case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
+    case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
     default: return 'read the error in this reply, correct it and resend'
   }
 }
