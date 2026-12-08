@@ -2,7 +2,8 @@
 /** docs/design/superagent-ygl-memory.md Y1b: the host creates the team's ygl-trees workspace. */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it } from 'vitest'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ensureTeamYglHome, ensureTeamYglProject, refreshYglCapabilities, teamYglHome, teamYglProject, teamYglScope, yglCapabilitiesOf, YGL_DB_FILE, type YglRun } from '../../src/superagent/host/ygl-home.ts'
@@ -25,13 +26,46 @@ const expectOnlyTaskStepSelects = (card: string): void => {
 }
 
 const quiet = { warn: () => {} }
+/** One place, however the two sides spell the separator (the preset may join with "/" where node joins with "\\"). */
+const normalise = (path: string): string => path.replace(/\\/g, '/').replace(/\/\.\//g, '/')
 const fresh = () => join(mkdtempSync(join(tmpdir(), 'sa-ygl-')), 'team')
 
 describe('the team ygl-trees workspace', () => {
-  it('is the same place the presets mount', () => {
+  it('is the same place the presets mount — compared against the preset, not just itself (#1231)', () => {
     expect(teamYglHome({ SUPERAGENT_YGL_HOME: '/x/team' })).toBe('/x/team')
     expect(teamYglHome({ HOME: '/home/a' })).toBe(join('/home/a', '.ygl-trees-superagent'))
     expect(teamYglHome({ USERPROFILE: 'C:/Users/z' })).toBe(join('C:/Users/z', '.ygl-trees-superagent'))
+    // #1231: the test above only ever read teamYglHome, so the preset's own expression could drift from it
+    // and nothing noticed. When HOME and USERPROFILE are both unset the preset used to interpolate the
+    // string "undefined" and mount a second workspace, while the host created and read the real one: writes
+    // landed in one database, kb search/list read the other and returned nothing. So read the preset and
+    // evaluate both sides on the same environment.
+    const preset = readFileSync(join(process.cwd(), 'cordis.patch.yml'), 'utf8')
+    const expressions = [...preset.matchAll(/YGL_HOME: !!js (.+)$/gm)].map(m => m[1]!.trim())
+    expect(expressions.length, 'the preset mounts YGL_HOME somewhere').toBeGreaterThan(0)
+    const envs: NodeJS.ProcessEnv[] = [
+      { SUPERAGENT_YGL_HOME: '/x/team' },
+      { HOME: '/home/a' },
+      { USERPROFILE: 'C:/Users/z' },
+      { HOME: '/home/a', USERPROFILE: 'C:/Users/z' },
+      {}, // neither: the case that split the two before this fix
+    ]
+    for (const env of envs) {
+      const host = teamYglHome(env)
+      // CONTROL: the comparison must be able to fail. If a later edit made the preset read the host's own
+      // helper, or made this test compare one value with itself, every case below would pass while proving
+      // nothing. On the case that used to break, the OLD spelling must still disagree with the host.
+      if (env.HOME === undefined && env.USERPROFILE === undefined && env.SUPERAGENT_YGL_HOME === undefined) {
+        const old = new Function('process', 'return (process.env.SUPERAGENT_YGL_HOME ?? `${process.env.HOME ?? process.env.USERPROFILE}/.ygl-trees-superagent`)')
+        expect(normalise(old({ env })), 'the old spelling disagrees here, so the check below is not vacuous').not.toBe(normalise(host))
+      }
+      for (const expression of expressions) {
+        // The preset's !!js runs in the host process, where require exists; give the evaluator the same.
+        const evaluate = new Function('process', 'require', `return (${expression})`)
+        const presetHome = evaluate({ env }, createRequire(import.meta.url))
+        expect(normalise(presetHome), `preset ${expression} on ${JSON.stringify(env)}`).toBe(normalise(host))
+      }
+    }
   })
   it('runs ygl-trees db init with YGL_HOME when there is no database', async () => {
     const home = fresh(), calls: Array<[readonly string[], string | undefined]> = []
