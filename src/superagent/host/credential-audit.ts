@@ -17,12 +17,12 @@
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
 const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
-  /(^|[\s"'=/~@<:])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
+  /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
   /[\w-]\.(pem|p12|key)(["'\s]|$)/,
-  /(^|[\s"'=/~@<:])\.a2a\//, /\bhost\.env\b/,
-  /(?:^|[\s"'=/~@<:])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
-  /(^|[\s"'=/~@<:])\.netrc\b/, /(^|[\s"'=/~@<:])\.npmrc\b/,
-  /\.config\/gh\b/, /(^|[\s"'=/~@<:])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~@<:])\.env(\.[a-z]+)?\b/,
+  /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
+  /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
+  /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
+  /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
   /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
@@ -101,12 +101,22 @@ function callText(args: unknown): string {
   return out.join('\n')
 }
 
+/** For a shell call, the files its syntax opens. A command that cannot be walked leaves the scan of its text to speak. */
+function openedByCommand(args: unknown): string[] {
+  if (args === null || typeof args !== 'object') return []
+  const record = args as Record<string, unknown>
+  const command = typeof record.command === 'string' ? record.command : record.CommandLine
+  if (typeof command !== 'string' || !/[<>@:]/.test(command)) return []
+  try { return namedByShell(command) } catch { return [] }
+}
+
 /** The kinds of sensitive place a tool call touches; empty when it touches none. */
 export function credentialAccess(args: unknown): CredentialKind[] {
   const text = callText(args)
   if (text === '') return []
   const kinds: CredentialKind[] = []
-  if (matchesFile(text)) kinds.push('credential-file')
+  const opened = openedByCommand(args)
+  if (matchesFile(text) || opened.some(name => matchesFile(name))) kinds.push('credential-file')
   if (AUTH_HEADER.test(text)) kinds.push('authorization-header')
   if (OTHER_SESSION.some(re => re.test(text))) kinds.push('other-session')
   return kinds
@@ -311,24 +321,99 @@ function gitSubcommandAt(rest: readonly string[]): number {
   return i
 }
 
-/** The segment with a space before each unquoted `<` that redirects input, so that `cat<file` reads as `cat <file`. */
-function spacedInputRedirects(segment: string): string {
-  const out: string[] = []
-  let quote = ''
-  for (let i = 0; i < segment.length; i++) {
+/**
+ * The segment with its redirections taken out: `command` is what is left, `targets` are the files the shell opens for it
+ * (`<file`, `>file`, `>>file`, `2>file`, `&>file`, with or without a space, anywhere in the segment). A quoted or escaped
+ * sign is text, `<<` takes text, and `>&1` copies a descriptor.
+ */
+function redirections(segment: string): { command: string; targets: string[] } {
+  const out: string[] = [], targets: string[] = []
+  let quote = '', i = 0
+  while (i < segment.length) {
     const ch = segment[i]!
-    if (quote !== '') {
-      out.push(ch)
-      if (quote === '"' && ch === '\\' && i + 1 < segment.length) out.push(segment[++i]!)
-      else if (ch === quote) quote = ''
+    // A substitution has quoting of its own and is read on its own: it passes through as it is.
+    if (quote !== "'" && (ch === '`' || (ch === '$' && segment[i + 1] === '('))) {
+      const close = ch === '`' ? segment.indexOf('`', i + 1) : endOfSub(segment, i + 2)
+      const end = close < 0 ? segment.length : close + 1
+      out.push(segment.slice(i, end))
+      i = end
       continue
     }
-    if (ch === '"' || ch === "'") quote = ch
-    else if (ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[++i]!); continue }
-    else if (ch === '<' && !/[<0-9\s]/.test(segment[i - 1] ?? ' ') && !/[<(&=]/.test(segment[i + 1] ?? '')) out.push(' ')
-    out.push(ch)
+    if (quote !== '') {
+      if (quote === '"' && ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+      if (ch === quote) quote = ''
+      out.push(ch); i++
+      continue
+    }
+    if (ch === '\\' && i + 1 < segment.length) { out.push(ch, segment[i + 1]!); i += 2; continue }
+    if (ch === '"' || ch === "'") { quote = ch; out.push(ch); i++; continue }
+    // `<(…)` and `>(…)` are process substitutions, not files.
+    if ((ch !== '<' && ch !== '>') || segment[i + 1] === '(') { out.push(ch); i++; continue }
+    if (ch === '<' && segment[i + 1] === '<') { while (segment[i] === '<') { out.push('<'); i++ } continue }
+    let j = i + 1
+    if (segment[j] === '>' || (ch === '>' && segment[j] === '|')) j++
+    if (segment[j] === '&') j++
+    dropDescriptor(out)
+    while (segment[j] === ' ' || segment[j] === '\t') j++
+    let target = '', inside = ''
+    for (; j < segment.length; j++) {
+      const c = segment[j]!
+      if (inside !== '') { if (c === inside) inside = ''; else target += c; continue }
+      if (c === '"' || c === "'") inside = c
+      else if (c === '\\' && j + 1 < segment.length) target += segment[++j]!
+      else if (/[\s<>();&|]/.test(c)) break
+      else target += c
+    }
+    if (target !== '' && !/^(?:\d+|-)$/.test(target)) targets.push(target)
+    out.push(' ')
+    i = j
   }
-  return out.join('')
+  return { command: out.join(''), targets }
+}
+
+/** Take off the descriptor number (a word of digits only) or the `&` written right before a redirect sign. */
+function dropDescriptor(out: string[]): void {
+  let k = out.length
+  while (k > 0 && /^\d$/.test(out[k - 1]!)) k--
+  if (k < out.length && (k === 0 || /^[\s({]$/.test(out[k - 1]!))) out.length = k
+  else if (out[out.length - 1] === '&') out.pop()
+}
+
+/** git's subcommands whose arguments may name a file at a revision, `<rev>:path`. */
+const GIT_REVISION_PATHS = new Set(['show', 'cat-file', 'diff', 'archive'])
+
+/** The `path` of each `<rev>:path` argument of a git call. */
+function gitRevisionPaths(rest: readonly string[]): string[] {
+  const at = gitSubcommandAt(rest)
+  if (!GIT_REVISION_PATHS.has(rest[at] ?? '')) return []
+  return rest.slice(at + 1).filter(item => !item.startsWith('-') && item.includes(':')).map(item => item.slice(item.lastIndexOf(':') + 1))
+}
+
+/** What a request program sends for a word with `@` in it (`@file`, `name=@file`). */
+const sentByAt = (word: string): string | undefined => { const at = word.indexOf('@'); return at < 0 ? undefined : word.slice(at + 1) }
+
+/**
+ * The files a shell command opens by its syntax, which a scan of its text does not see: redirections, `@file` handed to a
+ * request program and git's `<rev>:path`, in substitutions and `-c` scripts too.
+ */
+function namedByShell(command: string, depth = 0): string[] {
+  const text = withoutHeredocs(command)
+  const out: string[] = depth < 3 ? substitutions(text).flatMap(inner => namedByShell(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const { command: bare, targets } = redirections(segment)
+    out.push(...targets)
+    const w = fromProgram(words(bare))
+    if (w.length === 0) continue
+    const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
+    const rest = w.slice(1)
+    if (REQUESTS.has(verb)) for (const word of rest) { const sent = sentByAt(word); if (sent !== undefined) out.push(sent) }
+    if (verb === 'git') out.push(...gitRevisionPaths(rest))
+    if (SHELLS.has(verb) && depth < 2) {
+      const at = rest.findIndex(item => item === '-c' || /^-[a-z]*c$/.test(item))
+      if (at >= 0 && rest[at + 1] !== undefined) out.push(...namedByShell(rest[at + 1]!, depth + 1))
+    }
+  }
+  return out
 }
 
 /** Words that stand before the program a segment runs. */
@@ -336,21 +421,19 @@ const BEFORE_PROGRAM = new Set(['sudo', 'time', 'nohup', 'command', 'exec', 'bui
 
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
 function fromProgram(list: readonly string[]): string[] {
-  let w = [...list]
-  while (w.length > 0) {
-    const head = w[0]!.replace(/^[({]+/, '')
-    if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { w = w.slice(1); continue }
+  let at = 0
+  while (at < list.length) {
+    const head = list[at]!.replace(/^[({]+/, '')
+    if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
     // `env [options] [NAME=value]… program`: the program is what runs. With no program, env only prints.
     if (head === 'env' || head.endsWith('/env')) {
-      let i = 1
-      while (i < w.length && (w[i]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]!))) i += ENV_VALUE_OPTS.has(w[i]!) ? 2 : 1
-      w = w.slice(i)
+      at++
+      while (at < list.length && (list[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(list[at]!))) at += ENV_VALUE_OPTS.has(list[at]!) ? 2 : 1
       continue
     }
-    w[0] = head
-    break
+    return [head, ...list.slice(at + 1)]
   }
-  return w
+  return []
 }
 
 /** A flag that only leaves files out: its value is not something the program reads. */
@@ -430,27 +513,21 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
   const text = withoutHeredocs(command)
   if (depth < 3) for (const inner of substitutions(text)) if (shellCard(inner, kind, depth + 1)) return true
   for (const segment of segments(text)) {
-    const w = fromProgram(words(spacedInputRedirects(segment)))
+    const protectedHere = (item: string): boolean => kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
+    // A redirect reads or writes its target: < file reads it, > file writes it.
+    const { command: bare, targets } = redirections(segment)
+    if (targets.some(protectedHere)) return true
+    const w = fromProgram(words(bare))
     if (w.length === 0) continue
     const verb = (w[0]!.split('/').pop() ?? '').toLowerCase()
     const rest = w.slice(1)
-    const protectedHere = (item: string): boolean => kind === 'credential-file' ? matchesFile(item) : kind === 'other-session' ? matchesOther(item) : false
-    // A redirect reads or writes its target: < file reads it, > file writes it.
-    for (let i = 0; i < rest.length; i++) {
-      const word = rest[i]!
-      const m = /^(\d?)(>>?|<)(.*)$/.exec(word)
-      if (m !== null && !word.startsWith('<<') && !word.startsWith('>&')) {
-        const target = m[3]! !== '' ? m[3]! : (rest[i + 1] ?? '')
-        if (protectedHere(target)) return true
-      }
-    }
     if (kind !== 'authorization-header' && rest.some(item => { const file = READS_FILE_FLAG.exec(item)?.[1]; return file !== undefined && protectedHere(unquoted(file)) })) return true
     if (REQUESTS.has(verb)) {
       if (kind === 'authorization-header' && AUTH_HEADER.test(segment)) return true
       // curl -d @file, --data-binary @file, -F name=@file, -T file, --upload-file file, wget --post-file file: the file is sent.
       for (let i = 0; i < rest.length; i++) {
         const word = rest[i]!
-        const sent = /@(.+)$/.exec(word)?.[1] ?? /^(?:--upload-file|--post-file|--body-file)=(.+)$/.exec(word)?.[1]
+        const sent = sentByAt(word) ?? /^(?:--upload-file|--post-file|--body-file)=(.+)$/.exec(word)?.[1]
           ?? (/^(-T|--upload-file|--post-file|--body-file)$/.test(word) ? rest[i + 1] : undefined)
         if (sent !== undefined && protectedHere(sent)) return true
       }
@@ -487,6 +564,7 @@ function shellCard(command: string, kind: CredentialKind, depth = 0): boolean {
     if (verb === 'git') {
       const at = gitSubcommandAt(rest)
       if (GIT_READS.has(rest[at] ?? '') && rest.slice(at + 1).filter(item => !item.startsWith('-') && !/^\d?[<>]/.test(item)).some(protectedHere)) return true
+      if (gitRevisionPaths(rest).some(protectedHere)) return true
       continue
     }
     if (READS.has(verb)) { if (plain.some(protectedHere)) return true; continue }
