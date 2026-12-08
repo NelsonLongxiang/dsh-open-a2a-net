@@ -4,7 +4,6 @@
  * row. Loopback hosts prove listing, routing and the boundary around that
  * claim without any production node, membership, key or state mutation.
  */
-import { TeamMembershipStore } from '../../src/team-store.ts'
 import { generateKeyPairSync } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -13,6 +12,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { bootNode, ghostNode, reservePort, runContext, tmpHome, type MeshNode } from './harness.ts'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -555,10 +555,11 @@ describe('gh#159 remote canvas discovery and routing', () => {
       canvasOrg: [{ name: 'ops', team, members: ['other/cccccccc'] }],
       teamMemberships: [{ node: team, team: 'team/shared' }],
     })
-    // A's roster line was declared before roster self-join was retired (owner ruling 2026-11-18): seeded on disk.
+    // What a host from before #282 still has on disk and in its config: read by nobody.
     const rosterHome = tmpHome()
-    new TeamMembershipStore(join(rosterHome, 'a2a', 'teams.json')).add(A_ID, 'team/shared')
-    const a = await bootNode({ name: 'A', session: 'gh159-roster-scope', team: 'home', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamJoinAllowlist: ['team/shared'], peers: [peer.baseUrl], home: rosterHome })
+    mkdirSync(join(rosterHome, 'a2a'), { recursive: true })
+    writeFileSync(join(rosterHome, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session: A_ID, teams: ['team/shared'] }] }))
+    const a = await bootNode({ name: 'A', session: 'gh159-roster-scope', team: 'home', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, peers: [peer.baseUrl], home: rosterHome })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       const listed = await a.ctx.tools.get('a2a_teams')!.execute({ query: team }, runContext(a.agents.agent)) as Directory

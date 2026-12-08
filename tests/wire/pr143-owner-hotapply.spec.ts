@@ -38,7 +38,7 @@ async function mounted(extra: Partial<Config> = {}): Promise<{ ctx: Context; age
     apiKey: '', session: 'host-pr143', team: 'dsh', routeTimeoutMs: 5_000,
     flushTimeoutMs: 300_000, announce: false, agentName: 'pr143-host', peers: [],
     delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home,
-    cardTtlMs: 172_800_000, teamJoinAllowlist: ['dsh/initial'], ...extra,
+    cardTtlMs: 172_800_000, ...extra,
   } as Config)
   ctx.emit('agent/created', { agent })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
@@ -47,24 +47,13 @@ async function mounted(extra: Partial<Config> = {}): Promise<{ ctx: Context; age
   })).text()
   const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ teamJoinAllowlist: ['dsh/initial', 'dsh/review-gate'], teamScopeInfo: true }),
+    body: JSON.stringify({ teamScopeInfo: true }),
   })).json() as { ok: boolean }
   expect(write.ok).toBe(true)
   return { ctx, agent, port }
 }
 
 describe('PR143 review: owner-settings hot apply', () => {
-  it('whoami reads the updated allowlist without a restart', async () => {
-    const { ctx, agent } = await mounted()
-    try {
-      const answer = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent }) as {
-        ok: boolean; allowlist: { patterns: string[] }
-      }
-      expect(answer?.ok).toBe(true)
-      expect(answer?.allowlist.patterns).toEqual(['dsh/initial', 'dsh/review-gate'])
-    } finally { await ctx.fiber.dispose() }
-  }, 30_000)
-
   it('a2a_teams applies the scoped listing without a restart', async () => {
     const { ctx, agent } = await mounted()
     try {

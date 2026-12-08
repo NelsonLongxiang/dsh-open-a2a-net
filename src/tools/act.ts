@@ -17,7 +17,6 @@ import type { A2aRouteResult } from '../types.ts'
 import { LOCAL_ROUTE, peerContentMeta } from '../node-self.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
-import type { TeamMembershipStore } from '../team-store.ts'
 
 // JsonValue is declared locally instead of imported (same reason as
 // src/index.ts / src/tools/info.ts: the d.ts re-export chain noted there).
@@ -40,12 +39,8 @@ export interface ActToolsDeps {
   readonly ctx: Context
   readonly config: Config
   readonly logger: ReturnType<Context['logger']>
-  // Live-read: owner-settings hot-applies REBINDS the apply-scope let; the
-  // join gate reads it through `deps.ownerAllowlist` at call time.
-  readonly ownerAllowlist: readonly string[]
   readonly sessionNodes: Map<string, Agent>
   readonly joinedSessions: JoinedSessions
-  readonly teamMemberships: TeamMembershipStore
   readonly exposureStore: ExposureStore
   readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly recordTeamAudit: (action: 'join' | 'leave' | 'archive-prune' | 'agent-less', team: string, id: string, ok: boolean, reason?: string) => void
@@ -68,8 +63,7 @@ export function createActTools(deps: ActToolsDeps) {
   /** Fix ④ loop circuit-breaker: session+text-hash → accepted-report timestamps (10min window). */
   const reportLoopRing = new Map<string, number[]>()
 
-  // Roster self-join (a2a_team_join / a2a_team_leave) is retired (owner ruling 2026-11-18): a team is a canvas team, composed by
-  // the owner on the board or by the team builder's blueprints. Rosters declared before stay readable for one version.
+  // A team is a canvas team, composed by the owner on the board or by the team builder's blueprints (roster teams are removed).
 
   function registerExposure(): void {
     ctx.tools.register(defineTool({

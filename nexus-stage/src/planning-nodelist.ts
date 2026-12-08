@@ -223,7 +223,6 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
 
   function renderLocalNodeGroups(body: HTMLDivElement): void {
     const teamed = new Set<string>(d.facts().canvasMemberIds)
-    for (const s of d.facts().sessions) if (s.teams !== undefined && s.teams.length > 0) teamed.add(s.id)
     const unteamed = d.facts().sessions.filter(s => s.joined === true && !teamed.has(s.id))
     const unjoined = d.facts().sessions.filter(s => s.joined !== true)
     const teamedRows = d.facts().sessions.filter(s => s.joined === true && teamed.has(s.id))
@@ -269,10 +268,9 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
       name.textContent = s.name !== undefined && s.name !== '' ? s.name : s.label
       name.title = s.team
       const canvasCount = model.getNode(s.id)?.memberships.length ?? 0
-      const rosterCount = s.teams?.length ?? 0
       const badge = document.createElement('span')
       badge.className = 'p-teamcount'
-      badge.textContent = `队×${String(Math.max(canvasCount, 0) + rosterCount)}`
+      badge.textContent = `队×${String(canvasCount)}`
       row.append(nodeRowDot(s.live, true), name, badge,
         listBtn('定位', () => { d.locate(s.id) }))
       body.appendChild(row)
@@ -286,34 +284,16 @@ export function createNodeList(d: NodeListDeps): PlanningNodeList {
   }
 
   function renderRemoteNodeGroups(body: HTMLDivElement, rows: ReadonlyArray<RemoteTeamRow>): void {
-    const unteamed = rows.filter(r => r.teams === undefined || r.teams.length === 0)
-    const teamedRows = rows.filter(r => r.teams !== undefined && r.teams.length > 0)
-    body.appendChild(groupTitle(`未组队 (${String(unteamed.length)})`, '无网络能力 · 只读'))
-    for (const r of unteamed) {
+    // A peer publishes its sessions, not their teams: one read-only list (its canvas teams show as mirror frames).
+    body.appendChild(groupTitle(`远端会话 (${String(rows.length)})`, '只读'))
+    for (const r of rows) {
       const row = document.createElement('div')
       row.className = 'p-noderow'
       const name = document.createElement('span')
       name.className = 'p-nodename'
       name.textContent = r.name !== undefined && r.name !== '' ? r.name : r.team
       name.title = r.team
-      const tag = document.createElement('span')
-      tag.className = 'p-nonet'
-      tag.textContent = '无网络能力'
-      row.append(nodeRowDot(true, true), name, tag)
-      body.appendChild(row)
-    }
-    body.appendChild(groupTitle(`已组队 (${String(teamedRows.length)})`, '只读'))
-    for (const r of teamedRows) {
-      const row = document.createElement('div')
-      row.className = 'p-noderow'
-      const name = document.createElement('span')
-      name.className = 'p-nodename'
-      name.textContent = r.name !== undefined && r.name !== '' ? r.name : r.team
-      name.title = r.team
-      const badge = document.createElement('span')
-      badge.className = 'p-teamcount'
-      badge.textContent = `队×${String(r.teams?.length ?? 0)}`
-      row.append(nodeRowDot(true, true), name, badge)
+      row.append(nodeRowDot(true, true), name)
       body.appendChild(row)
     }
     if (rows.length === 0) {

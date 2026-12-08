@@ -1,6 +1,6 @@
 /**
  * Owner-settings persistence (gh#34): the three unlock knobs a remote
- * build-out needs — teamJoinAllowlist / teamScope / announce — written
+ * build-out needs — teamScope / announce / seatNames — written
  * into the HOME patch layer (DSH_HOME/cordis.patch.yml), the authoritative
  * config surface (the 3081 lesson: the home-level patch wins over the
  * profile layer). A conservative line editor: it locates the a2a entry's
@@ -14,7 +14,6 @@ import { parseDisplayLabel } from './display-label.ts'
 export { parseDisplayLabel } from './display-label.ts'
 
 export interface OwnerSettings {
-  teamJoinAllowlist?: string[]
   /** One switch for routing and information scope (owner ruling 2026-11-18); a stale teamScopeInfo line stays, ignored. */
   teamScope?: boolean
   announce?: boolean
@@ -181,7 +180,7 @@ export function lowerLayerSeed(effective: Readonly<Record<string, unknown>>, def
 }
 
 /** The exact keys this module may touch, in wire order. */
-const KEYS = ['teamJoinAllowlist', 'teamScope', 'announce', 'seatNames'] as const
+const KEYS = ['teamScope', 'announce', 'seatNames'] as const
 
 export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, seed: Readonly<Record<string, unknown>> = {}): { yaml: string; restartNeeded: boolean } {
   const lines = patchYaml.split('\n')
@@ -194,11 +193,6 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
   let restartNeeded = false
   if (changes.announce !== undefined) restartNeeded = true
   const writes: string[] = []
-  if (changes.teamJoinAllowlist !== undefined) {
-    writes.push(changes.teamJoinAllowlist.length === 0
-      ? '    teamJoinAllowlist: []'
-      : `    teamJoinAllowlist: [${changes.teamJoinAllowlist.map(name => `'${name.replace(/'/g, "''")}'`).join(', ')}]`)
-  }
   if (changes.teamScope !== undefined) writes.push(`    teamScope: ${changes.teamScope ? 'true' : 'false'}`)
   if (changes.announce !== undefined) writes.push(`    announce: ${changes.announce ? 'true' : 'false'}`)
   if (changes.seatNames !== undefined) writes.push(`    seatNames: ${JSON.stringify(changes.seatNames)}`)
@@ -290,7 +284,7 @@ export function writeHomeA2a(home: string, changes: OwnerSettings, effective: Re
   fs.write(path, yaml)
   // #817 R2: every home-layer a2a write this boot, from the owner panel and from blueprints alike, in one overlay.
   const overlay = WRITTEN_SINCE_BOOT.get(path) ?? {}
-  for (const key of ['teamJoinAllowlist', 'teamScope', 'announce', 'seatNames'] as const) if (changes[key] !== undefined) overlay[key] = changes[key]
+  for (const key of ['teamScope', 'announce', 'seatNames'] as const) if (changes[key] !== undefined) overlay[key] = changes[key]
   for (const [key, value] of Object.entries(changes.network ?? {})) overlay[key] = value
   WRITTEN_SINCE_BOOT.set(path, overlay)
   // #838 H: tell the host that owns this home so the hot network keys apply now (a listener failing never fails the write).

@@ -10,7 +10,7 @@
 import type { IncomingMessage } from 'node:http'
 import { OWNER_DELEGATE_CALLER_HEADER, OWNER_DELEGATE_HEADER, readOwnerDelegateCaller, type OwnerDelegates } from './owner-delegate.ts'
 import type { OwnerRefusalAudit } from './owner-refusal-audit.ts'
-import { ON_BEHALF_OF_HEADER, ownerRouteAction, readOnBehalfOf, scopeRefusal, type OnBehalfOf, type OwnerAction } from './owner-delegate-scope.ts'
+import { ON_BEHALF_OF_HEADER, ownerRouteAction, ownerRouteActions, readOnBehalfOf, scopeRefusal, type OnBehalfOf, type OwnerAction } from './owner-delegate-scope.ts'
 
 // The host's owner-delegate book (owner-delegate.ts), set once at boot; none configured means no delegate is accepted.
 let delegates: Pick<OwnerDelegates, 'check' | 'audit'> | undefined
@@ -121,8 +121,8 @@ export interface DeferredOwnerProof {
   /** The verified delegate; undefined when the owner is logged in at the browser (the line then reads id null, name browser-owner). */
   readonly delegate: { readonly id: string; readonly name: string } | undefined
   readonly onBehalfOf?: OnBehalfOf
-  /** #903 S1: true when the delegate's token carries an explicit action scope (an unscoped legacy token and the browser owner do not). Kept out of `delegate`, which is what audit rows and callers read as the principal. */
-  readonly scopedDelegate?: true
+  /** #903: the explicit action scope of the delegate's token, absent for an unscoped legacy token and the browser owner. A route that serves several actions checks the exact one here. Kept out of `delegate`, which is what audit rows and callers read. */
+  readonly scope?: readonly OwnerAction[]
   readonly commit: (extra: Readonly<Record<string, unknown>>) => boolean
 }
 
@@ -137,12 +137,13 @@ const scopedControlRequests = new WeakSet<object>()
 
 /** Return a scoped token's decision for an explicitly mapped control route, with no audit side effect. */
 export function scopedOwnerControl(request: Pick<IncomingMessage, 'headers' | 'url' | 'method'>): boolean | undefined {
-  const action = ownerRouteAction(request)
+  const actions = ownerRouteActions(request)
   const token = request.headers[OWNER_DELEGATE_HEADER]
-  if (action === undefined || typeof token !== 'string') return undefined
+  if (actions.length === 0 || typeof token !== 'string') return undefined
   const found = delegates?.check(token)
-  if (!found?.ok || found.scope === undefined) return undefined
-  const allowed = found.scope.includes(action)
+  const scope = found?.ok === true ? found.scope : undefined
+  if (scope === undefined) return undefined
+  const allowed = actions.some(action => scope.includes(action))
   if (allowed) scopedControlRequests.add(request)
   return allowed
 }
@@ -201,10 +202,10 @@ export function browserOwnerProof(connection: unknown, request: Pick<IncomingMes
     // Scoring a delivery is the owner's judgement of the team's work, so it is never inherited: an unscoped (legacy) token
     // that is held by an agent must not be able to grade that agent's own team. Only an explicit 'deliverable.score' scope opens it.
     if (action === 'deliverable.score') { if (found.scope?.includes('deliverable.score') !== true) { keepRefusal(request, 403, 'owner-delegate-scope', 'deliverable.score'); return scopeRefusal } }
-    else if (found.scope !== undefined && (action === undefined || !found.scope.includes(action))) { keepRefusal(request, 403, 'owner-delegate-scope', action === undefined ? 'unmapped-route' : 'action-not-in-scope'); return scopeRefusal }
+    else if (found.scope !== undefined && !ownerRouteActions(request).some(each => found.scope?.includes(each) === true)) { keepRefusal(request, 403, 'owner-delegate-scope', action === undefined ? 'unmapped-route' : 'action-not-in-scope'); return scopeRefusal }
     const onBehalfOf = readOnBehalfOf(request.headers[ON_BEHALF_OF_HEADER])
     if (onBehalfOf === null) return { ok: false, status: 400, code: 'on-behalf-of', error: '代办人请求头必须包含有效的 id 和 name。' }
-    if (options.deferAudit === true) return { ...deferred(found, { id: found.id, name: found.name }, onBehalfOf), ...(found.scope !== undefined ? { scopedDelegate: true as const } : {}) }
+    if (options.deferAudit === true) return { ...deferred(found, { id: found.id, name: found.name }, onBehalfOf), ...(found.scope !== undefined ? { scope: found.scope } : {}) }
     const auditExtra = { ...baseAudit, ...(onBehalfOf === undefined ? {} : { onBehalfOf }) }
     if (delegates?.audit(found, { method: request.method, url: request.url }, Object.keys(auditExtra).length === 0 ? undefined : auditExtra) !== true) return { ok: false, status: 503, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' }
     return { ok: true }

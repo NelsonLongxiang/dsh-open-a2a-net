@@ -441,7 +441,7 @@ export class CanvasStore {
     if (qualified) this.memberOwners[replacement] = ownerKey!
     try { this.persist(); return { ok: true } } catch (error) { return { ok: false, error: String(error) } }
   }
-  /** Durably revoke canvas consent BEFORE join/agent/roster state is removed. */
+  /** Durably revoke canvas consent BEFORE join/agent state is removed. */
   revokeLocal(id: string, ownQualified: string | undefined, inferredBare: string | undefined, reason: SuspendedCanvasMember['reason'], team?: string): boolean {
     if (this.readOnlyReason || this.failedSuspension) throw Error(this.state().error)
     let changed = false
@@ -723,10 +723,9 @@ export class CanvasStore {
 }
 
 /** One policy predicate for local and signed-remote canvas creation. */
-export function canvasNameReserved(raw: string, zone: string, allowlist: readonly string[], roster: { membersOf(team: string): readonly string[] }): boolean {
-  const name = raw.trim()
-  const team = `${zone}/${name}`
-  return name.startsWith('roster:') || allowlist.includes(team) || roster.membersOf(team).length > 0
+export function canvasNameReserved(raw: string): boolean {
+  // Roster teams are removed (#282); the prefix stays reserved because saved board layouts still key old frames by it.
+  return raw.trim().startsWith('roster:')
 }
 
 function validHomeOrigin(raw: string): boolean {

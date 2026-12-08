@@ -9,7 +9,6 @@ const card = (org: NonNullable<A2aPeerCard['canvasOrg']>): A2aPeerCard => ({
   expiresAt: 4_000_000_000_000, publicKey: 'key', signature: 'signature',
   lanIp: '192.0.2.10',
   sessionTeams: [{ team: 'zone/12345678', name: 'seat', description: 'live' }],
-  teamMemberships: [{ node: 'zone/12345678', team: 'team/shared' }],
   canvasOrg: org,
 })
 
@@ -19,7 +18,7 @@ describe('gh#159 peer directory projection', () => {
     const original = peerDirectoryRows(peer, 'http://peer', false)
     expect(original).toEqual([
       { team: 'zone', session: 'peer-session', name: 'peer', description: '', origin: 'peer-session (192.0.2.10)', via: 'http://peer' },
-      { team: 'zone/12345678', session: 'peer-session', name: 'seat', description: 'live', origin: 'peer-session (192.0.2.10)', via: 'http://peer', teams: ['team/shared'] },
+      { team: 'zone/12345678', session: 'peer-session', name: 'seat', description: 'live', origin: 'peer-session (192.0.2.10)', via: 'http://peer' },
     ])
     expect(peerDirectoryRows(peer, 'http://peer', true)).toEqual([
       ...original,
@@ -27,14 +26,15 @@ describe('gh#159 peer directory projection', () => {
     ])
   })
 
-  it('decorates canvas rows with a published roster without turning it into member data', () => {
+  it('ignores the roster declarations an older peer still publishes (#282): no row carries them', () => {
     const team = 'zone/canvas/研发协作'
-    const peer: A2aPeerCard = {
+    const peer = {
       ...card([{ name: '研发协作', team, members: ['home/aaaaaaaa'] }]),
-      teamMemberships: [{ node: team, team: 'team/shared' }],
-    }
-    const group = peerDirectoryRows(peer, 'http://peer', true).find(row => row.team === team)
-    expect(group).toMatchObject({ origin: 'peer-session (192.0.2.10)', via: 'http://peer', teams: ['team/shared'] })
+      teamMemberships: [{ node: team, team: 'team/shared' }, { node: 'zone/12345678', team: 'team/shared' }],
+    } as A2aPeerCard
+    const rows = peerDirectoryRows(peer, 'http://peer', true)
+    for (const row of rows) expect(row).not.toHaveProperty('teams')
+    const group = rows.find(row => row.team === team)
     expect(group?.canvasMembers).toEqual(['home/aaaaaaaa'])
     expect(group).not.toHaveProperty('members')
   })

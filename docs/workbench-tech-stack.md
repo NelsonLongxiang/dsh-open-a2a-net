@@ -64,7 +64,7 @@ WorkbenchMode = 'canvas' | 'data'（依 board.available() 每 poll 派生；canv
 | `/__dsh_a2a/canvas` | POST | CanvasAction 中的队伍写（create/remove/add-member/remove-member；成员可为本机 joined 会话或 `zone/id8` 远端句柄） |
 | `/__dsh_a2a/join` · `/leave` | POST | 节点入网/退网（规划视图节点菜单） |
 | `/__dsh_a2a/dispatch` | POST | 工作台快速派单（L3） |
-| `/__dsh_a2a/owner-settings` | GET/POST | 属主设置面板（`teamJoinAllowlist` / `teamScopeInfo` / `announce`） |
+| `/__dsh_a2a/owner-settings` | GET/POST | 属主设置面板（`teamScope` / `seatNames` / `announce`） |
 | `/__dsh_a2a/session-log` · `/remote-session-log` | GET | 聊天抽屉会话日志（本机 / 远端） |
 | `/__dsh_a2a/fleet-canvas-op` | POST | 舰队级画布编排：中继到对端 `/a2a/canvas-op`（gh#41） |
 | `/__dsh_a2a/cli-deposit` | POST | a2a-net CLI 身份寄存（非工作台消费，同属控制面） |

@@ -6,10 +6,11 @@ import { createSaveLoop } from '../src/layout-wire'
 import { settleAction } from '../src/canvas-ops'
 import { WorldModel } from '../src/world'
 const sessions = [
-  { id: 'a', label: 'A', team: 'dsh/a', joined: true, live: true, teams: ['ops'] },
-  { id: 'b', label: 'B', team: 'dsh/b', joined: true, live: true, teams: ['ops'] },
+  { id: 'a', label: 'A', team: 'dsh/a', joined: true, live: true },
+  { id: 'b', label: 'B', team: 'dsh/b', joined: true, live: true },
 ]
-const empty = { sessions, teams: [], peerCount: 0 }
+// A card needs a canvas team: `底` seats both sessions and is not what these cases watch.
+const empty = { sessions, teams: [{ name: '底', team: 'dsh/canvas/di', members: sessions.map(s => ({ id: s.id })) }], peerCount: 0 }
 const team = { name: '新队', members: [{ id: 'a' }, { id: 'b' }] }
 const saved = { version: 1, viewport: { x: 0, y: 0, scale: 1 }, nodes: { a: { x: 0, y: 0 }, b: { x: 500, y: 0 } }, frames: { 新队: { x: 9999, y: 9999, w: 250, h: 130 } } }
 async function micro() { for (let i = 0; i < 15; i++) await Promise.resolve() }

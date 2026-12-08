@@ -206,16 +206,6 @@ export interface Config {
   readonly wakeReconcileBackoffBaseMs: number
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
-  /**
-   * S4 (gh#11 N7, operator directive: team creation is a human act): the
-   * roster curation list (roster self-join is retired, 2026-11-18: kept one
-   * version so an existing roster can be shrunk or dissolved). ONLY an EXACT entry
-   * authorizes a join; trailing-`*` pattern entries stay readable here
-   * (whoami shows them) but carry no mint rights — a pattern that
-   * pre-authorized every future name under it would let a model mint teams
-   * nobody created. Empty list denies every join (default).
-   */
-  readonly teamJoinAllowlist: string[]
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -330,16 +320,6 @@ export const Config: s<Config> = s.object({
   wakeReconcileIntervalMs: s.number().default(60_000),
   wakeReconcileBackoffBaseMs: s.number().default(5_000),
   wakeReconcileMaxBackoffMs: s.number().default(600_000),
-  /**
-   * S4 (gh#11 N7): the roster curation list (roster self-join retired
-   * 2026-11-18). A roster could only declare membership in a team with an EXACT
-   * entry here — trailing-`*` patterns are readable but authorize nothing
-   * (no mint rights: a pattern pre-authorizing every future name under it
-   * would let a model mint teams nobody created). Default empty: the
-   * owner's no-self-join ruling, institutionalized as default-deny; a
-   * refused join carries guidance instead of failing silently.
-   */
-  teamJoinAllowlist: s.array(s.string()).default([]),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks

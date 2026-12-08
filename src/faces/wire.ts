@@ -64,8 +64,8 @@ export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string
     case 'self-envelope': return 'change this host\'s own canvas through its local control route, not the peer face'
     case 'not-linked': return 'ask this host\'s owner to link your host (bilateral seed, canvas ref, or same-host membership), then retry'
     case 'superagent-team': return 'ask the owner of the host that runs this superagent team to make the change there'
-    case 'canvas-create': return 'pick a canvas name the roster does not reserve, or remove an unused team, then retry create'
-    case 'canvas-reserved': return 'pick a canvas name the roster does not reserve and retry'
+    case 'canvas-create': return 'pick a canvas name that does not start with roster:, or remove an unused team, then retry create'
+    case 'canvas-reserved': return 'pick a canvas name that does not start with roster: and retry'
     case 'canvas-member': return 'pass name and id (a joined session id, or a zone-qualified remote team handle) and retry'
     case 'home-pin': return 'drop home from the body; ask this host\'s owner to set a CLI home pin on their local control route'
     case 'member-refused': return 'fix the member named in error (it must resolve to a live member this host accepts) and retry'
@@ -800,7 +800,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // Phase-3 admission (owner ruling 2026-09-01, decision-seat
           // filed): an inbound direct delivery must show a SHARED team.
           // Local-zone callers are judged synchronously and exactly — the
-          // declaration lives in this host's own roster store, so the
+          // memberships live in this host's own canvas records.
           // Anonymous-delivery refusal (S3 phase-3b, test-seat finding
           // direct-001649ab): a delivery with NO caller_session field
           // skips the admission gate entirely (nothing to judge) — that

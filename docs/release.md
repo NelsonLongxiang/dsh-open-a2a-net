@@ -9,9 +9,22 @@
 
 本节在发版前由发版 PR 补全；现在只先记下不能漏的升级注意。
 
-### 升级注意
+### 升级注意（含破坏性变化）
 
 - **作废记录区分浏览器与代理令牌，降级会丢后者（#1210，#1212）**：`tasks.json` 里回执容量的作废记录现在如实写 `by: 'owner-browser'` 或 `by: 'owner-delegate'`（带 `delegateId`）。降级到不含本改动的旧版本后，旧版本在下次写 `tasks.json` 时会丢掉 `by: 'owner-delegate'` 的记录；属主代理审计文件不受影响。此前的记录不回填，不论当时走哪条路都写着 `owner-browser`。
+- **名册队整套删除（#282）**：0.8.1-preview.27 起名册不能再新增，已有名册当时说明「本版仍然认」。现在 `a2a/teams.json` 与配置键 `teamJoinAllowlist` 不再参与任何判定。
+  - **谁会受影响**：只靠共享名册互通、又没有同在一个画布团队的会话。
+  - **会看到什么**：入站按「同队准入」拒收，`error` 里写明 `declares no team membership` 或 `shares no team with target`，`next` 指向画布团队；出站以 `team-scoped routing is on …` 拒绝。宿主启动时，只要还带着非空的 `a2a/teams.json` 或 `teamJoinAllowlist`，日志各记一条警告并给出下一步。旧配置照常加载，不报错。
+  - **怎样改用画布团队**：属主在工作台 `/__dsh_a2a_nexus/` 选中这些会话卡片「建队」，或请组队顾问出蓝图。跨主机的成员按完整句柄加进画布团队。改好后删掉 `teams.json` 和 `teamJoinAllowlist` 这一行。
+  - **升级前**：先把名册里的关系建成画布团队再升级，可以不中断；靠名册准入的在途任务先结清。
+- **删掉的接口与字段（#282）**：
+  - 路由 `/__dsh_a2a/roster-op`。
+  - `/__dsh_a2a/owner-settings` 不再回也不再收 `teamJoinAllowlist`；只带这一个键的写入按「没有认得的键」拒绝。
+  - `/__dsh_a2a/state`：会话行与目录行的 `teams`、`registry.teams`。
+  - 名片不再发布 `teamMemberships`，收到对端发布的也忽略。能力位 `roster` 保留，对端仍按原义读它。
+  - `a2a_whoami`：`teams.roster` 与 `allowlist`；`a2a_teams` 行的 `teams`。
+  - 看板上的名册框与主人设置里的入网白名单编辑。
+- **保留的**：以 `roster:` 开头的画布队名仍不可用（旧布局按它存框）；历史记录里的准入规则名 `roster-shared` 照常读取，但不再产生。
 
 ## 0.8.9（正式版，已发布到 npm 的 `latest` 标签）
 

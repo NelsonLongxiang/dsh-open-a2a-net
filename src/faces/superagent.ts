@@ -752,7 +752,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
             const proof = browserOwnerProof(connection, req, { deferAudit: true })
             if (!proof.ok) { send(proof.status, proof); return }
             // #1213: the proof let this scoped delegate through for the route, so this refusal is kept here.
-            if (proof.scopedDelegate === true) { keepControlRefusal(req, 403, scopeRefusal.code); send(scopeRefusal.status, scopeRefusal); return }
+            if (proof.scope !== undefined) { keepControlRefusal(req, 403, scopeRefusal.code); send(scopeRefusal.status, scopeRefusal); return }
             if (proof.delegate !== undefined && !proof.commit({ action: 'ticket.unbind-blocked', ticket_id: unbindTicket, card_id: id })) {
               send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
               return

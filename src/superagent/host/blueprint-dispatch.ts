@@ -98,7 +98,7 @@ export const BLUEPRINT_PROPOSE_OPS_HELP: readonly ActionOpHelp[] = Object.freeze
     'network.set',
     'Update host network settings (announce, teamScope, originClaimUrl, originClaimAudiences).',
     { type: 'object', properties: { announce: { type: 'boolean' }, teamScope: { type: 'boolean' }, originClaimUrl: { type: 'string' }, originClaimAudiences: { type: 'array', items: { type: 'string' } } } },
-    ['Never apiKey, linkKeys, or teamJoinAllowlist; prefer network.audience.add/remove over whole-list originClaimAudiences; set targetHost when editing network settings.'],
+    ['Never apiKey or linkKeys; prefer network.audience.add/remove over whole-list originClaimAudiences; set targetHost when editing network settings.'],
   ),
   opHelp(
     'network.peer.add',

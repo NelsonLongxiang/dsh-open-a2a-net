@@ -12,7 +12,7 @@
 - **peer 集合**：`peers: [<种子 URL>]` 配置出发，卡片 referral 扩散学习（上限 30、质量评分、持久化 `<home>/a2a/peers.json`；种子永不驱逐）。评分驱逐的地址进入 **24h 冷却**（gh#46）：冷却期内再被引荐一律拒收，防止死地址经他人卡片反复回流。
 - **发布**：`announce: true` 发布本节点卡片（`/.well-known/agent-card.json`）。
 - **zone 委派**：`delegates` 发布签名命名记录，名字可穿 zone 解析（≤5 跳，成环失败关闭）。
-- **卡片双面**（0.6.21+ G1）：匿名取卡得**最小发现面**（name/team/session/capabilities/records/签名，不含 peers）；peers 引荐只向通过 OriginClaim 验签且被本机显式 seed 或已链接的调用方提供（#312/#324 F1，单纯持有自签名私钥不够）；全量面（sessionTeams/teamMemberships/lanIp）需 **OriginClaim 信封**（`X-A2A-Caller/-Url/-Ts/-Sig`，卡钥签名）且**验签 ∧ 链接**双过（0.6.23-25：链接=同宿成员/canvas 句柄 ref/双边互种——单边自申报不成链接）。
+- **卡片双面**（0.6.21+ G1）：匿名取卡得**最小发现面**（name/team/session/capabilities/records/签名，不含 peers）；peers 引荐只向通过 OriginClaim 验签且被本机显式 seed 或已链接的调用方提供（#312/#324 F1，单纯持有自签名私钥不够）；全量面（sessionTeams/canvasOrg/lanIp）需 **OriginClaim 信封**（`X-A2A-Caller/-Url/-Ts/-Sig`，卡钥签名）且**验签 ∧ 链接**双过（0.6.23-25：链接=同宿成员/canvas 句柄 ref/双边互种——单边自申报不成链接）。
 
 ### 应用方法
 配置面：a2a 行 `peers`（种子）+ `announce: true`（发布）+ `apiKey`（出回环必设）。发现面：`a2a_teams`（模型工具）或 state 面（Web）读目录。
@@ -51,10 +51,10 @@
 |---|---|---|
 | 连接 | peerAllowlist / referralLearning | 谁能被学到 |
 | 身份 | OriginClaim 信封验签 | 谁在说话（卡钥=身份锚） |
-| 链接 | canvas refs（句柄精确）/ roster / 双边互种 | 谁与我有运营者建立的链接 |
+| 链接 | canvas refs（句柄精确）/ 双边互种 | 谁与我有运营者建立的链接 |
 | 内容 | 暴露档（#19：linked 下限/fleet 自愿上调） | 链接者看多少 |
 
-准入要点：投递面（/a2a/direct）要求共享队（roster ∪ canvas 同队，W1 环路同规）；未验签信封在窗口关闭后按 `untrusted-origin` 拒（与验签败同码）；匿名投递直接拒。已寄存的 `a2a-net` CLI 句柄是本宿主已发布的节点事实，可通过调用方门（f879f0d），其收件进信箱。跨宿画布操作（`/a2a/canvas-op`：create / add-member / remove-member / remove 解散，由本机 `/__dsh_a2a/fleet-canvas-op` 中继并盖信封）同样要求验签 ∧ 链接。
+准入要点：投递面（/a2a/direct）要求共享队（同一 canvas 团队，W1 环路同规）；未验签信封在窗口关闭后按 `untrusted-origin` 拒（与验签败同码）；匿名投递直接拒。已寄存的 `a2a-net` CLI 句柄是本宿主已发布的节点事实，可通过调用方门（f879f0d），其收件进信箱。跨宿画布操作（`/a2a/canvas-op`：create / add-member / remove-member / remove 解散，由本机 `/__dsh_a2a/fleet-canvas-op` 中继并盖信封）同样要求验签 ∧ 链接。
 
 ### 应用方法
 组链接=在 A2A 工作台建 canvas team 加远端句柄（操作者手势），或双边 peers 互种；成员暴露档经 `a2a_exposure` 工具调（缺席=linked 下限）。

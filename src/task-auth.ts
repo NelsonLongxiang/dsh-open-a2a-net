@@ -24,6 +24,7 @@ export type AdmissionRule =
   | 'scope-off'
   | 'host-face'
   | 'local-exempt'
+  /** Roster teams are removed (#282): no decision produces it; records born before still carry it and must stay readable. */
   | 'roster-shared'
   | 'canvas-shared'
   | 'remote-ref-samezone'
@@ -91,11 +92,9 @@ export interface AdmissionRecords {
   readonly teamScopeRouting: boolean
   id8(id: string): string
   canvasTeamOf(name: string): string
-  memberships(): readonly { readonly session: string; readonly teams: readonly string[] }[]
   joined(): readonly string[]
   /** Caller-only proof projection; targets still use the complete local registry. */
   callerJoined?(): readonly string[]
-  callerMemberships?(): readonly { readonly session: string; readonly teams: readonly string[] }[]
   canvasNames(): readonly string[]
   /** Canvas names the session sits in. */
   canvasTeamsOf(sessionId: string): readonly string[]
@@ -126,12 +125,12 @@ export interface RemoteCliProof { readonly origin: string; readonly viaUrl: stri
 const ZONE_ID8 = /^[a-z0-9-]+\/[0-9a-f]{8}$/i
 
 const teamlessText = (caller: string): string =>
-  `caller "${caller}" declares no team membership on this host's roster — a teamless node has no network (S3 phase-3 admission). Declare a shared team on both ends, or route through a teamed member.`
+  `caller "${caller}" declares no team membership on this host — a teamless node has no network (S3 phase-3 admission). Put both ends in one canvas team, or route through a teamed member.`
 
 /**
  * W1/W2 shared-team admission core: a same-zone zone/id8 caller passes when
  * it holds a team this host's records also hold. The caller's basis is its
- * roster declarations UNION its canvas memberships (W2②); a handle that
+ * canvas memberships (W2②); a handle that
  * resolves to no local session is a cross-host member whose basis is this
  * host's remote member refs (#43) and the warm cache's two-way canvasOrg
  * (gh#71 ②). F5: with a target, the intersection is at target level.
@@ -141,16 +140,8 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
   const declared = new Map<string, AdmissionRule>()
   const declare = (team: string, rule: AdmissionRule): void => { if (!declared.has(team)) declared.set(team, rule) }
   let callerSessionId: string | undefined
-  for (const entry of r.callerMemberships?.() ?? r.memberships()) {
-    if (`${r.zone}/${r.id8(entry.session)}` === caller) {
-      callerSessionId = entry.session
-      for (const t of entry.teams) declare(t, 'roster-shared')
-    }
-  }
-  if (callerSessionId === undefined) {
-    for (const id of r.callerJoined?.() ?? r.joined()) {
-      if (`${r.zone}/${r.id8(id)}` === caller) { callerSessionId = id; break }
-    }
+  for (const id of r.callerJoined?.() ?? r.joined()) {
+    if (`${r.zone}/${r.id8(id)}` === caller) { callerSessionId = id; break }
   }
   // Canvas members mix two shapes: a local session sits by session id, but a
   // member added across hosts (gh#41 fleet editing) is stored by its
@@ -193,11 +184,6 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
   const routable = new Set<string>([r.zone])
   for (const id of r.joined()) routable.add(`${r.zone}/${r.id8(id)}`)
   for (const name of r.canvasNames()) routable.add(r.canvasTeamOf(name))
-  const otherLocalDeclarations = new Set<string>()
-  for (const entry of r.memberships()) {
-    if (`${r.zone}/${r.id8(entry.session)}` === caller) continue
-    for (const t of entry.teams) otherLocalDeclarations.add(t)
-  }
   if (targetTeam !== undefined && targetTeam !== r.zone) {
     let targetLinks: Set<string> | undefined
     // gh#128: a canvas team (`<zone>/canvas/<name>`) also starts with
@@ -209,12 +195,8 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
     const targetId8 = targetCanvas === undefined && targetTeam.startsWith(`${r.zone}/`) ? targetTeam.slice(r.zone.length + 1) : undefined
     if (targetId8 !== undefined) {
       const targetSession = r.joined().find(sessionId => r.id8(sessionId) === targetId8)
-        ?? r.memberships().find(entry => r.id8(entry.session) === targetId8)?.session
       if (targetSession !== undefined) {
         targetLinks = new Set<string>()
-        for (const entry of r.memberships()) {
-          if (entry.session === targetSession) for (const t of entry.teams) targetLinks.add(t)
-        }
         for (const name of r.canvasTeamsOf(targetSession)) targetLinks.add(r.canvasTeamOf(name))
         for (const name of r.canvasNames()) {
           if (r.canvasMembersOf(name).includes(targetTeam)) targetLinks.add(r.canvasTeamOf(name))
@@ -233,11 +215,6 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
       const canvasName = targetCanvas
       if (canvasName !== undefined) {
         targetLinks = new Set<string>([targetTeam])
-        for (const memberId of r.canvasMembersOf(canvasName)) {
-          for (const entry of r.memberships()) {
-            if (entry.session === memberId || `${r.zone}/${r.id8(entry.session)}` === memberId) for (const t of entry.teams) targetLinks.add(t)
-          }
-        }
       }
     }
     if (targetLinks !== undefined) {
@@ -249,11 +226,11 @@ export function sameZoneAdmission(r: AdmissionRecords, caller: string, targetTea
         : `caller "${caller}" shares no team with target "${targetTeam}" — declared [${[...declared.keys()].join(', ')}], target links [${[...links].join(', ')}] (F5 target-level admission: a host-level link alone does not open every session team).`, linkNext(caller, targetTeam))
     }
   }
-  const hit = pass(t => routable.has(t) || otherLocalDeclarations.has(t))
+  const hit = pass(t => routable.has(t))
   if (hit !== undefined) return hit
   return refused(declared.size === 0
     ? teamlessText(caller)
-    : `caller "${caller}" declares teams [${[...declared.keys()].join(', ')}] — none is routable on this node (shared-team admission). Declare a shared team on both ends, or route through a teamed member.`, linkNext(caller, targetTeam))
+    : `caller "${caller}" declares teams [${[...declared.keys()].join(', ')}] — none is routable on this node (shared-team admission). Put both ends in one canvas team, or route through a teamed member.`, linkNext(caller, targetTeam))
 }
 
 /**
@@ -352,7 +329,6 @@ export interface AllowlistInputs {
   readonly zone: string
   readonly scope: readonly [teamScopeRouting: boolean, originClaimWindow: boolean]
   readonly joined: readonly string[]
-  readonly roster: readonly (readonly [handle: string, team: string])[]
   readonly canvas: readonly (readonly [team: string, members: readonly string[]])[]
   readonly cli: readonly string[]
   readonly cliHome?: readonly (readonly [handle: string, origin: string])[]
@@ -369,8 +345,6 @@ const pairKey = (pair: readonly [string, string]): string => JSON.stringify(pair
  * do the same to reproduce a version.
  */
 export function canonicalAllowlist(inputs: AllowlistInputs): string {
-  const roster = [...new Map(inputs.roster.map(p => [pairKey(p), [p[0], p[1]] as const])).values()]
-    .sort((a, b) => (pairKey(a) < pairKey(b) ? -1 : pairKey(a) > pairKey(b) ? 1 : 0))
   // A canvas team listed twice is one team: union its members, so input order never matters.
   const members = new Map<string, string[]>()
   for (const [team, list] of inputs.canvas) members.set(team, [...(members.get(team) ?? []), ...list])
@@ -380,7 +354,8 @@ export function canonicalAllowlist(inputs: AllowlistInputs): string {
     zone: inputs.zone,
     scope: [inputs.scope[0], inputs.scope[1]],
     joined: sortedUnique(inputs.joined),
-    roster,
+    // Roster teams are removed (#282); the empty key stays so a host that never had one keeps its version.
+    roster: [],
     canvas,
     cli: sortedUnique(inputs.cli),
     ...(inputs.cliHome !== undefined && inputs.cliHome.length > 0 ? { cliHome: [...new Map(inputs.cliHome.map(p => [JSON.stringify(p), p])).values()].sort((a, b) => pairKey(a) < pairKey(b) ? -1 : pairKey(a) > pairKey(b) ? 1 : 0) } : {}),
