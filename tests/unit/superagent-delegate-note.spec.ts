@@ -86,6 +86,28 @@ describe('#1248: the sender of a note left through the owner channel', () => {
     } finally { await m.host.stop() }
   })
 
+  it('hands a delegate note to a holder that is still on the blocked ticket', async () => {
+    const m = await makeTeam()
+    try {
+      expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
+      expect(m.host.executor.bindingOf('session-m')?.ticketId).toBe(m.ticketId)
+      m.host.memberClaimed('session-m')
+      m.host.noteAs(m.ticketId, '代理直送', 'delegate')
+      await vi.waitFor(() => { expect(m.toMember()).toContain('代理直送') })
+    } finally { await m.host.stop() }
+  })
+
+  it('queues only the delegate\'s note past the wait: the router\'s stays held', async () => {
+    const m = await makeTeam()
+    try {
+      expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
+      m.host.memberIdle('session-m')
+      const held = m.host.noteAs(m.ticketId, '总工补充', 'router')
+      const id = held.inputs.find(input => input.kind === 'note' && input.text === '总工补充')!.id
+      expect(m.host.store.tickets.get(m.ticketId)!.undelivered).not.toContain(id)
+    } finally { await m.host.stop() }
+  })
+
   it('lets the router tell the owner\'s note from the delegate\'s by its source field', async () => {
     const m = await makeTeam()
     try {
