@@ -17,6 +17,7 @@
  */
 import type { ScopeHint } from '../scope-hints.ts'
 import type { WindowMeasureView } from '../window-measure.ts'
+import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -102,6 +103,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #731: how this host keeps its a2a journals private (per-file 0600, or the Windows directory ACL result). */
   readonly a2aDirPrivacy?: import('../windows-private-dir.ts').DirPrivacy
   readonly reminderDiagnostics?: () => unknown
+  /** #967: confirmations waiting for the owner's click; absent when structured consent is off. */
+  readonly ownerConsentWaiting?: () => import('../superagent/host/consent-waiting.ts').ConsentWaitingReport | undefined
   readonly nudgeEscalations?:()=>import('../nudge-observability.ts').NudgeEscalations
   readonly enforceRefused?: { reason: string; blockers: readonly string[] }
   /** #114 S6: observe (lazily) and return the /state `authorization` block. */
@@ -141,6 +144,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
+  readonly originClaimSources?: () => OriginClaimReading
   readonly unboundInboundCount: number
   readonly boundMissInboundCount: number
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
@@ -397,6 +402,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           receiptCapacity:taskLedger.receiptCapacityState(),
           nudgeEscalations:d.nudgeEscalations?.()??{queued:0,unavailable:0,failed:0},
           reconciliationReminders: d.reminderDiagnostics?.(),
+          // #967: for an operator without the web page — which proposal waits for the owner's click, since when, and where.
+          ownerConsentWaiting: d.ownerConsentWaiting?.(),
           tasks: taskLedger.list()
             .filter(task => task.status === 'pending')
             .map(task => ({
@@ -547,6 +554,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           legacyInbound: d.legacyInboundCount,
           // #64 step 2: the same counts by UTC day across restarts, and the streak of whole days at zero.
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
+          // #64: who sends which form, and the hosts whose names keep them out of every count.
+          ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,
