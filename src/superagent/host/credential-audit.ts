@@ -19,22 +19,57 @@ import { posix } from 'node:path'
 /** What a call can touch. */
 export type CredentialKind = 'credential-file' | 'authorization-header' | 'other-session'
 
-const CREDENTIAL_FILE_STRICT: readonly RegExp[] = [
+const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
   /[\w-]\.(pem|p12|key)(["'\s]|$)/,
   /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
   /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
   /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
   /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
-  /\/keys?\/[^\s"']*\.(json|pem|key)\b/, /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
+  inOneWord(/\/keys?\//, rest => /\.(json|pem|key)\b/.test(rest)), /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
   // and the ygl workspace database files.
-  /\bcli\.json\b/, /\.dsh\/state\//, /\.dsh\/profiles\/[^\s"']*cordis[^\s"'/]*\.ya?ml/, /ygl[^\s"']*\.db\b/,
+  /\bcli\.json\b/, /\.dsh\/state\//, inOneWord(/\.dsh\/profiles\//, rest => rest.split('/').some(part => after(part, /cordis/, /\.ya?ml/))), inOneWord(/ygl/, rest => /\.db\b/.test(rest)),
 ]
+/**
+ * The answer of /head[^\s"']*tail/, read once per word: the text is cut at spaces and quotes, `head` is found at its first
+ * place in a word and `tail` is asked about what follows it.
+ */
+function inOneWord(head: RegExp, tail: (rest: string) => boolean): Pick<RegExp, 'test'> {
+  return { test: text => text.split(/[\s"']/).some(word => { const found = head.exec(word); return found !== null && tail(word.slice(found.index + found[0].length)) }) }
+}
+/** Whether `tail` occurs anywhere after the first `head` of `text`. */
+function after(text: string, head: RegExp, tail: RegExp): boolean {
+  const found = head.exec(text)
+  return found !== null && tail.test(text.slice(found.index + found[0].length))
+}
 const SECRETS_DIR = /\/secrets?(\/|["'\s]|$)/
-const SECRETS_TOKEN = /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g
-const REPO_SECRETS_SOURCE = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\/(?:[^\s"'=]*\/)?secrets?(?:\/[^\s"']*)?\.(?:[cm]?[jt]sx?|md)$/i
+/**
+ * Every /[^\s"'=]*\/secrets?(?:\/[^\s"']*)?/g match of `text`, in one pass: a match starts where its run of characters
+ * does, takes the last `/secret` of that run, and when a `/` follows it goes on to the next space or quote.
+ */
+function secretsTokens(text: string): string[] {
+  const out: string[] = []
+  const run = /[^\s"'=]+/g
+  const below = /[^\s"']*/y
+  for (let found = run.exec(text); found !== null; found = run.exec(text)) {
+    const at = found[0].lastIndexOf('/secret')
+    if (at < 0) continue
+    let end = found.index + at + (found[0][at + 7] === 's' ? 8 : 7)
+    if (text[end] === '/') {
+      below.lastIndex = end
+      below.exec(text)
+      end = run.lastIndex = below.lastIndex
+    }
+    out.push(text.slice(found.index, end))
+  }
+  return out
+}
+// A repository source or doc file, asked of a `secretsTokens` match: such a match ends in one of these suffixes only when
+// its `secret(s)` is a folder, so the two ends are all there is to look at.
+const REPO_ROOT = /^(?:\.\/)?(?:src|tests?|docs|packages|scripts)\//i
+const SOURCE_SUFFIX = /\.(?:[cm]?[jt]sx?|md)$/i
 const SECRETS_CONFIG_NAME = /(?:^|\/)(?:config|credentials?|prod|secrets?)\.[^/]+$/i
 const TEST_FILE_SUFFIX = /\.(?:spec|test)\.[cm]?[jt]sx?$/i
 const PROTECTED_ROOT = /(^|\/)(\.ssh|\.a2a|\.aws|\.dsh|\.config|\.claude|etc|run|var)\/|\/(private\/)?tmp\/claude-\d+\//
@@ -51,10 +86,10 @@ const OTHER_SESSION: readonly RegExp[] = [/\/(private\/)?tmp\/claude-\d+\//, /\.
 function matchesFile(text: string): boolean {
   if (CREDENTIAL_FILE_STRICT.some(re => re.test(text))) return true
   if (!SECRETS_DIR.test(text)) return false
-  const tokens = text.match(SECRETS_TOKEN)
-  if (tokens === null || tokens.length === 0) return true
+  const tokens = secretsTokens(text)
+  if (tokens.length === 0) return true
   return tokens.some(tok => !(
-    REPO_SECRETS_SOURCE.test(tok)
+    REPO_ROOT.test(tok) && SOURCE_SUFFIX.test(tok)
     && !PROTECTED_ROOT.test(tok)
     && (TEST_FILE_SUFFIX.test(tok) || !SECRETS_CONFIG_NAME.test(tok))
   ))
@@ -173,7 +208,10 @@ function replaceYglDbTokens(text: string, replace: (token: string) => string): s
     return end < 0 ? run : replace(run.slice(0, end)) + run.slice(end)
   })
 }
-const YGL_DB_ONLY = /ygl[^\s"']*\.db$/
+/** The answer of /ygl[^\s"']*\.db$/: the text ends in `.db` and its last word has `ygl` before that. */
+function endsInYglDb(text: string): boolean {
+  return text.endsWith('.db') && text.slice(0, -3).split(/[\s"']/).at(-1)!.includes('ygl')
+}
 
 /** Normalize a file path for containment checks and 24h dedup: expand `~`, convert `\`, resolve `.`/`..`, trim trailing `/`. */
 export function normalizeAuditPath(raw: string, homeDir: string = homedir()): string {
@@ -212,7 +250,7 @@ function isOwnYglDbToken(token: string, ownYglHome: string, homeDir: string, bou
     candidate = candidate.replace(/\$\{YGL_HOME\}|\$YGL_HOME\b/g, ownYglHome)
   }
   const norm = normalizeAuditPath(candidate, homeDir)
-  return YGL_DB_ONLY.test(norm) && isUnderDir(norm, ownYglHome, homeDir)
+  return endsInYglDb(norm) && isUnderDir(norm, ownYglHome, homeDir)
 }
 
 /**
@@ -662,16 +700,23 @@ function flagValues(rest: readonly string[]): string[] {
  */
 function endOfSub(command: string, from: number): number {
   let single = false, double = false, depth = 0
+  // The state of each enclosing $( ), outermost first.
+  const outer: Array<{ double: boolean; depth: number }> = []
   for (let j = from; j < command.length; j++) {
     const ch = command[j]!
     if (single) { if (ch === "'") single = false; continue }
     if (ch === '\\') { j++; continue }
     if (ch === "'" && !double) { single = true; continue }
     if (ch === '"') { double = !double; continue }
-    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '(') { outer.push({ double, depth }); double = false; depth = 0; j++; continue }
     if (double) continue
     if (ch === '(') depth++
-    else if (ch === ')') { if (depth === 0) return j; depth-- }
+    else if (ch === ')') {
+      if (depth > 0) { depth--; continue }
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      ;({ double, depth } = enclosing)
+    }
   }
   return command.length
 }
@@ -954,7 +999,8 @@ function carryingNames(code: string, kind: CredentialKind): Set<string> {
   const decl = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=|for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+|\b([A-Za-z_$][\w$]*)\s*=(?![=>])/g
   // Scan to the top-level '=' using the same balanced-pattern splitter as paramNames; the first '}' may be nested.
   const destructure = /(?:const|let|var)\s*(?=\{)/g
-  const callback = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
+  // The receiver is taken from the start of its run of name characters, after any digits or dots.
+  const callback = /(?<![\w$.])[\d.]*([A-Za-z_$][\w$.]*)\s*\.\s*(?:forEach|map|filter|find|some|every|flatMap|reduce|reduceRight)\s*\(\s*(?:\(([^)]*)\)\s*=>|([A-Za-z_$][\w$]*)\s*=>|([A-Za-z_$][\w$]*)\s*\))/g
   for (let pass = 0; pass < 3; pass++) {
     let m: RegExpExecArray | null
     decl.lastIndex = 0

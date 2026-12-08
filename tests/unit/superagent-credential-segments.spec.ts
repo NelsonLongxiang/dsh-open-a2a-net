@@ -239,3 +239,35 @@ describe('long runs in the path handling used for dedup', () => {
     expect(credentialVerdict('read', { file_path: `"/home/dev/.netrc",)` }, opts).paths).toEqual({ 'credential-file': ['/home/dev/.netrc'] })
   })
 })
+
+describe('credential file names, read in one pass', () => {
+  const opts = { ownYglHome: '/home/dev/team/.ygl', homeDir: '/home/dev' }
+  const timed = (name: string, tool: string, args: Record<string, unknown>): void => {
+    const started = performance.now()
+    credentialVerdict(tool, args, opts)
+    expect(performance.now() - started, name).toBeLessThan(1_500)
+  }
+  const echo = (text: string) => ({ command: `echo ${text}` })
+  it('a repeated database name', () => { timed('db', 'bash', echo('ygl'.repeat(80_000))) }, 60_000)
+  it('a repeated database name in a path of the team workspace', () => {
+    timed('own', 'mcp__ygl__read', { db: `${opts.ownYglHome}/${'ygl'.repeat(80_000)}x ${opts.ownYglHome}/ygl.db` })
+  }, 60_000)
+  it('names the same files as before', () => {
+    for (const path of ['/a/keys/x.pem', '/a/key/deep/x.json', '/h/.dsh/profiles/web/cordis.override.yml', '/w/ygl-trees.db', '/app/secrets/prod', 'src/secrets/config.js', 'src/a=b/secrets/x.ts']) carded(`cat ${path}`)
+    for (const path of ['/a/keys/x.pemx', '/h/.dsh/profiles/web/cordis/x.yml', '/w/ygl-trees.dbx', 'src/secrets/store.ts', './tests/secrets/a.spec.ts', 'docs/secrets.md']) untouched(`cat ${path}`)
+  })
+  it('keeps the finer points of those names', () => {
+    untouched('cat src/secretx/secrets/store.ts')
+    carded('cat src/secrets/data.json')
+    // Inside the team workspace only a database is its own: another protected file there still makes a card.
+    expect(credentialVerdict('bash', { command: `ygl-trees --home ${opts.ownYglHome} kb import ${opts.ownYglHome}/cli.json` }, opts).card).toContain('credential-file')
+    // The enclosing $( ) keeps its own quoting after a nested one closes, so the quoted note that follows stays text.
+    recordedOnly('echo "$(a "$(b)")" "; cat ~/.netrc"')
+  })
+  it('keeps the receiver of a callback over a carried list', () => {
+    const run = (code: string) => credentialVerdict('run_code', { code }, opts).card
+    expect(run("const list = ['~/.netrc']\nlist.map(item => readFileSync(item))")).toContain('credential-file')
+    expect(run("const list = ['~/.netrc']\n1list.forEach(entry => readFileSync(entry))")).toContain('credential-file')
+    expect(run("const list = ['~/.netrc']\nother.forEach(entry => readFileSync(entry))")).toEqual([])
+  })
+})
