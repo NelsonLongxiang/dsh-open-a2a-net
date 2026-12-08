@@ -38,7 +38,7 @@ export const TICKET_ACTION_HELP: Readonly<Record<TicketPilotAction, ActionHelpSp
     summary: 'Report on the ticket you hold: progress, waiting, ready, blocked, failed or dropped.',
     requiredParams: ['ticket_id', 'state', 'summary'],
     paramsSchema: { type: 'object', required: ['ticket_id', 'state', 'summary'], properties: {
-      ticket_id: str, state: str, summary: str,
+      ticket_id: str, state: str, summary: str, confirm: { type: 'boolean' },
       deliverable: { type: 'object', required: ['result', 'to'], properties: { result: str, to: str }, additionalProperties: false },
       peer_channel: { type: 'object', additionalProperties: true },
       question: str, options: { type: 'array', items: str }, recommended: str, level: str,

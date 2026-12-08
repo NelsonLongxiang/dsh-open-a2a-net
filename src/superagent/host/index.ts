@@ -46,6 +46,7 @@ import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type Re
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
+import { speaksOfTicket } from './report-subject.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
 import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard, withdrawerOf } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
@@ -873,6 +874,35 @@ export class SuperagentHost {
     if (resolved.kind === 'unattributed') return
     this.memberEvent(sessionId, 'idle', resolved.kind === 'run' ? resolved.run : undefined)
   }
+  /** #1281: the open tickets a member holds that an owner-side prompt does not name: what the prompt asks is not theirs. */
+  private unnamedHeld(member: string, text: string): Ticket[] {
+    const said = text.toLowerCase()
+    return this.executor.list().filter(b => b.member === member).map(b => this.store.tickets.get(b.ticketId))
+      .filter((t): t is Ticket => t !== undefined && t.ended === undefined && !said.includes(t.id.slice(0, 8).toLowerCase()))
+  }
+  /** #1281: the line an owner-side prompt carries to a member holding a ticket it is not about. */
+  proxyPromptNotice(member: string, text: string): string | undefined {
+    const held = this.unnamedHeld(member, text)
+    if (held.length === 0) return undefined
+    const named = held.map(t => `${t.id}「${clip(t.title.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' '), 60)}」`).join('、')
+    return `[superagent] 这条代输入没有经工单，不是工单 ${named} 的输入。它的结果不要用 a2a_ticket_report 报进该单：直接在会话里回复；需要成单就用 a2a_ticket_request 提出。`
+  }
+  /** #1281: such a prompt was delivered. */
+  notedProxyPrompt(member: string, text: string): void { this.executor.markProxied(member, this.unnamedHeld(member, text).map(t => t.id)) }
+  /**
+   * #1281: a ready to ask about once: the seat took such a prompt while holding the ticket, and the summary says nothing
+   * of the ticket. The member repeats it with `confirm` when it is the ticket's own result.
+   */
+  readyNeedsConfirm(member: string, ticketId: string, summary: string): { readonly ok: false; readonly code: 'confirm-ticket'; readonly ticketId: string; readonly error: string } | undefined {
+    const held = this.executor.list().find(b => b.member === member && b.ticketId === ticketId)
+    const ticket = this.store.tickets.get(ticketId)
+    if (held?.proxied !== true || ticket === undefined || ticket.ended !== undefined) return undefined
+    const asked = ticket.inputs.flatMap(input => input.kind === 'trigger' ? [this.store.triggers.get(input.triggerId)?.text ?? ''] : input.kind === 'note' ? [input.text] : [])
+    const about = { named: [ticket.title, ticket.mandate.scope, this.store.triggers.get(ticket.origin.triggerId)?.text ?? ''], referred: [...asked, ...(ticket.follows ?? []).map(f => f.thread)] }
+    if (speaksOfTicket(summary, ticket.id, about)) return undefined
+    return { ok: false, code: 'confirm-ticket', ticketId, error: `这张单在你手上时收到过不属于它的代输入，而这份摘要看不出和工单 ${ticketId}「${clip(ticket.title, 60)}」有关。确实是本单的结果，就带 confirm: true 再报一次；是代输入那件事的结果，就不要报进本单：直接在会话里回复，或用 a2a_ticket_request 另开。` }
+  }
+
   /** The ticket a person stopped under this member's running turn, until that turn ends (the tool guard refuses its calls meanwhile). */
   haltedOf(sessionId: string): string | undefined { return this.executor.haltedBy(sessionId) }
   /** A member's turn failed (agent error): retried or reported as failed — by the team host when it is theirs. */

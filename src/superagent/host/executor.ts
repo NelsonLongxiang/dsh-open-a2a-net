@@ -103,6 +103,8 @@ interface Binding {
   card?: 'sending' | 'unknown'
   /** #965 T08 Rule B: workspace prepare completed while supersede reconcile barrier was active; deliver card once cleared. */
   deferredAssign?: true
+  /** #1281: an owner-side prompt that was not this ticket's reached the seat while it held this Assignment. */
+  proxied?: true
 }
 
 /** A binding's run id; bindings stored before runs had ids use their start time. */
@@ -911,6 +913,14 @@ export class MemberExecutor implements Executor {
         return { ticketId: b.ticketId, assignmentId: b.assignmentId, run: r, at: b.at, deliveryReleased: this.consumedRuns[r]?.kind === 'delivery-release' }
       }),
     }
+  }
+
+  /** #1281: remember, on each of these tickets' bindings of this member, that a prompt outside the ticket reached the seat. */
+  markProxied(member: string, ticketIds: readonly string[]): void {
+    const marked = [...this.bindings, ...this.parked].filter(b => b.member === member && ticketIds.includes(b.ticketId) && b.proxied !== true)
+    if (marked.length === 0) return
+    for (const binding of marked) binding.proxied = true
+    this.save()
   }
 
   /** #965 T08: separate slot-occupancy projections across all configured members. */

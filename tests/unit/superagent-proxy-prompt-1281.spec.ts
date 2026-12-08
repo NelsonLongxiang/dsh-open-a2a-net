@@ -1,0 +1,69 @@
+// @vitest-environment node
+/**
+ * #1281: which tickets an owner-side prompt is not about, what is remembered of it, and when a ready is asked about.
+ */
+import { mkdtempSync } from '../temp-dirs.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { speaksOfTicket } from '../../src/superagent/host/report-subject.ts'
+
+describe('#1281 whether a summary speaks of its ticket', () => {
+  const id = '0123456789abcdef0123456789abcdef'
+  const about = { named: ['决策卡推送拒收后重发', '只改 decision-push，见 #1279'], referred: ['补充：评审在 https://github.com/o/r/pull/1280', 'o/r#1280'] }
+  it.each([
+    ['the ticket id', '01234567 做完了'],
+    ['a number the ticket names', 'PR 已开，对应 #1279'],
+    ['a number from a message that reached it', '见 #1280'],
+    ['a pull request url it follows', 'https://github.com/o/r/pull/1280 已合'],
+    ['a word of its title', '决策卡现在会重发'],
+    ['a word of its scope', 'decision-push 改好了'],
+  ])('%s is enough', (_name, summary) => { expect(speaksOfTicket(summary, id, about)).toBe(true) })
+  it('another number and no word of it is not', () => { expect(speaksOfTicket('帮助行补好了，PR #9999 已开', id, about)).toBe(false) })
+  it('the words most reports carry do not count', () => { expect(speaksOfTicket('测试通过，验证完成，已经合入', id, { named: ['测试验证', '完成合入'], referred: ['#5'] })).toBe(false) })
+  it('a ticket with nothing to compare is not asked about', () => { expect(speaksOfTicket('做完了', id, { named: ['t', 's'], referred: [] })).toBe(true) })
+})
+
+async function makeTeam(home = mkdtempSync(join(tmpdir(), 'sa-1281-')), fresh = true) {
+  const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+  const { routeItem } = await import('../../src/superagent/host/tools.ts')
+  const workspace = mkdtempSync(join(tmpdir(), 'sa-1281-ws-'))
+  const h = new SuperagentHost({
+    canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined,
+    home, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {},
+    memberTurn: () => ({ quiet: true, text: '' }), sessionName: (id: string) => id, presetOf: () => undefined, workspaceOf: () => workspace,
+  } as never)
+  if (fresh) expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
+  h.start()
+  const accept = async (title: string): Promise<string> => {
+    const triggerId = (h.request(title) as { triggerId: string }).triggerId
+    h.pass()
+    const id = (routeItem(h, { trigger_id: triggerId, kind: 'accept', title, scope: '决策卡推送', reason: 'r' } as never) as { ticket_id: string }).ticket_id
+    await vi.waitFor(() => { expect(h.executor.bindingOf('session-m')?.ticketId).toBe(id); expect(h.executor.bindingOf('session-m')?.card).toBeUndefined() })
+    return id
+  }
+  return { h, home, accept }
+}
+
+describe('#1281 what the host remembers of a prompt', () => {
+  it('only a delivered prompt that does not name the held ticket is marked, and the mark is kept', async () => {
+    const m = await makeTeam()
+    const id = await m.accept('决策卡拒收后重发')
+    expect(m.h.proxyPromptNotice('session-m', `接着做 ${id.slice(0, 8)}`)).toBeUndefined()
+    m.h.notedProxyPrompt('session-m', `接着做 ${id.slice(0, 8)}`)
+    expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toBeUndefined()
+    expect(m.h.proxyPromptNotice('session-r', '别的事')).toBeUndefined()
+
+    expect(m.h.proxyPromptNotice('session-m', '别的事')).toContain(id)
+    // Asking for the line changes nothing: only a delivered prompt is remembered.
+    expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toBeUndefined()
+    m.h.notedProxyPrompt('session-m', '别的事')
+    expect(m.h.readyNeedsConfirm('session-m', id, '帮助行补好了')).toMatchObject({ ok: false, code: 'confirm-ticket' })
+    expect(m.h.readyNeedsConfirm('session-m', id, '决策卡会重发了')).toBeUndefined()
+    // Kept with the binding, on disk. A restart starts a new Assignment, which the mark does not follow.
+    const kept = JSON.parse(readFileSync(join(m.home, 'superagent', 'executor.json'), 'utf8')) as { bindings: Array<{ ticketId: string; proxied?: boolean }> }
+    expect(kept.bindings.find(binding => binding.ticketId === id)?.proxied).toBe(true)
+    await m.h.stop()
+  })
+})
