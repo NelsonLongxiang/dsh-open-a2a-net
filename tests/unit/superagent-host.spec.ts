@@ -654,7 +654,7 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
     try {
       const one = m.accept('第一', '一')
       await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
-      const tools = new RoleTools({ roleOf: id => id === 'session-a' ? 'member' : undefined, haltedOf: id => m.h.haltedOf(id), agentOf: () => undefined, logger: { warn: () => {} } })
+      const tools = new RoleTools({ roleOf: id => id === 'session-a' ? 'member' : undefined, haltedOf: id => m.h.haltedOf(id), agentOf: id => id === 'session-a' ? { id } : undefined, logger: { warn: () => {} } })
       const member = { id: 'session-a' } as never
       expect(tools.guard('write', member)).toBeUndefined()
       m.h.engine.stopTicket(one.ticket, 'owner stop')
@@ -664,6 +664,11 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
       // Only report and acknowledgement run: every other tool, other a2a_* ones included, is refused with the ticket named.
       expect(tools.guard('a2a_ticket_ack', member)).toBeUndefined()
       for (const name of ['a2a_route', 'a2a_file_fetch', 'a2a_outbound_request', 'a2a_ticket_request', 'a2a_ticket_handback']) expect(tools.guard(name, member), name).toContain(one.ticket)
+      // #1274: the run_code transport passes, its own session and a subagent's, so a code-mode seat can still report; every
+      // call it makes comes back through this guard and is judged as above.
+      expect(tools.guard('run_code', member)).toBeUndefined()
+      expect(tools.guard('run_code', { id: 'sub-1', session: { header: { parentSession: 'session-a' } } } as never)).toBeUndefined()
+      expect(tools.guard('write', { id: 'sub-1', session: { header: { parentSession: 'session-a' } } } as never)).toContain(one.ticket)
       running = false
       m.h.memberIdle('session-a')
       expect(tools.guard('write', member)).toBeUndefined()
