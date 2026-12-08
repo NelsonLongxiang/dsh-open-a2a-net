@@ -76,6 +76,10 @@ describe('OriginClaim audience binding (mesh)', () => {
       // The link is real: A regulates B through its relay (bound envelope).
       expect((await call(`${a.baseUrl}/__dsh_a2a/fleet-canvas-op`, { body: { peer: b.baseUrl, op: 'create', name: 'from-a' } })).ok).toBe(true)
       expect(await teamsOf(b)).toContain('from-a')
+      // #64: the relayed op arrived bound and is counted that way under A.
+      const fromA = (await call(`${b.baseUrl}/__dsh_a2a/state`) as { originClaimSources: { sources: Array<{ source: string; bound: number; unbound: number }> } }).originClaimSources.sources.find(row => row.source === new URL(a.baseUrl).origin)!
+      expect(fromA.bound).toBeGreaterThanOrEqual(1)
+      expect(fromA.unbound).toBe(0)
 
       // A sends M a canvas op of its own.
       await call(`${a.baseUrl}/__dsh_a2a/fleet-canvas-op`, { body: { peer: m.baseUrl, op: 'create', name: 'for-m' } })
@@ -135,6 +139,9 @@ describe('OriginClaim audience binding (mesh)', () => {
       const unboundAtB = await call(`${b.baseUrl}/a2a/canvas-op`, { body: { op: 'create', name: 'other2' }, headers: without(forM, 'x-a2a-caller-aud', 'x-a2a-caller-sig2') })
       expect(unboundAtB.ok).toBe(true)
       expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({ unboundInbound: 2, boundMissInbound: 1 })
+      // #64: by source — both replays count as the old form under A's verified origin.
+      const bySource = (await call(`${b.baseUrl}/__dsh_a2a/state`) as { originClaimSources: { sources: Array<Record<string, unknown>> } }).originClaimSources.sources
+      expect(bySource.filter(row => row.unbound !== 0)).toEqual([expect.objectContaining({ source: new URL(a.baseUrl).origin, team: 'dsh', verified: true, unbound: 2, noEnvelope: 0 })])
       // An unbound-only envelope (no audience at all) is no bound miss and adds no row.
       expect((await call(`${b.baseUrl}/__dsh_a2a/state`) as { boundMissRecent: unknown[] }).boundMissRecent).toHaveLength(1)
     } finally {

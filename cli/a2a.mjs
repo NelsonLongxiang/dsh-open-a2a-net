@@ -1105,6 +1105,14 @@ async function cmdUserBuilder(words) {
  * not asked for. The plain listing reads only the open tickets and the member tools, so it asks for just those; `--json` with none of
  * the three is the whole state, as before. A host that predates the parameters ignores them and returns everything.
  */
+/** #64: the `originClaim` section as lines. Names come from other hosts, so each is printed quoted. */
+function printOriginClaim(reading) {
+  const q = value => JSON.stringify(String(value))
+  console.log(`origin-claim  since ${String(reading.since)}${reading.dropped > 0 ? `  not attributed ${String(reading.dropped)}` : ''}`)
+  for (const s of reading.sources ?? []) console.log(`  ${q(s.source)}  team ${q(s.team)}${s.verified === true ? '' : ' (claimed)'}  bound ${String(s.bound)}  unbound ${String(s.unbound)}  no-envelope ${String(s.noEnvelope)}`)
+  for (const u of reading.uncountable ?? []) console.log(`  uncountable  ${q(u.source)}  team ${q(u.team)}${u.noEnvelope > 0 ? `  no-envelope ${String(u.noEnvelope)}` : ''}`)
+}
+
 function userStatePath(team) {
   const query = []
   if (team !== undefined) query.push(`teamId=${encodeURIComponent(team)}`)
@@ -1325,7 +1333,7 @@ async function cmdUser() {
     }
     usage('usage: a2a user ticket (priority|stop|release-slot|supersede) --team ID <ticket id> --reason TEXT')
   }
-  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
+  if (sub === 'state') { printOut(await userCall('GET', userStatePath(team)), out => { if (out.originClaim !== undefined) printOriginClaim(out.originClaim); for (const t of out.tickets ?? []) if (!t.ended) console.log(`${String(t.id)}  ${String(t.stage?.stage ?? '?')}${t.priority === 'priority' ? ' [priority]' : ''}${t.attention ? ' [question]' : ''}  ${String(t.title)}`); for (const m of out.memberTools ?? []) { const eff = Array.isArray(m.effective) ? m.effective : []; const unres = Array.isArray(m.unresolved) ? m.unresolved : []; if (eff.length === 0 && unres.length === 0) continue; const who = typeof m.name === 'string' && m.name !== '' ? m.name : String(m.session ?? ''); const unresText = unres.map(u => { const sug = Array.isArray(u.suggestions) && u.suggestions.length > 0 ? ` (did you mean ${u.suggestions.join(', ')}?)` : ''; return `${String(u.name)}[${String(u.reason)}${sug}]` }).join(', '); console.log(`tools  ${who} (${String(m.role ?? '')})  effective: ${eff.length > 0 ? eff.join(', ') : '(none)'}  unresolved: ${unresText !== '' ? unresText : '(none)'}`) } }); return }
   if (sub === 'score') {
     const [id, raw, ...rest] = words
     const reason = rest.join(' '), score = Number(raw)

@@ -147,6 +147,7 @@ import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtim
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
 import { WindowMeasure } from './window-measure.ts'
+import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
 import { createNodeBinder, NodeBindings } from './node-bind.ts'
@@ -2076,6 +2077,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        originClaimSources: () => originClaimSources(),
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
@@ -2378,6 +2380,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     onRolesChanged: () => { syncRoleTools() },
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
+    originClaimSources: () => originClaimSources(),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -3513,6 +3516,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // close() writes anything left and marks the run clean; an unclean run's days are invalid on the next boot.
     ctx.effect(() => () => { clearInterval(timer); windowMeasure.close() }, 'a2a: OriginClaim window measure day tick')
   }
+  /** #64: the same traffic by source, since this process started; and the hosts no count can see. Measurement only. */
+  const originClaimMeter = new OriginClaimMeter()
+  const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
   /** Which verified callers missed, and the origin they dialled: what to add to originClaimAudiences (#64). */
   const boundMissRecent: Array<{ caller: string; audience: string; count: number; lastAt: number }> = []
   const noteBoundMiss = (miss: { caller: string; audience: string }): void => {
@@ -3582,6 +3588,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ...(options?.rawBody !== undefined ? { rawBody: options.rawBody } : {}),
     })
     if (!claim.ok && claim.reason !== 'absent') noteClaimReject(req, claim.reason)
+    // A CLI identity is its own source (claim.caller is then its full handle), not the home it signs through.
+    if (claim.ok) originClaimMeter.note(req, claim.bound ? 'bound' : 'unbound', claim.cli === true
+      ? { source: claim.caller, team: claim.caller.split('/')[0]!, verified: true, cli: true }
+      : { source: originOf(claim.callerUrl), team: claim.caller, verified: true })
     // superagent-root-team S5: what a verified remote CLI identity declares, for callerCapability (bounded, newest kept).
     if (claim.ok && claim.cli === true && claim.bound && typeof claim.caller === 'string') {
       const card = claim.card as { capabilities?: unknown; expiresAt?: unknown }
@@ -4042,7 +4052,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
       callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
-      bumpLegacyInbound: () => { legacyInboundCount += 1; windowMeasure.note('legacy') },
+      bumpLegacyInbound: (req, caller) => {
+        legacyInboundCount += 1; windowMeasure.note('legacy')
+        const zone = caller.split('/')[0]!.split('@')[0]! || 'anonymous'
+        originClaimMeter.note(req, 'noEnvelope', { source: zone, team: zone, verified: false })
+      },
       a2aCallerRefusal,
       a2aCallerAdmission,
       allowlistVersionNow,
