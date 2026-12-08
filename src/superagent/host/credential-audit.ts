@@ -11,6 +11,8 @@
  * Authorization or x-api-key header; and reading another session's token or credential files. A name that only appears in
  * a search term, a description, a note or the body of something written is recorded and nothing more. `credentialVerdict`
  * says which kinds are which; a shape it cannot read with confidence falls back to the old behaviour (a card).
+ *
+ * A command or a program longer than {@link ANALYSIS_CAP} is not analyzed: it counts as every kind and raises a card.
  */
 
 import { homedir } from 'node:os'
@@ -176,6 +178,8 @@ export interface CredentialVerdictOptions {
   readonly ownYglHome?: string
   /** User home directory used to expand leading `~` when normalizing paths (defaults to `os.homedir()`). */
   readonly homeDir?: string
+  /** Overrides {@link ANALYSIS_CAP}. For tests of the analysis itself on longer inputs; the host does not set it. */
+  readonly analysisCap?: number
 }
 
 /** What the host does with a call: every hit is `kinds` (recorded); `card` is the part that raises the owner's P1 card. */
@@ -184,6 +188,23 @@ export interface CredentialVerdict {
   readonly card: CredentialKind[]
   /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241). */
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
+  /** The command or program was longer than {@link ANALYSIS_CAP}: not analyzed, every kind counted. */
+  readonly overCap?: true
+}
+
+/**
+ * The longest shell command or program that is analyzed, in characters. Measured on this project's own session logs
+ * (2026-12-08): of 45,655 host shell and program calls, one was longer.
+ */
+export const ANALYSIS_CAP = 24_000
+
+const EVERY_KIND: readonly CredentialKind[] = ['credential-file', 'authorization-header', 'other-session']
+const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'Bash', 'run_command'])
+
+/** The text of a call that would be analyzed as a command or a program. */
+function analyzedText(tool: string, args: unknown): string | undefined {
+  if (SHELL_TOOLS.has(tool)) return field(args, ['command', 'CommandLine'])
+  return tool === 'run_code' ? field(args, ['code']) : undefined
 }
 
 /** `value` without the quotes in front of it, and the quotes and closing marks behind it. Walked from both ends. */
@@ -1121,6 +1142,8 @@ function fileTargets(args: unknown): string[] {
  * not known keeps the old rule (every hit is a card).
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
+  const text = analyzedText(tool, args)
+  if (text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)) return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], overCap: true }
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }
   const homeDir = opts?.homeDir ?? homedir()
