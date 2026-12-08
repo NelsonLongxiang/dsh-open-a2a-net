@@ -126,10 +126,18 @@ export class JsonRepositories implements Repositories {
 
   /** One row saved: marked, cloned and compared with what was stored (#1164: the count only; it is stored either way). */
   private put<T>(mapIndex: number, map: Map<string, T>, key: string, value: T): void {
+    // A bare save persists on its own (below), so it must refuse first exactly like atomic() does:
+    // with loadError set the maps are empty, and persisting them would overwrite the damaged file (#1191 review).
+    if (this.loadError !== undefined) throw Error(this.loadError)
     this.markMutated(mapIndex)
     const next = this.clone(value)
     this.meter.saved(mapIndex, map.get(key), next)
     map.set(key, next)
+    // #1169 follow-up (defect 2): before #1164 a bare save was persisted because atomic()
+    // persisted unconditionally; #1164 made persist conditional on mutated state, so a save
+    // outside any atomic() never reached disk (outbox.send/withdraw at index.ts:380-394 are
+    // exactly that). A bare save commits on its own — same as the pre-#1164 fallback.
+    if (this.depth === 0) this.persist(() => callerNames(this.atomic))
   }
 
   /** A unit of work: rolled back in memory when it throws, written to disk once the outermost one succeeds and mutated state (#1164). */
@@ -214,10 +222,15 @@ export class JsonRepositories implements Repositories {
       }
       return out
     },
-    /** Read-only newest-first visit without cloning stored ticket payloads (#1164). */
+    /** Zero-clone newest-first visit (#1164): the callback must not mutate the handed object — use forEachCloned for that. */
     forEach: (visit: (ticket: Readonly<Ticket>) => void): void => {
       const rows = [...this.ticketRows.values()]
       for (let i = rows.length - 1; i >= 0; i -= 1) visit(rows[i]!)
+    },
+    /** Cloned variant of forEach for callers that need isolation: each visit gets an independent copy (#1169 follow-up, defect 1). */
+    forEachCloned: (visit: (ticket: Readonly<Ticket>) => void): void => {
+      const rows = [...this.ticketRows.values()]
+      for (let i = rows.length - 1; i >= 0; i -= 1) visit(this.clone(rows[i]!))
     },
     /** Newest-first bounded slice: clones at most `limit` newest tickets without cloning older history (#990). */
     recent: (limit: number): Ticket[] => {

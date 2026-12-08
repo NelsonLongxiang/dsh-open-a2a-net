@@ -248,6 +248,27 @@ describe('team tab', () => {
     expect(text(pane.root)).toContain('alpha/canvas/team@0123abcd')
   })
 
+  it('marks priority and the designated seat on the queue and the ticket card, with nothing to press (#965)', () => {
+    const { pane } = mount()
+    const queued = (id: string, over: Partial<SaTicket> = {}): SaTicket => ticket(id, { stage: { stage: 'working', action: 'queued' }, ...over })
+    const tickets = [
+      queued('t-first', { priority: 'priority' }),
+      queued('t-plain', { priority: 'normal' }),
+      ticket('t-over', { priority: 'priority', stage: null, ended: { at: at(2), outcome: 'completed' } }),
+    ]
+    pane.update(state({ tickets, executor: { bindings: [], queued: [{ ticketId: 't-first', designated: N }, { ticketId: 't-plain' }, { ticketId: 't-over', designated: N }] } }), sessions, NOW)
+    const marks = (card: Element): Array<string | undefined> => [card.querySelector('.wb-sa-badge.is-priority')?.textContent, /指定席位.*?）/.exec(text(card))?.[0]]
+    pane.select('team')
+    const rows = Array.from(pane.root.querySelectorAll('.wb-led-card')).filter(c => c.querySelector('.wb-sa-queued') !== null)
+    expect(rows.map(marks)).toEqual([['优先', '指定席位会话三（c2222222）'], [undefined, undefined]])
+    expect(rows[0]!.querySelector('button')).toBeNull()
+    pane.select('tickets')
+    const card = (id: string): Element => pane.root.querySelector(`[data-ticket="${id}"]`)!
+    expect(marks(card('t-first'))).toEqual(['优先', '指定席位会话三（c2222222）'])
+    expect(marks(card('t-plain'))).toEqual([undefined, undefined])
+    expect(marks(card('t-over'))).toEqual([undefined, undefined])
+  })
+
   it('remembers the sub-tab across a reload', () => {
     // jsdom here has no localStorage (opaque origin): give this test one, and take it away after.
     const data = new Map<string, string>()
