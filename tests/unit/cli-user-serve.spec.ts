@@ -284,7 +284,9 @@ describe('a2a-net user serve (#951 S2)', () => {
 
       const audit = await call('GET', '/nodes/coach/delegates/audit?delegate_id=del-coach&limit=10&evil=1&extra=drop', auth)
       expect(audit.status).toBe(200)
-      expect(audit.json.echoedUrl).toBe('/__dsh_a2a/owner-delegates/audit?delegate_id=del-coach&limit=10')
+      // What the real route answers is covered by cli-user-serve-audit.spec.ts; here only what travels to the node.
+      expect(upstream.hits.at(-1)!.url).toBe('/__dsh_a2a/owner-delegates?audit=1&delegate=del-coach&limit=10')
+      expect(audit.json).toEqual({ ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows' })
 
       // Lessons summary (#951 S6): forwarded to dsh-prompt-templates' read-only route; only session_id and limit travel
       const lessons = await call('GET', '/nodes/coach/lessons/session-1?limit=5&evil=1&team=x', auth)
