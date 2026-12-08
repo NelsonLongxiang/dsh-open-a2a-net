@@ -593,7 +593,7 @@ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
  * records a draft and sends nothing; file lets the host submit it only after the owner's own typed message in this session,
  * newer than the draft. A filed draft is never filed again.
  */
-export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: string) => boolean, deps: IssueDeps): void {
+export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: string) => boolean, deps: IssueDeps): { readonly draftOpen: (id: string) => boolean } {
   const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
   const said = (title: string, value: Record<string, unknown>) => [{ type: 'text' as const, text: `${title}: ${JSON.stringify(value)}` }]
   const me = (exec: { agent?: { id: unknown } }): string | undefined => exec.agent !== undefined && isBuilder(String(exec.agent.id)) ? String(exec.agent.id) : undefined
@@ -721,4 +721,6 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       return { ok: true, ...view(draft) }
     },
   } as never))
+  // #967: drafts live only in this process; one that is filed, rejected, failed for good or from before a restart is over.
+  return { draftOpen: id => { const draft = drafts.get(id); return draft !== undefined && draft.state === 'pending' && draft.filed === undefined && draft.rejected !== true } }
 }

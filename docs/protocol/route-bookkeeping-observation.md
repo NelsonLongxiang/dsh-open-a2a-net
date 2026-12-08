@@ -51,7 +51,7 @@ state、a2a_status 和 CLI status 可见 deliveryBookkeeping：
 
 **归档挤出不再算孤儿（#eb6d20df 根因）**：归档只留 `ARCHIVE_CAP`（64）条已结清行，任务投递映射却保留 24 小时。修复前，一天内结清超过 64 个任务后，被挤出归档的已结清任务，其投递既无台账行也无归档行，被算作孤儿并占这一关名额；结清满 128 个即拒收一切新活，与在途任务无关。现在已结清任务被挤出归档（运行中或重启恢复时截断）时，其投递映射去掉 `taskExpected`，不再计入这一关和 `orphaned`；映射本身保留，防重与撤回照旧。
 
-**属主作废真正的孤儿**：`POST /__dsh_a2a/receipt-capacity/void` `{task_ids, reason}`，只认已登录的 DSH 浏览器主人（API 凭据不行），一次 1–64 个 taskId（取自 `receiptCapacity.holders`）。只作废此刻仍是孤儿的投递（置为既有状态 `failed`，不新增状态），其他一律拒绝并原样保留；每条作废写入审计（taskId、目标会话、时间、理由、`owner-browser`），随台账持久化，最近 20 条显示在 `receiptCapacity.voids`。在生产主机上执行属于对生产状态的操作，须先经属主决策卡。
+**属主作废真正的孤儿**：`POST /__dsh_a2a/receipt-capacity/void` `{task_ids, reason}`，认已登录的 DSH 浏览器主人，或在已通过控制面鉴权的请求上带不带 scope 的属主代理令牌（带 scope 的拒绝；只有 API 凭据不行），一次 1–64 个 taskId（取自 `receiptCapacity.holders`）。只作废此刻仍是孤儿的投递（置为既有状态 `failed`，不新增状态），其他一律拒绝并原样保留；每条作废写入审计（taskId、目标会话、时间、理由、`by`：`owner-browser` 或 `owner-delegate`，后者带 `delegateId`，与属主代理审计里的 `id` 一致，审计行记 `action: receipt-capacity.void` 与请求的 `task_ids`；此前写下的记录不回填，一律是 `owner-browser`），随台账持久化，最近 20 条显示在 `receiptCapacity.voids`。在生产主机上执行属于对生产状态的操作，须先经属主决策卡。
 
 ## 明确限制与非目标
 

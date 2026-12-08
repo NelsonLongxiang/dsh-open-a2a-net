@@ -242,6 +242,38 @@ describe('#903 P1 blueprint card on a real node', () => {
     } finally { await n.ctx.fiber.dispose() }
   })
 
+  it('a new review of the same blueprint takes the old card off the owner\'s desk at once: one card stands, and a late approval of the old card id is refused (#903 gap 2)', async () => {
+    const n = await bootRealNode()
+    try {
+      await makeTeam(n)
+      const d = await draftWithCard(n, 'sup')
+      expect(d.raised, JSON.stringify(d.raised)).toMatchObject({ ok: true })
+      const oldCard = (d.raised as { card: string }).card
+      expect(await cardOf(n, d.id)).toMatchObject({ id: oldCard })
+      // the reviewer looks again: a pass at a later time raises a card for that review
+      await new Promise(resolve => setTimeout(resolve, 20))
+      const again = await n.asDelegate('POST', BUILDER_ROUTE, { action: 'review', blueprint: d.id, sha256: d.sha, verdict: 'pass', notes: 'checked again' })
+      expect(again.body, JSON.stringify(again.body)).toMatchObject({ ok: true })
+      const newCard = (again.body.p0Card as { ok: boolean; card?: string; superseded?: string })
+      expect(newCard, JSON.stringify(newCard)).toMatchObject({ ok: true, superseded: oldCard })
+      expect(newCard.card).not.toBe(oldCard)
+      // the same content hash asks the same question: the new card is a fresh one, not the old card handed back
+      expect(await cardOf(n, d.id)).toMatchObject({ id: newCard.card })
+      // one open card of this blueprint on the desk: the new one
+      const blueprintCards = (await cards(n)).filter(c => c.by === d.id && c.source === 'blueprint')
+      expect(blueprintCards.map(c => c.id)).toEqual([newCard.card])
+      expect((await cards(n)).some(c => c.id === oldCard)).toBe(false)
+      const ledger = JSON.parse(readFileSync(join(n.home, 'a2a', 'blueprint-cards.json'), 'utf8')) as { rows: Array<Record<string, any>> }
+      // the ledger keeps one row per blueprint, and it is the new card's, open
+      expect(ledger.rows.filter(r => r.blueprint === d.id)).toEqual([expect.objectContaining({ card: newCard.card, state: 'open' })])
+      // an approval of the old card id changes nothing and runs nothing
+      const late = await approve(n, oldCard, BLUEPRINT_APPROVE)
+      expect(late.body.ok).toBe(false)
+      const entry = await n.asDelegate('GET', `${BUILDER_ROUTE}?view=blueprint&id=${d.id}`)
+      expect(entry.body.blueprint.state).toBe('awaiting')
+    } finally { await n.ctx.fiber.dispose() }
+  })
+
   it('a blueprint that sets the PRIMARY team rules records its rule base, and is stale once the owner changes those rules', async () => {
     const n = await bootRealNode()
     try {
