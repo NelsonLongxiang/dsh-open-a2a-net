@@ -79,7 +79,7 @@ import { createFloodGuard, fileChannelAdvice } from './flood-guard.ts'
 import { createQueueGuard, queueFullRefusal, QUEUE_FULL_NEXT, WIRE_ERROR_QUEUE_FULL } from './queue-guard.ts'
 import { resolveZone, type ZoneCardFetch } from './zone.ts'
 import { registerA2aNetworkSkill } from './skill-registration.ts'
-import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
+import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimForeignCard, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
@@ -428,6 +428,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
   async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {
+    // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
+    // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
+    // door reads fresh every time (the signer's separate staleness rule still applies).
+    await readOwnCardNow()
     const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
     const body = '{}'
     const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
@@ -757,7 +761,86 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #787: a mapped peer gets the operator-selected local claim URL; everyone else keeps ownCardUrl.
     const callerUrl = claimUrlForTarget(target.url, originClaimByPeer.rules, ownCardUrl)
     if (callerUrl === '') return {}
+    // #1214: the receiver fetches the card at callerUrl and verifies this envelope with THAT card's
+    // public key. When another node answers at the callerUrl (the live finding: two nodes on one IP,
+    // both on the default team), every push is refused as bad-sig and nothing here can tell — the team
+    // rule is blind to it because both cards carry the same team. If the last self-read of our own
+    // callerUrl found a card that is not ours, refuse here with the actual cause instead of signing
+    // into a guaranteed 401.
+    const foreign = foreignCardAtOwnUrl()
+    // A verdict older than cardTtl/4 counts as UNKNOWN, not foreign (#1214 review round 3): the
+    // refusal must not outlive the fix it reported. The next net-doctor check re-reads regardless,
+    // and an unknown verdict signs as before.
+    const stale = ownCardReadAt !== 0 && Date.now() - ownCardReadAt >= Math.max(1, Math.floor(config.cardTtlMs / 4))
+    if (foreign !== undefined && stale !== true && callerUrl === ownCardUrl) throw new Error(foreign)
     return signOriginClaim(target, { caller: config.team, callerUrl, privateKey: nodePrivateKey, unbound: config.originClaimUnboundWindow !== false, now: Date.now() })
+  }
+  /**
+   * The self-read verdict for our own callerUrl (#1214): a message once a fetch found some OTHER
+   * node's card there, undefined while unknown or when the card is ours. Set by readOwnPublishedCard().
+   */
+  let foreignCardMessage: string | undefined
+  /** When the last completed read finished; 0 means none yet. A verdict is re-read after cardTtl/4 (see readOwnCardIfStale). */
+  let ownCardReadAt = 0
+  let ownCardReadInFlight: Promise<void> | undefined
+  function foreignCardAtOwnUrl(): string | undefined {
+    return foreignCardMessage
+  }
+  /**
+   * Read our own published card if the verdict is missing or older than cardTtl/4 (#1214).
+   *
+   * On demand, not on a timer: the verdict only matters when this host is about to sign an
+   * origin claim, and a background read fires even on hosts that never push — an un-awaited global
+   * fetch per refresh, invisible to config.isolated and counted by anything that stubs global fetch
+   * (tests/wire/apply.spec.ts counts every fetch a directory sweep makes). Callers await this.
+   */
+  async function readOwnCardIfStale(signal?: AbortSignal): Promise<void> {
+    const interval = Math.max(1, Math.floor(config.cardTtlMs / 4))
+    if (ownCardReadAt !== 0 && Date.now() - ownCardReadAt < interval) return
+    if (ownCardReadInFlight !== undefined) return ownCardReadInFlight
+    ownCardReadInFlight = readOwnPublishedCard(signal).finally(() => { ownCardReadInFlight = undefined })
+    return ownCardReadInFlight
+  }
+  /**
+   * #1214 review round 3: the door the operator uses to CONFIRM a fix must not answer with a
+   * cached verdict, or the refusal outlives the fix indefinitely (the cardTtl/4 cache can keep a
+   * stale foreign verdict alive for up to 12h, and nothing else ever refreshes it). The doctor
+   * read therefore ignores freshness; a refused verdict still de-duplicates through the in-flight
+   * promise, so concurrent doctor calls share one read.
+   */
+  async function readOwnCardNow(signal?: AbortSignal): Promise<void> {
+    if (ownCardReadInFlight !== undefined) return ownCardReadInFlight
+    ownCardReadInFlight = readOwnPublishedCard(signal).finally(() => { ownCardReadInFlight = undefined })
+    return ownCardReadInFlight
+  }
+  /**
+   * Read the card the outside world gets at ownCardUrl and compare its public key with the key this
+   * host signs with. A mismatch means every origin-claim we send is refused as bad-sig (the receiver
+   * verifies with the fetched card's key), reported together with not-derivable under one error code.
+   * Never throws: a failed read leaves the verdict unknown and signing continues as before.
+   */
+  async function readOwnPublishedCard(signal?: AbortSignal): Promise<void> {
+    if (ownCardUrl === '') return
+    if (signal?.aborted === true) return
+    const base = new URL(ownCardUrl)
+    base.pathname = `${base.pathname.replace(/\/+$/, '')}/.well-known/agent-card.json`
+    base.search = ''; base.hash = ''
+    try {
+      // #1214 review: through the host's own door (fetchImpl), never the global fetch. A global call
+      // here is invisible to config.isolated, outlives disposal, and is counted by anything that
+      // stubs global fetch — tests/wire/apply.spec.ts counts every fetch a directory sweep makes.
+      const timeout = AbortSignal.timeout(5_000)
+      const response = await fetchImpl(base.toString(), { method: 'GET', headers: {}, signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]) })
+      if (!response.ok) { foreignCardMessage = undefined; return }
+      const served = verifyCard(JSON.parse(await response.text()), Date.now())
+      if (!served.ok) { foreignCardMessage = undefined; return }
+      const ours = encodePublicKey(createPublicKey(nodePrivateKey))
+      foreignCardMessage = served.card.publicKey === ours ? undefined : originClaimForeignCard(ownCardUrl, served.card.session)
+    } catch {
+      foreignCardMessage = undefined
+    } finally {
+      ownCardReadAt = Date.now()
+    }
   }
   /** Local card URLs this host recognizes when judging a specific peer (default + that peer's mapping only). */
   function ownClaimUrlsFor(peerUrl: string): string[] {
