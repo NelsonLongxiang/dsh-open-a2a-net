@@ -4035,6 +4035,18 @@ export class SuperagentHost {
   }
 
   /**
+   * #903 P0 card: a new review superseded this card, so take that one card (and no other) off the owner's desk. Only an
+   * undecided blueprint card is taken back; a decided, already taken back or other-source card is left alone.
+   * @returns whether a card was taken back.
+   */
+  withdrawBlueprintCard(card: string): boolean {
+    const open = this.decisions.open().find(c => c.id === card && c.source === 'blueprint')
+    if (open === undefined) return false
+    this.decisions.withdraw(card)
+    return true
+  }
+
+  /**
    * #903 P1: the blueprint was withdrawn, so take its undecided cards off the owner's desk. Every open blueprint card of
    * that blueprint is taken back, not the first one found; a card that was already decided, or already taken back, is
    * left alone. Returns how many cards were taken back.

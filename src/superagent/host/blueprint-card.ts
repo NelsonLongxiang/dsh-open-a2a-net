@@ -66,6 +66,7 @@ export function cardText(entry: StaffingEntry, review: BlueprintReviewRecord, re
     `评审依据：${review.reviewer.name} 于 ${review.at} 对哈希 ${review.sha256.slice(0, 12)} 评为 pass${review.notes.trim() !== '' ? `；备注：${review.notes.trim()}` : ''}`,
     `规则版本：${bases.length > 0 ? bases.join('、') : '（不改已有团队的规则）'}`,
     `失效条件：内容哈希变化；所涉规则版本变化；超过 ${String(ttlHours)} 小时；蓝图不再待批；目标宿主不符。任一发生即拒绝执行，要求重新评审、重新确认。`,
+    `选「${BLUEPRINT_DECLINE}」：这份蓝图不执行，这张卡不再复活；要改就让代理回答顾问，出新内容哈希的蓝图，重新评审后才会有新卡。`,
     '批准后宿主只执行一次；已执行不重放，结果未知不自动重试。代理、模型、团队批准人、观察者和通用 SDK 决卡都不能代批。',
   ].join('\n')
   return { question: `批准执行代理需求产生的编制蓝图 ${entry.id}（${sha}）？`, reason }
@@ -194,6 +195,8 @@ export interface BlueprintCardDeps {
   readonly ttlHours: number
   /** Raise the card on the node's primary team; its id, or undefined when this node has no team to hold it. */
   readonly propose: (blueprint: string, question: string, reason: string) => string | undefined
+  /** Take one undecided card off the owner's desk (the card an older review raised, when a newer review raises its own). */
+  readonly withdraw: (card: string) => void
   readonly log: (message: string) => void
 }
 
@@ -207,6 +210,11 @@ export class BlueprintCards {
     return { entry, review: this.d.reviewOf(blueprint), thread: entry === undefined ? undefined : this.d.threadOf(entry), validity: entry === undefined ? { valid: false, expired: false, staleRules: [], reasons: [] } : evaluateBlueprintValidity(entry, this.d.ruleRevision, this.d.now()) }
   }
 
+  /** Take one card off the owner's desk; a failure is logged, never thrown (the ledger already decides what may run). */
+  private takeOffDesk(blueprint: string, card: string): void {
+    try { this.d.withdraw(card) } catch (error) { this.d.log(`blueprint ${blueprint}: card ${card} could not be taken off the desk: ${String(error)}`) }
+  }
+
   /** Raise (or find) the card of a reviewed blueprint. Nothing runs. */
   raise(blueprint: string): RaiseResult {
     if (this.d.staffing() === undefined) return { ok: false, code: 'no-staffing', error: 'this host has no staffing executor' }
@@ -217,11 +225,21 @@ export class BlueprintCards {
     const plan = this.ledger.plan(entry.id, entry.hash, review.at)
     if (plan.action === 'refuse') return { ok: false, code: plan.code, error: plan.error }
     if (plan.action === 'reuse') return { ok: true, card: plan.card, reused: true }
+    // A blueprint has at most one open card on the owner's desk: the card an older review raised comes off it BEFORE the new one
+    // is raised. Raised first, an unchanged question (same content hash) would find the old card and hand it back, with the old
+    // review's text, and taking "the old card" off would take the new one with it.
+    const standing = this.ledger.get(entry.id)
+    const stale = standing?.state === 'open' ? standing.card : undefined
+    if (stale !== undefined) this.takeOffDesk(entry.id, stale)
     const text = cardText(entry, review, eligible.requester, this.d.diff(entry), this.d.ttlHours)
     const card = this.d.propose(entry.id, text.question, text.reason)
-    if (card === undefined) return { ok: false, code: 'no-team', error: 'this node has no superagent team to hold the card; approve the blueprint in the builder session' }
+    if (card === undefined) {
+      // The old card is off the desk and nothing replaced it: its row must not say it still stands.
+      if (stale !== undefined) this.ledger.void(entry.id, stale, 'a newer review could not raise its card')
+      return { ok: false, code: 'no-team', error: 'this node has no superagent team to hold the card; approve the blueprint in the builder session' }
+    }
     const added = this.ledger.add({ blueprint: entry.id, card, sha256: entry.hash, reviewAt: review.at, requester: eligible.requester.id })
-    if (!added.ok) return added
+    if (!added.ok) { this.takeOffDesk(entry.id, card); return added }
     return { ok: true, card, ...(added.superseded !== undefined ? { superseded: added.superseded } : {}) }
   }
 
