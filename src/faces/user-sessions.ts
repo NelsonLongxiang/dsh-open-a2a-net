@@ -33,6 +33,9 @@ export interface UserSessionFaceDeps {
   readonly roleOf: (id: string) => SeatRole
   /** Mark a live session as holding text from beyond this host. */
   readonly taint: (id: string) => void
+  /** #1281: see UserSessionsDeps. */
+  readonly ticketNotice?: (id: string, text: string) => string | undefined
+  readonly prompted?: (id: string, text: string) => void
   readonly idem?: PromptIdempotency
   readonly releasePath?: string
   readonly ownerDelegates?: Pick<OwnerDelegates, 'scheduledDelegateActive' | 'auditReleaseTimer'>
@@ -164,6 +167,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     agent: (id: string) => d.liveSessions.get(id) as PromptAgent | undefined,
     role: d.roleOf,
     taint: d.taint,
+    ticketNotice: (id: string, text: string) => d.ticketNotice?.(id, text),
+    prompted: (id: string, text: string) => { d.prompted?.(id, text) },
     idem,
   }
   const stopDeps = { ...hostDeps, idem: new PromptIdempotency() }
