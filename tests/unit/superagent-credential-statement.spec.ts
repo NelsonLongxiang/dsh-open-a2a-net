@@ -43,6 +43,8 @@ describe('a preview of a call that names a header', () => {
       'log(h.authorization);\nexec("cat notes.txt")',
       'try { check(h.authorization) } catch (e) { exec("cat notes.txt") }',
       'let authorization,\n  other\nexec("cat notes.txt")',
+      '# authorization =\nrun("cat notes.txt")',
+      'if (ok) { log(h.authorization) } exec("cat notes.txt")',
     ]) expect(redactedPreview({ code }), code).toContain('cat notes.txt')
   })
 
