@@ -332,11 +332,13 @@ export class RoleTools {
     if (held === undefined) return undefined
     // A stop is the owner's word on one ticket: until the cancelled turn ends, only the report and acknowledgement tools run.
     const halted = held.role === 'member' ? this.d.haltedOf?.(held.session) : undefined
-    if (halted !== undefined && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
+    // The run_code transport is never refused here: every call it makes comes back through this guard on its own, and a
+    // seat that reaches its tools only through run_code (code mode) could otherwise never read the card or report (#1274).
+    if (halted !== undefined && !TRANSPORT.has(name) && name !== 'a2a_ticket_report' && name !== 'a2a_ticket_ack') return `[superagent] ticket ${halted} was stopped by a person; do not continue it. ${name} is refused until this turn ends`
     // #1125 S2: an unread decision card stop-hand notice (superseded/decided/withdrawn/corrected) blocks further execution
     // tools before the member's next tool call until the seat inspects the card via a2a_ticket_read kind=card or reports.
     const cardNotice = held.role === 'member' ? this.d.cardNoticeOf?.(held.session) : undefined
-    if (cardNotice !== undefined && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
+    if (cardNotice !== undefined && !TRANSPORT.has(name) && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
       return `[superagent] ${cardNotice.notice} (${name} is refused until you inspect card ${cardNotice.cardId} via a2a_ticket_read kind=card or report dropped/blocked/failed via a2a_ticket_report)`
     }
     const allowedMcp = held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : []
