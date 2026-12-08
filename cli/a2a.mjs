@@ -1033,6 +1033,12 @@ async function cmdUserBuilder(words) {
       if (bp.summary) console.log(`  summary: ${String(bp.summary)}`)
       if (bp.review) console.log(`  review: ${String(bp.review.verdict)} by ${String(bp.review.reviewer?.name ?? '')} @ ${String(bp.review.at ?? '')}${bp.reviewStale ? ' (STALE)' : ''}${bp.review.notes ? ` — ${String(bp.review.notes)}` : ''}`)
       if (bp.validity && bp.validity.valid === false) console.log(`  invalid: ${(bp.validity.reasons ?? []).join('; ')}`)
+      if (out.p0Card && typeof out.p0Card === 'object') {
+        const c = out.p0Card
+        const flags = c.needsReconciliation === true ? '  NEEDS RECONCILIATION' : ''
+        const times = `${c.claimedAt ? `  claimed ${String(c.claimedAt)}` : ''}${c.finishedAt ? `  finished ${String(c.finishedAt)}` : ''}`
+        console.log(`  p0 card: ${String(c.card ?? '?')}  state ${String(c.state ?? '?')}${flags}${times}${c.note ? ` — ${String(c.note)}` : ''}`)
+      }
       for (const line of bp.diff ?? []) console.log(`  ${String(line)}`)
     })
     return
