@@ -231,9 +231,9 @@ export function forwardReceiptBasis(row: TaskRecord | undefined, caller: string,
   // The signer's zone must cover the caller label: B never signs for another zone's member (review of #287 M4).
   if (!claimCovers(caller, claim.caller)) return undefined
   if (row === undefined || row.status !== 'pending' || row.forwarded !== true || row.sender?.kind !== 'cli' || row.sender.id !== cliHandle || (row.auth!==undefined&&row.auth.receipt_target!==cliHandle)) return undefined
-  // A receiptless row takes no receipt, except one born of a member's own sync reply (#1201); that row names the member
-  // in deliveredTo, so only that member passes the receiver test below.
-  if (row.receiptExpected === false && row.receiptFollows !== true) return undefined
+  // A receiptless row takes no receipt, except one born of a member's own sync reply (#1201) that names that member in
+  // deliveredTo, so only that member passes the receiver test below; without the name it never falls back to the member list.
+  if (row.receiptExpected === false && (row.receiptFollows !== true || row.deliveredTo === undefined)) return undefined
   // Body-bound (Sig3) only: a stripped Sig3 would let a captured envelope carry another body (review of #287 P3-1).
   if (!claim.bound || claim.bodyBound !== true || row.peerKey === undefined || claim.card.publicKey !== row.peerKey) return undefined
   // A legacy canvas deliveredTo is never a receiver; a direct session target equal to row.team is valid.
