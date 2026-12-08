@@ -46,7 +46,7 @@ import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
 import { QuestionGate, questionToken } from './question-gate.ts'
-import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
+import { AUTO_ACK_TEXT, DECISION_FILES_MAX, DECISION_WITHDRAW_REASON_MAX, DecisionBook, decisionFiles, DECISION_NOTE_MAX, inputFor, needsInput, offersUnbind, UNBIND_OPTION, recommendedNeedsInput, oneClick, parseDecision, resolveOption, ticketCardId, type DecisionFile, type DecisionSpec, type StoredCard } from './decisions.ts'
 import { BLUEPRINT_APPROVE, BLUEPRINT_DECLINE } from './blueprint-card.ts'
 import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } from './pr-follow.ts'
 import { IssueSource } from './github-issues.ts'
@@ -373,6 +373,7 @@ export class SuperagentHost {
       excluded: ticketId => this.credentialExcluded(ticketId),
       memberNotes: (member, ticket) => [...this.memberNotes(member, ticket), ...this.ticketFileHost.files.assignmentLines(ticket.id, member)],
       deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine, noteAs: (ticketId, text, author) => { this.noteAs(ticketId, text, author) },
+      redispatch: (ticketId, assignmentId) => { this.redispatchUnbound(ticketId, assignmentId) },
       paused: () => this.settingsValue.paused,
       ready: () => this.yglReady(),
       cancelTurn: member => this.d.cancelTurn?.(member) === true,
@@ -1581,6 +1582,8 @@ export class SuperagentHost {
       const latest = ticket.assignments.at(-1)
       if (latest === undefined || latest.state !== 'running') continue
       if (this.executor.list().some(b => b.assignmentId === latest.id)) continue
+      // #1265: a ticket unbound on purpose is neither lost nor to be handed back to its old seat.
+      if (this.executor.isUnbound(latest.id)) continue
       const candidate = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
       const eligible = candidate !== undefined && pool.includes(candidate) && !this.credentialExcluded(ticket.id).includes(candidate)
       if (eligible) {
@@ -1636,6 +1639,7 @@ export class SuperagentHost {
       && latest !== undefined
       && latest.state === 'running'
       && !this.executor.list().some(b => b.assignmentId === latest.id)
+      && !this.executor.isUnbound(latest.id)
       && ticket.delivery === undefined
     ) {
       const reason = 'Running assignment has no active or parked seat binding; marked retryable.'
@@ -1643,6 +1647,59 @@ export class SuperagentHost {
       this.noteAs(ticket.id, `${reason} (assignment ${latest.id} was unbound when retry was requested.)`, 'host')
     }
     return this.engine.retryTicket(ticketId)
+  }
+
+  /**
+   * #1265: take a person/blocked ticket off its seat and leave it blocked. The seat takes other work at once; the ticket is
+   * dispatched anew, to whichever seat is free then, once a person answers it.
+   */
+  unbindBlocked(input: { readonly ticketId: unknown; readonly reason: unknown; readonly actor: string; readonly approval?: unknown }): Record<string, unknown> {
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required to unbind a blocked ticket' }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const refused = this.unbindRefusal(ticketId)
+    if (refused !== undefined) return refused
+    const result = this.executor.unbindBlocked({ ticketId, actor: input.actor, reason: clip(reason, 1_000), ...(approval !== undefined ? { approval } : {}), at: this.now() })
+    if (!result.ok) return result
+    if (result.unbound) {
+      this.noteAs(ticketId, `[superagent] ${input.actor} 于 ${this.now()} 摘掉了本单与 ${this.displayName(result.member)} 的执行绑定（原因：${clip(reason, 300)}）。本单保持 blocked，等人回应后重新派单。`, 'host')
+    }
+    return { ok: true, ticket_id: ticketId, unbound: result.unbound, member: this.displayName(result.member), ...(result.record !== undefined ? { record: result.record } : {}), slot: this.executor.slotStateOf(result.member) }
+  }
+
+  /** #1265: why this ticket cannot be unbound now, or undefined when it can (or already is). */
+  private unbindRefusal(ticketId: string): { readonly ok: false; readonly code: string; readonly error: string } | undefined {
+    const latest = this.store.tickets.get(ticketId)?.assignments.at(-1)
+    if (latest !== undefined && this.executor.isUnbound(latest.id)) return undefined
+    const found = this.executor.unbindable(ticketId)
+    if (!found.ok) return found
+    // Same fail-closed quietness as supersede: a seat still running a turn keeps its ticket.
+    if (this.executor.bindingOf(found.binding.member) === found.binding) {
+      const turn = this.turnOf(found.binding.member)
+      if (turn === undefined) return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(found.binding.member)} turn state is unknown; the ticket stays bound` }
+      if (!turn.quiet) return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(found.binding.member)} still has background jobs running; the ticket stays bound` }
+    }
+    if (this.deliverables.hasPendingTicket(ticketId)) return { ok: false, code: 'delivery-unconfirmed', error: 'unconfirmed deliverable intent exists for this ticket' }
+    return undefined
+  }
+
+  /** #1265: the person answered an unbound ticket: end the Assignment no seat holds and queue the next one. */
+  private redispatchUnbound(ticketId: string, assignmentId: string): void {
+    try {
+      // Upstream retries a stalled or undelivered Assignment; the answer has already lifted the stall.
+      this.engine.deliveryFailed(ticketId, assignmentId, 'unbound while blocked; the person has answered')
+      this.engine.retryTicket(ticketId)
+    } catch (error) { this.d.logger.warn('superagent: unbound ticket %s not dispatched again: %s', ticketId, String(error)) }
+  }
+
+  /** #1265: the ticket a decision would unbind: a team card about a ticket, answered with the unbind option. */
+  unbindTarget(id: string, how: unknown, option: unknown): string | undefined {
+    const card = this.decisions.get(id)
+    if (card === undefined || !offersUnbind(card)) return undefined
+    const chosen = how === 'approve' ? card.recommended : how === 'choose' ? resolveOption(card.options, option) : undefined
+    return chosen === UNBIND_OPTION ? card.relatedTicketId : undefined
   }
 
   /** Give a ticket to another member: one still waiting for its first, or one whose member reported it cannot go on (design D6, D7a). */
@@ -2374,6 +2431,9 @@ export class SuperagentHost {
   proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[], options?: { readonly supersedes?: string; readonly relatedTicketId?: string }): Record<string, unknown> {
     if (source === 'observer') this.named.syncSeats()
     const relatedTicketId = typeof options?.relatedTicketId === 'string' && options.relatedTicketId.trim() !== '' ? options.relatedTicketId.trim() : undefined
+    if (relatedTicketId === undefined && spec.options.includes(UNBIND_OPTION) && (options?.supersedes === undefined || this.decisions.get(options.supersedes)?.relatedTicketId === undefined)) {
+      return { ok: false, code: 'ticket', error: `the option ${UNBIND_OPTION} acts on a ticket: give ticket_id` }
+    }
     if (relatedTicketId !== undefined) {
       const ticket = this.store.tickets.get(relatedTicketId)
       if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket', error: 'ticket_id must name an open ticket of this team' }
@@ -4533,6 +4593,12 @@ export class SuperagentHost {
       const error = workbenchRequestError(requestText.trim())
       if (error !== undefined) return reject({ ok: false, code: 'refused', error })
     }
+    // #1265: refuse before consuming the decision, so the card stays open when the ticket cannot be unbound now.
+    const unbindId = chosen === UNBIND_OPTION && offersUnbind(card) ? card.relatedTicketId : undefined
+    if (unbindId !== undefined) {
+      const refused = this.unbindRefusal(unbindId)
+      if (refused !== undefined) return reject(refused)
+    }
     // Owner and Observer both claim the same generation before doing anything outside the book.
     if (card.observerBinding !== undefined && card.autoApproved === undefined && this.settingsValue.observerDecides?.armedAt !== undefined) {
       try {
@@ -4572,7 +4638,7 @@ export class SuperagentHost {
       this.pass()
       return { ok: true, ticket_id: card.ticketId, trigger_id: out.triggerId }
     }
-    const filed = this.request(requestText)
+    const filed = this.request(unbindId === undefined ? requestText : `${requestText}\n（宿主已按此项摘掉工单 ${unbindId} 的执行绑定；本条只作知会，不要挂到该单上。）`)
     if (!filed.ok) return reject({ ok: false, code: 'refused', error: filed.error })
     const granted = grantAfterCommit()
     if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `request filed but attachment grant could not be persisted: ${granted.error}` }
@@ -4581,6 +4647,8 @@ export class SuperagentHost {
     } catch {
       return { ok: false, code: 'storage', retryable: true, error: 'request filed but decision book could not be saved; retry to complete' }
     }
+    // #1265: unbind before the card notice goes out, so the notice does not call the old seat back to the ticket.
+    const unbound = unbindId === undefined ? undefined : this.unbindBlocked({ ticketId: unbindId, reason: `决策卡 ${card.id} 选定「${UNBIND_OPTION}」`, actor: 'owner-decision' })
     if (card.source === 'router' || card.source === 'observer') {
       const chosenLabel = chosen !== '' ? chosen : (answer.split('\n')[0] ?? answer).replace(/^决定：/, '').trim()
       this.notifyCardHolders(
@@ -4590,7 +4658,7 @@ export class SuperagentHost {
         at,
       )
     }
-    return { ok: true, trigger_id: filed.triggerId, thread: filed.thread }
+    return { ok: true, trigger_id: filed.triggerId, thread: filed.thread, ...(unbound !== undefined ? { unbind: unbound } : {}) }
   }
 
   /**
@@ -5847,6 +5915,8 @@ export class SuperagentHost {
       // Levels are only ever P2 or P3 (parseSettings), so P0 and P1 never pass; a card already recorded is refused by the record.
       if (!(rule.sources as readonly string[]).includes(card.source) || !(rule.levels as readonly string[]).includes(card.level)) continue
       if (card.recommended === '' || !card.options.includes(card.recommended) || needsInput(card)) continue
+      // #1265: only the owner takes a seat off a ticket.
+      if (offersUnbind(card)) continue
       // A ticket card waits from the moment its question reached the person (the gate's clock) or when it was raised, whichever
       // is later, and only while the ticket still waits on exactly this question and not on a person (blocked or failed).
       let since = Date.parse(card.at)

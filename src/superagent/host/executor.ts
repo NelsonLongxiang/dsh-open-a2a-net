@@ -22,7 +22,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { dirname, isAbsolute } from 'node:path'
 import { noteCardLine, noteInputLine, type NoteAuthor } from './note-author.ts'
-import { waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
+import { ticketStage, waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 
 export interface MemberExecutorDeps {
   readonly path: string
@@ -43,6 +43,8 @@ export interface MemberExecutorDeps {
   /** `run`: the binding's run id the work belongs to (#688 R2), for a member whose turn facts name it (a Pi seat). */
   readonly deliver: (member: string, text: string, kind: 'assign' | 'input' | 'stop', ticketId: string, run?: string) => boolean | Promise<boolean>
   readonly engine: () => Engine
+  /** #1265: end an unbound Assignment whose person answered and start the next one. */
+  readonly redispatch?: (ticketId: string, assignmentId: string) => void
   /** #1049: writes a note stamped with its author; without it the engine's plain note is used (read as the router's). */
   readonly noteAs?: (ticketId: string, text: string, author: NoteAuthor) => void
   /** The owner paused the team (upstream: evaluation, dispatch and outbound delivery hold). */
@@ -165,11 +167,22 @@ export interface HostPrObservation {
   readonly observedAt: string
 }
 
-/** #965 T08: authoritative durable record of a delivery slot release (Rule A) or authorized supersede (Rule B). */
+/** #1265: why a slot was taken back: a verified delivery, a replacement ticket, or a ticket left blocked on a person. */
+export type SlotReleaseKind = 'delivery-release' | 'supersede' | 'unbind-blocked'
+const SLOT_RELEASE_KINDS: readonly string[] = ['delivery-release', 'supersede', 'unbind-blocked']
+
+/** #1265: a blocked ticket whose seat was taken off it; its Assignment waits for the person and is then dispatched anew. */
+export interface UnboundTicket {
+  readonly assignmentId: string
+  readonly member: string
+  readonly at: string
+}
+
+/** #965 T08: authoritative durable record of a delivery slot release (Rule A), authorized supersede (Rule B) or #1265 unbind. */
 export interface SlotReleaseRecord {
   readonly id: string
   readonly operationId: string
-  readonly kind: 'delivery-release' | 'supersede'
+  readonly kind: SlotReleaseKind
   readonly status: 'committed-pending-reconcile' | 'completed'
   readonly ticketId: string
   readonly assignmentId: string
@@ -211,7 +224,7 @@ export interface RunDeliveryWitness {
 
 /** #965 T08: run generation consumed by delivery release or supersede; late callbacks for it are reconciled-only. */
 export interface ConsumedRun {
-  readonly kind: 'delivery-release' | 'supersede'
+  readonly kind: SlotReleaseKind
   readonly ticketId: string
   readonly assignmentId: string
   readonly member: string
@@ -348,6 +361,8 @@ export class MemberExecutor implements Executor {
   private schedulingAudit: SchedulingAuditEntry[]
   /** #965 T08: persisted authoritative delivery-release & supersede records. */
   private slotReleases: SlotReleaseRecord[]
+  /** #1265: by ticket, the Assignments left without a seat until their person answers. */
+  private unbound: Record<string, UnboundTicket>
   /** #965 T08: consumed run generations (delivery-released or superseded) for stale-callback & replay isolation. */
   private consumedRuns: Record<string, ConsumedRun>
   /** #965 T08: host-persisted formal report/PR delivery witnesses keyed by run id. */
@@ -418,6 +433,7 @@ export class MemberExecutor implements Executor {
     this.ticketPriorities = stored.ticketPriorities ?? {}
     this.schedulingAudit = stored.schedulingAudit ?? []
     this.slotReleases = stored.slotReleases ?? []
+    this.unbound = stored.unbound ?? {}
     this.consumedRuns = stored.consumedRuns ?? {}
     this.runDeliveries = stored.runDeliveries ?? {}
     this.hostPrObservations = stored.hostPrObservations ?? {}
@@ -462,10 +478,10 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; unbound?: Record<string, UnboundTicket>; consumedRuns?: Record<string, ConsumedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; unbound?: Record<string, unknown>; consumedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -492,7 +508,7 @@ export class MemberExecutor implements Executor {
             const v = row as Partial<SlotReleaseRecord> | null | undefined
             return v !== null && typeof v === 'object'
               && typeof v.id === 'string' && typeof v.operationId === 'string'
-              && (v.kind === 'delivery-release' || v.kind === 'supersede')
+              && SLOT_RELEASE_KINDS.includes(v.kind ?? '')
               && typeof v.ticketId === 'string' && typeof v.assignmentId === 'string'
               && typeof v.run === 'string' && typeof v.member === 'string'
               && typeof v.at === 'string' && typeof v.actor === 'string' && typeof v.reason === 'string'
@@ -502,11 +518,17 @@ export class MemberExecutor implements Executor {
             status: row.status === 'committed-pending-reconcile' ? 'committed-pending-reconcile' as const : 'completed' as const,
           }))
         : []
+      const unbound = Object.fromEntries(
+        Object.entries(raw.unbound && typeof raw.unbound === 'object' && !Array.isArray(raw.unbound) ? raw.unbound : {}).filter((entry): entry is [string, UnboundTicket] => {
+          const v = entry[1] as Partial<UnboundTicket> | null | undefined
+          return v !== null && typeof v === 'object' && typeof v.assignmentId === 'string' && typeof v.member === 'string' && typeof v.at === 'string'
+        }),
+      )
       const consumedRuns = Object.fromEntries(
         Object.entries(raw.consumedRuns && typeof raw.consumedRuns === 'object' && !Array.isArray(raw.consumedRuns) ? raw.consumedRuns : {}).filter((entry): entry is [string, ConsumedRun] => {
           const v = entry[1] as Partial<ConsumedRun> | null | undefined
           return v !== null && typeof v === 'object'
-            && (v.kind === 'delivery-release' || v.kind === 'supersede')
+            && SLOT_RELEASE_KINDS.includes(v.kind ?? '')
             && typeof v.ticketId === 'string' && typeof v.assignmentId === 'string'
             && typeof v.member === 'string' && typeof v.operationId === 'string' && typeof v.at === 'string'
         }),
@@ -532,7 +554,7 @@ export class MemberExecutor implements Executor {
       return {
         workspaces, bindings: raw.bindings ?? [], parked: raw.parked ?? [], repos, ticketCards,
         ...(raw.ticketMembers !== undefined ? { ticketMembers: raw.ticketMembers } : {}),
-        ticketPriorities, schedulingAudit, slotReleases, consumedRuns, runDeliveries, hostPrObservations, priorityStreak, lastMembers,
+        ticketPriorities, schedulingAudit, slotReleases, unbound, consumedRuns, runDeliveries, hostPrObservations, priorityStreak, lastMembers,
         ...(raw.prepared !== undefined ? { prepared: raw.prepared } : {}),
         ...(raw.noteRecords !== undefined ? { noteRecords: raw.noteRecords } : {}),
       }
@@ -548,6 +570,7 @@ export class MemberExecutor implements Executor {
     this.ticketPriorities = Object.fromEntries(Object.entries(this.ticketPriorities).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     this.schedulingAudit = this.schedulingAudit.slice(-SCHEDULING_AUDIT_CAP)
     this.slotReleases = this.slotReleases.slice(-SLOT_RELEASES_CAP)
+    this.unbound = Object.fromEntries(Object.entries(this.unbound).filter(([id, held]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended && t.assignments.at(-1)?.id === held.assignmentId }))
     const consumedEntries = Object.entries(this.consumedRuns)
     if (consumedEntries.length > CONSUMED_RUNS_CAP) {
       this.consumedRuns = Object.fromEntries(consumedEntries.slice(-CONSUMED_RUNS_CAP))
@@ -565,7 +588,7 @@ export class MemberExecutor implements Executor {
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
-    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketCards: this.ticketCards, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+    try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketCards: this.ticketCards, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, unbound: this.unbound, consumedRuns: this.consumedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -971,6 +994,77 @@ export class MemberExecutor implements Executor {
     return { ok: true, released: true, idempotent: false, record }
   }
 
+  /** #1265: whether this Assignment was left without a seat on purpose, so nothing may bind it back or call it lost. */
+  isUnbound(assignmentId: string): boolean { return Object.values(this.unbound).some(held => held.assignmentId === assignmentId) }
+
+  /**
+   * #1265: why a ticket cannot give its seat back and stay blocked, or the binding it would give back. Only a ticket whose
+   * member reported `blocked` and that still waits for a person qualifies.
+   */
+  unbindable(ticketId: string): { readonly ok: true; readonly binding: Binding } | { readonly ok: false; readonly code: string; readonly error: string } {
+    const ticket = this.d.ticket(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'ticket-not-open', error: `ticket ${ticketId} is unknown or already ended` }
+    const stage = ticketStage(ticket)
+    if (stage.stage !== 'person' || stage.action !== 'blocked') return { ok: false, code: 'not-blocked', error: `ticket ${ticketId} is not waiting for a person on a blocked report; only such a ticket can be unbound` }
+    const assignmentId = ticket.assignments.at(-1)?.id
+    const active = this.bindings.find(b => b.assignmentId === assignmentId)
+    const binding = active ?? this.parked.find(b => b.assignmentId === assignmentId)
+    if (binding === undefined) return { ok: false, code: 'not-bound', error: `ticket ${ticketId} is bound to no seat` }
+    if (binding.card !== undefined || binding.deferredAssign === true) return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight, deferred, or awaiting reconciliation' }
+    if (this.delivering.has(binding.assignmentId)) return { ok: false, code: 'inputs-in-flight', error: 'an input is being delivered for this ticket; try again' }
+    if (active !== undefined && this.background.has(binding.member)) return { ok: false, code: 'background-jobs-active', error: `member ${binding.member} still has background jobs running` }
+    if (this.resuming.has(binding.assignmentId)) return { ok: false, code: 'turn-resuming', error: 'member turn is currently resuming after a transient failure' }
+    return { ok: true, binding }
+  }
+
+  /**
+   * #1265: take a blocked ticket off its seat and leave it blocked. The binding is dropped (running or parked), its run is
+   * consumed so a late callback changes nothing, and the Assignment is dispatched anew only after a person answers.
+   */
+  unbindBlocked(input: { readonly ticketId: string; readonly actor: string; readonly reason: string; readonly approval?: string; readonly at: string }):
+    { readonly ok: true; readonly unbound: boolean; readonly member: string; readonly record?: SlotReleaseRecord } | { readonly ok: false; readonly code: string; readonly error: string } {
+    const already = this.unbound[input.ticketId]
+    const latest = this.d.ticket(input.ticketId)?.assignments.at(-1)
+    if (already !== undefined && latest?.id === already.assignmentId) return { ok: true, unbound: false, member: already.member }
+    const found = this.unbindable(input.ticketId)
+    if (!found.ok) return found
+    const { binding } = found
+    const run = runOf(binding)
+    const record: SlotReleaseRecord = {
+      id: `rel-${randomBytes(6).toString('hex')}`,
+      operationId: `unbind:${binding.assignmentId}`,
+      kind: 'unbind-blocked',
+      status: 'completed',
+      ticketId: binding.ticketId,
+      assignmentId: binding.assignmentId,
+      run,
+      member: binding.member,
+      at: input.at,
+      reconciledAt: input.at,
+      actor: input.actor,
+      reason: input.reason,
+      ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
+    }
+    const before = { bindings: this.bindings, parked: this.parked, consumed: { ...this.consumedRuns }, releases: [...this.slotReleases], unbound: { ...this.unbound }, members: { ...this.ticketMembers } }
+    this.bindings = this.bindings.filter(b => b.assignmentId !== binding.assignmentId)
+    this.parked = this.parked.filter(b => b.assignmentId !== binding.assignmentId)
+    this.consumedRuns[run] ??= { kind: 'unbind-blocked', ticketId: binding.ticketId, assignmentId: binding.assignmentId, member: binding.member, operationId: record.operationId, at: input.at }
+    this.slotReleases.push(record)
+    this.unbound[binding.ticketId] = { assignmentId: binding.assignmentId, member: binding.member, at: input.at }
+    // The next dispatch takes whichever seat is free then, so the old holder is no longer kept for it.
+    Reflect.deleteProperty(this.ticketMembers, binding.ticketId)
+    try {
+      this.save()
+    } catch (error) {
+      this.bindings = before.bindings; this.parked = before.parked; this.consumedRuns = before.consumed
+      this.slotReleases = before.releases; this.unbound = before.unbound; this.ticketMembers = before.members
+      return { ok: false, code: 'storage-error', error: error instanceof Error ? error.message : String(error) }
+    }
+    this.deferredIdle.delete(binding.assignmentId); this.retries.delete(binding.assignmentId); this.chainSent.delete(binding.assignmentId); this.inputSentSeq.delete(binding.assignmentId)
+    queueMicrotask(() => this.launch())
+    return { ok: true, unbound: true, member: binding.member, record }
+  }
+
   /**
    * #965 T08 Rule B: single authoritative durable commit point for authorized supersede.
    * Pre-commit failures leave all state untouched; once `save()` succeeds, the record persists with
@@ -1364,6 +1458,13 @@ export class MemberExecutor implements Executor {
         if (this.closed) return
         if (outcome === 'accepted') progressed = true
       }
+      // #1265: a person answered a ticket left without a seat: give it a new Assignment, which queues like any other.
+      for (const [ticketId, held] of Object.entries(this.unbound)) {
+        const ticket = this.d.ticket(ticketId)
+        if (ticket === undefined || ticket.ended || ticket.assignments.at(-1)?.id !== held.assignmentId) { Reflect.deleteProperty(this.unbound, ticketId); this.save(); continue }
+        if (waitsForPerson(ticket)) continue
+        this.d.redispatch?.(ticketId, held.assignmentId)
+      }
       // A parked Assignment with something new for it comes before a new ticket (upstream keeps a slot for a person's message).
       for (const held of [...this.parked]) {
         if (this.closed || this.hasPendingReconcile()) return
@@ -1567,7 +1668,7 @@ export class MemberExecutor implements Executor {
       if (this.delivering.has(assignment.id)) { this.deliverAgain.add(assignment.id); return }
       const binding = this.bindings.find(b => b.assignmentId === assignment.id)
       // A parked Assignment comes back through the launch loop once its member is free.
-      if (binding === undefined) { if (this.parked.some(b => b.assignmentId === assignment.id)) this.launch(); return }
+      if (binding === undefined) { if (this.parked.some(b => b.assignmentId === assignment.id) || this.isUnbound(assignment.id)) this.launch(); return }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true) return
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
       const lastSent = this.inputSentSeq.get(assignment.id)
@@ -1804,7 +1905,7 @@ export class MemberExecutor implements Executor {
         this.parked.push(binding)
       }
     }
-    this.parked = this.parked.filter(b => this.consumedRuns[runOf(b)]?.kind !== 'supersede')
+    this.parked = this.parked.filter(b => { const kind = this.consumedRuns[runOf(b)]?.kind; return kind !== 'supersede' && kind !== 'unbind-blocked' })
     // A parked Assignment holds no turn to interrupt; one that ended while this host was down is forgotten.
     this.parked = this.parked.filter(b => { const t = this.d.ticket(b.ticketId); return t !== undefined && !t.ended && t.assignments.find(a => a.id === b.assignmentId)?.state === 'running' })
     for (const binding of [...this.bindings]) {

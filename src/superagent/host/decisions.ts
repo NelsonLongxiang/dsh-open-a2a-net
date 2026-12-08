@@ -26,6 +26,12 @@ export function decisionPendingAudience(teamId: string, cardId: string, question
   return `decision-pending:${teamId || 'primary'}:${cardId}:${questionVersion ?? 'none'}`
 }
 
+/** #1265: the option of a router or observer card about a ticket that takes the ticket off its seat, leaving it blocked. */
+export const UNBIND_OPTION = '摘绑定保持 blocked'
+/** #1265: whether choosing one of this card's options acts on its ticket; only the owner may decide such a card. */
+export const offersUnbind = (card: Pick<StoredCard, 'source' | 'options' | 'relatedTicketId'>): boolean =>
+  (card.source === 'router' || card.source === 'observer') && card.relatedTicketId !== undefined && card.options.includes(UNBIND_OPTION)
+
 /** #888 D1: what the owner must fill in when choosing one option: words, files, or both, and what to write. */
 export interface DecisionInput { readonly kind: 'text' | 'file' | 'text+file'; readonly prompt: string }
 export const INPUT_KINDS: readonly string[] = ['text', 'file', 'text+file']
