@@ -34,7 +34,8 @@
  *   general tools (a fetched page, an issue body) is not a delivery and does
  *   not taint; nor can a `kind:'user'` prompt another plugin submits through
  *   the session controller be told apart from a person (only this plugin's
- *   nudge, rpcId `a2a-*`, is recognised).
+ *   nudge, rpcId `a2a-*`, and a prompt carrying `scheduled`,
+ *   {@link isScheduledPrompt}, are recognised).
  * - Daily cap: at most {@link SELF_UPDATE_DAILY_MAX} node writes per node
  *   per UTC day; beyond that the call is refused (not queued).
  * - Each write freezes a full mutable version through the store (quota,
@@ -69,6 +70,12 @@ export const NEUTRAL_SOURCES: ReadonlySet<string> = new Set([
   // #852 D-2: the host tells a session what the owner decided on its structured-consent proposal (a note, never the owner's words).
   'consent-notice',
 ])
+/** A `kind: 'user'` message a plugin put in on a timer or an event (it says so in `scheduled`): not a person's input. */
+export function isScheduledPrompt(source: unknown): boolean {
+  const s = source as { kind?: unknown; scheduled?: unknown } | null | undefined
+  return s?.kind === 'user' && s.scheduled !== undefined
+}
+
 /**
  * Messages that carry ANOTHER session's text into this one, and where the field naming that session
  * sits: a subagent's closing message, a peer agent's message, a referenced transcript. Their taint is
@@ -162,7 +169,7 @@ export function sessionSource(events: readonly unknown[], others: SessionLookups
     const source = e.data?.source
     const kind = source?.kind
     if (typeof kind !== 'string') return { local: false, via: 'unknown', evidence: false }
-    if (NEUTRAL_SOURCES.has(kind)) continue
+    if (NEUTRAL_SOURCES.has(kind) || isScheduledPrompt(source)) continue
     if (kind === 'a2a-relay' && source?.nodeReminder === true) continue
     // gh#198: an in-process delivery the HOST stamped with its local sender takes that session's taint
     // (a remote delivery never carries the field: the host builds every relay source itself).
