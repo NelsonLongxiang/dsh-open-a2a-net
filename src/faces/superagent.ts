@@ -127,6 +127,8 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'send a JSON object body with the documented fields and retry'
     case 'score':
       return 'send either an integer score from 1 to 5 or disposition "skip" (never both, skip requires a nonblank reason), with reason and feedback each at most 2000 characters, and retry'
+    case 'reason':
+      return 'pass a non-empty reason string within the documented length limit and retry'
     case 'card':
       return 'read the waiting decision cards via GET /__dsh_a2a/superagent/decisions and retry with a live card id'
     // #282 review round 3: codes the decision route passes through from the host, each with one clear next step.
@@ -635,7 +637,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
           const isSkip = f.disposition !== undefined
           if (isSkip) {
             if (f.disposition !== 'skip' || f.score !== undefined) { send(400, { ok: false, code: 'score' }); return }
-            if (typeof f.reason !== 'string' || f.reason.trim() === '' || f.reason.length > 2000) { send(400, { ok: false, code: 'score', error: 'skip disposition requires a nonblank reason at most 2000 characters' }); return }
+            if (typeof f.reason !== 'string' || f.reason.trim() === '' || f.reason.length > 2000) { send(400, { ok: false, code: 'reason', error: 'skip disposition requires a nonblank reason at most 2000 characters' }); return }
           } else if (!Number.isInteger(f.score) || (f.score as number) < 1 || (f.score as number) > 5
             || (f.reason !== undefined && (typeof f.reason !== 'string' || f.reason.length > 2000))) { send(400, { ok: false, code: 'score' }); return }
           const teamId = typeof f.teamId === 'string' ? f.teamId : ''

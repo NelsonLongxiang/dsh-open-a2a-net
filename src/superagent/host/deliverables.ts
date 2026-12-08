@@ -12,7 +12,7 @@ export interface DeliverableRow {
   windowScope?: 'delivery-lifecycle'
   memberWindow?: { start: string; end: string } | null
   metadata?: { team: 'canvas-address' | 'unknown'; seat: 'stable-seat' | 'unknown'; memberWindow: 'assignment' | 'unsupported'; lifecycleWindow?: 'root-assignment' | 'ticket-created-at' }
-  ownerScore?: number; disposition?: DeliverableDisposition; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string
+  ownerScore?: number; disposition?: DeliverableDisposition; ownerReason?: string; feedback?: string; rework: number; scoredAt?: string; scoredBy?: string; skippedAt?: string; skippedBy?: string
 }
 export interface ReadyDelivery {
   deliverableId: string; ticketIds: string[]; team: string | null; memberSession: string; seatId: string | null
@@ -58,7 +58,12 @@ function validRow(r: DeliverableRow): boolean {
     && (!scored || Number.isInteger(r.ownerScore) && r.ownerScore! >= 1 && r.ownerScore! <= 5)
     && (skipped ? text(r.ownerReason, 2000) : r.ownerReason === undefined || typeof r.ownerReason === 'string' && r.ownerReason.length <= 2000)
     && (r.feedback === undefined || typeof r.feedback === 'string' && r.feedback.length <= 2000)
-    && (scored || skipped ? time(r.scoredAt) && text(r.scoredBy, 500) : r.scoredAt === undefined && r.scoredBy === undefined)
+    && (scored ? time(r.scoredAt) && text(r.scoredBy, 500) : r.scoredAt === undefined && r.scoredBy === undefined)
+    && (skipped ? time(r.skippedAt) && text(r.skippedBy, 500) : r.skippedAt === undefined && r.skippedBy === undefined)
+}
+function clearSkipDisposition(row: DeliverableRow): Omit<DeliverableRow, 'disposition' | 'ownerReason' | 'feedback' | 'scoredAt' | 'scoredBy' | 'skippedAt' | 'skippedBy'> {
+  const { disposition: _d, ownerReason: _r, feedback: _f, scoredAt: _sa, scoredBy: _sb, skippedAt: _ka, skippedBy: _kb, ...rest } = row
+  return rest
 }
 function validReady(p: ReadyDelivery): boolean {
   return p !== null && typeof p === 'object' && validRow({ ...p, window: { start: p.start, end: p.at }, ...p.input, rework: 0 })
@@ -166,7 +171,8 @@ export class DeliverableBook {
       const events = [...new Set(group.flatMap(p => p.reworkEvents))]
       const start = old?.row.window.start ?? group.map(p => p.start).sort()[0]!
       const sameSeat = group.every(p => p.seatId === first.seatId)
-      const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: i.root,
+      const baseOld = old ? (old.row.disposition === 'skip' ? clearSkipDisposition(old.row) : old.row) : {}
+      const row: DeliverableRow = { ...baseOld, deliverableId: i.root,
         ticketIds: [...new Set([i.root, ...(old?.row.ticketIds ?? []), ...i.children, ...group.flatMap(p => p.ticketIds)])], team: first.team,
         memberSession: first.memberSession, seatId: sameSeat ? first.seatId : null,
         window: { start, end: i.at }, at: old?.row.at ?? i.at, ...i.input,
@@ -206,7 +212,8 @@ export class DeliverableBook {
     let kept: KeptRow
     if (old && (newEvents.length === 0 || old.row.deliverableId !== p.deliverableId && old.row.ticketIds.includes(p.deliverableId))) kept = old // duplicate ready is a no-op, including the window and score
     else {
-      const row: DeliverableRow = { ...(old?.row ?? {}), deliverableId: p.deliverableId,
+      const baseOld = old ? (old.row.disposition === 'skip' ? clearSkipDisposition(old.row) : old.row) : {}
+      const row: DeliverableRow = { ...baseOld, deliverableId: p.deliverableId,
         ticketIds: [...new Set([p.deliverableId, ...(old?.row.ticketIds ?? []), ...p.ticketIds])], team: p.team,
         memberSession: p.memberSession, seatId: p.seatId,
         window: { start: old?.row.window.start ?? p.start, end: p.at }, at: old?.row.at ?? p.at,
@@ -240,7 +247,7 @@ export class DeliverableBook {
     if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
     const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
     if (row.disposition === undefined && row.ownerScore === value && (row.ownerReason ?? '') === reason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
-    const { disposition: _dropDisposition, ...base } = row
+    const { disposition: _dropDisposition, skippedAt: _dropSkippedAt, skippedBy: _dropSkippedBy, ...base } = row
     const updated: DeliverableRow = { ...base, ownerScore: value as number, ownerReason: reason, feedback, scoredAt: this.now(), scoredBy: who }
     try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
     catch { return { ok: false, code: 'storage', error: 'score audit intent retained, but delivery ledger save failed; score unconfirmed' } }
@@ -260,8 +267,8 @@ export class DeliverableBook {
     if (!who) return { ok: false, code: 'owner-proof', error: 'a fresh request-bound owner proof and writable audit are required' }
     const old = this.data.entries.find(e => e.row.deliverableId === row.deliverableId)!
     if (row.disposition === 'skip' && row.ownerScore === undefined && row.ownerReason === cleanReason && (row.feedback ?? '') === feedback) return { ok: true, deliverable: row, duplicate: true }
-    const { ownerScore: _dropScore, ...base } = row
-    const updated: DeliverableRow = { ...base, disposition: 'skip', ownerReason: cleanReason, feedback, scoredAt: this.now(), scoredBy: who }
+    const { ownerScore: _dropScore, scoredAt: _dropScoredAt, scoredBy: _dropScoredBy, ...base } = row
+    const updated: DeliverableRow = { ...base, disposition: 'skip', ownerReason: cleanReason, feedback, skippedAt: this.now(), skippedBy: who }
     try { this.persist({ ...this.data, entries: this.data.entries.map(e => e === old ? { ...e, row: updated } : e) }) }
     catch { return { ok: false, code: 'storage', error: 'skip audit intent retained, but delivery ledger save failed; disposition unconfirmed' } }
     return { ok: true, deliverable: structuredClone(updated) }

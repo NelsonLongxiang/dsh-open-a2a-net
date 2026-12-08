@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { DeliverableBook } from '../../src/superagent/host/deliverables.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { issueOwnerDelegate, OWNER_DELEGATE_HEADER, OwnerDelegates } from '../../src/superagent/host/owner-delegate.ts'
-import { registerSuperagentFaces, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
+import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 const ID = '12345678abcdefabcdefabcdefabcdef', AT = '2026-11-25T00:00:00Z'
 let delegateStorePath = ''
 let delegateSeq = 0
@@ -74,9 +74,9 @@ describe('delivery ledger face registration', () => {
     // Unauthenticated & control-missing refuse
     expect(f.send('POST', body)).toMatchObject({ status: 401, data: { ok: false } })
     expect(f.send('POST', body, { cookie: 'owner-test=1', 'x-control-test': 'no' })).toMatchObject({ status: 403 })
-    // Validation errors: missing/blank reason, unknown disposition, or score+disposition together
-    expect(f.send('POST', { id: ID, disposition: 'skip' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score', error: expect.stringMatching(/nonblank reason/) } })
-    expect(f.send('POST', { id: ID, disposition: 'skip', reason: '   ' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score', error: expect.stringMatching(/nonblank reason/) } })
+    // Validation errors: missing/blank reason returns code:'reason' with concrete next step; unknown disposition or score+disposition returns code:'score'
+    expect(f.send('POST', { id: ID, disposition: 'skip' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'reason', next: superagentFaceRefusalNext('reason'), error: expect.stringMatching(/nonblank reason/) } })
+    expect(f.send('POST', { id: ID, disposition: 'skip', reason: '   ' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'reason', next: superagentFaceRefusalNext('reason'), error: expect.stringMatching(/nonblank reason/) } })
     expect(f.send('POST', { id: ID, disposition: 'other', reason: 'why' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score' } })
     expect(f.send('POST', { id: ID, score: 4, disposition: 'skip', reason: 'both' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 400, data: { ok: false, code: 'score' } })
     // Unscoped legacy delegate and non-score scoped delegate cannot skip
@@ -85,14 +85,19 @@ describe('delivery ledger face registration', () => {
     expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: legacy.token })).toMatchObject({ status: 403, data: { ok: false, code: 'owner-delegate-scope' } })
     expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: wrongScope.token })).toMatchObject({ status: 403, data: { ok: false, code: 'owner-delegate-scope' } })
     expect(f.skip).not.toHaveBeenCalled()
-    // Explicit deliverable.score delegate succeeds and marks disposition: skip with ownerScore unset
+    // Explicit deliverable.score delegate succeeds and marks disposition: skip with ownerScore/scoredAt/scoredBy unset
     const scorer = issueDelegate('grader', ['deliverable.score'])
-    expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: scorer.token })).toMatchObject({ status: 200, data: { ok: true, deliverable: { disposition: 'skip', ownerReason: '中间过程单，不参与计分', scoredBy: `delegate:${scorer.record.id}` } } })
+    expect(f.send('POST', body, { [OWNER_DELEGATE_HEADER]: scorer.token })).toMatchObject({ status: 200, data: { ok: true, deliverable: { disposition: 'skip', ownerReason: '中间过程单，不参与计分', skippedBy: `delegate:${scorer.record.id}` } } })
     expect(f.book.list()[0]!.ownerScore).toBeUndefined()
+    expect(f.book.list()[0]!.scoredAt).toBeUndefined()
+    expect(f.book.list()[0]!.scoredBy).toBeUndefined()
+    expect(f.book.list()[0]!.skippedAt).toBeTruthy()
     expect(f.book.list()[0]!.disposition).toBe('skip')
-    // Browser owner can subsequently score it 4, clearing disposition
+    // Browser owner can subsequently score it 4, clearing disposition/skippedAt/skippedBy
     expect(f.send('POST', { id: ID, score: 4, reason: '复核改为正式交付' }, { cookie: 'owner-test=1' })).toMatchObject({ status: 200, data: { ok: true, deliverable: { ownerScore: 4, scoredBy: 'browser-owner' } } })
     expect(f.book.list()[0]!.disposition).toBeUndefined()
+    expect(f.book.list()[0]!.skippedAt).toBeUndefined()
+    expect(f.book.list()[0]!.skippedBy).toBeUndefined()
     expect(f.book.list()[0]!.ownerScore).toBe(4)
   })
 })
