@@ -27,7 +27,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -359,6 +359,8 @@ export class SuperagentHost {
    */
   private readonly credentialRepeat = new Map<string, { card: string; at: number }>()
   private readonly credentialStop = new Set<string>()
+  /** A call that sends outward raises a card of its own whatever a window holds: only the same call again within 10 minutes shares one. In memory only. */
+  private readonly credentialOutCard = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -6061,7 +6063,17 @@ export class SuperagentHost {
     let dedupedCard: string | undefined
     let repeatCount: number | undefined
     let repeatLastAt: string | undefined
-    for (const kind of cardKinds) {
+    // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
+    // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
+    // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
+    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(tool, args)
+    const outKey = outbound ? `${session}|out|${credentialCallDigest(args)}` : undefined
+    if (outKey !== undefined) {
+      const prev = this.credentialOutCard.get(outKey)
+      if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
+      else dedupedCard = prev.card
+    }
+    for (const kind of outbound ? [] : cardKinds) {
       const kindPaths = paths?.[kind]
       if (kindPaths === undefined || kindPaths.length === 0) {
         pathlessKinds.push(kind)
@@ -6075,7 +6087,7 @@ export class SuperagentHost {
       }
       if (fresh) raiseKinds.push(kind)
     }
-    if (pathlessKinds.length > 0) {
+    if (!outbound && pathlessKinds.length > 0) {
       const pathlessKey = `${session}|${pathlessKinds.join(',')}`
       const last = this.credentialCardAt.get(pathlessKey)
       if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...pathlessKinds)
@@ -6083,7 +6095,7 @@ export class SuperagentHost {
     // #1296: a「知道了」on this very key merges the repeat into that card for a day. It wins over the gaps above — the
     // same access decided「知道了」should tally, not raise again — and a「停掉」drops the entry so nothing is suppressed.
     // Only a card the owner actually decided「知道了」merges repeats; a card still waiting leaves the 10-minute gaps alone.
-    const repeat = this.credentialRepeat.get(repeatKey)
+    const repeat = outbound ? undefined : this.credentialRepeat.get(repeatKey)
     const prior = repeat !== undefined ? this.decisions.get(repeat.card) : undefined
     const priorChoice = prior?.decided !== undefined && prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
     if (priorChoice === CREDENTIAL_STOP) {
@@ -6108,11 +6120,15 @@ export class SuperagentHost {
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用${overCap ? '过长未分析' : `触及${what}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
       if (out.ok) {
         card = out.id
+        if (outKey !== undefined) {
+          this.credentialOutCard.set(outKey, { at: nowMs, card })
+          for (const [k, entry] of this.credentialOutCard) if (nowMs - entry.at >= CREDENTIAL_CARD_GAP_MS) this.credentialOutCard.delete(k)
+        }
         if (this.credentialStop.has(repeatKey)) this.credentialStop.delete(repeatKey)
         this.credentialRepeat.set(repeatKey, { card, at: nowMs })
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
