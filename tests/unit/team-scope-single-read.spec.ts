@@ -62,9 +62,10 @@ describe('#282 S4-T0: teamScope legacy config reads stay confined to the single 
     expect(index).toContain('config.teamScope === true')
   })
 
-  it('src/tools/info.ts guidance points operators to unified teamScope: false, not deprecated teamScope: false', () => {
+  it('src/tools/info.ts guidance points operators to unified teamScope: false, not the removed per-half key', () => {
     const info = readFileSync(join(SRC, 'tools/info.ts'), 'utf8')
-    expect(info).not.toContain('teamScope: false')
+    expect(info).not.toContain('teamScopeInfo: false')
+    expect(info).not.toContain('teamScopeRouting: false')
     expect(info).toContain('teamScope: false')
   })
 })
