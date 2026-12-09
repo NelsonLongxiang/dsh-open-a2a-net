@@ -25,12 +25,12 @@ describe('parsing', () => {
 
   it('takes enabled and any of the thresholds, and fills in the rest', () => {
     expect(parseAssistantEvents({ enabled: true })).toEqual({ enabled: true, ...DEFAULT_EVENT_CONFIG })
-    expect(parseAssistantEvents({ enabled: true, idleMin: 20, pile: 5, cooldownMin: 30, on: ['CARD', 'IDLE'] })).toEqual({ enabled: true, ...DEFAULT_EVENT_CONFIG, idleMin: 20, pile: 5, cooldownMin: 30, on: ['IDLE', 'CARD'] })
+    expect(parseAssistantEvents({ enabled: true, idleMin: 20, pile: 5, cooldownMin: 30, maxPerHour: 6, on: ['CARD', 'IDLE'] })).toEqual({ enabled: true, ...DEFAULT_EVENT_CONFIG, idleMin: 20, pile: 5, cooldownMin: 30, maxPerHour: 6, on: ['IDLE', 'CARD'] })
     for (const code of ASSISTANT_EVENT_CODES) expect(parseAssistantEvents({ enabled: true, on: [code] })).toMatchObject({ on: [code] })
   })
 
   it('refuses what is not a rule, naming it', () => {
-    for (const bad of [7, 'x', [], [1], { enabled: 'yes' }, { enabled: 1 }, { enabled: true, idleMin: 0 }, { enabled: true, pile: 101 }, { enabled: true, cooldownMin: 1441 }, { enabled: true, nope: 1 }, { enabled: true, on: ['NOPE'] }, { enabled: true, on: 'IDLE' }, { enabled: true, armedAt: T }]) {
+    for (const bad of [7, 'x', [], [1], { enabled: 'yes' }, { enabled: 1 }, { enabled: true, idleMin: 0 }, { enabled: true, pile: 101 }, { enabled: true, cooldownMin: 1441 }, { enabled: true, maxPerHour: 0 }, { enabled: true, maxPerHour: 101 }, { enabled: true, nope: 1 }, { enabled: true, on: ['NOPE'] }, { enabled: true, on: 'IDLE' }, { enabled: true, armedAt: T }]) {
       expect(typeof parseAssistantEvents(bad), JSON.stringify(bad)).toBe('string')
       expect(parseSettings({ assistantEvents: bad }, DEFAULT_SETTINGS), JSON.stringify(bad)).toMatchObject({ ok: false, error: expect.stringContaining('assistantEvents') })
     }

@@ -282,6 +282,15 @@ export interface CardRelease {
 /** #902 S2: one card of the observer's own, as kept in the team's observer-cards.json. */
 interface ObserverCard { readonly name: string; readonly for: readonly string[] | 'team'; readonly scene: string; readonly from?: string; readonly at: string; readonly sha256: string; /** #908 review: the observer session that wrote it (absent on cards written before). */ readonly author?: string; /** #913 review: an edit is under way or did not finish; the card is not cast until a save completes it. */ readonly pending?: true }
 
+/** Every string in a value, to look for a token in what an observer sent (a few levels deep, a bounded number of them). */
+function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
+  if (out.length > 200 || depth > 4) return out
+  if (typeof value === 'string') out.push(value)
+  else if (Array.isArray(value)) for (const item of value) stringsOf(item, depth + 1, out)
+  else if (value !== null && typeof value === 'object') for (const item of Object.values(value)) stringsOf(item, depth + 1, out)
+  return out
+}
+
 export class SuperagentHost {
   readonly store: JsonRepositories
   readonly engine: Engine
@@ -691,8 +700,19 @@ export class SuperagentHost {
   }
 
   /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
-  assistantEventsTick(): void {
-    this.eventRunner ??= new AssistantEventRunner({
+  assistantEventsTick(): void { this.events().tick() }
+
+  /**
+   * #931 R3b: the observer did something with this text (a request, a note, a card, a decision, an a2a_user call): the events it
+   * was told whose token the text carries are settled. Never throws, and does nothing while the events are off.
+   */
+  assistantEventsSettle(session: string, text: string): void {
+    if (this.settingsValue.assistantEvents?.enabled !== true || !text.includes('[助理事件 ')) return
+    this.events().settle(session, text)
+  }
+
+  private events(): AssistantEventRunner {
+    return this.eventRunner ??= new AssistantEventRunner({
       rule: () => this.settingsValue.assistantEvents,
       observers: () => [...this.settings.observers],
       snapshot: () => this.assistantEventsSnapshot(),
@@ -705,10 +725,16 @@ export class SuperagentHost {
         },
         clear: () => { try { rmSync(this.assistantEventsPath(), { force: true }) } catch { /* nothing kept */ } },
       },
+      // An event the observer did not settle in an hour, or that nobody could be told for an hour: the owner gets one card.
+      escalate: ({ token, text, why }) => {
+        const out = this.decisions.propose({ source: 'tool', by: 'assistant-events', at: this.now(), question: `团队助理没有处理事件 ${token}：${text}${why === 'undelivered' ? '（一小时里没有观察者收到它）' : '（观察者一小时内没有处理）'}`,
+          reason: `${token} · 去看团队现状；知道了 就关掉这张卡。`, spec: { level: 'P2', options: ['知道了', '先忽略 24 小时'], recommended: '知道了' } })
+        if (!out.ok) this.d.logger.warn('superagent: assistant event %s could not be raised for the owner (%s)', token, out.code)
+        return out.ok
+      },
       now: () => this.now(),
       logger: this.d.logger,
     })
-    this.eventRunner.tick()
   }
 
   private assistantEventsPath(): string { return join(this.stateDir, 'assistant-events.json') }
@@ -899,6 +925,13 @@ export class SuperagentHost {
 
   /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
   assistantUser(actor: string, args: unknown): Record<string, unknown> {
+    const out = this.assistantUserCall(actor, args)
+    // #931 R3b: a call that quotes an event's token settles that event, whatever the call was.
+    if (out.ok === true) this.assistantEventsSettle(actor, stringsOf(args).join('\n'))
+    return out
+  }
+
+  private assistantUserCall(actor: string, args: unknown): Record<string, unknown> {
     return runAssistantUser({
       observerTeam: id => this.isObserver(id) ? this.assistantAuditTeam() : undefined,
       scope: () => this.settingsValue.assistantScope,
@@ -2621,7 +2654,7 @@ export class SuperagentHost {
   requestForObserver(session: string, text: string): Record<string, unknown> {
     if (!this.isObserver(session)) return { ok: false, code: 'not-observer', error: 'a2a_ticket_request serves only the sessions on this team created under the observer preset' }
     const filed = this.fileProposal(observerActor(session), text, { observer: session })
-    if (filed.ok === true) { const at = Date.parse(this.now()); this.healthReminders.observerActed(session, text, at); this.questionGate.acted(session, text, at) }
+    if (filed.ok === true) { const at = Date.parse(this.now()); this.healthReminders.observerActed(session, text, at); this.questionGate.acted(session, text, at); this.assistantEventsSettle(session, text) }
     return filed
   }
 
@@ -2700,7 +2733,7 @@ export class SuperagentHost {
       ...(relatedTicketId !== undefined ? { relatedTicketId } : {}),
     })
     // R7a: an observer's card that names a health problem it was told about counts as acting on it.
-    if (out.ok && source === 'observer') { const atMs = Date.parse(at); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, atMs); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, atMs) }
+    if (out.ok && source === 'observer') { const atMs = Date.parse(at); this.healthReminders.observerActed(by, `${question}\n${reason ?? ''}`, atMs); this.questionGate.acted(by, `${question}\n${reason ?? ''}`, atMs); this.assistantEventsSettle(by, `${question}\n${reason ?? ''}`) }
     // #1125: when a new card supersedes an earlier card, push a stop-hand note to every open ticket referencing the old card.
     if (out.ok && out.superseded !== undefined) {
       const oldCard = this.decisions.get(out.superseded)
@@ -3107,6 +3140,7 @@ export class SuperagentHost {
     const at = Date.parse(this.now())
     this.questionGate.notedOn(ticketId, at)
     this.questionGate.acted(session, body, at)
+    this.assistantEventsSettle(session, body)
     this.pass()
     return { ok: true, ticketId }
   }
