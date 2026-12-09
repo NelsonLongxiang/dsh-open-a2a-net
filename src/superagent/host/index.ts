@@ -905,6 +905,12 @@ export class SuperagentHost {
   /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
   assistantUserOffered(session: string): boolean { return this.isObserver(session) && scopeActive(this.settingsValue.assistantScope) }
 
+  /** A decision for `a2a_user`: the observer's decide door. A team message grant is another design's to decide, so it is refused here. */
+  private assistantDecide(who: string, a: { card_id: string; generation: string; option: string; reason: string }): Record<string, unknown> {
+    if (this.isPeerChannelCard(a.card_id)) return { ok: false, code: 'not-granted', error: 'a team message grant is decided with a2a_decision_decide' }
+    return this.observerOrApproverDecide(who, a.card_id, a.generation, a.option, a.reason)
+  }
+
   /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
   assistantUser(actor: string, args: unknown): Record<string, unknown> {
     const out = this.assistantUserCall(actor, args)
@@ -932,6 +938,15 @@ export class SuperagentHost {
         ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
       membersView: () => { const view = this.membersView(); return { teamId: view.teamId, canvas: view.canvas, router: view.router, members: view.members.filter(row => !this.isAssistant(row.sessionId)).map(row => ({ sessionId: row.sessionId, name: row.name, ...(row.seatId !== undefined ? { seatId: row.seatId } : {}), role: row.role, loaded: row.loaded, ...(row.remote === true ? { remote: true } : {}), ...(row.repo !== undefined ? { repo: row.repo } : {}) })) } },
       requestStatus: triggerId => this.requestStatus(triggerId),
+      // The writes are the observer's own tools' doors: the same gates, the same audit, in the assistant's own name.
+      decide: (who, a) => this.assistantDecide(who, a),
+      answerWithOption: (who, a) => {
+        const target = this.decisions.get(a.card_id)?.observerBinding?.target
+        if (target?.kind !== 'ticket-answer' || target.ticketId !== a.ticket_id) return { ok: false, code: 'not-this-ticket', error: 'that card is not the open question of this ticket' }
+        return this.assistantDecide(who, { card_id: a.card_id, generation: a.generation, option: a.option, reason: a.reason })
+      },
+      note: (who, ticketId, text) => this.observerNote(who, ticketId, text),
+      request: (who, text) => this.requestForMember(who, text),
     }, actor, args)
   }
 

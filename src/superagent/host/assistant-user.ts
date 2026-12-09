@@ -64,6 +64,14 @@ export interface AssistantUserDeps {
   readonly membersView: () => Record<string, unknown>
   /** Where one request of this team stands (`requestStatus`). */
   readonly requestStatus: (triggerId: string) => Record<string, unknown>
+  /** Decide one card, through the same gate the observer's own decide tool goes through; false options and stale generations are refused there. */
+  readonly decide: (actor: string, args: { readonly card_id: string; readonly generation: string; readonly option: string; readonly reason: string }) => Record<string, unknown>
+  /** Answer a ticket's open question with one of its options, through that gate, for the card that belongs to this ticket. */
+  readonly answerWithOption: (actor: string, args: { readonly ticket_id: string; readonly card_id: string; readonly generation: string; readonly option: string; readonly reason: string }) => Record<string, unknown>
+  /** Leave a note on an open ticket of this team, in the assistant's own name. */
+  readonly note: (actor: string, ticketId: string, text: string) => Record<string, unknown>
+  /** File a request, in the assistant's own name. */
+  readonly request: (actor: string, text: string) => Record<string, unknown>
 }
 
 /** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
@@ -153,6 +161,29 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
     return { ...bounded, count: all.length, truncated: (bounded.truncated as string[]).length > 0 }
   }],
   ['sessions', deps => ({ ok: true, command: 'sessions', ...deps.membersView() })],
+  ['decide', (deps, actor, args) => {
+    const text = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() !== '' ? (args[key] as string) : undefined
+    const card_id = text('card_id'), generation = text('generation'), option = text('option'), reason = text('reason')
+    if (card_id === undefined || generation === undefined || option === undefined || reason === undefined) return bad('decide', 'card_id, generation, option and reason are all needed: read the cards with a2a_ticket_read kind=cards for the generation')
+    return { command: 'decide', ...deps.decide(actor, { card_id, generation, option, reason }) }
+  }],
+  ['answer', (deps, actor, args) => {
+    const ticket_id = typeof args.ticket_id === 'string' && args.ticket_id.trim() !== '' ? args.ticket_id.trim() : undefined
+    const text = typeof args.text === 'string' ? args.text : undefined
+    if (ticket_id === undefined) return bad('answer', 'ticket_id: the open ticket of this team')
+    if (args.option === undefined && args.card_id === undefined && args.generation === undefined) {
+      if (text === undefined || text.trim() === '') return bad('answer', 'text: the note for the ticket')
+      return { command: 'answer', ...deps.note(actor, ticket_id, text) }
+    }
+    // An option is a decision on the ticket's card: it goes through the decision gate, with the card named and its generation,
+    // and it needs the owner's leave to decide, which is its own line in the scope: `answer` alone is not that.
+    if (userCommandStatus(deps.scope(), 'decide') !== 'allowed') return refuse('not-in-scope', 'answer', 'answering with an option is a decision: the owner has not allowed decide for the assistant')
+    const given = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() !== '' ? (args[key] as string) : undefined
+    const card_id = given('card_id'), generation = given('generation'), option = given('option')
+    if (card_id === undefined || generation === undefined || option === undefined || text === undefined || text.trim() === '') return bad('answer', 'to answer with an option, give card_id, generation, option and text (the reason)')
+    return { command: 'answer', ...deps.answerWithOption(actor, { ticket_id, card_id, generation, option, reason: text }) }
+  }],
+  ['request', (deps, actor, args) => typeof args.text === 'string' && args.text.trim() !== '' ? { command: 'request', ...deps.request(actor, args.text) } : bad('request', 'text: what needs doing and why')],
   ['request status', (deps, _actor, args) => typeof args.trigger_id === 'string' ? { command: 'request status', ...deps.requestStatus(args.trigger_id) } : bad('request status', 'trigger_id: the id a request returned (wb-…)')],
 ])
 
