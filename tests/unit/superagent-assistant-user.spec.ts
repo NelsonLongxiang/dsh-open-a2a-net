@@ -55,6 +55,7 @@ function fixture(scope: AssistantScopeRule | null = on(['context']), over: Parti
   const audits: AssistantUserAudit[] = []
   const contexts: unknown[] = []
   const states: unknown[] = [], statuses: string[] = []
+  const writes: Array<[string, string, unknown]> = []
   const cards: Record<string, unknown>[] = []
   const deps: AssistantUserDeps = {
     observerTeam: id => id === 'obs' ? 'team-a' : undefined,
@@ -66,9 +67,13 @@ function fixture(scope: AssistantScopeRule | null = on(['context']), over: Parti
     decisionView: () => { order.push('run'); return cards },
     membersView: () => { order.push('run'); return { teamId: 'team-a', members: [] } },
     requestStatus: trigger => { order.push('run'); statuses.push(trigger); return { ok: true, triggerId: trigger, status: 'pending', tickets: [] } },
+    decide: (actor, a) => { order.push('run'); writes.push(['decide', actor, a]); return { ok: true, state: 'applied' } },
+    answerWithOption: (actor, a) => { order.push('run'); writes.push(['answerWithOption', actor, a]); return { ok: true, state: 'applied' } },
+    note: (actor, ticketId, text) => { order.push('run'); writes.push(['note', actor, { ticketId, text }]); return { ok: true } },
+    request: (actor, text) => { order.push('run'); writes.push(['request', actor, { text }]); return { ok: true, trigger_id: 'wb-x' } },
     ...over,
   }
-  return { deps, order, audits, contexts, states, statuses, cards, call: (raw: unknown, actor = 'obs') => runAssistantUser(deps, actor, raw) }
+  return { deps, order, audits, contexts, states, statuses, writes, cards, call: (raw: unknown, actor = 'obs') => runAssistantUser(deps, actor, raw) }
 }
 
 describe('a call', () => {
@@ -97,8 +102,8 @@ describe('a call', () => {
   })
 
   it('a command the scope allows but a2a_user does not have yet is not available', () => {
-    const f = fixture(on(['session read', 'decide', 'api']))
-    for (const command of ['session read', 'decide', 'api']) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-available' })
+    const f = fixture(on(['session read', 'session prompt', 'api']))
+    for (const command of ['session read', 'session prompt', 'api']) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-available' })
     expect(f.order).toEqual([])
   })
 
@@ -162,7 +167,8 @@ describe('help', () => {
     const by = new Map(out.commands.map(row => [row.command, row]))
     expect(by.get('context')).toMatchObject({ status: 'allowed', available: true, cliCommand: 'not-in-cli' })
     expect(by.get('teams')).toMatchObject({ status: 'allowed', available: true })
-    expect(by.get('decide')).toMatchObject({ status: 'not-in-scope', available: false })
+    expect(by.get('decide')).toMatchObject({ status: 'not-in-scope', available: true })
+    expect(by.get('session prompt')).toMatchObject({ status: 'not-in-scope', available: false })
     expect(by.get('state')).toMatchObject({ status: 'not-in-scope' })
     expect(by.get('issue')).toMatchObject({ status: 'hard-forbidden', available: false })
     expect(by.get('help')).toMatchObject({ status: 'allowed', available: true })
@@ -311,6 +317,73 @@ describe('the read commands', () => {
     const f = fixture(on(['sessions', 'decisions']), { membersView: () => ({ members: [{ name: 'a', token: 'x', note: 'Bearer abcdefghijkl' }] }), decisionView: () => [{ id: 'c1', reason: 'see dshod_AbC123' }] })
     expect(f.call({ command: 'sessions' })).toEqual({ ok: true, command: 'sessions', members: [{ name: 'a', note: '<redacted>' }] })
     expect(f.call({ command: 'decisions' })).toMatchObject({ decisions: [{ id: 'c1', reason: 'see <redacted>' }] })
+  })
+})
+
+describe('the write commands', () => {
+  const id = { card_id: 'card-1', generation: 'g-1', option: 'o1', reason: 'because' }
+
+  it('decide hands the card, its generation, the option and the reason to the decision gate, after its audit, and names the card', () => {
+    const f = fixture(on(['decide']))
+    expect(f.call({ command: 'decide', args: id })).toEqual({ ok: true, command: 'decide', state: 'applied' })
+    expect(f.order).toEqual(['audit', 'run'])
+    expect(f.writes).toEqual([['decide', 'obs', id]])
+    expect(f.audits[0]).toMatchObject({ action: 'a2a_user.decide', target: 'card-1' })
+    expect(JSON.stringify(f.audits)).not.toContain('because')
+  })
+
+  it('decide needs all four, as text', () => {
+    const f = fixture(on(['decide']))
+    for (const gone of ['card_id', 'generation', 'option', 'reason']) {
+      expect(f.call({ command: 'decide', args: { ...id, [gone]: undefined } }), gone).toMatchObject({ ok: false, code: 'args' })
+      expect(f.call({ command: 'decide', args: { ...id, [gone]: '  ' } }), gone).toMatchObject({ ok: false, code: 'args' })
+      expect(f.call({ command: 'decide', args: { ...id, [gone]: 7 } }), gone).toMatchObject({ ok: false, code: 'args' })
+    }
+    expect(f.writes).toEqual([])
+  })
+
+  it('answer with text only is a note on the ticket', () => {
+    const f = fixture(on(['answer']))
+    expect(f.call({ command: 'answer', args: { ticket_id: 't-1', text: 'a note' } })).toEqual({ ok: true, command: 'answer' })
+    expect(f.audits[0]).toMatchObject({ action: 'a2a_user.answer', target: 't-1' })
+    expect(f.call({ command: 'answer', args: { ticket_id: ' t-2 ', text: 'again' } })).toEqual({ ok: true, command: 'answer' })
+    expect(f.writes).toEqual([['note', 'obs', { ticketId: 't-1', text: 'a note' }], ['note', 'obs', { ticketId: 't-2', text: 'again' }]])
+    for (const args of [{}, { ticket_id: 't-1' }, { ticket_id: 't-1', text: ' ' }, { ticket_id: 7, text: 'x' }, { ticket_id: '', text: 'x' }]) expect(f.call({ command: 'answer', args }), JSON.stringify(args)).toMatchObject({ ok: false, code: 'args' })
+    expect(f.writes).toHaveLength(2)
+  })
+
+  it('answer with an option is a decision: it needs the card, its generation, the option and the text as the reason, and never becomes a note', () => {
+    const f = fixture(on(['answer']))
+    const full = { ticket_id: 't-1', card_id: 'card-1', generation: 'g-1', option: 'o1', text: 'because' }
+    expect(f.call({ command: 'answer', args: full })).toEqual({ ok: true, command: 'answer', state: 'applied' })
+    expect(f.writes).toEqual([['answerWithOption', 'obs', { ticket_id: 't-1', card_id: 'card-1', generation: 'g-1', option: 'o1', reason: 'because' }]])
+    for (const gone of ['card_id', 'generation', 'option', 'text']) {
+      expect(f.call({ command: 'answer', args: { ...full, [gone]: undefined } }), gone).toMatchObject({ ok: false, code: 'args' })
+    }
+    expect(f.call({ command: 'answer', args: { ticket_id: 't-1', option: 'o1', text: 'x' } })).toMatchObject({ ok: false, code: 'args' })
+    expect(f.call({ command: 'answer', args: { ticket_id: 't-1', generation: 'g', text: 'x' } })).toMatchObject({ ok: false, code: 'args' })
+    expect(f.writes.map(row => row[0])).toEqual(['answerWithOption'])
+  })
+
+  it('request files the text in the assistant\'s name', () => {
+    const f = fixture(on(['request']))
+    expect(f.call({ command: 'request', args: { text: 'fix the thing' } })).toEqual({ ok: true, command: 'request', trigger_id: 'wb-x' })
+    expect(f.writes).toEqual([['request', 'obs', { text: 'fix the thing' }]])
+    for (const args of [{}, { text: '' }, { text: '  ' }, { text: 7 }]) expect(f.call({ command: 'request', args }), JSON.stringify(args)).toMatchObject({ ok: false, code: 'args' })
+    expect(f.writes).toHaveLength(1)
+  })
+
+  it('none of them runs unless the scope lists it, or without its audit', () => {
+    const f = fixture(on(['context']))
+    for (const command of ['decide', 'answer', 'request']) expect(f.call({ command, args: { ...id, text: 'x', ticket_id: 't' } }), command).toMatchObject({ ok: false, code: 'not-in-scope' })
+    const refused = fixture(on(['decide', 'answer', 'request']), { audit: () => false })
+    for (const command of ['decide', 'answer', 'request']) expect(refused.call({ command, args: { ...id, text: 'x', ticket_id: 't' } }), command).toMatchObject({ ok: false, code: 'audit-unavailable' })
+    expect(f.writes).toEqual([]); expect(refused.writes).toEqual([])
+  })
+
+  it('what they return is swept like everything else', () => {
+    const f = fixture(on(['decide']), { decide: () => ({ ok: true, token: 'x', text: 'Bearer abcdefghijkl' }) })
+    expect(f.call({ command: 'decide', args: id })).toEqual({ ok: true, command: 'decide', text: '<redacted>' })
   })
 })
 
