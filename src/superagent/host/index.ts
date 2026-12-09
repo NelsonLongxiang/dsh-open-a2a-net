@@ -4071,8 +4071,9 @@ export class SuperagentHost {
     if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
     if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return
     if (target.kind === 'ticket-answer') {
-      const words = (index: number): string => (card.options[index] ?? '').slice(0, 200)
-      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的「${words(decision.option)}」更正为「${words(corrected)}」。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
+      // An option is cut at 200 characters and says so; its place in the card's list tells two long ones apart.
+      const words = (index: number): string => { const text = card.options[index] ?? ''; return `选项 ${String(index + 1)}「${text.length > 200 ? `${text.slice(0, 200)}…` : text}」` }
+      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的${words(decision.option)}更正为${words(corrected)}。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
       const noteId = `${decision.id}:correction`
       const noted = this.store.atomic(() => {
         const ticket = this.store.tickets.get(target.ticketId)
@@ -4092,7 +4093,10 @@ export class SuperagentHost {
       return
     }
     const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts'
-    this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`)
+    // A session that is not loaded answers false: the correction is stored, and only the wake is missing.
+    if (this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`) === false) {
+      this.d.logger.warn('superagent: correction of %s is stored, waking %s is unconfirmed', decision.id, target.session)
+    }
   }
 
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
