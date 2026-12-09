@@ -58,14 +58,14 @@ export function keepControlRefusal(request: Pick<IncomingMessage, 'headers'> & P
 // credentialAckMinutes (#823 review): how soon a credential-access card closes itself is the owner's call too; a session
 // that touches credentials must not be able to shorten the card that watches it.
 // autoApprove (#888 D5): letting the host take recommendations is the owner's call; a session must not turn it on or widen it.
-const RULE_FIELDS = ['rules', 'dispatch', 'profiles', 'prepare', 'prompts', 'extraTools', 'approvers', 'blockedTools', 'mcp', 'assistantMcpServers', 'observerCast', 'observerCardDraft', 'castOff', 'observerTriggerRouter', 'idleSweep', 'decisionPush', 'credentialAckMinutes', 'autoApprove', 'observerDecides', 'assistantScope'] as const
+const RULE_FIELDS = ['rules', 'dispatch', 'profiles', 'prepare', 'prompts', 'extraTools', 'approvers', 'blockedTools', 'mcp', 'assistantMcpServers', 'observerCast', 'observerCardDraft', 'castOff', 'observerTriggerRouter', 'idleSweep', 'decisionPush', 'credentialAckMinutes', 'autoApprove', 'observerDecides', 'assistantScope', 'assistantEvents'] as const
 
 /**
  * Settings only the owner's own browser may write: what lets a session decide in the owner's place or act through the owner's
  * routes. A shell on this machine, and an owner delegate, are not enough.
  */
 export function needsBrowserOwnerAlone(settings: unknown): boolean {
-  return settings !== null && typeof settings === 'object' && (Object.hasOwn(settings, 'observerDecides') || Object.hasOwn(settings, 'assistantScope'))
+  return settings !== null && typeof settings === 'object' && (Object.hasOwn(settings, 'observerDecides') || Object.hasOwn(settings, 'assistantScope') || Object.hasOwn(settings, 'assistantEvents'))
 }
 
 /** Whether a settings write changes a rule, a role, the dispatch rules, or the command that runs on this host (reliability R4). */
