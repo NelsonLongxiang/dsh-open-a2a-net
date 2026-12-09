@@ -153,8 +153,10 @@ export function isAllowedAssistantMcpTool(name: string, allowedMcpServers: reado
 
 /** The tools only a team's sessions have: a session with no role is not offered them. */
 const PEER_CHANNEL_TOOL = 'a2a_team_message'
+/** #931 R2b: the observer's way to the owner's commands, offered only while the owner's assistant scope is on. */
+export const ASSISTANT_USER_TOOL = 'a2a_user'
 
-export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !SELF_REFLECT_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', PEER_CHANNEL_TOOL, 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS]
+export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !SELF_REFLECT_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', PEER_CHANNEL_TOOL, 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS, ASSISTANT_USER_TOOL]
 
 /**
  * Design tool-requests T6 (owner 2026-11-11: granting tools one by one was too much to operate). A member or an observer may
@@ -285,6 +287,8 @@ export interface RoleToolsDeps {
   /** A local session's role in the team (or the team this host serves). */
   readonly roleOf: (sessionId: string) => Role | undefined
   readonly peerMessageOf?: (sessionId: string) => boolean
+  /** #931 R2b: whether the owner's assistant scope is on for this observer, so that `a2a_user` is offered. */
+  readonly assistantUserOf?: (sessionId: string) => boolean
   /** Tools the owner granted this session's team for its role (design tool-requests T1). */
   readonly grantedOf?: (sessionId: string) => readonly string[]
   /** The tools the owner blocked for this team's members and observers (T6). */
@@ -357,6 +361,9 @@ export class RoleTools {
     if (name === PEER_CHANNEL_TOOL) {
       return (held?.role === 'member' || held?.role === 'observer') && held.session === String(agent?.id) && this.d.peerMessageOf?.(held.session) === true ? undefined : '[superagent] not-granted'
     }
+    if (name === ASSISTANT_USER_TOOL) {
+      return held?.role === 'observer' && held.session === String(agent?.id) && this.d.assistantUserOf?.(held.session) === true ? undefined : '[superagent] not-granted'
+    }
     // #909 S4w: a call through the root `a2a` is judged as the legacy tool it resolves to, by this very guard (stop-hand,
     // card notice, role list, owner blocks, schedule targets), so the two doors cannot differ. A help call grants nothing.
     if (name === ROOT_TOOL && this.d.progressive?.rootRegistered() === true) {
@@ -393,10 +400,11 @@ export class RoleTools {
     const granted = role === undefined ? [] : (this.d.grantedOf?.(id) ?? []).filter(name => grantableTool(role, name))
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []
     const peerMessage = (role === 'member' || role === 'observer') && this.d.peerMessageOf?.(id) === true
+    const userTool = role === 'observer' && this.d.assistantUserOf?.(id) === true
     const assistantMcp = role === 'assistant' ? (this.d.assistantMcpServersOf?.(id) ?? []) : []
     // #909 S4w: whether the root `a2a` is shown to this session (never while the switch is off, so nothing changes then).
     const root = this.d.progressive?.rootRegistered() === true && this.d.progressive.rootVisible({ role, session: id, granted, blocked, allowedMcpServers: assistantMcp })
-    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${assistantMcp.join(',')}|${root}`
+    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${userTool}|${assistantMcp.join(',')}|${root}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
@@ -427,7 +435,7 @@ export class RoleTools {
     }
     if (role === 'member' || role === 'observer') {
       // T6: a member or an observer sees everything its scope has but the boundary and the owner's blocks.
-      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))
+      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : name === ASSISTANT_USER_TOOL ? !userTool : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))
       if (!root && has(ROOT_TOOL)) deny.push(ROOT_TOOL)
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return

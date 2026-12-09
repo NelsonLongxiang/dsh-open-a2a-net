@@ -153,6 +153,16 @@ The owner turns it on in the team rules, from the browser: `observerDecides` wit
 
 Other decisions stay with the owner or the outbound approvers. The checks, the receipts and the attempt audit are described in the repository's `docs/guides/superagent-observer-approvals.md`; a peer channel's grant is in [superagent communication](superagent-communication.md).
 
+### Using the owner's commands (`a2a_user`, observer, off by default)
+
+The owner turns it on in the team settings, from the browser: `assistantScope` with `enabled` and the commands it `allow`s. Until then the tool is not offered to you at all. Once it is, `a2a_user { command, args }` runs one of the commands the scope allows, for your own team.
+
+- **Start with `help`.** It lists every command, whether the owner has allowed it (`allowed`, `not-in-scope`, `scope-disabled`) or it is never open to an assistant (`hard-forbidden`), and whether `a2a_user` can run it yet (`available`). The commands built in so far are `help` and `context`; the others answer `not-available` until they are.
+- **`context`** is `a2a_ticket_read` kind `context`: `{ session_id, view, turns }`, the same team, redaction and audit rules.
+- **Every call is audited first.** The owner's delegate audit gets a row naming you, the command and the one session, ticket or card it is about, plus a digest of the arguments, never the arguments. A call whose row cannot be written does not run (`audit-unavailable`).
+- **Nothing credential-shaped comes back.** Fields named like a token, a cookie or a secret are dropped, and values shaped like one are replaced.
+- **Never open to you, whatever the scope says:** the owner's delegates and nodes, the builders, a ticket's priority or stop, a seat's stop, scoring, and any command `a2a user` gains that the owner's manifest has not listed.
+
 ### Casting cards (observer, off by default)
 
 The observer can put a card from the host's prompt-template library into another session of its own team. The owner turns it on in the team rules: `observerCast` for casting, `observerCardDraft` for custom cards, `observerTriggerRouter` to let it trigger the router. A card is guidance, never a grant: it goes in as a visible message naming the caster, its reason and its basis, and carries no instruction.
