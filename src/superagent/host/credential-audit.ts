@@ -858,7 +858,7 @@ function inlineExecutorCall(verb: string, rest: readonly string[]): { code: stri
 }
 
 /** Split a command at ; newline && || | & that are outside quotes, so a quoted script stays one piece. */
-function segments(command: string): string[] {
+export function segments(command: string): string[] {
   const out: string[] = []
   let current = '', quote = ''
   for (let i = 0; i < command.length; i++) {
@@ -869,6 +869,9 @@ function segments(command: string): string[] {
       if (ch === quote) quote = ''
       continue
     }
+    // A backslash outside quotes takes the character after it as it is: `\"` opens no string, and `\;`, `\|`, `\&` and a
+    // backslash at the end of a line end no statement.
+    if (ch === '\\' && i + 1 < command.length) { current += ch + command[++i]!; continue }
     if (ch === '"' || ch === "'") { quote = ch; current += ch; continue }
     const next = command[i + 1] ?? '', prev = command[i - 1] ?? ''
     const split = ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || (ch === '&' && (next === '&' || (!/[0-9>&]/.test(prev) && !/[>&0-9]/.test(next))))
