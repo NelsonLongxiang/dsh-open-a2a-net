@@ -807,7 +807,7 @@ export class SuperagentHost {
           openTickets: this.store.tickets.where(ticket => ticket.ended === undefined).length, waitingCards: this.decisionCards().length }
       },
       // Only the open work, compact: no mandate, inputs or channel addresses, and none of the host's own settings.
-      stateView: query => this.state({ only: query.only, openOnly: true, summary: true, ...(query.summaryMax !== undefined ? { summaryMax: query.summaryMax } : {}) }),
+      stateView: query => this.state({ only: query.only, openOnly: true, summary: true, ...(query.summaryMax !== undefined ? { summaryMax: query.summaryMax } : {}) }, { readOnlyHealth: true }),
       decisionView: () => this.decisionCards().map(card => ({ id: card.id, source: card.source, level: card.level, question: card.question, ...(card.reason !== undefined ? { reason: clip(card.reason, 600) } : {}),
         options: card.options, recommended: card.recommended, at: card.at, ...(card.title !== undefined ? { title: card.title } : {}),
         ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
@@ -6755,7 +6755,7 @@ export class SuperagentHost {
    */
   // #722: default to the host's clock, the one routerFailure.at and the engine's updatedAt are stamped with (as #721 did for the
   // decision book); the real clock here misreported a ticket quiet for days whenever the host's clock was injected.
-  health(now = Date.parse(this.now())): Array<{ code: string; session?: string; name?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> {
+  health(now = Date.parse(this.now()), readOnly = false): Array<{ code: string; session?: string; name?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> {
     const out: Array<{ code: string; session?: string; ticketId?: string; task?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> = []
     const loaded = this.d.sessionLoaded
     if (loaded === undefined || !this.teamBound()) return out
@@ -6780,8 +6780,8 @@ export class SuperagentHost {
     // An old request the network ledger has already archived (an answer, a refusal, an abandon) or dead-lettered is history, not
     // news: it raises no `receipt-unsettled` problem. Once seen closed, the host remembers that on the request record so
     // TaskLedger's archive cap (64) and restarts do not bring the alert back; returning to owed or an unreadable ledger reports again.
-    for (const p of this.outbound.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.outbound.setLedgerClosed(p.card, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
-    for (const p of this.reviews.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, closed => this.reviews.setLedgerClosed(p.thread, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.outbound.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, readOnly ? () => undefined : closed => this.outbound.setLedgerClosed(p.card, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `对外请求 task ${p.task}：${unsettledText(p.last)}` })
+    for (const p of this.reviews.unsettledProblems()) if (!this.settledInLedger(p.task, p.ledgerClosed, readOnly ? () => undefined : closed => this.reviews.setLedgerClosed(p.thread, closed))) out.push({ code: 'receipt-unsettled', ticketId: p.ticketId, task: p.task, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `评审 task ${p.task}：${unsettledText(p.last)}` })
     for (const p of this.outbound.noteProblems()) out.push({ code: p.kind === 'pending' ? 'outbound-note-pending' : 'outbound-note-ticket-ended', ticketId: p.ticketId, title: this.store.tickets.get(p.ticketId)?.title ?? p.ticketId, detail: `task ${p.task}` })
     // #1019: pending workbench replies to member/observer proposers stay visible until delivered to the requesting session.
     const undeliveredReplies = new Map<string, { count: number; oldestMs: number; ticketId?: string; thread: string }>()
@@ -6934,7 +6934,7 @@ export class SuperagentHost {
    * asked for (#1088): the thread and ticket histories dominate its size and only ever grow, so a section nobody named is
    * not built. No `query`: every section, as before.
    */
-  state(query: StateQuery = {}): Record<string, unknown> {
+  state(query: StateQuery = {}, options: { readonly readOnlyHealth?: boolean } = {}): Record<string, unknown> {
     const wanted = query.only === undefined ? undefined : new Set(query.only)
     const openOnly = query.openOnly === true
     const summaryMax = query.summaryMax
@@ -6948,7 +6948,7 @@ export class SuperagentHost {
     }
     let loaded: StoredMessage[] | undefined
     const messages = (): StoredMessage[] => { loaded ??= this.store.messages.list(); return loaded }
-    put('health', () => this.health())
+    put('health', () => this.health(undefined, options.readOnlyHealth === true))
       // Design Y1d/Y1e: what the installed ygl-trees can do, and this team's project and kb scope.
     put('ygl', () => ({ ...this.yglCaps(), ...(this.yglProject() !== undefined ? { project: this.yglProject() } : {}), ...(this.yglScope() !== undefined ? { scope: this.yglScope() } : {}) }))
     put('settings', () => this.settings)

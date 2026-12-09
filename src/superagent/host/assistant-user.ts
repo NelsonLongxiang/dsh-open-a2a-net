@@ -68,11 +68,63 @@ export interface AssistantUserDeps {
 
 /** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
 export const ASSISTANT_STATE_SECTIONS = ['health', 'threads', 'tickets'] as const
-/** How many waiting cards one `decisions` call returns; `count` says how many there were. */
+/** How many waiting cards one `decisions` call returns at most; `count` says how many there were. */
 export const ASSISTANT_DECISIONS_MAX = 50
-const SUMMARY_MAX = { min: 20, max: 20_000 } as const
+/** How many rows of one `state` section one call returns at most, newest first; `counts` says how many there were. */
+export const ASSISTANT_STATE_ROWS = 50
+/** The size an answer of `state` or `decisions` stays within, whatever the team holds: rows are dropped, never the answer. */
+export const ASSISTANT_ANSWER_BYTES = 120_000
+/** The longest text of one field in those answers; longer is cut and marked. A report summary is cut at `summaryMax` instead. */
+export const ASSISTANT_TEXT_MAX = 500
+/** `summaryMax`: what a report summary is cut to unless the call says otherwise, and the most it may ask for. */
+export const ASSISTANT_SUMMARY = { min: 20, default: 500, max: 2000 } as const
 
 const bad = (command: string, error: string): Record<string, unknown> => ({ ok: false, code: 'args', command, error })
+
+const cutText = (text: string, max: number): string => text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+/** Every string in a value cut to `max`, so one long field cannot make an answer long. */
+function clipped(value: unknown, max: number, depth = 0): unknown {
+  if (typeof value === 'string') return cutText(value, max)
+  if (depth > 8) return null
+  if (Array.isArray(value)) return value.slice(0, depth === 0 ? ASSISTANT_STATE_ROWS : 40).map(item => clipped(item, max, depth + 1))
+  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipped(item, max, depth + 1)]))
+  return value
+}
+const stamp = (row: unknown): string => {
+  const r = row !== null && typeof row === 'object' ? row as Record<string, unknown> : {}
+  for (const key of ['updatedAt', 'lastAt', 'createdAt', 'at']) if (typeof r[key] === 'string') return r[key] as string
+  return ''
+}
+/** What an assistant sees of a thread: where it stands and its latest request, not the decisions, actors or replies in it. */
+function compactThread(thread: unknown): unknown {
+  const t = thread !== null && typeof thread === 'object' ? thread as Record<string, unknown> : {}
+  const list = (key: string): unknown[] => Array.isArray(t[key]) ? t[key] as unknown[] : []
+  const triggers = list('triggers')
+  const latest = [...triggers].sort((a, b) => stamp(b).localeCompare(stamp(a)))[0] as Record<string, unknown> | undefined
+  const evaluating = t.evaluating !== null && typeof t.evaluating === 'object' ? t.evaluating as Record<string, unknown> : undefined
+  return {
+    key: t.key, ref: t.ref, createdAt: t.createdAt, lastAt: t.lastAt ?? null,
+    subscriptions: list('subscriptions').slice(0, 20), subscriptionCount: list('subscriptions').length,
+    evaluating: evaluating !== undefined ? { id: evaluating.id, deadline: evaluating.deadline } : null,
+    pendingCount: list('pending').length, triggerCount: triggers.length, decisionCount: list('decisions').length, replyCount: list('replies').length,
+    ...(latest !== undefined ? { latestRequest: { id: latest.id, at: latest.at, text: latest.text } } : {}),
+  }
+}
+/**
+ * Rows of several sections, each the newest first and cut to a count, and the whole cut again until it fits the byte limit.
+ * @returns the answer with `counts` (how many there were) and `truncated` (the sections that were cut), whatever the team holds.
+ */
+function boundedRows(sections: Record<string, unknown[]>, extra: Record<string, unknown>, textMax: number): Record<string, unknown> {
+  const sorted = Object.fromEntries(Object.entries(sections).map(([key, rows]) => [key, [...rows].sort((a, b) => stamp(b).localeCompare(stamp(a)))]))
+  let out: Record<string, unknown> = {}
+  for (const rows of [ASSISTANT_STATE_ROWS, 25, 12, 6, 3, 1]) {
+    const truncated = Object.keys(sorted).filter(key => sorted[key]!.length > rows)
+    out = { ...extra, ...Object.fromEntries(Object.entries(sorted).map(([key, list]) => [key, clipped(list.slice(0, rows), textMax)])),
+      counts: Object.fromEntries(Object.entries(sorted).map(([key, list]) => [key, list.length])), truncated }
+    if (JSON.stringify(out).length <= ASSISTANT_ANSWER_BYTES) return out
+  }
+  return out
+}
 
 type Impl = (deps: AssistantUserDeps, actor: string, args: Record<string, unknown>) => Record<string, unknown>
 const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
@@ -83,10 +135,23 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
     const only = args.only === undefined ? ['health', 'tickets'] : args.only
     if (!Array.isArray(only) || only.length === 0 || only.some(name => typeof name !== 'string' || !(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(name))) return bad('state', `only: name some of ${ASSISTANT_STATE_SECTIONS.join(', ')}`)
     const max = args.summaryMax
-    if (max !== undefined && !(typeof max === 'number' && Number.isInteger(max) && max >= SUMMARY_MAX.min && max <= SUMMARY_MAX.max)) return bad('state', `summaryMax: a whole number from ${SUMMARY_MAX.min} to ${SUMMARY_MAX.max}`)
-    return { ok: true, command: 'state', openOnly: true, ...deps.stateView({ only: [...new Set(only as string[])], ...(max !== undefined ? { summaryMax: max as number } : {}) }) }
+    if (max !== undefined && !(typeof max === 'number' && Number.isInteger(max) && max >= ASSISTANT_SUMMARY.min && max <= ASSISTANT_SUMMARY.max)) return bad('state', `summaryMax: a whole number from ${ASSISTANT_SUMMARY.min} to ${ASSISTANT_SUMMARY.max}`)
+    const summaryMax = typeof max === 'number' ? max : ASSISTANT_SUMMARY.default
+    const view = deps.stateView({ only: [...new Set(only as string[])], summaryMax })
+    const rows: Record<string, unknown[]> = {}, rest: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(view)) {
+      if (!(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(key)) continue
+      if (Array.isArray(value)) rows[key] = key === 'threads' ? value.map(compactThread) : value
+      else rest[key] = value
+    }
+    return boundedRows(rows, { ok: true, command: 'state', openOnly: true, ...rest }, summaryMax)
   }],
-  ['decisions', deps => { const all = deps.decisionView(); return { ok: true, command: 'decisions', count: all.length, decisions: all.slice(0, ASSISTANT_DECISIONS_MAX) } }],
+  ['decisions', deps => {
+    const all = deps.decisionView()
+    const cards = all.map(card => ({ ...card, ...(Array.isArray(card.options) ? { options: card.options.slice(0, 12) } : {}) }))
+    const bounded = boundedRows({ decisions: cards }, { ok: true, command: 'decisions' }, ASSISTANT_TEXT_MAX)
+    return { ...bounded, count: all.length, truncated: (bounded.truncated as string[]).length > 0 }
+  }],
   ['sessions', deps => ({ ok: true, command: 'sessions', ...deps.membersView() })],
   ['request status', (deps, _actor, args) => typeof args.trigger_id === 'string' ? { command: 'request status', ...deps.requestStatus(args.trigger_id) } : bad('request status', 'trigger_id: the id a request returned (wb-…)')],
 ])

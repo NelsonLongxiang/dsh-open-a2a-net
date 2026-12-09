@@ -12,7 +12,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { RoleTools, ASSISTANT_USER_TOOL, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
-import { ASSISTANT_DECISIONS_MAX, ASSISTANT_STATE_SECTIONS, runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
+import { ASSISTANT_ANSWER_BYTES, ASSISTANT_DECISIONS_MAX, ASSISTANT_STATE_ROWS, ASSISTANT_STATE_SECTIONS, ASSISTANT_SUMMARY, ASSISTANT_TEXT_MAX, runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
 import { USER_COMMAND_SPECS } from '../../src/user-commands-manifest.ts'
 import type { AssistantScopeRule } from '../../src/superagent/host/assistant-scope.ts'
 
@@ -206,7 +206,7 @@ describe('the read commands', () => {
     const f = fixture(on(['state']))
     f.call({ command: 'state' })
     f.call({ command: 'state', args: { only: ['threads', 'tickets', 'tickets'], summaryMax: 200 } })
-    expect(f.states).toEqual([{ only: ['health', 'tickets'] }, { only: ['threads', 'tickets'], summaryMax: 200 }])
+    expect(f.states).toEqual([{ only: ['health', 'tickets'], summaryMax: ASSISTANT_SUMMARY.default }, { only: ['threads', 'tickets'], summaryMax: 200 }])
     expect(f.call({ command: 'state' })).toMatchObject({ ok: true, openOnly: true })
   })
 
@@ -218,7 +218,7 @@ describe('the read commands', () => {
       expect(f.call({ command: 'state', args: { only: ['tickets', section] } }), section).toMatchObject({ ok: false, code: 'args' })
     }
     for (const only of ['tickets', [], {}, 7, [7], [['tickets']]]) expect(f.call({ command: 'state', args: { only } }), JSON.stringify(only)).toMatchObject({ ok: false, code: 'args' })
-    for (const summaryMax of [0, 19, 20_001, 1.5, '200', null, Number.NaN]) expect(f.call({ command: 'state', args: { summaryMax } }), String(summaryMax)).toMatchObject({ ok: false, code: 'args' })
+    for (const summaryMax of [0, 19, 2001, 20_000, ASSISTANT_SUMMARY.max + 1, 1.5, '200', null, Number.NaN]) expect(f.call({ command: 'state', args: { summaryMax } }), String(summaryMax)).toMatchObject({ ok: false, code: 'args' })
     expect(f.states).toEqual([])
     expect([...ASSISTANT_STATE_SECTIONS]).toEqual(['health', 'threads', 'tickets'])
   })
@@ -226,7 +226,7 @@ describe('the read commands', () => {
   it('state never asks for ended work', () => {
     const f = fixture(on(['state']))
     expect(f.call({ command: 'state', args: { open: false, openOnly: false } })).toMatchObject({ ok: true, openOnly: true })
-    expect(f.states).toEqual([{ only: ['health', 'tickets'] }])
+    expect(f.states).toEqual([{ only: ['health', 'tickets'], summaryMax: ASSISTANT_SUMMARY.default }])
   })
 
   it('decisions returns the waiting cards up to a limit and says how many there were', () => {
@@ -236,6 +236,59 @@ describe('the read commands', () => {
     expect(out.count).toBe(ASSISTANT_DECISIONS_MAX + 7)
     expect(out.decisions).toHaveLength(ASSISTANT_DECISIONS_MAX)
     expect(out.decisions[0]).toEqual({ id: 'c0' })
+  })
+
+  it('decisions cuts a long card to a size, and the whole answer stays within the limit whatever the team holds', () => {
+    const f = fixture(on(['decisions']))
+    const long = 'x'.repeat(5000)
+    for (let i = 0; i < 400; i++) f.cards.push({ id: `c${i}`, at: `2026-12-09T10:${String(i % 60).padStart(2, '0')}:00.000Z`, question: long, reason: long, options: Array.from({ length: 30 }, () => long), recommended: long })
+    const out = f.call({ command: 'decisions' }) as { count: number; truncated: boolean; decisions: Array<{ question: string; reason: string; options: string[] }> }
+    expect(out.count).toBe(400)
+    expect(out.truncated).toBe(true)
+    expect(JSON.stringify(out).length).toBeLessThanOrEqual(ASSISTANT_ANSWER_BYTES)
+    expect(out.decisions.length).toBeGreaterThan(0)
+    for (const card of out.decisions) {
+      expect(card.question.length).toBeLessThanOrEqual(ASSISTANT_TEXT_MAX)
+      expect(card.reason.length).toBeLessThanOrEqual(ASSISTANT_TEXT_MAX)
+      expect(card.options.length).toBeLessThanOrEqual(12)
+      expect(card.options.every(option => option.length <= ASSISTANT_TEXT_MAX)).toBe(true)
+    }
+    const small = fixture(on(['decisions'])); small.cards.push({ id: 'only', question: 'short' })
+    expect(small.call({ command: 'decisions' })).toMatchObject({ count: 1, truncated: false, decisions: [{ id: 'only', question: 'short' }] })
+  })
+
+  it('state is bounded: rows newest first up to a count, text cut, the whole within a size, and it does not grow with the team', () => {
+    const big = (n: number) => {
+      const long = 'y'.repeat(4000)
+      const tickets = Array.from({ length: n }, (_, i) => ({ id: `t${i}`, title: long, updatedAt: new Date(Date.parse('2026-12-01T00:00:00.000Z') + i * 60_000).toISOString(), attention: { question: long },
+        latestAssignment: { report: { summary: long } } }))
+      const threads = Array.from({ length: n }, (_, i) => ({ key: `k${i}`, ref: { source: 'workbench', id: `w${i}` }, createdAt: '2026-12-09T00:00:00.000Z', lastAt: null, subscriptions: [`t${i}`], evaluating: null, pending: [`p${i}`],
+        triggers: [{ id: `p${i}`, actor: { id: 'someone-private' }, at: '2026-12-09T01:00:00.000Z', text: long }], decisions: [{ id: `d${i}`, mandate: long, reason: long }], replies: [{ message: { body: long } }] }))
+      return fixture(on(['state']), { stateView: () => ({ health: [{ code: 'x', detail: long }], tickets, threads }) })
+    }
+    const sizes: number[] = []
+    for (const n of [60, 400, 4000]) {
+      const out = big(n).call({ command: 'state', args: { only: ['health', 'threads', 'tickets'], summaryMax: 2000 } }) as Record<string, any>
+      const size = JSON.stringify(out).length
+      sizes.push(size)
+      expect(size, `n=${n}`).toBeLessThanOrEqual(ASSISTANT_ANSWER_BYTES)
+      expect(out.counts).toEqual({ health: 1, tickets: n, threads: n })
+      expect(out.truncated).toEqual(expect.arrayContaining(['tickets', 'threads']))
+      expect(out.tickets.length).toBeLessThanOrEqual(ASSISTANT_STATE_ROWS)
+      expect(out.tickets[0].id, 'newest first').toBe(`t${n - 1}`)
+      expect(out.tickets.every((row: any) => row.title.length <= 2000 && row.attention.question.length <= 2000)).toBe(true)
+      expect(JSON.stringify(out.threads)).not.toContain('someone-private')
+      expect(JSON.stringify(out.threads)).not.toContain('mandate')
+      expect(out.threads[0]).toMatchObject({ pendingCount: 1, triggerCount: 1, decisionCount: 1, replyCount: 1 })
+    }
+    expect(sizes[2]!).toBeLessThanOrEqual(sizes[1]! * 1.01)
+    const text = (big(60).call({ command: 'state', args: { only: ['threads'] } }) as Record<string, any>).threads[0].latestRequest.text as string
+    expect(text.length).toBeLessThanOrEqual(ASSISTANT_SUMMARY.default)
+  })
+
+  it('state says when nothing was cut', () => {
+    const f = fixture(on(['state']), { stateView: () => ({ tickets: [{ id: 'a', updatedAt: '2026-12-09T01:00:00.000Z' }, { id: 'b', updatedAt: '2026-12-09T02:00:00.000Z' }] }) })
+    expect(f.call({ command: 'state', args: { only: ['tickets'] } })).toMatchObject({ ok: true, counts: { tickets: 2 }, truncated: [], tickets: [{ id: 'b' }, { id: 'a' }] })
   })
 
   it('sessions returns the team\'s seats as the host gave them', () => {
@@ -284,14 +337,14 @@ describe('what comes back', () => {
 })
 
 const r = 'session-router', m = 'session-member', o = 'session-observer'
-function host(opts: { audit?: (row: AssistantUserAudit) => boolean; sessionTurns?: (id: string) => undefined; state?: object; local?: string[] } = {}) {
+function host(opts: { audit?: (row: AssistantUserAudit) => boolean; sessionTurns?: (id: string) => undefined; state?: object; local?: string[]; extra?: object } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'assistant-user-'))
   if (opts.state !== undefined) { mkdirSync(join(home, 'superagent'), { recursive: true }); writeFileSync(join(home, 'superagent', 'state.json'), JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [], decisions: [], outbox: [], ...opts.state })) }
   const audits: AssistantUserAudit[] = []
   const presetOf = (id: string) => id === r ? 'superagent-router' : id === o ? 'superagent-observer' : id === 'session-assistant' ? 'personal-assistant' : 'superagent-member'
   const h = new SuperagentHost({ home, canvasTeam: () => ({ local: opts.local ?? [r, m, o], remote: [] }), logger: { info: () => undefined, warn: () => undefined }, deliverToSession: () => true,
     interval: () => () => undefined, sessionName: (id: string) => id, now: () => T, presetOf, decisionTeamId: 'team-id',
-    assistantUserAudit: opts.audit ?? ((row: AssistantUserAudit) => { audits.push(row); return true }) } as never)
+    assistantUserAudit: opts.audit ?? ((row: AssistantUserAudit) => { audits.push(row); return true }), ...opts.extra } as never)
   const save = (settings: object) => h.saveSettings({ canvas: 'team', router: r, ...settings }, () => true, presetOf)
   return { h, home, audits, save }
 }
@@ -382,6 +435,45 @@ describe('the read commands on a host', () => {
       for (const section of ['settings', 'credentialAudit', 'mcp', 'a2a', 'ygl', 'canvases', 'settingsHistory']) expect(out, section).not.toHaveProperty(section)
       expect(h.assistantUser(o, { command: 'state', args: { only: ['settings'] } })).toMatchObject({ ok: false, code: 'args' })
       expect(h.assistantUser(o, { command: 'teams' })).toMatchObject({ teams: [{ openTickets: 1 }] })
+    } finally { await h.stop() }
+  })
+
+  it('state on a host with hundreds of open tickets and threads stays within the limit, and the limit does not grow with them', async () => {
+    const long = 'z'.repeat(3000)
+    const big = (n: number) => ({ tickets: Array.from({ length: n }, (_, i) => ticket(`t${i}`, { title: long, updatedAt: `2026-12-09T09:${String(i % 60).padStart(2, '0')}:00.000Z`, assignments: [{ id: `a${i}`, state: 'running', createdAt: at, report: { state: 'working', summary: long, at } }] })),
+      threads: Array.from({ length: n }, (_, i) => ({ key: `k${i}`, ref: { source: 'workbench', id: `w${i}` }, createdAt: at, lastAt: at, subscriptions: [`t${i}`], evaluating: null, pending: [`wb-${i}`] })),
+      triggers: Array.from({ length: n }, (_, i) => ({ id: `wb-${i}`, source: 'workbench', threads: [{ source: 'workbench', id: `w${i}` }], at, text: long })) })
+    const sizes: number[] = []
+    for (const n of [120, 480]) {
+      const { h, save } = host({ state: big(n) })
+      try {
+        expect(save(open())).toMatchObject({ ok: true })
+        for (const only of [undefined, ['threads'], ['health', 'threads', 'tickets']]) {
+          const out = h.assistantUser(o, { command: 'state', ...(only !== undefined ? { args: { only } } : {}) }) as Record<string, any>
+          expect(out.ok, JSON.stringify(only)).toBe(true)
+          const size = JSON.stringify(out).length
+          expect(size, `n=${n} ${JSON.stringify(only)}`).toBeLessThanOrEqual(ASSISTANT_ANSWER_BYTES)
+          expect(out.truncated.length, `n=${n} ${JSON.stringify(only)}`).toBeGreaterThan(0)
+          if (only === undefined) { sizes.push(size); expect(out.counts.tickets).toBe(n) }
+        }
+      } finally { await h.stop() }
+    }
+    expect(sizes[1]!).toBeLessThanOrEqual(sizes[0]! * 1.01)
+  })
+
+  it('the health the assistant reads does not write the ledger mark the owner\'s read does', async () => {
+    const { h, save } = host({ extra: { sessionLoaded: () => true, outboundStanding: () => 'archived' } })
+    try {
+      expect(save(open())).toMatchObject({ ok: true })
+      const marked: string[] = []
+      const inner = h as unknown as { outbound: { unsettledProblems: () => unknown[]; setLedgerClosed: (card: string, closed: unknown) => void } }
+      inner.outbound.unsettledProblems = () => [{ task: 'task-1', card: 'card-1', ticketId: 't', last: {}, ledgerClosed: undefined }]
+      inner.outbound.setLedgerClosed = (card: string) => { marked.push(card) }
+      h.state({ only: ['health'] }, { readOnlyHealth: true })
+      h.assistantUser(o, { command: 'state', args: { only: ['health'] } })
+      expect(marked, 'the assistant\'s read writes nothing').toEqual([])
+      h.state({ only: ['health'] })
+      expect(marked, 'the owner\'s read still records it (so this check can see a write)').toEqual(['card-1'])
     } finally { await h.stop() }
   })
 
