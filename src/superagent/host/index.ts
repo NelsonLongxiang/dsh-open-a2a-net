@@ -19,6 +19,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
+import { applyStateRetention } from './state-retention-runner.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -177,6 +178,8 @@ export type * from './deps.ts'
 
 /** How often due Evals are checked and undelivered candidates retried. */
 export const PASS_MS = 5_000
+/** #1308: how often ended work older than the keep window is moved to the archive; boot runs it once first. */
+export const STATE_RETENTION_TICK_MS = 60 * 60_000
 /** How many refusals the state keeps with their detail (the counts keep all). */
 const REFUSALS_KEPT = 50
 /** How long a working ticket may go without any change before the health check names it (reliability R6). */
@@ -302,6 +305,7 @@ export class SuperagentHost {
   readonly ruleChanges: RuleChanges
   private disposeTimer: (() => void) | undefined
   private healthTimer: (() => void) | undefined
+  private retentionTimer: (() => void) | undefined
   /** #902 S3: the release look (once a minute). */
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
@@ -636,6 +640,10 @@ export class SuperagentHost {
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
+    // #1308: the state document has a ceiling. What ended before the keep window was archived and removed at boot (above);
+    // this keeps it bounded while the host runs. A failed run logs and leaves the document as it is.
+    this.stateRetentionTick()
+    this.retentionTimer = this.d.interval(() => this.stateRetentionTick(), STATE_RETENTION_TICK_MS)
     // Reliability R7: look at the team's health every 15 minutes; a new problem raises one card (the boot grace period
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
@@ -659,7 +667,22 @@ export class SuperagentHost {
     this.pass()
   }
 
-  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
+  /**
+   * #1308: move ended work older than `stateKeepDays` out of the state document into the per-day archive. Nothing runs
+   * when the window is 0 or unset; a run that fails (the archive cannot be written, the document is unreadable) removes
+   * nothing and says why in the log. Never throws into the host's timers.
+   */
+  private stateRetentionTick(): void {
+    const keepDays = this.d.stateKeepDays
+    if (keepDays === undefined || keepDays <= 0) return
+    try {
+      const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
+      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, keepDays, out.archives.join(', '))
+      else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
+    } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
+  }
+
+  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
 
   /** Run the A2A Source's mailbox loop exactly while its Source is on. */
   private syncA2a(): void {
