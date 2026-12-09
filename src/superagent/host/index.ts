@@ -61,6 +61,8 @@ import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKB
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
+import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
+import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
 import { runAssistantUser, scopeActive } from './assistant-user.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
@@ -306,6 +308,9 @@ export class SuperagentHost {
   private disposeTimer: (() => void) | undefined
   private healthTimer: (() => void) | undefined
   private retentionTimer: (() => void) | undefined
+  /** #931 R3a-2b: the assistant events beat. */
+  private eventsTimer: (() => void) | undefined
+  private eventRunner: AssistantEventRunner | undefined
   /** #902 S3: the release look (once a minute). */
   private releaseTimer: (() => void) | undefined
   /** The router's latest failed turn (its model refused: a quota, an outage), until it decides again. In memory only. */
@@ -644,6 +649,8 @@ export class SuperagentHost {
     // this keeps it bounded while the host runs. A failed run logs and leaves the document as it is.
     this.stateRetentionTick()
     this.retentionTimer = this.d.interval(() => this.stateRetentionTick(), STATE_RETENTION_TICK_MS)
+    // #931 R3a-2b: a beat a minute; it does nothing unless the owner has turned assistantEvents on.
+    this.eventsTimer = this.d.interval(() => this.assistantEventsTick(), ASSISTANT_EVENTS_BEAT_MS)
     // Reliability R7: look at the team's health every 15 minutes; a new problem raises one card (the boot grace period
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
@@ -682,7 +689,63 @@ export class SuperagentHost {
     } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
   }
 
-  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
+  /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
+  assistantEventsTick(): void {
+    this.eventRunner ??= new AssistantEventRunner({
+      rule: () => this.settingsValue.assistantEvents,
+      observers: () => [...this.settings.observers],
+      snapshot: () => this.assistantEventsSnapshot(),
+      deliver: (session, text) => Boolean(this.d.deliverToSession(session, text)),
+      kept: {
+        read: () => { try { return JSON.parse(readFileSync(this.assistantEventsPath(), 'utf8')) as unknown } catch { return undefined } },
+        write: state => {
+          const path = this.assistantEventsPath(), temporary = `${path}.tmp-${String(process.pid)}`
+          try { mkdirSync(dirname(path), { recursive: true }); writeFileSync(temporary, JSON.stringify(state), { mode: 0o600, flush: true }); renameSync(temporary, path) } catch (error) { this.d.logger.warn('superagent: assistant events state not written: %s', String(error)) }
+        },
+        clear: () => { try { rmSync(this.assistantEventsPath(), { force: true }) } catch { /* nothing kept */ } },
+      },
+      now: () => this.now(),
+      logger: this.d.logger,
+    })
+    this.eventRunner.tick()
+  }
+
+  private assistantEventsPath(): string { return join(this.stateDir, 'assistant-events.json') }
+
+  /**
+   * #931 R3a-2b: the team as the event core wants it. Undefined while it cannot be read as one: the host has no seat source,
+   * is not bound to a team, has just started, or the team is paused. Remote members are left out (the host cannot see them
+   * work) and so are observers and personal assistants; a source that fails leaves its seat's idleness unknown.
+   */
+  private assistantEventsSnapshot(): TeamSnapshot | undefined {
+    if (this.d.sessionLoaded === undefined || !this.teamBound() || this.d.bootSettled?.() === false || this.settingsValue.paused === true) return undefined
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const nowMs = Date.parse(this.now())
+    let lastActivityMs: number | undefined
+    const reports = new Map<string, { state: string; at: string }>()
+    this.store.tickets.forEach(ticket => {
+      const touched = Date.parse(ticket.updatedAt)
+      if (Number.isFinite(touched) && (lastActivityMs === undefined || touched > lastActivityMs)) lastActivityMs = touched
+      const report = ticket.assignments.at(-1)?.report
+      const member = report === undefined ? undefined : this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      if (report !== undefined && member !== undefined) { const kept = reports.get(member); if (kept === undefined || report.at > kept.at) reports.set(member, { state: report.state, at: report.at }) }
+    })
+    const seats: SeatSnapshot[] = this.membersView().members
+      .filter(row => row.role !== 'observer' && row.remote !== true && !this.isAssistant(row.sessionId))
+      .map(row => {
+        const busy = part(() => this.d.sessionBusy?.(row.sessionId))
+        const queues = part(() => this.d.seatQueues?.(row.sessionId))
+        const report = reports.get(row.sessionId)
+        return { session: row.sessionId, role: row.role === 'router' ? 'router' as const : 'member' as const, loaded: row.loaded, idle: busy === undefined ? undefined : !busy,
+          openTickets: this.executor.ticketsOf(row.sessionId).length, ...(report !== undefined ? { lastReport: report.state } : {}), queued: queues === undefined ? 0 : queues.queued + queues.steered }
+      })
+    // A card that was superseded, decided or withdrawn is no longer open, so it is not here: the cards below are all current.
+    const cards = this.decisions.open().filter(card => card.observerBinding !== undefined).map(card => ({ id: card.id, atMs: Date.parse(card.at), stale: false }))
+      .filter(card => Number.isFinite(card.atMs))
+    return { nowMs, seats, lastActivityMs, cards }
+  }
+
+  stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.eventsTimer?.(); this.eventsTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
 
   /** Run the A2A Source's mailbox loop exactly while its Source is on. */
   private syncA2a(): void {

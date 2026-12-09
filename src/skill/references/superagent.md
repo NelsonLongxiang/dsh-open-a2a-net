@@ -171,6 +171,15 @@ The owner turns it on in the team settings, from the browser: `assistantScope` w
 - **Nothing credential-shaped comes back.** Fields named like a token, a cookie or a secret are dropped, and values shaped like one are replaced.
 - **Never open to you, whatever the scope says:** the owner's delegates and nodes, the builders, a ticket's priority or stop, a seat's stop, scoring, and any command `a2a user` gains that the owner's manifest has not listed.
 
+### Assistant events (observer, off by default)
+
+When the owner turns on `assistantEvents` in the team settings (the browser, like `assistantScope`), the host looks at the team once a minute and tells the observer what is new in one `[助理事件]` message. They are observations, not requests: look with `a2a_user state` or `a2a_ticket_read`, and act within your own rules.
+
+- **What is told**: `IDLE` (a seat holding open tickets stands idle and its last report is not `ready`), `FREE` (a member holds nothing and stands idle), `HALT` (the whole team stands idle with nothing waiting), `QUIET` (nothing on any ticket changed), `PILE` (messages waiting for a seat reach `pile`), `JAM` (an idle seat still has messages waiting a beat later), `CARD` (a new card, one that is no longer current, one that has waited too long). `BACK` and `MOVE` say a stuck seat, or the team, is moving again.
+- **Told once**: a condition is told when it begins to hold, after its own time (`idleMin`, `freeMin`, `haltMin`, `quietMin`, `cardWaitMin`), and not again while it holds; its recovery needs evidence (a loaded seat seen working), so a seat that is unloaded, gone or unreadable is not a recovery. What the host kept survives a restart.
+- **At start**: what was already wrong when the host came up is not told on the first beat; if it still holds `cooldownMin` later it is told once, marked as already so when the host started.
+- **Quiet when it cannot see**: while the team is paused, the host has just started, a source fails, or no observer is loaded, nothing is told and nothing is kept as told; the next beat says it.
+
 ### Casting cards (observer, off by default)
 
 The observer can put a card from the host's prompt-template library into another session of its own team. The owner turns it on in the team rules: `observerCast` for casting, `observerCardDraft` for custom cards, `observerTriggerRouter` to let it trigger the router. A card is guidance, never a grant: it goes in as a visible message naming the caster, its reason and its basis, and carries no instruction.
