@@ -166,14 +166,24 @@ function withoutGroupEnd(word: string): string {
 function wordsAsRun(command: string, depth = 0): string[] {
   const text = withoutHeredocs(command)
   const out = depth < 3 ? substitutions(text).flatMap(inner => wordsAsRun(inner, depth + 1)) : []
-  for (const segment of segments(text)) for (const word of words(redirections(segment).command)) out.push(withoutGroupEnd(word))
+  for (const segment of segments(text)) {
+    const list = words(redirections(segment).command)
+    // `\_` is how `env -S` writes a space.
+    for (const word of list) for (const part of word.split('\\_')) out.push(withoutGroupEnd(part))
+    // The string a shell is given is a command of its own: its words end at its own marks.
+    const w = fromProgram(list)
+    if (depth < 3 && SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) {
+      const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...wordsAsRun(w[at + 1]!, depth + 1))
+    }
+  }
   return out
 }
 
 /** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
 function endedByCommand(args: unknown): string[] {
   const command = field(args, ['command', 'CommandLine'])
-  if (command === undefined || !/[;|&()`<>]/.test(command)) return []
+  if (command === undefined || !/[;|&()`<>]|\\_/.test(command)) return []
   try { return wordsAsRun(command) } catch { return [] }
 }
 
@@ -208,15 +218,178 @@ const HEADER_VALUE = /((?:authorization|x-api-key)(?:\\?["'`])?\]?(?:[ \t]*,\s*(
 const QUOTED_HEADER = /(["'])((?:proxy-)?(?:authorization|x-api-key)[ \t]*:[ \t]*)((?:[^"'\\\r\n]|\\.|(?!\1)["'])+)/gi
 /** A name-and-value pair with the value first. */
 const VALUE_BEFORE_NAME = /((?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?(["'`]))((?:(?!\2)[^\\\r\n])+)(?=\\?\2\s*,\s*(?:\\?["'`])?(?:name|key|header)(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?["'`](?:(?:proxy-)?authorization|x-api-key))/gi
+/** A YAML block: the value stands on the following, indented line. */
+const HEADER_BLOCK = /((?:authorization|x-api-key)[ \t]*:[ \t]*[>|][+-]?[ \t]*\r?\n[ \t]+)([^\r\n"']+)/gi
 /** A key on a line of its own with its value on the next, which is how an argument object reads here. */
 const HEADER_LINE = /^((?:(?:proxy-)?authorization|x-api-key)\n(?:value\n)?)([^\r\n]+)/gim
 /** The strings joined on to a blanked one, with `+` or `.` or by standing against it, names between them or not. */
 const JOINED_ON = /(\u0001[ \t]*\\?["'`])((?:(?:[ \t]*[+.][ \t]*(?:[A-Za-z_$][\w$]*[ \t]*[+.][ \t]*)*)?\\?(["'`])(?:(?!\3)[^\\\r\n])*\\?\3)+)/g
 const STRING = /(["'`])((?:(?!\1)[^\\\r\n])*)(\\?\1)/g
 
-/** `text` with what looks like a secret value overwritten in place. */
-function masked(text: string): string {
-  return text
+/** A header name whose statement is blanked. */
+const HEADER_NAME = /authorization|x-api-key/gi
+/** A string that is an address or a path stays readable: it says what the call reaches, not what it carries. */
+const REACHES = /^(?:https?:\/\/[^@\s]*|@?(?:~|\.{1,2})?\/[^\s]*)$/i
+/** What, last on a line outside any bracket or first on the next, carries a statement over the line break. */
+const CARRIES_ON = /(?:[+.=?|&\\]|=>)$/
+const CARRIED_ON = /^[ \t]*(?:[+.?:|&]|\)|\])/
+/** A `{` followed by this opens an object, not a block of statements. */
+const OBJECT_AHEAD = /^\s*(?:\}|\.\.\.|(?:["'`][^"'`\n]*["'`]|\[[^\]\n]*\]|[\w$-]+)\s*[:,}])/
+
+/**
+ * The string opened at `at`: where its content starts and ends and where the quote that closes it ends. A quote with no
+ * partner on its line opens none. A template runs over lines, and so does a tripled quote.
+ */
+function stringAt(text: string, at: number): { from: number; to: number; end: number } | undefined {
+  const quote = text[at]!
+  if (quote !== '"' && quote !== "'" && quote !== '`') return undefined
+  const triple = quote + quote + quote
+  if (quote !== '`' && text.startsWith(triple, at)) {
+    const to = text.indexOf(triple, at + 3)
+    if (to >= 0) return { from: at + 3, to, end: to + 2 }
+  }
+  let j = at + 1
+  while (j < text.length && text[j] !== quote && (quote === '`' || text[j] !== '\n')) j += text[j] === '\\' ? 2 : 1
+  return text[j] === quote ? { from: at + 1, to: j, end: j } : undefined
+}
+
+/** The strings of `text`. */
+function stringsOf(text: string): Array<{ from: number; to: number }> {
+  const out: Array<{ from: number; to: number }> = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue }
+    const string = stringAt(text, i)
+    if (string === undefined) continue
+    out.push(string)
+    i = string.end
+  }
+  return out
+}
+
+/** What may stand before a `/` that opens a regular expression rather than divides. */
+const REGEX_MAY_FOLLOW = /(?:[(,=:[!&|?{};+\-*%<>~^]|=>)$/
+const REGEX_AFTER_WORD = /\b(?:return|typeof|case|of|in|yield|await)[ \t]*$/
+/** A postfix operator ends a value, so the `/` after it divides: `x++ / 2`, `a! / b`. */
+const POSTFIX = /(?:\+\+|--|[\w$)\]]!)[ \t]*$/
+
+/**
+ * Where the regular expression literal opening at `at` ends (the index after its closing `/`), or `at` when none does. Its
+ * brackets and quotes are its own: counting them would leave a bracket open for the rest of the program.
+ */
+function afterRegex(text: string, at: number, last: string): number {
+  const before = text.slice(Math.max(0, at - 12), at)
+  if (text[at] !== '/' || POSTFIX.test(before) || !(last === '' || REGEX_MAY_FOLLOW.test(last) || REGEX_AFTER_WORD.test(before))) return at
+  let inClass = false
+  for (let j = at + 1; j < text.length && text[j] !== '\n'; j++) {
+    const c = text[j]!
+    if (c === '\\') j++
+    else if (c === '[') inClass = true
+    else if (c === ']') inClass = false
+    else if (c === '/' && !inClass) return j + 1
+  }
+  return at
+}
+
+/** How many line breaks one statement is carried over at most, whatever the brackets say. */
+const STATEMENT_LINES_MAX = 20
+
+/** Where the comment starting at `at` ends (the index after it), or `at` when none starts there. */
+function afterComment(text: string, at: number): number {
+  const before = at === 0 ? '' : text[at - 1]!
+  if (text.startsWith('/*', at)) { const end = text.indexOf('*/', at + 2); return end < 0 ? text.length : end + 2 }
+  const line = (text.startsWith('//', at) && (before === '' || /[\s;{}(),]/.test(before))) || (text[at] === '#' && (before === '' || /\s/.test(before)))
+  if (!line) return at
+  const end = text.indexOf('\n', at)
+  return end < 0 ? text.length : end
+}
+
+/**
+ * `text` with every string after a header name blanked, to the end of the statement the name is in: whatever builds the
+ * value (a default, a join, a format, a field further on) puts it in one of those. A statement ends at `;`, where a block
+ * opens or closes, and at a line break that nothing carries over: an open bracket or object does, and so does an operator
+ * at either side of it. Comments and regular expressions are not part of any statement's brackets. A `;` at the end of a
+ * line ends the statement and drops round brackets left open (a `for` head aside), and no statement is carried over more
+ * than {@link STATEMENT_LINES_MAX} line breaks. One walk over the text.
+ */
+function maskStatements(text: string, depth = 0): string {
+  // Most texts name no header: they are returned as they are (#1283: the observer reads many).
+  const names = new Set<number>()
+  for (const name of text.matchAll(HEADER_NAME)) names.add(name.index)
+  if (names.size === 0) return text
+  const out = text.split('')
+  const brackets: Array<'round' | 'for' | 'object' | 'block'> = []
+  let inside = false, last = '', lines = 0
+  const begin = (): void => { if (!inside) lines = 0; inside = true }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const past = afterComment(text, i)
+    if (past > i) { i = past - 1; continue }
+    const regex = afterRegex(text, i, last)
+    if (regex > i) {
+      if (names.has(i + 1)) begin()
+      last = '"'
+      i = regex - 1
+      continue
+    }
+    const string = stringAt(text, i)
+    if (string !== undefined) {
+      const held = text.slice(string.from, string.to)
+      if (inside) {
+        if (!REACHES.test(held)) for (let k = string.from; k < string.to; k++) if (out[k] !== '\n') out[k] = MARK
+      } else if (new RegExp(HEADER_NAME.source, 'i').test(held)) {
+        // The name is inside a string: what that string holds may be a program of its own.
+        if (depth < 1) { const inner = maskStatements(held, depth + 1); for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[string.from + k] = MARK }
+        begin()
+      }
+      last = '"'
+      i = string.end
+      continue
+    }
+    if (names.has(i)) begin()
+    const top = brackets[brackets.length - 1]
+    if (ch === '\n') {
+      // No `;` ends a line inside brackets but in a `for` head: what is still open here was never really opened.
+      if (last === ';' && top === 'round') while (brackets[brackets.length - 1] === 'round') brackets.pop()
+      const open = brackets[brackets.length - 1]
+      if (inside && (++lines > STATEMENT_LINES_MAX || (last === ';' && open !== 'for')
+        || (open !== 'round' && open !== 'for' && open !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))))) inside = false
+      continue
+    }
+    if (ch === '(' || ch === '[') brackets.push(ch === '(' && /\bfor[ \t]*(?:await[ \t]*)?$/.test(text.slice(Math.max(0, i - 12), i)) ? 'for' : 'round')
+    else if (ch === '{') {
+      const kind = OBJECT_AHEAD.test(text.slice(i + 1, i + 120)) ? 'object' : 'block'
+      brackets.push(kind)
+      if (kind === 'block') inside = false
+    } else if (ch === ')' || ch === ']') brackets.pop()
+    else if (ch === '}') { if (brackets.pop() === 'block') inside = false }
+    else if (ch === ';' && top !== 'round' && top !== 'for') inside = false
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = last === '=' && ch === '>' ? '=>' : ch
+  }
+  return out.join('')
+}
+
+/** The flag after which a command hands a program to an interpreter. */
+const INLINE_PROGRAM = /(?:^|\s)(?:-[A-Za-z]*[ecpr]|--eval|--print)(?:[ \t]+|=)?$/
+
+/** The programs a shell command carries, read by statement; the command itself keeps its quoted words. */
+function maskInlinePrograms(command: string): string {
+  if (!new RegExp(HEADER_NAME.source, 'i').test(command)) return command
+  const out = command.split('')
+  for (const string of stringsOf(command)) {
+    if (!INLINE_PROGRAM.test(command.slice(Math.max(0, string.from - 20), string.from - 1))) continue
+    const held = maskStatements(command.slice(string.from, string.to))
+    for (let k = 0; k < held.length; k++) if (held[k] === MARK) out[string.from + k] = MARK
+  }
+  return out.join('')
+}
+
+/**
+ * `text` with what looks like a secret value overwritten in place. A program has the strings of a header's statement
+ * blanked; a command, or free text, keeps its quoted words (an address, a filter, a branch) outside the programs it carries.
+ */
+function masked(text: string, program: boolean): string {
+  return (program ? maskStatements(text) : maskInlinePrograms(text))
+    .replace(HEADER_BLOCK, (_all, lead: string, value: string) => lead + blank(value))
     .replace(HEADER_LINE, (_all, key: string, value: string) => key + blank(value))
     .replace(QUOTED_HEADER, (_all, quote: string, name: string, value: string) => quote + name + blank(value))
     .replace(VALUE_BEFORE_NAME, (_all, lead: string, _quote: string, value: string) => lead + blank(value))
@@ -238,7 +411,7 @@ function shown(text: string): string {
   return text.replace(/\u0001+/g, '<redacted>').replace(/\s+/g, ' ').trim()
 }
 
-const redacted = (text: string): string => shown(masked(text))
+const redacted = (text: string, program: boolean): string => shown(masked(text, program))
 
 /** The start of `text`, at most `size` characters; a value the limit falls in is left out whole. */
 function headOf(text: string, size: number): string {
@@ -255,23 +428,25 @@ const LOOKBEHIND = 2_000
  * The end of `text`, at most `size` characters; a value the limit falls in is left out whole. It is blanked while what
  * stands before it is still in view.
  */
-function redactedEnd(text: string, size: number): string {
-  if (text.length <= size) return redacted(text)
+function redactedEnd(text: string, size: number, program: boolean): string {
+  if (text.length <= size) return redacted(text, program)
   let from = text.length - size
   const read = Math.max(0, from - LOOKBEHIND)
   while (from < text.length && !VALUE_END.test(text[from]!)) from++
-  return `…${shown(masked(text.slice(read)).slice(from - read))}`
+  return `…${shown(masked(text.slice(read), program).slice(from - read))}`
 }
 
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
 export function redactedPreview(args: unknown, cap = 200): string {
-  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4))).slice(0, cap)
+  const program = field(args, ['code']) !== undefined
+  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4)), program).slice(0, cap)
 }
 
 /** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
 export function overCapPreview(tool: string, args: unknown, each = 100): string {
   const text = compact(analyzedText(tool, args) ?? callText(args))
-  return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW).slice(-each)}`
+  const program = tool === 'run_code'
+  return `${redacted(headOf(text, PREVIEW_WINDOW), program).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW, program).slice(-each)}`
 }
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----
@@ -292,8 +467,10 @@ export interface CredentialVerdict {
   readonly card: CredentialKind[]
   /** Normalized protected paths targeted by card-raising hits, keyed by kind (for 24h dedup, #1241); over the cap, a digest of the text. */
   readonly paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>
-  /** The command or program was longer than {@link ANALYSIS_CAP}: not analyzed, every kind counted. */
+  /** The command or program was not analyzed, every kind counted: longer than {@link ANALYSIS_CAP}, or {@link nested}. */
   readonly overCap?: true
+  /** Not analyzed because its words are cut out of strings too many times over, not for its length. */
+  readonly nested?: true
 }
 
 /**
@@ -781,10 +958,13 @@ const BEFORE_PROGRAM = new Set(['nohup', 'builtin', '!', 'if', 'then', 'elif', '
  * A program that runs the program named after its own words: the short and long options that take a value, how many
  * operands come before the program, and the options after which the words that follow are not a program to run.
  */
-interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[] }
+interface Wrapper { readonly short: string; readonly long: readonly string[]; readonly operands: number; readonly itself?: { readonly short: string; readonly long: readonly string[]; readonly as: string }; readonly whole?: readonly string[]; readonly inline?: Inline }
+/** An option whose value is a string run as a command: by a shell, or cut into more of the wrapper's own words. */
+interface Inline { readonly short: string; readonly long: string; readonly by: 'shell' | 'words' }
 const wrapper = (short: string, long: readonly string[] = [], operands = 0, itself?: Wrapper['itself'], whole?: readonly string[]): Wrapper => ({ short, long, operands, ...(itself === undefined ? {} : { itself }), ...(whole === undefined ? {} : { whole }) })
+const runs = (own: Wrapper, inline: Inline): Wrapper => ({ ...own, inline })
 const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
-  ['env', wrapper('uCP', ['--unset', '--chdir'])],
+  ['env', runs(wrapper('uCP', ['--unset', '--chdir']), { short: 'S', long: '--split-string', by: 'words' })],
   // `sudo -e` edits the files that follow.
   ['sudo', wrapper('aCcDghpRrtTUu', ['--auth-type', '--close-from', '--login-class', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--other-user', '--user'], 0, { short: 'e', long: ['--edit'], as: 'sudoedit' }, ['--login'])],
   ['doas', wrapper('aCu')],
@@ -794,7 +974,7 @@ const WRAPPERS: ReadonlyMap<string, Wrapper> = new Map([
   ['ionice', wrapper('cnpPu', ['--class', '--classdata', '--pid', '--pgid', '--uid'])],
   ['stdbuf', wrapper('ioe', ['--input', '--output', '--error'])],
   ['setsid', wrapper('')],
-  ['flock', wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1)],
+  ['flock', runs(wrapper('wE', ['--timeout', '--wait', '--conflict-exit-code'], 1), { short: 'c', long: '--command', by: 'shell' })],
   ['chrt', wrapper('TPD', ['--sched-runtime', '--sched-period', '--sched-deadline'], 1)],
   ['taskset', wrapper('', [], 1)],
   ['exec', wrapper('a')],
@@ -809,17 +989,43 @@ const SYSTEM_PROGRAM = /^(?:\/(?:usr\/(?:local\/)?)?s?bin\/|\/opt\/homebrew\/s?b
 const wrapperOf = (head: string): Wrapper | undefined => WRAPPERS.get(head.endsWith('/env') ? 'env' : SYSTEM_PROGRAM.exec(head)?.[1] ?? '')
 
 /**
- * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
- * what stands there is not a program: it is what the program named by `as` is given.
+ * The string an inline option is given: written against the option (`value`), or else the word after it. A quoted one
+ * written against the option was split at its spaces, so it is put together again up to its closing quote.
  */
-function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: number; as?: string } {
+function inlineValue(list: readonly string[], at: number, value: string): { text: string; next: number; unquoted?: true } {
+  if (value === '') return { text: list[at + 1] ?? '', next: at + 2 }
+  const quote = value[0] === '"' || value[0] === "'" ? value[0] : ''
+  if (quote === '') return { text: value, next: at + 1 }
+  let end = at
+  const closed = (word: string, from: number): boolean => word.length > from && word.endsWith(quote)
+  if (!closed(value, 1)) for (end = at + 1; end < list.length - 1 && !closed(list[end]!, 0); end++);
+  const joined = [value, ...list.slice(at + 1, end + 1)].join(' ')
+  // The words between were already taken out of their own quotes: which of them was quoted is no longer known.
+  return { text: joined.slice(1, joined.endsWith(quote) ? -1 : undefined), next: end + 1, unquoted: true }
+}
+
+interface Wrapped { at: number; as?: string; inline?: string; unquoted?: true }
+
+/**
+ * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
+ * what stands there is not a program: it is what the program named by `as` is given. With `inline`, the wrapper runs that
+ * string, and the words from `at` follow it.
+ */
+function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped {
   let at = from + 1, operands = own.operands, as: string | undefined
-  const found = (): { at: number; as?: string } => ({ at, ...(as === undefined ? {} : { as }) })
+  const found = (): Wrapped => ({ at, ...(as === undefined ? {} : { as }) })
+  const given = (value: string): Wrapped => {
+    const { text, next, unquoted } = inlineValue(list, at, value)
+    return { at: next, inline: text.replace(/\\(["\\])/g, '$1'), ...(unquoted === undefined ? {} : { unquoted }) }
+  }
   while (at < list.length) {
     const item = list[at]!
     if (item === '--') { at += 1 + operands; return found() }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(item)) { at++; continue }
     if (item.startsWith('--')) {
+      const equals = item.indexOf('=')
+      const name = equals < 0 ? item : item.slice(0, equals)
+      if (own.inline?.long.startsWith(name) === true) return given(equals < 0 ? '' : item.slice(equals + 1))
       // A long option may be written short of its end; `whole` ones take no value, though they also begin one that does.
       if (own.itself?.long.some(name => name.startsWith(item)) === true) as = own.itself.as
       at += !item.includes('=') && own.whole?.includes(item) !== true && own.long.some(name => name.startsWith(item)) ? 2 : 1
@@ -831,6 +1037,7 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: n
       let takes = false
       for (let i = 1; i < item.length; i++) {
         if (own.short.includes(item[i]!)) { takes = i === item.length - 1; break }
+        if (own.inline?.short === item[i]) return given(item.slice(i + 1))
         if (own.itself?.short.includes(item[i]!) === true) as = own.itself.as
       }
       at += takes ? 2 : 1
@@ -843,9 +1050,50 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): { at: n
   return found()
 }
 
+/** How many times one segment's words are cut again out of a string. */
+const INLINE_CUTS_MAX = 3
+/** What stands for the program of a segment that is not walked: cut more times than that, or its words not known. No program is named so. */
+const UNWALKED = '\u0000unwalked'
+
+/**
+ * The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. When the
+ * string's own quotes are no longer known (`unquoted`), nothing is guessed: a `#` that begins the string comments it all
+ * out; with an option or an assignment before the program, which may have had a quoted value with spaces or a `#` in it,
+ * the string is not walked; otherwise every word stands, since a `#` among a program's arguments may have been quoted.
+ */
+function envWords(text: string, unquoted = false): string[] {
+  const spaced = text.replace(/\\_/g, ' ')
+  if (unquoted) {
+    const all = words(spaced), first = all[0] ?? ''
+    if (first.startsWith('#')) return []
+    return first.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(first) ? [UNWALKED] : all
+  }
+  let quote = ''
+  for (let i = 0; i < spaced.length; i++) {
+    const ch = spaced[i]!
+    if (quote !== '') { if (ch === quote) quote = '' }
+    else if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '#' && (i === 0 || /\s/.test(spaced[i - 1]!))) return words(spaced.slice(0, i))
+  }
+  return words(spaced)
+}
+
+/** Whether somewhere in a command a string that is cut into words is not walked. */
+function cutsTooDeep(command: string, depth = 0): boolean {
+  const text = withoutHeredocs(command)
+  if (depth < 3 && substitutions(text).some(inner => cutsTooDeep(inner, depth + 1))) return true
+  return segments(text).some(segment => {
+    const w = fromProgram(words(redirections(segment).command))
+    if (w[0] === UNWALKED) return true
+    if (depth >= 3 || !SHELLS.has((w[0]?.split('/').pop() ?? '').toLowerCase())) return false
+    const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+    return at >= 0 && w[at + 1] !== undefined && cutsTooDeep(w[at + 1]!, depth + 1)
+  })
+}
+
 /** The segment's words from its program on: assignments, {@link BEFORE_PROGRAM} and grouping marks are not the program. */
-function fromProgram(list: readonly string[]): string[] {
-  let at = 0
+function fromProgram(given: readonly string[]): string[] {
+  let list = given, at = 0, cuts = 0
   while (at < list.length) {
     const head = list[at]!.replace(/^[({]+/, '')
     if (head === '' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head) || BEFORE_PROGRAM.has(head)) { at++; continue }
@@ -853,6 +1101,15 @@ function fromProgram(list: readonly string[]): string[] {
     const own = wrapperOf(head)
     if (own !== undefined) {
       const next = wrappedAt(list, at, own)
+      if (next.inline !== undefined) {
+        // A shell's command is judged as `sh -c` is, with that walk's own limit on depth.
+        if (own.inline!.by === 'shell') return ['sh', '-c', next.inline]
+        // Strings cut into words again and again: past the limit the command is not walked (see cutsTooDeep).
+        if (++cuts > INLINE_CUTS_MAX) return [UNWALKED]
+        list = [head, ...envWords(next.inline, next.unquoted === true), ...list.slice(next.at)]
+        at = 0
+        continue
+      }
       if (next.as !== undefined) return [next.as, ...list.slice(next.at)]
       at = next.at
       continue
@@ -973,7 +1230,7 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
     const w = fromProgram(all)
     // `YGL_HOME=` among the words before the program (an assignment, or `env`'s) is what the program sees.
     let segYglHome: string | undefined
-    for (const word of all.slice(0, all.length - w.length)) {
+    for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
       const yglAssign = /^YGL_HOME=(.*)$/.exec(word)
       if (yglAssign !== null) segYglHome = yglAssign[1]!
     }
@@ -1004,6 +1261,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
 
     // A redirect reads or writes its target: < file reads it, > file writes it.
     for (const target of targets) recordMatch(target)
+    // Cut out of strings more times than is walked: what it does is not known, so the kind counts, whoever asked.
+    if (w[0] === UNWALKED) { hitCard = true; unresolved = true; continue }
     if (w.length === 0) {
       if (segYglHome !== undefined) exportedYglHome = segYglHome
       continue
@@ -1312,11 +1571,14 @@ function fileTargets(args: unknown): string[] {
  */
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
-  if (text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)) {
+  const tooLong = text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)
+  // Only `env` cuts a string into words, so only a command that names it is looked at.
+  const nested = !tooLong && text !== undefined && SHELL_TOOLS.has(tool) && text.includes('env') && cutsTooDeep(text)
+  if (text !== undefined && (tooLong || nested)) {
     // Nothing is known of what it opens, so only the same text again, run in the same directory, may share its card.
     const directory = field(args, ['workdir', 'cwd', 'Cwd']) ?? ''
     const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
-    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true }
+    return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
   }
   const kinds = credentialAccess(args)
   if (kinds.length === 0) return { kinds, card: [] }

@@ -49,7 +49,7 @@ describe('#931 R1c a2a_ticket_read kind context', () => {
   it('the observer reads its member\'s newest turns through the real tool; the owner\'s words stay redacted; one audit row, no text', async () => {
     const f = fixture(() => LOG)
     await withTools(f.h, async run => {
-      const out = await run(o, { kind: 'context', session_id: m, turns: 2 })
+      const out = await run(o, { kind: 'context', session_id: m, view: 'turns', turns: 2 })
       expect(out.isError).toBeFalsy()
       expect(out.value).toMatchObject({ ok: true, session: m, view: 'turns', truncated: false })
       const text = JSON.stringify(out.value)
@@ -92,15 +92,15 @@ describe('#931 R1c a2a_ticket_read kind context', () => {
     expect(f.asked).toEqual([])
     expect(f.audits()).toEqual([])
     // the same team still serves its local member
-    expect(f.h.observerContext(o, { session_id: m })).toMatchObject({ ok: true, session: m })
+    expect(f.h.observerContext(o, { session_id: m, view: 'turns' })).toMatchObject({ ok: true, session: m })
     expect(f.asked).toEqual([m])
     await f.h.stop()
   })
   it('a host without a log reader, or a reader that throws, answers no-log', async () => {
     const none = fixture()
-    expect(none.h.observerContext(o, { session_id: m })).toMatchObject({ ok: false, code: 'no-log' })
+    expect(none.h.observerContext(o, { session_id: m, view: 'turns' })).toMatchObject({ ok: false, code: 'no-log' })
     const broken = fixture(() => { throw new Error('/Users/secret/log unreadable') })
-    const out = broken.h.observerContext(o, { session_id: m })
+    const out = broken.h.observerContext(o, { session_id: m, view: 'turns' })
     expect(out).toMatchObject({ ok: false, code: 'no-log' })
     expect(JSON.stringify(out)).not.toContain('/Users/secret')
     await none.h.stop(); await broken.h.stop()

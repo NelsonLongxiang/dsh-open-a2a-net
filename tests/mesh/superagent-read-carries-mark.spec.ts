@@ -108,7 +108,7 @@ describe('#931 a read passes the session mark on', () => {
   afterAll(async () => { await ctx.fiber.dispose(); vi.unstubAllGlobals() })
 
   it('reading an unmarked teammate marks nobody', async () => {
-    const out = await read({ kind: 'context', session_id: MEMBER })
+    const out = await read({ kind: 'context', session_id: MEMBER, view: 'turns' })
     expect(out.value).toMatchObject({ ok: true, session: MEMBER })
     expect(out.value).not.toHaveProperty('carries_external')
     expect(marks()[OBSERVER]).toBeUndefined()
@@ -117,13 +117,13 @@ describe('#931 a read passes the session mark on', () => {
   it('reading a marked teammate\'s context marks the observer, and the answer says so', async () => {
     await markSession(MEMBER)
     expect(marks()[MEMBER]).toBe('a2a-teams')
-    const out = await read({ kind: 'context', session_id: MEMBER })
+    const out = await read({ kind: 'context', session_id: MEMBER, view: 'turns' })
     expect(out.value).toMatchObject({ ok: true, carries_external: true })
     expect(marks()[OBSERVER]).toBe('a2a-ticket_read')
   })
 
   it('a read that names no marked seat says nothing of the kind', async () => {
-    for (const args of [{ kind: 'context', session_id: ROUTER }, { kind: 'team' }, { kind: 'health' }]) {
+    for (const args of [{ kind: 'context', session_id: ROUTER, view: 'turns' }, { kind: 'team' }, { kind: 'health' }]) {
       expect((await read(args)).value, JSON.stringify(args)).not.toHaveProperty('carries_external')
     }
   })
