@@ -411,3 +411,14 @@ export const Config: s<Config> = s.object({
   routeTimeoutMs: s.number().default(1_800_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
 })
+
+/**
+ * #282 T1: names the deprecated per-half scope keys still present in a raw
+ * configuration object (before schema stripping). The boot resolver ignores
+ * them — `teamScope` alone decides — and warns with exactly this list, so a
+ * config that still carries them is told so instead of silently changing.
+ */
+export function legacyTeamScopeKeys(raw: unknown): string[] {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
+}

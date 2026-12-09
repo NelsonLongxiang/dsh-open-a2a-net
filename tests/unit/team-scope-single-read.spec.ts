@@ -3,7 +3,7 @@
  * T1 (this spec) removed the legacy `teamScopeRouting` / `teamScopeInfo` keys from the schema, so
  * every runtime read under `src/` must go through the single resolution block in `src/index.ts`
  * (`ownerTeamScopeRouting` / `ownerTeamScopeInfo`), and user-facing guidance in `src/tools/info.ts`
- * must point to the unified `teamScope: false` switch rather than `teamScope: false`.
+ * must point to the unified `teamScope` switch and never name the removed per-half keys.
  * The guard now REJECTS any legacy read coming back (zero tolerance — the fallback is gone).
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
@@ -62,7 +62,7 @@ describe('#282 S4-T0: teamScope legacy config reads stay confined to the single 
     expect(index).toContain('config.teamScope === true')
   })
 
-  it('src/tools/info.ts guidance points operators to unified teamScope: false, not the removed per-half key', () => {
+  it('src/tools/info.ts guidance mentions the unified teamScope switch and never the removed per-half keys', () => {
     const info = readFileSync(join(SRC, 'tools/info.ts'), 'utf8')
     expect(info).not.toContain('teamScopeInfo: false')
     expect(info).not.toContain('teamScopeRouting: false')

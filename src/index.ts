@@ -231,7 +231,7 @@ export const name = 'a2a'
 
 export const inject = ['tools', 'timer', 'systemPrompt']
 
-import { Config } from './config.ts'
+import { Config, legacyTeamScopeKeys } from './config.ts'
 import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
@@ -879,7 +879,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // reads as the OPEN plane — `!== false` would silently scope them.
   // Owner ruling 2026-11-18 (simplify D3): one `teamScope` switch for both halves, hot-applied.
   // #282 T1: the deprecated per-half keys are gone — a config that still carries them is told so, and they are ignored.
-  const legacyScopeKeys = [config as unknown as Record<string, unknown>].flatMap(c => (['teamScopeRouting', 'teamScopeInfo'] as const).filter(k => c[k] !== undefined))
+  const legacyScopeKeys = legacyTeamScopeKeys(config)
   if (legacyScopeKeys.length > 0) logger.warn(`a2a: ${legacyScopeKeys.join(' / ')} are no longer supported (removed #282 T1); they are ignored — set teamScope (one switch for routing and information)`)
   let ownerTeamScopeInfo = config.teamScope === true
   let ownerTeamScopeRouting = config.teamScope === true
