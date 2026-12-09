@@ -81,6 +81,25 @@ describe('a preview of a call that names a header', () => {
     expect(redactedPreview({ code: 'type H = {\n  authorization: string;\n  next: "cat notes.txt";\n}' })).toContain('cat notes.txt')
   })
 
+  it('a header named inside a regular expression, not at its start, still begins the statement', () => {
+    for (const code of [
+      'const v = /^authorization/.test(s) ? "tok-SECRET-1234" : ""',
+      'const v = /(?:x-api-key|cookie)/i.exec(s) ?? "tok-SECRET-1234"',
+      'const v = /.*authorization$/.test(s) || "tok-SECRET-1234"',
+    ]) expect(redactedPreview({ code }, 400), code).not.toContain('tok-SECRET-1234')
+    // A regular expression that names none starts nothing.
+    expect(redactedPreview({ code: 'const v = /^plain$/.test(s) ? "tok-VISIBLE-1234" : ""' }, 400)).toContain('tok-VISIBLE-1234')
+  })
+
+  it('what a statement carries past twenty lines is read as it is, as before any masking existed', () => {
+    const code = `log(h.authorization, (\n${Array.from({ length: 24 }, (_, n) => `  "word${String(n + 1).padStart(2, '0')}",`).join('\n')}\n))`
+    const shown = redactedPreview({ code }, 4000)
+    // The twentieth line break still carries the statement; the twenty-first does not.
+    expect(shown).not.toContain('word20')
+    expect(shown).toContain('word21')
+    expect(shown).toContain('word24')
+  })
+
   it('no statement runs on past twenty lines', () => {
     const code = `log(h.authorization, (\n${'next(\n'.repeat(22)}exec("cat notes.txt")`
     expect(redactedPreview({ code }, 800)).toContain('cat notes.txt')
