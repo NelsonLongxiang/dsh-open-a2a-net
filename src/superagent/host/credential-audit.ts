@@ -183,7 +183,8 @@ function wordsAsRun(command: string, depth = 0): string[] {
 /** For a shell call whose words may end at a mark, those words. A command that cannot be walked leaves the scan of its text to speak. */
 function endedByCommand(args: unknown): string[] {
   const command = field(args, ['command', 'CommandLine'])
-  if (command === undefined || !/[;|&()`<>]|\\_/.test(command)) return []
+  // Quotes too: a name written in pieces (`"a"b`) is one word once they are off.
+  if (command === undefined || !/[;|&()`<>"']|\\_/.test(command)) return []
   try { return wordsAsRun(command) } catch { return [] }
 }
 
@@ -684,11 +685,20 @@ function field(args: unknown, names: readonly string[]): string | undefined {
   return undefined
 }
 
-/** A shell-ish word: its text with the quotes taken off. */
-function words(segment: string): string[] {
+/**
+ * A shell-ish word: its text with the quotes taken off. A word is what runs between spaces, a quoted stretch counted whole
+ * whether it opens the word or sits inside it (`name="a b"`). A backslash and the character after it are taken together, so
+ * an escaped quote opens nothing; a quote that never closes is kept as the character it is. One pass, no backtracking over
+ * the rest of the text for each quote that fails to close.
+ */
+export function words(segment: string): string[] {
   const out: string[] = []
-  const re = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g
-  for (let m = re.exec(segment); m !== null; m = re.exec(segment)) out.push(m[1] ?? m[2] ?? m[3] ?? '')
+  let word: string | undefined
+  for (const m of segment.matchAll(/(\s+)|(\\\S)|"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S)/g)) {
+    if (m[1] !== undefined) { if (word !== undefined) out.push(word); word = undefined; continue }
+    word = (word ?? '') + (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '')
+  }
+  if (word !== undefined) out.push(word)
   return out
 }
 
