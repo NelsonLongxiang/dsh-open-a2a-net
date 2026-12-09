@@ -124,6 +124,12 @@ describe('summary view (#931 R1e)', () => {
       expect(h.observerContext('session-o', { session_id: 'session-m' })).toMatchObject({ ok: true, view: 'summary', state: 'idle', openTicketCount: 1, openTickets: [{ id, title: '一件事' }],
         lastReport: { ticketId: id, state: 'progress', summary: '解析器已写完' }, queues: { queued: 1, steered: 0 }, lastStopReason: 'completed', recentSelfChecks: [{ kind: 'wrap-up' }], lessonBalance: { right: 1, wrong: 0 } })
       expect(h.observerContext('session-o', { session_id: 'session-r' })).toMatchObject({ ok: true, role: 'router', openTicketCount: 0, lastReport: null })
+      // Of the reports on several tickets, the newest one is the last report — in whichever order the store lists them.
+      for (const [other, at, words] of [['t-older', '2020-01-01T00:00:00.000Z', '很早的回报'], ['t-newest', '2099-01-01T00:00:00.000Z', '最新的回报'], ['t-middle', '2030-01-01T00:00:00.000Z', '中间的回报']] as const) {
+        h.store.atomic(() => h.store.tickets.save({ ...h.store.tickets.get(id)!, id: other, ended: { outcome: 'done', at }, assignments: [{ id: `a-${other}`, state: 'ended', createdAt: at, report: { state: 'ready', summary: words, at } }] } as never))
+      }
+      vi.spyOn(h.executor, 'lastMemberOf').mockReturnValue('session-m')
+      expect(h.observerContext('session-o', { session_id: 'session-m' })).toMatchObject({ lastReport: { ticketId: 't-newest', summary: '最新的回报' }, openTicketCount: 1 })
       const audit = join(home, 'superagent', 'observer-context-audit.jsonl')
       expect(readFileSync(audit, 'utf8')).not.toContain('解析器')
     } finally { await h.stop() }
