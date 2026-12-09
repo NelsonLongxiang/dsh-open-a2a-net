@@ -175,7 +175,9 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
       if (text === undefined || text.trim() === '') return bad('answer', 'text: the note for the ticket')
       return { command: 'answer', ...deps.note(actor, ticket_id, text) }
     }
-    // An option is a decision on the ticket's card: it goes through the decision gate, with the card named and its generation.
+    // An option is a decision on the ticket's card: it goes through the decision gate, with the card named and its generation,
+    // and it needs the owner's leave to decide, which is its own line in the scope: `answer` alone is not that.
+    if (userCommandStatus(deps.scope(), 'decide') !== 'allowed') return refuse('not-in-scope', 'answer', 'answering with an option is a decision: the owner has not allowed decide for the assistant')
     const given = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() !== '' ? (args[key] as string) : undefined
     const card_id = given('card_id'), generation = given('generation'), option = given('option')
     if (card_id === undefined || generation === undefined || option === undefined || text === undefined || text.trim() === '') return bad('answer', 'to answer with an option, give card_id, generation, option and text (the reason)')

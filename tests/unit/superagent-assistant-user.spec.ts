@@ -352,8 +352,23 @@ describe('the write commands', () => {
     expect(f.writes).toHaveLength(2)
   })
 
+  it('answer with an option needs decide in the scope as well: answer alone leaves a note and nothing more', () => {
+    const only = fixture(on(['answer']))
+    const full = { ticket_id: 't-1', card_id: 'card-1', generation: 'g-1', option: 'o1', text: 'because' }
+    expect(only.call({ command: 'answer', args: full })).toMatchObject({ ok: false, code: 'not-in-scope', command: 'answer' })
+    expect(only.writes).toEqual([])
+    // The note path is still open to it, and the decision path opens with decide.
+    expect(only.call({ command: 'answer', args: { ticket_id: 't-1', text: 'a note' } })).toMatchObject({ ok: true })
+    expect(only.writes.map(row => row[0])).toEqual(['note'])
+    const both = fixture(on(['answer', 'decide']))
+    expect(both.call({ command: 'answer', args: full })).toMatchObject({ ok: true, state: 'applied' })
+    expect(both.writes.map(row => row[0])).toEqual(['answerWithOption'])
+    const decideOnly = fixture(on(['decide']))
+    expect(decideOnly.call({ command: 'answer', args: full })).toMatchObject({ ok: false, code: 'not-in-scope' })
+  })
+
   it('answer with an option is a decision: it needs the card, its generation, the option and the text as the reason, and never becomes a note', () => {
-    const f = fixture(on(['answer']))
+    const f = fixture(on(['answer', 'decide']))
     const full = { ticket_id: 't-1', card_id: 'card-1', generation: 'g-1', option: 'o1', text: 'because' }
     expect(f.call({ command: 'answer', args: full })).toEqual({ ok: true, command: 'answer', state: 'applied' })
     expect(f.writes).toEqual([['answerWithOption', 'obs', { ticket_id: 't-1', card_id: 'card-1', generation: 'g-1', option: 'o1', reason: 'because' }]])

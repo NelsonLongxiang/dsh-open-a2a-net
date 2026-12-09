@@ -193,6 +193,28 @@ describe('request', () => {
 })
 
 describe('scope', () => {
+  it('answering with an option does not decide the question when the owner listed answer but not decide', async () => {
+    const f = fixture()
+    try {
+      const question = 'a pending question'
+      f.host.store.atomic(() => f.host.store.tickets.save({ id: 'ticket-1', title: 'fixture', updatedAt: new Date(T0).toISOString(), createdAt: new Date(T0).toISOString(), attention: { id: 'q1', question }, inputs: [], undelivered: [], assignments: [], channels: [], origin: { triggerId: 'wb-x', triggerIds: [] } } as never))
+      vi.spyOn(f.host.executor, 'memberOfTicket').mockReturnValue({ member: worker } as never)
+      vi.spyOn(f.host, 'pass').mockImplementation(() => undefined as never)
+      f.book.forTicket({ ticketId: 'ticket-1', question, questionVersion: 'q1', by: worker, at: new Date(f.clock.now).toISOString(), spec })
+      const row = f.cards().find(item => item.eligible)!
+      const presetOf = (who: string) => who === observer ? 'superagent-observer' : who === router ? 'superagent-router' : 'superagent-member'
+      expect(f.host.saveSettings({ canvas: 'team', router, assistantScope: { enabled: true, allow: ['answer'] } }, () => true, presetOf)).toMatchObject({ ok: true })
+      const args = { ticket_id: 'ticket-1', card_id: row.cardId, generation: row.generation, option: 'o1', text: 'the first option fits' }
+      expect(f.user(observer, { command: 'answer', args })).toMatchObject({ ok: false, code: 'not-in-scope' })
+      expect(f.book.get(row.cardId)?.observerDecision).toBeUndefined()
+      expect(f.host.store.tickets.get('ticket-1')!.attention).toBeDefined()
+      expect(f.user(observer, { command: 'answer', args: { ticket_id: 'ticket-1', text: 'a note only' } })).toMatchObject({ ok: true })
+      expect(f.book.get(row.cardId)?.observerDecision).toBeUndefined()
+      expect(f.host.saveSettings({ canvas: 'team', router, assistantScope: { enabled: true, allow: ['answer', 'decide'] } }, () => true, presetOf)).toMatchObject({ ok: true })
+      expect(f.user(observer, { command: 'answer', args })).toMatchObject({ ok: true, state: 'applied' })
+    } finally { await f.host.stop() }
+  })
+
   it('none of the writes runs when the owner has not listed it', async () => {
     const f = fixture()
     try {
