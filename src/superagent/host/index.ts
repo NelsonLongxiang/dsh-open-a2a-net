@@ -4062,6 +4062,40 @@ export class SuperagentHost {
     catch { this.d.logger.warn('superagent: observer receipt %s is stored, wake unconfirmed', decision.id) }
   }
 
+  /**
+   * #931 A (design §5): whoever received the observer's decision learns that the owner corrected it. A member's question
+   * whose ticket is still open gets one host note on that ticket, delivered as any later input is; a router or an observer
+   * is woken to read its receipt. A decision that never reached anyone has nobody to tell.
+   */
+  private tellObserverCorrection(card: StoredCard, decision: ObserverDecision, corrected: number, at: string): void {
+    const target = decision.target
+    if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
+    if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return
+    if (target.kind === 'ticket-answer') {
+      const words = (index: number): string => (card.options[index] ?? '').slice(0, 200)
+      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的「${words(decision.option)}」更正为「${words(corrected)}」。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
+      const noteId = `${decision.id}:correction`
+      const noted = this.store.atomic(() => {
+        const ticket = this.store.tickets.get(target.ticketId)
+        if (ticket === undefined || ticket.ended !== undefined || !this.ticketObserverReceipt(decision)) return false
+        ticket.inputs.push(authoredNote({ id: noteId, kind: 'note', text, at }, 'host'))
+        // Undelivered until it has reached the holder, as any later input on a ticket is.
+        ticket.undelivered.push(noteId)
+        ticket.updatedAt = at > ticket.updatedAt ? at : ticket.updatedAt
+        this.store.tickets.save(ticket)
+        return true
+      })
+      if (!noted) return
+      const fresh = this.store.tickets.get(target.ticketId)
+      const running = fresh?.assignments.find(item => item.state === 'running')
+      if (fresh !== undefined && running !== undefined) this.executor.deliver(fresh, running)
+      else this.pass()
+      return
+    }
+    const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts'
+    this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`)
+  }
+
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
     if (!this.decisions.observerStorageReady) return { ok: false, code: 'storage' }
     if (ticketId === undefined && session !== this.settingsValue.router && !this.isObserver(session)) return { ok: false, code: 'not-router' }
@@ -4137,7 +4171,9 @@ export class SuperagentHost {
           at,
         )
       }
-      // A matching recorded answer can display its correction. No new instruction or ticket is created.
+      // The correction is a record: nothing is undone or carried out, and no request or ticket is created.
+      try { this.tellObserverCorrection(card, decision, index, at) }
+      catch { this.d.logger.warn('superagent: correction of %s is stored, telling its holder is unconfirmed', decision.id) }
       return { ok: true, corrected: true }
     } catch { return { ok: false, code: 'storage', error: '处理结果未确认，请核对原记录。' } }
   }
