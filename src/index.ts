@@ -1303,6 +1303,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * is the addressed target by definition).
    * @returns the wake outcome: a flight, or the reason none was started.
    */
+  /** Whether the team names a joined session of this host that is running but archived, its node still mounted or not. */
+  const runsArchived = (team: string, skipId?: string): boolean => {
+    const isArchived = archivedSessionFilter()
+    if (isArchived === undefined) return false
+    const canvas = parseCanvasTeamName(team)
+    const members = canvas === undefined ? [] : canvasLocalMembersOf(canvas, true)
+    return [...new Set([...joinedSessions.list(), ...sessionNodes.keys()])].some(id => id !== skipId && isArchived(id)
+      && (liveRoots.has(id) || sessionNodes.has(id)) && (`${config.team}/${id8(id)}` === team || members.includes(id)))
+  }
+
   const wakeColdTeam = (team: string, skipId?: string): ColdWake => {
     // F7 (wake-intent self-heal): a boot-time transient can prune the
     // in-memory intent while joined.json still holds it (memory/file
@@ -1320,9 +1330,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // the routing priority; an archived member never wakes; the initiator
     // itself is skipped — issue #41, the self-route rule on canvas tiers).
     const id = aliasId ?? canvasColdMemberId(parseCanvasTeamName(team), skipId)
-    // An archived session never wakes: archive is closure, not sleep — to
-    // the caller the team simply has no wakeable match.
-    if (id === undefined) return { kind: 'no-match' }
+    // #1291: a running session that is archived is that closure too, not a miss to look for elsewhere.
+    // An archived session never wakes: archive is closure, not sleep.
+    if (id === undefined) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
     // An archived match is its own honest signal: the intent and the session
     // both exist — archive closure is why the wake refuses (the archived
     // shape reading as "no cold match" cost a double-host diagnosis on
@@ -1341,7 +1351,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
    *  closure, so the honest answer names the restore remedy instead of
    *  claiming "no cold match". */
   const archivedColdMatchText = (team: string): string =>
-    `A cold joined session matches team "${team}" but it is archived — archive is closure, so archived sessions never wake. Restore the session from the workspace archive to make it routable.`
+    `A joined session matches team "${team}" but it is archived — archive is closure, so archived sessions never wake and nothing is delivered to them. Restore the session from the workspace archive to make it routable, then send again.`
   /** Route-error text for the matched-but-unwakeable shape: names the missing
    *  face and the manual remedy instead of claiming "no cold match". */
   const noWakeFaceText = (team: string): string =>
@@ -1367,13 +1377,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * state read — the panel's poll makes a mid-session archive disappear
    * within one poll interval.
    */
+  /** #1291: running sessions whose node the archive took down. */
+  const archivePruned = new Set<string>()
+  /** #1291: put those nodes back once the session is restored; a running session is not created again, so nothing else would. */
+  const remountRestored = (): void => {
+    if (archivePruned.size === 0) return
+    const isArchived = archivedSessionFilter()
+    for (const id of [...archivePruned]) {
+      if (isArchived?.(id) === true) continue
+      archivePruned.delete(id)
+      const agent = liveRoots.get(id)
+      if (agent === undefined || !joinedSessions.has(id) || sessionNodes.has(id)) continue
+      mountSessionNode(agent)
+      nodeBinder.mount(agent)
+      logger.info(`a2a: restored session ${id8(id)} is back on the node network`)
+    }
+  }
   const pruneArchivedJoins = (): void => {
+    remountRestored()
     const isArchived = archivedSessionFilter()
     if (isArchived === undefined) return
     for (const id of joinedSessions.list()) {
       if (!isArchived(id)) continue
       try { revokeCanvasMember(id, 'archive') } catch (error) { logger.error('canvas archive suspension failed: %s', String(error)); continue }
-      sessionNodes.delete(id)
+      if (sessionNodes.delete(id)) archivePruned.add(id)
       // Sections come back at the next mount (re-publish) if this archived reading was transient; the row stays.
       nodeBinder.suspend(id)
       // The archived session's JOIN INTENT is retained: deleting it was the
@@ -1576,7 +1603,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const prefix = `${config.team}/`
     if (!team.startsWith(prefix)) return undefined
     const suffix = team.slice(prefix.length)
-    return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix)
+    remountRestored()
+    const isArchived = archivedSessionFilter()
+    return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
+  }
+
+  /**
+   * #1291: a session's node when it may be handed something. An archived session's node can stay mounted until the next
+   * state read; the host accepts a message for it and then refuses the turn, so nothing is handed to it.
+   */
+  function deliverableNode(id: string): Agent | undefined {
+    remountRestored()
+    return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
   }
 
   /**
@@ -1605,7 +1643,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (name === undefined) return undefined
     for (const id of canvasLocalMembersOf(name, true)) {
       if (id === skipId) continue
-      const agent = sessionNodes.get(id)
+      const agent = deliverableNode(id)
       if (agent !== undefined) return agent
     }
     return undefined
@@ -2416,13 +2454,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text, _meta, options) => { const agent = sessionNodes.get(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
     peerSharedFiles: (sender, recipient) => sessionNodes.has(sender) && sessionNodes.has(recipient),
     deliverPeerMessage: (id, message, binding) => {
-      const agent = sessionNodes.get(id)
+      const agent = deliverableNode(id)
       if (agent === undefined || typeof agent.followup !== 'function') return 'refused'
       const task = peerDeliveryId(message, binding)
       try { followupRelay(agent, peerMessageText(message), message.sender, undefined, task, binding, false) }
@@ -5275,6 +5313,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // member slot never makes the team local — an exempt local tier must
       // fall through to the remote members instead of echoing home.
       || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
+      // #1291: a canvas whose only local member is archived is still this host's to answer, with the archive remedy.
+      || (canvasName !== undefined && runsArchived(team, callerNodeId))
     // gh#45 CLI mailbox: a delivery targeting a DEPOSITED CLI handle is
     // local by definition — it lands in the deposit's mailbox (the CLI
     // polls while alive; receipts and messages never wake anything).
