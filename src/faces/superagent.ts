@@ -28,7 +28,7 @@ import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
-import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
+import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsBrowserOwnerAlone, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, issueOwnerDelegate, parseOwnerDelegates, readOwnerDelegateAudit, revokeOwnerDelegate } from '../superagent/host/owner-delegate.ts'
 import { OwnerPairings } from '../superagent/host/owner-pairing.ts'
 import { scopeRefusal, validOwnerScope, type OwnerAction } from '../superagent/host/owner-delegate-scope.ts'
@@ -349,8 +349,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const save = (): void => { send(200, sa.saveSettings(fields.settings, id => joinedSessions.has(id) && archivedSessionFilter()?.(id) !== true, sessionPresetOf, 'owner')) }
               // A shell on this machine passes the control route; a rule change needs what only the owner's browser holds (design D10).
               if (!touchesRules(fields.settings)) { save(); return }
-              const observerRule = fields.settings !== null && typeof fields.settings === 'object' && Object.hasOwn(fields.settings, 'observerDecides')
-              if (requireBrowserOwner(req, send, !observerRule)) save()
+              if (requireBrowserOwner(req, send, !needsBrowserOwnerAlone(fields.settings))) save()
               return
             } else if (fields.action === 'sync-github-allowed') {
               // Design github-issues G6, G7: add the repositories' collaborators with push access to allowed.github; owner only.
