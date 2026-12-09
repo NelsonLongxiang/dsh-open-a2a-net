@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** #931 R3a: which events a team's assistant is told, from one beat to the next. Synthetic teams, injected clock. */
 import { describe, expect, it } from 'vitest'
-import { ASSISTANT_EVENT_CODES, DEFAULT_EVENT_CONFIG, FRESH_STATE, parseEngineState, parseEventConfig, stepAssistantEvents, type CardSnapshot, type EngineState, type EventConfig, type SeatSnapshot, type TeamSnapshot } from '../../src/superagent/host/assistant-events.ts'
+import { ASSISTANT_EVENT_CODES, DEFAULT_EVENT_CONFIG, eventKey, FRESH_STATE, parseEngineState, parseEventConfig, stepAssistantEvents, type CardSnapshot, type EngineState, type EventConfig, type SeatSnapshot, type TeamSnapshot } from '../../src/superagent/host/assistant-events.ts'
 
 const MIN = 60_000
 const T0 = Date.parse('2026-12-09T10:00:00.000Z')
@@ -33,11 +33,12 @@ describe('the thresholds', () => {
     expect(parseEventConfig({})).toEqual(DEFAULT_EVENT_CONFIG)
     expect(parseEventConfig({ idleMin: 3, pile: 5 })).toEqual({ ...DEFAULT_EVENT_CONFIG, idleMin: 3, pile: 5 })
     expect(parseEventConfig({ cooldownMin: 30 })).toEqual({ ...DEFAULT_EVENT_CONFIG, cooldownMin: 30 })
-    expect(DEFAULT_EVENT_CONFIG).toMatchObject({ idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60 })
+    expect(DEFAULT_EVENT_CONFIG).toMatchObject({ idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60, maxPerHour: 12 })
+    expect(parseEventConfig({ maxPerHour: 30 })).toEqual({ ...DEFAULT_EVENT_CONFIG, maxPerHour: 30 })
   })
 
   it('refuse a threshold that is not a whole number in range, an unknown name, and an unknown event', () => {
-    for (const bad of [null, 7, 'x', [1], { idleMin: 0 }, { idleMin: 1.5 }, { idleMin: '10' }, { idleMin: 1441 }, { freeMin: -1 }, { haltMin: Number.NaN }, { quietMin: null }, { cardWaitMin: 0 }, { cooldownMin: 0 }, { cooldownMin: 1441 }, { pile: 0 }, { pile: 101 }, { pile: 2.5 }, { nope: 1 }, { on: 'IDLE' }, { on: ['NOPE'] }, { on: ['idle'] }, { on: [7] }]) {
+    for (const bad of [null, 7, 'x', [1], { idleMin: 0 }, { idleMin: 1.5 }, { idleMin: '10' }, { idleMin: 1441 }, { freeMin: -1 }, { haltMin: Number.NaN }, { quietMin: null }, { cardWaitMin: 0 }, { cooldownMin: 0 }, { cooldownMin: 1441 }, { maxPerHour: 0 }, { maxPerHour: 101 }, { maxPerHour: 1.5 }, { maxPerHour: '12' }, { pile: 0 }, { pile: 101 }, { pile: 2.5 }, { nope: 1 }, { on: 'IDLE' }, { on: ['NOPE'] }, { on: ['idle'] }, { on: [7] }]) {
       expect(typeof parseEventConfig(bad), JSON.stringify(bad)).toBe('string')
     }
     expect(parseEventConfig({ idleMin: 1, quietMin: 1440, pile: 100 })).toMatchObject({ idleMin: 1, quietMin: 1440, pile: 100 })
@@ -420,6 +421,77 @@ describe('one beat is one message', () => {
     const b = stepAssistantEvents(a.state, team(1, seats), DEFAULT_EVENT_CONFIG)
     expect(b.events).toEqual([])
     expect(b.state).toEqual(a.state)
+  })
+})
+
+describe('holding an event back', () => {
+  const none = (): boolean => false
+  const stuckSeat = (over: Partial<SeatSnapshot> = {}): SeatSnapshot => seat('m1', { idle: true, openTickets: 1, lastReport: 'working', ...over })
+
+  it('names an event by its code, what it is about and, for a card, why', () => {
+    expect(eventKey({ code: 'IDLE', subject: 'm1', detail: {} })).toBe('IDLE:m1:')
+    expect(eventKey({ code: 'HALT', detail: {} })).toBe('HALT::')
+    expect(eventKey({ code: 'BACK', of: 'IDLE', subject: 'm1', detail: {} })).toBe('BACK(IDLE):m1:')
+    expect(eventKey({ code: 'CARD', subject: 'c1', detail: { reason: 'waiting', minutes: 20 } })).toBe('CARD:c1:waiting')
+  })
+
+  it('tells everything when nothing is held back', () => {
+    const state = beatsOn('IDLE', listening, [[0, [stuckSeat()]]]).state
+    expect(stepAssistantEvents(state, team(10, [stuckSeat()]), only('IDLE'), () => true).events).toHaveLength(1)
+    expect(stepAssistantEvents(state, team(10, [stuckSeat()]), only('IDLE')).events).toHaveLength(1)
+  })
+
+  it('leaves a held-back event untold, and tells it on the first beat that may', () => {
+    const state = beatsOn('IDLE', listening, [[0, [stuckSeat()]]]).state
+    const held = stepAssistantEvents(state, team(10, [stuckSeat()]), only('IDLE'), none)
+    expect(held.events).toEqual([])
+    expect(held.state.conditions['IDLE:m1']).toMatchObject({ told: undefined })
+    const later = stepAssistantEvents(held.state, team(11, [stuckSeat()]), only('IDLE'))
+    expect(later.events.map(e => e.code)).toEqual(['IDLE'])
+    expect(later.state.conditions['IDLE:m1']).toMatchObject({ told: 'told' })
+  })
+
+  it('holds back only the events it is asked to, and the rest are told and kept as told', () => {
+    const seats = [seat('m1', { queued: 5 }), seat('m2', { queued: 5 })]
+    const state = beatsOn('PILE', listening, [[0, [seat('m1'), seat('m2')]]]).state
+    const out = stepAssistantEvents(state, team(1, seats), only('PILE'), key => key === 'PILE:m1:')
+    expect(out.events.map(e => e.subject)).toEqual(['m1'])
+    expect(out.state.conditions['PILE:m1']).toMatchObject({ told: 'told' })
+    expect(out.state.conditions['PILE:m2']).toMatchObject({ told: undefined })
+  })
+
+  it('leaves a held-back carried-over event adopted, to be told later', () => {
+    const first = stepAssistantEvents(FRESH_STATE, team(0, [seat('m1', { queued: 5 })]), only('PILE'))
+    const held = stepAssistantEvents(first.state, team(60, [seat('m1', { queued: 5 })]), only('PILE'), none)
+    expect(held.events).toEqual([])
+    expect(held.state.conditions['PILE:m1']).toMatchObject({ told: 'adopted' })
+    expect(stepAssistantEvents(held.state, team(61, [seat('m1', { queued: 5 })]), only('PILE')).events).toMatchObject([{ code: 'PILE', detail: { carriedOver: true } }])
+  })
+
+  it('leaves a held-back recovery to be told later, with the evidence still needed', () => {
+    const told = beatsOn('PILE', listening, [[0, [seat('m1')]], [1, [seat('m1', { queued: 5 })]]]).state
+    const held = stepAssistantEvents(told, team(2, [seat('m1', { queued: 0 })]), only('PILE'), none)
+    expect(held.events).toEqual([])
+    expect(held.state.conditions['PILE:m1']).toMatchObject({ told: 'told' })
+    expect(stepAssistantEvents(held.state, team(3, [seat('m1', { queued: 0 })]), only('PILE')).events.map(e => e.code)).toEqual(['BACK'])
+  })
+
+  it('leaves a held-back card as it was: new is new again, stale stays to be told, waiting and carried-over wait', () => {
+    const seats = [seat('m1')]
+    const fresh = stepAssistantEvents(listening, team(0, seats, { cards: [card('c1', 0)] }), only('CARD'), none)
+    expect(fresh.events).toEqual([]); expect(fresh.state.cards).toEqual({})
+    expect(stepAssistantEvents(fresh.state, team(1, seats, { cards: [card('c1', 0)] }), only('CARD')).events).toMatchObject([{ detail: { reason: 'new' } }])
+    const known = stepAssistantEvents(listening, team(0, seats, { cards: [card('c1', 0)] }), only('CARD')).state
+    const staleHeld = stepAssistantEvents(known, team(1, seats, { cards: [card('c1', 0, true)] }), only('CARD'), none)
+    expect(staleHeld.events).toEqual([]); expect(staleHeld.state.cards.c1).toMatchObject({ stale: false })
+    expect(stepAssistantEvents(staleHeld.state, team(2, seats, { cards: [card('c1', 0, true)] }), only('CARD')).events).toMatchObject([{ detail: { reason: 'stale' } }])
+    const waitHeld = stepAssistantEvents(known, team(16, seats, { cards: [card('c1', 0)] }), only('CARD'), none)
+    expect(waitHeld.events).toEqual([]); expect(waitHeld.state.cards.c1).toMatchObject({ waitTold: false })
+    expect(stepAssistantEvents(waitHeld.state, team(17, seats, { cards: [card('c1', 0)] }), only('CARD')).events).toMatchObject([{ detail: { reason: 'waiting' } }])
+    const adopted = stepAssistantEvents(FRESH_STATE, team(0, seats, { cards: [card('c1', -30)] }), only('CARD')).state
+    const carriedHeld = stepAssistantEvents(adopted, team(60, seats, { cards: [card('c1', -30)] }), only('CARD'), none)
+    expect(carriedHeld.events).toEqual([]); expect(carriedHeld.state.cards.c1).toMatchObject({ adoptedAt: T0 })
+    expect(stepAssistantEvents(carriedHeld.state, team(61, seats, { cards: [card('c1', -30)] }), only('CARD')).events).toMatchObject([{ detail: { reason: 'carried-over' } }])
   })
 })
 

@@ -31,7 +31,9 @@ function open(opts: { home?: string; state?: object; noSeatSource?: boolean; wor
   return { host, home, world, timers, stopped, save, at, file: join(home, 'superagent', 'assistant-events.json') }
 }
 const on = { assistantEvents: { enabled: true } }
-const texts = (world: World) => world.told.map(row => row.text)
+const TOKEN = / \[助理事件 [0-9a-f]{8}\]/g
+/** What was told, without the settlement tokens (they are checked on their own). */
+const texts = (world: World) => world.told.map(row => row.text.replace(TOKEN, ''))
 
 describe('the beat on a host', () => {
   it('is registered once a minute and does the beat when the timer fires, and cleared when the host stops', async () => {

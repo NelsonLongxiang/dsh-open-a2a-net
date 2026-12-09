@@ -40,11 +40,14 @@ export interface EventConfig {
   readonly cardWaitMin: number
   /** What was already true when the listener began is told once, as carried over, if it still holds this long after. */
   readonly cooldownMin: number
+  /** How many events the host tells the observer in an hour, at most: the rest wait for room and are told then. */
+  readonly maxPerHour: number
 }
 
-export const DEFAULT_EVENT_CONFIG: EventConfig = { on: ASSISTANT_EVENT_CODES, idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60 }
+export const DEFAULT_EVENT_CONFIG: EventConfig = { on: ASSISTANT_EVENT_CODES, idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60, maxPerHour: 12 }
 const MINUTES_MAX = 24 * 60
 const PILE_MAX = 100
+const PER_HOUR_MAX = 100
 const NUMBER_KEYS = ['idleMin', 'freeMin', 'haltMin', 'quietMin', 'cardWaitMin', 'cooldownMin'] as const
 
 /**
@@ -55,7 +58,7 @@ export function parseEventConfig(raw: unknown): EventConfig | string {
   if (raw === undefined) return DEFAULT_EVENT_CONFIG
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return 'thresholds must be an object'
   const given = raw as Record<string, unknown>
-  const known = new Set<string>(['on', 'pile', ...NUMBER_KEYS])
+  const known = new Set<string>(['on', 'pile', 'maxPerHour', ...NUMBER_KEYS])
   const extra = Object.keys(given).find(key => !known.has(key))
   if (extra !== undefined) return `${extra} is not a threshold`
   const out: { -readonly [K in keyof EventConfig]: EventConfig[K] } = { ...DEFAULT_EVENT_CONFIG }
@@ -64,6 +67,10 @@ export function parseEventConfig(raw: unknown): EventConfig | string {
     if (value === undefined) continue
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > MINUTES_MAX) return `${key} must be a whole number of minutes from 1 to ${String(MINUTES_MAX)}`
     out[key] = value
+  }
+  if (given.maxPerHour !== undefined) {
+    if (typeof given.maxPerHour !== 'number' || !Number.isInteger(given.maxPerHour) || given.maxPerHour < 1 || given.maxPerHour > PER_HOUR_MAX) return `maxPerHour must be a whole number from 1 to ${String(PER_HOUR_MAX)}`
+    out.maxPerHour = given.maxPerHour
   }
   if (given.pile !== undefined) {
     if (typeof given.pile !== 'number' || !Number.isInteger(given.pile) || given.pile < 1 || given.pile > PILE_MAX) return `pile must be a whole number from 1 to ${String(PILE_MAX)}`
@@ -227,15 +234,24 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
   }
 }
 
+/** What names one event for the host to count and to hold back: the code (or recovery), what it is about and, for a card, why. */
+export function eventKey(event: Pick<AssistantEvent, 'code' | 'of' | 'subject' | 'detail'>): string {
+  return `${event.code}${event.of !== undefined ? `(${event.of})` : ''}:${event.subject ?? ''}:${typeof event.detail.reason === 'string' ? event.detail.reason : ''}`
+}
+
 /**
  * One beat.
  * @param prev - what the host kept from the last beat.
  * @param snap - the team now.
  * @param cfg - the thresholds and which events are on.
+ * @param allowed - whether an event may be told at this beat (the hourly limit): one that may not is left exactly as it was in the
+ * state, so the next beat that has room tells it. Absent: every event.
  * @returns the events to tell together in one message (none when nothing changed), and the state to keep.
  */
-export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: EventConfig): { events: AssistantEvent[]; state: EngineState } {
+export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: EventConfig, allowed: (key: string) => boolean = () => true): { events: AssistantEvent[]; state: EngineState } {
   const events: AssistantEvent[] = []
+  /** Tells an event if it may be told at this beat; false leaves whatever it would have changed as it was. */
+  const tell = (event: AssistantEvent): boolean => { if (!allowed(eventKey(event))) return false; events.push(event); return true }
   const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
   const active = conditionsOf(snap, cfg)
   for (const cond of active) {
@@ -245,11 +261,10 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     if (told === undefined && snap.nowMs - since >= cond.holdMs) {
       // A condition that holds the moment it is first seen, on the first beat ever, was there before the assistant was listening.
       if (!prev.baselined && before === undefined && cond.holdMs === 0) told = 'adopted'
-      else { told = 'told'; events.push({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: cond.detail }) }
+      else if (tell({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: cond.detail })) told = 'told'
     } else if (told === 'adopted' && snap.nowMs - since >= cfg.cooldownMin * MINUTE) {
       // Still holding a cooldown after it was adopted: the team was already in this state when the host came up. Tell it once.
-      told = 'told'
-      events.push({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: { ...cond.detail, carriedOver: true } })
+      if (tell({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: { ...cond.detail, carriedOver: true } })) told = 'told'
     }
     conditions[cond.key] = { since, told }
   }
@@ -268,7 +283,8 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     const recovery = RECOVERY[code]
     if (recovery === undefined || entry.told !== 'told') continue
     const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
-    events.push({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })
+    // A recovery that may not be told yet stays as it was, and is told on a beat that has room.
+    if (!tell({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })) conditions[key] = { since: entry.since, told: entry.told, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
   }
   const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   if (cfg.on.includes('CARD')) {
@@ -278,20 +294,22 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
       const silent = !prev.baselined && before === undefined
       let waitTold = before?.waitTold ?? false
       let adoptedAt = before?.adoptedAt
+      let stale = card.stale
       if (before === undefined) {
         if (silent) adoptedAt = snap.nowMs
-        else events.push({ code: 'CARD', subject: card.id, detail: { reason: 'new' } })
-      } else if (card.stale && !before.stale) events.push({ code: 'CARD', subject: card.id, detail: { reason: 'stale' } })
+        else if (!tell({ code: 'CARD', subject: card.id, detail: { reason: 'new' } })) continue // not recorded: it is new again on a beat with room
+      } else if (card.stale && !before.stale) {
+        if (!tell({ code: 'CARD', subject: card.id, detail: { reason: 'stale' } })) stale = before.stale
+      }
       if (!waitTold && waited) {
-        waitTold = true
-        if (!silent) { events.push({ code: 'CARD', subject: card.id, detail: { reason: 'waiting', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } }); adoptedAt = undefined }
+        if (silent) waitTold = true
+        else if (tell({ code: 'CARD', subject: card.id, detail: { reason: 'waiting', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } })) { waitTold = true; adoptedAt = undefined }
       }
       // A card that was already waiting when the listener began is told once, a cooldown later, if it is still there.
       if (adoptedAt !== undefined && !silent && snap.nowMs - adoptedAt >= cfg.cooldownMin * MINUTE) {
-        adoptedAt = undefined
-        events.push({ code: 'CARD', subject: card.id, detail: { reason: 'carried-over', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } })
+        if (tell({ code: 'CARD', subject: card.id, detail: { reason: 'carried-over', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } })) adoptedAt = undefined
       }
-      cards[card.id] = { stale: card.stale, waitTold, ...(adoptedAt !== undefined ? { adoptedAt } : {}) }
+      cards[card.id] = { stale, waitTold, ...(adoptedAt !== undefined ? { adoptedAt } : {}) }
     }
   }
   events.sort((a, b) => rank(a) - rank(b) || (a.subject ?? '').localeCompare(b.subject ?? '') || String(a.detail.reason ?? '').localeCompare(String(b.detail.reason ?? '')))

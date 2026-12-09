@@ -664,7 +664,9 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_cast serves only the team\'s observer' }
-      return json(h.castCard(me, args)) as Record<string, JsonValue>
+      const cast = h.castCard(me, args)
+      if (cast.ok === true) h.assistantEventsSettle(me, `${String(args.reason ?? '')}\n${String(args.basis ?? '')}`)
+      return json(cast) as Record<string, JsonValue>
     },
   }))
 
@@ -814,6 +816,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const id = String(args.card_id ?? '')
       if (h.isObserver(me) && h.isPeerChannelCard(id) && !await h.checkPeerDecision(id, args.option)) return { ok: false, code: 'not-granted' }
       const out = h.observerOrApproverDecide(me, id, args.generation, args.option, args.reason)
+      if (out.ok === true && typeof args.reason === 'string') h.assistantEventsSettle(me, args.reason)
       // Approving is not delivering (live check): the host sends it now, and the answer reaches the asking ticket as a note.
       return (out.approved === true ? { ...out, note: 'Approved. The host sends the text from the team\'s A2A identity now; whether it went out, and the other team\'s receipt, reach the asking ticket as notes.' } : out) as Record<string, JsonValue>
     },
