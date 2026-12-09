@@ -695,19 +695,49 @@ function field(args: unknown, names: readonly string[]): string | undefined {
 /**
  * A shell-ish word: its text with the quotes taken off. A word is what runs between spaces, a quoted stretch counted whole
  * whether it opens the word or sits inside it (`name="a b"`). A backslash and the character after it are taken together, so
- * an escaped quote opens nothing; a quote that never closes is kept as the character it is. One pass, no backtracking over
- * the rest of the text for each quote that fails to close.
+ * an escaped quote opens nothing; a quote that never closes is kept as the character it is. A substitution (`$( )` or
+ * backticks) is part of its word whatever it holds, spaces included, and stays as it was written: it is read on its own.
+ * One pass, no backtracking over the rest of the text for each quote that fails to close.
  */
 export function words(segment: string): string[] {
   const out: string[] = []
   let word: string | undefined
-  for (const m of segment.matchAll(/(\s+)|(\\\S)|"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S)/g)) {
-    if (m[1] !== undefined) { if (word !== undefined) out.push(word); word = undefined; continue }
-    word = (word ?? '') + (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '')
+  const add = (text: string): void => { word = (word ?? '') + text }
+  for (let i = 0; i < segment.length;) {
+    const ch = segment[i]!
+    if (/\s/.test(ch)) { if (word !== undefined) out.push(word); word = undefined; i++; continue }
+    if (ch === '\\' && i + 1 < segment.length && !/\s/.test(segment[i + 1]!)) { add(segment.slice(i, i + 2)); i += 2; continue }
+    if (ch === '$' && segment[i + 1] === '(') {
+      const stop = Math.min(endOfSub(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '$' && segment[i + 1] === '{') {
+      const stop = Math.min(endOfBrace(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '`') {
+      const close = segment.indexOf('`', i + 1)
+      const stop = close < 0 ? segment.length : close + 1
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '"') {
+      DOUBLE_QUOTED.lastIndex = i
+      const m = DOUBLE_QUOTED.exec(segment)
+      if (m !== null) { add(m[1]!); i += m[0].length; continue }
+    }
+    if (ch === "'") {
+      const close = segment.indexOf("'", i + 1)
+      if (close >= 0) { add(segment.slice(i + 1, close)); i = close + 1; continue }
+    }
+    add(ch); i++
   }
   if (word !== undefined) out.push(word)
   return out
 }
+const DOUBLE_QUOTED = /"((?:[^"\\]|\\.)*)"/y
 
 /** Heredoc bodies are text the command writes or feeds, not a target: cut them before looking at the command. */
 function withoutHeredocs(command: string): string {
@@ -843,8 +873,18 @@ function inlineExecutorCall(verb: string, rest: readonly string[]): { code: stri
 export function segments(command: string): string[] {
   const out: string[] = []
   let current = '', quote = ''
+  // A substitution (`$( )` or backticks) or a `${ }` expansion is one piece of its statement whatever it holds: its own `;`, `|`,
+  // `&&` and line breaks end no statement of the outer command, and its quotes are its own. A substitution is read on its own
+  // (`substitutions`).
+  const substitutionEnd = (at: number): number => {
+    if (command[at] === '`') { const close = command.indexOf('`', at + 1); return close < 0 ? command.length : close + 1 }
+    if (command[at + 1] === '{') return Math.min(endOfBrace(command, at + 2, quote === '"') + 1, command.length)
+    return Math.min(endOfSub(command, at + 2) + 1, command.length)
+  }
+  const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && (command[at + 1] === '(' || command[at + 1] === '{'))
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!
+    if (quote !== "'" && startsSubstitution(i)) { const end = substitutionEnd(i); current += command.slice(i, end); i = end - 1; continue }
     if (quote !== '') {
       current += ch
       if (quote === '"' && ch === '\\' && i + 1 < command.length) { current += command[++i]!; continue }
@@ -1191,6 +1231,34 @@ function endOfSub(command: string, from: number): number {
       const enclosing = outer.pop()
       if (enclosing === undefined) return j
       ;({ double, depth } = enclosing)
+    }
+  }
+  return command.length
+}
+
+/**
+ * Where a `${ }` expansion that opens just before `from` closes: the index of its `}`, or the end of the text when it never
+ * does. Single quotes hide everything up to their partner (unless `inDouble`: the expansion sits inside a double-quoted word, where
+ * a single quote is only a character), double quotes hide a `}`, a backslash escapes the next character, and
+ * a nested `${ }` or `$( )` is read through as a whole, so a `}` inside one closes nothing here.
+ */
+function endOfBrace(command: string, from: number, inDouble = false): number {
+  let single = false, double = false
+  // The quoting state of each enclosing `${ }`, outermost first (a loop, not a recursion: the text may be all `${`).
+  const outer: boolean[] = []
+  for (let j = from; j < command.length; j++) {
+    const ch = command[j]!
+    if (single) { if (ch === "'") single = false; continue }
+    if (ch === '\\') { j++; continue }
+    // Inside a double-quoted word a single quote is a character like any other (dash, zsh, ksh); bash refuses such a line.
+    if (ch === "'" && !double && !inDouble) { single = true; continue }
+    if (ch === '"') { double = !double; continue }
+    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '{') { outer.push(double); double = false; j++; continue }
+    if (ch === '}' && !double) {
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      double = enclosing
     }
   }
   return command.length

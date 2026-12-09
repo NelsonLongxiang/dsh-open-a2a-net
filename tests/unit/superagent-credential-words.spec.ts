@@ -41,4 +41,40 @@ describe('the words of a command', () => {
   it('keeps an escaped quote inside a double-quoted stretch as it was written', () => {
     expect(words('a "b \\" c" d')).toEqual(['a', 'b \\" c', 'd'])
   })
+  it('keeps a substitution whole in its word, spaces and quotes inside it included', () => {
+    expect(words('A=$(echo x) cat f')).toEqual(['A=$(echo x)', 'cat', 'f'])
+    expect(words('A=`echo x` cat f')).toEqual(['A=`echo x`', 'cat', 'f'])
+    expect(words('A=$(echo "x y") cat f')).toEqual(['A=$(echo "x y")', 'cat', 'f'])
+    expect(words("A=$(echo 'x y') cat f")).toEqual(["A=$(echo 'x y')", 'cat', 'f'])
+    expect(words('cat $(echo a b)c d')).toEqual(['cat', '$(echo a b)c', 'd'])
+    expect(words('x$(echo a)y$(echo b c)z')).toEqual(['x$(echo a)y$(echo b c)z'])
+    expect(words('A=$(echo $(date +%s) y) cat f')).toEqual(['A=$(echo $(date +%s) y)', 'cat', 'f'])
+    expect(words('A=$(echo ")") cat f')).toEqual(['A=$(echo ")")', 'cat', 'f'])
+  })
+
+  it('reads a substitution that never closes to the end of the text, and an escaped $( as plain text', () => {
+    expect(words('A=$(echo x cat f')).toEqual(['A=$(echo x cat f'])
+    expect(words('A=`echo x cat f')).toEqual(['A=`echo x cat f'])
+    expect(words('echo \\$(a b) c')).toEqual(['echo', '\\$(a', 'b)', 'c'])
+    expect(words("echo '$(a b)' c")).toEqual(['echo', '$(a b)', 'c'])
+  })
+
+  it('reads a long run of substitutions that never close in one pass', () => {
+    const began = Date.now()
+    expect(words('$('.repeat(8000))).toHaveLength(1)
+    expect(words('`'.repeat(8000))).toHaveLength(1)
+    expect(words('$(a '.repeat(3000))).toHaveLength(1)
+    expect(words('${'.repeat(8000))).toHaveLength(1)
+    expect(words('${a '.repeat(3000))).toHaveLength(1)
+    expect(Date.now() - began).toBeLessThan(1000)
+  })
+  it('keeps a ${ } expansion whole in its word, spaces, quotes and nested expansions inside it included', () => {
+    expect(words('X=${Y:-a b} cat f')).toEqual(['X=${Y:-a b}', 'cat', 'f'])
+    expect(words('X=${Y:-"a b"} cat f')).toEqual(['X=${Y:-"a b"}', 'cat', 'f'])
+    expect(words('X=${Y:-${Z:-c d}} cat f')).toEqual(['X=${Y:-${Z:-c d}}', 'cat', 'f'])
+    expect(words('X=${Y:-$(echo a b)} cat f')).toEqual(['X=${Y:-$(echo a b)}', 'cat', 'f'])
+    expect(words('x${A}y${B:-c d}z e')).toEqual(['x${A}y${B:-c d}z', 'e'])
+    expect(words('X=${Y:-a b cat f')).toEqual(['X=${Y:-a b cat f'])
+    expect(words("echo '${A:-b c}' d")).toEqual(['echo', '${A:-b c}', 'd'])
+  })
 })
