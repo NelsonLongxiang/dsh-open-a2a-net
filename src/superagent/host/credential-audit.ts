@@ -255,6 +255,33 @@ function stringsOf(text: string): Array<{ from: number; to: number }> {
   return out
 }
 
+/** What may stand before a `/` that opens a regular expression rather than divides. */
+const REGEX_MAY_FOLLOW = /(?:[(,=:[!&|?{};+\-*%<>~^]|=>)$/
+const REGEX_AFTER_WORD = /\b(?:return|typeof|case|of|in|yield|await)[ \t]*$/
+/** A postfix operator ends a value, so the `/` after it divides: `x++ / 2`, `a! / b`. */
+const POSTFIX = /(?:\+\+|--|[\w$)\]]!)[ \t]*$/
+
+/**
+ * Where the regular expression literal opening at `at` ends (the index after its closing `/`), or `at` when none does. Its
+ * brackets and quotes are its own: counting them would leave a bracket open for the rest of the program.
+ */
+function afterRegex(text: string, at: number, last: string): number {
+  const before = text.slice(Math.max(0, at - 12), at)
+  if (text[at] !== '/' || POSTFIX.test(before) || !(last === '' || REGEX_MAY_FOLLOW.test(last) || REGEX_AFTER_WORD.test(before))) return at
+  let inClass = false
+  for (let j = at + 1; j < text.length && text[j] !== '\n'; j++) {
+    const c = text[j]!
+    if (c === '\\') j++
+    else if (c === '[') inClass = true
+    else if (c === ']') inClass = false
+    else if (c === '/' && !inClass) return j + 1
+  }
+  return at
+}
+
+/** How many line breaks one statement is carried over at most, whatever the brackets say. */
+const STATEMENT_LINES_MAX = 20
+
 /** Where the comment starting at `at` ends (the index after it), or `at` when none starts there. */
 function afterComment(text: string, at: number): number {
   const before = at === 0 ? '' : text[at - 1]!
@@ -269,7 +296,9 @@ function afterComment(text: string, at: number): number {
  * `text` with every string after a header name blanked, to the end of the statement the name is in: whatever builds the
  * value (a default, a join, a format, a field further on) puts it in one of those. A statement ends at `;`, where a block
  * opens or closes, and at a line break that nothing carries over: an open bracket or object does, and so does an operator
- * at either side of it. Comments are not part of any statement. One walk over the text.
+ * at either side of it. Comments and regular expressions are not part of any statement's brackets. A `;` at the end of a
+ * line ends the statement and drops round brackets left open (a `for` head aside), and no statement is carried over more
+ * than {@link STATEMENT_LINES_MAX} line breaks. One walk over the text.
  */
 function maskStatements(text: string, depth = 0): string {
   // Most texts name no header: they are returned as they are (#1283: the observer reads many).
@@ -277,12 +306,20 @@ function maskStatements(text: string, depth = 0): string {
   for (const name of text.matchAll(HEADER_NAME)) names.add(name.index)
   if (names.size === 0) return text
   const out = text.split('')
-  const brackets: Array<'round' | 'object' | 'block'> = []
-  let inside = false, last = ''
+  const brackets: Array<'round' | 'for' | 'object' | 'block'> = []
+  let inside = false, last = '', lines = 0
+  const begin = (): void => { if (!inside) lines = 0; inside = true }
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
     const past = afterComment(text, i)
     if (past > i) { i = past - 1; continue }
+    const regex = afterRegex(text, i, last)
+    if (regex > i) {
+      if (names.has(i + 1)) begin()
+      last = '"'
+      i = regex - 1
+      continue
+    }
     const string = stringAt(text, i)
     if (string !== undefined) {
       const held = text.slice(string.from, string.to)
@@ -291,26 +328,30 @@ function maskStatements(text: string, depth = 0): string {
       } else if (new RegExp(HEADER_NAME.source, 'i').test(held)) {
         // The name is inside a string: what that string holds may be a program of its own.
         if (depth < 1) { const inner = maskStatements(held, depth + 1); for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[string.from + k] = MARK }
-        inside = true
+        begin()
       }
       last = '"'
       i = string.end
       continue
     }
-    if (names.has(i)) inside = true
+    if (names.has(i)) begin()
     const top = brackets[brackets.length - 1]
     if (ch === '\n') {
-      if (inside && top !== 'round' && top !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))) inside = false
+      // No `;` ends a line inside brackets but in a `for` head: what is still open here was never really opened.
+      if (last === ';' && top === 'round') while (brackets[brackets.length - 1] === 'round') brackets.pop()
+      const open = brackets[brackets.length - 1]
+      if (inside && (++lines > STATEMENT_LINES_MAX || (last === ';' && open !== 'for')
+        || (open !== 'round' && open !== 'for' && open !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))))) inside = false
       continue
     }
-    if (ch === '(' || ch === '[') brackets.push('round')
+    if (ch === '(' || ch === '[') brackets.push(ch === '(' && /\bfor[ \t]*(?:await[ \t]*)?$/.test(text.slice(Math.max(0, i - 12), i)) ? 'for' : 'round')
     else if (ch === '{') {
       const kind = OBJECT_AHEAD.test(text.slice(i + 1, i + 120)) ? 'object' : 'block'
       brackets.push(kind)
       if (kind === 'block') inside = false
     } else if (ch === ')' || ch === ']') brackets.pop()
     else if (ch === '}') { if (brackets.pop() === 'block') inside = false }
-    else if (ch === ';' && top !== 'round') inside = false
+    else if (ch === ';' && top !== 'round' && top !== 'for') inside = false
     if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = last === '=' && ch === '>' ? '=>' : ch
   }
   return out.join('')

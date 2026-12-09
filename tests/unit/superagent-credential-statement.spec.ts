@@ -48,6 +48,44 @@ describe('a preview of a call that names a header', () => {
     ]) expect(redactedPreview({ code }), code).toContain('cat notes.txt')
   })
 
+  it('keeps what follows a regular expression with brackets or quotes of its own', () => {
+    for (const regex of [String.raw`/\(/`, '/[(]/', '/[[]/', String.raw`/\)/`, String.raw`/\(\(\[\{/`, '/["\']/', String.raw`/\//`, '/[/)]/', '/[/((]/']) {
+      for (const code of [
+        `const re = ${regex}\nif (h.authorization) log()\nexec("cat notes.txt")`,
+        `log(h.authorization.match(${regex}))\nexec("cat notes.txt")`,
+        `x.replace(${regex}, h.authorization)\nconst a = 1\nexec("cat notes.txt")`,
+        `if (${regex}.test(h.authorization)) go()\nexec("cat notes.txt")`,
+        `return ${regex}.test(authorization)\nexec("cat notes.txt")`,
+        `const re = ${regex}; log(h.authorization); exec("cat notes.txt")`,
+      ]) expect(redactedPreview({ code }, 400), code).toContain('cat notes.txt')
+    }
+  })
+
+  it('a division is not read as a regular expression', () => {
+    expect(redactedPreview({ code: 'const r = total / (count) ; const s = a[0] / 2\nif (x / y > 1) log(h.authorization)\nexec("cat notes.txt")' })).toContain('cat notes.txt')
+    expect(redactedPreview({ code: 'const x = (a / 2) / 3\nif (h.authorization) go()\nexec("cat notes.txt")' })).toContain('cat notes.txt')
+    for (const divided of ['n++ / 2', 'n-- / 2', 'n! / 2']) {
+      expect(redactedPreview({ code: `f(${divided}, ''); // authorization: see /docs\nexec("cat notes.txt")` }), divided).toContain('cat notes.txt')
+      expect(redactedPreview({ code: `f(${divided}); // authorization (\nexec("cat notes.txt")` }), divided).toContain('cat notes.txt')
+    }
+  })
+
+  it('a semicolon at the end of a line ends the statement whatever was left open', () => {
+    expect(redactedPreview({ code: 'log(h.authorization, (;\nexec("cat notes.txt");' })).toContain('cat notes.txt')
+    expect(redactedPreview({ code: 'broken( ( [ ;\nlog(h.authorization)\nexec("cat notes.txt")' })).toContain('cat notes.txt')
+    // Even when the next line begins with an operator.
+    expect(redactedPreview({ code: 'log(h.authorization, (;\n.then("cat notes.txt")' })).toContain('cat notes.txt')
+  })
+
+  it('a semicolon at the end of a line ends a statement inside a type too', () => {
+    expect(redactedPreview({ code: 'type H = {\n  authorization: string;\n  next: "cat notes.txt";\n}' })).toContain('cat notes.txt')
+  })
+
+  it('no statement runs on past twenty lines', () => {
+    const code = `log(h.authorization, (\n${'next(\n'.repeat(22)}exec("cat notes.txt")`
+    expect(redactedPreview({ code }, 800)).toContain('cat notes.txt')
+  })
+
   it('keeps the quoted words of free text that mentions the header', () => {
     expect(redactedPreview('The authorization header was missing, so "cat notes.txt" ran next.')).toContain('cat notes.txt')
   })

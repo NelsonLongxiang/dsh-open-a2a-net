@@ -598,6 +598,7 @@ export class SuperagentHost {
 
   /** Start the evaluation pass and re-request every candidate a restart left undelivered. */
   start(): void {
+    this.decisions.resume()
     if (this.store.loadError !== undefined) { this.d.logger.warn('superagent: %s', this.store.loadError); return }
     for (const thread of this.store.threads.active()) {
       const evaluation = thread.evaluating

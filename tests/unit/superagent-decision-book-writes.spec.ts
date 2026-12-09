@@ -102,6 +102,35 @@ describe('accesses kept on a card', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it('a book that is resumed writes again', () => {
+    vi.useFakeTimers()
+    const m = book()
+    m.b.close()
+    m.record(1)
+    expect(vi.getTimerCount()).toBe(0)
+    m.b.resume()
+    vi.advanceTimersByTime(ACCESS_WRITE_MS)
+    expect(m.onDisk().accessCount).toBe(1)
+    m.record(1)
+    vi.advanceTimersByTime(ACCESS_WRITE_MS)
+    expect(m.onDisk().accessCount).toBe(2)
+  })
+
+  it('a host started again after a stop writes accesses again', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const home = mkdtempSync(join(tmpdir(), 'sa-book-again-'))
+    const h = new SuperagentHost({ canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined,
+      home, logger: { info: () => {}, warn: () => {} }, deliverToSession: () => true, interval: () => () => {}, presetOf: () => undefined, sessionName: (id: string) => id } as never)
+    expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+    h.start()
+    await h.stop()
+    h.start()
+    for (let i = 0; i < 12; i++) h.auditCall('session-m', 'member', 'bash', { command: `cat ~/.ssh/id_held_${i}` })
+    const count = () => (JSON.parse(readFileSync(join(home, 'superagent', 'decisions.json'), 'utf8')) as Array<{ by: string; accessCount?: number }>).find(c => c.by === 'credential-full:session-m')?.accessCount
+    await vi.waitFor(() => { expect(count()).toBe(2) }, { timeout: ACCESS_WRITE_MS * 4 })
+    await h.stop()
+  })
+
   it('a host that stops writes what was waiting', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
     const home = mkdtempSync(join(tmpdir(), 'sa-book-host-'))

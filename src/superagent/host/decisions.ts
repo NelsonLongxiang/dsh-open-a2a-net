@@ -302,6 +302,12 @@ export class DecisionBook {
     if (this.unwritten) this.save()
   }
 
+  /** The host starts again after {@link close}: what is waiting is tried again. */
+  resume(): void {
+    this.closed = false
+    if (this.unwritten) this.saveSoon()
+  }
+
   /** The host stops: write what is waiting, and try no more after it, whether or not that write happens. */
   close(): void {
     this.closed = true
