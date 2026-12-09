@@ -102,4 +102,12 @@ describe('the statements of a command', () => {
     expect(trimmed('X=${Y:-\\}; a} cat f; ls')).toEqual(['X=${Y:-\\}; a} cat f', 'ls'])
     expect(trimmed("X=${Y:-'}; a'} cat f; ls")).toEqual(["X=${Y:-'}; a'} cat f", 'ls'])
   })
+  it('reads a single quote inside a double-quoted ${ } as a character, and outside double quotes as an opening quote', () => {
+    expect(trimmed(`echo "\${x:-'}"; cat f`)).toEqual([`echo "\${x:-'}"`, 'cat f'])
+    expect(trimmed(`echo "a \${x:-'} b" | cat; cat f`)).toEqual([`echo "a \${x:-'} b"`, 'cat', 'cat f'])
+    expect(trimmed(`x="\${y:-'}"; cat f`)).toEqual([`x="\${y:-'}"`, 'cat f'])
+    expect(trimmed(`echo "\${x:-\${z:-'}}"; cat f`)).toEqual([`echo "\${x:-\${z:-'}}"`, 'cat f'])
+    expect(trimmed(`echo \${x:-'}'}; cat f`)).toEqual([`echo \${x:-'}'}`, 'cat f'])
+    expect(trimmed(`echo \${x:-'}; a'}; cat f`)).toEqual([`echo \${x:-'}; a'}`, 'cat f'])
+  })
 })

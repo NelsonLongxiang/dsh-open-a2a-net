@@ -871,7 +871,7 @@ export function segments(command: string): string[] {
   // (`substitutions`).
   const substitutionEnd = (at: number): number => {
     if (command[at] === '`') { const close = command.indexOf('`', at + 1); return close < 0 ? command.length : close + 1 }
-    if (command[at + 1] === '{') return Math.min(endOfBrace(command, at + 2) + 1, command.length)
+    if (command[at + 1] === '{') return Math.min(endOfBrace(command, at + 2, quote === '"') + 1, command.length)
     return Math.min(endOfSub(command, at + 2) + 1, command.length)
   }
   const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && (command[at + 1] === '(' || command[at + 1] === '{'))
@@ -1224,10 +1224,11 @@ function endOfSub(command: string, from: number): number {
 
 /**
  * Where a `${ }` expansion that opens just before `from` closes: the index of its `}`, or the end of the text when it never
- * does. Single quotes hide everything up to their partner, double quotes hide a `}`, a backslash escapes the next character, and
+ * does. Single quotes hide everything up to their partner (unless `inDouble`: the expansion sits inside a double-quoted word, where
+ * a single quote is only a character), double quotes hide a `}`, a backslash escapes the next character, and
  * a nested `${ }` or `$( )` is read through as a whole, so a `}` inside one closes nothing here.
  */
-function endOfBrace(command: string, from: number): number {
+function endOfBrace(command: string, from: number, inDouble = false): number {
   let single = false, double = false
   // The quoting state of each enclosing `${ }`, outermost first (a loop, not a recursion: the text may be all `${`).
   const outer: boolean[] = []
@@ -1235,7 +1236,8 @@ function endOfBrace(command: string, from: number): number {
     const ch = command[j]!
     if (single) { if (ch === "'") single = false; continue }
     if (ch === '\\') { j++; continue }
-    if (ch === "'" && !double) { single = true; continue }
+    // Inside a double-quoted word a single quote is a character like any other (dash, zsh, ksh); bash refuses such a line.
+    if (ch === "'" && !double && !inDouble) { single = true; continue }
     if (ch === '"') { double = !double; continue }
     if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
     if (ch === '$' && command[j + 1] === '{') { outer.push(double); double = false; j++; continue }
