@@ -79,7 +79,7 @@ export function userSessionRefusalNext(code: string): string {
     case 'unknown-session':
       return 'run GET /__dsh_a2a/user/sessions to list live or joined session ids on this host, then retry'
     case 'archived':
-      return 'target an active (unarchived) joined session from GET /__dsh_a2a/user/sessions'
+      return 'restore the session from the workspace archive and send again, or target an active (unarchived) joined session from GET /__dsh_a2a/user/sessions'
     case 'not-joined':
       return 'have the session join the A2A network before sending an owner prompt or stop'
     case 'not-live':

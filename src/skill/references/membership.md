@@ -10,6 +10,29 @@
   session in the GUI once (a queued prompt is then consumed) or create the
   session through the GUI.
 
+## Three session lists
+
+They answer different questions; none stands in for another.
+
+- `a2a/joined.json` (node home) — the **join intents** kept across restarts. Only leave removes one. It says nothing of
+  whether a session is running or archived, and an archived session's intent stays.
+- `GET /__dsh_a2a/state`, field `sessions` — the **board's join surface**: every running top-level session (`joined` says
+  whether its node is mounted), and the joined sessions that are not running. Archived sessions are left out, and reading
+  the state takes their nodes down. Canvas teams and their members are in `canvas`, not here.
+- `GET /__dsh_a2a/user/sessions` (`a2a-net user sessions`) — the **owner's list**: every running or joined session with
+  `joined`, `live` and `archived`. Archived sessions are listed, so this is where to look when a session seems to be gone.
+
+## Archived sessions
+
+An archived session takes no turns, so nothing is handed to it (#1291). A route to it is refused with the remedy, a team
+card or teammate message to it is not delivered, and `user session prompt` answers `409 archived`. Restore the session
+from the workspace archive and send again: a running session is back on the network at the next delivery or state read.
+A canvas membership the archive suspended stays suspended until the owner restores it on the planning board.
+
+The host's own `session/prompt` is not this plugin's. For an archived session it answers `accepted`, writes the message
+to the log, and the host then refuses the turn. Check `archived` in `user/sessions` first, or send with
+`user session prompt`.
+
 ## Teaming
 
 - A team is a canvas team (owner ruling 2026-11-18). There is no tool that
