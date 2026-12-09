@@ -208,15 +208,178 @@ const HEADER_VALUE = /((?:authorization|x-api-key)(?:\\?["'`])?\]?(?:[ \t]*,\s*(
 const QUOTED_HEADER = /(["'])((?:proxy-)?(?:authorization|x-api-key)[ \t]*:[ \t]*)((?:[^"'\\\r\n]|\\.|(?!\1)["'])+)/gi
 /** A name-and-value pair with the value first. */
 const VALUE_BEFORE_NAME = /((?:\\?["'`])?value(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?(["'`]))((?:(?!\2)[^\\\r\n])+)(?=\\?\2\s*,\s*(?:\\?["'`])?(?:name|key|header)(?:\\?["'`])?[ \t]*(?:=>|[:=])[ \t]*\\?["'`](?:(?:proxy-)?authorization|x-api-key))/gi
+/** A YAML block: the value stands on the following, indented line. */
+const HEADER_BLOCK = /((?:authorization|x-api-key)[ \t]*:[ \t]*[>|][+-]?[ \t]*\r?\n[ \t]+)([^\r\n"']+)/gi
 /** A key on a line of its own with its value on the next, which is how an argument object reads here. */
 const HEADER_LINE = /^((?:(?:proxy-)?authorization|x-api-key)\n(?:value\n)?)([^\r\n]+)/gim
 /** The strings joined on to a blanked one, with `+` or `.` or by standing against it, names between them or not. */
 const JOINED_ON = /(\u0001[ \t]*\\?["'`])((?:(?:[ \t]*[+.][ \t]*(?:[A-Za-z_$][\w$]*[ \t]*[+.][ \t]*)*)?\\?(["'`])(?:(?!\3)[^\\\r\n])*\\?\3)+)/g
 const STRING = /(["'`])((?:(?!\1)[^\\\r\n])*)(\\?\1)/g
 
-/** `text` with what looks like a secret value overwritten in place. */
-function masked(text: string): string {
-  return text
+/** A header name whose statement is blanked. */
+const HEADER_NAME = /authorization|x-api-key/gi
+/** A string that is an address or a path stays readable: it says what the call reaches, not what it carries. */
+const REACHES = /^(?:https?:\/\/[^@\s]*|@?(?:~|\.{1,2})?\/[^\s]*)$/i
+/** What, last on a line outside any bracket or first on the next, carries a statement over the line break. */
+const CARRIES_ON = /(?:[+.=?|&\\]|=>)$/
+const CARRIED_ON = /^[ \t]*(?:[+.?:|&]|\)|\])/
+/** A `{` followed by this opens an object, not a block of statements. */
+const OBJECT_AHEAD = /^\s*(?:\}|\.\.\.|(?:["'`][^"'`\n]*["'`]|\[[^\]\n]*\]|[\w$-]+)\s*[:,}])/
+
+/**
+ * The string opened at `at`: where its content starts and ends and where the quote that closes it ends. A quote with no
+ * partner on its line opens none. A template runs over lines, and so does a tripled quote.
+ */
+function stringAt(text: string, at: number): { from: number; to: number; end: number } | undefined {
+  const quote = text[at]!
+  if (quote !== '"' && quote !== "'" && quote !== '`') return undefined
+  const triple = quote + quote + quote
+  if (quote !== '`' && text.startsWith(triple, at)) {
+    const to = text.indexOf(triple, at + 3)
+    if (to >= 0) return { from: at + 3, to, end: to + 2 }
+  }
+  let j = at + 1
+  while (j < text.length && text[j] !== quote && (quote === '`' || text[j] !== '\n')) j += text[j] === '\\' ? 2 : 1
+  return text[j] === quote ? { from: at + 1, to: j, end: j } : undefined
+}
+
+/** The strings of `text`. */
+function stringsOf(text: string): Array<{ from: number; to: number }> {
+  const out: Array<{ from: number; to: number }> = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') { i++; continue }
+    const string = stringAt(text, i)
+    if (string === undefined) continue
+    out.push(string)
+    i = string.end
+  }
+  return out
+}
+
+/** What may stand before a `/` that opens a regular expression rather than divides. */
+const REGEX_MAY_FOLLOW = /(?:[(,=:[!&|?{};+\-*%<>~^]|=>)$/
+const REGEX_AFTER_WORD = /\b(?:return|typeof|case|of|in|yield|await)[ \t]*$/
+/** A postfix operator ends a value, so the `/` after it divides: `x++ / 2`, `a! / b`. */
+const POSTFIX = /(?:\+\+|--|[\w$)\]]!)[ \t]*$/
+
+/**
+ * Where the regular expression literal opening at `at` ends (the index after its closing `/`), or `at` when none does. Its
+ * brackets and quotes are its own: counting them would leave a bracket open for the rest of the program.
+ */
+function afterRegex(text: string, at: number, last: string): number {
+  const before = text.slice(Math.max(0, at - 12), at)
+  if (text[at] !== '/' || POSTFIX.test(before) || !(last === '' || REGEX_MAY_FOLLOW.test(last) || REGEX_AFTER_WORD.test(before))) return at
+  let inClass = false
+  for (let j = at + 1; j < text.length && text[j] !== '\n'; j++) {
+    const c = text[j]!
+    if (c === '\\') j++
+    else if (c === '[') inClass = true
+    else if (c === ']') inClass = false
+    else if (c === '/' && !inClass) return j + 1
+  }
+  return at
+}
+
+/** How many line breaks one statement is carried over at most, whatever the brackets say. */
+const STATEMENT_LINES_MAX = 20
+
+/** Where the comment starting at `at` ends (the index after it), or `at` when none starts there. */
+function afterComment(text: string, at: number): number {
+  const before = at === 0 ? '' : text[at - 1]!
+  if (text.startsWith('/*', at)) { const end = text.indexOf('*/', at + 2); return end < 0 ? text.length : end + 2 }
+  const line = (text.startsWith('//', at) && (before === '' || /[\s;{}(),]/.test(before))) || (text[at] === '#' && (before === '' || /\s/.test(before)))
+  if (!line) return at
+  const end = text.indexOf('\n', at)
+  return end < 0 ? text.length : end
+}
+
+/**
+ * `text` with every string after a header name blanked, to the end of the statement the name is in: whatever builds the
+ * value (a default, a join, a format, a field further on) puts it in one of those. A statement ends at `;`, where a block
+ * opens or closes, and at a line break that nothing carries over: an open bracket or object does, and so does an operator
+ * at either side of it. Comments and regular expressions are not part of any statement's brackets. A `;` at the end of a
+ * line ends the statement and drops round brackets left open (a `for` head aside), and no statement is carried over more
+ * than {@link STATEMENT_LINES_MAX} line breaks. One walk over the text.
+ */
+function maskStatements(text: string, depth = 0): string {
+  // Most texts name no header: they are returned as they are (#1283: the observer reads many).
+  const names = new Set<number>()
+  for (const name of text.matchAll(HEADER_NAME)) names.add(name.index)
+  if (names.size === 0) return text
+  const out = text.split('')
+  const brackets: Array<'round' | 'for' | 'object' | 'block'> = []
+  let inside = false, last = '', lines = 0
+  const begin = (): void => { if (!inside) lines = 0; inside = true }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    const past = afterComment(text, i)
+    if (past > i) { i = past - 1; continue }
+    const regex = afterRegex(text, i, last)
+    if (regex > i) {
+      if (names.has(i + 1)) begin()
+      last = '"'
+      i = regex - 1
+      continue
+    }
+    const string = stringAt(text, i)
+    if (string !== undefined) {
+      const held = text.slice(string.from, string.to)
+      if (inside) {
+        if (!REACHES.test(held)) for (let k = string.from; k < string.to; k++) if (out[k] !== '\n') out[k] = MARK
+      } else if (new RegExp(HEADER_NAME.source, 'i').test(held)) {
+        // The name is inside a string: what that string holds may be a program of its own.
+        if (depth < 1) { const inner = maskStatements(held, depth + 1); for (let k = 0; k < inner.length; k++) if (inner[k] === MARK) out[string.from + k] = MARK }
+        begin()
+      }
+      last = '"'
+      i = string.end
+      continue
+    }
+    if (names.has(i)) begin()
+    const top = brackets[brackets.length - 1]
+    if (ch === '\n') {
+      // No `;` ends a line inside brackets but in a `for` head: what is still open here was never really opened.
+      if (last === ';' && top === 'round') while (brackets[brackets.length - 1] === 'round') brackets.pop()
+      const open = brackets[brackets.length - 1]
+      if (inside && (++lines > STATEMENT_LINES_MAX || (last === ';' && open !== 'for')
+        || (open !== 'round' && open !== 'for' && open !== 'object' && !CARRIES_ON.test(last) && !CARRIED_ON.test(text.slice(i + 1, i + 40))))) inside = false
+      continue
+    }
+    if (ch === '(' || ch === '[') brackets.push(ch === '(' && /\bfor[ \t]*(?:await[ \t]*)?$/.test(text.slice(Math.max(0, i - 12), i)) ? 'for' : 'round')
+    else if (ch === '{') {
+      const kind = OBJECT_AHEAD.test(text.slice(i + 1, i + 120)) ? 'object' : 'block'
+      brackets.push(kind)
+      if (kind === 'block') inside = false
+    } else if (ch === ')' || ch === ']') brackets.pop()
+    else if (ch === '}') { if (brackets.pop() === 'block') inside = false }
+    else if (ch === ';' && top !== 'round' && top !== 'for') inside = false
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r') last = last === '=' && ch === '>' ? '=>' : ch
+  }
+  return out.join('')
+}
+
+/** The flag after which a command hands a program to an interpreter. */
+const INLINE_PROGRAM = /(?:^|\s)(?:-[A-Za-z]*[ecpr]|--eval|--print)(?:[ \t]+|=)?$/
+
+/** The programs a shell command carries, read by statement; the command itself keeps its quoted words. */
+function maskInlinePrograms(command: string): string {
+  if (!new RegExp(HEADER_NAME.source, 'i').test(command)) return command
+  const out = command.split('')
+  for (const string of stringsOf(command)) {
+    if (!INLINE_PROGRAM.test(command.slice(Math.max(0, string.from - 20), string.from - 1))) continue
+    const held = maskStatements(command.slice(string.from, string.to))
+    for (let k = 0; k < held.length; k++) if (held[k] === MARK) out[string.from + k] = MARK
+  }
+  return out.join('')
+}
+
+/**
+ * `text` with what looks like a secret value overwritten in place. A program has the strings of a header's statement
+ * blanked; a command, or free text, keeps its quoted words (an address, a filter, a branch) outside the programs it carries.
+ */
+function masked(text: string, program: boolean): string {
+  return (program ? maskStatements(text) : maskInlinePrograms(text))
+    .replace(HEADER_BLOCK, (_all, lead: string, value: string) => lead + blank(value))
     .replace(HEADER_LINE, (_all, key: string, value: string) => key + blank(value))
     .replace(QUOTED_HEADER, (_all, quote: string, name: string, value: string) => quote + name + blank(value))
     .replace(VALUE_BEFORE_NAME, (_all, lead: string, _quote: string, value: string) => lead + blank(value))
@@ -238,7 +401,7 @@ function shown(text: string): string {
   return text.replace(/\u0001+/g, '<redacted>').replace(/\s+/g, ' ').trim()
 }
 
-const redacted = (text: string): string => shown(masked(text))
+const redacted = (text: string, program: boolean): string => shown(masked(text, program))
 
 /** The start of `text`, at most `size` characters; a value the limit falls in is left out whole. */
 function headOf(text: string, size: number): string {
@@ -255,23 +418,25 @@ const LOOKBEHIND = 2_000
  * The end of `text`, at most `size` characters; a value the limit falls in is left out whole. It is blanked while what
  * stands before it is still in view.
  */
-function redactedEnd(text: string, size: number): string {
-  if (text.length <= size) return redacted(text)
+function redactedEnd(text: string, size: number, program: boolean): string {
+  if (text.length <= size) return redacted(text, program)
   let from = text.length - size
   const read = Math.max(0, from - LOOKBEHIND)
   while (from < text.length && !VALUE_END.test(text[from]!)) from++
-  return `…${shown(masked(text.slice(read)).slice(from - read))}`
+  return `…${shown(masked(text.slice(read), program).slice(from - read))}`
 }
 
 /** A preview of the call safe to keep: anything that looks like a secret value is blanked, and it is cut short. */
 export function redactedPreview(args: unknown, cap = 200): string {
-  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4))).slice(0, cap)
+  const program = field(args, ['code']) !== undefined
+  return redacted(headOf(compact(callText(args)), Math.max(PREVIEW_WINDOW, cap * 4)), program).slice(0, cap)
 }
 
 /** The preview of a call too long to analyze: the start and the end of its command or program, blanked the same way. */
 export function overCapPreview(tool: string, args: unknown, each = 100): string {
   const text = compact(analyzedText(tool, args) ?? callText(args))
-  return `${redacted(headOf(text, PREVIEW_WINDOW)).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW).slice(-each)}`
+  const program = tool === 'run_code'
+  return `${redacted(headOf(text, PREVIEW_WINDOW), program).slice(0, each)} …… ${redactedEnd(text, PREVIEW_WINDOW, program).slice(-each)}`
 }
 
 // ---- #895: what a call actually does, as opposed to what it mentions ----

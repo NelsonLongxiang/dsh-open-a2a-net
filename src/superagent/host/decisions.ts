@@ -133,6 +133,8 @@ export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => de
 
 /** One access a summary card stands for. */
 export interface CardAccess { readonly at: string; readonly tool: string; readonly kinds: readonly string[]; readonly preview: string }
+/** How long an access kept on a summary card may wait to be written, so a burst of them is one write. */
+export const ACCESS_WRITE_MS = 1_000
 /** How many of the accesses it stands for a summary card keeps, the newest. */
 export const ACCESSES_KEPT = 50
 /** The proposer name of the card that stands for a session's accesses while its credential cards are at the limit. */
@@ -288,6 +290,46 @@ export class DecisionBook {
     return before - this.cards.length
   }
 
+  /** Accesses kept on a card that are not on disk yet. Cleared only by a write that happened. */
+  private unwritten = false
+  private writeTimer: ReturnType<typeof setTimeout> | undefined
+  private writeFailures = 0
+  private writeFailed: ((error: unknown) => void) | undefined
+  private closed = false
+
+  /** Write what is waiting to be written, now. */
+  flush(): void {
+    if (this.unwritten) this.save()
+  }
+
+  /** The host starts again after {@link close}: what is waiting is tried again. */
+  resume(): void {
+    this.closed = false
+    if (this.unwritten) this.saveSoon()
+  }
+
+  /** The host stops: write what is waiting, and try no more after it, whether or not that write happens. */
+  close(): void {
+    this.closed = true
+    clearTimeout(this.writeTimer)
+    this.writeTimer = undefined
+    this.flush()
+  }
+
+  /** Try the waiting write later; after a failure, less often, down to once a minute. */
+  private saveSoon(): void {
+    if (this.writeTimer !== undefined || this.closed) return
+    this.writeTimer = setTimeout(() => {
+      this.writeTimer = undefined
+      try { this.flush() } catch (error) {
+        // Only the first failure of a run is reported.
+        if (this.writeFailures++ === 0) this.writeFailed?.(error)
+        this.saveSoon()
+      }
+    }, Math.min(ACCESS_WRITE_MS * 2 ** this.writeFailures, 60_000))
+    this.writeTimer.unref?.()
+  }
+
   private save(): void {
     if (!this.observerStorageReady) throw new Error('decision book unreadable')
     this.prune()
@@ -297,6 +339,11 @@ export class DecisionBook {
       try { rmSync(temporary, { force: true }) } catch { /* The original write failure determines the result. */ }
       throw error
     }
+    // This write carried whatever was waiting.
+    this.unwritten = false
+    this.writeFailures = 0
+    clearTimeout(this.writeTimer)
+    this.writeTimer = undefined
   }
 
   get(id: string): StoredCard | undefined { return this.cards.find(card => card.id === id) }
@@ -364,13 +411,18 @@ export class DecisionBook {
     return true
   }
 
-  /** Keeps one more access on an open summary card; `reason` rewrites the card's words for the new count. */
-  recordAccess(id: string, access: CardAccess, reason: (count: number) => string): boolean {
+  /**
+   * Keeps one more access on an open summary card; `reason` rewrites the card's words for the new count. The write waits
+   * up to {@link ACCESS_WRITE_MS} (or goes with the next one); `failed` hears a write that did not happen.
+   */
+  recordAccess(id: string, access: CardAccess, reason: (count: number) => string, failed?: (error: unknown) => void): boolean {
     const card = this.open().find(c => c.id === id)
     if (card === undefined) return false
     const accessCount = (card.accessCount ?? 0) + 1
     this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount, reason: reason(accessCount) } : c)
-    this.save()
+    this.unwritten = true
+    this.writeFailed = failed
+    this.saveSoon()
     return true
   }
 
