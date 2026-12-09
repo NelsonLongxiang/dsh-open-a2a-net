@@ -2,7 +2,7 @@
 /** #282 T1 (b): a real wire apply with a stub logger — the boot warning names the exact legacy
  *  keys present, and both halves resolve from teamScope only (legacy keys ride along inert).
  *  The behavior half reads the resolver output through a2a_whoami, pr143-style. */
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
