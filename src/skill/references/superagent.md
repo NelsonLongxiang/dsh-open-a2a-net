@@ -164,7 +164,7 @@ The owner turns it on in the team settings, from the browser: `assistantScope` w
 - **`decisions`** is the cards waiting for the owner, as plain fields (id, source, level, question, reason, options, recommended), at most 50 (newest first, text cut to 500 characters, 12 options) with a `count` and `truncated`, within the same 120 KB.
 - **`sessions`** is the team's seats: session, name, role, whether loaded. A personal assistant is not listed.
 - **`request status { trigger_id }`** is where a request of this team stands, for the id `request` returned (`wb-…`).
-- **Every call is audited first.** The owner's delegate audit gets a row naming you, the command and the one session, ticket or card it is about, plus a digest of the arguments, never the arguments. A call whose row cannot be written does not run (`audit-unavailable`).
+- **Every call is audited first.** The owner's delegate audit gets a row naming you, the command and the one session, ticket or card it is about, plus a digest of the arguments, never the arguments. A call whose row cannot be written does not run (`audit-unavailable`). The owner sees this team's calls on the team page under 助理调用 (newest first: time, seat, command, what it named, a short digest), and a control client can read them from `GET /__dsh_a2a/superagent/assistant-calls`.
 - **Nothing credential-shaped comes back.** Fields named like a token, a cookie or a secret are dropped, and values shaped like one are replaced.
 - **Never open to you, whatever the scope says:** the owner's delegates and nodes, the builders, a ticket's priority or stop, a seat's stop, scoring, and any command `a2a user` gains that the owner's manifest has not listed.
 

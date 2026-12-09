@@ -20,6 +20,7 @@ import { buildTeamFields, type TeamRule } from './wb-superagent-settings'
 import { createSenderRecovery, type RecoveryOutbound } from './request-recovery-panel'
 import { createDecisionsGroup, type DecisionsDeps } from './wb-decisions'
 import { createPairingsBanner, type PairingsDeps } from './wb-pairings'
+import { createAssistantCallsGroup, type AssistantCallsDeps } from './wb-assistant-calls'
 
 type Json = Record<string, unknown>
 
@@ -185,6 +186,8 @@ export interface SuperagentPaneDeps {
   addTeam?(canvas: string, router: string): Promise<Json>
   /** T8: the decision cards (GET / POST /__dsh_a2a/superagent/decisions); absent, the 等你拍板 group is not shown. */
   decisions?: DecisionsDeps
+  /** #931 R2c: the team's `a2a_user` calls (the 团队 view's 助理调用); absent: the group is left out. */
+  assistantCalls?: AssistantCallsDeps
   /** #933: terminal pairings the owner allows or refuses. */
   pairings?: PairingsDeps
 }
@@ -385,6 +388,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   // T8: built once, re-parented into 待你处理 on each render, so a pick or words being written survive the poll.
   const decisionsGroup = deps.decisions === undefined ? undefined : createDecisionsGroup(deps.decisions)
   const pairingsBanner = deps.pairings === undefined ? undefined : createPairingsBanner(deps.pairings)
+  const callsGroup = deps.assistantCalls === undefined ? undefined : createAssistantCallsGroup(deps.assistantCalls, { ago: iso => ago(iso, now), seat: id => sessionName(id) })
 
   // The sub-tab is a per-viewer convenience kept across reloads (every access guarded).
   let view: SaView = (() => {
@@ -787,6 +791,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     const remote = s.remoteMembers.map(r => { const c = el('div', 'wb-led-card'); kv(c, '远端成员', r.ref); profile(r.ref, c); repo(r.ref, c); kv(c, '主机', r.url); kv(c, '钉住公钥', fingerprint(r.key)); kv(c, '槽位', slot(r.ref)); return c })
     body.appendChild(group('成员池', '', [...members, ...remote], '没有成员'))
     if (state.casts !== undefined) body.appendChild(castsGroup(state, state.casts))
+    if (callsGroup !== undefined) body.appendChild(callsGroup.root)
     const teamRules = el('div', 'wb-led-card')
     for (const rule of s.rules ?? []) kv(teamRules, `规则 ${rule.name}${rule.enabled ? '' : '（停用）'}`, rule.text)
     change('team', teamRules)
@@ -1116,7 +1121,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       if (state !== null && state.selectedTeam !== pendingTeam) return { badge: '' }
       pendingTeam = undefined
     }
-    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
+    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { callsGroup?.reset(); scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
     last = state
     sessions = rows
     now = at
@@ -1134,6 +1139,8 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     if (state === null) return { badge: '' }
     void decisionsGroup?.refresh()
     void pairingsBanner?.refresh()
+    // Read only while the 团队 view is on: the other views never show it. A read that lands redraws just this group.
+    if (view === 'team') void callsGroup?.refresh()
     // The rail badge counts every team's waiting tickets: the picker names the other teams' counts, and a badge that
     // showed only this team's would hide them (an owner on one team never learned another needed them).
     const waiting = personTickets(state).length + (decisionsGroup?.waiting() ?? 0) + (pairingsBanner?.waiting() ?? 0) + (state.teams ?? []).reduce((n, team) => n + (team.id !== state.selectedTeam ? team.waiting ?? 0 : 0), 0)
