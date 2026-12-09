@@ -84,7 +84,7 @@ export function contextSummary(role: string, facts: SeatFacts, lastActivity: num
     lastReport: facts.lastReport === undefined ? null : { ticketId: facts.lastReport.ticketId, state: facts.lastReport.state, summary: short(facts.lastReport.summary), at: facts.lastReport.at },
     queues: facts.queues === undefined ? null : { queued: facts.queues.queued, steered: facts.queues.steered },
     lastStopReason: facts.lastStopReason ?? null,
-    recentSelfChecks: facts.selfChecks === undefined ? null : facts.selfChecks.slice(-OBSERVER_SUMMARY_CHECKS).map(r => ({ kind: r.kind, conclusion: r.conclusion === null ? null : short(r.conclusion), deadline: r.deadline, at: r.at })),
+    recentSelfChecks: facts.selfChecks === undefined ? null : facts.selfChecks.slice(-OBSERVER_SUMMARY_CHECKS).map(r => ({ kind: r.kind, conclusion: r.conclusion === null ? null : short(r.conclusion), deadline: typeof r.deadline === 'string' ? short(r.deadline) : null, at: r.at })),
     lessonBalance: facts.lessons === undefined ? null : { right: facts.lessons.right, wrong: facts.lessons.wrong, source: 'dsh-prompt-templates' },
     ...(facts.lessons === undefined ? { balanceUnavailableReason: 'dsh-prompt-templates gives no lesson summary on this host' } : {}),
     activeTemplates: facts.templates === undefined ? null : facts.templates.slice(0, OBSERVER_SUMMARY_TEMPLATES).map(t => ({ id: t.id, name: short(t.name, OBSERVER_SUMMARY_TITLE_CAP) })),

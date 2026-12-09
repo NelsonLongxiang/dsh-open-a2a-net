@@ -68,6 +68,18 @@ describe('summary view (#931 R1e)', () => {
     expect((out.recentInterventions as Array<{ at: string }>).map(r => r.at)).toEqual(['3', '4', '5', '6', '7'])
   })
 
+  it('a self-check deadline is the session\'s own free text, redacted and cut like the rest', () => {
+    const out = summary({ openTickets: [], selfChecks: [
+      { kind: 'wrap-up', conclusion: null, deadline: 'Authorization: Bearer abcdefgh12345678', at: '1' },
+      { kind: 'wrap-up', conclusion: null, deadline: `after ${'z'.repeat(900)}`, at: '2' },
+      { kind: 'wrap-up', conclusion: null, deadline: null, at: '3' },
+    ] })
+    expect(JSON.stringify(out)).not.toContain('abcdefgh12345678')
+    const deadlines = (out.recentSelfChecks as Array<{ deadline: string | null }>).map(row => row.deadline)
+    expect(deadlines[1]!.length).toBeLessThanOrEqual(501)
+    expect(deadlines[2]).toBeNull()
+  })
+
   it('never goes past the response cap', () => {
     const long = '汉'.repeat(900)
     const out = summary({ openTickets: Array.from({ length: 10 }, (_, i) => ({ id: `t${i}`, title: long, stage: long })), lastReport: { ticketId: 't', state: 'ready', summary: long, at: 'a' },
