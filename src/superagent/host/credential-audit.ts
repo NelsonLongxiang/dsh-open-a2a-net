@@ -887,22 +887,21 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped
 
 /** How many times one segment's words are cut again out of a string. */
 const INLINE_CUTS_MAX = 3
-/** What stands for the program of a segment that was cut more times than that. No program is named so. */
+/** What stands for the program of a segment that is not walked: cut more times than that, or its words not known. No program is named so. */
 const UNWALKED = '\u0000unwalked'
 
 /**
  * The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. When the
- * string's own quotes are no longer known (`unquoted`), only a `#` where the program would stand is read so: one among a
- * program's arguments may have been quoted (a pattern, a script), and dropping it would move the file after it into its place.
+ * string's own quotes are no longer known (`unquoted`), nothing is guessed: a `#` that begins the string comments it all
+ * out; with an option or an assignment before the program, which may have had a quoted value with spaces or a `#` in it,
+ * the string is not walked; otherwise every word stands, since a `#` among a program's arguments may have been quoted.
  */
 function envWords(text: string, unquoted = false): string[] {
   const spaced = text.replace(/\\_/g, ' ')
   if (unquoted) {
-    const all = words(spaced)
-    let at = 0
-    // env's own options and assignments stand before the program.
-    while (at < all.length && (all[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(all[at]!))) at += /^(?:-[uCP]|--unset|--chdir)$/.test(all[at]!) ? 2 : 1
-    return all[at]?.startsWith('#') === true ? all.slice(0, at) : all
+    const all = words(spaced), first = all[0] ?? ''
+    if (first.startsWith('#')) return []
+    return first.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(first) ? [UNWALKED] : all
   }
   let quote = ''
   for (let i = 0; i < spaced.length; i++) {
@@ -914,7 +913,7 @@ function envWords(text: string, unquoted = false): string[] {
   return words(spaced)
 }
 
-/** Whether somewhere in a command words are cut out of strings more times than are walked. */
+/** Whether somewhere in a command a string that is cut into words is not walked. */
 function cutsTooDeep(command: string, depth = 0): boolean {
   const text = withoutHeredocs(command)
   if (depth < 3 && substitutions(text).some(inner => cutsTooDeep(inner, depth + 1))) return true
