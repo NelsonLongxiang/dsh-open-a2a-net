@@ -87,6 +87,9 @@ describe('a preview of a call that names a header', () => {
       'const v = /(?:x-api-key|cookie)/i.exec(s) ?? "tok-SECRET-1234"',
       'const v = /.*authorization$/.test(s) || "tok-SECRET-1234"',
     ]) expect(redactedPreview({ code }, 400), code).not.toContain('tok-SECRET-1234')
+    // The scan stops at the end of the literal: a header named after it, in a later statement, does not reach back to it.
+    expect(redactedPreview({ code: 'const v = /^plain$/.test(s) ? "tok-VISIBLE-1234" : ""; log(h.authorization)' }, 400)).toContain('tok-VISIBLE-1234')
+    expect(redactedPreview({ code: `const v = /^plain$/.test(s) ? "tok-VISIBLE-1234" : ""; ${' '.repeat(80)}log(h.authorization)` }, 400)).toContain('tok-VISIBLE-1234')
     // A regular expression that names none starts nothing.
     expect(redactedPreview({ code: 'const v = /^plain$/.test(s) ? "tok-VISIBLE-1234" : ""' }, 400)).toContain('tok-VISIBLE-1234')
   })
