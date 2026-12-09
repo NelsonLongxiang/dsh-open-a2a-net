@@ -26,7 +26,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, credentialVerdict, overCapPreview, redactedPreview, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -227,6 +227,8 @@ export function workerRemotes(settings: Pick<TeamSettings, 'remoteMembers' | 'bo
 
 /** The credential-access audit: at most one owner card per session and kind in this long (pathless hits), and 24h per (session, kind, path) (#1241). */
 export const CREDENTIAL_CARD_GAP_MS = 10 * 60_000
+/** #1296: how long a「知道了」on a credential card keeps the same key from raising a new one. */
+export const CREDENTIAL_DEDUP_WINDOW_MS = 24 * 60 * 60_000
 export const CREDENTIAL_PATH_CARD_GAP_MS = 24 * 60 * 60_000
 /** The credential-access card's two options that act (ticket 4351d67f), only on the owner's own choice. */
 export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK = '在团队设置里禁用这个工具'
@@ -343,10 +345,17 @@ export class SuperagentHost {
   /** #825 review: the request a credential card filed back, by trigger id, and the session its ticket must not go to. */
   private readonly credentialExclusions = new Map<string, string>()
   private readonly exclusionsPath: string
-  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; recordOnly?: true }> = []
+  private readonly credentialHits: Array<{ at: string; session: string; role: string; tool: string; kinds: readonly CredentialKind[]; preview: string; card?: string; dedupedCard?: string; count?: number; lastAt?: string; recordOnly?: true }> = []
   private readonly credentialCardAt = new Map<string, number>()
   // In-memory only: host restart resets 24h path dedup (biases toward raising a fresh card rather than silently suppressing).
   private readonly credentialPathCard = new Map<string, { at: number; card: string }>()
+  /**
+   * #1296: the newest「知道了」per repeat key, and what it suppresses. The key is session + tool + kinds + target digest;
+   * a hit with the same key inside {@link CREDENTIAL_DEDUP_WINDOW_MS} tallies on the card it names instead of raising a
+   * new one, and a「停掉」decision drops the entry. In-memory only, like the other audit dedup maps.
+   */
+  private readonly credentialRepeat = new Map<string, { card: string; at: number }>()
+  private readonly credentialStop = new Set<string>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -4114,8 +4123,9 @@ export class SuperagentHost {
     if (target.kind === 'credential-ack' || target.kind === 'peer-channel') return
     if (decision.state !== 'applied' && !this.ticketObserverReceipt(decision)) return
     if (target.kind === 'ticket-answer') {
-      const words = (index: number): string => (card.options[index] ?? '').slice(0, 200)
-      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的「${words(decision.option)}」更正为「${words(corrected)}」。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
+      // An option is cut at 200 characters and says so; its place in the card's list tells two long ones apart.
+      const words = (index: number): string => { const text = card.options[index] ?? ''; return `选项 ${String(index + 1)}「${text.length > 200 ? `${text.slice(0, 200)}…` : text}」` }
+      const text = `[决策卡改判] 卡 ${card.id}：属主把观察者代决的${words(decision.option)}更正为${words(corrected)}。这是记录：不撤回已做的动作，也没有替你执行新选项；请按更正后的说法核对本单接下来的做法。`
       const noteId = `${decision.id}:correction`
       const noted = this.store.atomic(() => {
         const ticket = this.store.tickets.get(target.ticketId)
@@ -4135,7 +4145,10 @@ export class SuperagentHost {
       return
     }
     const locator = target.kind === 'router-receipt' ? 'superagent_read kind=decision-receipts' : 'a2a_ticket_read kind=decision-receipts'
-    this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`)
+    // A session that is not loaded answers false: the correction is stored, and only the wake is missing.
+    if (this.d.deliverToSession(target.session, `[决策卡改判] ${decision.id} · the owner corrected this observer decision; read ${locator}. It records the correction, undoes nothing and grants no authority.`) === false) {
+      this.d.logger.warn('superagent: correction of %s is stored, waking %s is unconfirmed', decision.id, target.session)
+    }
   }
 
   observerDecisionReceipts(session: string, ticketId?: string): Record<string, unknown> {
@@ -6030,10 +6043,15 @@ export class SuperagentHost {
     const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
+    // #1296: the repeat key names the protected paths, or else this very call by digest; never a token value.
+    const target = credentialTargetDigest(args, cardKinds, paths)
+    const repeatKey = `${session}|${tool}|${[...cardKinds].sort().join(',')}|${target}`
     const preview = overCap ? overCapPreview(tool, args) : redactedPreview(args)
     const raiseKinds: CredentialKind[] = []
     const pathlessKinds: CredentialKind[] = []
     let dedupedCard: string | undefined
+    let repeatCount: number | undefined
+    let repeatLastAt: string | undefined
     for (const kind of cardKinds) {
       const kindPaths = paths?.[kind]
       if (kindPaths === undefined || kindPaths.length === 0) {
@@ -6053,6 +6071,29 @@ export class SuperagentHost {
       const last = this.credentialCardAt.get(pathlessKey)
       if (last === undefined || nowMs - last >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...pathlessKinds)
     }
+    // #1296: a「知道了」on this very key merges the repeat into that card for a day. It wins over the gaps above — the
+    // same access decided「知道了」should tally, not raise again — and a「停掉」drops the entry so nothing is suppressed.
+    // Only a card the owner actually decided「知道了」merges repeats; a card still waiting leaves the 10-minute gaps alone.
+    const repeat = this.credentialRepeat.get(repeatKey)
+    const prior = repeat !== undefined ? this.decisions.get(repeat.card) : undefined
+    const priorChoice = prior?.decided !== undefined && prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
+    if (priorChoice === CREDENTIAL_STOP) {
+      this.credentialRepeat.delete(repeatKey)
+      this.credentialStop.add(repeatKey)
+      // A stopped session is not suppressed: the same key raises a new card at once, gaps notwithstanding.
+      for (const k of cardKinds) if (!raiseKinds.includes(k)) raiseKinds.push(k)
+    } else if (priorChoice === '知道了' && nowMs - Date.parse(prior!.decided!.at) < CREDENTIAL_DEDUP_WINDOW_MS) {
+      const count = this.decisions.noteRepeat(repeat!.card, { at, tool, kinds: [...cardKinds], preview }, c =>
+        `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
+      if (count > 0) {
+        this.credentialRepeat.set(repeatKey, { card: repeat!.card, at: nowMs })
+        dedupedCard = repeat!.card
+        repeatCount = count
+        repeatLastAt = at
+        // The key is covered by the decided card: nothing here raises, whatever the 10-minute gaps said.
+        raiseKinds.length = 0
+      }
+    }
     let card: string | undefined
     let full: string | undefined
     if (raiseKinds.length > 0) {
@@ -6063,6 +6104,8 @@ export class SuperagentHost {
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
       if (out.ok) {
         card = out.id
+        if (this.credentialStop.has(repeatKey)) this.credentialStop.delete(repeatKey)
+        this.credentialRepeat.set(repeatKey, { card, at: nowMs })
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
           this.credentialCardAt.set(`${session}|${pathlessKinds.join(',')}`, nowMs)
         }
@@ -6082,7 +6125,7 @@ export class SuperagentHost {
       }
     }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
-    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
+    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
     if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, raiseKinds.join(','))
     else if (full !== undefined) this.d.logger.warn('superagent: credential-access audit (open cards full, card %s): %s (%s) %s touched %s', full, session, role, tool, cardKinds.join(','))
