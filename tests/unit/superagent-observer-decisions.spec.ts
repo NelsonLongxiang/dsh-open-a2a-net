@@ -145,6 +145,97 @@ describe('observer decision policy', () => {
     } finally { await f.host.stop() }
   })
 
+  /** A member's question on an open ticket, answered by the observer. */
+  function answered(options: string[] = ['甲', '乙'], running = false) {
+    const f = fixture()
+    const ticketId = 'ticket-1', question = 'a pending question'
+    f.host.store.atomic(() => f.host.store.tickets.save({ id: ticketId, title: 'fixture', updatedAt: new Date(T0).toISOString(), attention: { id: 'q1', question }, inputs: [], undelivered: [], assignments: running ? [{ id: 'a1', member: worker, state: 'running' }] : [] } as never))
+    vi.spyOn(f.host.executor, 'memberOfTicket').mockReturnValue({ member: worker } as never)
+    vi.spyOn(f.host, 'pass').mockImplementation(() => undefined as never)
+    bookOf(f.host).forTicket({ ticketId, question, questionVersion: 'q1', by: worker, at: new Date(f.clock.now).toISOString(), spec: { ...spec, options, recommended: options[0]! } })
+    const row = f.cards().find(item => item.eligible)!
+    expect(choose(f.host, row.cardId, row.generation)).toMatchObject({ ok: true, state: 'applied' })
+    f.wake.mockClear()
+    const ticket = () => f.host.store.tickets.get(ticketId)!
+    const correct = () => f.host.ownerObserverDecision(row.cardId, 'observer-correct', row.generation, 'o2', 'owner reason')
+    return { ...f, ticketId, row, ticket, correct }
+  }
+
+  it('a correction of a member question leaves one host note on the open ticket', async () => {
+    const f = answered()
+    try {
+      const request = vi.spyOn(f.host, 'request')
+      const pass = vi.mocked(f.host.pass)
+      pass.mockClear()
+      expect(f.correct()).toMatchObject({ ok: true, corrected: true })
+      expect(f.correct()).toMatchObject({ ok: false, code: 'stale' })
+      const notes = f.ticket().inputs.filter(input => input.id.endsWith(':correction'))
+      expect(notes).toHaveLength(1)
+      expect(notes[0]).toMatchObject({ kind: 'note', author: 'host', text: expect.stringMatching(/\[决策卡改判\].*「甲」.*「乙」/) })
+      expect(JSON.stringify(notes[0])).not.toContain('owner reason')
+      expect(notes[0]).not.toHaveProperty('observerDecision')
+      expect(f.ticket().inputs).toHaveLength(2)
+      expect(f.ticket().undelivered).toEqual([notes[0]!.id])
+      expect(pass).toHaveBeenCalledOnce()
+      expect(request).not.toHaveBeenCalled()
+      expect(f.host.store.tickets.list()).toHaveLength(1)
+      expect(f.host.observerDecisionReceipts(worker, f.ticketId)).toMatchObject({ receipts: [{ option: '甲', correction: 1 }] })
+    } finally { await f.host.stop() }
+  })
+
+  it('a correction reaches the running assignment at once', async () => {
+    const f = answered(['甲', '乙'], true)
+    try {
+      const deliver = vi.spyOn(f.host.executor, 'deliver').mockImplementation(() => undefined as never)
+      expect(f.correct()).toMatchObject({ ok: true })
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.ticketId, undelivered: [expect.stringMatching(/:correction$/)] }), expect.objectContaining({ id: 'a1' }))
+    } finally { await f.host.stop() }
+  })
+
+  it('a correction after the ticket ended adds nothing to it', async () => {
+    const f = answered()
+    try {
+      f.host.store.atomic(() => f.host.store.tickets.save({ ...f.ticket(), ended: { reason: 'done', at: new Date(T0).toISOString() } } as never))
+      expect(f.correct()).toMatchObject({ ok: true, corrected: true })
+      expect(f.ticket().inputs).toHaveLength(1)
+    } finally { await f.host.stop() }
+  })
+
+  it('a correction stays recorded when its holder cannot be told', async () => {
+    const f = answered()
+    try {
+      vi.mocked(f.host.pass).mockImplementation(() => { throw new Error('boom') })
+      expect(f.correct()).toMatchObject({ ok: true, corrected: true })
+      expect(bookOf(f.host).get(f.row.cardId)?.observerDecision?.correction).toMatchObject({ option: 1 })
+    } finally { await f.host.stop() }
+  })
+
+  it('a correction of a router decision wakes the router once and nobody else', async () => {
+    const f = fixture()
+    try {
+      const id = f.propose('router question')
+      const row = f.cards().find(c => c.cardId === id)!
+      expect(choose(f.host, id, row.generation)).toMatchObject({ ok: true, state: 'applied' })
+      f.wake.mockClear()
+      expect(f.host.ownerObserverDecision(id, 'observer-correct', row.generation, 'o2', '')).toMatchObject({ ok: true })
+      expect(f.wake).toHaveBeenCalledExactlyOnceWith(router, expect.stringMatching(/\[决策卡改判\].*superagent_read kind=decision-receipts.*grants no authority/))
+      expect(f.host.store.tickets.list()).toEqual([])
+    } finally { await f.host.stop() }
+  })
+
+  it('a decision that never reached anyone is corrected without telling anyone', async () => {
+    const f = fixture()
+    try {
+      const id = f.propose('router question')
+      const row = f.cards().find(c => c.cardId === id)!
+      vi.spyOn(f.host as unknown as { applyObserverDecision(): boolean }, 'applyObserverDecision').mockReturnValue(false)
+      expect(choose(f.host, id, row.generation)).toMatchObject({ ok: true, state: 'failed' })
+      f.wake.mockClear()
+      expect(f.host.ownerObserverDecision(id, 'observer-correct', row.generation, 'o2', '')).toMatchObject({ ok: true })
+      expect(f.wake).not.toHaveBeenCalled()
+    } finally { await f.host.stop() }
+  })
+
   it('#1013 retires an ended ticket from the owner board without deleting its audit or receipt', async () => {
     const f = fixture()
     const ticketId = 'ticket-retired', question = 'a completed question'
