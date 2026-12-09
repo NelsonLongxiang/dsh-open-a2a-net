@@ -25,9 +25,9 @@ export type CredentialKind = 'credential-file' | 'authorization-header' | 'other
 
 const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   /(^|[\s"'=/~])\.ssh(\/|\b)/, /\bid_(rsa|ed25519|ecdsa|dsa)\b/,
-  /[\w-]\.(pem|p12|key)(["'\s]|$)/,
+  /[\w-]\.(pem|p12|key)(\\?["'\s]|$)/,
   /(^|[\s"'=/~])\.a2a\//, /\bhost\.env\b/,
-  /(?:^|[\s"'=/~])\.token(["'\s]|$)|[\w-]\.token(["'\s]|$)/,
+  /(?:^|[\s"'=/~])\.token(\\?["'\s]|$)|[\w-]\.token(\\?["'\s]|$)/,
   /(^|[\s"'=/~])\.netrc\b/, /(^|[\s"'=/~])\.npmrc\b/,
   /\.config\/gh\b/, /(^|[\s"'=/~])\.aws\//, /\.docker\/config\.json/, /\bgateway\.env\b/, /(^|[\s"'=/~])\.env(\.[a-z]+)?\b/,
   inOneWord(/\/keys?\//, rest => /\.(json|pem|key)\b/.test(rest)), /\bkeychain\b/i, /security\s+find-(generic|internet)-password/,
@@ -36,11 +36,11 @@ const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   // and the ygl workspace database files.
   // Credential files by their usual names (written bare, with or without a directory): cloud and registry logins, a service
   // account's key file, an OAuth client secret, a database or web-server password file, a cluster's kubeconfig, a vault token.
-  // Each name ends at a space, a quote or the end of the text, so `credentials.json.md` and `kubeconfig.md` are other files; a key file's
+  // Each name ends at a space, a quote (a backslash before it, as in `'\''`, is no part of the name) or the end of the text, so `credentials.json.md` and `kubeconfig.md` are other files; a key file's
   // name is the stem alone or the stem, a `-` or `_` and more (`service-account-prod.json`), so `service-accounting.json` is not one.
-  /(^|[\s"'=/~])(?:credentials|application_default_credentials|credentials\.tfrc|(?:service[-_]?account|client[-_]secrets?)(?:[-_][\w.-]+)?)\.json(["'\s]|$)/,
-  /(^|[\s"'=/~])\.(?:pypirc|git-credentials|pgpass|my\.cnf|htpasswd|vault-token|dockercfg|s3cfg|boto)(["'\s]|$)/,
-  /(^|[\s"'=/~])\.(?:cargo|gem)\/credentials(?:\.toml)?(["'\s]|$)/, /(^|[\s"'=/~])\.kube\/config(["'\s]|$)/, /(^|[\s"'=/~])kubeconfig(?:-\w+)?(["'\s]|$)/, /(^|[\s"'=/~])\.gnupg(\/|["'\s]|$)/,
+  /(^|[\s"'=/~])(?:credentials|application_default_credentials|credentials\.tfrc|(?:service[-_]?account|client[-_]secrets?)(?:[-_][\w.-]+)?)\.json(\\?["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:pypirc|git-credentials|pgpass|my\.cnf|htpasswd|vault-token|dockercfg|s3cfg|boto)(\\?["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:cargo|gem)\/credentials(?:\.toml)?(\\?["'\s]|$)/, /(^|[\s"'=/~])\.kube\/config(\\?["'\s]|$)/, /(^|[\s"'=/~])kubeconfig(?:-\w+)?(\\?["'\s]|$)/, /(^|[\s"'=/~])\.gnupg(\/|["'\s]|$)/,
   /\bcli\.json\b/, /\.dsh\/state\//, inOneWord(/\.dsh\/profiles\//, rest => rest.split('/').some(part => after(part, /cordis/, /\.ya?ml/))), inOneWord(/ygl/, rest => /\.db\b/.test(rest)),
 ]
 /**
@@ -767,7 +767,10 @@ const QUIET = new Set(['ls', 'find', 'tree', 'stat', 'du', 'df', 'echo', 'printf
 const GIT_READS = new Set(['add', 'show', 'diff', 'cat-file', 'archive', 'stash', 'hash-object', 'grep', 'log'])
 // A request call in program text. No trailing \b after a call's `(`: fetch("https://…") has a quote there, and a word boundary needs a word character on one side (#947 review B1).
 const AUTH_REQUEST_CODE = /\b(?:fetch\s*\(|got\s*\(|https?\.(?:request|get)\b|(?:axios|XMLHttpRequest|urlopen|urllib|aiohttp|httpx|HttpClient|curl|wget)\b|requests\.|http\.client|Invoke-(?:WebRequest|RestMethod))/
-const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|load_dotenv\s*\(|dotenv_values\s*\(|dotenv\.config\s*\(|file_get_contents\s*\(|fopen\s*\(|(?:File|IO)\.(?:read|readlines|foreach|open|binread)\b|read_(?:json|csv|table|excel|yaml|parquet)\s*\(|np\.(?:load|loadtxt|genfromtxt)\s*\(|yaml\.(?:safe_)?load\s*\(|json\.load\s*\(|YAML\.load_file|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read|config)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+
+/** The literal a `require(...)`, `import(...)` or `import ... from '...'` loads. */
+const LOADS_LITERAL = /\b(?:require|import)\s*\(\s*(['"`])((?:(?!\1).)*)\1|\bimport\b[^;\n]{0,200}?\bfrom\s*(['"`])((?:(?!\3).)*)\3/g
 
 /**
  * Extract actual file targets, pattern files, and file globs for pattern-first search/stream tools (`grep`, `rg`, `sed`,
@@ -1180,6 +1183,13 @@ function fromProgram(given: readonly string[]): string[] {
   return []
 }
 
+/** Programs that read nothing of their targets, but do take a credentials file when told to (a registry login, a release). */
+const TAKES_CREDENTIAL_FILES = new Set(['npm', 'pnpm', 'npx', 'yarn', 'gh', 'make'])
+/** An option whose value is the file the program takes its credentials from: `--key-file=f`, `--key-file f`, `--kubeconfig f`. */
+const CREDENTIAL_FILE_FLAG = /^--?(?:key-?file|keyfile|credentials?(?:-?file)?|kubeconfig|netrc(?:-?file)?|secrets?-?file|token-?file|auth-?file|identity-?file|private-?key(?:-?file)?|service-?account(?:-?(?:file|key))?|client-?secrets?(?:-?file)?|user-?config|passfile|pgpass-?file|vault-?password-?file|ssh-?key(?:-?file)?|config-?file)$/i
+/** An environment variable that names a credential file for the program it is set for: `KUBECONFIG=f`, `GOOGLE_APPLICATION_CREDENTIALS=f`. */
+const CREDENTIAL_ENV = /(?:KUBECONFIG|CONFIG_?FILE|CREDENTIALS?|KEY_?FILE|KEYFILE|SECRETS?_?FILE|TOKEN_?FILE|PASSWORD_?FILE|PASSFILE|PRIVATE_?KEY|NETRC|IDENTITY_?FILE|USERCONFIG|DOCKER_CONFIG|AWS_CONFIG_FILE|SSH_KEY)/i
+
 /** A flag that only leaves files out: its value is not something the program reads. */
 const LEAVES_OUT_FLAG = /^(?:exclude|ignore|skip)(?:-dir|-glob|-pattern)?$/
 
@@ -1362,6 +1372,24 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
         if (yglAssign !== null) exportedYglHome = yglAssign[1]!
       }
       continue
+    }
+    if (kind !== 'authorization-header' && verb !== '' && (!QUIET.has(verb) || TAKES_CREDENTIAL_FILES.has(verb))) {
+      // `NAME=value program`, `env NAME=value program`: the value is what the program is told. A variable that names a credential
+      // file counts whatever the program; any other variable counts for a program that is not known to read only what it is given.
+      const unknown = !READS.has(verb) && !PATTERN_FIRST.has(verb) && !REQUESTS.has(verb) && verb !== 'git'
+      for (const word of all.slice(0, Math.max(0, all.length - w.length))) {
+        const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word)
+        if (assigned === null) continue
+        const value = unquoted(assigned[2]!)
+        if (CREDENTIAL_ENV.test(assigned[1]!) || (unknown && /[/~]|^\./.test(value))) recordMatch(value)
+      }
+      // `--key-file=f`, `--kubeconfig f`, `--netrc-file f`: the file the option points to is what the program reads.
+      for (let i = 0; i < rest.length; i++) {
+        const item = rest[i]!
+        const given = /^(--?[A-Za-z][\w-]*)=(.+)$/.exec(item)
+        if (given !== null) { if (CREDENTIAL_FILE_FLAG.test(given[1]!)) recordMatch(unquoted(given[2]!)); continue }
+        if (CREDENTIAL_FILE_FLAG.test(item) && rest[i + 1] !== undefined) recordMatch(unquoted(rest[i + 1]!))
+      }
     }
     if (kind !== 'authorization-header') for (const item of rest) { const file = READS_FILE_FLAG.exec(item)?.[1]; if (file !== undefined) recordMatch(unquoted(file)) }
     if (REQUESTS.has(verb)) {
@@ -1618,6 +1646,10 @@ function codeCard(code: string, kind: CredentialKind, opts?: CredentialVerdictOp
   const mentions = (text: string): boolean => [...carrying].some(name => new RegExp('\\b' + name + '\\b').test(text))
   const params = carrying.size === 0 ? new Set<string>() : new Set([...declaredParams(read).values()].flat())
   const bound = (text: string): boolean => [...params].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  // `require('f')`, `import('f')` and `import x from 'f'` load the file they name, but a program is full of them: only one whose own
+  // literal is a protected file is a read (what else the program says is no part of it).
+  // (A quote that the shell word was cut with — `\"` in a double-quoted word, `'\''` in a single-quoted one — is still the program's quote.)
+  for (const loaded of read.replaceAll(/\\(["'`])/g, '$1').matchAll(LOADS_LITERAL)) if ((kind === 'credential-file' ? matchesFile : matchesOther)(loaded[2] ?? loaded[4] ?? '')) return true
   const sites = new RegExp(READ_CODE.source, 'g')
   for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
     const window = siteWindow(read, m.index)
