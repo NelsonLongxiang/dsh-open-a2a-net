@@ -1690,8 +1690,58 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
  */
 export function credentialTargetDigest(args: unknown, cardKinds: readonly CredentialKind[], paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>): string {
   if (cardKinds.length > 0 && cardKinds.every(kind => (paths?.[kind]?.length ?? 0) > 0)) return [...new Set(cardKinds.flatMap(kind => paths![kind]!))].sort().join('|')
+  return credentialCallDigest(args)
+}
+
+/** A digest of this very call: its arguments but for the description, so only the same call again has the same one. */
+export function credentialCallDigest(args: unknown): string {
   const call = args !== null && typeof args === 'object' && !Array.isArray(args)
     ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b))
     : args
   return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
+}
+
+/** Programs that put what they are given on another machine. */
+const SENDS = new Set(['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'grpcurl', 'nc', 'ncat', 'netcat', 'telnet', 'socat', 'ssh', 'mosh', 'ftp', 'tftp', 'rclone', 's3cmd', 'aws', 'gsutil', 'az', 'gcloud', 'mail', 'mailx', 'sendmail', 'mutt', 'swaks'])
+/** Programs that copy between machines when one of their arguments names another machine, and within this one when none does. */
+const SENDS_TO_REMOTE = new Set(['scp', 'rsync', 'sftp'])
+/** An argument that names another machine: `host:path`, `user@host:path`, or an `rsync://`, `ssh://` address. */
+const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?[\w.-]+:(?!\/\/))/
+/** What a program uses to reach the network. */
+const NETWORK_API = /\b(?:fetch|XMLHttpRequest|WebSocket|axios|urllib|http\.client|http\.request|https\.request|http2\.connect|net\.connect|dgram|create_connection)\b|\brequests\.(?:get|post|put|patch|request)\b|\/dev\/(?:tcp|udp)\//
+/** The programs above, named inside the text of a program that is not a shell command (it may run them). */
+const SENDING_NAMES = /(?<![\w./-])(?:curl|wget|scp|rsync|sftp|ncat|netcat|socat|rclone)(?![\w-])/
+
+/** The program of each segment of a shell command, with its arguments, in substitutions and in the string a shell is given too. */
+function programsOf(command: string, depth = 0): Array<{ program: string; rest: string[] }> {
+  const text = withoutHeredocs(command)
+  const out = depth < 3 ? substitutions(text).flatMap(inner => programsOf(inner, depth + 1)) : []
+  for (const segment of segments(text)) {
+    const w = fromProgram(words(redirections(segment).command))
+    if (w.length === 0) continue
+    const program = (w[0]!.split('/').pop() ?? '').toLowerCase()
+    out.push({ program: w[0] === UNWALKED ? UNWALKED : program, rest: w.slice(1) })
+    if (depth < 3 && SHELLS.has(program)) {
+      const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...programsOf(w[at + 1]!, depth + 1))
+    }
+  }
+  return out
+}
+
+/**
+ * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
+ * another machine, a connection), or a program that reaches the network. A command that cannot be walked counts, since
+ * what it does is not known. It says nothing of what is sent; the caller knows what the call touched.
+ */
+export function sendsOutward(tool: string, args: unknown): boolean {
+  const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
+  if (command === undefined) { const text = callText(args); return NETWORK_API.test(text) || SENDING_NAMES.test(text) }
+  try {
+    for (const { program, rest } of programsOf(command)) {
+      if (program === UNWALKED || SENDS.has(program)) return true
+      if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
+    }
+  } catch { return true }
+  return NETWORK_API.test(command)
 }
