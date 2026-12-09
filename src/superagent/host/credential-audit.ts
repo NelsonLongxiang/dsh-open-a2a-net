@@ -861,8 +861,16 @@ function inlineExecutorCall(verb: string, rest: readonly string[]): { code: stri
 export function segments(command: string): string[] {
   const out: string[] = []
   let current = '', quote = ''
+  // A substitution (`$( )` or backticks) is one piece of its statement whatever it holds: its own `;`, `|`, `&&` and line
+  // breaks end no statement of the outer command, and its quotes are its own. It is read on its own (`substitutions`).
+  const substitutionEnd = (at: number): number => {
+    if (command[at] === '`') { const close = command.indexOf('`', at + 1); return close < 0 ? command.length : close + 1 }
+    return Math.min(endOfSub(command, at + 2) + 1, command.length)
+  }
+  const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && command[at + 1] === '(')
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!
+    if (quote !== "'" && startsSubstitution(i)) { const end = substitutionEnd(i); current += command.slice(i, end); i = end - 1; continue }
     if (quote !== '') {
       current += ch
       if (quote === '"' && ch === '\\' && i + 1 < command.length) { current += command[++i]!; continue }

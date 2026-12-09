@@ -49,4 +49,36 @@ describe('the statements of a command', () => {
     expect(segments('\\'.repeat(15000))).toHaveLength(1)
     expect(Date.now() - began).toBeLessThan(1000)
   })
+  it('keeps a substitution whole: its own ; | && || & and line breaks end no statement of the outer command', () => {
+    expect(trimmed('A=$(echo x; echo y) cat f')).toEqual(['A=$(echo x; echo y) cat f'])
+    expect(trimmed('A=`echo x; echo y` cat f')).toEqual(['A=`echo x; echo y` cat f'])
+    expect(trimmed('A=$(a && b || c | d & e) cat f')).toEqual(['A=$(a && b || c | d & e) cat f'])
+    expect(trimmed('A=$(a\nb) cat f')).toEqual(['A=$(a\nb) cat f'])
+    expect(trimmed('echo $(a; b); cat f')).toEqual(['echo $(a; b)', 'cat f'])
+    expect(trimmed('echo `a; b` | cat f')).toEqual(['echo `a; b`', 'cat f'])
+    expect(trimmed('echo $(a $(b; c); d); ls')).toEqual(['echo $(a $(b; c); d)', 'ls'])
+  })
+
+  it('reads a substitution inside double quotes the same way, quotes of its own included', () => {
+    expect(trimmed('echo "$(a; b)"; ls')).toEqual(['echo "$(a; b)"', 'ls'])
+    expect(trimmed('echo "$(echo "q;r")" ; ls')).toEqual(['echo "$(echo "q;r")"', 'ls'])
+    expect(trimmed('echo "`a; b`"; ls')).toEqual(['echo "`a; b`"', 'ls'])
+    expect(trimmed('echo "a \\$(b; c)"; ls')).toEqual(['echo "a \\$(b; c)"', 'ls'])
+  })
+
+  it('does not take an escaped, single-quoted or unclosed one for a substitution', () => {
+    expect(trimmed(raw`echo \$(a; b); ls`)).toEqual([raw`echo \$(a`, 'b)', 'ls'])
+    expect(trimmed("echo '$(a; b)'; ls")).toEqual(["echo '$(a; b)'", 'ls'])
+    expect(trimmed('echo $(a; b')).toEqual(['echo $(a; b'])
+    expect(trimmed('echo `a; b')).toEqual(['echo `a; b'])
+  })
+
+  it('reads a long run of substitutions in one pass', () => {
+    const began = Date.now()
+    expect(segments('$('.repeat(8000))).toHaveLength(1)
+    expect(segments('`'.repeat(8000))).toHaveLength(1)
+    expect(segments('$(a;'.repeat(3000))).toHaveLength(1)
+    expect(segments('$(a); '.repeat(2000))).toHaveLength(2001)
+    expect(Date.now() - began).toBeLessThan(1000)
+  })
 })
