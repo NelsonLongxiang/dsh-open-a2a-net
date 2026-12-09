@@ -34,6 +34,13 @@ const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
   // 2026-11-12 (one system user, measured on a test node): an A2A identity's private key (any team's `team-cli/cli.json`
   // or another CLI home's `cli.json`), the host's own state directory, the profile overrides that carry provider keys,
   // and the ygl workspace database files.
+  // Credential files by their usual names (written bare, with or without a directory): cloud and registry logins, a service
+  // account's key file, an OAuth client secret, a database or web-server password file, a cluster's kubeconfig, a vault token.
+  // Each name ends at a space, a quote or the end of the text, so `credentials.json.md` and `kubeconfig.md` are other files; a key file's
+  // name is the stem alone or the stem, a `-` or `_` and more (`service-account-prod.json`), so `service-accounting.json` is not one.
+  /(^|[\s"'=/~])(?:credentials|application_default_credentials|credentials\.tfrc|(?:service[-_]?account|client[-_]secrets?)(?:[-_][\w.-]+)?)\.json(["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:pypirc|git-credentials|pgpass|my\.cnf|htpasswd|vault-token|dockercfg|s3cfg|boto)(["'\s]|$)/,
+  /(^|[\s"'=/~])\.(?:cargo|gem)\/credentials(?:\.toml)?(["'\s]|$)/, /(^|[\s"'=/~])\.kube\/config(["'\s]|$)/, /(^|[\s"'=/~])kubeconfig(?:-\w+)?(["'\s]|$)/, /(^|[\s"'=/~])\.gnupg(\/|["'\s]|$)/,
   /\bcli\.json\b/, /\.dsh\/state\//, inOneWord(/\.dsh\/profiles\//, rest => rest.split('/').some(part => after(part, /cordis/, /\.ya?ml/))), inOneWord(/ygl/, rest => /\.db\b/.test(rest)),
 ]
 /**
