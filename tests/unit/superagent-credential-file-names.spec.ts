@@ -40,7 +40,8 @@ describe('credential files by their usual names', () => {
   }
 
   it('names that look alike but are not those files stay quiet', () => {
-    for (const command of ['cat credentials.md', 'cat credentials.json.md', 'cat src/credentials-form.ts', 'cat service-account.md', 'cat client_id.json', 'cat kubeconfig.md', 'cat docs/my.cnf.example', 'cat .gnupgrc']) {
+    for (const command of ['cat credentials.md', 'cat credentials.json.md', 'cat src/credentials-form.ts', 'cat service-account.md', 'cat client_id.json', 'cat kubeconfig.md', 'cat docs/my.cnf.example', 'cat .gnupgrc',
+      'cat service-accounting.json', 'cat src/service-accounting.json', 'cat service-accounts.json', 'cat serviceaccounting.json', 'cat client-secretaire.json', 'cat client_secretary.json', 'grep hours service-accounting.json']) {
       expect(card(command), command).toEqual([])
     }
   })
