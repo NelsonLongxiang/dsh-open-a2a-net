@@ -2452,6 +2452,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   let teamRoleResolver: TeamRolePromptResolver | undefined
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    // #1308: the state document's keep window; 0 leaves the document growing as before.
+    stateKeepDays: config.superagentStateKeepDays,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
     deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
