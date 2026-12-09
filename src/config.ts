@@ -312,7 +312,9 @@ export const Config: s<Config> = s.object({
    * out of heap parsing it at boot). Ended, closed and expired work older than this leaves the document at boot and once
    * an hour; anything open, undelivered, running or pending stays whatever its age. `0` keeps everything.
    */
-  superagentStateKeepDays: s.number().min(0).default(2),
+  // A keep window under one day is refused by the planner (RETENTION_MIN_MS), which would leave a host warning hourly and
+  // doing nothing; 0 is the only way to switch the cut off, and it means off.
+  superagentStateKeepDays: s.union([s.const(0), s.number().min(1)]).default(2),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),

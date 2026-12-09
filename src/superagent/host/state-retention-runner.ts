@@ -17,12 +17,18 @@
  * file instead of making many. An empty plan touches neither the document nor the archive.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/state-retention-runner
  */
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { planStateRetention, RETENTION_MIN_MS, type RetentionPlan } from './state-retention.ts'
 import type { JsonRepositories } from './store.ts'
 
 const DAY = 24 * 60 * 60 * 1000
+
+/**
+ * What the archive asks the filesystem for. Exported so a test can pin it: Windows ignores these bits, so on that platform
+ * checking the call is the only way to notice them being widened.
+ */
+export const RUNNER_ARCHIVE_MODES = { dir: 0o700, file: 0o600 } as const
 
 export interface RetentionRun {
   /** A write happened: rows were archived and removed. */
@@ -39,6 +45,22 @@ export interface RetentionRun {
 
 /** One archived row: enough to find it again and to read it back whole. */
 interface ArchiveLine { readonly kind: 'ticket' | 'trigger' | 'decision' | 'outbox'; readonly day: string; readonly archivedAt: string; readonly row: unknown }
+
+/**
+ * Whether a file ends on a newline. A missing file, an empty one, or one that cannot be read counts as "ends on a newline":
+ * nothing needs closing off. Reads one byte from the end rather than the whole archive, which grows without bound.
+ */
+function endsWithNewline(path: string): boolean {
+  let fd: number | undefined
+  try {
+    const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0
+    if (size === 0) return true
+    const buffer = Buffer.alloc(1)
+    fd = openSync(path, 'r')
+    readSync(fd, buffer, 0, 1, size - 1)
+    return buffer[0] === 0x0a
+  } catch { return true } finally { if (fd !== undefined) closeSync(fd) }
+}
 
 const dayOf = (iso: string | undefined, fallback: number): string => {
   const t = typeof iso === 'string' ? Date.parse(iso) : Number.NaN
@@ -90,9 +112,16 @@ export function applyStateRetention(store: JsonRepositories, options: { readonly
   }
   const archiveDir = join(options.root, 'archive')
   try {
-    mkdirSync(archiveDir, { recursive: true, mode: 0o700 })
+    mkdirSync(archiveDir, { recursive: true, mode: RUNNER_ARCHIVE_MODES.dir })
     for (const [name, group] of [...files.entries()].sort()) {
-      appendFileSync(join(archiveDir, name), group.map(line => JSON.stringify(line) + '\n').join(''), { mode: 0o600, flush: true })
+      const path = join(archiveDir, name)
+      // A full disk or a crash mid-append can leave a line with no trailing newline. Appending straight onto it would glue
+      // the first row of this run to that fragment, and the fragment's own row is already gone from the document, so the
+      // line would never read back. Close the fragment off first: it stays its own (unparseable) line, and a reader that
+      // skips what it cannot parse keeps every complete row on either side. The mode is set when the file is created;
+      // an existing file keeps its own, which is why a reopened archive is not rewritten here.
+      appendFileSync(path, endsWithNewline(path) ? '' : '\n', { mode: RUNNER_ARCHIVE_MODES.file, flush: true })
+      appendFileSync(path, group.map(line => JSON.stringify(line) + '\n').join(''), { mode: RUNNER_ARCHIVE_MODES.file, flush: true })
     }
   } catch {
     // Nothing was removed: the document keeps every row, and the next run tries again.

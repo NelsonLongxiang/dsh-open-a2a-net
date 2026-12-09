@@ -5,12 +5,13 @@
  * than the keep window is moved — copied into a per-day archive first, then removed — and nothing is dropped when the
  * archive write fails. The switch off leaves the document exactly as it is.
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { Config } from '../../src/config.ts'
 import { JsonRepositories } from '../../src/superagent/host/store.ts'
-import { applyStateRetention } from '../../src/superagent/host/state-retention-runner.ts'
+import { applyStateRetention, RUNNER_ARCHIVE_MODES } from '../../src/superagent/host/state-retention-runner.ts'
 
 const DAY = 24 * 60 * 60 * 1000
 const NOW = Date.parse('2026-12-09T12:00:00.000Z')
@@ -121,6 +122,95 @@ describe('#1308 the team state stops growing', () => {
     const lines = readFileSync(join(root, 'archive', 'state-2026-12-04.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
     expect(lines.map(l => l.row.id).sort()).toEqual(['t-1', 't-2', 't-3'])
     expect(lines.every(l => l.kind === 'ticket' && l.day === '2026-12-04' && l.archivedAt === new Date(NOW).toISOString())).toBe(true)
+  })
+
+  it('appending onto a truncated last line keeps every new row readable', () => {
+    // A full disk or a crash mid-append leaves a line with no trailing newline, and that row's ticket is already gone
+    // from the document. Without closing the fragment off, the first row of the next run would be glued to it.
+    const old = ended('t-old', new Date(NOW - 5 * DAY).toISOString(), 'old')
+    const { store, root } = storeWith([old])
+    const dir = join(root, 'archive')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'state-2026-12-04.jsonl')
+    writeFileSync(file, '{"kind":"ticket","row":{"id":"t-earlier"')
+    const out = applyStateRetention(store, { root, now: NOW, keepDays: 2 })
+    expect(out.tickets).toBe(1)
+    const raw = readFileSync(file, 'utf8')
+    expect(raw.endsWith('\n')).toBe(true)
+    const rows = raw.split('\n').filter(l => l !== '')
+    // The fragment stays its own line and is skipped; the row this run archived parses.
+    expect(rows).toHaveLength(2)
+    expect(() => JSON.parse(rows[0]!)).toThrow()
+    expect(JSON.parse(rows[1]!)).toMatchObject({ kind: 'ticket', row: { id: 't-old' } })
+    // The complete rows of the whole file are exactly what was archived.
+    const parsed = rows.flatMap(l => { try { return [JSON.parse(l)] } catch { return [] } })
+    expect(parsed.map(l => l.row.id)).toEqual(['t-old'])
+  })
+
+  it('a run after a clean append does not add a blank line', () => {
+    const a = ended('t-a', new Date(NOW - 5 * DAY).toISOString(), 'a')
+    const { store, root } = storeWith([a])
+    applyStateRetention(store, { root, now: NOW, keepDays: 2 })
+    const file = join(root, 'archive', 'state-2026-12-04.jsonl')
+    const once = readFileSync(file, 'utf8')
+    expect(once.endsWith('\n')).toBe(true)
+    expect(once).not.toMatch(/\n\n/)
+    // A later run appending to that same (already newline-terminated) file adds no blank line in between.
+    const b = ended('t-b', new Date(Date.parse('2026-12-04T23:00:00.000Z')).toISOString(), 'b')
+    writeFileSync(join(root, 'state.json'), JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [b], decisions: [], outbox: [] }))
+    const again = applyStateRetention(new JsonRepositories(join(root, 'state.json')), { root, now: NOW, keepDays: 2 })
+    expect(again.tickets).toBe(1)
+    const twice = readFileSync(file, 'utf8')
+    expect(twice).not.toMatch(/\n\n/)
+    expect(twice.trim().split('\n').map(l => JSON.parse(l).row.id)).toEqual(['t-a', 't-b'])
+  })
+
+  it('all four row kinds are archived together, and the archive is owner-only', () => {
+    // One scenario that carries a ticket, a decision, a trigger and an outbox row, so a mutation that quietly stops
+    // archiving any one kind turns this red (the review found four of them surviving).
+    const root = dir()
+    const path = join(root, 'state.json')
+    const at = new Date(NOW - 5 * DAY).toISOString()
+    const ticket = ended('t-old', at, 'old')
+    const decision = decisionOf('d-old', 't-old', at)
+    const trigger = { id: 'g-old', text: 'a trigger', at, status: 'done' }
+    const disposition = ['g-old', { decisionId: 'd-old', fanout: ['t-old'], acked: [], handbacks: [], context: [] }]
+    const outboxRow = { message: { id: 'o-old', ticketId: 't-old', text: 'sent long ago' }, status: 'sent', queuedAt: at, sentAt: at }
+    writeFileSync(path, JSON.stringify({ v: 1, triggers: [trigger], dispositions: [disposition], threads: [], tickets: [ticket], decisions: [decision], outbox: [outboxRow] }))
+    const store = new JsonRepositories(path)
+    expect(store.loadError).toBeUndefined()
+
+    const out = applyStateRetention(store, { root, now: NOW, keepDays: 2 })
+
+    expect(out).toMatchObject({ pruned: true, tickets: 1, decisions: 1, triggers: 1, outbox: 1 })
+    const archived = readdirSync(join(root, 'archive')).flatMap(f => readFileSync(join(root, 'archive', f), 'utf8').trim().split('\n').map(l => JSON.parse(l)))
+    expect(archived.map(l => l.kind).sort()).toEqual(['decision', 'outbox', 'ticket', 'trigger'])
+    expect(archived.find(l => l.kind === 'outbox')!.row.message.text).toBe('sent long ago')
+    const doc = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown[]>
+    expect(doc.tickets).toHaveLength(0)
+    expect(doc.decisions).toHaveLength(0)
+    expect(doc.triggers).toHaveLength(0)
+    expect(doc.outbox).toHaveLength(0)
+    // Nothing readable by another account on the host: the directory and each archive file are owner-only. Windows ignores
+    // the mode node passes (a real archive there reports 0o666), so the bits are only assertable where they are honoured —
+    // measured, not assumed: on win32 the same write yields 0666 whatever the caller asks for.
+    if (process.platform !== 'win32') {
+      expect(statSync(join(root, 'archive')).mode & 0o777).toBe(0o700)
+      for (const f of readdirSync(join(root, 'archive'))) expect(statSync(join(root, 'archive', f)).mode & 0o777).toBe(0o600)
+    } else {
+      // On Windows the mode is not honoured; pin what the call asks for instead, so widening it cannot pass silently.
+      expect(RUNNER_ARCHIVE_MODES).toEqual({ dir: 0o700, file: 0o600 })
+    }
+  })
+
+  it('a window under one day is refused at config time, not hourly at runtime', () => {
+    // The planner floors at one day, so 0.5 used to configure cleanly and then warn every hour while doing nothing.
+    const resolve = (v: unknown): unknown => (Config as unknown as (i: unknown) => { superagentStateKeepDays: number })({ superagentStateKeepDays: v }).superagentStateKeepDays
+    expect(resolve(undefined)).toBe(2)
+    expect(resolve(0)).toBe(0)
+    expect(resolve(1)).toBe(1)
+    expect(() => resolve(0.5)).toThrow(/superagentStateKeepDays/)
+    expect(() => resolve(-1)).toThrow(/superagentStateKeepDays/)
   })
 
   it('rolling keeps the document bounded across repeated runs', () => {
