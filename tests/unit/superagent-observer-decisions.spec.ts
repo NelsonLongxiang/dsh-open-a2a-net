@@ -171,7 +171,7 @@ describe('observer decision policy', () => {
       expect(f.correct()).toMatchObject({ ok: false, code: 'stale' })
       const notes = f.ticket().inputs.filter(input => input.id.endsWith(':correction'))
       expect(notes).toHaveLength(1)
-      expect(notes[0]).toMatchObject({ kind: 'note', author: 'host', text: expect.stringMatching(/\[决策卡改判\].*「甲」.*「乙」/) })
+      expect(notes[0]).toMatchObject({ kind: 'note', author: 'host', text: expect.stringMatching(/\[决策卡改判\].*选项 1「甲」.*选项 2「乙」/) })
       expect(JSON.stringify(notes[0])).not.toContain('owner reason')
       expect(notes[0]).not.toHaveProperty('observerDecision')
       expect(f.ticket().inputs).toHaveLength(2)
@@ -189,6 +189,19 @@ describe('observer decision policy', () => {
       const deliver = vi.spyOn(f.host.executor, 'deliver').mockImplementation(() => undefined as never)
       expect(f.correct()).toMatchObject({ ok: true })
       expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.ticketId, undelivered: [expect.stringMatching(/:correction$/)] }), expect.objectContaining({ id: 'a1' }))
+    } finally { await f.host.stop() }
+  })
+
+  it('two long options that differ only after the cut are told apart by place and a mark', async () => {
+    const same = 'x'.repeat(200)
+    const f = answered([`${same}A`, `${same}B`])
+    try {
+      expect(f.correct()).toMatchObject({ ok: true })
+      const note = f.ticket().inputs.find(input => input.id.endsWith(':correction'))
+      expect(note).toMatchObject({ text: expect.stringContaining(`选项 1「${same}…」`) })
+      expect(note).toMatchObject({ text: expect.stringContaining(`选项 2「${same}…」`) })
+      // A short option is shown whole, with no mark.
+      expect(answered().ticket().inputs).toEqual([expect.not.objectContaining({ text: expect.stringContaining('…') })])
     } finally { await f.host.stop() }
   })
 
@@ -219,6 +232,37 @@ describe('observer decision policy', () => {
       f.wake.mockClear()
       expect(f.host.ownerObserverDecision(id, 'observer-correct', row.generation, 'o2', '')).toMatchObject({ ok: true })
       expect(f.wake).toHaveBeenCalledExactlyOnceWith(router, expect.stringMatching(/\[决策卡改判\].*superagent_read kind=decision-receipts.*grants no authority/))
+      expect(f.host.store.tickets.list()).toEqual([])
+    } finally { await f.host.stop() }
+  })
+
+  it('a correction whose wake finds the session not loaded is stored and logged', async () => {
+    const f = fixture()
+    try {
+      const warn = vi.spyOn((f.host as unknown as { d: { logger: { warn: (...args: unknown[]) => void } } }).d.logger, 'warn')
+      const id = f.propose('router question')
+      const row = f.cards().find(c => c.cardId === id)!
+      expect(choose(f.host, id, row.generation)).toMatchObject({ ok: true, state: 'applied' })
+      f.wake.mockReturnValue(false)
+      expect(f.host.ownerObserverDecision(id, 'observer-correct', row.generation, 'o2', '')).toMatchObject({ ok: true, corrected: true })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('unconfirmed'), expect.any(String), router)
+      expect(bookOf(f.host).get(id)?.observerDecision?.correction).toMatchObject({ option: 1 })
+    } finally { await f.host.stop() }
+  })
+
+  it('a credential acknowledgement or a peer channel grant has nobody to tell, whatever its state', async () => {
+    const f = fixture()
+    try {
+      const book = bookOf(f.host)
+      const card = book.propose({ source: 'health', by: 'credential:' + worker, at: new Date(f.clock.now).toISOString(), question: 'audit receipt', spec: { level: 'P1', options: ['知道了', '停', '拦'], recommended: '知道了' },
+        observerTarget: { kind: 'credential-ack', supervised: worker, optionIndex: 0, preview: 'redacted' } })
+      const stored = book.get((card as { id: string }).id)!
+      const tell = (target: unknown) => (f.host as unknown as { tellObserverCorrection(...args: unknown[]): void })
+        .tellObserverCorrection(stored, { id: 'd', state: 'applied', option: 0, session: observer, target }, 1, new Date(f.clock.now).toISOString())
+      f.wake.mockClear()
+      expect(() => tell({ kind: 'credential-ack', supervised: worker, optionIndex: 0, preview: 'x' })).not.toThrow()
+      expect(() => tell({ kind: 'peer-channel', recipient: worker })).not.toThrow()
+      expect(f.wake).not.toHaveBeenCalled()
       expect(f.host.store.tickets.list()).toEqual([])
     } finally { await f.host.stop() }
   })
