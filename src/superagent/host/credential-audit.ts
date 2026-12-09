@@ -41,7 +41,8 @@ const CREDENTIAL_FILE_STRICT: ReadonlyArray<Pick<RegExp, 'test'>> = [
  * place in a word and `tail` is asked about what follows it.
  */
 function inOneWord(head: RegExp, tail: (rest: string) => boolean): Pick<RegExp, 'test'> {
-  return { test: text => text.split(/[\s"']/).some(word => { const found = head.exec(word); return found !== null && tail(word.slice(found.index + found[0].length)) }) }
+  // Most texts hold no `head` at all: one scan says so, without cutting them into words (#1283: this runs on every call).
+  return { test: text => head.test(text) && text.split(/[\s"']/).some(word => { const found = head.exec(word); return found !== null && tail(word.slice(found.index + found[0].length)) }) }
 }
 /** Whether `tail` occurs anywhere after the first `head` of `text`. */
 function after(text: string, head: RegExp, tail: RegExp): boolean {
