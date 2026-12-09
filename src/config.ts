@@ -64,6 +64,8 @@ export interface Config {
    * and omit those repeated definition lines from ticket cards. Default false (opt-in).
    */
   readonly superagentTeamRoleInPrompt: boolean
+  /** #1308: days ended work stays in a team's superagent state document before it is moved to the per-day archive; 0 keeps all. */
+  readonly superagentStateKeepDays: number
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
@@ -304,6 +306,13 @@ export const Config: s<Config> = s.object({
   receiptBypassAttentionMax: s.number().default(20),
   superagent: s.boolean().default(true),
   superagentTeamRoleInPrompt: s.boolean().default(false),
+  /**
+   * #1308: days an ended entry stays in a team's superagent state document before it is moved to the per-day archive
+   * (`<team>/archive/state-<day>.jsonl`). The document only grew before (18.6 MB in a day on one node; the host ran
+   * out of heap parsing it at boot). Ended, closed and expired work older than this leaves the document at boot and once
+   * an hour; anything open, undelivered, running or pending stays whatever its age. `0` keeps everything.
+   */
+  superagentStateKeepDays: s.number().min(0).default(2),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),

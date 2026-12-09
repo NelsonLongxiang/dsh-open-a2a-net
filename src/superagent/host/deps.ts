@@ -80,6 +80,12 @@ export interface SuperagentHostDeps {
   readonly ensureYglProject?: (name: string) => void
   /** The team's own ygl-trees workspace directory (default `teamYglHome()`, #1241). */
   readonly yglHome?: string
+  /**
+   * #1308: how many days an ended ticket, decision, trigger or outbox row stays in the team's state document before it is
+   * moved to the per-day archive. `0` switches the cut off (the document then only grows, as before). Absent leaves the
+   * document alone too; the plugin passes the configured value.
+   */
+  readonly stateKeepDays?: number
   /** What the installed ygl-trees can do (design Y1d/Y1e); unknown when absent. */
   readonly yglCapabilities?: () => import('./ygl-home.ts').YglCapabilities
   /**
