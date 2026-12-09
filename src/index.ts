@@ -2473,6 +2473,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     homeUrl: () => superagentHomeUrl,
     // T5-B: the idle sweep reads the same host's prompt-template self-check log, and only while that check is on.
     selfChecksOf: sessionId => readSelfChecks(ctx.get('promptTemplates' as never), sessionId),
+    // #931 R2b: an `a2a_user` call is written to the owner-delegate audit before it runs, as the assistant's own (no delegate token is involved).
+    assistantUserAudit: row => ownerDelegates.audit({ id: null, name: 'team-assistant' }, { method: 'TOOL', url: '/__dsh_a2a/a2a_user' }, { caller: row.caller, action: row.action, target: row.target, argsDigest: row.argsDigest }),
     // #902 S3: whether a local session is in a turn now, for trigger and idle releases.
     sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return undefined; try { return agent.status === 'running' } catch { return undefined } },
     // T5-A: dsh-prompt-templates' cast, reached through this plugin's own context so the plugin recognizes the caller.
@@ -2751,6 +2753,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
     cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
+    assistantUserOf: id => superagentTeams?.ofSession(id)?.assistantUserOffered(id) === true,
     logger,
   })
   function syncRoleTools(): void { for (const agent of liveRootAgents(ctx.get('agents'))) superagentRoleTools.sync(agent as unknown as RoleAgent) }
