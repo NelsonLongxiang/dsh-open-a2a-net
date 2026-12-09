@@ -31,3 +31,20 @@ describe('options and variables that point at ordinary files', () => {
     ]) expect(card(command), command).toEqual([])
   })
 })
+
+describe('program text that loads files', () => {
+  it('stays quiet when a protected name is only mentioned, joined or tested for next to a require', () => {
+    for (const code of [
+      "const fs = require('fs'); console.log('.env')", "const fs = require('fs'); fs.appendFileSync('.gitignore', '.env\\n')", "const fs = require('fs'); console.log(fs.existsSync('.env'))",
+      "const path = require('path'); console.log(path.join('a', '.env'))", "const fs = require('fs'); fs.writeFileSync('README.md', 'copy .env here')",
+      "const x = require('./package.json'); console.log(x.name, '.env')", "require('fs').writeFileSync('.gitignore', '.env')", "import('./package.json').then(m => console.log('.env', m))", "const fs = await import('fs'); console.log('.env')", "const fs = await import('fs'); fs.appendFileSync('.gitignore', '.env\\n')", "const fs = await import('node:fs'); console.log(fs.existsSync('.env'))",
+    ]) expect(card(`node -e "${code.replaceAll('"', '\\"')}"`), code).toEqual([])
+  })
+
+  it('raises a card when the literal a require, import() or import ... from names is a credentials file', () => {
+    for (const code of [
+      "require('./credentials.json')", "import('./.env')", "require('server.key')", "import('credentials.json')", 'require("/home/dev/.netrc")', "const c = require('./credentials.json'); console.log(c.x)",
+      "import cfg from './credentials.json' with { type: 'json' }", "import('./credentials.json').then(console.log)",
+    ]) expect(card(`node -e "${code.replaceAll('"', '\\"')}"`), code).toContain('credential-file')
+  })
+})

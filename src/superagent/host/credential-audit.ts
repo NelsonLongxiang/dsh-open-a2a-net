@@ -767,7 +767,10 @@ const QUIET = new Set(['ls', 'find', 'tree', 'stat', 'du', 'df', 'echo', 'printf
 const GIT_READS = new Set(['add', 'show', 'diff', 'cat-file', 'archive', 'stash', 'hash-object', 'grep', 'log'])
 // A request call in program text. No trailing \b after a call's `(`: fetch("https://…") has a quote there, and a word boundary needs a word character on one side (#947 review B1).
 const AUTH_REQUEST_CODE = /\b(?:fetch\s*\(|got\s*\(|https?\.(?:request|get)\b|(?:axios|XMLHttpRequest|urlopen|urllib|aiohttp|httpx|HttpClient|curl|wget)\b|requests\.|http\.client|Invoke-(?:WebRequest|RestMethod))/
-const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|require\s*\(|import\s*\(|load_dotenv\s*\(|dotenv_values\s*\(|dotenv\.config\s*\(|file_get_contents\s*\(|fopen\s*\(|(?:File|IO)\.(?:read|readlines|foreach|open|binread)\b|read_(?:json|csv|table|excel|yaml|parquet)\s*\(|np\.(?:load|loadtxt|genfromtxt)\s*\(|yaml\.(?:safe_)?load\s*\(|json\.load\s*\(|YAML\.load_file|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read|config)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+const READ_CODE = /\b(readFileSync?|readFile|createReadStream|copyFile(Sync)?|cpSync|openSync\s*\(|readSync\s*\(|readv(?:Sync)?\s*\(|fs\.promises\.\w+|fsp\.\w+|promises\.(?:open|readFile|copyFile|cp|readdir)\s*\(|Bun\.(?:file|spawn|spawnSync)\s*\(|Deno\.(?:readTextFile|readTextFileSync|readFile|readFileSync|open|openSync|copyFile|copyFileSync|Command)\s*\(|open\s*\(|load_dotenv\s*\(|dotenv_values\s*\(|dotenv\.config\s*\(|file_get_contents\s*\(|fopen\s*\(|(?:File|IO)\.(?:read|readlines|foreach|open|binread)\b|read_(?:json|csv|table|excel|yaml|parquet)\s*\(|np\.(?:load|loadtxt|genfromtxt)\s*\(|yaml\.(?:safe_)?load\s*\(|json\.load\s*\(|YAML\.load_file|Path\s*\([^)]*\)\s*\.\s*(?:read_text|read_bytes|open)\s*\(|read_text\s*\(|read_bytes\s*\(|shutil\.copy\w*|subprocess\.(?:run|check_output|check_call|call|Popen)|os\.(?:system|popen|open)\s*\(|tools\.(read|read_image|grep|bash)|execSync|spawnSync|execFile(?:Sync)?|exec\s*\(|spawn\s*\(|fork\s*\()|\.(?:cp|open|read|config)\s*\(|\b(?:fs|fsp|Bun|Deno|os|child_process)\s*\[|\b(cat|head|tail|cp|scp|base64|source)\s/
+
+/** The literal a `require(...)`, `import(...)` or `import ... from '...'` loads. */
+const LOADS_LITERAL = /\b(?:require|import)\s*\(\s*(['"`])((?:(?!\1).)*)\1|\bimport\b[^;\n]{0,200}?\bfrom\s*(['"`])((?:(?!\3).)*)\3/g
 
 /**
  * Extract actual file targets, pattern files, and file globs for pattern-first search/stream tools (`grep`, `rg`, `sed`,
@@ -1643,6 +1646,10 @@ function codeCard(code: string, kind: CredentialKind, opts?: CredentialVerdictOp
   const mentions = (text: string): boolean => [...carrying].some(name => new RegExp('\\b' + name + '\\b').test(text))
   const params = carrying.size === 0 ? new Set<string>() : new Set([...declaredParams(read).values()].flat())
   const bound = (text: string): boolean => [...params].some(name => new RegExp('\\b' + name + '\\b').test(text))
+  // `require('f')`, `import('f')` and `import x from 'f'` load the file they name, but a program is full of them: only one whose own
+  // literal is a protected file is a read (what else the program says is no part of it).
+  // (A quote that the shell word was cut with — `\"` in a double-quoted word, `'\''` in a single-quoted one — is still the program's quote.)
+  for (const loaded of read.replaceAll(/\\(["'`])/g, '$1').matchAll(LOADS_LITERAL)) if ((kind === 'credential-file' ? matchesFile : matchesOther)(loaded[2] ?? loaded[4] ?? '')) return true
   const sites = new RegExp(READ_CODE.source, 'g')
   for (let m = sites.exec(read); m !== null; m = sites.exec(read)) {
     const window = siteWindow(read, m.index)
