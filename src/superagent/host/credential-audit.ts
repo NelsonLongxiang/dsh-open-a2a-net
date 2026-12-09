@@ -1419,3 +1419,20 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     }
   }
 }
+/**
+ * #1296: a stable digest of what an audited call went to - the protected paths it named, else the hosts in its command -
+ * for the repeat key session + tool + kinds + target. A token value never reaches it: the paths and the hostnames come
+ * from the redacted text, and the header values are already blanked before this runs.
+ */
+export function credentialTargetDigest(tool: string, args: unknown, paths?: Record<string, readonly string[]> | undefined): string {
+  const parts: string[] = []
+  if (paths !== undefined) for (const list of Object.values(paths)) parts.push(...list)
+  if (parts.length === 0) {
+    const text = redactedPreview(args)
+    const hosts = text.match(/(?:https?:\/\/|\bhost[=:])[^\s"'|;&<>]+/g) ?? []
+    for (const raw of hosts) {
+      try { parts.push(new URL(raw.includes('://') ? raw : 'http://' + raw.replace(/^host[=:]/, '')).host) } catch { /* not a URL; skip */ }
+    }
+  }
+  return parts.length === 0 ? '*' : [...new Set(parts)].sort().join('|').slice(0, 400)
+}
