@@ -26,7 +26,7 @@ import { ProgressReceipts } from './progress.ts'
 import { SplitBook } from './split.ts'
 import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
-import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsOutward, type CredentialKind } from './credential-audit.ts'
+import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
 import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
@@ -6043,7 +6043,7 @@ export class SuperagentHost {
     // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
     // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
     // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
-    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsOutward(tool, args)
+    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(tool, args)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(args)}` : undefined
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)

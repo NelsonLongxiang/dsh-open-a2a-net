@@ -1701,47 +1701,133 @@ export function credentialCallDigest(args: unknown): string {
   return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
 }
 
-/** Programs that put what they are given on another machine. */
-const SENDS = new Set(['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'grpcurl', 'nc', 'ncat', 'netcat', 'telnet', 'socat', 'ssh', 'mosh', 'ftp', 'tftp', 'rclone', 's3cmd', 'aws', 'gsutil', 'az', 'gcloud', 'mail', 'mailx', 'sendmail', 'mutt', 'swaks'])
+/** Programs that put what they are given on another machine, or on a service. */
+const SENDS = new Set(['curl', 'wget', 'http', 'https', 'httpie', 'xh', 'grpcurl', 'nc', 'ncat', 'netcat', 'telnet', 'socat', 'ssh', 'mosh', 'sshpass', 'ftp', 'lftp', 'tftp', 'sftp', 'rclone', 's3cmd', 'aws', 'gsutil', 'az', 'gcloud', 'gh', 'hub', 'mail', 'mailx', 'sendmail', 'mutt', 'swaks', 'dig', 'nslookup', 'host', 'drill', 'ping'])
 /** Programs that copy between machines when one of their arguments names another machine, and within this one when none does. */
-const SENDS_TO_REMOTE = new Set(['scp', 'rsync', 'sftp'])
-/** An argument that names another machine: `host:path`, `user@host:path`, or an `rsync://`, `ssh://` address. */
-const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?[\w.-]+:(?!\/\/))/
+const SENDS_TO_REMOTE = new Set(['scp', 'rsync'])
+/** Programs that send only for some of their subcommands. */
+const SENDS_WITH: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['git', new Set(['push', 'send-email'])], ['hg', new Set(['push'])], ['svn', new Set(['commit', 'ci', 'import'])],
+  ['docker', new Set(['push', 'cp'])], ['podman', new Set(['push', 'cp'])], ['kubectl', new Set(['cp', 'exec', 'port-forward'])],
+  ['npm', new Set(['publish'])], ['yarn', new Set(['publish'])], ['pnpm', new Set(['publish'])], ['twine', new Set(['upload'])], ['openssl', new Set(['s_client', 's_server'])],
+])
+/** An argument that names another machine: `host:path`, `user@host:path`, `user@[::1]:path`, or an `rsync://`, `ssh://` address. */
+const REMOTE_ARGUMENT = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|(?:[\w.-]+@)?(?:\[[0-9A-Fa-f:.]+\]|[\w.-]+):(?!\/\/))/
+/** Programs that run the words after their own options as a program: those words are the program. */
+const RUNS_OPERANDS = new Set(['find', 'xargs', 'parallel', 'busybox', 'nohup', 'watch', 'script', 'unbuffer', 'strace', 'ltrace'])
+/** Shells: given a string with -c they run it; given none they run a script that cannot be seen from here. `su -c` runs a string too. */
+const SCRIPT_SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'csh', 'tcsh', 'fish'])
+const STRING_SHELLS = new Set([...SCRIPT_SHELLS, 'su'])
+/** Builtins that run text that cannot be seen from here. */
+const RUNS_UNSEEN = new Set(['eval', 'source', '.'])
 /** What a program uses to reach the network. */
-const NETWORK_API = /\b(?:fetch|XMLHttpRequest|WebSocket|axios|urllib|http\.client|http\.request|https\.request|http2\.connect|net\.connect|dgram|create_connection)\b|\brequests\.(?:get|post|put|patch|request)\b|\/dev\/(?:tcp|udp)\//
+const NETWORK_API = /\b(?:fetch|web_fetch|web_search|XMLHttpRequest|WebSocket|axios|urllib3?|httpx|aiohttp|http\.client|http\.request|https\.request|http2\.connect|net\.connect|net\.Socket|dgram|create_connection|smtplib|ftplib|paramiko|boto3|net\/http|open-uri|LWP|IO::Socket)\b|\brequests\.(?:get|post|put|patch|request)\b|\brequire\(\s*['"](?:https?|net|tls|dgram|http2)['"]\s*\)|\bfile_get_contents\(\s*['"]https?|\/dev\/(?:tcp|udp)\/|\/inet\//
 /** The programs above, named inside the text of a program that is not a shell command (it may run them). */
 const SENDING_NAMES = /(?<![\w./-])(?:curl|wget|scp|rsync|sftp|ncat|netcat|socat|rclone)(?![\w-])/
 
+/** What a shell makes of a program word: backslashes and quotes come off. A word the shell would still have to expand is not known. */
+const programName = (word: string): { name: string; known: boolean } => ({ name: (word.replace(/\\(.)/g, '$1').replace(/["']/g, '').split('/').pop() ?? '').toLowerCase(), known: !/[$`(]/.test(word) })
+
+interface Run { readonly program: string; readonly known: boolean; readonly rest: string[]; /** Files the segment reads or writes through redirections. */ readonly targets: string[] }
+
 /** The program of each segment of a shell command, with its arguments, in substitutions and in the string a shell is given too. */
-function programsOf(command: string, depth = 0): Array<{ program: string; rest: string[] }> {
+function runsOf(command: string, depth = 0): Run[] {
   const text = withoutHeredocs(command)
-  const out = depth < 3 ? substitutions(text).flatMap(inner => programsOf(inner, depth + 1)) : []
+  const out: Run[] = depth < 3 ? substitutions(text).flatMap(inner => runsOf(inner, depth + 1)) : []
   for (const segment of segments(text)) {
-    const w = fromProgram(words(redirections(segment).command))
+    const split = redirections(segment)
+    const w = fromProgram(words(split.command))
     if (w.length === 0) continue
-    const program = (w[0]!.split('/').pop() ?? '').toLowerCase()
-    out.push({ program: w[0] === UNWALKED ? UNWALKED : program, rest: w.slice(1) })
-    if (depth < 3 && SHELLS.has(program)) {
+    const { name, known } = w[0] === UNWALKED ? { name: UNWALKED, known: false } : programName(w[0]!)
+    out.push({ program: name, known, rest: w.slice(1), targets: split.targets })
+    if (depth < 3 && STRING_SHELLS.has(name)) {
       const at = w.findIndex(item => /^-[a-z]*c$/.test(item))
-      if (at >= 0 && w[at + 1] !== undefined) out.push(...programsOf(w[at + 1]!, depth + 1))
+      if (at >= 0 && w[at + 1] !== undefined) out.push(...runsOf(w[at + 1]!, depth + 1))
     }
   }
   return out
 }
 
 /**
+ * Whether running `program` with these arguments puts anything on another machine. `operand`: the program is a word after
+ * `find -exec`, `xargs` and the like, where a lone `.` or an option is not a program, and a script is not run from stdin.
+ */
+function sendsBy(program: string, known: boolean, rest: readonly string[], operand = false): boolean {
+  if (!known || program === UNWALKED || SENDS.has(program)) return true
+  if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
+  if (SENDS_WITH.get(program)?.has(rest.find(item => SENDS_WITH.get(program)!.has(item)) ?? '') === true) return true
+  const at = rest.findIndex(item => /^-[a-z]*c$/.test(item))
+  if (STRING_SHELLS.has(program) && at >= 0 && rest[at + 1] !== undefined) {
+    // `find -exec sh -c '…'`: the string is a command of its own.
+    if (operand && runsOf(rest[at + 1]!, 1).some(run => sendsBy(run.program, run.known, run.rest))) return true
+  }
+  if (operand) return false
+  if (RUNS_UNSEEN.has(program)) return true
+  if (SCRIPT_SHELLS.has(program) && at < 0) return true
+  if (RUNS_OPERANDS.has(program)) {
+    // find -exec, xargs, parallel, busybox applets: a word after them may be the program that runs.
+    const from = program === 'find' ? rest.flatMap((item, i) => /^-(?:exec|execdir|ok|okdir)$/.test(item) ? [i + 1] : []) : rest.map((_item, i) => i)
+    for (const i of from) {
+      const word = rest[i]
+      if (word === undefined || /^[-{]/.test(word) || word === '.' || word === ';' || word === '+') continue
+      const next = programName(word)
+      if (sendsBy(next.name, next.known, rest.slice(i + 1), true)) return true
+    }
+  }
+  return false
+}
+
+/**
  * Whether a call puts anything on another machine: a shell command that runs a program that sends (a request, a copy to
- * another machine, a connection), or a program that reaches the network. A command that cannot be walked counts, since
- * what it does is not known. It says nothing of what is sent; the caller knows what the call touched.
+ * another machine, a connection, a push), or a program that reaches the network. A command that cannot be walked, or whose
+ * program is not known until the shell has expanded it, or that runs a script that cannot be seen, counts, since what it does
+ * is not known. It says nothing of what is sent; see {@link sendsProtected}.
  */
 export function sendsOutward(tool: string, args: unknown): boolean {
   const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
   if (command === undefined) { const text = callText(args); return NETWORK_API.test(text) || SENDING_NAMES.test(text) }
   try {
-    for (const { program, rest } of programsOf(command)) {
-      if (program === UNWALKED || SENDS.has(program)) return true
-      if (SENDS_TO_REMOTE.has(program) && rest.some(item => REMOTE_ARGUMENT.test(item))) return true
-    }
+    for (const { program, known, rest } of runsOf(command)) if (sendsBy(program, known, rest)) return true
   } catch { return true }
   return NETWORK_API.test(command)
+}
+
+/** Options whose value is a local file used to log in or to check a certificate: the file stays here, it is not what is sent. */
+const AUTH_VALUE_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['ssh', new Set(['-i', '-F', '-J'])], ['scp', new Set(['-i', '-F', '-J'])], ['sftp', new Set(['-i', '-F', '-J'])], ['mosh', new Set(['-i', '-F'])], ['sshpass', new Set(['-f', '-i', '-F'])],
+  ['rsync', new Set(['-e', '--rsh'])],
+  ['curl', new Set(['-E', '--cert', '--key', '--cacert', '--capath', '--netrc-file', '-K', '--config', '--proxy-cert', '--proxy-key'])],
+  ['wget', new Set(['--certificate', '--private-key', '--ca-certificate', '--ca-directory', '--load-cookies'])],
+])
+const AUTH_OPTION_ATTACHED = /^(?:-o\s*(?:IdentityFile|CertificateFile|IdentityAgent|UserKnownHostsFile|GlobalKnownHostsFile|ControlPath)=|-i(?=\S)|--(?:rsh|cert|key|cacert|capath|netrc-file|config|certificate|private-key|ca-certificate|load-cookies|proxy-cert|proxy-key)=)/i
+
+/** The arguments of a run that are what it works on, without the files it only logs in with. */
+function payloadOf(run: Run): string[] {
+  const names = AUTH_VALUE_OPTIONS.get(run.program)
+  if (names === undefined) return run.rest
+  const out: string[] = []
+  for (let i = 0; i < run.rest.length; i++) {
+    const item = run.rest[i]!
+    if (names.has(item) || (/^-o$/i.test(item) && /^(?:IdentityFile|CertificateFile|IdentityAgent|UserKnownHostsFile|GlobalKnownHostsFile|ControlPath)=/i.test(run.rest[i + 1] ?? ''))) { i++; continue }
+    if (AUTH_OPTION_ATTACHED.test(item)) continue
+    out.push(item)
+  }
+  return out
+}
+
+const namesProtected = (text: string): boolean => matchesFile(text) || OTHER_SESSION.some(re => re.test(text))
+
+/**
+ * Whether a call sends a protected file, or another session's credentials, outward: it sends anything outward and a protected
+ * name is among what it works on, rather than only a key or a certificate it logs in with (`ssh -i key host`). Where that
+ * cannot be told (a program that is not a shell command, a command that cannot be walked) any protected name in the call counts.
+ */
+export function sendsProtected(tool: string, args: unknown): boolean {
+  if (!sendsOutward(tool, args)) return false
+  const command = SHELL_TOOLS.has(tool) ? field(args, ['command', 'CommandLine']) : undefined
+  if (command === undefined) return namesProtected(callText(args))
+  let runs: Run[]
+  try { runs = runsOf(command) } catch { return namesProtected(command) }
+  if (runs.some(run => run.program === UNWALKED)) return namesProtected(command)
+  return runs.some(run => payloadOf(run).some(namesProtected) || run.targets.some(namesProtected) || namesProtected(run.program))
 }
