@@ -705,6 +705,11 @@ export function words(segment: string): string[] {
       add(segment.slice(i, stop)); i = stop
       continue
     }
+    if (ch === '$' && segment[i + 1] === '{') {
+      const stop = Math.min(endOfBrace(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
     if (ch === '`') {
       const close = segment.indexOf('`', i + 1)
       const stop = close < 0 ? segment.length : close + 1
@@ -861,13 +866,15 @@ function inlineExecutorCall(verb: string, rest: readonly string[]): { code: stri
 export function segments(command: string): string[] {
   const out: string[] = []
   let current = '', quote = ''
-  // A substitution (`$( )` or backticks) is one piece of its statement whatever it holds: its own `;`, `|`, `&&` and line
-  // breaks end no statement of the outer command, and its quotes are its own. It is read on its own (`substitutions`).
+  // A substitution (`$( )` or backticks) or a `${ }` expansion is one piece of its statement whatever it holds: its own `;`, `|`,
+  // `&&` and line breaks end no statement of the outer command, and its quotes are its own. A substitution is read on its own
+  // (`substitutions`).
   const substitutionEnd = (at: number): number => {
     if (command[at] === '`') { const close = command.indexOf('`', at + 1); return close < 0 ? command.length : close + 1 }
+    if (command[at + 1] === '{') return Math.min(endOfBrace(command, at + 2) + 1, command.length)
     return Math.min(endOfSub(command, at + 2) + 1, command.length)
   }
-  const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && command[at + 1] === '(')
+  const startsSubstitution = (at: number): boolean => command[at] === '`' || (command[at] === '$' && (command[at + 1] === '(' || command[at + 1] === '{'))
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!
     if (quote !== "'" && startsSubstitution(i)) { const end = substitutionEnd(i); current += command.slice(i, end); i = end - 1; continue }
@@ -1210,6 +1217,32 @@ function endOfSub(command: string, from: number): number {
       const enclosing = outer.pop()
       if (enclosing === undefined) return j
       ;({ double, depth } = enclosing)
+    }
+  }
+  return command.length
+}
+
+/**
+ * Where a `${ }` expansion that opens just before `from` closes: the index of its `}`, or the end of the text when it never
+ * does. Single quotes hide everything up to their partner, double quotes hide a `}`, a backslash escapes the next character, and
+ * a nested `${ }` or `$( )` is read through as a whole, so a `}` inside one closes nothing here.
+ */
+function endOfBrace(command: string, from: number): number {
+  let single = false, double = false
+  // The quoting state of each enclosing `${ }`, outermost first (a loop, not a recursion: the text may be all `${`).
+  const outer: boolean[] = []
+  for (let j = from; j < command.length; j++) {
+    const ch = command[j]!
+    if (single) { if (ch === "'") single = false; continue }
+    if (ch === '\\') { j++; continue }
+    if (ch === "'" && !double) { single = true; continue }
+    if (ch === '"') { double = !double; continue }
+    if (ch === '$' && command[j + 1] === '(') { j = endOfSub(command, j + 2); continue }
+    if (ch === '$' && command[j + 1] === '{') { outer.push(double); double = false; j++; continue }
+    if (ch === '}' && !double) {
+      const enclosing = outer.pop()
+      if (enclosing === undefined) return j
+      double = enclosing
     }
   }
   return command.length
