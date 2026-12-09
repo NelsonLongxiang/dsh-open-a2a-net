@@ -165,6 +165,20 @@ describe('superagent engine in the a2a host', () => {
       expect(await m.tool('a2a_whoami', m.M, {})).toMatchObject({ approval: { approver: false } })
     } finally { await m.dispose() }
   })
+  it('#1291 an archived router is handed no card; the card goes once the session is restored', async () => {
+    const m = await mount(mkdtempSync(join(tmpdir(), 'sa-archived-')))
+    try {
+      expect(await m.team(R_ID, [M_ID])).toMatchObject({ ok: true })
+      const registry = { archivedSessionIds: [R_ID] }
+      m.ctx.provide('workspaceRegistry', registry as never)
+      const request = await m.sa({ action: 'request', text: 'Asked while the router is archived' })
+      await new Promise(resolve => setTimeout(resolve, 500))
+      expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(false)
+      registry.archivedSessionIds = []
+      await vi.waitFor(() => expect(m.R.steered.some(text => text.includes(request.triggerId))).toBe(true), { timeout: 20_000 })
+    } finally { await m.dispose() }
+  }, 40_000)
+
   it.each([false, true])('authorizes one-way team messaging through a real Owner card (remote recipient=%s)', async remote => {
     const [pa, pb] = await Promise.all([reservePort(), reservePort()])
     const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
@@ -222,6 +236,15 @@ describe('superagent engine in the a2a host', () => {
       const reverse = b ? await b.ctx.tools.get('a2a_team_message')!.execute({ ...args, to: M_ID }, runContext(b.agents.agent))
         : await a.tool('a2a_team_message', a.X, { ...args, to: M_ID })
       expect(reverse).toMatchObject({ ok: false, code: 'not-granted' })
+      if (!remote) {
+        // #1291: nothing is handed to an archived teammate.
+        const registry = { archivedSessionIds: [X_ID] }
+        a.ctx.provide('workspaceRegistry', registry as never)
+        const late = await a.tool('a2a_team_message', a.M, { ...args, message_id: 'peer-archived', text: 'Into the archive' })
+        expect(late.status, JSON.stringify(late)).not.toBe('queued')
+        expect(a.X.steered.some(line => line.includes('Into the archive'))).toBe(false)
+        registry.archivedSessionIds = []
+      }
       if (b !== undefined) {
         const unsigned = await postJson(b.baseUrl, '/a2a/superagent-member', { op: 'peer-channel-message', member: handle, team: 'alpha/canvas/team', message: args })
         expect(await unsigned.json()).toMatchObject({ ok: false, code: 'untrusted-origin' })
