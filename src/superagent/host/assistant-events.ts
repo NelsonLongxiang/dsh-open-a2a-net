@@ -76,6 +76,29 @@ export function parseEventConfig(raw: unknown): EventConfig | string {
   return out
 }
 
+/** The team setting: whether the assistant is told these events at all (off unless the owner turns it on), and the thresholds. */
+export interface AssistantEventsRule extends EventConfig { readonly enabled: boolean }
+
+/**
+ * @param raw - the settings value: an object with `enabled` and any of the thresholds, or null to clear it.
+ * @returns the rule with defaults filled in, undefined for cleared, or the reason it is refused.
+ */
+export function parseAssistantEvents(raw: unknown): AssistantEventsRule | undefined | string {
+  if (raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'assistantEvents must be an object or null'
+  const { enabled = false, ...thresholds } = raw as Record<string, unknown>
+  if (typeof enabled !== 'boolean') return 'assistantEvents.enabled must be true or false'
+  const config = parseEventConfig(thresholds)
+  if (typeof config === 'string') return `assistantEvents: ${config}`
+  return { enabled, ...config }
+}
+
+/** The rule as stored: one that cannot be read back is off, never half on. */
+export function restoreAssistantEvents(raw: unknown): AssistantEventsRule | undefined {
+  const rule = parseAssistantEvents(raw)
+  return typeof rule === 'object' ? rule : undefined
+}
+
 /** One seat of the team as the host sees it at this beat. Observers and assistants are never listed. */
 export interface SeatSnapshot {
   readonly session: string
@@ -197,7 +220,8 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
     case 'FREE': return known
     case 'JAM': return known
     case 'PILE': return seat !== undefined && seat.loaded && seat.queued < cfg.pile
-    case 'HALT': return snap.seats.some(item => item.loaded && (item.idle === false || item.queued > 0))
+    // A message waiting for a seat is not the team moving: it would be a JAM a beat later. Only a loaded seat found at work is.
+    case 'HALT': return snap.seats.some(item => item.loaded && item.idle === false)
     case 'QUIET': return snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs < cfg.quietMin * MINUTE
     case 'CARD': return true
   }

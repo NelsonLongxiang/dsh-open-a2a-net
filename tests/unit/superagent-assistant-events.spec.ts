@@ -355,7 +355,8 @@ describe('a recovery needs evidence', () => {
       expect(stepAssistantEvents(haltTold, team(6, next), only('HALT')).events, JSON.stringify(next)).toEqual([])
     }
     expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: false })]), only('HALT')).events.map(e => e.code)).toEqual(['MOVE'])
-    expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true, queued: 1 })]), only('HALT')).events.map(e => e.code)).toEqual(['MOVE'])
+    // A message waiting for a seat is not the team moving (it would be a JAM a beat later).
+    expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true, queued: 1 })]), only('HALT')).events).toEqual([])
   })
 
   it('a seat that is not loaded is no evidence that the team moves, whatever it last said', () => {
@@ -387,6 +388,14 @@ describe('a recovery needs evidence', () => {
     const quietTold = stepAssistantEvents(listening, team(20, idle, { lastActivityMs: T0 }), only('QUIET')).state
     expect(stepAssistantEvents(quietTold, team(21, idle, { lastActivityMs: undefined }), only('QUIET')).events).toEqual([])
     expect(stepAssistantEvents(quietTold, team(21, idle, { lastActivityMs: T0 + 20 * MIN }), only('QUIET')).events.map(e => e.code)).toEqual(['MOVE'])
+  })
+
+  it('forgets what could not be judged at exactly a day, and not a moment before', () => {
+    const away = (minutes: number, extra = 0): TeamSnapshot => ({ nowMs: T0 + minutes * MIN + extra, seats: [], lastActivityMs: T0, cards: [] })
+    const first = stepAssistantEvents(told(), away(11), only('IDLE')).state
+    expect(first.conditions['IDLE:m1']).toMatchObject({ unknownSince: T0 + 11 * MIN })
+    expect(Object.keys(stepAssistantEvents(first, away(11 + 24 * 60, -1), only('IDLE')).state.conditions)).toEqual(['IDLE:m1'])
+    expect(Object.keys(stepAssistantEvents(first, away(11 + 24 * 60), only('IDLE')).state.conditions)).toEqual([])
   })
 
   it('forgets, without a word, what could not be judged for a day, so the state does not grow with seats that never come back', () => {
