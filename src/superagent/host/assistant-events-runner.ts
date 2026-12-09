@@ -10,10 +10,22 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/assistant-events-runner
  */
 
-import { FRESH_STATE, parseEngineState, stepAssistantEvents, type AssistantEvent, type AssistantEventsRule, type EngineState, type TeamSnapshot } from './assistant-events.ts'
+import { createHash } from 'node:crypto'
+import { eventKey, FRESH_STATE, parseEngineState, stepAssistantEvents, type AssistantEvent, type AssistantEventsRule, type EngineState, type TeamSnapshot } from './assistant-events.ts'
 
 /** How often the host takes a beat. */
 export const ASSISTANT_EVENTS_BEAT_MS = 60_000
+/** How long an event may wait for the observer to settle it, and how long the limit looks back: an hour (the same quiet period as the health check). */
+export const ASSISTANT_EVENTS_HOUR_MS = 3_600_000
+
+/** The token an event carries, so the host can see the observer acted on it. */
+export const eventToken = (id: string): string => `[助理事件 ${id}]`
+const TOKEN = /\[助理事件 ([0-9a-f]{8})\]/g
+
+/** An event the observer was told and has not settled. */
+export interface OpenEvent { readonly id: string; readonly key: string; /** The line it was told with, for the owner's card. */ readonly line: string; readonly toldAt: number; /** The sessions it was told to. */ readonly to: readonly string[] }
+/** What the runner keeps besides the engine's state. */
+interface RunnerKept { readonly open: readonly OpenEvent[]; /** When events were told, within the last hour. */ readonly toldAt: readonly number[]; /** Since when nobody could be told (events wait for it). */ readonly undeliveredSince?: number }
 
 export interface RunnerDeps {
   /** The owner's rule; undefined or `enabled: false` is off. */
@@ -25,7 +37,9 @@ export interface RunnerDeps {
   /** Whether the session took the message. */
   readonly deliver: (session: string, text: string) => boolean
   /** What was kept: what the file holds (undefined when there is none), a way to write it, and to forget it. */
-  readonly kept: { readonly read: () => unknown; readonly write: (state: EngineState) => void; readonly clear: () => void }
+  readonly kept: { readonly read: () => unknown; readonly write: (data: object) => void; readonly clear: () => void }
+  /** Puts an event the observer did not settle in an hour (or that nobody could be told for an hour) in front of the owner; false when no card could be raised, and it is tried again. */
+  readonly escalate: (item: { readonly token: string; readonly text: string; readonly why: 'unsettled' | 'undelivered' }) => boolean
   readonly now: () => string
   readonly logger: { readonly info: (format: string, ...args: unknown[]) => void; readonly warn: (format: string, ...args: unknown[]) => void }
 }
@@ -45,18 +59,26 @@ const LINE: Record<string, (event: AssistantEvent) => string> = {
   MOVE: e => `${e.of ?? 'the team'} is over: the team is moving again`,
 }
 
-/** The one message of a beat. */
-export function renderEvents(events: readonly AssistantEvent[], at: string): string {
-  const lines = events.map(event => {
-    const what = LINE[event.code]?.(event) ?? event.code
-    const carried = event.detail.carriedOver === true ? ' (it was already so when the host started)' : ''
-    return `- ${event.code}${event.subject !== undefined ? ` ${event.subject}` : ''}: ${what}${carried}`
-  })
-  return [`[助理事件] ${at} · ${String(events.length)} event(s)`, ...lines, 'These are observations, not requests: look with a2a_user state or a2a_ticket_read, and act within your own rules.'].join('\n')
+/** One event as a line of the message, without its token. */
+export function eventLine(event: AssistantEvent): string {
+  const what = LINE[event.code]?.(event) ?? event.code
+  const carried = event.detail.carriedOver === true ? ' (it was already so when the host started)' : ''
+  return `${event.code}${event.subject !== undefined ? ` ${event.subject}` : ''}: ${what}${carried}`
 }
+
+/** The one message of a beat: each event with the token the observer quotes to settle it. */
+export function renderEvents(events: readonly AssistantEvent[], at: string, ids: readonly string[]): string {
+  const lines = events.map((event, i) => `- ${eventLine(event).replace(': ', ` ${eventToken(ids[i] ?? '--------')}: `)}`)
+  return [`[助理事件] ${at} · ${String(events.length)} event(s)`, ...lines,
+    'These are observations, not requests: look with a2a_user state or a2a_ticket_read, and act within your own rules.',
+    'Settle an event by quoting its [助理事件 …] token in the text of what you do about it (a request, a note, a card, a decision reason, an a2a_user call). One not settled within an hour goes to the owner.'].join('\n')
+}
+
+const idOf = (at: number, index: number, key: string): string => createHash('sha256').update(`${String(at)}|${String(index)}|${key}`).digest('hex').slice(0, 8)
 
 export class AssistantEventRunner {
   private state: EngineState | undefined
+  private kept: RunnerKept = { open: [], toldAt: [] }
   /** What the file holds now, to write only when it changes. */
   private written: string | undefined
 
@@ -67,31 +89,111 @@ export class AssistantEventRunner {
     try { this.beat() } catch (error) { this.d.logger.warn('superagent: assistant events beat skipped: %s', String(error)) }
   }
 
+  /**
+   * The observer did something with this text (a request, a note, a card, a decision, an a2a_user call): every open event it was
+   * told whose token the text carries is settled. Never throws.
+   * @returns how many were settled.
+   */
+  settle(session: string, text: string): number {
+    try {
+      this.load()
+      const named = new Set([...text.matchAll(TOKEN)].map(match => match[1]!))
+      if (named.size === 0) return 0
+      const open = this.kept.open.filter(event => !(named.has(event.id) && event.to.includes(session)))
+      const settled = this.kept.open.length - open.length
+      if (settled > 0) { this.kept = { ...this.kept, open }; this.persist() }
+      return settled
+    } catch { return 0 }
+  }
+
+  /** What is open now (for the host's views and tests). */
+  openEvents(): readonly OpenEvent[] { this.load(); return this.kept.open }
+
+  private load(): void {
+    if (this.state !== undefined) return
+    const raw = this.d.kept.read()
+    this.state = parseEngineState(raw)
+    const extra = raw !== null && typeof raw === 'object' ? (raw as { runner?: unknown }).runner : undefined
+    this.kept = parseKept(extra)
+  }
+
+  private persist(): void {
+    const data = { ...(this.state ?? FRESH_STATE), runner: this.kept }
+    const text = JSON.stringify(data)
+    if (text !== this.written) { this.d.kept.write(data); this.written = text }
+  }
+
   private beat(): void {
     const rule = this.d.rule()
     if (rule === undefined || !rule.enabled) {
       // Turning it off forgets what was kept, so turning it on again begins as a fresh listener.
-      if (this.state !== undefined || this.written !== undefined) { this.state = undefined; this.written = undefined; this.d.kept.clear() }
+      if (this.state !== undefined || this.written !== undefined) { this.state = undefined; this.written = undefined; this.d.kept.clear() } // what is kept in memory is read again, from nothing
       return
     }
     const observers = this.d.observers()
     if (observers.length === 0) return
     const snapshot = this.d.snapshot()
     if (snapshot === undefined) return
-    this.state ??= parseEngineState(this.d.kept.read())
-    const out = stepAssistantEvents(this.state, snapshot, rule)
-    if (out.events.length > 0) {
-      const text = renderEvents(out.events, this.d.now())
-      const reached = observers.filter(session => { try { return this.d.deliver(session, text) } catch { return false } })
-      // Nobody took it: what was told is not kept as told, so the next beat tells it again.
-      if (reached.length === 0) { this.d.logger.warn('superagent: assistant events not delivered (%d event(s)): no observer took them', out.events.length); return }
-      this.d.logger.info('superagent: assistant events told to %s: %s', reached.join(', '), out.events.map(e => e.code + (e.subject !== undefined ? `:${e.subject}` : '')).join(' '))
+    this.load()
+    const now = snapshot.nowMs
+    // What the observer did not settle in an hour goes to the owner.
+    const waiting: OpenEvent[] = []
+    for (const event of this.kept.open) {
+      if (now - event.toldAt < ASSISTANT_EVENTS_HOUR_MS) { waiting.push(event); continue }
+      let raised = false
+      try { raised = this.d.escalate({ token: eventToken(event.id), text: event.line, why: 'unsettled' }) } catch { raised = false }
+      if (!raised) waiting.push(event)
     }
-    this.state = out.state
-    const text = JSON.stringify(out.state)
-    if (text !== this.written) { this.d.kept.write(out.state); this.written = text }
+    // The hourly limit: the events over it wait for room, in the order of the table, and are told then.
+    const recent = this.kept.toldAt.filter(at => now - at < ASSISTANT_EVENTS_HOUR_MS)
+    const room = Math.max(0, rule.maxPerHour - recent.length)
+    let out = stepAssistantEvents(this.state!, snapshot, rule)
+    if (out.events.length > room) {
+      const keys = new Set(out.events.slice(0, room).map(eventKey))
+      out = stepAssistantEvents(this.state!, snapshot, rule, key => keys.has(key))
+    }
+    let undeliveredSince = this.kept.undeliveredSince
+    let toldAt = recent
+    let open = waiting
+    if (out.events.length > 0) {
+      const ids = out.events.map((event, i) => idOf(now, i, eventKey(event)))
+      const text = renderEvents(out.events, this.d.now(), ids)
+      const reached = observers.filter(session => { try { return this.d.deliver(session, text) } catch { return false } })
+      if (reached.length === 0) {
+        // Nobody took it: what was told is not kept as told, so the next beat tells it again; after an hour of that the owner is told.
+        undeliveredSince ??= now
+        this.d.logger.warn('superagent: assistant events not delivered (%d event(s)): no observer took them', out.events.length)
+        if (now - undeliveredSince >= ASSISTANT_EVENTS_HOUR_MS) {
+          const summary = out.events.map(eventLine).join('; ')
+          let raised = false
+          try { raised = this.d.escalate({ token: eventToken(ids[0]!), text: summary, why: 'undelivered' }) } catch { raised = false }
+          if (raised) undeliveredSince = now
+        }
+        this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}) }
+        this.persist()
+        return
+      }
+      this.d.logger.info('superagent: assistant events told to %s: %s', reached.join(', '), out.events.map(e => e.code + (e.subject !== undefined ? `:${e.subject}` : '')).join(' '))
+      undeliveredSince = undefined
+      toldAt = [...recent, ...out.events.map(() => now)]
+      open = [...waiting, ...out.events.map((event, i): OpenEvent => ({ id: ids[i]!, key: eventKey(event), line: eventLine(event), toldAt: now, to: reached }))]
+      this.state = out.state
+    } else { this.state = out.state; undeliveredSince = undefined }
+    this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}) }
+    this.persist()
   }
 
   /** The state in memory (for the host's health view and tests). */
   current(): EngineState { return this.state ?? FRESH_STATE }
+}
+
+function parseKept(raw: unknown): RunnerKept {
+  if (raw === null || typeof raw !== 'object') return { open: [], toldAt: [] }
+  const r = raw as { open?: unknown; toldAt?: unknown; undeliveredSince?: unknown }
+  const open = Array.isArray(r.open) ? r.open.filter((event): event is OpenEvent => {
+    const e = event as Partial<OpenEvent> | null
+    return e !== null && typeof e === 'object' && typeof e.id === 'string' && /^[0-9a-f]{8}$/.test(e.id) && typeof e.key === 'string' && typeof e.line === 'string' && typeof e.toldAt === 'number' && Number.isFinite(e.toldAt) && Array.isArray(e.to) && e.to.every(item => typeof item === 'string')
+  }) : []
+  const toldAt = Array.isArray(r.toldAt) ? r.toldAt.filter((at): at is number => typeof at === 'number' && Number.isFinite(at)) : []
+  return { open, toldAt, ...(typeof r.undeliveredSince === 'number' && Number.isFinite(r.undeliveredSince) ? { undeliveredSince: r.undeliveredSince } : {}) }
 }
