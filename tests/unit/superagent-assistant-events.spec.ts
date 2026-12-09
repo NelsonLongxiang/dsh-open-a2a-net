@@ -32,11 +32,12 @@ describe('the thresholds', () => {
     expect(parseEventConfig(undefined)).toEqual(DEFAULT_EVENT_CONFIG)
     expect(parseEventConfig({})).toEqual(DEFAULT_EVENT_CONFIG)
     expect(parseEventConfig({ idleMin: 3, pile: 5 })).toEqual({ ...DEFAULT_EVENT_CONFIG, idleMin: 3, pile: 5 })
-    expect(DEFAULT_EVENT_CONFIG).toMatchObject({ idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15 })
+    expect(parseEventConfig({ cooldownMin: 30 })).toEqual({ ...DEFAULT_EVENT_CONFIG, cooldownMin: 30 })
+    expect(DEFAULT_EVENT_CONFIG).toMatchObject({ idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60 })
   })
 
   it('refuse a threshold that is not a whole number in range, an unknown name, and an unknown event', () => {
-    for (const bad of [null, 7, 'x', [1], { idleMin: 0 }, { idleMin: 1.5 }, { idleMin: '10' }, { idleMin: 1441 }, { freeMin: -1 }, { haltMin: Number.NaN }, { quietMin: null }, { cardWaitMin: 0 }, { pile: 0 }, { pile: 101 }, { pile: 2.5 }, { nope: 1 }, { on: 'IDLE' }, { on: ['NOPE'] }, { on: ['idle'] }, { on: [7] }]) {
+    for (const bad of [null, 7, 'x', [1], { idleMin: 0 }, { idleMin: 1.5 }, { idleMin: '10' }, { idleMin: 1441 }, { freeMin: -1 }, { haltMin: Number.NaN }, { quietMin: null }, { cardWaitMin: 0 }, { cooldownMin: 0 }, { cooldownMin: 1441 }, { pile: 0 }, { pile: 101 }, { pile: 2.5 }, { nope: 1 }, { on: 'IDLE' }, { on: ['NOPE'] }, { on: ['idle'] }, { on: [7] }]) {
       expect(typeof parseEventConfig(bad), JSON.stringify(bad)).toBe('string')
     }
     expect(parseEventConfig({ idleMin: 1, quietMin: 1440, pile: 100 })).toMatchObject({ idleMin: 1, quietMin: 1440, pile: 100 })
@@ -53,7 +54,8 @@ describe('the state kept between beats', () => {
     const { state } = beats(listening, [[0, [seat('m1', { idle: true, openTickets: 1, lastReport: 'working' })]], [11, [seat('m1', { idle: true, openTickets: 1, lastReport: 'working' })]]])
     expect(parseEngineState(JSON.parse(JSON.stringify(state)))).toEqual(state)
     for (const bad of [undefined, null, 7, 'x', [], {}, { v: 2 }, { v: 1, baselined: 'yes', conditions: {}, cards: {} }, { v: 1, baselined: true, conditions: null, cards: {} }, { v: 1, baselined: true, conditions: { A: { since: 'x' } }, cards: {} },
-      { v: 1, baselined: true, conditions: { A: { since: 1, told: 'maybe' } }, cards: {} }, { v: 1, baselined: true, conditions: {}, cards: { c: { stale: 1, waitTold: false } } }]) {
+      { v: 1, baselined: true, conditions: { A: { since: 1, told: 'maybe' } }, cards: {} }, { v: 1, baselined: true, conditions: {}, cards: { c: { stale: 1, waitTold: false } } },
+      { v: 2, baselined: true, conditions: {}, cards: {} }, { v: 1, baselined: true, conditions: { A: { since: 1, unknownSince: 'x' } }, cards: {} }, { v: 1, baselined: true, conditions: {}, cards: { c: { stale: false, waitTold: false, adoptedAt: 'x' } } }]) {
       expect(parseEngineState(bad), JSON.stringify(bad)).toEqual(FRESH_STATE)
     }
   })
@@ -217,16 +219,58 @@ describe('CARD', () => {
 })
 
 describe('the first beat, and a restart', () => {
-  it('adopts what is already true and tells none of it: a pile, a long quiet, a card already waiting', () => {
+  it('adopts what is already true and tells none of it on that beat: a pile, a long quiet, a card already waiting', () => {
     const seats = [seat('m1', { queued: 4 })]
     const first = stepAssistantEvents(FRESH_STATE, team(0, seats, { lastActivityMs: T0 - 60 * MIN, cards: [card('old', -30), card('fresh', -1)] }), DEFAULT_EVENT_CONFIG)
     expect(first.events).toEqual([])
     expect(first.state.baselined).toBe(true)
-    // What was adopted is not told as recovered either; what was not yet due still comes when it is.
+    // What was adopted and then ends is not told as recovered; what was not yet due still comes when it is.
     const second = stepAssistantEvents(first.state, team(1, [seat('m1', { queued: 0 })], { lastActivityMs: T0 + MIN, cards: [card('old', -30), card('fresh', -1)] }), DEFAULT_EVENT_CONFIG)
     expect(second.events).toEqual([])
     const third = stepAssistantEvents(second.state, team(15, [seat('m1')], { lastActivityMs: T0 + MIN, cards: [card('old', -30), card('fresh', -1)] }), DEFAULT_EVENT_CONFIG)
     expect(third.events).toEqual([{ code: 'CARD', subject: 'fresh', detail: { reason: 'waiting', minutes: 16 } }])
+    // The card that was already waiting when the listener began is told once, a cooldown later.
+    const late = stepAssistantEvents(third.state, team(60, [seat('m1')], { lastActivityMs: T0 + 55 * MIN, cards: [card('old', -30), card('fresh', -1)] }), DEFAULT_EVENT_CONFIG)
+    expect(late.events).toEqual([{ code: 'CARD', subject: 'old', detail: { reason: 'carried-over', minutes: 90 } }])
+  })
+
+  it('tells what was already wrong when the host came up, once, if it still holds a cooldown later: a pile, a long quiet, a waiting card', () => {
+    const busy = (queued: number): SeatSnapshot[] => [seat('m1', { queued })]
+    const at = (minute: number, queued: number, cards: CardSnapshot[] = [card('old', -180)]): TeamSnapshot => ({ nowMs: T0 + minute * MIN, seats: busy(queued), lastActivityMs: T0 - 240 * MIN, cards })
+    for (const start of [FRESH_STATE, parseEngineState('a state file that cannot be read')]) {
+      let state = stepAssistantEvents(start, at(0, 20), DEFAULT_EVENT_CONFIG).state
+      const told: string[][] = []
+      for (const [minute, queued] of [[1, 30], [30, 60], [59, 80], [60, 90], [61, 95], [120, 99], [600, 99]] as const) {
+        const out = stepAssistantEvents(state, at(minute, queued), DEFAULT_EVENT_CONFIG)
+        told.push(out.events.map(e => `${e.code}${e.subject !== undefined ? `:${e.subject}` : ''}${e.detail.carriedOver === true ? '*' : ''}${typeof e.detail.reason === 'string' ? `/${e.detail.reason}` : ''}`))
+        state = out.state
+      }
+      expect(told).toEqual([[], [], [], ['QUIET*', 'PILE:m1*', 'CARD:old/carried-over'], [], [], []])
+    }
+  })
+
+  it('tells what was carried over after the cooldown the owner set, not a fixed one', () => {
+    const first = stepAssistantEvents(FRESH_STATE, team(0, [seat('m1', { queued: 20 })]), only('PILE'))
+    for (const [cooldownMin, minute, count] of [[30, 29, 0], [30, 30, 1], [120, 60, 0], [120, 120, 1]] as const) {
+      expect(stepAssistantEvents(first.state, team(minute, [seat('m1', { queued: 20 })]), { ...only('PILE'), cooldownMin }).events, `${cooldownMin} at ${minute}`).toHaveLength(count)
+    }
+  })
+
+  it('says what the numbers are when it tells what was carried over', () => {
+    const first = stepAssistantEvents(FRESH_STATE, team(0, [seat('m1', { queued: 20 })], { lastActivityMs: T0 - 240 * MIN }), DEFAULT_EVENT_CONFIG)
+    const out = stepAssistantEvents(first.state, team(60, [seat('m1', { queued: 90 })], { lastActivityMs: T0 - 240 * MIN }), DEFAULT_EVENT_CONFIG)
+    expect(out.events).toEqual([{ code: 'QUIET', detail: { quietMinutes: 300, carriedOver: true } }, { code: 'PILE', subject: 'm1', detail: { queued: 90, carriedOver: true } }])
+  })
+
+  it('does not tell what was adopted if it ended before the cooldown, and later tells it normally if it comes back', () => {
+    const { told } = beatsOn('PILE', FRESH_STATE, [[0, [seat('m1', { queued: 5 })]], [10, [seat('m1', { queued: 0 })]], [70, [seat('m1', { queued: 0 })]], [71, [seat('m1', { queued: 5 })]]])
+    expect(told).toEqual([[], [], [], ['PILE:m1']])
+  })
+
+  it('does not tell a card carried over if it was told as waiting first', () => {
+    const seats = [seat('m1')]
+    const { told } = beats(FRESH_STATE, [[0, seats, { cards: [card('c', 0)] }], [15, seats, { cards: [card('c', 0)] }], [61, seats, { cards: [card('c', 0)] }]])
+    expect(told.map(row => row.filter(code => code.startsWith('CARD')))).toEqual([[], ['CARD:c'], []])
   })
 
   it('still counts the time an idle seat has stood from the first beat on', () => {
@@ -249,6 +293,108 @@ describe('the first beat, and a restart', () => {
     const seats = [seat('m1', { queued: 4 })]
     const out = stepAssistantEvents(parseEngineState('garbage'), team(0, seats, { lastActivityMs: T0 - 99 * MIN, cards: [card('c1', -20)] }), DEFAULT_EVENT_CONFIG)
     expect(out.events).toEqual([])
+  })
+})
+
+describe('a recovery needs evidence', () => {
+  const stuck = (over: Partial<SeatSnapshot> = {}): SeatSnapshot => seat('m1', { idle: true, openTickets: 1, lastReport: 'working', ...over })
+  const told = (cfg: EventConfig = only('IDLE')): EngineState => beats(listening, [[0, [stuck()]], [10, [stuck()]]], cfg).state
+
+  it('an unloaded seat, a seat whose state is not known and a seat that has left the team are not recoveries, and what was told is kept', () => {
+    for (const [name, gone] of [['unloaded', [stuck({ loaded: false })]], ['unknown', [stuck({ idle: undefined })]], ['left the team', []]] as const) {
+      const state = told()
+      const away = stepAssistantEvents(state, team(11, [...gone]), only('IDLE'))
+      expect(away.events, name).toEqual([])
+      expect(away.state.conditions['IDLE:m1'], name).toMatchObject({ told: 'told' })
+      // It comes back still stuck: the same state, nothing said again.
+      const back = stepAssistantEvents(away.state, team(12, [stuck()]), only('IDLE'))
+      expect(back.events, name).toEqual([])
+      // It comes back moving: now it is a recovery.
+      const moving = stepAssistantEvents(away.state, team(12, [stuck({ idle: false })]), only('IDLE'))
+      expect(moving.events.map(e => e.code), name).toEqual(['BACK'])
+    }
+  })
+
+  it('a source that flickers does not turn one stuck seat into IDLE, BACK, IDLE again', () => {
+    let state = told()
+    const heard: string[] = []
+    for (let minute = 11; minute <= 80; minute++) {
+      const out = stepAssistantEvents(state, team(minute, [stuck(minute % 3 === 0 ? { idle: undefined } : {})]), only('IDLE'))
+      heard.push(...out.events.map(e => e.code))
+      state = out.state
+    }
+    expect(heard).toEqual([])
+  })
+
+  it('a seat that is found moving is a recovery; so is one that no longer holds a ticket or has reported ready', () => {
+    for (const next of [stuck({ idle: false }), stuck({ openTickets: 0 }), stuck({ lastReport: 'ready' })]) {
+      expect(stepAssistantEvents(told(), team(11, [next]), only('IDLE')).events.map(e => e.code), JSON.stringify(next)).toEqual(['BACK'])
+    }
+  })
+
+  it('FREE, JAM and PILE do not recover on a seat that is unloaded, unknown or gone either', () => {
+    const free = (over: Partial<SeatSnapshot> = {}): SeatSnapshot => seat('m1', { idle: true, ...over })
+    const freeTold = beatsOn('FREE', listening, [[0, [free()]], [5, [free()]]]).state
+    const jamTold = beatsOn('JAM', listening, [[0, [free({ queued: 1 })]], [1, [free({ queued: 1 })]]]).state
+    const pileTold = beatsOn('PILE', listening, [[0, [free({ queued: 4 })]]]).state
+    for (const [code, state] of [['FREE', freeTold], ['JAM', jamTold], ['PILE', pileTold]] as const) {
+      // A pile is a count, so a seat whose idleness is not known can still show it has gone down; the others cannot.
+      for (const gone of code === 'PILE' ? [[free({ loaded: false })], []] : [[free({ loaded: false })], [free({ idle: undefined })], []]) {
+        expect(stepAssistantEvents(state, team(9, gone), only(code)).events, `${code} ${JSON.stringify(gone)}`).toEqual([])
+      }
+    }
+    expect(stepAssistantEvents(freeTold, team(9, [free({ idle: false, openTickets: 1 })]), only('FREE')).events.map(e => e.code)).toEqual(['MOVE'])
+    expect(stepAssistantEvents(jamTold, team(9, [free({ queued: 0 })]), only('JAM')).events.map(e => e.code)).toEqual(['BACK'])
+    expect(stepAssistantEvents(pileTold, team(9, [free({ queued: 1 })]), only('PILE')).events.map(e => e.code)).toEqual(['BACK'])
+  })
+
+  it('HALT recovers when a loaded seat is seen moving, and not when a seat only goes unknown or away', () => {
+    const quiet = (): SeatSnapshot[] => [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true })]
+    const haltTold = beatsOn('HALT', listening, [[0, quiet()], [5, quiet()]]).state
+    for (const next of [[seat('r', { role: 'router', idle: true }), seat('m1', { idle: undefined })], [seat('r', { role: 'router', idle: true })], [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true, loaded: false })], []]) {
+      expect(stepAssistantEvents(haltTold, team(6, next), only('HALT')).events, JSON.stringify(next)).toEqual([])
+    }
+    expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: false })]), only('HALT')).events.map(e => e.code)).toEqual(['MOVE'])
+    expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true, queued: 1 })]), only('HALT')).events.map(e => e.code)).toEqual(['MOVE'])
+  })
+
+  it('a seat that is not loaded is no evidence that the team moves, whatever it last said', () => {
+    const quiet = (): SeatSnapshot[] => [seat('r', { role: 'router', idle: true }), seat('m1', { idle: true })]
+    const haltTold = beatsOn('HALT', listening, [[0, quiet()], [5, quiet()]]).state
+    expect(stepAssistantEvents(haltTold, team(6, [seat('r', { role: 'router', idle: true }), seat('m1', { idle: false, loaded: false, queued: 5 })]), only('HALT')).events).toEqual([])
+  })
+
+  it('what could not be judged is kept in the state with when it began, and read back', () => {
+    const { state } = beatsOn('IDLE', listening, [[0, [seat('m1', { idle: true, openTickets: 1, lastReport: 'working' })]], [10, [seat('m1', { idle: true, openTickets: 1, lastReport: 'working' })]]])
+    const away = stepAssistantEvents(state, team(11, []), only('IDLE')).state
+    expect(away.conditions['IDLE:m1']).toMatchObject({ told: 'told', unknownSince: T0 + 11 * MIN })
+    expect(parseEngineState(JSON.parse(JSON.stringify(away)))).toEqual(away)
+    const first = stepAssistantEvents(FRESH_STATE, team(0, [seat('m1')], { cards: [card('c', -30)] }), DEFAULT_EVENT_CONFIG).state
+    expect(first.cards.c).toMatchObject({ adoptedAt: T0 })
+    expect(parseEngineState(JSON.parse(JSON.stringify(first)))).toEqual(first)
+  })
+
+  it('an IDLE seat that goes unknown does not also make the team\'s HALT recover', () => {
+    const both = (idle: boolean | undefined): SeatSnapshot[] => [seat('m1', { idle, openTickets: 1, lastReport: 'working' }), seat('m2', { idle: true })]
+    const { state } = beats(listening, [[0, both(true)], [10, both(true)]])
+    expect(Object.keys(state.conditions).sort()).toEqual(['FREE:m2', 'HALT', 'IDLE:m1'])
+    const out = stepAssistantEvents(state, team(11, both(undefined)), DEFAULT_EVENT_CONFIG)
+    expect(out.events).toEqual([])
+  })
+
+  it('QUIET recovers only when activity is seen again, not when the host loses sight of it', () => {
+    const idle = [seat('m1', { idle: true })]
+    const quietTold = stepAssistantEvents(listening, team(20, idle, { lastActivityMs: T0 }), only('QUIET')).state
+    expect(stepAssistantEvents(quietTold, team(21, idle, { lastActivityMs: undefined }), only('QUIET')).events).toEqual([])
+    expect(stepAssistantEvents(quietTold, team(21, idle, { lastActivityMs: T0 + 20 * MIN }), only('QUIET')).events.map(e => e.code)).toEqual(['MOVE'])
+  })
+
+  it('forgets, without a word, what could not be judged for a day, so the state does not grow with seats that never come back', () => {
+    let state = told()
+    for (const minute of [11, 600, 1450, 1500]) state = stepAssistantEvents(state, team(minute, []), only('IDLE')).state
+    expect(Object.keys(state.conditions)).toEqual([])
+    const kept = stepAssistantEvents(told(), team(1000, []), only('IDLE')).state
+    expect(Object.keys(kept.conditions)).toEqual(['IDLE:m1'])
   })
 })
 

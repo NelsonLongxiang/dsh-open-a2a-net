@@ -5,7 +5,12 @@
  *
  * Edge-triggered: an event is told when a condition begins to hold (after its own hold time), and its recovery is told once when
  * it stops. A condition that keeps holding says nothing more. What was told is part of the state the host keeps, so a restart does
- * not tell it again; a state that is missing or unreadable is a fresh start, which adopts what is already true without telling it.
+ * not tell it again. A state that is missing or unreadable is a fresh start: what is already true is adopted without telling it on
+ * that first beat, and told once, as carried over, when it still holds a cooldown later, so a team that was already stuck when the
+ * host came up is not left unannounced.
+ *
+ * A recovery needs evidence: the seat is loaded and known to be moving or to hold nothing, the team is seen moving. A seat that
+ * is unloaded, has left the team or whose state is not known is not a recovery; what was told about it is kept as it was.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/assistant-events
  */
 
@@ -33,12 +38,14 @@ export interface EventConfig {
   readonly pile: number
   /** A card waits for the assistant this long. */
   readonly cardWaitMin: number
+  /** What was already true when the listener began is told once, as carried over, if it still holds this long after. */
+  readonly cooldownMin: number
 }
 
-export const DEFAULT_EVENT_CONFIG: EventConfig = { on: ASSISTANT_EVENT_CODES, idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15 }
+export const DEFAULT_EVENT_CONFIG: EventConfig = { on: ASSISTANT_EVENT_CODES, idleMin: 10, freeMin: 5, haltMin: 5, quietMin: 15, pile: 3, cardWaitMin: 15, cooldownMin: 60 }
 const MINUTES_MAX = 24 * 60
 const PILE_MAX = 100
-const NUMBER_KEYS = ['idleMin', 'freeMin', 'haltMin', 'quietMin', 'cardWaitMin'] as const
+const NUMBER_KEYS = ['idleMin', 'freeMin', 'haltMin', 'quietMin', 'cardWaitMin', 'cooldownMin'] as const
 
 /**
  * @param raw - the owner's thresholds (an object, possibly with only some of them), or undefined for the defaults.
@@ -105,9 +112,13 @@ export interface EngineState {
   readonly v: 1
   /** False until one beat has been taken: that beat adopts what is already true without telling it. */
   readonly baselined: boolean
-  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined }>>
-  readonly cards: Readonly<Record<string, { readonly stale: boolean; readonly waitTold: boolean }>>
+  /** `since`: when it began to hold (for an adopted one, when it was adopted). `unknownSince`: when it last could not be judged. */
+  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined; readonly unknownSince?: number }>>
+  /** `adoptedAt`: the card was already there when the listener began, and has not been told yet. */
+  readonly cards: Readonly<Record<string, { readonly stale: boolean; readonly waitTold: boolean; readonly adoptedAt?: number }>>
 }
+/** A condition whose seat or team cannot be judged for this long is dropped without a word. */
+const UNKNOWN_FORGET_MS = 24 * 60 * MINUTE
 
 export const FRESH_STATE: EngineState = { v: 1, baselined: false, conditions: {}, cards: {} }
 
@@ -119,18 +130,20 @@ export function parseEngineState(raw: unknown): EngineState {
   if (raw === null || typeof raw !== 'object') return FRESH_STATE
   const r = raw as Record<string, unknown>
   if (r.v !== 1 || typeof r.baselined !== 'boolean' || r.conditions === null || typeof r.conditions !== 'object' || r.cards === null || typeof r.cards !== 'object') return FRESH_STATE
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
   for (const [key, value] of Object.entries(r.conditions as Record<string, unknown>)) {
-    const entry = value as { since?: unknown; told?: unknown } | null
+    const entry = value as { since?: unknown; told?: unknown; unknownSince?: unknown } | null
     if (entry === null || typeof entry !== 'object' || typeof entry.since !== 'number' || !Number.isFinite(entry.since)) return FRESH_STATE
     if (entry.told !== undefined && entry.told !== 'told' && entry.told !== 'adopted') return FRESH_STATE
-    conditions[key] = { since: entry.since, told: entry.told as 'told' | 'adopted' | undefined }
+    if (entry.unknownSince !== undefined && (typeof entry.unknownSince !== 'number' || !Number.isFinite(entry.unknownSince))) return FRESH_STATE
+    conditions[key] = { since: entry.since, told: entry.told as 'told' | 'adopted' | undefined, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
   }
-  const cards: Record<string, { stale: boolean; waitTold: boolean }> = {}
+  const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   for (const [key, value] of Object.entries(r.cards as Record<string, unknown>)) {
-    const entry = value as { stale?: unknown; waitTold?: unknown } | null
+    const entry = value as { stale?: unknown; waitTold?: unknown; adoptedAt?: unknown } | null
     if (entry === null || typeof entry !== 'object' || typeof entry.stale !== 'boolean' || typeof entry.waitTold !== 'boolean') return FRESH_STATE
-    cards[key] = { stale: entry.stale, waitTold: entry.waitTold }
+    if (entry.adoptedAt !== undefined && (typeof entry.adoptedAt !== 'number' || !Number.isFinite(entry.adoptedAt))) return FRESH_STATE
+    cards[key] = { stale: entry.stale, waitTold: entry.waitTold, ...(entry.adoptedAt !== undefined ? { adoptedAt: entry.adoptedAt } : {}) }
   }
   return { v: 1, baselined: r.baselined, conditions, cards }
 }
@@ -170,6 +183,27 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
 const rank = (event: AssistantEvent): number => ASSISTANT_EVENT_CODES.indexOf((event.of ?? event.code) as AssistantEventCode) * 2 + (event.of === undefined ? 0 : 1)
 
 /**
+ * Whether the snapshot shows that a condition that held has ended, or only that it can no longer be judged.
+ * @returns true: evidence it ended (the seat is loaded and known to be moving or to hold nothing; the team is seen moving);
+ * false: it cannot be told (the seat is unloaded, gone, or its state is not known; no activity time).
+ */
+function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
+  const code = key.split(':')[0] as AssistantEventCode
+  const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
+  const seat = subject === undefined ? undefined : snap.seats.find(item => item.session === subject)
+  const known = seat !== undefined && seat.loaded && seat.idle !== undefined
+  switch (code) {
+    case 'IDLE': return known // it was told only while the seat stood idle with tickets and no ready report; it is loaded and known now and that no longer holds
+    case 'FREE': return known
+    case 'JAM': return known
+    case 'PILE': return seat !== undefined && seat.loaded && seat.queued < cfg.pile
+    case 'HALT': return snap.seats.some(item => item.loaded && (item.idle === false || item.queued > 0))
+    case 'QUIET': return snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs < cfg.quietMin * MINUTE
+    case 'CARD': return true
+  }
+}
+
+/**
  * One beat.
  * @param prev - what the host kept from the last beat.
  * @param snap - the team now.
@@ -178,7 +212,7 @@ const rank = (event: AssistantEvent): number => ASSISTANT_EVENT_CODES.indexOf((e
  */
 export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: EventConfig): { events: AssistantEvent[]; state: EngineState } {
   const events: AssistantEvent[] = []
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
   const active = conditionsOf(snap, cfg)
   for (const cond of active) {
     const before = prev.conditions[cond.key]
@@ -188,30 +222,52 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
       // A condition that holds the moment it is first seen, on the first beat ever, was there before the assistant was listening.
       if (!prev.baselined && before === undefined && cond.holdMs === 0) told = 'adopted'
       else { told = 'told'; events.push({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: cond.detail }) }
+    } else if (told === 'adopted' && snap.nowMs - since >= cfg.cooldownMin * MINUTE) {
+      // Still holding a cooldown after it was adopted: the team was already in this state when the host came up. Tell it once.
+      told = 'told'
+      events.push({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: { ...cond.detail, carriedOver: true } })
     }
     conditions[cond.key] = { since, told }
   }
   const stillActive = new Set(active.map(cond => cond.key))
   for (const [key, entry] of Object.entries(prev.conditions)) {
-    if (stillActive.has(key) || entry.told !== 'told') continue
+    if (stillActive.has(key)) continue
     const code = key.split(':')[0] as AssistantEventCode
+    if (entry.told === undefined) continue // not yet told: it starts over if it comes back
+    if (!cfg.on.includes(code)) continue
+    if (!recovered(key, snap, cfg)) {
+      // No evidence it ended: keep it as it was, so a seat that comes back stuck is not told again, and a flicker is not a recovery.
+      const unknownSince = entry.unknownSince ?? snap.nowMs
+      if (snap.nowMs - unknownSince < UNKNOWN_FORGET_MS) conditions[key] = { since: entry.since, told: entry.told, unknownSince }
+      continue
+    }
     const recovery = RECOVERY[code]
-    if (recovery === undefined || !cfg.on.includes(code)) continue
+    if (recovery === undefined || entry.told !== 'told') continue
     const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
     events.push({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })
   }
-  const cards: Record<string, { stale: boolean; waitTold: boolean }> = {}
+  const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   if (cfg.on.includes('CARD')) {
     for (const card of snap.cards) {
       const before = prev.cards[card.id]
       const waited = snap.nowMs - card.atMs >= cfg.cardWaitMin * MINUTE
       const silent = !prev.baselined && before === undefined
       let waitTold = before?.waitTold ?? false
+      let adoptedAt = before?.adoptedAt
       if (before === undefined) {
-        if (!silent) events.push({ code: 'CARD', subject: card.id, detail: { reason: 'new' } })
+        if (silent) adoptedAt = snap.nowMs
+        else events.push({ code: 'CARD', subject: card.id, detail: { reason: 'new' } })
       } else if (card.stale && !before.stale) events.push({ code: 'CARD', subject: card.id, detail: { reason: 'stale' } })
-      if (!waitTold && waited) { waitTold = true; if (!silent) events.push({ code: 'CARD', subject: card.id, detail: { reason: 'waiting', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } }) }
-      cards[card.id] = { stale: card.stale, waitTold }
+      if (!waitTold && waited) {
+        waitTold = true
+        if (!silent) { events.push({ code: 'CARD', subject: card.id, detail: { reason: 'waiting', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } }); adoptedAt = undefined }
+      }
+      // A card that was already waiting when the listener began is told once, a cooldown later, if it is still there.
+      if (adoptedAt !== undefined && !silent && snap.nowMs - adoptedAt >= cfg.cooldownMin * MINUTE) {
+        adoptedAt = undefined
+        events.push({ code: 'CARD', subject: card.id, detail: { reason: 'carried-over', minutes: Math.floor((snap.nowMs - card.atMs) / MINUTE) } })
+      }
+      cards[card.id] = { stale: card.stale, waitTold, ...(adoptedAt !== undefined ? { adoptedAt } : {}) }
     }
   }
   events.sort((a, b) => rank(a) - rank(b) || (a.subject ?? '').localeCompare(b.subject ?? '') || String(a.detail.reason ?? '').localeCompare(String(b.detail.reason ?? '')))
