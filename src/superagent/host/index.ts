@@ -14,7 +14,7 @@
  */
 import { PI_PLATFORM, piCardText } from '../platforms/pi.ts'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { readObserverContext, type ObserverContextAudit } from './observer-context.ts'
+import { readObserverContext, type ObserverContextAudit, type SeatFacts } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
@@ -742,12 +742,39 @@ export class SuperagentHost {
       observerTeam: id => this.isObserver(id) ? team : undefined,
       seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
       turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
+      factsOf: id => this.seatFacts(id),
+      now: () => Date.parse(this.now()),
       agentKinds: this.d.observerContextAgentKinds ?? new Set<string>(),
       audit: (row: ObserverContextAudit) => {
         appendFileSync(join(this.stateDir, 'observer-context-audit.jsonl'), JSON.stringify({ at: this.now(), ...row }) + '\n')
         return true
       },
     }, actor, args) as unknown as Record<string, unknown>
+  }
+
+  /** #931 R1e: what the host knows of one seat of this team now, for the observer's summary. */
+  private seatFacts(session: string): SeatFacts {
+    // A source that fails reads as absent, never as empty.
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    let lastReport: SeatFacts['lastReport']
+    this.store.tickets.forEach(ticket => {
+      if ((this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)) !== session) return
+      const report = ticket.assignments.at(-1)?.report
+      if (report !== undefined && (lastReport === undefined || report.at > lastReport.at)) lastReport = { ticketId: ticket.id, state: report.state, summary: report.summary, at: report.at }
+    })
+    const busy = part(() => this.d.sessionBusy?.(session))
+    const queues = part(() => this.d.seatQueues?.(session))
+    const lastStopReason = part(() => this.d.sessionStopReason?.(session))
+    const selfChecks = part(() => this.d.selfChecksOf?.(session))
+    return {
+      openTickets: this.executor.ticketsOf(session).map(id => ({ id, title: this.store.tickets.get(id)?.title ?? '', stage: this.ticket(id)?.stage ?? null })),
+      ...(busy !== undefined ? { busy } : {}),
+      ...(lastReport !== undefined ? { lastReport } : {}),
+      ...(queues !== undefined ? { queues } : {}),
+      ...(lastStopReason !== undefined ? { lastStopReason } : {}),
+      ...(selfChecks !== undefined ? { selfChecks } : {}),
+      ...part(() => this.d.seatNotes?.(session)),
+    }
   }
 
   /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */

@@ -58,7 +58,7 @@ import { SelfReferralFilter } from './self-suppress.ts'
 import { resolveStageMount } from './stage-mount.ts'
 import { TaskLedger, TASK_STALE_TTL_MS, SUMMARY_CAP, ARCHIVE_CAP, archivedEndedBy, briefOf, type OutboundBirth, type ReceiptResolvedInfo, type Sender, type SettlementJudge, type TaskRecord } from './task-ledger.ts'
 import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, taskIdRefusal } from './receipt.ts'
-import { holdsOpenTicket, readSelfChecks } from './superagent/host/self-check-read.ts'
+import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
@@ -157,7 +157,7 @@ import { NEUTRAL_SOURCES, NodeReviewQueue, SessionTaint, localRoute, toolTaint }
 import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } from './superagent/host/builder-tools.ts'
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
-import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus } from './user-sessions.ts'
+import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -2618,6 +2618,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
     // No source kinds are named as an agent's (observerContextAgentKinds), so every user line stays redacted.
     sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
+    // #931 R1e: the summary view's facts about a loaded seat: counts and a reason kind, never a message.
+    seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
+    sessionStopReason: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent)) },
+    seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
     // #888 D3: a file input must still be on the file channel when the owner decides.

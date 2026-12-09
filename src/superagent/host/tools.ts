@@ -817,8 +817,8 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     parameters: {
       kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session; for kind context (observer): the router or member of this team whose recent work to read.' },
-      view: { type: 'string', description: 'For kind context: turns (default) or errors.' },
-      turns: { type: 'number', description: 'For kind context: how many of the newest turns, 1..20 (default 5).' },
+      view: { type: 'string', description: 'For kind context: summary (default: state, tickets, last report, queues, self-checks, lesson counts, cards), turns or errors.' },
+      turns: { type: 'number', description: 'For kind context, views turns and errors: how many of the newest turns, 1..20 (default 5).' },
       since: { type: 'string', description: 'For kind interventions: only rows at or after this ISO time.' },
       source: { type: 'string', description: 'For kind interventions: schedule | event | manual | plugin (manual = the owner sending a card by hand).' },
       limit: { type: 'number', description: 'For kind interventions: at most this many rows (newest kept).' },

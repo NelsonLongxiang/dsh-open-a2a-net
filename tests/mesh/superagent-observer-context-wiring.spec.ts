@@ -52,7 +52,7 @@ const EVENTS = [
   { type: 'tool/call', time: 3, data: { turn: 7, callId: 'c1', name: 'bash' } },
   { type: 'tool/result', time: 4, data: { turn: 7, message: { toolCallId: 'c1', isError: true }, error: { code: 'exit-1' } } },
   { type: 'assistant/message', time: 5, data: { turn: 7, message: { content: [{ type: 'text', text: 'the build is red' }] } } },
-  { type: 'turn/end', time: 6, data: { turn: 7 } },
+  { type: 'turn/end', time: 6, data: { turn: 7, reason: { kind: 'completed' } } },
 ]
 
 let ctx: Context
@@ -96,7 +96,7 @@ describe('#931 R1d the observer context read on the real wiring', () => {
   afterAll(async () => { await ctx.fiber.dispose(); vi.unstubAllGlobals() })
 
   it('reads the teammate\'s turn: its reply and its failed call, with the input line redacted', async () => {
-    const out = await read({ kind: 'context', session_id: MEMBER })
+    const out = await read({ kind: 'context', session_id: MEMBER, view: 'turns' })
     expect(out).toMatchObject({ ok: true, session: MEMBER, view: 'turns' })
     expect(out.turns).toEqual([{ turnIndex: 7, at: 2, inputKind: 'user', inputText: OWNER_INPUT_REDACTED, assistantText: 'the build is red', toolCalls: [{ name: 'bash', ok: false, errorCode: 'exit-1' }] }])
     expect(JSON.stringify(out)).not.toContain('must not see')
@@ -106,9 +106,17 @@ describe('#931 R1d the observer context read on the real wiring', () => {
     expect(await read({ kind: 'context', session_id: MEMBER, view: 'errors' })).toMatchObject({ ok: true, errors: [{ turnIndex: 7, tool: 'bash', code: 'exit-1' }] })
   })
 
+  it('the summary view (the default) carries the host\'s facts and no session text', async () => {
+    const out = await read({ kind: 'context', session_id: MEMBER })
+    expect(out).toMatchObject({ ok: true, session: MEMBER, view: 'summary', role: 'member', lastStopReason: 'completed', openTickets: [], lastReport: null, lessonBalance: null, balanceUnavailableReason: expect.any(String) })
+    expect(['working', 'idle']).toContain(out.state)
+    expect(JSON.stringify(out)).not.toContain('the build is red')
+    expect(JSON.stringify(out)).not.toContain('must not see')
+  })
+
   it('a teammate this host has no longer loaded answers no-log', async () => {
     agents.map.delete(MEMBER)
     ctx.emit('agent/disposed' as never, ...([{ agent: made.get(MEMBER) }] as never[]))
-    expect(await read({ kind: 'context', session_id: MEMBER })).toMatchObject({ ok: false, code: 'no-log' })
+    expect(await read({ kind: 'context', session_id: MEMBER, view: 'turns' })).toMatchObject({ ok: false, code: 'no-log' })
   })
 })
