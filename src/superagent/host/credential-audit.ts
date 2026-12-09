@@ -688,19 +688,44 @@ function field(args: unknown, names: readonly string[]): string | undefined {
 /**
  * A shell-ish word: its text with the quotes taken off. A word is what runs between spaces, a quoted stretch counted whole
  * whether it opens the word or sits inside it (`name="a b"`). A backslash and the character after it are taken together, so
- * an escaped quote opens nothing; a quote that never closes is kept as the character it is. One pass, no backtracking over
- * the rest of the text for each quote that fails to close.
+ * an escaped quote opens nothing; a quote that never closes is kept as the character it is. A substitution (`$( )` or
+ * backticks) is part of its word whatever it holds, spaces included, and stays as it was written: it is read on its own.
+ * One pass, no backtracking over the rest of the text for each quote that fails to close.
  */
 export function words(segment: string): string[] {
   const out: string[] = []
   let word: string | undefined
-  for (const m of segment.matchAll(/(\s+)|(\\\S)|"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S)/g)) {
-    if (m[1] !== undefined) { if (word !== undefined) out.push(word); word = undefined; continue }
-    word = (word ?? '') + (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '')
+  const add = (text: string): void => { word = (word ?? '') + text }
+  for (let i = 0; i < segment.length;) {
+    const ch = segment[i]!
+    if (/\s/.test(ch)) { if (word !== undefined) out.push(word); word = undefined; i++; continue }
+    if (ch === '\\' && i + 1 < segment.length && !/\s/.test(segment[i + 1]!)) { add(segment.slice(i, i + 2)); i += 2; continue }
+    if (ch === '$' && segment[i + 1] === '(') {
+      const stop = Math.min(endOfSub(segment, i + 2) + 1, segment.length)
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '`') {
+      const close = segment.indexOf('`', i + 1)
+      const stop = close < 0 ? segment.length : close + 1
+      add(segment.slice(i, stop)); i = stop
+      continue
+    }
+    if (ch === '"') {
+      DOUBLE_QUOTED.lastIndex = i
+      const m = DOUBLE_QUOTED.exec(segment)
+      if (m !== null) { add(m[1]!); i += m[0].length; continue }
+    }
+    if (ch === "'") {
+      const close = segment.indexOf("'", i + 1)
+      if (close >= 0) { add(segment.slice(i + 1, close)); i = close + 1; continue }
+    }
+    add(ch); i++
   }
   if (word !== undefined) out.push(word)
   return out
 }
+const DOUBLE_QUOTED = /"((?:[^"\\]|\\.)*)"/y
 
 /** Heredoc bodies are text the command writes or feeds, not a target: cut them before looking at the command. */
 function withoutHeredocs(command: string): string {
