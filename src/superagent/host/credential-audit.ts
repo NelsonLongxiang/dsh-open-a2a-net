@@ -687,12 +687,18 @@ function field(args: unknown, names: readonly string[]): string | undefined {
 
 /**
  * A shell-ish word: its text with the quotes taken off. A word is what runs between spaces, a quoted stretch counted whole
- * whether it opens the word or sits inside it (`name="a b"`); a quote that never closes is kept as the character it is.
+ * whether it opens the word or sits inside it (`name="a b"`). A backslash and the character after it are taken together, so
+ * an escaped quote opens nothing; a quote that never closes is kept as the character it is. One pass, no backtracking over
+ * the rest of the text for each quote that fails to close.
  */
 export function words(segment: string): string[] {
   const out: string[] = []
-  const re = /(?:"(?:[^"\\]|\\.)*"|'[^']*'|\S)+/g
-  for (let m = re.exec(segment); m !== null; m = re.exec(segment)) out.push(m[0].replace(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g, (_all, double: string | undefined, single: string | undefined) => double ?? single ?? ''))
+  let word: string | undefined
+  for (const m of segment.matchAll(/(\s+)|(\\\S)|"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S)/g)) {
+    if (m[1] !== undefined) { if (word !== undefined) out.push(word); word = undefined; continue }
+    word = (word ?? '') + (m[2] ?? m[3] ?? m[4] ?? m[5] ?? '')
+  }
+  if (word !== undefined) out.push(word)
   return out
 }
 

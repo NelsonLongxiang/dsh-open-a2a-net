@@ -24,6 +24,20 @@ describe('the words of a command', () => {
     expect(words('a \'b c')).toEqual(['a', "'b", 'c'])
   })
 
+  it('takes a backslash and the character after it together: an escaped quote opens nothing', () => {
+    expect(words('echo \\"a b\\" x "c d"')).toEqual(['echo', '\\"a', 'b\\"', 'x', 'c d'])
+    expect(words('a\\ b c')).toEqual(['a\\', 'b', 'c'])
+    expect(words('cat \\"a "b c"; true')).toEqual(['cat', '\\"a', 'b c;', 'true'])
+  })
+
+  it('reads a long run of quotes that never close in one pass', () => {
+    const began = Date.now()
+    const escapedAndOpen = '"' + String.fromCharCode(92)
+    expect(words(escapedAndOpen.repeat(7950))).toHaveLength(1)
+    expect(words('"'.repeat(8000))).toHaveLength(1)
+    expect(Date.now() - began).toBeLessThan(1000)
+  })
+
   it('keeps an escaped quote inside a double-quoted stretch as it was written', () => {
     expect(words('a "b \\" c" d')).toEqual(['a', 'b \\" c', 'd'])
   })
