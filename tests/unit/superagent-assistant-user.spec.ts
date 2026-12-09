@@ -1,6 +1,6 @@
 // @vitest-environment node
 /** #931 R2b: the a2a_user tool — the gates, the audit that comes first, the sweep, the commands, and who is offered it. */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
@@ -12,7 +12,7 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { registerSuperagentTools } from '../../src/superagent/host/tools.ts'
 import { RoleTools, ASSISTANT_USER_TOOL, type RoleAgent } from '../../src/superagent/host/role-tools.ts'
-import { runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
+import { ASSISTANT_DECISIONS_MAX, ASSISTANT_STATE_SECTIONS, runAssistantUser, scopeActive, sweep, userCommandStatus, type AssistantUserAudit, type AssistantUserDeps } from '../../src/superagent/host/assistant-user.ts'
 import { USER_COMMAND_SPECS } from '../../src/user-commands-manifest.ts'
 import type { AssistantScopeRule } from '../../src/superagent/host/assistant-scope.ts'
 
@@ -54,14 +54,21 @@ function fixture(scope: AssistantScopeRule | null = on(['context']), over: Parti
   const order: string[] = []
   const audits: AssistantUserAudit[] = []
   const contexts: unknown[] = []
+  const states: unknown[] = [], statuses: string[] = []
+  const cards: Record<string, unknown>[] = []
   const deps: AssistantUserDeps = {
     observerTeam: id => id === 'obs' ? 'team-a' : undefined,
     scope: () => scope ?? undefined,
     audit: row => { order.push('audit'); audits.push(row); return true },
     context: (actor, args) => { order.push('run'); contexts.push([actor, args]); return { ok: true, session: 'm1', view: 'summary' } },
+    teamView: () => { order.push('run'); return { id: 'team-a' } },
+    stateView: query => { order.push('run'); states.push(query); return { tickets: [] } },
+    decisionView: () => { order.push('run'); return cards },
+    membersView: () => { order.push('run'); return { teamId: 'team-a', members: [] } },
+    requestStatus: trigger => { order.push('run'); statuses.push(trigger); return { ok: true, triggerId: trigger, status: 'pending', tickets: [] } },
     ...over,
   }
-  return { deps, order, audits, contexts, call: (raw: unknown, actor = 'obs') => runAssistantUser(deps, actor, raw) }
+  return { deps, order, audits, contexts, states, statuses, cards, call: (raw: unknown, actor = 'obs') => runAssistantUser(deps, actor, raw) }
 }
 
 describe('a call', () => {
@@ -90,8 +97,8 @@ describe('a call', () => {
   })
 
   it('a command the scope allows but a2a_user does not have yet is not available', () => {
-    const f = fixture(on(['teams', 'decide', 'api']))
-    for (const command of ['teams', 'decide', 'api']) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-available' })
+    const f = fixture(on(['session read', 'decide', 'api']))
+    for (const command of ['session read', 'decide', 'api']) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-available' })
     expect(f.order).toEqual([])
   })
 
@@ -154,7 +161,8 @@ describe('help', () => {
     expect(out.commands.map(row => row.command)).toEqual(USER_COMMAND_SPECS.map(spec => spec.command))
     const by = new Map(out.commands.map(row => [row.command, row]))
     expect(by.get('context')).toMatchObject({ status: 'allowed', available: true, cliCommand: 'not-in-cli' })
-    expect(by.get('teams')).toMatchObject({ status: 'allowed', available: false })
+    expect(by.get('teams')).toMatchObject({ status: 'allowed', available: true })
+    expect(by.get('decide')).toMatchObject({ status: 'not-in-scope', available: false })
     expect(by.get('state')).toMatchObject({ status: 'not-in-scope' })
     expect(by.get('issue')).toMatchObject({ status: 'hard-forbidden', available: false })
     expect(by.get('help')).toMatchObject({ status: 'allowed', available: true })
@@ -166,6 +174,90 @@ describe('help', () => {
     expect(out.scope).toEqual({ enabled: false, allow: [] })
     expect(new Set(out.commands.filter(row => row.command !== 'help' && !USER_COMMAND_SPECS.find(spec => spec.command === row.command && spec.category === 'admin-forbidden')).map(row => row.status))).toEqual(new Set(['scope-disabled']))
     expect(f.audits.map(row => row.action)).toEqual(['a2a_user.help'])
+  })
+})
+
+describe('the read commands', () => {
+  const all = ['teams', 'state', 'decisions', 'sessions', 'request status']
+
+  it('are open to the observer when the scope lists them, and audited before they run', () => {
+    const f = fixture(on(all))
+    for (const command of all) {
+      f.order.length = 0
+      const out = f.call({ command, args: command === 'request status' ? { trigger_id: 'wb-12345678-1234-1234-1234-123456789012' } : {} })
+      expect(out, command).toMatchObject({ ok: true, command })
+      expect(f.order, command).toEqual(['audit', 'run'])
+    }
+    expect(f.audits.map(row => row.action)).toEqual(all.map(command => `a2a_user.${command}`))
+  })
+
+  it('are refused when the scope does not list them', () => {
+    const f = fixture(on(['context']))
+    for (const command of all) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-in-scope' })
+    expect(f.order).toEqual([])
+  })
+
+  it('teams answers with this team\'s one entry', () => {
+    const f = fixture(on(['teams']))
+    expect(f.call({ command: 'teams' })).toEqual({ ok: true, command: 'teams', teams: [{ id: 'team-a' }] })
+  })
+
+  it('state takes the health and the open tickets unless told otherwise, and only sections that describe the work', () => {
+    const f = fixture(on(['state']))
+    f.call({ command: 'state' })
+    f.call({ command: 'state', args: { only: ['threads', 'tickets', 'tickets'], summaryMax: 200 } })
+    expect(f.states).toEqual([{ only: ['health', 'tickets'] }, { only: ['threads', 'tickets'], summaryMax: 200 }])
+    expect(f.call({ command: 'state' })).toMatchObject({ ok: true, openOnly: true })
+  })
+
+  it('state refuses a section that describes the host rather than the work, and a bad size', () => {
+    const f = fixture(on(['state']))
+    f.order.length = 0
+    for (const section of ['settings', 'credentialAudit', 'mcp', 'ygl', 'a2a', 'canvases', 'settingsHistory', 'memberTools', 'storeMeter', 'originClaim', 'refusals', 'error', 'nope', '']) {
+      expect(f.call({ command: 'state', args: { only: [section] } }), section).toMatchObject({ ok: false, code: 'args' })
+      expect(f.call({ command: 'state', args: { only: ['tickets', section] } }), section).toMatchObject({ ok: false, code: 'args' })
+    }
+    for (const only of ['tickets', [], {}, 7, [7], [['tickets']]]) expect(f.call({ command: 'state', args: { only } }), JSON.stringify(only)).toMatchObject({ ok: false, code: 'args' })
+    for (const summaryMax of [0, 19, 20_001, 1.5, '200', null, Number.NaN]) expect(f.call({ command: 'state', args: { summaryMax } }), String(summaryMax)).toMatchObject({ ok: false, code: 'args' })
+    expect(f.states).toEqual([])
+    expect([...ASSISTANT_STATE_SECTIONS]).toEqual(['health', 'threads', 'tickets'])
+  })
+
+  it('state never asks for ended work', () => {
+    const f = fixture(on(['state']))
+    expect(f.call({ command: 'state', args: { open: false, openOnly: false } })).toMatchObject({ ok: true, openOnly: true })
+    expect(f.states).toEqual([{ only: ['health', 'tickets'] }])
+  })
+
+  it('decisions returns the waiting cards up to a limit and says how many there were', () => {
+    const f = fixture(on(['decisions']))
+    for (let i = 0; i < ASSISTANT_DECISIONS_MAX + 7; i++) f.cards.push({ id: `c${i}` })
+    const out = f.call({ command: 'decisions' }) as { count: number; decisions: unknown[] }
+    expect(out.count).toBe(ASSISTANT_DECISIONS_MAX + 7)
+    expect(out.decisions).toHaveLength(ASSISTANT_DECISIONS_MAX)
+    expect(out.decisions[0]).toEqual({ id: 'c0' })
+  })
+
+  it('sessions returns the team\'s seats as the host gave them', () => {
+    const f = fixture(on(['sessions']))
+    expect(f.call({ command: 'sessions' })).toEqual({ ok: true, command: 'sessions', teamId: 'team-a', members: [] })
+  })
+
+  it('request status needs the id a request returned, names it in the audit, and passes it through', () => {
+    const f = fixture(on(['request status']))
+    const id = 'wb-12345678-1234-1234-1234-123456789012'
+    for (const args of [{}, { trigger_id: 7 }, { trigger_id: null }, { trigger_id: ['x'] }, { trigger: id }]) expect(f.call({ command: 'request status', args }), JSON.stringify(args)).toMatchObject({ ok: false, code: 'args' })
+    expect(f.order).toEqual(['audit', 'audit', 'audit', 'audit', 'audit'])
+    expect(f.statuses).toEqual([])
+    expect(f.call({ command: 'request status', args: { trigger_id: id } })).toMatchObject({ ok: true, command: 'request status', triggerId: id, status: 'pending' })
+    expect(f.statuses).toEqual([id])
+    expect(f.audits.at(-1)).toMatchObject({ action: 'a2a_user.request status', target: id })
+  })
+
+  it('what they return is swept like everything else', () => {
+    const f = fixture(on(['sessions', 'decisions']), { membersView: () => ({ members: [{ name: 'a', token: 'x', note: 'Bearer abcdefghijkl' }] }), decisionView: () => [{ id: 'c1', reason: 'see dshod_AbC123' }] })
+    expect(f.call({ command: 'sessions' })).toEqual({ ok: true, command: 'sessions', members: [{ name: 'a', note: '<redacted>' }] })
+    expect(f.call({ command: 'decisions' })).toMatchObject({ decisions: [{ id: 'c1', reason: 'see <redacted>' }] })
   })
 })
 
@@ -192,11 +284,12 @@ describe('what comes back', () => {
 })
 
 const r = 'session-router', m = 'session-member', o = 'session-observer'
-function host(opts: { audit?: (row: AssistantUserAudit) => boolean; sessionTurns?: (id: string) => undefined } = {}) {
+function host(opts: { audit?: (row: AssistantUserAudit) => boolean; sessionTurns?: (id: string) => undefined; state?: object; local?: string[] } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'assistant-user-'))
+  if (opts.state !== undefined) { mkdirSync(join(home, 'superagent'), { recursive: true }); writeFileSync(join(home, 'superagent', 'state.json'), JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [], decisions: [], outbox: [], ...opts.state })) }
   const audits: AssistantUserAudit[] = []
-  const presetOf = (id: string) => id === r ? 'superagent-router' : id === o ? 'superagent-observer' : 'superagent-member'
-  const h = new SuperagentHost({ home, canvasTeam: () => ({ local: [r, m, o], remote: [] }), logger: { info: () => undefined, warn: () => undefined }, deliverToSession: () => true,
+  const presetOf = (id: string) => id === r ? 'superagent-router' : id === o ? 'superagent-observer' : id === 'session-assistant' ? 'personal-assistant' : 'superagent-member'
+  const h = new SuperagentHost({ home, canvasTeam: () => ({ local: opts.local ?? [r, m, o], remote: [] }), logger: { info: () => undefined, warn: () => undefined }, deliverToSession: () => true,
     interval: () => () => undefined, sessionName: (id: string) => id, now: () => T, presetOf, decisionTeamId: 'team-id',
     assistantUserAudit: opts.audit ?? ((row: AssistantUserAudit) => { audits.push(row); return true }) } as never)
   const save = (settings: object) => h.saveSettings({ canvas: 'team', router: r, ...settings }, () => true, presetOf)
@@ -248,6 +341,81 @@ describe('on a host', () => {
     try {
       expect(h.saveSettings({ canvas: 'team', router: r, assistantScope: { enabled: true, allow: ['context'] } }, () => true, presetOf)).toMatchObject({ ok: true })
       expect(h.assistantUser(o, { command: 'help' })).toMatchObject({ ok: false, code: 'audit-unavailable' })
+    } finally { await h.stop() }
+  })
+})
+
+describe('the read commands on a host', () => {
+  const all = ['teams', 'state', 'decisions', 'sessions', 'request status']
+  const at = '2026-12-09T09:00:00.000Z'
+  const ticket = (id: string, over: object = {}) => ({ id, title: `title ${id}`, mandate: { scope: 'SECRET-MANDATE' }, channels: [{ source: 'a2a', address: { task: 'remote-address-1' } }], origin: { triggerId: 'wb-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', triggerIds: [] },
+    assignments: [], inputs: [{ kind: 'text', body: 'SECRET-INPUT' }], undelivered: [], createdAt: at, updatedAt: at, ...over })
+  const seeded = { tickets: [ticket('t-open'), ticket('t-ended', { ended: { at, by: 'executor', outcome: 'completed' } })],
+    triggers: [{ id: 'wb-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', source: 'workbench', threads: [{ source: 'workbench', id: 'wb-thread' }], at, text: 'hello' }] }
+  const open = (extra: object = {}) => ({ assistantScope: { enabled: true, allow: all }, ...extra })
+
+  it('teams and sessions name this team and its seats, and leave a personal assistant out', async () => {
+    const { h, save } = host({ local: [r, m, o, 'session-assistant'] })
+    try {
+      expect(save(open({ profiles: { [m]: { role: 'SECRET-ROLE-TEXT', rules: [] } } }))).toMatchObject({ ok: true })
+      const teams = h.assistantUser(o, { command: 'teams' }) as { teams: Array<Record<string, unknown>> }
+      expect(teams.teams).toHaveLength(1)
+      expect(teams.teams[0]).toMatchObject({ router: r, paused: false, openTickets: 0, waitingCards: 0, seats: { router: 1, observers: 1, members: 1 } })
+      const sessions = h.assistantUser(o, { command: 'sessions' }) as { members: Array<Record<string, unknown>> }
+      expect(sessions.members.map(row => row.sessionId).sort()).toEqual([m, o, r].sort())
+      expect(JSON.stringify(sessions)).not.toContain('session-assistant')
+      expect(JSON.stringify(sessions)).not.toContain('SECRET-ROLE-TEXT')
+      expect(h.membersView().members.find(row => row.sessionId === m)?.tip, 'the fixture really has a tip to leak').toContain('SECRET-ROLE-TEXT')
+      for (const row of sessions.members) expect(Object.keys(row).every(key => ['sessionId', 'name', 'seatId', 'role', 'loaded', 'remote', 'repo'].includes(key))).toBe(true)
+    } finally { await h.stop() }
+  })
+
+  it('state gives the open tickets compactly, and nothing from the host\'s own setup', async () => {
+    const { h, save } = host({ state: seeded })
+    try {
+      expect(save(open())).toMatchObject({ ok: true })
+      const out = h.assistantUser(o, { command: 'state', args: { only: ['health', 'tickets', 'threads'] } }) as Record<string, unknown>
+      expect(out).toMatchObject({ ok: true, openOnly: true })
+      expect((out.tickets as Array<{ id: string }>).map(row => row.id)).toEqual(['t-open'])
+      const text = JSON.stringify(out)
+      for (const leak of ['SECRET-MANDATE', 'SECRET-INPUT', 'remote-address-1', 't-ended']) expect(text, leak).not.toContain(leak)
+      for (const section of ['settings', 'credentialAudit', 'mcp', 'a2a', 'ygl', 'canvases', 'settingsHistory']) expect(out, section).not.toHaveProperty(section)
+      expect(h.assistantUser(o, { command: 'state', args: { only: ['settings'] } })).toMatchObject({ ok: false, code: 'args' })
+      expect(h.assistantUser(o, { command: 'teams' })).toMatchObject({ teams: [{ openTickets: 1 }] })
+    } finally { await h.stop() }
+  })
+
+  it('decisions lists the waiting cards as plain fields', async () => {
+    const { h, save } = host()
+    try {
+      expect(save(open())).toMatchObject({ ok: true })
+      const made = h.decisions.propose({ source: 'health', by: 'health:test', question: 'Is this fine?', reason: 'because', spec: { level: 'P2', options: ['yes', 'no'], recommended: 'yes' } })
+      expect(made.ok).toBe(true)
+      const out = h.assistantUser(o, { command: 'decisions' }) as { count: number; decisions: Array<Record<string, unknown>> }
+      expect(out.count).toBe(1)
+      expect(out.decisions[0]).toMatchObject({ id: (made as { id: string }).id, source: 'health', level: 'P2', question: 'Is this fine?', options: ['yes', 'no'], recommended: 'yes' })
+      expect(Object.keys(out.decisions[0]!).every(key => ['id', 'source', 'level', 'question', 'reason', 'options', 'recommended', 'at', 'title', 'ticketId', 'relatedTicketId'].includes(key))).toBe(true)
+      expect(h.assistantUser(o, { command: 'teams' })).toMatchObject({ teams: [{ waitingCards: 1 }] })
+    } finally { await h.stop() }
+  })
+
+  it('request status reads this team\'s trigger, and refuses an id that is not one', async () => {
+    const { h, save } = host({ state: seeded })
+    try {
+      expect(save(open())).toMatchObject({ ok: true })
+      expect(h.assistantUser(o, { command: 'request status', args: { trigger_id: 'wb-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' } })).toMatchObject({ ok: true, status: 'ticketed', tickets: expect.arrayContaining([expect.objectContaining({ id: 't-open' }), expect.objectContaining({ id: 't-ended' })]) })
+      expect(h.assistantUser(o, { command: 'request status', args: { trigger_id: 'wb-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' } })).toMatchObject({ ok: false, code: 'unknown' })
+      expect(h.assistantUser(o, { command: 'request status', args: { trigger_id: 'not-an-id' } })).toMatchObject({ ok: false, code: 'trigger' })
+    } finally { await h.stop() }
+  })
+
+  it('every one of them is closed to a member and to the router, and to everyone while the scope is off', async () => {
+    const { h, save } = host({ state: seeded })
+    try {
+      expect(save(open())).toMatchObject({ ok: true })
+      for (const who of [m, r, 'session-elsewhere']) for (const command of all) expect(h.assistantUser(who, { command }), `${who} ${command}`).toMatchObject({ ok: false, code: 'not-observer' })
+      expect(save({ assistantScope: { enabled: false, allow: all } })).toMatchObject({ ok: true })
+      for (const command of all) expect(h.assistantUser(o, { command }), command).toMatchObject({ ok: false, code: 'scope-disabled' })
     } finally { await h.stop() }
   })
 })

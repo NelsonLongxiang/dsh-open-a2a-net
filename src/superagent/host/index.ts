@@ -800,6 +800,19 @@ export class SuperagentHost {
       scope: () => this.settingsValue.assistantScope,
       audit: row => this.d.assistantUserAudit?.(row) === true,
       context: (who, query) => this.observerContext(who, query),
+      teamView: () => {
+        const view = this.membersView(), seats = view.members.filter(row => !this.isAssistant(row.sessionId))
+        return { id: view.teamId, canvas: view.canvas, router: view.router, paused: this.settingsValue.paused === true,
+          seats: { router: seats.filter(row => row.role === 'router').length, observers: seats.filter(row => row.role === 'observer').length, members: seats.filter(row => row.role === 'member').length },
+          openTickets: this.store.tickets.where(ticket => ticket.ended === undefined).length, waitingCards: this.decisionCards().length }
+      },
+      // Only the open work, compact: no mandate, inputs or channel addresses, and none of the host's own settings.
+      stateView: query => this.state({ only: query.only, openOnly: true, summary: true, ...(query.summaryMax !== undefined ? { summaryMax: query.summaryMax } : {}) }),
+      decisionView: () => this.decisionCards().map(card => ({ id: card.id, source: card.source, level: card.level, question: card.question, ...(card.reason !== undefined ? { reason: clip(card.reason, 600) } : {}),
+        options: card.options, recommended: card.recommended, at: card.at, ...(card.title !== undefined ? { title: card.title } : {}),
+        ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
+      membersView: () => { const view = this.membersView(); return { teamId: view.teamId, canvas: view.canvas, router: view.router, members: view.members.filter(row => !this.isAssistant(row.sessionId)).map(row => ({ sessionId: row.sessionId, name: row.name, ...(row.seatId !== undefined ? { seatId: row.seatId } : {}), role: row.role, loaded: row.loaded, ...(row.remote === true ? { remote: true } : {}), ...(row.repo !== undefined ? { repo: row.repo } : {}) })) } },
+      requestStatus: triggerId => this.requestStatus(triggerId),
     }, actor, args)
   }
 

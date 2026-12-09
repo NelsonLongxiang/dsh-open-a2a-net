@@ -54,12 +54,41 @@ export interface AssistantUserDeps {
   readonly audit: (row: AssistantUserAudit) => boolean
   /** The observer's read of a teammate (`a2a_ticket_read` kind context). */
   readonly context: (actor: string, args: { session_id?: unknown; view?: unknown; turns?: unknown }) => Record<string, unknown>
+  /** This team's one entry: its id and the counts of what it holds. Never another team's. */
+  readonly teamView: () => Record<string, unknown>
+  /** The team's open tickets and threads, compact, limited to the sections named. */
+  readonly stateView: (query: { readonly only: readonly string[]; readonly summaryMax?: number }) => Record<string, unknown>
+  /** The cards waiting for the owner on this team, as plain fields. */
+  readonly decisionView: () => readonly Record<string, unknown>[]
+  /** This team's seats: session, name, role, whether loaded. Never a personal assistant's. */
+  readonly membersView: () => Record<string, unknown>
+  /** Where one request of this team stands (`requestStatus`). */
+  readonly requestStatus: (triggerId: string) => Record<string, unknown>
 }
+
+/** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
+export const ASSISTANT_STATE_SECTIONS = ['health', 'threads', 'tickets'] as const
+/** How many waiting cards one `decisions` call returns; `count` says how many there were. */
+export const ASSISTANT_DECISIONS_MAX = 50
+const SUMMARY_MAX = { min: 20, max: 20_000 } as const
+
+const bad = (command: string, error: string): Record<string, unknown> => ({ ok: false, code: 'args', command, error })
 
 type Impl = (deps: AssistantUserDeps, actor: string, args: Record<string, unknown>) => Record<string, unknown>
 const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
   ['help', (deps) => helpOf(deps.scope())],
   ['context', (deps, actor, args) => deps.context(actor, { session_id: args.session_id, view: args.view, turns: args.turns })],
+  ['teams', deps => ({ ok: true, command: 'teams', teams: [deps.teamView()] })],
+  ['state', (deps, _actor, args) => {
+    const only = args.only === undefined ? ['health', 'tickets'] : args.only
+    if (!Array.isArray(only) || only.length === 0 || only.some(name => typeof name !== 'string' || !(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(name))) return bad('state', `only: name some of ${ASSISTANT_STATE_SECTIONS.join(', ')}`)
+    const max = args.summaryMax
+    if (max !== undefined && !(typeof max === 'number' && Number.isInteger(max) && max >= SUMMARY_MAX.min && max <= SUMMARY_MAX.max)) return bad('state', `summaryMax: a whole number from ${SUMMARY_MAX.min} to ${SUMMARY_MAX.max}`)
+    return { ok: true, command: 'state', openOnly: true, ...deps.stateView({ only: [...new Set(only as string[])], ...(max !== undefined ? { summaryMax: max as number } : {}) }) }
+  }],
+  ['decisions', deps => { const all = deps.decisionView(); return { ok: true, command: 'decisions', count: all.length, decisions: all.slice(0, ASSISTANT_DECISIONS_MAX) } }],
+  ['sessions', deps => ({ ok: true, command: 'sessions', ...deps.membersView() })],
+  ['request status', (deps, _actor, args) => typeof args.trigger_id === 'string' ? { command: 'request status', ...deps.requestStatus(args.trigger_id) } : bad('request status', 'trigger_id: the id a request returned (wb-…)')],
 ])
 
 /** Every command with where it stands for this scope, so the assistant sees what it may call before it calls. */
@@ -81,7 +110,7 @@ function helpOf(scope: AssistantScopeRule | undefined): Record<string, unknown> 
 const ID = /^[A-Za-z0-9_.:-]{1,120}$/
 /** The one thing a call is about, for the audit row. */
 function targetOf(args: Record<string, unknown>): string {
-  for (const key of ['session_id', 'ticket_id', 'card_id']) { const value = args[key]; if (typeof value === 'string' && ID.test(value)) return value }
+  for (const key of ['session_id', 'ticket_id', 'card_id', 'trigger_id']) { const value = args[key]; if (typeof value === 'string' && ID.test(value)) return value }
   return ''
 }
 
