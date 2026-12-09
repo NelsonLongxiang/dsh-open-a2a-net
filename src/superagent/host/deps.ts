@@ -128,6 +128,12 @@ export interface SuperagentHostDeps {
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
+  /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
+  readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
+  /** #931 R1e: the reason kind of a loaded session's newest finished turn. */
+  readonly sessionStopReason?: (sessionId: string) => string | undefined
+  /** #931 R1e: the prompt-templates plugin's metadata about one seat (lesson counts, active cards, interventions). */
+  readonly seatNotes?: (sessionId: string) => import('./self-check-read.ts').SeatNotes
   /** The person's own message a session's turn answers, if that is what it answers (design D11). */
   readonly personMessage?: (sessionId: string) => PersonMessage | undefined
   /** #967 G2/G3: opt-in content-hash-bound structured owner consent gate (default false). */

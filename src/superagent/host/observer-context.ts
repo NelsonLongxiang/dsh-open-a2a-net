@@ -1,7 +1,7 @@
 /**
- * #931 R1b: the observer's read of one teammate's recent work (design docs/design/931-team-assistant-remaining-design.md §2.1),
- * as pure views over the turns #931 R1a projects from the host log. Not wired to a tool yet: the next slice adds
- * `a2a_ticket_read { kind: 'context' }` on top of `readObserverContext`.
+ * #931 R1b/R1e: the observer's read of one teammate (design docs/design/931-team-assistant-remaining-design.md §2.1), behind
+ * `a2a_ticket_read { kind: 'context' }`: `summary` (the default, one screen from the host's own facts), and `turns` / `errors`,
+ * pure views over the turns #931 R1a projects from the host log.
  *
  * Fail-closed throughout:
  *  - only a session of the observer's own team whose role is router or member can be read; anything else is `not-team`,
@@ -26,7 +26,71 @@ export const OBSERVER_CONTEXT_RESPONSE_CAP = 24 * 1024
 export const OWNER_INPUT_REDACTED = '[owner-input-redacted]'
 export const CREDENTIAL_CONTENT_REDACTED = '[credential-content-redacted]'
 
-export type ObserverContextView = 'turns' | 'errors'
+export type ObserverContextView = 'summary' | 'turns' | 'errors'
+
+/** One short text of the summary view (a report, a self-check conclusion); a title is cut shorter. */
+export const OBSERVER_SUMMARY_TEXT_CAP = 500
+export const OBSERVER_SUMMARY_TITLE_CAP = 200
+export const OBSERVER_SUMMARY_TICKETS = 10
+export const OBSERVER_SUMMARY_CHECKS = 3
+export const OBSERVER_SUMMARY_TEMPLATES = 10
+export const OBSERVER_SUMMARY_INTERVENTIONS = 5
+
+/** What the host knows of one seat now. An absent source stays absent: it is never shown as zero or as nothing there. */
+export interface SeatFacts {
+  /** In a turn now; undefined when the session is not loaded here. */
+  readonly busy?: boolean
+  readonly openTickets: ReadonlyArray<{ readonly id: string; readonly title: string; readonly stage: unknown }>
+  readonly lastReport?: { readonly ticketId: string; readonly state: string; readonly summary: string; readonly at: string }
+  readonly queues?: { readonly queued: number; readonly steered: number }
+  readonly lastStopReason?: string
+  /** Oldest first, as the prompt-template plugin keeps them. */
+  readonly selfChecks?: ReadonlyArray<{ readonly kind: string; readonly conclusion: string | null; readonly deadline: string | null; readonly at: string }>
+  readonly lessons?: { readonly right: number; readonly wrong: number }
+  readonly templates?: ReadonlyArray<{ readonly id: string; readonly name: string }>
+  /** Oldest first. */
+  readonly interventions?: ReadonlyArray<{ readonly at: string; readonly source: string; readonly template: string }>
+}
+
+export interface ContextSummary {
+  readonly role: string
+  readonly state: 'working' | 'idle' | 'unloaded'
+  readonly idleMs: number | null
+  /** The team's goal; null until the team keeps one (#931 R3). */
+  readonly goal: string | null
+  openTickets: Array<{ id: string; title: string; stage: unknown }>
+  readonly openTicketCount: number
+  readonly lastReport: { ticketId: string; state: string; summary: string; at: string } | null
+  readonly queues: { queued: number; steered: number } | null
+  readonly lastStopReason: string | null
+  recentSelfChecks: Array<{ kind: string; conclusion: string | null; deadline: string | null; at: string }> | null
+  readonly lessonBalance: { right: number; wrong: number; source: 'dsh-prompt-templates' } | null
+  readonly balanceUnavailableReason?: string
+  activeTemplates: Array<{ id: string; name: string }> | null
+  recentInterventions: Array<{ at: string; source: string; template: string }> | null
+}
+
+/** The summary view of one seat: host facts only, no session text; every free text redacted and cut. */
+export function contextSummary(role: string, facts: SeatFacts, lastActivity: number | undefined, now: number): ContextSummary {
+  const state = facts.busy === undefined ? 'unloaded' : facts.busy ? 'working' : 'idle'
+  const short = (text: string, cap = OBSERVER_SUMMARY_TEXT_CAP): string => redactContextText(text, cap)
+  return {
+    role,
+    state,
+    idleMs: state === 'idle' && lastActivity !== undefined ? Math.max(0, now - lastActivity) : null,
+    goal: null,
+    openTickets: facts.openTickets.slice(0, OBSERVER_SUMMARY_TICKETS).map(t => ({ id: t.id, title: short(t.title, OBSERVER_SUMMARY_TITLE_CAP), stage: t.stage })),
+    openTicketCount: facts.openTickets.length,
+    lastReport: facts.lastReport === undefined ? null : { ticketId: facts.lastReport.ticketId, state: facts.lastReport.state, summary: short(facts.lastReport.summary), at: facts.lastReport.at },
+    queues: facts.queues === undefined ? null : { queued: facts.queues.queued, steered: facts.queues.steered },
+    lastStopReason: facts.lastStopReason ?? null,
+    recentSelfChecks: facts.selfChecks === undefined ? null : facts.selfChecks.slice(-OBSERVER_SUMMARY_CHECKS).map(r => ({ kind: r.kind, conclusion: r.conclusion === null ? null : short(r.conclusion), deadline: r.deadline, at: r.at })),
+    lessonBalance: facts.lessons === undefined ? null : { right: facts.lessons.right, wrong: facts.lessons.wrong, source: 'dsh-prompt-templates' },
+    ...(facts.lessons === undefined ? { balanceUnavailableReason: 'dsh-prompt-templates gives no lesson summary on this host' } : {}),
+    activeTemplates: facts.templates === undefined ? null : facts.templates.slice(0, OBSERVER_SUMMARY_TEMPLATES).map(t => ({ id: t.id, name: short(t.name, OBSERVER_SUMMARY_TITLE_CAP) })),
+    recentInterventions: facts.interventions === undefined ? null : facts.interventions.slice(-OBSERVER_SUMMARY_INTERVENTIONS).map(r => ({ at: r.at, source: r.source, template: short(r.template, OBSERVER_SUMMARY_TITLE_CAP) })),
+  }
+}
 
 export interface ContextTurn {
   readonly turnIndex: number | null
@@ -115,6 +179,8 @@ export interface ObserverContextDeps {
   /** The team and role of a session, or undefined when it is on no team here. */
   readonly seat: (session: string) => { readonly team: string; readonly role: string } | undefined
   readonly turnsOf: (session: string) => readonly TranscriptTurn[] | undefined
+  readonly factsOf: (session: string) => SeatFacts
+  readonly now: () => number
   /** Raw source kinds that are an agent's, never the owner's; everything else is hidden as the owner's. */
   readonly agentKinds: ReadonlySet<string>
   /** Writes the audit row; false or a throw refuses the read. */
@@ -122,6 +188,7 @@ export interface ObserverContextDeps {
 }
 
 export type ObserverContextResult =
+  | ({ readonly ok: true; readonly session: string; readonly view: 'summary'; truncated: boolean } & ContextSummary)
   | { readonly ok: true; readonly session: string; readonly view: 'turns'; readonly turns: ContextTurn[]; readonly truncated: boolean }
   | { readonly ok: true; readonly session: string; readonly view: 'errors'; readonly errors: ContextError[]; readonly truncated: boolean }
   | { readonly ok: false; readonly code: 'not-observer' | 'not-team' | 'turns' | 'view' | 'no-log' | 'audit-unavailable'; readonly error: string }
@@ -134,28 +201,41 @@ export function readObserverContext(deps: ObserverContextDeps, actor: string, ar
   const session = typeof args.session_id === 'string' ? args.session_id : ''
   const seat = session === '' ? undefined : deps.seat(session)
   if (seat === undefined || seat.team !== team || (seat.role !== 'router' && seat.role !== 'member')) return { ok: false, code: 'not-team', error: 'name the session id of your own team\'s router or a member' }
-  const view = args.view === undefined ? 'turns' : args.view
-  if (view !== 'turns' && view !== 'errors') return { ok: false, code: 'view', error: 'view is turns or errors' }
+  const view = args.view === undefined ? 'summary' : args.view
+  if (view !== 'summary' && view !== 'turns' && view !== 'errors') return { ok: false, code: 'view', error: 'view is summary, turns or errors' }
   const count = parseContextTurns(args.turns)
   if (count === undefined) return { ok: false, code: 'turns', error: `turns is an integer from 1 to ${String(OBSERVER_CONTEXT_TURNS_MAX)}` }
   const log = deps.turnsOf(session)
-  if (log === undefined) return { ok: false, code: 'no-log', error: 'this host cannot read that session\'s log' }
+  // The summary is made of the host's own facts, so it answers for a session that is not loaded too.
+  if (log === undefined && view !== 'summary') return { ok: false, code: 'no-log', error: 'this host cannot read that session\'s log' }
   let answer: ObserverContextResult
-  if (view === 'turns') {
-    const rows = contextTurns(log, count, deps.agentKinds)
+  if (view === 'summary') {
+    const last = log === undefined || log.length === 0 ? undefined : log[log.length - 1]!.lines.reduce<number | undefined>((at, l) => l.time === undefined ? at : Math.max(at ?? l.time, l.time), undefined)
+    const summary = { ok: true as const, session, view: 'summary' as const, truncated: false as boolean, ...contextSummary(seat.role, deps.factsOf(session), last, deps.now()) }
+    // Lists are what grows: drop their last entries until the answer fits.
+    const lists = (): Array<unknown[] | null> => [summary.recentInterventions, summary.activeTemplates, summary.recentSelfChecks, summary.openTickets]
+    while (bytesOf(summary) > OBSERVER_CONTEXT_RESPONSE_CAP) {
+      const list = lists().find(l => l !== null && l.length > 0)
+      if (list === undefined) break
+      list!.pop()
+      summary.truncated = true
+    }
+    answer = summary
+  } else if (view === 'turns') {
+    const rows = contextTurns(log!, count, deps.agentKinds)
     let truncated = false
     // Drop the oldest turns until the answer fits; never cut a turn in half.
     // Measure the answer as it will be sent: `truncated: false` is one byte longer than `true` (#1135 B4).
     while (rows.length > 0 && bytesOf({ ok: true, session, view, turns: rows, truncated }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
     answer = { ok: true, session, view, turns: rows, truncated }
   } else {
-    const rows = contextErrors(log, count)
+    const rows = contextErrors(log!, count)
     let truncated = false
     while (rows.length > 0 && bytesOf({ ok: true, session, view, errors: rows, truncated }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
     answer = { ok: true, session, view, errors: rows, truncated }
   }
   let written = false
-  try { written = deps.audit({ kind: 'observer.context.read', team, actor, target: session, view, turns: count, bytes: bytesOf(answer) }) === true } catch { written = false }
+  try { written = deps.audit({ kind: 'observer.context.read', team, actor, target: session, view, turns: view === 'summary' ? 0 : count, bytes: bytesOf(answer) }) === true } catch { written = false }
   if (!written) return { ok: false, code: 'audit-unavailable', error: 'the read could not be audited, so it is not returned' }
   return answer
 }

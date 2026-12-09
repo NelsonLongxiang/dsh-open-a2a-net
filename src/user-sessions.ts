@@ -136,6 +136,22 @@ export function ownerSeatState(agent: unknown) {
   }
 }
 
+/** Waiting messages of a seat: queued for its next turn, steered into this one. Undefined unless both queues are readable. */
+export function seatQueuesOf(agent: unknown): { queued: number; steered: number } | undefined {
+  const nextTurn = inboxQueue(agent, 'nextTurn')
+  const nextStep = inboxQueue(agent, 'nextStep')
+  return nextTurn === undefined || nextStep === undefined ? undefined : { queued: nextTurn.length, steered: nextStep.length }
+}
+
+/** The reason kind of the newest finished turn in a session's events. */
+export function lastTurnReason(events: readonly unknown[]): string | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i] as { type?: unknown; data?: { reason?: { kind?: unknown } } } | null | undefined
+    if (event?.type === 'turn/end') return typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : undefined
+  }
+  return undefined
+}
+
 /** The marker line: who put this in, in what mode. Delegate names are the owner's own words; control characters and brackets are replaced. */
 export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf): string {
   return `[属主代输入 · ${name.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)} · ${onBehalfOf === undefined ? '' : onBehalfOf.name + ' · '}${mode}]`
