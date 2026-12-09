@@ -892,12 +892,18 @@ const UNWALKED = '\u0000unwalked'
 
 /**
  * The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. When the
- * string's own quotes are no longer known (`unquoted`), a `#` may have been quoted: only the words that begin with one are
- * left out, and what follows them stays.
+ * string's own quotes are no longer known (`unquoted`), only a `#` where the program would stand is read so: one among a
+ * program's arguments may have been quoted (a pattern, a script), and dropping it would move the file after it into its place.
  */
 function envWords(text: string, unquoted = false): string[] {
   const spaced = text.replace(/\\_/g, ' ')
-  if (unquoted) return words(spaced).filter(word => !word.startsWith('#'))
+  if (unquoted) {
+    const all = words(spaced)
+    let at = 0
+    // env's own options and assignments stand before the program.
+    while (at < all.length && (all[at]!.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(all[at]!))) at += /^(?:-[uCP]|--unset|--chdir)$/.test(all[at]!) ? 2 : 1
+    return all[at]?.startsWith('#') === true ? all.slice(0, at) : all
+  }
   let quote = ''
   for (let i = 0; i < spaced.length; i++) {
     const ch = spaced[i]!
