@@ -59,6 +59,7 @@ import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
+import { armAssistantScope } from './assistant-scope.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -6437,8 +6438,9 @@ export class SuperagentHost {
     if (observerDecides !== undefined && this.settingsValue.observerDecides?.armedAt === undefined) {
       try { this.decisions.initializeObserverHistory() } catch { return { ok: false, error: 'observer decision history is unavailable' } }
     }
-    const { autoApprove: _requested, observerDecides: _observer, ...withoutRules } = parsed.settings
-    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}) }
+    const assistantScope = armAssistantScope(this.settingsValue.assistantScope, parsed.settings.assistantScope, this.now())
+    const { autoApprove: _requested, observerDecides: _observer, assistantScope: _scope, ...withoutRules } = parsed.settings
+    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}) }
     this.writeSettings(parsed.settings)
     // #671: the staffing executor writes its own history line for each rule set it changes, so a write it makes is not also
     // recorded as the owner's edit (that moved the revision twice and left a line for an edit nobody made).
