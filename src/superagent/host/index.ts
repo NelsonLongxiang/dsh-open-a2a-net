@@ -5960,8 +5960,8 @@ export class SuperagentHost {
     const { kinds, card: cardKinds, paths, overCap } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
-    // #1296: the repeat key names what the access went to, not what it carried — paths and hostnames, never a token value.
-    const target = credentialTargetDigest(tool, args, paths)
+    // #1296: the repeat key names the protected paths, or else this very call by digest; never a token value.
+    const target = credentialTargetDigest(args, cardKinds, paths)
     const repeatKey = `${session}|${tool}|${[...cardKinds].sort().join(',')}|${target}`
     const preview = overCap ? overCapPreview(tool, args) : redactedPreview(args)
     const raiseKinds: CredentialKind[] = []
@@ -6001,7 +6001,7 @@ export class SuperagentHost {
       for (const k of cardKinds) if (!raiseKinds.includes(k)) raiseKinds.push(k)
     } else if (priorChoice === '知道了' && nowMs - Date.parse(prior!.decided!.at) < CREDENTIAL_DEDUP_WINDOW_MS) {
       const count = this.decisions.noteRepeat(repeat!.card, { at, tool, kinds: [...cardKinds], preview }, c =>
-        `${c.reason ?? ''}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
+        `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
       if (count > 0) {
         this.credentialRepeat.set(repeatKey, { card: repeat!.card, at: nowMs })
         dedupedCard = repeat!.card

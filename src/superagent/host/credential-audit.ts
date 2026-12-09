@@ -1420,19 +1420,15 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
   }
 }
 /**
- * #1296: a stable digest of what an audited call went to - the protected paths it named, else the hosts in its command -
- * for the repeat key session + tool + kinds + target. A token value never reaches it: the paths and the hostnames come
- * from the redacted text, and the header values are already blanked before this runs.
+ * #1296: the target part of the repeat key, that is, what a「知道了」may keep quiet. When every carded kind resolved to
+ * protected paths, those paths. Otherwise (a request header has no path, or a reference did not resolve) only the very
+ * same call: a host, or any part of a command, would cover requests the owner never saw. The call's description is not
+ * part of it, and only a digest of the call is kept.
  */
-export function credentialTargetDigest(tool: string, args: unknown, paths?: Record<string, readonly string[]> | undefined): string {
-  const parts: string[] = []
-  if (paths !== undefined) for (const list of Object.values(paths)) parts.push(...list)
-  if (parts.length === 0) {
-    const text = redactedPreview(args)
-    const hosts = text.match(/(?:https?:\/\/|\bhost[=:])[^\s"'|;&<>]+/g) ?? []
-    for (const raw of hosts) {
-      try { parts.push(new URL(raw.includes('://') ? raw : 'http://' + raw.replace(/^host[=:]/, '')).host) } catch { /* not a URL; skip */ }
-    }
-  }
-  return parts.length === 0 ? '*' : [...new Set(parts)].sort().join('|').slice(0, 400)
+export function credentialTargetDigest(args: unknown, cardKinds: readonly CredentialKind[], paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>): string {
+  if (cardKinds.length > 0 && cardKinds.every(kind => (paths?.[kind]?.length ?? 0) > 0)) return [...new Set(cardKinds.flatMap(kind => paths![kind]!))].sort().join('|')
+  const call = args !== null && typeof args === 'object' && !Array.isArray(args)
+    ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b))
+    : args
+  return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
 }

@@ -83,3 +83,61 @@ describe('#1296 same-key repeats tally on the decided card', () => {
     await h.stop()
   })
 })
+
+describe('#1296 a「知道了」covers what its card showed, no more', () => {
+  const auth = `-H "Authorization: Bearer ${SECRET}"`
+  /** Raises on the first call, decides「知道了」, waits past the 10-minute gap, then makes the second call. */
+  async function after(first: Record<string, unknown>, second: Record<string, unknown>, tool = 'bash'): Promise<number> {
+    const { h, C } = await host()
+    h.auditCall('session-m', 'member', tool, first)
+    expect(h.decide(credCards(h)[0].id, 'choose', '知道了')).toMatchObject({ ok: true })
+    C.advance(11 * 60_000)
+    h.auditCall('session-m', 'member', tool, second)
+    const raised = credCards(h).length
+    await h.stop()
+    return raised
+  }
+
+  it('another request to the same host raises its own card', async () => {
+    const health = { command: `curl ${auth} https://api.example.com/health` }
+    for (const command of [
+      `curl ${auth} https://api.example.com/v1/items?all=1`,
+      `curl -X DELETE ${auth} https://api.example.com/health`,
+      `curl ${auth} https://api.example.com/health && curl ${auth} https://api.example.com/v1/items`,
+    ]) expect(await after(health, { command }), command).toBe(1)
+  })
+
+  it('a request whose address is not written out raises when anything in the call changes', async () => {
+    expect(await after({ command: `curl ${auth} "$BASE/health"` }, { command: `curl ${auth} "$BASE/v1/items"` })).toBe(1)
+  })
+
+  it('a call that names a protected file and also sends a header is not merged by the file alone', async () => {
+    const run = (host: string): { command: string } => ({ command: `cat ~/.dsh/a2a/cli.json; curl ${auth} https://${host}/x` })
+    expect(await after(run('one.example.com'), run('two.example.com'))).toBe(1)
+  })
+
+  it('two long calls that differ only at the end are two calls', async () => {
+    const run = (end: string): { command: string } => ({ command: `curl ${auth} https://api.example.com/q?pad=${'p'.repeat(600)}${end}` })
+    expect(await after(run('one'), run('two'))).toBe(1)
+  })
+
+  it('the very same call still merges, whatever its description says', async () => {
+    const command = `curl ${auth} https://api.example.com/health`
+    expect(await after({ command, description: 'check' }, { command, description: 'check again' })).toBe(0)
+    const code = `await fetch('https://api.example.com/health', { headers: { Authorization: 'Bearer ${SECRET}' } })`
+    expect(await after({ code }, { code }, 'run_code')).toBe(0)
+  })
+
+  it('the card carries one tally line however often it is merged', async () => {
+    const { h, C } = await host()
+    const same = { command: `curl ${auth} https://api.example.com/health` }
+    h.auditCall('session-m', 'member', 'bash', same)
+    const id = credCards(h)[0].id
+    h.decide(id, 'choose', '知道了')
+    for (let i = 0; i < 3; i++) { C.advance(11 * 60_000); h.auditCall('session-m', 'member', 'bash', same) }
+    const reason = String((h as unknown as { decisions: { get(id: string): { reason?: string } } }).decisions.get(id).reason)
+    expect(reason.match(/已重复/g)).toHaveLength(1)
+    expect(reason).toContain('已重复 3 次')
+    await h.stop()
+  })
+})
