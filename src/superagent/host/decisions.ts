@@ -426,6 +426,23 @@ export class DecisionBook {
     return true
   }
 
+  /**
+   * #1296: fold one more access into an already-decided card (a credential card decided「知道了」keeps tallying the same
+   * key). The words callback reads the old reason plus the tally, and the card carries the repeat count and the last time;
+   * the new count is returned, 0 when the card is gone (the caller then raises a fresh one).
+   */
+  noteRepeat(id: string, access: CardAccess, words: (old: { reason?: string; count: number; lastAt: string }) => string): number {
+    const card = this.cards.find(c => c.id === id)
+    if (card === undefined) return 0
+    // The raise itself was the first access: a card that never carried a tally is already at 1, not 0.
+    const count = (card.accessCount ?? 1) + 1
+    this.cards = this.cards.map(c => c.id === id
+      ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), accessCount: count, reason: words({ reason: c.reason, count, lastAt: access.at }) }
+      : c)
+    this.save()
+    return count
+  }
+
   /** The newest decided card of one proposer, if any (a declined tool request is not raised again for a while). */
   lastDecided(source: StoredCard['source'], by: string): StoredCard | undefined {
     return this.cards.filter(card => card.source === source && card.by === by && card.decided !== undefined).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))[0]

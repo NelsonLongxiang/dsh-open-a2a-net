@@ -1682,3 +1682,16 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     }
   }
 }
+/**
+ * #1296: the target part of the repeat key, that is, what a「知道了」may keep quiet. When every carded kind resolved to
+ * protected paths, those paths. Otherwise (a request header has no path, or a reference did not resolve) only the very
+ * same call: a host, or any part of a command, would cover requests the owner never saw. The call's description is not
+ * part of it, and only a digest of the call is kept.
+ */
+export function credentialTargetDigest(args: unknown, cardKinds: readonly CredentialKind[], paths?: Readonly<Partial<Record<CredentialKind, readonly string[]>>>): string {
+  if (cardKinds.length > 0 && cardKinds.every(kind => (paths?.[kind]?.length ?? 0) > 0)) return [...new Set(cardKinds.flatMap(kind => paths![kind]!))].sort().join('|')
+  const call = args !== null && typeof args === 'object' && !Array.isArray(args)
+    ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b))
+    : args
+  return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
+}
