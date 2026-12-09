@@ -826,7 +826,7 @@ const wrapperOf = (head: string): Wrapper | undefined => WRAPPERS.get(head.endsW
  * The string an inline option is given: written against the option (`value`), or else the word after it. A quoted one
  * written against the option was split at its spaces, so it is put together again up to its closing quote.
  */
-function inlineValue(list: readonly string[], at: number, value: string): { text: string; next: number } {
+function inlineValue(list: readonly string[], at: number, value: string): { text: string; next: number; unquoted?: true } {
   if (value === '') return { text: list[at + 1] ?? '', next: at + 2 }
   const quote = value[0] === '"' || value[0] === "'" ? value[0] : ''
   if (quote === '') return { text: value, next: at + 1 }
@@ -834,10 +834,11 @@ function inlineValue(list: readonly string[], at: number, value: string): { text
   const closed = (word: string, from: number): boolean => word.length > from && word.endsWith(quote)
   if (!closed(value, 1)) for (end = at + 1; end < list.length - 1 && !closed(list[end]!, 0); end++);
   const joined = [value, ...list.slice(at + 1, end + 1)].join(' ')
-  return { text: joined.slice(1, joined.endsWith(quote) ? -1 : undefined), next: end + 1 }
+  // The words between were already taken out of their own quotes: which of them was quoted is no longer known.
+  return { text: joined.slice(1, joined.endsWith(quote) ? -1 : undefined), next: end + 1, unquoted: true }
 }
 
-interface Wrapped { at: number; as?: string; inline?: string }
+interface Wrapped { at: number; as?: string; inline?: string; unquoted?: true }
 
 /**
  * Where the words of the wrapper at `from` end: the program it runs, or the end of the list when it runs none. With `as`,
@@ -848,8 +849,8 @@ function wrappedAt(list: readonly string[], from: number, own: Wrapper): Wrapped
   let at = from + 1, operands = own.operands, as: string | undefined
   const found = (): Wrapped => ({ at, ...(as === undefined ? {} : { as }) })
   const given = (value: string): Wrapped => {
-    const { text, next } = inlineValue(list, at, value)
-    return { at: next, inline: text.replace(/\\(["\\])/g, '$1') }
+    const { text, next, unquoted } = inlineValue(list, at, value)
+    return { at: next, inline: text.replace(/\\(["\\])/g, '$1'), ...(unquoted === undefined ? {} : { unquoted }) }
   }
   while (at < list.length) {
     const item = list[at]!
@@ -888,9 +889,14 @@ const INLINE_CUTS_MAX = 3
 /** What stands for the program of a segment that was cut more times than that. No program is named so. */
 const UNWALKED = '\u0000unwalked'
 
-/** The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. */
-function envWords(text: string): string[] {
+/**
+ * The words `env -S` cuts from a string: `\_` is a space, and a `#` that starts a word comments out the rest. When the
+ * string's own quotes are no longer known (`unquoted`), a `#` may have been quoted: only the words that begin with one are
+ * left out, and what follows them stays.
+ */
+function envWords(text: string, unquoted = false): string[] {
   const spaced = text.replace(/\\_/g, ' ')
+  if (unquoted) return words(spaced).filter(word => !word.startsWith('#'))
   let quote = ''
   for (let i = 0; i < spaced.length; i++) {
     const ch = spaced[i]!
@@ -929,7 +935,7 @@ function fromProgram(given: readonly string[]): string[] {
         if (own.inline!.by === 'shell') return ['sh', '-c', next.inline]
         // Strings cut into words again and again: past the limit the command is not walked (see cutsTooDeep).
         if (++cuts > INLINE_CUTS_MAX) return [UNWALKED]
-        list = [head, ...envWords(next.inline), ...list.slice(next.at)]
+        list = [head, ...envWords(next.inline, next.unquoted === true), ...list.slice(next.at)]
         at = 0
         continue
       }
@@ -1084,6 +1090,8 @@ function shellInspect(command: string, kind: CredentialKind, depth = 0, opts?: C
 
     // A redirect reads or writes its target: < file reads it, > file writes it.
     for (const target of targets) recordMatch(target)
+    // Cut out of strings more times than is walked: what it does is not known, so the kind counts, whoever asked.
+    if (w[0] === UNWALKED) { hitCard = true; unresolved = true; continue }
     if (w.length === 0) {
       if (segYglHome !== undefined) exportedYglHome = segYglHome
       continue
