@@ -13,7 +13,7 @@ export interface AssistantScopeRule {
   readonly enabled: boolean
   /** Commands the assistant may use, in the manifest's order. */
   readonly allow: readonly string[]
-  /** With `api` allowed: the team-bound write paths it may call besides the read-only GETs. */
+  /** With `api` allowed: the registered write paths it may call besides the read-only GETs. */
   readonly apiWriteAllow?: readonly string[]
   /** The host's own stamp of when the current scope took effect; never taken from a request. */
   readonly armedAt?: string
@@ -21,25 +21,38 @@ export interface AssistantScopeRule {
 
 export const ASSISTANT_SCOPE_API_WRITES_MAX = 16
 const PATH_MAX = 200
-/** Routes no scope may name, whatever the owner writes: the owner's own hand and the host's administration. */
-const NEVER_ROUTES = ['/__dsh_a2a/owner-delegates', '/__dsh_a2a/node-ops', '/__dsh_a2a/admin', '/__dsh_a2a/canvas', '/__dsh_a2a/superagent/deliverables', '/__dsh_a2a/superagent/builder'] as const
+/**
+ * The write paths an assistant may ever be given: a closed list that code review adds to, one path at a time. A call through
+ * `a2a_user api` lands on the owner's route with the owner's authority, so no path is on it until someone has shown that what
+ * it does is within what a team assistant may do. None is yet: until one is, `apiWriteAllow` takes nothing.
+ */
+export const ASSISTANT_API_WRITE_ROUTES: readonly string[] = []
+/**
+ * Whatever the list says, a path that begins with one of these is refused: the owner's own hand (delegates, settings, the
+ * canvas, the host's administration, the team's own settings, decisions, staffing, members and consent, and so every route
+ * under `superagent`) and a seat's stop or release. A prefix, not a path segment: `canvas-layout` and `admin-x` begin with one.
+ */
+const NEVER_ROUTES = ['/__dsh_a2a/owner-delegates', '/__dsh_a2a/owner-settings', '/__dsh_a2a/node-ops', '/__dsh_a2a/admin', '/__dsh_a2a/canvas', '/__dsh_a2a/fleet-canvas-op', '/__dsh_a2a/superagent',
+  '/__dsh_a2a/user/session/stop', '/__dsh_a2a/user/session/release'] as const
 
 const LISTED = new Map(USER_COMMAND_SPECS.map(spec => [spec.command, spec]))
 
 /** A write path in its plain form: under the host's own routes, with nothing to resolve, decode or escape. */
-function pathFault(path: unknown): string | undefined {
+function pathFault(path: unknown, registered: readonly string[]): string | undefined {
   if (typeof path !== 'string' || path.length > PATH_MAX || !/^\/__dsh_a2a\/[A-Za-z0-9._~/-]+$/.test(path)) return `is not a plain path under /__dsh_a2a/ of at most ${String(PATH_MAX)} characters`
   if (path.split('/').some(part => part === '.' || part === '..') || path.includes('//') || path.endsWith('/')) return 'is not in its normal form'
   const lower = path.toLowerCase()
-  if (NEVER_ROUTES.some(route => lower === route || lower.startsWith(`${route}/`))) return 'is a route no scope may name'
+  if (NEVER_ROUTES.some(route => lower.startsWith(route))) return 'is a route no scope may name'
+  if (!registered.includes(path)) return 'is not a route an assistant may be given'
   return undefined
 }
 
 /**
  * @param raw - the settings value; null clears the scope.
+ * @param registered - the write paths that may be named; only tests give another list.
  * @returns the rule (without a stamp), undefined for off, or the reason it is refused.
  */
-export function parseAssistantScope(raw: unknown): AssistantScopeRule | undefined | string {
+export function parseAssistantScope(raw: unknown, registered: readonly string[] = ASSISTANT_API_WRITE_ROUTES): AssistantScopeRule | undefined | string {
   if (raw === null) return undefined
   if (typeof raw !== 'object' || Array.isArray(raw)) return 'assistantScope must be an object or null'
   const { enabled = false, allow = [], apiWriteAllow, armedAt: _stamp, ...unknown } = raw as Record<string, unknown>
@@ -57,7 +70,7 @@ export function parseAssistantScope(raw: unknown): AssistantScopeRule | undefine
   let writes: string[] = []
   if (apiWriteAllow !== undefined) {
     if (!Array.isArray(apiWriteAllow) || apiWriteAllow.length > ASSISTANT_SCOPE_API_WRITES_MAX || new Set(apiWriteAllow).size !== apiWriteAllow.length) return `assistantScope.apiWriteAllow must be at most ${String(ASSISTANT_SCOPE_API_WRITES_MAX)} distinct paths`
-    for (const path of apiWriteAllow) { const fault = pathFault(path); if (fault !== undefined) return `assistantScope.apiWriteAllow: ${typeof path === 'string' ? path.slice(0, 80) : typeof path} ${fault}` }
+    for (const path of apiWriteAllow) { const fault = pathFault(path, registered); if (fault !== undefined) return `assistantScope.apiWriteAllow: ${typeof path === 'string' ? path.slice(0, 80) : typeof path} ${fault}` }
     writes = [...(apiWriteAllow as string[])].sort()
     if (writes.length > 0 && !ordered.includes('api')) return 'assistantScope.apiWriteAllow needs api in assistantScope.allow'
   }

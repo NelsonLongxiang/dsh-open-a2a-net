@@ -6,14 +6,16 @@ import { tmpdir } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
-import { armAssistantScope, parseAssistantScope, restoreAssistantScope, ASSISTANT_SCOPE_API_WRITES_MAX } from '../../src/superagent/host/assistant-scope.ts'
+import { armAssistantScope, parseAssistantScope, restoreAssistantScope, ASSISTANT_API_WRITE_ROUTES, ASSISTANT_SCOPE_API_WRITES_MAX } from '../../src/superagent/host/assistant-scope.ts'
 import { DEFAULT_SETTINGS, parseSettings, parseStoredSettings } from '../../src/superagent/host/policy.ts'
 import { needsBrowserOwnerAlone, touchesRules } from '../../src/superagent/host/owner-proof.ts'
 import { USER_COMMAND_SPECS } from '../../src/user-commands-manifest.ts'
 
 const router = 'session-router', observer = 'session-observer', worker = 'session-member'
 const T = '2026-12-09T10:00:00.000Z'
-const ok = (value: unknown) => { const out = parseAssistantScope(value); if (typeof out === 'string') throw new Error(out); return out }
+/** Write paths a test may name: none is registered yet, so the registry that is asked is the test's own. */
+const REGISTERED = ['/__dsh_a2a/user/a', '/__dsh_a2a/user/b', ...Array.from({ length: ASSISTANT_SCOPE_API_WRITES_MAX }, (_, n) => `/__dsh_a2a/user/p${String(n)}`)]
+const ok = (value: unknown) => { const out = parseAssistantScope(value, REGISTERED); if (typeof out === 'string') throw new Error(out); return out }
 
 describe('parsing', () => {
   it('is off unless set, and null clears it', () => {
@@ -53,24 +55,41 @@ describe('parsing', () => {
     expect(parseSettings({ assistantScope: { enabled: true, allow: ['teams'], armedAt: 'forged' } }, DEFAULT_SETTINGS)).toMatchObject({ ok: true, settings: { assistantScope: { enabled: true, allow: ['teams'] } } })
   })
 
-  it('takes write paths only with api, and only in plain form', () => {
+  it('takes write paths only with api, only in plain form, and only registered ones', () => {
     expect(ok({ enabled: true, allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/b', '/__dsh_a2a/user/a'] })).toMatchObject({ apiWriteAllow: ['/__dsh_a2a/user/a', '/__dsh_a2a/user/b'] })
     expect(ok({ enabled: true, allow: ['api'], apiWriteAllow: [] })).not.toHaveProperty('apiWriteAllow')
-    expect(parseAssistantScope({ allow: ['teams'], apiWriteAllow: ['/__dsh_a2a/user/a'] })).toEqual(expect.stringContaining('needs api'))
+    expect(parseAssistantScope({ allow: ['teams'], apiWriteAllow: ['/__dsh_a2a/user/a'] }, REGISTERED)).toEqual(expect.stringContaining('needs api'))
     const faults = ['/__dsh_a2a/user/../canvas', '/__dsh_a2a/user/%2e%2e/x', '/__dsh_a2a/user//a', '/__dsh_a2a/user/a/', '/__dsh_a2a/user/./a', '/other/route', 'relative', '/__dsh_a2a/user/a?x=1', '/__dsh_a2a/user/a#f', '/__dsh_a2a/user/a b', '/__dsh_a2a/user/a\\b', `/__dsh_a2a/${'x'.repeat(200)}`, '/__dsh_a2a/', 7, null]
-    for (const path of faults) expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }), String(path)).toBe('string')
-    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/a', '/__dsh_a2a/user/a'] })).toBe('string')
-    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: Array.from({ length: ASSISTANT_SCOPE_API_WRITES_MAX + 1 }, (_, n) => `/__dsh_a2a/user/p${String(n)}`) })).toBe('string')
-    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: 'x' })).toBe('string')
+    for (const path of faults) expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }, REGISTERED), String(path)).toBe('string')
+    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/a', '/__dsh_a2a/user/a'] }, REGISTERED)).toBe('string')
+    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: Array.from({ length: ASSISTANT_SCOPE_API_WRITES_MAX + 1 }, (_, n) => `/__dsh_a2a/user/p${String(n)}`) }, [...REGISTERED, '/__dsh_a2a/user/p16'])).toBe('string')
+    expect(ok({ allow: ['api'], apiWriteAllow: Array.from({ length: ASSISTANT_SCOPE_API_WRITES_MAX }, (_, n) => `/__dsh_a2a/user/p${String(n)}`) })).toMatchObject({ apiWriteAllow: expect.any(Array) })
+    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: 'x' }, REGISTERED)).toBe('string')
   })
 
-  it('never takes the owner\'s own routes, in any case or depth', () => {
-    for (const route of ['owner-delegates', 'node-ops', 'admin', 'canvas', 'superagent/deliverables', 'superagent/builder']) {
-      for (const path of [`/__dsh_a2a/${route}`, `/__dsh_a2a/${route}/x`, `/__dsh_a2a/${route.toUpperCase()}`, `/__dsh_a2a/${route.toUpperCase()}/x/y`]) {
-        expect(parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }), path).toEqual(expect.stringContaining('no scope may name'))
-      }
+  it('a path that is not on the registered list is refused, however plain it is', () => {
+    for (const path of ['/__dsh_a2a/user/c', '/__dsh_a2a/user/a2', '/__dsh_a2a/state', '/__dsh_a2a/tasks/cancel', '/__dsh_a2a/user/session/prompt', '/__dsh_a2a/USER/A']) {
+      expect(parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }, REGISTERED), path).toEqual(expect.stringContaining('not a route an assistant may be given'))
     }
-    expect(typeof ok({ allow: ['api'], apiWriteAllow: ['/__dsh_a2a/canvasx'] })).toBe('object')
+  })
+
+  it('no write path is registered yet, so none is accepted from a real setting', () => {
+    expect(ASSISTANT_API_WRITE_ROUTES).toEqual([])
+    for (const path of ['/__dsh_a2a/user/session/prompt', '/__dsh_a2a/user/a', '/__dsh_a2a/state']) expect(parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }), path).toEqual(expect.stringContaining('not a route'))
+    expect(parseSettings({ assistantScope: { enabled: true, allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/a'] } }, DEFAULT_SETTINGS)).toMatchObject({ ok: false })
+    expect(parseSettings({ assistantScope: { enabled: true, allow: ['api'] } }, DEFAULT_SETTINGS)).toMatchObject({ ok: true })
+  })
+
+  it('refuses the owner\'s own routes by prefix, in any case, even when they are on the registered list', () => {
+    const routes = ['owner-delegates', 'owner-settings', 'node-ops', 'admin', 'canvas', 'fleet-canvas-op', 'superagent', 'superagent/deliverables', 'superagent/builder', 'superagent/decisions', 'superagent/staffing',
+      'superagent/members', 'superagent/consent', 'superagent/peer-channels', 'user/session/stop', 'user/session/release']
+    const named = routes.flatMap(route => [`/__dsh_a2a/${route}`, `/__dsh_a2a/${route}/x`, `/__dsh_a2a/${route}-x`, `/__dsh_a2a/${route}2`, `/__dsh_a2a/${route.toUpperCase()}`, `/__dsh_a2a/${route.toUpperCase()}/x/y`])
+    named.push('/__dsh_a2a/canvas-layout', '/__dsh_a2a/admin-x', '/__dsh_a2a/node-ops2', '/__dsh_a2a/owner-delegates-audit', '/__dsh_a2a/canvasx', '/__dsh_a2a/user/session/release/x')
+    for (const path of named) {
+      expect(parseAssistantScope({ allow: ['api'], apiWriteAllow: [path] }, [path]), path).toEqual(expect.stringContaining('no scope may name'))
+    }
+    // The first line of defence is the list; this one holds if someone puts a wrong path on it.
+    expect(typeof parseAssistantScope({ allow: ['api'], apiWriteAllow: ['/__dsh_a2a/user/a'] }, ['/__dsh_a2a/user/a'])).toBe('object')
   })
 })
 
@@ -90,6 +109,12 @@ describe('the stamp', () => {
     const two = armAssistantScope(one, rule(['api'], { apiWriteAllow: ['/__dsh_a2a/user/a', '/__dsh_a2a/user/b'] }), '2026-12-10T00:00:00.000Z')!
     expect(two.armedAt).toBe('2026-12-10T00:00:00.000Z')
     expect(armAssistantScope(two, rule(['api'], { apiWriteAllow: ['/__dsh_a2a/user/a'] }), '2026-12-11T00:00:00.000Z')!.armedAt).toBe('2026-12-10T00:00:00.000Z')
+  })
+
+  it('a scope that is off keeps no old stamp, whatever the previous one carried', () => {
+    const staleOff = { enabled: false, allow: ['teams'], armedAt: '2020-01-01T00:00:00.000Z' }
+    expect(armAssistantScope(staleOff, rule(['teams']), T)!.armedAt).toBe(T)
+    expect(armAssistantScope(staleOff, ok({ enabled: false, allow: ['teams'] }), T)).not.toHaveProperty('armedAt')
   })
 
   it('is dropped when it is off, and set anew when it is turned on again', () => {
