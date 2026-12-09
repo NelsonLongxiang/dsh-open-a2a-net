@@ -38,7 +38,7 @@ describe('#311 state projection on real adapters and origin aliases', () => {
     // Signed fixture isolates badge alias projection from the newer peers relationship-disclosure gate.
     const core = craftCard({ name: 'b311', session: 'b311', team: 'beta', expiresAt: Date.now() + 60_000 }).card
     const b = await ghostNode({ ...core, peers: [alias] })
-    const a = await bootNode({ name: 'a311', session: 'a311', team: 'alpha', sessionNodes: true, port: pa, peers: [b.baseUrl], originClaimAudiences: [alias], teamScopeInfo: false })
+    const a = await bootNode({ name: 'a311', session: 'a311', team: 'alpha', sessionNodes: true, port: pa, peers: [b.baseUrl], originClaimAudiences: [alias], teamScope: false })
     try {
       await a.ctx.tools.get('a2a_probe')!.execute({ url: b.baseUrl }, runContext())
       await vi.waitFor(async () => {

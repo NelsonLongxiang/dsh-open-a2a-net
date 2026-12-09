@@ -74,7 +74,7 @@ describe('#139 judgeSettlement', () => {
 
 describe('#139 localCandidateAdmission', () => {
   const records = (zone: string): AdmissionRecords => ({
-    zone, teamScopeRouting: true, id8: (id: string) => id.slice(-8), canvasTeamOf: (name: string) => `${zone}/canvas/${name}`,
+    zone, teamScope: true, id8: (id: string) => id.slice(-8), canvasTeamOf: (name: string) => `${zone}/canvas/${name}`,
     memberships: () => [], joined: () => [], canvasNames: () => [], canvasTeamsOf: () => [], canvasMembersOf: () => [], canvasRemoteMembersOf: () => [],
     peerOrgs: () => [], liveNodeIds: () => [], cliDeposited: () => false,
   } as unknown as AdmissionRecords)

@@ -19,8 +19,8 @@ const post=(n:MeshNode,path:string,body:unknown)=>fetch(n.baseUrl+path,{method:'
 const state=(n:MeshNode)=>fetch(n.baseUrl+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json())
 async function fixture(canvas=false){
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- let a=await bootNode({name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
- let b=await bootNode({name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ let a=await bootNode({name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+ let b=await bootNode({name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  await post(b,'/__dsh_a2a/join',{id});let agent=b.agents.agent!;agent.followup=m=>b.steered.push(m)
  const key=generateKeyPairSync('ed25519').privateKey
  await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},key))})
@@ -35,13 +35,13 @@ async function fixture(canvas=false){
  const restartReceiver=async(changePin?:string)=>{
   const home=b.home;await b.dispose()
   if(changePin!==undefined){const file=join(home,'a2a/canvas.json'),snapshot=JSON.parse(readFileSync(file,'utf8'));snapshot.cliHome[cli]=changePin;writeFileSync(file,JSON.stringify(snapshot))}
-  b=await bootNode({home,name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000});agent=b.agents.agent!;agent.followup=m=>b.steered.push(m);(b.agents as any).requireInitiator=()=>undefined
+  b=await bootNode({home,name:'returnB',session:'returnB',team:'beta',agentId:id,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000});agent=b.agents.agent!;agent.followup=m=>b.steered.push(m);(b.agents as any).requireInitiator=()=>undefined
  }
  const restartCaller=async(replacement?:typeof key,beforeBoot?:()=>void)=>{
   const home=a.home;await a.dispose()
   if(replacement){const file=join(home,'a2a/cli-deposits.json'),snapshot=JSON.parse(readFileSync(file,'utf8'));snapshot.deposits.find((r:any)=>r.handle===cli).cardJson=JSON.stringify(signCard({name:'return-cli',session:'return-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},replacement));writeFileSync(file,JSON.stringify(snapshot))}
   beforeBoot?.()
-  a=await bootNode({home,name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
+  a=await bootNode({home,name:'returnA',session:'returnA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, forwardDirect:true,settlementAuth:'enforce',asyncNudgeDelayMs:86400000})
  }
  return{get a(){return a},key,get b(){return b},get agent(){return agent},submit,send,raw,restartReceiver,restartCaller,dispose:async()=>{await a.dispose();await b.dispose()}}
 }
@@ -103,7 +103,7 @@ it('receipt target and completed signer identity remain bound to the frozen task
   expect((await f.raw('return-bound',cli,f.b,true)).routed).not.toBe(true)
   const original=globalThis.fetch,failed=vi.spyOn(globalThis,'fetch').mockImplementation((url,init)=>String(url)===f.b.baseUrl+'/.well-known/agent-card.json'?Promise.reject(Error('validation unavailable')):original(url,init))
   try{expect(await f.raw('return-bound')).toMatchObject({code:-32011,delivered:false})}finally{failed.mockRestore()}
-  other=await bootNode({name:'returnC',session:'returnC',team:'beta',sessionNodes:true,teamScopeRouting:true})
+  other=await bootNode({name:'returnC',session:'returnC',team:'beta',sessionNodes:true,teamScope: true})
   expect((await f.raw('return-bound',cli,other)).routed).not.toBe(true)
   expect((await state(f.a)).tasks.some((r:any)=>r.taskId==='return-bound')).toBe(true)
   const originalRow=(await state(f.b)).tasks.find((r:any)=>r.taskId==='return-bound');expect(originalRow.answeredAt).toBeUndefined();expect(originalRow.receiptDelivery).toBeUndefined()

@@ -21,8 +21,8 @@ const nativeFetch = globalThis.fetch.bind(globalThis)
 it('a settlement-refused original receipt is blocked, never posted again, and does not hold up the next due receipt', async () => {
   const pa = await reservePort(), pb = await reservePort()
   const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'refusedA', session: 'refusedA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'refusedB', session: 'refusedB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'refusedA', session: 'refusedA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'refusedB', session: 'refusedB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
   const posts = new Map<string, number>()
   const refused = new Set<string>(), preconnectOnce = new Set<string>()
   const outbox = () => JSON.parse(readFileSync(join(b.home, 'a2a/tasks.json'), 'utf8')).receiptOutbox as Array<{ taskId: string; phase: string; code?: string; nextAt: number }>

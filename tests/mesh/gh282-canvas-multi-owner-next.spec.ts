@@ -53,8 +53,8 @@ describe('#282 S2 a bare canvas name with two owners gives one next step', () =>
       return await nativeFetch(input, init)
     })
     const pa = await reservePort(), pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh282-next-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: false, port: pa, peers: [other.baseUrl, base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh282-next-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh282-next-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: false, port: pa, peers: [other.baseUrl, base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh282-next-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })

@@ -51,7 +51,7 @@ async function mount(extra: Partial<Config> = {}): Promise<Mounted> {
     originClaimWindow: true, // #64: fixture posts unsigned deliveries (production default is closed)
     session: 'remote-log-test',
     team: 'dsh',
-    teamScopeRouting: true,
+    teamScope: true,
     routeTimeoutMs: 60_000,
     flushTimeoutMs: 300_000,
     announce: false,

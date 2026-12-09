@@ -51,7 +51,7 @@ async function directDelivery(node: MeshNode, callerSession: string, message: st
 
 describe('W2: cross-host canvas link on the wire face', () => {
   it('a foreign-zone caller with no link is refused; the canvas remote ref links it', async () => {
-    const target = await bootNode({ home:seedCanvasHistory(tmpHome(),[{name:'fleet',members:['cargo/aaaabbbb']}]), name: 'w2t', session: 'mesh-w2t', team: 'dsh', sessionNodes: true, teamScopeRouting: true })
+    const target = await bootNode({ home:seedCanvasHistory(tmpHome(),[{name:'fleet',members:['cargo/aaaabbbb']}]), name: 'w2t', session: 'mesh-w2t', team: 'dsh', sessionNodes: true, teamScope: true })
     try {
       // Before any link: a foreign-zone delivery is refused (N3/N4 pinned
       // so the W2 basis change cannot regress it).

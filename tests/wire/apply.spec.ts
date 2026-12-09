@@ -558,7 +558,7 @@ describe('a2a plugin decentralized routing (peers)', () => {
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
-    apply(ctx, makeConfig({ teamScopeRouting: true }))
+    apply(ctx, makeConfig({ teamScope: true }))
     // The anonymous-injection hole (2026-09-02, probed live four times by the
     // test seat — S3 phase-3b): a delivery whose caller_session is absent
     // used to skip the whole admission gate and land in the live session.
@@ -2651,10 +2651,10 @@ describe('a2a plugin module surface', () => {
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
       seatNames: {},
-      teamScopeRouting: true,
+      teamScope: true,
       // S5 (owner directive 2026-10-20): info-plane tools disclose
       // joined-team info only; default-on like phase-2 teamScopeRouting.
-      teamScopeInfo: true,
+      teamScope: true,
       peerAllowlist: [],
       referralLearning: true,
       // gh#9+gh#10 OriginClaim window: closed by default since #64 step 1 (2026-11-17).

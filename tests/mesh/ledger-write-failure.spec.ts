@@ -22,8 +22,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
    if(typeof args[0]==='function'&&args[1]===1000)scans.push(args[0])
    return (interval as any).apply(this,args)
   }as any)
-  const a=await bootNode({name:'queryA',session:'queryA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:false,settlementAuth:'enforce',silent:true,forwardDirect:true})
-  const b=await bootNode({name:'queryB',session:'queryB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false,settlementAuth:'enforce',silent:true})
+  const a=await bootNode({name:'queryA',session:'queryA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScope: false, settlementAuth:'enforce',silent:true,forwardDirect:true})
+  const b=await bootNode({name:'queryB',session:'queryB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScope: false, settlementAuth:'enforce',silent:true})
   const cli=generateKeyPairSync('ed25519').privateKey,handle='query-cli/a1b2c3d4e5f60718',task='enforce-query-commit',message='forward and preserve query result'
   const post=async(base:string,path:string,body:unknown)=>fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json())
   try{
@@ -54,8 +54,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
 
  it('reports an own-inbound commit failure after the peer accepted the formal receipt without escaping or clearing local debt',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'ownA',session:'ownA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:false,silent:true})
-  const b=await bootNode({name:'ownB',session:'ownB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false,silent:true})
+  const a=await bootNode({name:'ownA',session:'ownA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScope: false, silent:true})
+  const b=await bootNode({name:'ownB',session:'ownB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScope: false, silent:true})
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})
    const sent=await a.ctx.tools.get('a2a_route')!.execute({team:'beta/01234567',message:'own inbound commit test',async:true},runContext(a.agents.agent)) as any
@@ -71,8 +71,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
 
  it('sender refuses a receipt with 503 when its own ledger cannot commit, stays owed and accepts a later receipt after repair',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'senderDiskA',session:'senderDiskA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:false,silent:true})
-  const b=await bootNode({name:'senderDiskB',session:'senderDiskB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false,silent:true})
+  const a=await bootNode({name:'senderDiskA',session:'senderDiskA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScope: false, silent:true})
+  const b=await bootNode({name:'senderDiskB',session:'senderDiskB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScope: false, silent:true})
   const escaped:unknown[]=[],onError=(error:unknown)=>escaped.push(error);process.on('uncaughtExceptionMonitor',onError)
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})
@@ -93,8 +93,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
 
  it('a forwarded synchronous final handles the after-steer microtask write error and can retry without a second delivery',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'microA',session:'microA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:false})
-  const b=await bootNode({name:'microB',session:'microB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false,silent:true,flushTimeoutMs:60000})
+  const a=await bootNode({name:'microA',session:'microA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScope: false})
+  const b=await bootNode({name:'microB',session:'microB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScope: false, silent:true,flushTimeoutMs:60000})
   const escaped:unknown[]=[],onError=(error:unknown)=>escaped.push(error);process.on('uncaughtExceptionMonitor',onError)
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})
@@ -113,8 +113,8 @@ describe('ledger errors stay inside the real host event boundary',()=>{
 
  it('a failed final commit does not escape idle, send a receipt or discard the next waiter; a later idle retries',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'diskA',session:'diskA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:false})
-  const b=await bootNode({name:'diskB',session:'diskB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false,silent:true,flushTimeoutMs:60000})
+  const a=await bootNode({name:'diskA',session:'diskA',team:'alpha',sessionNodes:true,port:pa,peers:[bu],teamScope: false})
+  const b=await bootNode({name:'diskB',session:'diskB',team:'beta',sessionNodes:true,port:pb,peers:[au],teamScope: false, silent:true,flushTimeoutMs:60000})
   const escaped:unknown[]=[],onError=(error:unknown)=>escaped.push(error);process.on('uncaughtExceptionMonitor',onError)
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})
@@ -137,7 +137,7 @@ describe('ledger errors stay inside the real host event boundary',()=>{
   }finally{process.off('uncaughtExceptionMonitor',onError);denied.remaining=0;await a.dispose();await b.dispose()}
  })
  it.runIf(process.platform!=='win32'&&process.getuid?.()!==0)('actual directory permissions deny an after-delivery answer commit without uncaughtException',async()=>{
-  const n=await bootNode({name:'permission',session:'permission',team:'dsh',sessionNodes:true,silent:true,teamScopeRouting:false,flushTimeoutMs:60000})
+  const n=await bootNode({name:'permission',session:'permission',team:'dsh',sessionNodes:true,silent:true,teamScope: false, flushTimeoutMs:60000})
   const dir=join(n.home,'a2a'),mode=statSync(dir).mode&0o777
   try{
    await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',body:JSON.stringify({id:String(n.agents.agent!.id)})})

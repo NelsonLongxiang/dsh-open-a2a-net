@@ -63,7 +63,7 @@ describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () =>
   }, 90_000)
 
   it('local: a receipt routed in-process into a CLI mailbox carries the verdict; one for a task not owed here is none', async () => {
-    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-local', team: 'dsh', sessionNodes: true, teamScope: false, port: await reservePort(), reply: () => '' })
     try {
       await deposit(a, CALLER, false)
       const route = a.ctx.tools.get('a2a_route')!
@@ -86,7 +86,7 @@ describe('#881 v2 B2: the ledger verdict on each receipt row (real host)', () =>
 describe('#884 review: interim receipts are judged too, and a late answer to an ended task is never settled (real host)', () => {
   const TARGET = 'dsh/01234567'
   async function forgery(settlementAuth: 'observe' | 'enforce') {
-    const a = await bootNode({ name: 'A', session: `mesh-verdict-forge-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScopeRouting: true, settlementAuth, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ name: 'A', session: `mesh-verdict-forge-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, port: await reservePort(), reply: () => '' })
     expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
     const ops = ident('ops-cli', 'aaaaaaaaaaaaaaaa'), evil = ident('evil-cli', 'bbbbbbbbbbbbbbbb')
     for (const id of [ops, evil]) await deposit(a, id, false)
@@ -117,7 +117,7 @@ describe('#884 review: interim receipts are judged too, and a late answer to an 
   }, 90_000)
 
   it('local: a late final receipt for an abandoned task is refused (task-ended), never settled', async () => {
-    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScopeRouting: false, port: await reservePort(), reply: () => '' })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-verdict-late', team: 'dsh', sessionNodes: true, teamScope: false, port: await reservePort(), reply: () => '' })
     try {
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: 'session-0123456789abcdef' })).status).toBe(200)
       await deposit(a, CALLER, false)

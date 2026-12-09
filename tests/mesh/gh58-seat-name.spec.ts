@@ -60,8 +60,8 @@ describe('#58 human-owned seat labels', () => {
   })
 
   it('seat-name-only owner writes preserve existing scope, announce and unrelated patch settings', async () => {
-    const n = await setup({ teamScopeInfo: false })
-    await post(n, '/__dsh_a2a/owner-settings', { teamScopeInfo: false, announce: false })
+    const n = await setup({ teamScope: false })
+    await post(n, '/__dsh_a2a/owner-settings', { teamScope: false, announce: false })
     const before = await fetch(n.baseUrl + '/__dsh_a2a/owner-settings').then(r => r.json()) as any
     await post(n, '/__dsh_a2a/owner-settings', { seatNames: { [ID]: '开发席' } })
     const after = await fetch(n.baseUrl + '/__dsh_a2a/owner-settings').then(r => r.json()) as any

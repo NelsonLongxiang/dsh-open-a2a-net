@@ -24,8 +24,8 @@ const nativeFetch = globalThis.fetch.bind(globalThis)
 it('a receipt refused on the reconcile query is blocked, neither reposted nor queried again, and does not hold up the next due receipt', async () => {
   const pa = await reservePort(), pb = await reservePort()
   const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'reconcileA', session: 'reconcileA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'reconcileB', session: 'reconcileB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'reconcileA', session: 'reconcileA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'reconcileB', session: 'reconcileB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
   const posts = new Map<string, number>()
   let queries = 0, refusedAnswers = 0, transport1 = ''
   const resetOnce = new Set<string>(), preconnectOnce = new Set<string>()

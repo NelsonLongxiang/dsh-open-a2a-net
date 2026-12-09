@@ -19,7 +19,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { bootNode, reservePort, runContext, steerText, type MeshNode } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 
 class FakeAgentsService extends Service {
   map = new Map<string, Agent>()
@@ -182,7 +182,7 @@ describe('from-line authenticated identity headers', () => {
 
   // Scope-off: Unsigned display-header provenance is isolated from operator team admission.
   it('COLD CACHE / UNKNOWN: no resolution keeps the from line bare — never a stall, never a false name', async () => {
-    const target = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'coldt', session: 'mesh-coldt', team: 'cold-zone', sessionNodes: true, teamScopeRouting: false })
+    const target = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'coldt', session: 'mesh-coldt', team: 'cold-zone', sessionNodes: true, teamScope: false })
     try {
       // An envelope-less legacy delivery with a foreign caller label: no
       // local match, no warm card for its zone → the from line stays bare.

@@ -31,7 +31,7 @@ async function cli(home: string, args: string[]) {
 async function setup(directLink = true, extraHome = false, replayAtHome = false, latePublish = false, waitMs?: number, settlementAuth: 'observe' | 'enforce' = 'enforce', historicalGamma = false) {
   const pa = await reservePort(), pb = await reservePort()
   const pc = extraHome ? await reservePort() : undefined
-  const scoped = { sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
+  const scoped = { sessionNodes: true, teamScope: true, settlementAuth, forwardDirect: true, cardCacheTtlMs: 0, ...(waitMs !== undefined ? { flushTimeoutMs: waitMs } : {}) }
   const a = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: pa, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome && pc !== undefined ? ['http://127.0.0.1:' + pc] : [])], ...scoped })
   const c = pc === undefined ? undefined : await bootNode({ name: 'C', session: 'receipt-namesake', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pb, ...(replayAtHome ? [a.baseUrl] : [])], ...scoped })
   const b = await bootNode({ ...(historicalGamma?{home:seedCanvasHistory(tmpHome(),[{name:'ops',members:['gamma/cccccccc']}])}:{}), name: 'B', session: 'receipt-target', team: 'beta', agentId: targetId, port: pb, peers: [...(c === undefined ? [] : [c.baseUrl]), a.baseUrl], ...scoped })
@@ -223,7 +223,7 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
       const snapshot = JSON.parse(readFileSync(path, 'utf8'))
       for (const row of snapshot.deposits) if (row.handle === handle) { row.expiresAt = Date.now() - 1000; row.expiredAt = Date.now() - 1000 }
       writeFileSync(path, JSON.stringify(snapshot))
-      cold = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: a.port, home: a.home, peers: [b.baseUrl, c!.baseUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth: 'enforce', forwardDirect: true })
+      cold = await bootNode({ name: 'A', session: 'receipt-home', team: 'alpha', port: a.port, home: a.home, peers: [b.baseUrl, c!.baseUrl], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
       const canvas = JSON.parse(readFileSync(join(a.home, 'a2a', 'canvas.json'), 'utf8'))
       expect(canvas.cliHome?.[handle]).toBeUndefined()
       expect(canvas.cliHomeCleared).toContain(handle)
@@ -268,8 +268,8 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
     const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
-    const c = await bootNode({ name: 'C', session: 'offline-replay', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScopeRouting: true })
-    const a = await bootNode({ name: 'A', session: 'offline-home', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScopeRouting: true })
+    const c = await bootNode({ name: 'C', session: 'offline-replay', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true })
+    const a = await bootNode({ name: 'A', session: 'offline-home', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScope: true })
     try {
       expect((await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).ok).toBe(true)
       expect((await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: handle })).ok).toBe(true)
@@ -287,10 +287,10 @@ describe('#234 CLI forwarded receipt roundtrip with enforce and scope on both ho
     const card = JSON.stringify(signCard({ name: 'receipt-cli', session: 'cli-receipt', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172800000 }, privateKey))
     mkdirSync(join(home, 'a2a'), { recursive: true })
     writeFileSync(join(home, 'a2a', 'cli-deposits.json'), JSON.stringify({ deposits: [{ handle, name: 'receipt-cli', cardJson: card, depositedAt: Date.now() - 18000000, expiresAt: Date.now() - 1000, expiredAt: Date.now() - 1000 }], mailbox: {} }))
-    const c = await bootNode({ name: 'C', session: 'offline-pin-home', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScopeRouting: true, settlementAuth: 'enforce', forwardDirect: true })
+    const c = await bootNode({ name: 'C', session: 'offline-pin-home', team: 'gamma', port: pc, peers: ['http://127.0.0.1:' + pa], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
     const localId = 'session-0123456789abcdef'
     writeFileSync(join(home, 'a2a', 'canvas.json'), JSON.stringify({ teams: [{ name: 'ops', members: [handle, localId] }], cliHome: { [handle]: c.baseUrl } }))
-    const a = await bootNode({ name: 'A', session: 'offline-pinned-target', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScopeRouting: true, settlementAuth: 'enforce', forwardDirect: true })
+    const a = await bootNode({ name: 'A', session: 'offline-pinned-target', team: 'alpha', port: pa, home, peers: [c.baseUrl], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true })
     try {
       await post(c, '/__dsh_a2a/cli-deposit', { action: 'publish', card })
       await post(a, '/__dsh_a2a/join', { id: localId })

@@ -77,7 +77,7 @@ describe('V1 inverted (N1): headers are not authentication — non-loopback need
 
 describe('V2 inverted (S1): apiKey guards the delivery face too', () => {
   it('with apiKey set, /a2a/direct demands X-API-Key; the key unlocks delivery', async () => {
-    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', apiKey: 'secret-123', teamScopeRouting: false, sessionNodes: true })
+    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', apiKey: 'secret-123', teamScope: false, sessionNodes: true })
     try {
       const refused = await raw('127.0.0.1', node.port, '/a2a/direct', { team: 'cargo', message: 'no key', caller_session: 'cargo' })
       expect(refused.status).toBe(401)
@@ -94,7 +94,7 @@ describe('V2 inverted (S1): apiKey guards the delivery face too', () => {
 
 describe('V3 inverted (N3): admission reads this host\'s records, never the caller\'s spelling', () => {
   it('free-form and unlinked foreign-zone callers are refused; nothing is steered', async () => {
-    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', teamScopeRouting: true, sessionNodes: true })
+    const node = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', teamScope: true, sessionNodes: true })
     try {
       const freeForm = await raw('127.0.0.1', node.port, '/a2a/direct', { team: 'cargo', message: 'free-form', caller_session: 'anyone-at-all' })
       expect(freeForm.status).toBe(200)
