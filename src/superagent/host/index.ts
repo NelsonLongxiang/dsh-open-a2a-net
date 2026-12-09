@@ -61,6 +61,7 @@ import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKB
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
+import { runAssistantUser, scopeActive } from './assistant-user.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -810,6 +811,19 @@ export class SuperagentHost {
       ...(selfChecks !== undefined ? { selfChecks } : {}),
       ...part(() => this.d.seatNotes?.(session)),
     }
+  }
+
+  /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
+  assistantUserOffered(session: string): boolean { return this.isObserver(session) && scopeActive(this.settingsValue.assistantScope) }
+
+  /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
+  assistantUser(actor: string, args: unknown): Record<string, unknown> {
+    return runAssistantUser({
+      observerTeam: id => this.isObserver(id) ? (this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team') : undefined,
+      scope: () => this.settingsValue.assistantScope,
+      audit: row => this.d.assistantUserAudit?.(row) === true,
+      context: (who, query) => this.observerContext(who, query),
+    }, actor, args)
   }
 
   /** A session's tool list: its role, an observer or personal assistant taking its own preset role. */

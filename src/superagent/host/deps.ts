@@ -134,6 +134,8 @@ export interface SuperagentHostDeps {
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
+  /** #931 R2b: writes the owner-delegate audit row of an `a2a_user` call; false or absent refuses the call. */
+  readonly assistantUserAudit?: (row: import('./assistant-user.ts').AssistantUserAudit) => boolean
   /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
   readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   /** #931 R1e: the reason kind of a loaded session's newest finished turn. */

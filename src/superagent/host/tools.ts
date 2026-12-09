@@ -775,6 +775,22 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
   }))
 
+  ctx.tools.register(defineTool({
+    name: 'a2a_user',
+    description: 'Observer only, and only while the owner has turned the assistant scope on: use the owner\'s commands the scope allows, for your own team. command help lists each one and whether it is open; give args as an object. Every call is audited first.',
+    parameters: {
+      command: { type: 'string', required: true, description: 'help, or a command the scope allows (for example context).' },
+      args: { type: 'object', additionalProperties: true, description: 'The command\'s arguments, for example { session_id } for context.' },
+    },
+    output: { ...anyProps, render: (_args, value) => said('a2a_user', value) },
+    presentCall: args => ({ card: 'generic', title: `a2a_user ${String(args.command)}`, kind: 'other', rawInput: null }),
+    execute: async (args: { command?: string; args?: unknown }, exec): Promise<Record<string, JsonValue>> => {
+      const h = host(exec), me = callerOf(exec)
+      if (h === undefined || me === undefined || !h.assistantUserOffered(me)) return { ok: false, code: 'not-granted' }
+      return json(h.assistantUser(me, args)) as Record<string, JsonValue>
+    },
+  }))
+
   // Design outbound-requests O3: an approver the owner named decides outbound cards it did not raise, with a reason.
   ctx.tools.register(defineTool({
     name: 'a2a_decision_decide',

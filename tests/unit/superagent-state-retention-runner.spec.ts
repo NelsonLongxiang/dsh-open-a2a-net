@@ -155,6 +155,9 @@ describe('#1308 the team state stops growing', () => {
     const once = readFileSync(file, 'utf8')
     expect(once.endsWith('\n')).toBe(true)
     expect(once).not.toMatch(/\n\n/)
+    // A freshly created archive must not open with a newline: treating "file absent" as "truncated tail" would
+    // prepend one, which a reader that skips blank lines hides.
+    expect(once.startsWith('\n')).toBe(false)
     // A later run appending to that same (already newline-terminated) file adds no blank line in between.
     const b = ended('t-b', new Date(Date.parse('2026-12-04T23:00:00.000Z')).toISOString(), 'b')
     writeFileSync(join(root, 'state.json'), JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [b], decisions: [], outbox: [] }))

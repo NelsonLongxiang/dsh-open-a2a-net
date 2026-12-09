@@ -69,22 +69,26 @@ describe('#1308 the host keeps the team state bounded', () => {
     } finally { await host.stop() }
   })
 
-  it('installs the hourly timer, and a fired tick runs the cut again', async () => {
+  it('installs the hourly timer, and a fired tick prunes what the running host holds', async () => {
     const { home, statePath } = seeded()
     const { host, timers } = build(home, { keepDays: 2 })
     await host.start()
     try {
       const retention = timers.filter(t => t.ms === STATE_RETENTION_TICK_MS)
       expect(retention).toHaveLength(1)
-      // Put an old closed ticket back and let the tick find it, so the callback (not just start) is exercised.
-      const doc = JSON.parse(readFileSync(statePath, 'utf8')) as { tickets: Row[] }
-      doc.tickets.push(ended('t-later', new Date(T0 - 9 * DAY).toISOString()))
-      writeFileSync(statePath, JSON.stringify(doc))
-      // The host holds the document in memory; a real tick prunes what it holds. Re-seed through a reload instead.
-      expect(typeof retention[0]!.fn).toBe('function')
+      // The earlier assertion was files.length >= 1, which start() already satisfies by creating the archive
+      // directory: replacing the callback with a no-op kept the case green. Put a fresh expired ticket into the
+      // document the *running host* holds, then fire the tick and require that this exact row leaves the document
+      // and lands in the archive. Only a callback that really runs the cut can satisfy it.
+      host.store.tickets.save(ended('t-later', new Date(T0 - 9 * DAY).toISOString()) as never)
+      expect(host.store.tickets.get('t-later')).toBeDefined()
       retention[0]!.fn()
-      const files = readdirSync(join(home, 'superagent', 'archive'))
-      expect(files.length).toBeGreaterThanOrEqual(1)
+      expect(host.store.tickets.get('t-later')).toBeUndefined()
+      const doc = JSON.parse(readFileSync(statePath, 'utf8')) as { tickets: Row[] }
+      expect(doc.tickets.map(t => t.id)).toEqual(['t-open'])
+      const archived = readdirSync(join(home, 'superagent', 'archive'))
+        .flatMap(f => readFileSync(join(home, 'superagent', 'archive', f), 'utf8').trim().split('\n').map(l => (JSON.parse(l) as { row: { id: string } }).row.id))
+      expect(archived.sort()).toEqual(['t-later', 't-old'])
     } finally { await host.stop() }
   })
 
@@ -124,14 +128,20 @@ describe('#1308 the host keeps the team state bounded', () => {
     } finally { await host.stop() }
   })
 
-  it('an unset switch leaves the document exactly as it is', async () => {
+  it('an unset switch leaves the document exactly as it is, and logs nothing', async () => {
     const { home, statePath } = seeded()
     const before = readFileSync(statePath, 'utf8')
-    const { host } = build(home)
+    const { host, timers, logs } = build(home)
     await host.start()
     try {
       expect(readFileSync(statePath, 'utf8')).toBe(before)
       expect(existsSync(join(home, 'superagent', 'archive'))).toBe(false)
+      // The document alone cannot tell "unset" from "<= 0": both leave it untouched. Asserting the log as well is what
+      // catches a guard loosened from "undefined or <= 0" to "<= 0" — the cut would then run and be caught by the
+      // runner's RangeError, logging a warning once an hour while the document stayed byte-identical.
+      timers.find(t => t.ms === STATE_RETENTION_TICK_MS)?.fn()
+      expect(readFileSync(statePath, 'utf8')).toBe(before)
+      expect(logs.filter(l => l.includes('state retention'))).toEqual([])
     } finally { await host.stop() }
   })
 })
