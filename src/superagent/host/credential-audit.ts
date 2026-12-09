@@ -316,7 +316,8 @@ function maskStatements(text: string, depth = 0): string {
     if (past > i) { i = past - 1; continue }
     const regex = afterRegex(text, i, last)
     if (regex > i) {
-      if (names.has(i + 1)) begin()
+      // A header named anywhere in the literal (`/^authorization/`) begins the statement, as it would in a string.
+      for (let k = i + 1; k < regex - 1; k++) if (names.has(k)) { begin(); break }
       last = '"'
       i = regex - 1
       continue
