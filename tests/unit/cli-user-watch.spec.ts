@@ -301,6 +301,34 @@ describe('#924 user watch command', () => {
     expect(sleeps).toEqual([60_000, 1000, 2000, 60_000, 1000, 60_000])
   })
 
+  it('#924: reconnect deduplicates the same assignment and emits IDLE for a replacement on the same ticket', async () => {
+    const { userWatch, watchOptions } = await import('../../cli/user-watch.mjs')
+    const first = state(true, true)
+    const replacement = state(true, true)
+    replacement.executor.bindings[0]!.assignmentId = 'replacement'
+    replacement.tickets[0]!.assignments[0]!.id = 'replacement'
+    const polls = [first, null, first, null, replacement, replacement]
+    const controller = new AbortController()
+    const emitted: string[] = []
+    await userWatch(async () => {
+      if (polls.length === 0) {
+        controller.abort()
+        return replacement
+      }
+      const snapshot = polls.shift()
+      if (snapshot === null) throw Error('transient read failure')
+      return snapshot
+    }, watchOptions('t'), true, line => emitted.push(line), {
+      signal: controller.signal,
+      sleep: async () => {},
+    })
+    const event = {
+      type: 'IDLE', member: 'a', ticket: 't', title: 'Focus task', reason: 'session-orphan-stop', minutes: 5,
+      report: { state: 'progress', summary: 'Only synthetic evidence' },
+    }
+    expect(emitted.map(line => JSON.parse(line))).toEqual([event, event])
+  })
+
   it('#924 S2-b unit: caps exponential backoff at 30s, exits cleanly on abort during retry sleep, and sanitizes multiline failure reasons', async () => {
     const { userWatch, watchOptions } = await import('../../cli/user-watch.mjs')
 
