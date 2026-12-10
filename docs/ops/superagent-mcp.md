@@ -128,7 +128,7 @@ curl -s -X PUT -H "X-Admin-Token: <admin-token>" -H 'Content-Type: application/j
 
 ### 1.7 整台宿主切到市场：团队预设的 `ygl` 改走 Streamable HTTP（可选）
 
-1.6 是**按团队**加一个试接入口。另一种做法是把**这台宿主上团队预设自带的 `ygl` 服务器整体**改成连市场：会话不再在本机启动 `ygl-trees mcp`，而是连市场的 `/mcp`，由市场在自己那侧启动 ygl-trees（1.2 配置的上游）。工具名不变，仍是 `mcp__ygl__*`，宿主按角色收窄的规则照常生效。
+1.6 是**按团队**加一个试接入口。另一种做法是把**这台宿主上团队预设自带的 `ygl` 服务器整体**改成连市场：会话不再在本机启动 `ygl-trees mcp`，而是连市场的 `/mcp`，由市场在自己那侧启动 ygl-trees（1.2 配置的上游）。预设把选定上游的工具名映射到 `mcp__ygl__*`。例如市场列出 `ygllc__read` 时，会话注册 `mcp__ygl__read`，调用时仍向市场发送 `ygllc__read`。宿主继续按原工具名应用角色权限。
 
 两种模式由启动 DSH 服务的**环境变量**决定，改完重启 DSH 服务生效：
 
@@ -137,13 +137,15 @@ curl -s -X PUT -H "X-Admin-Token: <admin-token>" -H 'Content-Type: application/j
 | **本地（默认）** | 不设 `SUPERAGENT_YGL_MCP_URL`，或留空 | 宿主自己能跑 `ygl-trees`、要读写本机的团队工作区。行为与之前完全一致：每个会话在本机启动 `ygl-trees mcp`（stdio）。 |
 | **经市场** | `SUPERAGENT_YGL_MCP_URL=<market-url>/mcp` | 想让市场的身份、授权和审计管到 ygl 的调用；或宿主上装不了 ygl-trees。ygl 的工作区在市场那侧（1.2 的 `ygl_home`）。 |
 
-经市场时可选再设一项：
+经市场时可选配置上游前缀和访问令牌。
+
+- `SUPERAGENT_YGL_MCP_PREFIX` 默认为 `ygllc`（见 1.2）。如果市场给 ygl-trees 上游用了其他 `prefix`，这里填相同的值。预设只映射该前缀下的 `trees`、`read`、`write`、`verify` 和 `doctor`。
 
 - `SUPERAGENT_YGL_MCP_TOKEN=<令牌>`：有则随每个请求发 `Authorization: Bearer <令牌>`；不设则不带 Authorization。令牌放在启动 DSH 服务的环境里（服务文件或宿主的环境配置），**不要写进任何会提交的文件**。团队成员优先用席位令牌（见 1.2 的 2026-11-13 做法：在团队设置的 `mcp` 里加市场，宿主按席位签名换短期令牌）；这里的长期令牌只给没有席位的会话、或还没切到席位令牌的宿主。
 
 几点要知道：
 
-- 地址只接受完整的 `http://` 或 `https://` 地址，不能带空格、用户名密码、查询串或片段。写错了**宿主启动时直接报错**（错误里点名 `SUPERAGENT_YGL_MCP_URL`），不会悄悄退回本地模式，也不会带着错地址去连。
+- 地址只接受完整的 `http://` 或 `https://` 地址，不能带空格、用户名密码、查询串或片段。写错了**宿主启动时直接报错**。启动错误只列出 `SUPERAGENT_YGL_MCP_URL` 和校验原因。
 - 两边的工具面可以不一样：市场默认只暴露 `read`（管理员可加 `trees`），本机直连是完整的 read/write/verify/doctor。经市场时成员要写，须管理员在市场那侧放开对应工具并授权。
 - 同一时刻只有一种模式在用：设了地址，预设里的两行本地启动（`mcp-ygl` / `mcp-ygl-win`）就不再加载。
 - **回退**：把 `SUPERAGENT_YGL_MCP_URL` 去掉或留空，重启 DSH 服务，即回到本地模式；本机的工作区原样还在。

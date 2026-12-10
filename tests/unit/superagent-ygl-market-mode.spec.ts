@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { YGL_MCP_TOKEN_ENV, YGL_MCP_URL_ENV, marketYglProblem } from '../../src/superagent/host/ygl-home.ts'
+import { YGL_MCP_PREFIX_ENV, YGL_MCP_TOKEN_ENV, YGL_MCP_URL_ENV, marketYglProblem } from '../../src/superagent/host/ygl-home.ts'
 
 const requireLoader = createRequire(import.meta.resolve('@deepseek-ai/cordis-plugin-loader'))
 const { load } = requireLoader('js-yaml')
@@ -95,6 +95,8 @@ describe('the ygl MCP rows of every team preset under the two modes', () => {
       expect(market.serverName).toBe('ygl')
       expect(market.transport).toBe('streamable-http')
       expect(value(market.url, ctxWith({ [YGL_MCP_URL_ENV]: url }))).toBe(url)
+      expect(value(market.upstreamPrefix, ctxWith({}))).toBe('ygllc')
+      expect(value(market.upstreamPrefix, ctxWith({ [YGL_MCP_PREFIX_ENV]: ' other ' }))).toBe('other')
       // The same row in all four presets.
       for (const preset of presets) expect(plugin(preset, 'mcp-ygl-market')!.config).toEqual(market)
     })
@@ -136,5 +138,26 @@ describe('the host checks the market route at start, fail-closed', () => {
     expect(ensureMarketYglRoute(env)).toBe('https://market.example/mcp')
     expect(env[YGL_MCP_URL_ENV]).toBe('https://market.example/mcp')
     expect(() => ensureMarketYglRoute({ HOME: '/home/o', [YGL_MCP_URL_ENV]: 'market.example/mcp' })).toThrow(/SUPERAGENT_YGL_MCP_URL/)
+  })
+
+  it('names the variable and validation reason without exposing rejected input in startup diagnostics', async () => {
+    const { ensureMarketYglRoute } = await import('../../src/superagent/host/ygl-home.ts')
+    const marker = 'SYNTHETIC_YGL_DIAGNOSTIC_MARKER'
+    for (const bad of [
+      'invalid ' + marker,
+      'https://user:' + marker + '@market.example/mcp',
+      'https://market.example/mcp?token=' + marker,
+      'https://market.example/mcp#' + marker,
+    ]) {
+      const error = (() => {
+        try { ensureMarketYglRoute({ [YGL_MCP_URL_ENV]: bad }) } catch (caught) { return caught }
+      })()
+      expect(error).toBeInstanceOf(Error)
+      expect(String(error)).toMatch(/SUPERAGENT_YGL_MCP_URL must be/)
+      expect(String((error as Error).stack)).not.toContain(marker)
+    }
+    expect(warn).not.toHaveBeenCalled()
+    expect(() => ensureMarketYglRoute({ [YGL_MCP_URL_ENV]: 'https://market.example/mcp', [YGL_MCP_PREFIX_ENV]: marker })).toThrow(/^SUPERAGENT_YGL_MCP_PREFIX must be a lowercase letter followed by up to 15 lowercase letters or digits$/)
+    expect(ensureMarketYglRoute({ [YGL_MCP_PREFIX_ENV]: marker })).toBeUndefined()
   })
 })

@@ -38,6 +38,9 @@ export const YGL_BIN_ENV = 'SUPERAGENT_YGL_BIN'
 export const YGL_MCP_URL_ENV = 'SUPERAGENT_YGL_MCP_URL'
 /** Optional bearer for the market route; absent sends no Authorization header. */
 export const YGL_MCP_TOKEN_ENV = 'SUPERAGENT_YGL_MCP_TOKEN'
+/** Name of the selected ygl-trees upstream in the market. */
+export const YGL_MCP_PREFIX_ENV = 'SUPERAGENT_YGL_MCP_PREFIX'
+export const MARKET_YGL_PREFIX = /^[a-z][a-z0-9]{0,15}$/
 
 /**
  * What is wrong with a configured market endpoint, or undefined when it is none (local mode) or a usable absolute http(s) URL
@@ -46,10 +49,10 @@ export const YGL_MCP_TOKEN_ENV = 'SUPERAGENT_YGL_MCP_TOKEN'
 export function marketYglProblem(url: string | undefined): string | undefined {
   if (url === undefined || url.trim() === '') return undefined
   let parsed: URL
-  try { parsed = new URL(url.trim()) } catch { return `${YGL_MCP_URL_ENV} must be an absolute http(s) URL; got ${JSON.stringify(url.trim())}` }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return `${YGL_MCP_URL_ENV} must be http or https; got ${parsed.protocol}`
+  try { parsed = new URL(url.trim()) } catch { return `${YGL_MCP_URL_ENV} must be an absolute http(s) URL` }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return `${YGL_MCP_URL_ENV} must be http or https`
   if (url.trim() !== parsed.href || /\s/.test(url.trim()) || parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
-    return `${YGL_MCP_URL_ENV} must be a plain http(s) URL without spaces, credentials, query or fragment; got ${JSON.stringify(url.trim())}`
+    return `${YGL_MCP_URL_ENV} must be a plain http(s) URL without spaces, credentials, query or fragment`
   }
   return undefined
 }
@@ -64,6 +67,10 @@ export function ensureMarketYglRoute(env: NodeJS.ProcessEnv = process.env): stri
   if (problem !== undefined) throw new Error(problem)
   const url = env[YGL_MCP_URL_ENV]?.trim()
   if (url === undefined || url === '') return undefined
+  const prefix = env[YGL_MCP_PREFIX_ENV]?.trim()
+  if (prefix && !MARKET_YGL_PREFIX.test(prefix)) throw new Error(
+    `${YGL_MCP_PREFIX_ENV} must be a lowercase letter followed by up to 15 lowercase letters or digits`,
+  )
   env[YGL_MCP_URL_ENV] = url
   return url
 }
