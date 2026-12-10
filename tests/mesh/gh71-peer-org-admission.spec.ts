@@ -83,7 +83,7 @@ async function mount(canvas: Array<{ name: string; members: string[] }>, joined:
     flushTimeoutMs: 300_000,
     announce: false,
     agentName: 'i43 node',
-    teamScopeRouting: true,
+    teamScope: true,
     peers: [],
     delegates: [],
     sessionNodes: true,
@@ -208,7 +208,7 @@ describe('gh#71 probe full-face persist (fix ①)', () => {
   it('a probe sweep persists the peer full card (canvasOrg readable from state) without any prior directory sweep', { timeout: 30_000 }, async () => {
     const portP = await reservePort()
     const portQ = await reservePort()
-    const p = await bootNode({ name: 'P', session: 'mesh-gh71-p', team: 'dsh', sessionNodes: true, port: portP, peers: [`http://127.0.0.1:${String(portQ)}`], teamScopeInfo: false, cardCacheTtlMs: 10_000 })
+    const p = await bootNode({ name: 'P', session: 'mesh-gh71-p', team: 'dsh', sessionNodes: true, port: portP, peers: [`http://127.0.0.1:${String(portQ)}`], teamScope: false, cardCacheTtlMs: 10_000 })
     const q = await bootNode({ name: 'Q', session: 'mesh-gh71-q', team: 'dsh', sessionNodes: true, port: portQ, peers: [`http://127.0.0.1:${String(portP)}`] })
     try {
       swapAgent(p, 'session-eeee5555zzzz0000', 'P-探针席')

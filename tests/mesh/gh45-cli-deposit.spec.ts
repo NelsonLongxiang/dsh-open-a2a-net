@@ -11,7 +11,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync } from 'node:crypto'
 import { bootNode, reservePort } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')

@@ -78,7 +78,7 @@ describe('#817 review findings', () => {
 
   it('R1: an unset teamScope reads as on (as the host reads it), so an undo never writes teamScope: false', () => {
     expect(networkDeps(home(), cfg()).networkRead().teamScope).toBe(true)
-    expect(networkDeps(home(), cfg({ teamScopeRouting: false })).networkRead().teamScope).toBe(false)
+    expect(networkDeps(home(), cfg({ teamScope: false })).networkRead().teamScope).toBe(false)
     expect(networkDeps(home(), cfg({ teamScope: false })).networkRead().teamScope).toBe(false)
   })
 

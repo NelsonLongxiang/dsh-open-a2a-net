@@ -88,8 +88,7 @@ describe('#57 real host locate wiring for unlinked referral claims', () => {
       sessionNodes: true,
       forwardDirect: true,
       referralLearning: true,
-      teamScopeRouting: false,
-      teamScopeInfo: false,
+      teamScope: false,
       cardCacheTtlMs: 30_000,
     })
 

@@ -45,7 +45,7 @@ async function runCli(cliHome: string, args: string[]) {
 async function setupHosts() {
   const portA = await reservePort()
   const portB = await reservePort()
-  const common = { sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth: 'enforce' as const, cardCacheTtlMs: 0 }
+  const common = { sessionNodes: true, teamScope: true, settlementAuth: 'enforce' as const, cardCacheTtlMs: 0 }
   const a = await bootNode({ name: 'A', session: 'refuse57-home', team: 'alpha', port: portA, peers: [`http://127.0.0.1:${String(portB)}`], ...common })
   const b = await bootNode({ name: 'B', session: 'refuse57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: [a.baseUrl], silent: true, ...common })
   const cliHome = mkdtempSync(join(tmpdir(), 'gh57-refuse-'))

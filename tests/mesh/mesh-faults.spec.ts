@@ -12,7 +12,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import * as net from 'node:net'
 import { bootNode, craftCard, ghostNode, preseedNodeKey, postJson, reservePort, runContext, steerText, tmpHome, type MeshNode } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('the decentralized client opens no socket') })

@@ -22,7 +22,7 @@ import { apply, type Config } from '../../src/index.ts'
 import { envelopeFor } from '../wire/envelope.ts'
 import { bootNode, reservePort } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 
 async function getCard(port: number, headers: Record<string, string> = {}, query = ''): Promise<Record<string, unknown>> {
   return JSON.parse(await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json${query}`, { headers })).text()) as Record<string, unknown>

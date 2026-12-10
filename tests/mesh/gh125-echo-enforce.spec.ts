@@ -24,7 +24,7 @@ const delayed = (n: MeshNode, text = 'finished the work'): void => {
 describe('#125 content echo is judged as enforce under observe', () => {
   it('an off-chain relay quoting the task id leaves the row owed; the target member mentioning it settles it', async () => {
     const pA = await reservePort(); const pB = await reservePort()
-    const scoped = { sessionNodes: true, settlementAuth: 'observe', teamScopeRouting: true, teamScopeInfo: true }
+    const scoped = { sessionNodes: true, settlementAuth: 'observe', teamScope: true }
     const A = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: A_ID, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...scoped } as never)
     const B = await bootNode({ name: 'B', session: 'hostB', team: 'cargo', agentId: B_ID, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome(), ...scoped } as never)
     try {

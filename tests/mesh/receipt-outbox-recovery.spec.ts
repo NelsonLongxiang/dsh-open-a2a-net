@@ -9,8 +9,8 @@ const nativeFetch = globalThis.fetch.bind(globalThis)
 it('can recover the same authored receipt after an explicitly pre-connect-refused first send', async () => {
   const pa = await reservePort(), pb = await reservePort()
   const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'preconnectA', session: 'preconnectA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'preconnectB', session: 'preconnectB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'preconnectA', session: 'preconnectA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'preconnectB', session: 'preconnectB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
   let unavailable = true, directAttempts = 0, nativeReturnPosts = 0, queries = 0
   const clientResults: Array<{ unknown: boolean; code: unknown }> = []
   const route = A2aClient.prototype.routeDirect
@@ -54,8 +54,8 @@ it('can recover the same authored receipt after an explicitly pre-connect-refuse
 it('a connection reset after the request may have left stays query-only and never reposts', async () => {
   const pa = await reservePort(), pb = await reservePort()
   const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'preconnectA', session: 'preconnectA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'preconnectB', session: 'preconnectB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'preconnectA', session: 'preconnectA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'preconnectB', session: 'preconnectB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, asyncNudgeDelayMs: 86_400_000 })
   let unavailable = true, directAttempts = 0, nativeReturnPosts = 0, queries = 0
   const clientResults: Array<{ unknown: boolean; code: unknown }> = []
   const route = A2aClient.prototype.routeDirect
@@ -98,8 +98,8 @@ it('a connection reset after the request may have left stays query-only and neve
 it('keeps the original caller debt if the receipt cannot enter the caller session at all', async () => {
   const pa = await reservePort(), pb = await reservePort()
   const au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'sessionA', session: 'sessionA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'sessionB', session: 'sessionB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'sessionA', session: 'sessionA', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'sessionB', session: 'sessionB', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
   const state = (base: string) => nativeFetch(base + '/__dsh_a2a/state').then(r => r.json()) as Promise<any>
   const before = a.agents.agent!.followup
   try {

@@ -8,8 +8,8 @@ import { bootNode, reservePort, runContext } from './harness.ts'
 
 it('does not deliver JPFILE-PART content through the signed claimed-task cancellation path', async () => {
   const pa = await reservePort(), pb = await reservePort(), au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'part-cancel-A', session: 'part-cancel-A', team: 'alpha', port: pa, peers: [bu], silent: true, sessionNodes: true, teamScopeRouting: false, asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'part-cancel-B', session: 'part-cancel-B', team: 'beta', port: pb, peers: [au], silent: true, sessionNodes: true, teamScopeRouting: false, asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'part-cancel-A', session: 'part-cancel-A', team: 'alpha', port: pa, peers: [bu], silent: true, sessionNodes: true, teamScope: false, asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'part-cancel-B', session: 'part-cancel-B', team: 'beta', port: pb, peers: [au], silent: true, sessionNodes: true, teamScope: false, asyncNudgeDelayMs: 86_400_000 })
   const queued: any[] = [], stops: any[] = []
   b.agents.agent!.followup = message => { queued.push(message) }
   b.agents.agent!.steer = message => { stops.push(message) }

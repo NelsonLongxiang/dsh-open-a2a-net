@@ -15,9 +15,9 @@ const state=async(base:string)=>fetch(base+'/__dsh_a2a/state',{headers:{Connecti
 describe('#334 actual source confirmation',()=>{
  it('R1 cross-zone: a different beta host validly signing the pinned beta member is refused, its real key holder is admitted',async()=>{
   const pa=await reservePort(),pb=await reservePort(),px=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb,xu='http://127.0.0.1:'+px
-  const a=await bootNode({name:'r1-A',session:'r1-A',team:'alpha',agentId:id,sessionNodes:true,port:pa,peers:[bu,xu],teamScopeRouting:true})
-  const b=await bootNode({name:'r1-B',session:'r1-B',team:'beta',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:true})
-  const x=await bootNode({name:'r1-X',session:'r1-X',team:'beta',agentId:id,sessionNodes:true,port:px,peers:[au],teamScopeRouting:true})
+  const a=await bootNode({name:'r1-A',session:'r1-A',team:'alpha',agentId:id,sessionNodes:true,port:pa,peers:[bu,xu],teamScope: true})
+  const b=await bootNode({name:'r1-B',session:'r1-B',team:'beta',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: true})
+  const x=await bootNode({name:'r1-X',session:'r1-X',team:'beta',agentId:id,sessionNodes:true,port:px,peers:[au],teamScope: true})
   try{
    for(const n of [a,b,x])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})
    expect((await post(au,{action:'add-member',name:'ops',id})).ok).toBe(true)
@@ -33,9 +33,9 @@ describe('#334 actual source confirmation',()=>{
  })
  it('R1 target-side: a legitimate caller cannot borrow a different owner pinned at the local target handle',async()=>{
   const pa=await reservePort(),pb=await reservePort(),px=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb,xu='http://127.0.0.1:'+px,xid='session-bbbbbbbb11112222'
-  const a=await bootNode({name:'r1target-A',session:'r1target-A',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu,xu],teamScopeRouting:true})
-  const b=await bootNode({name:'r1target-B',session:'r1target-B',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:true})
-  const x=await bootNode({name:'r1target-X',session:'r1target-X',team:'dsh',agentId:xid,sessionNodes:true,port:px,peers:[au],teamScopeRouting:true})
+  const a=await bootNode({name:'r1target-A',session:'r1target-A',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu,xu],teamScope: true})
+  const b=await bootNode({name:'r1target-B',session:'r1target-B',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: true})
+  const x=await bootNode({name:'r1target-X',session:'r1target-X',team:'dsh',agentId:xid,sessionNodes:true,port:px,peers:[au],teamScope: true})
   try{
    for(const n of [a,b,x])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:n===x?xid:id})})
    expect((await post(au,{action:'add-member',name:'ops',id:bare,peer:bu})).ok).toBe(true)
@@ -51,8 +51,8 @@ describe('#334 actual source confirmation',()=>{
 
  it('same-id8 foreign signer cannot borrow local provenance, but its separately pinned member is admitted',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'authA334',session:'authA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu],teamScopeRouting:true})
-  const b=await bootNode({name:'authB334',session:'authB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:true})
+  const a=await bootNode({name:'authA334',session:'authA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu],teamScope: true})
+  const b=await bootNode({name:'authB334',session:'authB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: true})
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})
    const key=createPrivateKey(readFileSync(join(b.home,'a2a/node-key.pem'),'utf8'))
@@ -84,13 +84,13 @@ describe('#334 actual source confirmation',()=>{
  })
  it('a selected remote owner changing keys cannot inherit a stored slot or receive a payload',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'rotationA334',session:'rotationA334',team:'dsh',sessionNodes:true,port:pa,peers:[bu],cardCacheTtlMs:0,teamScopeRouting:false})
-  let b=await bootNode({name:'rotationB334',session:'rotationB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false})
+  const a=await bootNode({name:'rotationA334',session:'rotationA334',team:'dsh',sessionNodes:true,port:pa,peers:[bu],cardCacheTtlMs:0,teamScope: false})
+  let b=await bootNode({name:'rotationB334',session:'rotationB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: false})
   try{
    const joinNode=()=>new Promise<void>((resolve,reject)=>{const req=request(bu+'/__dsh_a2a/join',{method:'POST',agent:false,headers:{'Content-Type':'application/json'}},res=>{res.resume();res.on('end',resolve)});req.on('error',reject);req.end(JSON.stringify({id}))});await joinNode()
    expect((await post(au,{action:'add-member',name:'ops',id:bare,peer:bu})).ok).toBe(true)
    const file=join(a.home,'a2a/canvas.json'),before=readFileSync(file,'utf8'),ref=JSON.parse(before).teams[0].members[0]
-   await b.dispose();b=await bootNode({name:'rotationBnew334',session:'rotationBnew334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false});await joinNode()
+   await b.dispose();b=await bootNode({name:'rotationBnew334',session:'rotationBnew334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: false});await joinNode()
    const result=await fetch(au+'/__dsh_a2a/dispatch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({team:'dsh/canvas/ops',message:'must not rekey334'})}).then(r=>r.json());expect(result.ok).toBe(false);expect(b.steered).toHaveLength(0)
    const current=await state(au);expect((await post(au,{action:'confirm-member',name:'ops',id:ref,replacement:bare,peer:bu,revision:current.canvas.revision,expectedOwner:JSON.parse(before).memberOwners[ref]})).ok).toBe(false)
    expect(readFileSync(file,'utf8')).toBe(before)
@@ -99,9 +99,9 @@ describe('#334 actual source confirmation',()=>{
 
  it('selects only the requested one of two remote owners sharing a handle, and survives owner-key restart',async()=>{
   const pa=await reservePort(),pb=await reservePort(),pc=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb,cu='http://127.0.0.1:'+pc
-  const a=await bootNode({name:'threeA334',session:'threeA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu,cu],teamScopeRouting:false})
-  const b=await bootNode({name:'threeB334',session:'threeB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScopeRouting:false})
-  const c=await bootNode({name:'threeC334',session:'threeC334',team:'dsh',agentId:id,sessionNodes:true,port:pc,peers:[au],teamScopeRouting:false})
+  const a=await bootNode({name:'threeA334',session:'threeA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bu,cu],teamScope: false})
+  const b=await bootNode({name:'threeB334',session:'threeB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[au],teamScope: false})
+  const c=await bootNode({name:'threeC334',session:'threeC334',team:'dsh',agentId:id,sessionNodes:true,port:pc,peers:[au],teamScope: false})
   let restart:Awaited<ReturnType<typeof bootNode>>|undefined
   try{
    for(const n of [a,b,c])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})
@@ -110,7 +110,7 @@ describe('#334 actual source confirmation',()=>{
    const dispatch=async(base:string)=>fetch(base+'/__dsh_a2a/dispatch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({team:'dsh/canvas/ops',message:'only-C334'})}).then(r=>r.json())
    expect((await dispatch(au)).ok).toBe(true);expect(c.steered).toHaveLength(1);expect(b.steered).toHaveLength(0);expect(a.steered).toHaveLength(0)
    const original=readFileSync(join(a.home,'a2a/canvas.json'),'utf8')
-   await a.dispose();restart=await bootNode({name:'threeA334',session:'threeA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,home:a.home,peers:[bu,cu],teamScopeRouting:false})
+   await a.dispose();restart=await bootNode({name:'threeA334',session:'threeA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,home:a.home,peers:[bu,cu],teamScope: false})
    expect((await dispatch(au)).ok).toBe(true);expect(c.steered).toHaveLength(2);expect(b.steered).toHaveLength(0)
    expect(readFileSync(join(a.home,'a2a/canvas.json'),'utf8')).toBe(original)
   }finally{await restart?.dispose();await a.dispose();await b.dispose();await c.dispose()}
@@ -164,8 +164,8 @@ describe('#334 actual source confirmation',()=>{
  })
  it('stores a selected verified remote key and routes to that key not a same-id8 local session',async()=>{
   const pa=await reservePort(),pb=await reservePort(),aUrl='http://127.0.0.1:'+pa,bUrl='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'originA334',session:'originA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bUrl],teamScopeRouting:false})
-  const b=await bootNode({name:'originB334',session:'originB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[aUrl],teamScopeRouting:false})
+  const a=await bootNode({name:'originA334',session:'originA334',team:'dsh',agentId:id,sessionNodes:true,port:pa,peers:[bUrl],teamScope: false})
+  const b=await bootNode({name:'originB334',session:'originB334',team:'dsh',agentId:id,sessionNodes:true,port:pb,peers:[aUrl],teamScope: false})
   try{
    for(const n of [a,b])await fetch(n.baseUrl+'/__dsh_a2a/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})
    const add=await post(aUrl,{action:'add-member',name:'ops',id:bare,peer:bUrl});expect(add.ok,JSON.stringify(add)).toBe(true)

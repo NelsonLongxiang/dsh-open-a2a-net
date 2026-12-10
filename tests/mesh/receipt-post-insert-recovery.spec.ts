@@ -15,8 +15,8 @@ afterEach(() => { fault.fail = false; fault.file = ''; fault.task = ''; fault.hi
 const nativeFetch = globalThis.fetch.bind(globalThis)
 it('finishes the same original receipt after insertion succeeded but settlement persistence failed, without a second insertion', async () => {
   const pa = await reservePort(), pb = await reservePort(), au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const a = await bootNode({ name: 'post-insert-A', session: 'post-insert-A', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
-  const b = await bootNode({ name: 'post-insert-B', session: 'post-insert-B', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
+  const a = await bootNode({ name: 'post-insert-A', session: 'post-insert-A', team: 'alpha', port: pa, peers: [bu], sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
+  const b = await bootNode({ name: 'post-insert-B', session: 'post-insert-B', team: 'beta', port: pb, peers: [au], sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000 })
   const state = (url: string) => nativeFetch(url + '/__dsh_a2a/state').then(r => r.json()) as Promise<any>
   let clock: ReturnType<typeof vi.spyOn> | undefined
   let directPosts = 0, queries = 0
@@ -57,7 +57,7 @@ it('finishes the same original receipt after insertion succeeded but settlement 
 /** Boot A/B, route one original A→B, and return B's receipt while A's settlement write fails after insertion. */
 async function postInsertFailure(keepFault = false) {
   const pa = await reservePort(), pb = await reservePort(), au = 'http://127.0.0.1:' + pa, bu = 'http://127.0.0.1:' + pb
-  const opts = (name: string, team: string, port: number, peers: string[]) => ({ name, session: name, team, port, peers, sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce' as const, asyncNudgeDelayMs: 86_400_000 })
+  const opts = (name: string, team: string, port: number, peers: string[]) => ({ name, session: name, team, port, peers, sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce' as const, asyncNudgeDelayMs: 86_400_000 })
   const a = await bootNode(opts('post-insert-A', 'alpha', pa, [bu]))
   const b = await bootNode(opts('post-insert-B', 'beta', pb, [au]))
   for (const n of [a, b]) await nativeFetch(n.baseUrl + '/__dsh_a2a/join', { method: 'POST', body: JSON.stringify({ id: String(n.agents.agent!.id) }) })
@@ -80,7 +80,7 @@ it('the recovery scan settles a journaled session receipt after a restart, witho
     expect(s.a.steered.filter(m => JSON.stringify(m).includes(s!.text))).toHaveLength(1)
     const home = s.a.home
     await s.a.dispose()
-    again = await bootNode({ name: 'post-insert-A', session: 'post-insert-A', team: 'alpha', port: s.pa, peers: [s.b.baseUrl], sessionNodes: true, teamScopeRouting: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000, home })
+    again = await bootNode({ name: 'post-insert-A', session: 'post-insert-A', team: 'alpha', port: s.pa, peers: [s.b.baseUrl], sessionNodes: true, teamScope: false, silent: true, settlementAuth: 'enforce', asyncNudgeDelayMs: 86_400_000, home })
     await vi.waitFor(async () => expect(await archivedAs(s!.au, s!.task)).toBe('receipt'), { timeout: 5000 })
     expect(again.steered.filter(m => JSON.stringify(m).includes(s!.text))).toHaveLength(0)
     const answer = await nativeFetch(s.au + '/a2a/query', { method: 'POST', body: JSON.stringify({ task_id: s.first.task_id, fingerprint: s.journal.fingerprint }) }).then(r => r.json()) as any

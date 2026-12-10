@@ -231,7 +231,7 @@ export const name = 'a2a'
 
 export const inject = ['tools', 'timer', 'systemPrompt']
 
-import { Config } from './config.ts'
+import { Config, legacyTeamScopeKeys } from './config.ts'
 import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
@@ -877,11 +877,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Truthiness matches the ORIGINAL read site (`if (config.teamScopeInfo)`):
   // literal compositions without the schema default carry undefined, which
   // reads as the OPEN plane — `!== false` would silently scope them.
-  // Owner ruling 2026-11-18 (simplify D3): one `teamScope` switch for both halves, hot-applied; while it is absent the two
-  // deprecated per-half keys decide, each for its own half, so an existing configuration keeps its meaning for one version.
-  let ownerTeamScopeInfo = (config.teamScope ?? config.teamScopeInfo) === true
-  let ownerTeamScopeRouting = (config.teamScope ?? config.teamScopeRouting) === true
-  if (config.teamScope === undefined && (config.teamScopeInfo === false || config.teamScopeRouting === false)) logger.warn('a2a: teamScopeInfo / teamScopeRouting are deprecated; set teamScope (one switch for routing and information)')
+  // Owner ruling 2026-11-18 (simplify D3): one `teamScope` switch for both halves, hot-applied.
+  // #282 T1: the deprecated per-half keys are gone — a config that still carries them is told so, and they are ignored.
+  const legacyScopeKeys = legacyTeamScopeKeys(config)
+  if (legacyScopeKeys.length > 0) logger.warn(`a2a: ${legacyScopeKeys.join(' / ')} are no longer supported (removed #282 T1); they are ignored — set teamScope (one switch for routing and information)`)
+  let ownerTeamScopeInfo = config.teamScope === true
+  let ownerTeamScopeRouting = config.teamScope === true
   let ownerAnnounceRestartPending = false
   for (const line of retiredRosterWarnings(config as unknown as Record<string, unknown>, join(home, 'a2a', 'teams.json'))) logger.warn(line)
   // gh#45 CLI 户口: deposited CLI identities (one key, multiple registrations,

@@ -48,8 +48,7 @@ async function setupHosts(opts: { readonly forwardDirect?: boolean; readonly adm
   const portB = await reservePort()
   const common = {
     sessionNodes: true,
-    teamScopeRouting: true,
-    teamScopeInfo: true,
+    teamScope: true,
     settlementAuth: 'enforce' as const,
     cardCacheTtlMs: 0,
     ...(opts.forwardDirect !== undefined ? { forwardDirect: opts.forwardDirect } : {}),

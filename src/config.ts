@@ -217,17 +217,7 @@ export interface Config {
    * false for the open plane on both. Hot-applied by the owner panel.
    * Absent: the deprecated per-half keys below decide (one version only).
    */
-  readonly teamScope?: boolean
-  /**
-   * @deprecated 2026-11-18 — use `teamScope`. Read only while `teamScope` is
-   * absent. S3: route dispatch checks shared team membership.
-   */
-  readonly teamScopeRouting: boolean
-  /**
-   * @deprecated 2026-11-18 — use `teamScope`. Read only while `teamScope` is
-   * absent. S5: the information tools disclose only joined teams.
-   */
-  readonly teamScopeInfo: boolean
+  readonly teamScope: boolean
   /**
    * Peer boundary model (docs/design/peer-boundary-model.md) — connection
    * layer: an empty list keeps the historical open-referral posture; a
@@ -340,10 +330,8 @@ export const Config: s<Config> = s.object({
    * roster capability flag (0.5.44 cards advertise roster:true; older
    * peers read as legacy). Set false to restore the open outbound seam.
    */
-  /** One team-scope switch for routing and information (owner ruling 2026-11-18); absent: the two deprecated keys. */
-  teamScope: s.boolean(),
-  /** @deprecated 2026-11-18: use teamScope. */
-  teamScopeRouting: s.boolean().default(true),
+  /** One team-scope switch for routing and information (owner ruling 2026-11-18); default on. #282 T1: the deprecated per-half keys are gone. */
+  teamScope: s.boolean().default(true),
   /**
    * S5 (default-on, owner directive 2026-10-20): the information-plane
    * tools answer from the joined-team scope only — a2a_teams lists
@@ -355,8 +343,6 @@ export const Config: s<Config> = s.object({
    * teams keeps host-internal facts only. Set false to restore
    * fleet-wide disclosure.
    */
-  /** @deprecated 2026-11-18: use teamScope. */
-  teamScopeInfo: s.boolean().default(true),
 
   /**
    * Peer boundary model — connection layer: an empty list keeps the
@@ -425,3 +411,14 @@ export const Config: s<Config> = s.object({
   routeTimeoutMs: s.number().default(1_800_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
 })
+
+/**
+ * #282 T1: names the deprecated per-half scope keys still present in a raw
+ * configuration object (before schema stripping). The boot resolver ignores
+ * them — `teamScope` alone decides — and warns with exactly this list, so a
+ * config that still carries them is told so instead of silently changing.
+ */
+export function legacyTeamScopeKeys(raw: unknown): string[] {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
+}

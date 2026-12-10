@@ -388,7 +388,7 @@ describe('#114 S6 affected tasks on a canvas change', () => {
   async function seated(): Promise<{ m: Mounted; a: ReturnType<typeof makeAgent>; b: ReturnType<typeof makeAgent>; taskId: string }> {
     // Team-scoped admission on, as the production default: the record must
     // name a real rule for a change to be able to revoke it.
-    const m = await mount({ joined: ['session-aaaa1111', 'session-bbbb2222'], canvas: [{ name: 'ops', members: ['session-aaaa1111', 'session-bbbb2222'] }] }, { teamScopeRouting: true })
+    const m = await mount({ joined: ['session-aaaa1111', 'session-bbbb2222'], canvas: [{ name: 'ops', members: ['session-aaaa1111', 'session-bbbb2222'] }] }, { teamScope: true })
     mounted.push(m.dispose)
     const a = makeAgent('session-aaaa1111', [])
     const b = makeAgent('session-bbbb2222', [])

@@ -375,7 +375,7 @@ async function state(optional = false) {
 const TOOL_CATALOG = [
   ['a2a_whoami', '身份自省：节点 id、joined 状态、可路由句柄、canvas 队'],
   ['a2a_report', '离网单向报告入监督读的报表环（无在场权——不带来发现/路由权）'],
-  ['a2a_teams', '列/搜可达队：本机行+远端 peer 行（teamScopeInfo 开时跟随协作圈）'],
+  ['a2a_teams', '列/搜可达队：本机行+远端 peer 行（teamScope 开时跟随协作圈）'],
   ['a2a_route', '向远端队发消息并等回复（长任务用 async；context_id 续谈）'],
   ['a2a_status', '网络健康：peers 质量分、在途路由、近期活动环、幂等窗占用'],
   ['a2a_host_quiet', '面向团队成员的只读三空核验：仅返回 {at, sessions, running, queued, inFlight}，不含令牌/配置/他队内容'],

@@ -47,7 +47,7 @@ const sign = (key: Parameters<typeof edSign>[2], caller: string, url: string): R
 
 describe('gh#133 CLI OriginClaim (real host)', () => {
   it('the real CLI\'s route is recorded as origin-claim and does not count as legacy', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133', team: 'dsh', sessionNodes: true, teamScope: true, port: await reservePort(), home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh133-'))
@@ -74,7 +74,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
   }, 60_000)
 
   it('the derivation stays narrow: wrong key, a wrong name, a look-alike card under another key, and the canvas and log faces all refuse', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133-b', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133-b', team: 'dsh', sessionNodes: true, teamScope: true, port: await reservePort(), home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const { privateKey } = generateKeyPairSync('ed25519')
@@ -111,7 +111,7 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
   }, 60_000)
 
   it('review of PR #135: a namesake CLI cannot claim another handle, no CLI may take the zone\'s name, and an unreachable home address still verifies', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh133-c', team: 'dsh', sessionNodes: true, teamScopeRouting: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh133-c', team: 'dsh', sessionNodes: true, teamScope: true, port: await reservePort(), home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
       const keyA = generateKeyPairSync('ed25519').privateKey

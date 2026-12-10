@@ -23,8 +23,8 @@ async function fixture(){
  const grantErrors:string[]=[],realGrant=RequestRecoveryRuntime.prototype.grant
  vi.spyOn(RequestRecoveryRuntime.prototype,'grant').mockImplementation(async function(this:RequestRecoveryRuntime,...args:Parameters<RequestRecoveryRuntime['grant']>){try{return await realGrant.apply(this,args)}catch(e){grantErrors.push(String(e));throw e}})
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'narrow-A',session:'narrow-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
- let b=await bootNode({name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'narrow-A',session:'narrow-A',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
+ let b=await bootNode({name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000})
  await b.ctx.plugin(MockGuiConnection)
  const post=async(n:MeshNode,path:string,body:unknown,owner=false)=>{const r=await nativeFetch(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...(owner?mockGuiLogin():{})},body:JSON.stringify(body)});return{status:r.status,data:await r.json() as any}}
  await post(b,'/__dsh_a2a/join',{id:receiverId})
@@ -37,7 +37,7 @@ async function fixture(){
  const raw=async(patch:Record<string,unknown>={},permit?:unknown)=>{const url=bu+'/a2a/direct',body=JSON.stringify({team:target,message:binding.message,caller_session:caller,task_id:binding.taskId,context_id:binding.contextId,wait:false,...(permit?{request_recovery:permit}:{}),...patch});const r=await nativeFetch(url,{method:'POST',headers:{'Content-Type':'application/json',Connection:'close',...signOriginClaim({url,method:'POST',body},{caller:'alpha',callerUrl:au,privateKey:senderKey,unbound:false,now:Date.now()})},body});return{status:r.status,data:await r.json() as any}}
  const grant=async()=>({...await post(b,'/__dsh_a2a/request-recovery',{action:'grant',proposal,reconciliation:'Receiver owner checked both original attempts and stopped old retry paths; neither was admitted.',checked_not_admitted:true},true),errors:grantErrors})
  const state=()=>nativeFetch(bu+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json()) as Promise<any>
- const restart=async()=>{const home=b.home;await b.dispose();b=await bootNode({home,name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScopeRouting:true,silent:true,asyncNudgeDelayMs:86400000});await b.ctx.plugin(MockGuiConnection)}
+ const restart=async()=>{const home=b.home;await b.dispose();b=await bootNode({home,name:'narrow-B',session:'narrow-B',team:'beta',agentId:receiverId,port:pb,peers:[au],sessionNodes:true,teamScope: true, silent:true,asyncNudgeDelayMs:86400000});await b.ctx.plugin(MockGuiConnection)}
  return{a,get b(){return b},binding,proposal,raw,grant,post,state,restart,dispose:async()=>{await a.dispose();await b.dispose()}}
 }
 it('real scoped receiver accepts exactly one permitted request and never creates standing membership',async()=>{

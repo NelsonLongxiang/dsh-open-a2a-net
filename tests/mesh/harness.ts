@@ -160,7 +160,7 @@ const MESH_TIMING: Partial<Config> = {
  * Full parsed-config defaults (apply receives post-schema config; a plain
  * object must carry every defaulted field, mirroring wire/apply.spec.ts's
  * makeConfig) plus the mesh timing knobs. Scope defaults match production;
- * scope-off scenarios must set teamScopeRouting/teamScopeInfo: false explicitly.
+ * scope-off scenarios must set teamScope: false explicitly.
  */
 function meshConfig(options: MeshNodeOptions): Config {
   return {
@@ -177,8 +177,7 @@ function meshConfig(options: MeshNodeOptions): Config {
     peerAllowlist: options.peerAllowlist ?? [],
     referralLearning: options.referralLearning ?? true,
     sessionNodes: options.sessionNodes ?? false,
-    teamScopeRouting: options.teamScopeRouting ?? true,
-    teamScopeInfo: options.teamScopeInfo ?? true,
+    teamScope: options.teamScope ?? true,
     // #64 step 1: production closes the OriginClaim window by default; mesh fixtures post unsigned deliveries straight at
     // a node to play a caller, so they keep it open unless a test closes it (origin-claim-window.spec.ts pins closed).
     originClaimWindow: options.originClaimWindow ?? true,

@@ -9,7 +9,7 @@ import {bootNode,runContext,reservePort,cliEnv,type MeshNode}from'./harness.ts'
 const post=(n:MeshNode,path:string,body:unknown)=>fetch(n.baseUrl+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json())
 const state=(n:MeshNode)=>fetch(n.baseUrl+'/__dsh_a2a/state').then(r=>r.json())
 async function fixture(race=false){
- const n=await bootNode({name:'followup-route',session:'followup-route',team:'alpha',silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000}),agent=n.agents.agent!,queued:any[]=[],removed:any[]=[],steered:any[]=[]
+ const n=await bootNode({name:'followup-route',session:'followup-route',team:'alpha',silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000}),agent=n.agents.agent!,queued:any[]=[],removed:any[]=[],steered:any[]=[]
  agent.followup=message=>{queued.push(message)};agent.steer=message=>{steered.push(message)}
  n.ctx.provide('sessionController',{updateQueue:async(request:any)=>{if(race)throw Object.assign(Error('claimed during removal'),{code:'session/queue-item-not-found'});const index=queued.findIndex(m=>m.id===request.itemId);if(index<0)throw Object.assign(Error('not pending'),{code:'session/queue-item-not-found'});removed.push(...queued.splice(index,1));return{accepted:true}}} as never)
  await post(n,'/__dsh_a2a/join',{id:String(agent.id)})
@@ -64,7 +64,7 @@ describe('#356 actual HTTP queue admission and cancellation',()=>{
  })
 
  it('idle reminders and local sender notices both use sourced followup and never steer',async()=>{
-  const n=await bootNode({name:'notice-followup',session:'notice-followup',team:'alpha',silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000}),first=n.agents.agent!,targetId='session-bbbbbbbb11112222',followed:any[]=[],notices:any[]=[],steer=vi.fn()
+  const n=await bootNode({name:'notice-followup',session:'notice-followup',team:'alpha',silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000}),first=n.agents.agent!,targetId='session-bbbbbbbb11112222',followed:any[]=[],notices:any[]=[],steer=vi.fn()
   const target={id:targetId,session:{id:targetId,events:[]},inbox:{nextTurn:[],nextStep:[]},status:'running',followup:(m:any)=>followed.push(m),steer} as any
   first.followup=m=>notices.push(m);first.steer=steer;const service=n.agents as any;service.roots=()=>[first,target];service.get=(id:unknown)=>[first,target].find(a=>String(a.id)===String(id))
   n.ctx.emit('agent/created',{agent:target});for(const id of [String(first.id),targetId])await post(n,'/__dsh_a2a/join',{id})
@@ -80,8 +80,8 @@ describe('#356 actual HTTP queue admission and cancellation',()=>{
 
  for(const claimed of [false,true])it('signed remote cancellation '+(claimed?'steers a claimed task':'withdraws the exact pending MessageId')+' without ordinary-task admission',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'cancelA',session:'cancelA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
-  const b=await bootNode({name:'cancelB',session:'cancelB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+  const a=await bootNode({name:'cancelA',session:'cancelA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
+  const b=await bootNode({name:'cancelB',session:'cancelB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
   const parked:any[]=[],stops:any[]=[];b.agents.agent!.followup=m=>parked.push(m);b.agents.agent!.steer=m=>stops.push(m)
   b.ctx.provide('sessionController',{updateQueue:async(request:any)=>{const index=parked.findIndex(m=>m.id===request.itemId);if(index<0)throw Object.assign(Error('claimed'),{code:'session/queue-item-not-found'});parked.splice(index,1);return{accepted:true}}} as never)
   try{
@@ -107,8 +107,8 @@ describe('#356 actual HTTP queue admission and cancellation',()=>{
  })
  it('outbound saves the peer consumed snapshot and receiver saves a later claim rather than assuming running means consumption',async()=>{
   const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
-  const a=await bootNode({name:'consumedA',session:'consumedA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
-  const b=await bootNode({name:'consumedB',session:'consumedB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScopeRouting:false,asyncNudgeDelayMs:86400000})
+  const a=await bootNode({name:'consumedA',session:'consumedA',team:'alpha',port:pa,peers:[bu],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
+  const b=await bootNode({name:'consumedB',session:'consumedB',team:'beta',port:pb,peers:[au],silent:true,sessionNodes:true,teamScope: false, asyncNudgeDelayMs:86400000})
   const parked:any[]=[];b.agents.agent!.followup=m=>parked.push(m)
   try{
    for(const n of [a,b])await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)})

@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { bootNode, cliEnv, reservePort } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 const READER = { name: 'proof-reader', uuid: 'a1b2c3d4e5f60718', key: generateKeyPairSync('ed25519').privateKey }
 const WRITER = { name: 'proof-writer', uuid: 'a1b2c3d4e5f60719', key: generateKeyPairSync('ed25519').privateKey }
 const handleOf = (id: typeof READER) => `${id.name}/${id.uuid}`
