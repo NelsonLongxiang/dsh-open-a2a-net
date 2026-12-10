@@ -22,7 +22,7 @@ const LOG: TranscriptTurn[] = [
   turn(2, 'a2a-direct', 'do ticket 12', 'on it', [{ id: 'c1', name: 'bash', ok: false, error: { code: 'exit-1', message: 'tests failed' } } as never]),
 ]
 /** `withRemote`: a canvas slot whose ref is `y` (a remote member that shares its id with a local session of this host). */
-function fixture(sessionTurns?: (id: string) => readonly TranscriptTurn[] | undefined, withRemote = false) {
+function fixture(sessionTurns?: (id: string) => readonly TranscriptTurn[] | undefined, withRemote = false, restricted?: (id: string) => boolean) {
   const home = mkdtempSync(join(tmpdir(), 'observer-context-tool-'))
   const asked: string[] = []
   const h = new SuperagentHost({ home, canvasTeam: () => ({ local: withRemote ? [r, m, o, y] : [r, m, o], remote: withRemote ? [{ ref: y, key: 'remote-key', url: 'https://member-host.example' }] : [] }), logger: { info() {}, warn() {} },
@@ -30,6 +30,7 @@ function fixture(sessionTurns?: (id: string) => readonly TranscriptTurn[] | unde
     presetOf: (id: string) => id === r ? 'superagent-router' : id === o ? 'superagent-observer' : 'superagent-member',
     ...(sessionTurns !== undefined ? { sessionTurns: (id: string) => { asked.push(id); return sessionTurns(id) } } : {}),
     observerContextAgentKinds: new Set(['a2a-direct']),
+    ...(restricted !== undefined ? { restricted } : {}),
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: r }, () => true)).toMatchObject({ ok: true })
   const auditPath = join(home, 'superagent', 'observer-context-audit.jsonl')
@@ -105,6 +106,22 @@ describe('#931 R1c a2a_ticket_read kind context', () => {
     expect(JSON.stringify(out)).not.toContain('/Users/secret')
     await none.h.stop(); await broken.h.stop()
   })
+  it('a restricted seat is not read out through the tool; one that is not restricted is, as before', async () => {
+    const f = fixture(() => LOG, false, id => id === m)
+    await withTools(f.h, async run => {
+      for (const view of ['summary', 'turns', 'errors']) {
+        const held = (await run(o, { kind: 'context', session_id: m, view })).value as Record<string, unknown>
+        expect(held, view).toMatchObject({ ok: false, code: 'restricted', session: m, turnCount: 2 })
+        expect(JSON.stringify(held), view).not.toContain('do ticket 12')
+        expect(JSON.stringify(held), view).not.toContain('on it')
+      }
+      const open = (await run(o, { kind: 'context', session_id: r, view: 'turns' })).value as Record<string, unknown>
+      expect(open).toMatchObject({ ok: true, session: r })
+      expect(JSON.stringify(open)).toContain('do ticket 12')
+    })
+    expect(f.audits().map(row => row.target)).toEqual([m, m, m, r])
+  })
+
   it('an audit that cannot be written refuses the read', async () => {
     const f = fixture(() => LOG)
     mkdirSync(f.auditPath, { recursive: true })

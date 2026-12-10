@@ -10,7 +10,9 @@
  *    an unknown or missing kind) reads `[owner-input-redacted]`, because R1a does not tell the owner from a member;
  *  - a line naming a credential place reads `[credential-content-redacted]`, and secret-looking values are blanked in the rest;
  *  - the audit row (metadata and the byte count only, never text) is written before anything is returned, and a failed
- *    write refuses the read (`audit-unavailable`).
+ *    write refuses the read (`audit-unavailable`);
+ *  - a restricted seat (one the host never paraphrases) is not read out in any view: the answer is `restricted`, with the
+ *    seat, how many turns its log holds and when it was last active, and nothing it or anyone wrote.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/observer-context
  */
 
@@ -180,6 +182,8 @@ export interface ObserverContextDeps {
   readonly seat: (session: string) => { readonly team: string; readonly role: string } | undefined
   readonly turnsOf: (session: string) => readonly TranscriptTurn[] | undefined
   readonly factsOf: (session: string) => SeatFacts
+  /** Whether the session is restricted: what it holds is never paraphrased. A check that throws reads as restricted. */
+  readonly restricted?: (session: string) => boolean
   readonly now: () => number
   /** Raw source kinds that are an agent's, never the owner's; everything else is hidden as the owner's. */
   readonly agentKinds: ReadonlySet<string>
@@ -191,9 +195,14 @@ export type ObserverContextResult =
   | ({ readonly ok: true; readonly session: string; readonly view: 'summary'; truncated: boolean } & ContextSummary)
   | { readonly ok: true; readonly session: string; readonly view: 'turns'; readonly turns: ContextTurn[]; readonly truncated: boolean }
   | { readonly ok: true; readonly session: string; readonly view: 'errors'; readonly errors: ContextError[]; readonly truncated: boolean }
+  | { readonly ok: false; readonly code: 'restricted'; readonly error: string; readonly session: string; readonly role: string; readonly turnCount: number | null; readonly lastActivityAt: string | null }
   | { readonly ok: false; readonly code: 'not-observer' | 'not-team' | 'turns' | 'view' | 'no-log' | 'audit-unavailable'; readonly error: string }
 
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8')
+
+/** When the newest turn of a log was last written to. */
+const lastActivityOf = (log: readonly TranscriptTurn[] | undefined): number | undefined =>
+  log === undefined || log.length === 0 ? undefined : log[log.length - 1]!.lines.reduce<number | undefined>((at, l) => l.time === undefined ? at : Math.max(at ?? l.time, l.time), undefined)
 
 export function readObserverContext(deps: ObserverContextDeps, actor: string, args: { session_id?: unknown; view?: unknown; turns?: unknown }): ObserverContextResult {
   const team = deps.observerTeam(actor)
@@ -206,11 +215,22 @@ export function readObserverContext(deps: ObserverContextDeps, actor: string, ar
   const count = parseContextTurns(args.turns)
   if (count === undefined) return { ok: false, code: 'turns', error: `turns is an integer from 1 to ${String(OBSERVER_CONTEXT_TURNS_MAX)}` }
   const log = deps.turnsOf(session)
+  const record = (answer: ObserverContextResult): ObserverContextResult => {
+    let written = false
+    try { written = deps.audit({ kind: 'observer.context.read', team, actor, target: session, view, turns: view === 'summary' ? 0 : count, bytes: bytesOf(answer) }) === true } catch { written = false }
+    return written ? answer : { ok: false, code: 'audit-unavailable', error: 'the read could not be audited, so it is not returned' }
+  }
+  let restricted = false
+  try { restricted = deps.restricted?.(session) === true } catch { restricted = true }
+  if (restricted) {
+    const at = lastActivityOf(log)
+    return record({ ok: false, code: 'restricted', error: 'that session is restricted: what it holds is not read out', session, role: seat.role, turnCount: log === undefined ? null : log.length, lastActivityAt: at === undefined || !Number.isFinite(at) ? null : new Date(at).toISOString() })
+  }
   // The summary is made of the host's own facts, so it answers for a session that is not loaded too.
   if (log === undefined && view !== 'summary') return { ok: false, code: 'no-log', error: 'this host cannot read that session\'s log' }
   let answer: ObserverContextResult
   if (view === 'summary') {
-    const last = log === undefined || log.length === 0 ? undefined : log[log.length - 1]!.lines.reduce<number | undefined>((at, l) => l.time === undefined ? at : Math.max(at ?? l.time, l.time), undefined)
+    const last = lastActivityOf(log)
     const summary = { ok: true as const, session, view: 'summary' as const, truncated: false as boolean, ...contextSummary(seat.role, deps.factsOf(session), last, deps.now()) }
     // Lists are what grows: drop their last entries until the answer fits.
     const lists = (): Array<unknown[] | null> => [summary.recentInterventions, summary.activeTemplates, summary.recentSelfChecks, summary.openTickets]
@@ -234,8 +254,5 @@ export function readObserverContext(deps: ObserverContextDeps, actor: string, ar
     while (rows.length > 0 && bytesOf({ ok: true, session, view, errors: rows, truncated }) > OBSERVER_CONTEXT_RESPONSE_CAP) { rows.shift(); truncated = true }
     answer = { ok: true, session, view, errors: rows, truncated }
   }
-  let written = false
-  try { written = deps.audit({ kind: 'observer.context.read', team, actor, target: session, view, turns: view === 'summary' ? 0 : count, bytes: bytesOf(answer) }) === true } catch { written = false }
-  if (!written) return { ok: false, code: 'audit-unavailable', error: 'the read could not be audited, so it is not returned' }
-  return answer
+  return record(answer)
 }
