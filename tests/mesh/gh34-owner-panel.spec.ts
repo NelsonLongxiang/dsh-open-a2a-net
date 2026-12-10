@@ -81,17 +81,15 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: String(agent.id) }),
     })).json()
     try {
-      // GET: initial values (the literal config carries no teamScopeInfo —
-      // undefined reads as the OPEN plane, same truthiness as the schema
-      // default's read site).
-      const before = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { ok: boolean; teamScope: boolean; teamScopeInfo: boolean; announce: boolean }
+      // #282 T2: the teamScopeInfo mirror is gone - the one switch is teamScope.
+      const before = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { ok: boolean; teamScope: boolean; announce: boolean; announceRestartPending: boolean }
       expect(before.ok).toBe(true)
       expect(before).not.toHaveProperty('teamJoinAllowlist')
       const listOnly = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamJoinAllowlist: ['dsh/review-gate'] }) })).json() as { ok: boolean; error?: string }
       expect(listOnly.ok).toBe(false)
       expect(listOnly.error).toContain('no recognized keys')
       expect(before.teamScope).toBe(false)
-      expect(before.teamScopeInfo).toBe(false)
+      expect(before).not.toHaveProperty('teamScopeInfo')
       expect(before.announce).toBe(true)
       // POST: teamScope (hot), announce flip (restart).
       const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
@@ -109,25 +107,29 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       expect(patch).toContain('teamScope: true')
       expect(patch).toContain('announce: false')
       // GET reflects the hot-applied values without a restart.
-      const after = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean; teamScopeInfo: boolean; announce: boolean; announceRestartPending: boolean }
+      const after = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean; announce: boolean; announceRestartPending: boolean }
       expect(after.teamScope).toBe(true)
-      expect(after.teamScopeInfo).toBe(true)
+      expect(after).not.toHaveProperty('teamScopeInfo')
       expect(after.announce).toBe(true) // boot value until restart
       expect(after.announceRestartPending).toBe(true)
       // HOT-APPLY: the GET now reports scoping ON (the call-time read
       // flipped without a restart).
       const afterScoped = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { teamScope: boolean }
       expect(afterScoped.teamScope).toBe(true)
-      // Owner ruling 2026-11-18: one switch — whoami reports the routing half on too, without a restart.
-      const who = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { teamScope?: boolean; teamScopeRouting?: boolean }
+      // #282 T2: whoami reports only the one switch, without a restart.
+      const who = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { teamScope?: boolean }
       expect(who.teamScope).toBe(true)
-      expect(who.teamScopeRouting).toBe(true)
-      // A panel from before writes the old name: it now turns the same one switch.
-      const legacy = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScope: false }) })).json() as { ok: boolean }
-      expect(legacy.ok).toBe(true)
-      const opened = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { teamScope?: boolean; teamScopeRouting?: boolean }
+      expect(who).not.toHaveProperty('teamScopeRouting')
+      // #282 T2: a panel from before writes the old name - it is no longer a recognized key.
+      const legacy = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScopeInfo: false }) })).json() as { ok: boolean; code?: string }
+      expect(legacy.ok).toBe(false)
+      expect(legacy.code).toBe('no-recognized-keys')
+      // The one switch still flips off via teamScope (hot, no restart).
+      const off = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScope: false }) })).json() as { ok: boolean }
+      expect(off.ok).toBe(true)
+      const opened = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { teamScope?: boolean }
       expect(opened.teamScope).toBe(false)
-      expect(opened.teamScopeRouting).toBe(false)
+      expect(opened).not.toHaveProperty('teamScopeRouting')
     } finally {
       await ctx.fiber.dispose()
     }
