@@ -241,6 +241,11 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
   ['request status', (deps, _actor, args) => typeof args.trigger_id === 'string' ? { command: 'request status', ...deps.requestStatus(args.trigger_id) } : bad('request status', 'trigger_id: the id a request returned (wb-…)')],
 ])
 
+/** The commands an owner can turn on one by one: those `a2a_user` has, other than `help` (always open) and the forbidden. */
+export function assistantScopeCommands(): Array<{ readonly command: string; readonly category: string }> {
+  return USER_COMMAND_SPECS.filter(spec => spec.command !== 'help' && spec.category !== 'admin-forbidden' && IMPLEMENTED.has(spec.command)).map(spec => ({ command: spec.command, category: spec.category }))
+}
+
 /** Every command with where it stands for this scope, so the assistant sees what it may call before it calls. */
 function helpOf(scope: AssistantScopeRule | undefined): Record<string, unknown> {
   return {
