@@ -57,7 +57,7 @@ export interface OwnerDelegateAuditEntry {
  */
 export function readOwnerDelegateAudit(
   auditPath: string,
-  options: { readonly delegateId?: string; readonly limit?: number; readonly maxScanBytes?: number; readonly maxSegments?: number } = {},
+  options: { readonly delegateId?: string; readonly limit?: number; readonly maxScanBytes?: number; readonly maxSegments?: number; /** Keeps only the rows this accepts; the limit counts the rows kept (#931 R2c: one team's rows among all the node's). */ readonly match?: (row: OwnerDelegateAuditEntry) => boolean } = {},
 ): OwnerDelegateAuditEntry[] {
   const rawLimit = options.limit ?? OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
   const limit = Number.isInteger(rawLimit) ? Math.min(OWNER_DELEGATE_AUDIT_LIMIT_MAX, Math.max(1, rawLimit)) : OWNER_DELEGATE_AUDIT_LIMIT_DEFAULT
@@ -79,6 +79,7 @@ export function readOwnerDelegateAudit(
           const hit = filterId === 'browser-owner' ? row.id === null && row.name === 'browser-owner' : row.id === filterId
           if (!hit) return true
         }
+        if (options.match !== undefined) { let kept = false; try { kept = options.match(row as OwnerDelegateAuditEntry) === true } catch { kept = false }; if (!kept) return true }
         matched.push(row as OwnerDelegateAuditEntry)
         return matched.length < limit
       },

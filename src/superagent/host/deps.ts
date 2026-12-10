@@ -140,6 +140,8 @@ export interface SuperagentHostDeps {
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
   /** #931 R2b: writes the owner-delegate audit row of an `a2a_user` call; false or absent refuses the call. */
   readonly assistantUserAudit?: (row: import('./assistant-user.ts').AssistantUserAudit) => boolean
+  /** #931 R2c: reads the node's audit for the rows `match` keeps, newest first (the `a2a_user` calls one team's panel lists). */
+  readonly assistantAuditRead?: (match: (row: import('./owner-delegate.ts').OwnerDelegateAuditEntry) => boolean, limit: number) => readonly import('./owner-delegate.ts').OwnerDelegateAuditEntry[]
   /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
   readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   /** #931 R1e: the reason kind of a loaded session's newest finished turn. */

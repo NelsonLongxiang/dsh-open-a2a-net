@@ -172,7 +172,8 @@ import { registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResol
 import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
-import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
+import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-delegate.ts'
+import { ASSISTANT_AUDIT_NAME, ASSISTANT_AUDIT_PATH } from './superagent/host/assistant-user.ts'
 import { deliverToSeat } from './superagent/host/assistant-session.ts'
 import type { PromptAgent } from './user-sessions.ts'
 import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
@@ -2479,7 +2480,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // T5-B: the idle sweep reads the same host's prompt-template self-check log, and only while that check is on.
     selfChecksOf: sessionId => readSelfChecks(ctx.get('promptTemplates' as never), sessionId),
     // #931 R2b: an `a2a_user` call is written to the owner-delegate audit before it runs, as the assistant's own (no delegate token is involved).
-    assistantUserAudit: row => ownerDelegates.audit({ id: null, name: 'team-assistant' }, { method: 'TOOL', url: '/__dsh_a2a/a2a_user' }, { caller: row.caller, action: row.action, target: row.target, argsDigest: row.argsDigest }),
+    assistantUserAudit: row => ownerDelegates.audit({ id: null, name: ASSISTANT_AUDIT_NAME }, { method: 'TOOL', url: ASSISTANT_AUDIT_PATH }, { caller: row.caller, action: row.action, target: row.target, argsDigest: row.argsDigest }),
+    // #931 R2c: the team panel lists this team's `a2a_user` calls from the same audit file.
+    assistantAuditRead: (match, limit) => readOwnerDelegateAudit(join(home, 'a2a', 'owner-delegates-audit.jsonl'), { match, limit }),
     // #902 S3: whether a local session is in a turn now, for trigger and idle releases.
     sessionBusy: id => { const agent = sessionNodes.get(id); if (agent === undefined) return undefined; try { return agent.status === 'running' } catch { return undefined } },
     // T5-A: dsh-prompt-templates' cast, reached through this plugin's own context so the plugin recognizes the caller.
