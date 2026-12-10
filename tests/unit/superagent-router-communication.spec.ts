@@ -33,11 +33,12 @@ it('ships generated inline router text without changing preset ids or compositio
   const expectedComposition = {
     // #900: the Windows ygl MCP row runs this node on the resolved entry script (router, member, observer).
     // #1231: the ygl MCP rows' YGL_HOME expression changed (router, member, member-work, observer; two lines each).
-    'superagent-router': '5f711d19cfcaf87180dc6bae04be2b1113f5a0ba1ff41ebebbf0b8bf2b3df58e',
+    'superagent-router': 'c1fa0e8fd744cbfa428a7323ce5fe55b01f90f9826a2141aaecefc7af1069450',
     // Owner 2026-11-19: members and observers gain the PTC executor (code mode by default); router and builder unchanged.
-    'superagent-member': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
-    'superagent-member-work': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
-    'superagent-observer': 'de93384efe279ea0e34534c268cd059e3e335285d88ca602237517e071fc1471',
+    'superagent-member': '9ceb0cad3b7d6cbfa20aebefbcc2d1a4762c74bdf7e2f2626d51caec9f50214c',
+    'superagent-member-work': '9ceb0cad3b7d6cbfa20aebefbcc2d1a4762c74bdf7e2f2626d51caec9f50214c',
+    'superagent-observer': '9ceb0cad3b7d6cbfa20aebefbcc2d1a4762c74bdf7e2f2626d51caec9f50214c',
+    // wm#474: each team preset gains the optional mcp-ygl-market row (disabled unless SUPERAGENT_YGL_MCP_URL is set), so the four team digests move with it.
     // #83: the builder gains the read-only search and skill rows, so its composition digest moves with them.
     'superagent-builder': '4e36bbf212a2b60b8f677618d92f2b3450d48a6e61f328d3d2d25d6f1c961775',
     // #971: personal assistant uses read-only fs, search, skills, self-schedule, todo, present, compaction (no shell/ygl).
