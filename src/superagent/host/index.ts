@@ -871,6 +871,7 @@ export class SuperagentHost {
       seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
       turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
       factsOf: id => this.seatFacts(id),
+      restricted: id => this.d.restricted?.(id) === true,
       now: () => Date.parse(this.now()),
       agentKinds: this.d.observerContextAgentKinds ?? new Set<string>(),
       audit: (row: ObserverContextAudit) => {

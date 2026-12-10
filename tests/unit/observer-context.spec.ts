@@ -321,3 +321,54 @@ describe('#931 R1b audit first', () => {
     }
   })
 })
+
+describe('a restricted seat is not read out', () => {
+  const log = [turn(1, { kind: 'a2a-direct', text: 'MARKER-INPUT' }, 'MARKER-REPLY'), turn(2, { kind: 'a2a-direct', text: 'MARKER-MORE' }, 'MARKER-AGAIN')]
+  const facts = () => ({ openTickets: [{ id: 't1', title: 'MARKER-TITLE', stage: null }], lastReport: { ticketId: 't1', state: 'working', summary: 'MARKER-REPORT', at: '2026-12-10T00:00:00.000Z' } })
+  const held = (over: Partial<ObserverContextDeps> = {}) => deps({ restricted: s => s === 'm1', factsOf: facts, ...over }, log)
+
+  it.each(['summary', 'turns', 'errors', undefined])('answers restricted in the %s view with the seat, its turns and when it was last active, and nothing anyone wrote', view => {
+    const { d } = held()
+    const out = readObserverContext(d, 'obs', { session_id: 'm1', ...(view !== undefined ? { view } : {}) })
+    expect(out).toEqual({ ok: false, code: 'restricted', error: expect.any(String), session: 'm1', role: 'member', turnCount: 2, lastActivityAt: new Date(21).toISOString() })
+    expect(JSON.stringify(out)).not.toContain('MARKER')
+  })
+  it('reads a seat that is not restricted as before, in every view', () => {
+    const { d } = held()
+    expect(JSON.stringify(readObserverContext(d, 'obs', { session_id: 'r1', view: 'turns' }))).toContain('MARKER-REPLY')
+    expect(JSON.stringify(readObserverContext(d, 'obs', { session_id: 'r1' }))).toContain('MARKER-REPORT')
+    expect(readObserverContext(d, 'obs', { session_id: 'r1', view: 'errors' })).toMatchObject({ ok: true, view: 'errors' })
+  })
+  it('does not ask the host for the seat\'s facts at all', () => {
+    let asked = 0
+    const { d } = held({ factsOf: () => { asked++; return { openTickets: [] } } })
+    readObserverContext(d, 'obs', { session_id: 'm1' })
+    expect(asked).toBe(0)
+  })
+  it('writes the audit row for it too, and gives nothing when the row cannot be written', () => {
+    const { d, audits } = held()
+    readObserverContext(d, 'obs', { session_id: 'm1', view: 'turns', turns: 3 })
+    expect(audits).toMatchObject([{ kind: 'observer.context.read', actor: 'obs', target: 'm1', view: 'turns', turns: 3 }])
+    const refused = held({ audit: () => false })
+    expect(readObserverContext(refused.d, 'obs', { session_id: 'm1' })).toEqual({ ok: false, code: 'audit-unavailable', error: expect.any(String) })
+    const broken = held({ audit: () => { throw new Error('disk') } })
+    expect(readObserverContext(broken.d, 'obs', { session_id: 'm1' })).toMatchObject({ code: 'audit-unavailable' })
+  })
+  it('says so with no log too, and treats a check that fails as restricted', () => {
+    const { d } = held({ turnsOf: () => undefined })
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', view: 'turns' })).toMatchObject({ code: 'restricted', turnCount: null, lastActivityAt: null })
+    const empty = deps({ restricted: () => true }, [])
+    expect(readObserverContext(empty.d, 'obs', { session_id: 'm1' })).toMatchObject({ code: 'restricted', turnCount: 0, lastActivityAt: null })
+    const failing = deps({ restricted: () => { throw new Error('unreadable') } }, log)
+    const out = readObserverContext(failing.d, 'obs', { session_id: 'm1', view: 'turns' })
+    expect(out).toMatchObject({ code: 'restricted' })
+    expect(JSON.stringify(out)).not.toContain('MARKER')
+  })
+  it('still answers not-team and refuses bad arguments first, so nothing is learned about a session outside the team', () => {
+    const { d } = deps({ restricted: () => true }, log)
+    expect(readObserverContext(d, 'obs', { session_id: 'x1' })).toMatchObject({ code: 'not-team' })
+    expect(readObserverContext(d, 'obs', { session_id: 'o1' })).toMatchObject({ code: 'not-team' })
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', view: 'everything' })).toMatchObject({ code: 'view' })
+    expect(readObserverContext(d, 'obs', { session_id: 'm1', turns: 99 })).toMatchObject({ code: 'turns' })
+  })
+})
