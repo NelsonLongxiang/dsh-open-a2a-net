@@ -154,8 +154,27 @@ describe('#924 read-only watch projection', () => {
       const idle = watchState(h.state())
       expect(idle.get('session-m')?.alerts).toMatchObject([{ type: 'IDLE', reason: 'session-orphan-stop', ticket: id }])
       expect(h.health().find(p => p.session === 'session-m')?.code).toBe(selfCheckIdle(rows, t0, t0, 60)?.code)
-      rows = [{ kind: 'concluded', conclusion: 'done', deadline: null, at: '2026-11-20T08:02:00Z' }]
-      expect(watchChanges(idle, watchState(h.state()))).toEqual([{ type: 'BACK', member: 'session-m' }])
+
+      // Drive the CLI's NDJSON loop with snapshots published by the actual host.
+      const { userWatch, watchOptions } = await import('../../cli/user-watch.mjs')
+      const controller = new AbortController()
+      const lines: string[] = []
+      let polls = 0
+      await userWatch(async () => {
+        polls += 1
+        if (polls === 3) {
+          rows = [{ kind: 'concluded', conclusion: 'done', deadline: null, at: '2026-11-20T08:02:00Z' }]
+        }
+        if (polls === 5) controller.abort()
+        return h.state()
+      }, watchOptions('team'), true, (line: string) => lines.push(line), {
+        signal: controller.signal,
+        sleep: async () => {},
+      })
+      expect(lines.map(line => JSON.parse(line))).toEqual([
+        expect.objectContaining({ type: 'IDLE', member: 'session-m', ticket: id, reason: 'session-orphan-stop' }),
+        { type: 'BACK', member: 'session-m' },
+      ])
       expect(JSON.stringify(h.store.tickets.get(id))).toBe(original)
     } finally { await h.stop() }
   })
