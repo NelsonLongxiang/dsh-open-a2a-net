@@ -11,7 +11,7 @@ import { createWorkbench, type StateBody } from '../src/workbench.ts'
 const NOW = 72_400
 
 function bench(owner?: { read: ReturnType<typeof vi.fn>; write: ReturnType<typeof vi.fn> }) {
-  const read = owner?.read ?? vi.fn(async () => ({ ok: true, teamScopeInfo: true, announce: false, announceRestartPending: false }))
+  const read = owner?.read ?? vi.fn(async () => ({ ok: true, teamScope: true, announce: false, announceRestartPending: false }))
   const write = owner?.write ?? vi.fn(async () => ({ ok: true }))
   const v = createWorkbench({
     now: () => NOW,
@@ -49,7 +49,7 @@ describe('gh#34 owner three-key panel', () => {
 
   it('announce OFF shows the restart note; a write is posted on toggle', async () => {
     const write = vi.fn(async () => ({ ok: true }))
-    const { v } = bench({ read: vi.fn(async () => ({ ok: true, teamScopeInfo: true, announce: false, announceRestartPending: true })), write })
+    const { v } = bench({ read: vi.fn(async () => ({ ok: true, teamScope: true, announce: false, announceRestartPending: true })), write })
     v.update(state)
     v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click()
     await vi.waitFor(() => expect(v.root.querySelector('.wb-inspector')?.textContent).toContain('重启宿主后生效'))

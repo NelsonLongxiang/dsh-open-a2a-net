@@ -35,6 +35,11 @@ describe('#282 T2: legacy team-scope API shapes are retired', () => {
     expect(wiring).toMatch(/at\.teamScope !== undefined \? at\.teamScope === true : true/)
   })
 
+  it('the owner panel (nexus-stage workbench) reads only teamScope', () => {
+    const workbench = read('nexus-stage/src/workbench.ts')
+    expect(workbench).not.toMatch(/teamScopeInfo|teamScopeRouting/)
+  })
+
   it('a real Config schema parse: POSTing legacy teamScopeInfo via the owner-settings shape is not a recognized key path (parity with runtime refusal for config keys)', () => {
     // The config-key runtime refusal lives in index.ts since T1 (legacyTeamScopeKeys);
     // T2 extends the same treatment to the panel/API shapes. The shape files must not

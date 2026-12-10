@@ -219,7 +219,7 @@ export interface WorkbenchDeps {
   /** gh#41 fleet planning: each tracked peer's published canvas org. */
   peerOrg?: readonly PeerOrgRow[]
   /** gh#34: read the owner three-key panel state (GET /__dsh_a2a/owner-settings). */
-  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamScope?: boolean; teamScopeInfo?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
+  ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
   /** gh#34: write owner panel changes; true on success (POST the same face). */
   ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
   /** Same-origin browser-owner request-recovery grant/revoke, never a peer proxy. */
@@ -904,7 +904,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       seatEditor = undefined
       ownerState = {
         seatNames: result.seatNames ?? {},
-        teamScope: (result.teamScope ?? result.teamScopeInfo) !== false,
+        teamScope: result.teamScope !== false,
         announce: result.announce === true,
         announceRestartPending: result.announceRestartPending === true,
       }
