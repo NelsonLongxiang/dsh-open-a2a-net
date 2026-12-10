@@ -55,7 +55,7 @@ The CLI consumes only these host-published `health[].code` values (`QUIET_MINUTE
 ### Deduplication rules
 
 - Minutes increasing alone never repeats an `IDLE` event.
-- A changed assignment report summary or state emits an updated `IDLE` event.
+- A changed assignment report summary or state emits an updated `IDLE` event. A replacement assignment on the same ticket emits its own `IDLE` when the host reports it, even when the displayed fields match.
 - Removed members disappear without emitting a fake `BACK`.
 
 ## Transient Failure Retry & Exit Codes
