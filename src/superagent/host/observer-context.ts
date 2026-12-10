@@ -6,8 +6,9 @@
  * Fail-closed throughout:
  *  - only a session of the observer's own team whose role is router or member can be read; anything else is `not-team`,
  *    whether or not the session exists, so the answer never tells an observer what lives on another team;
- *  - a user line is shown only when its raw source kind is one the caller names as an agent's; every other kind (the owner,
- *    an unknown or missing kind) reads `[owner-input-redacted]`, because R1a does not tell the owner from a member;
+ *  - a turn's input is shown only when every line of it has a raw source kind the caller names as visible; any other kind
+ *    (the owner, a relayed message, an unknown or missing kind) reads `[owner-input-redacted]`, because R1a does not tell
+ *    the owner from a member. Environment lines the harness adds on its own are left out of that judgment and never shown;
  *  - a line naming a credential place reads `[credential-content-redacted]`, and secret-looking values are blanked in the rest;
  *  - the audit row (metadata and the byte count only, never text) is written before anything is returned, and a failed
  *    write refuses the read (`audit-unavailable`);
@@ -27,6 +28,18 @@ export const OBSERVER_CONTEXT_TEXT_CAP = 2000
 export const OBSERVER_CONTEXT_RESPONSE_CAP = 24 * 1024
 export const OWNER_INPUT_REDACTED = '[owner-input-redacted]'
 export const CREDENTIAL_CONTENT_REDACTED = '[credential-content-redacted]'
+/**
+ * The input kinds the observer is shown (#1259). Both are set by the host only, and neither holds the owner's words or
+ * text from outside this team: the team assistant's own line (`a2a_user session prompt`) and the host's note of a decision
+ * on a proposal. `a2a-relay` is not here: one kind carries host dispatches, teammates and other hosts alike.
+ */
+export const OBSERVER_VISIBLE_INPUT_KINDS: ReadonlySet<string> = new Set(['a2a-team-assistant', 'consent-notice'])
+/**
+ * Lines the harness adds about the environment. They are never shown and they do not decide whether a turn's input is:
+ * most turns carry some, so judging by them would hide everything. Only kinds that cannot carry a person's or another
+ * session's words belong here; a kind not listed counts as input.
+ */
+export const OBSERVER_ENVIRONMENT_KINDS: ReadonlySet<string> = new Set(['runtime-context', 'time-context', 'skill-catalog', 'model-selection', 'tool-registry', 'ptc-mode', 'system-prompt'])
 
 export type ObserverContextView = 'summary' | 'turns' | 'errors'
 
@@ -133,10 +146,10 @@ export function redactContextText(text: string, cap = OBSERVER_CONTEXT_TEXT_CAP)
 }
 
 const inputOf = (turn: TranscriptTurn, agentKinds: ReadonlySet<string>): Pick<ContextTurn, 'inputKind' | 'inputText'> => {
-  const lines = turn.lines.filter(l => l.role === 'user')
+  const lines = turn.lines.filter(l => l.role === 'user' && !OBSERVER_ENVIRONMENT_KINDS.has(l.origin.kind))
   if (lines.length === 0) return { inputKind: null, inputText: null }
   const kind = lines[0]!.origin.kind
-  // Any line of the turn that is not plainly an agent's hides the turn's input: one owner line mixed in is enough.
+  // Any line of the turn that is not of a visible kind hides the turn's input: one owner line mixed in is enough.
   if (!lines.every(l => agentKinds.has(l.origin.kind))) return { inputKind: kind, inputText: OWNER_INPUT_REDACTED }
   return { inputKind: kind, inputText: redactContextText(lines.map(l => l.text).join(' ')) }
 }
@@ -185,7 +198,7 @@ export interface ObserverContextDeps {
   /** Whether the session is restricted: what it holds is never paraphrased. A check that throws reads as restricted. */
   readonly restricted?: (session: string) => boolean
   readonly now: () => number
-  /** Raw source kinds that are an agent's, never the owner's; everything else is hidden as the owner's. */
+  /** Raw source kinds whose text is shown ({@link OBSERVER_VISIBLE_INPUT_KINDS} on a real host); everything else is hidden as the owner's. */
   readonly agentKinds: ReadonlySet<string>
   /** Writes the audit row; false or a throw refuses the read. */
   readonly audit: (row: ObserverContextAudit) => boolean
