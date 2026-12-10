@@ -17,7 +17,7 @@ const state = async (url: string): Promise<Record<string, any>> => await globalT
 describe('r142 S6 observer vs outbound local auth', () => {
   for (const scope of [true, false]) {
     it(`scope=${String(scope)}: an unrelated allowlist change does not report this host's own outbound local row`, async () => {
-      const A = await bootNode({ name: 'A', session: 'mesh-r142', team: 'dsh', sessionNodes: true, teamScopeRouting: scope, settlementAuth: 'observe', home: tmpHome(), reply: () => '' } as never)
+      const A = await bootNode({ name: 'A', session: 'mesh-r142', team: 'dsh', sessionNodes: true, teamScope: scope, settlementAuth: 'observe', home: tmpHome(), reply: () => '' } as never)
       try {
         expect((await postJson(A.baseUrl, '/__dsh_a2a/join', { id: ID })).status).toBe(200)
         ;(A.agents.agent as any).steer = (p: unknown) => { A.steered.push(p) }

@@ -14,7 +14,7 @@ import { parseDisplayLabel } from './display-label.ts'
 export { parseDisplayLabel } from './display-label.ts'
 
 export interface OwnerSettings {
-  /** One switch for routing and information scope (owner ruling 2026-11-18); a stale teamScopeInfo line stays, ignored. */
+  /** One switch for routing and information scope (owner ruling 2026-11-18); legacy per-half keys are gone (#282 T1) and a stale line in the seed is not carried forward. */
   teamScope?: boolean
   announce?: boolean
   seatNames?: Record<string, string>
@@ -200,6 +200,7 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
   if (writes.length === 0) return { yaml: patchYaml, restartNeeded }
   // #812: a new config block starts from the lower layers' keys (JSON is YAML flow); the keys written now win.
   const written = new Set(writes.map(w => w.trim().split(':')[0]!))
+  // A stale legacy per-half key in the seed (teamScopeInfo, removed #282 T1) is not carried into a new config block.
   const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !(key === 'teamScopeInfo' && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
 
   if (entryStart === -1) {

@@ -20,7 +20,7 @@ function protect(ledger:TaskLedger,count:number,receiverId:string,authorTeam='be
  }
 }
 it.each([63,64])('F2 cold-wake admission uses capacity at the actual enqueue boundary: protected=%s',async count=>{
- const n=await bootNode({name:'capacity-race',session:'capacity-race',team:'beta',sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
+ const n=await bootNode({name:'capacity-race',session:'capacity-race',team:'beta',sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
  let release:(()=>void)|undefined;let wakeStarted:(()=>void)|undefined
  const started=new Promise<void>(r=>{wakeStarted=r}),gate=new Promise<void>(r=>{release=r})
  let ledger:TaskLedger|undefined
@@ -59,8 +59,8 @@ it.each([63,64])('F2 cold-wake admission uses capacity at the actual enqueue bou
 
 it.each(['card','response','final-birth'] as const)('F2 caller durable slot survives competing protected results at remote %s boundary',async boundary=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'sender-capacity',session:'sender-capacity',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'receiver-capacity',session:'receiver-capacity',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'sender-capacity',session:'sender-capacity',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'receiver-capacity',session:'receiver-capacity',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
  let callerLedger:TaskLedger|undefined,taskId='',filled=false,posts=0
  const reserve=TaskLedger.prototype.reserveDispatch,fetchCard=A2aClient.prototype.fetchCardDetail,route=A2aClient.prototype.routeDirect,track=TaskLedger.prototype.track
  const fill=()=>{
@@ -90,8 +90,8 @@ it.each(['card','response','final-birth'] as const)('F2 caller durable slot surv
 
 it.each(['full','reserve-write','accepted-write','unknown','refused'] as const)('F2 caller original reservation handles %s without an untracked second dispatch',async mode=>{
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'sender-fault',session:'sender-fault',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'receiver-fault',session:'receiver-fault',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'sender-fault',session:'sender-fault',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'receiver-fault',session:'receiver-fault',team:'beta',port:pb,peers:[au],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
  let senderLedger:TaskLedger|undefined,id='',posts=0
  const file=join(a.home,'a2a/tasks.json'),reserve=TaskLedger.prototype.reserveDispatch,route=A2aClient.prototype.routeDirect
  vi.spyOn(TaskLedger.prototype,'reserveDispatch').mockImplementation(function(this:TaskLedger,taskId:string,fingerprint:string){

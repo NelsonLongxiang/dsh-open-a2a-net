@@ -43,7 +43,7 @@ const mailRow = async (n: MeshNode, id: Id, transport: string) =>
 
 const step = async <X>(label: string, f: () => Promise<X>): Promise<X> => { try { return await f() } catch (e) { throw new Error(`${label}: ${String((e as Error).message)} ${String(((e as { cause?: Error }).cause)?.message ?? '')}`) } }
 const boot = async (settlementAuth: 'observe' | 'enforce', port: number, home: string) => {
-  const n = await bootNode({ name: 'A', session: 'mesh-gh125-rollback', team: 'dsh', sessionNodes: true, teamScopeRouting: true, settlementAuth, port, home, reply: () => '' })
+  const n = await bootNode({ name: 'A', session: 'mesh-gh125-rollback', team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, port, home, reply: () => '' })
   // The restart reuses the port: a keep-alive connection pooled for the stopped host is reset on first use. Read the state
   // until the new host answers, so the pool drops the stale connection before the test's own requests.
   await vi.waitFor(async () => { expect(await fetch(n.baseUrl + '/__dsh_a2a/state').then(r => r.status)).toBe(200) }, { timeout: 5000, interval: 100 })

@@ -11,8 +11,8 @@ const post=(n:MeshNode,path:string,body:unknown)=>nativeFetch(n.baseUrl+path,{me
 const state=(n:MeshNode)=>nativeFetch(n.baseUrl+'/__dsh_a2a/state',{headers:{Connection:'close'}}).then(r=>r.json())
 async function fixture(ttl=60000){
  const pa=await reservePort(),pb=await reservePort(),au='http://127.0.0.1:'+pa,bu='http://127.0.0.1:'+pb
- const a=await bootNode({name:'syncA',session:'syncA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScopeRouting:false,silent:true,asyncNudgeDelayMs:86400000})
- const b=await bootNode({name:'syncB',session:'syncB',team:'beta',port:pb,peers:[au],agentId:id,sessionNodes:true,teamScopeRouting:false,silent:true,flushTimeoutMs:80,taskStaleTtlMs:ttl,asyncNudgeDelayMs:86400000})
+ const a=await bootNode({name:'syncA',session:'syncA',team:'alpha',port:pa,peers:[bu],sessionNodes:true,teamScope: false, silent:true,asyncNudgeDelayMs:86400000})
+ const b=await bootNode({name:'syncB',session:'syncB',team:'beta',port:pb,peers:[au],agentId:id,sessionNodes:true,teamScope: false, silent:true,flushTimeoutMs:80,taskStaleTtlMs:ttl,asyncNudgeDelayMs:86400000})
  for(const n of[a,b])await post(n,'/__dsh_a2a/join',{id:String(n.agents.agent!.id)})
  const key=generateKeyPairSync('ed25519').privateKey
  await post(a,'/__dsh_a2a/cli-deposit',{action:'publish',card:JSON.stringify(signCard({name:'sync-cli',session:'sync-cli',team:cli,capabilities:{route:true,async:true},expiresAt:Date.now()+3600000},key))})

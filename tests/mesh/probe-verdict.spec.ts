@@ -8,7 +8,7 @@ import { bootNode, craftCard, ghostNode, reservePort, runContext, type MeshNode 
 import { PROBE_MAX_LATENCY_CAP_MS, PROBE_MAX_LATENCY_MS, probeLatencyBound } from '../../src/tools/info.ts'
 
 // Scope-off: these rows test the probe's verdict, not team admission.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 type Row = { url: string; reachable: boolean; verdict?: string; ms?: number; error?: string }
 const probe = async (node: MeshNode, args: Record<string, unknown> = {}): Promise<Row[]> =>
   (await node.ctx.tools.get('a2a_probe')?.execute(args, runContext()) as { results: Row[] }).results

@@ -31,7 +31,7 @@ const viaRuntime = async (n: MeshNode, name: string) => {
 describe('read tools validate against their own output schema (real runtime, real cross-host rows)', () => {
   it('a2a_tasks / a2a_status / a2a_whoami / a2a_teams answer on both hosts after a cross-host canvas task', async () => {
     const pA = await reservePort(); const pB = await reservePort()
-    const scoped = { sessionNodes: true, settlementAuth: 'observe', teamScopeRouting: true, teamScopeInfo: true }
+    const scoped = { sessionNodes: true, settlementAuth: 'observe', teamScope: true }
     const A = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: A_ID, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...scoped } as never)
     const B = await bootNode({ name: 'B', session: 'hostB', team: 'cargo', agentId: B_ID, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome(), ...scoped } as never)
     try {
@@ -68,7 +68,7 @@ describe('read tools validate against their own output schema (real runtime, rea
     // Production feedback 2026-11-14: the full listing failed the output schema while a peer was down; a query that
     // filtered those rows out hid it.
     const pA = await reservePort(); const pB = await reservePort()
-    const open = { sessionNodes: true, teamScopeInfo: false, cardCacheTtlMs: 50 }
+    const open = { sessionNodes: true, teamScope: false, cardCacheTtlMs: 50 }
     const A = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: A_ID, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...open } as never)
     const B = await bootNode({ name: 'B', session: 'hostB', team: 'cargo', agentId: B_ID, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome(), ...open } as never)
     let bDown = false

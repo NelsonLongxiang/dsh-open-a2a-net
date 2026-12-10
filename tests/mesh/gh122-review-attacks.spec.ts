@@ -38,8 +38,8 @@ const directPost = async (url: string, body: unknown, headers: Record<string, st
 
 async function canvasPair(mode: 'observe' | 'enforce', extraA: Record<string, unknown> = {}) {
   const pA = await reservePort(); const pB = await reservePort()
-  const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeRouting: true, settlementAuth: mode, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...extraA } as never)
-  const B = await bootNode({ name: 'B', session: 'hostB', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeRouting: true, settlementAuth: mode, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome() } as never)
+  const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, settlementAuth: mode, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...extraA } as never)
+  const B = await bootNode({ name: 'B', session: 'hostB', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, settlementAuth: mode, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome() } as never)
   for (const [n, mine] of [[A, A_ID], [B, B_ID]] as const) {
     expect((await postJson(n.baseUrl, '/__dsh_a2a/join', { id: mine })).status).toBe(200)
     await postJson(n.baseUrl, '/__dsh_a2a/canvas', { action: 'create', name: 'ops' })
@@ -125,7 +125,7 @@ describe('#114 S4 review of PR #140: off-chain settlement under enforce stays re
 
   for (const scope of [false, true]) {
     it(`P1-1 scope=${String(scope)}: an impostor naming A's own session cannot close a CLI's inbound task nor write /a2a/query`, async () => {
-      const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeRouting: scope, settlementAuth: 'enforce', port: await reservePort(), home: tmpHome() })
+      const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: scope, settlementAuth: 'enforce', port: await reservePort(), home: tmpHome() })
       const imp = await impostorCard('dsh')
       try {
         expect((await postJson(A.baseUrl, '/__dsh_a2a/join', { id: A_ID })).status).toBe(200)
@@ -150,8 +150,8 @@ describe('#114 S4 review of PR #140: off-chain settlement under enforce stays re
   it('P2-1 (observe): a task to another host\'s bare process team, answered by its auto-receipt, settles as host-face', async () => {
     const pA = await reservePort()
     // This host-face settlement case has no operator team link; scope admission is tested separately above.
-    const B = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, settlementAuth: 'observe', peers: [`http://127.0.0.1:${String(pA)}`] })
-    const A = await bootNode({ name: 'alpha', session: 'mesh-alpha', team: 'alpha', agentId: A_ID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, settlementAuth: 'observe', port: pA, peers: [B.baseUrl] })
+    const B = await bootNode({ name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, teamScope: false, settlementAuth: 'observe', peers: [`http://127.0.0.1:${String(pA)}`] })
+    const A = await bootNode({ name: 'alpha', session: 'mesh-alpha', team: 'alpha', agentId: A_ID, sessionNodes: true, teamScope: false, settlementAuth: 'observe', port: pA, peers: [B.baseUrl] })
     try {
       await postJson(A.baseUrl, '/__dsh_a2a/join', { id: A_ID })
       delayed(B)

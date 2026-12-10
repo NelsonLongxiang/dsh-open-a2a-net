@@ -109,8 +109,8 @@ describe('#282 S4-T0: receipt outbox reads unified ownerTeamScopeRouting (both s
     } finally { await f.dispose() }
   })
 
-  it('T0-3: legacy teamScopeRouting: false (with teamScope omitted) remains open for backward compatibility', async () => {
-    const f = await setupPair({ bConfig: { teamScopeRouting: false, teamScopeInfo: false }, linkPeerOnB: false, bIsInitiator: false })
+  it('T0-3: teamScope: false remains open for backward compatibility (one switch, no per-half keys since #282 T1)', async () => {
+    const f = await setupPair({ bConfig: { teamScope: false }, linkPeerOnB: false, bIsInitiator: false })
     try {
       await f.injectLegacyTask('t0-3')
       const out = await f.sendReceipt('t0-3')

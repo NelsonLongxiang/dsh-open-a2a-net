@@ -136,7 +136,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('D-4 in process: a same-host caller owes the debt (its local row is the slot); the identity\'s receipt settles it', async () => {
     const SID = 'session-0123456789abcdef'
-    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-owes-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScope: false, port: await reservePort() })
     try {
       await deposit(a, OWER, true)
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: SID })).status).toBe(200)
@@ -168,7 +168,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
 
   it('#404 in process: a plain identity\'s mailbox is final for a same-host caller, as on the wire — no debt, no slot', async () => {
     const SID = 'session-0123456789abcdef'
-    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-plain-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: await reservePort() })
+    const a = await bootNode({ settlementAuth: 'observe', name: 'A', session: 'mesh-plain-local', team: 'dsh', agentId: SID, sessionNodes: true, teamScope: false, port: await reservePort() })
     try {
       await deposit(a, OTHER, false)
       expect((await postJson(a.baseUrl, '/__dsh_a2a/join', { id: SID })).status).toBe(200)

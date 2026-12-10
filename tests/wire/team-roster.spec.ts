@@ -117,7 +117,7 @@ async function mountHost(overrides: Partial<Config> = {}, canvas: Record<string,
 
 describe('roster teams are removed (#282)', () => {
   it('no join tool and no roster route; an old roster file and allowlist admit nobody', async () => {
-    const old = { teamScopeRouting: true, announce: true, teamJoinAllowlist: ['dsh/review-gate'] } as unknown as Partial<Config>
+    const old = { teamScope: true, announce: true, teamJoinAllowlist: ['dsh/review-gate'] } as unknown as Partial<Config>
     const { ctx, port, route } = await mountHost(old, {}, { 'agent-1': ['dsh/review-gate', 'dsh'], 'session-abcdef12-0000-0000-0000-000000000000': ['dsh'] })
     try {
       expect(ctx.tools.get('a2a_team_join')).toBeUndefined()
@@ -153,14 +153,14 @@ describe('boot tells a host that still carries roster inputs (#282)', () => {
 
 describe('S3 team-scoped routing admission', () => {
   it('refuses a teamless session caller and a mismatched team when enforcement is on', async () => {
-    const { ctx, route } = await mountHost({ teamScopeRouting: true })
+    const { ctx, route } = await mountHost({ teamScope: true })
     const exec = { agent: { id: SessionId('agent-1') } }
     const teamless = await route?.execute({ team: 'dsh/anything', message: 'q' }, exec) as { ok: boolean; error?: string }
     expect(teamless?.ok).toBe(false)
     expect(teamless?.error).toContain('has declared no team membership')
     await ctx.fiber.dispose()
     // A session with a seat of its own is told which teams it does have.
-    const seeded = await mountHost({ teamScopeRouting: true }, { 'review-gate': ['agent-1'] })
+    const seeded = await mountHost({ teamScope: true }, { 'review-gate': ['agent-1'] })
     const mismatched = await seeded.route?.execute({ team: 'dsh/other-team', message: 'q' }, exec) as { ok: boolean; error?: string }
     expect(mismatched?.ok).toBe(false)
     expect(mismatched?.error).toContain('requires declared membership')
@@ -169,7 +169,7 @@ describe('S3 team-scoped routing admission', () => {
   })
 
   it('a member caller passes admission (fails later on resolution) and host-side callers stay exempt', async () => {
-    const { ctx, route } = await mountHost({ teamScopeRouting: true }, { pair: ['agent-1', 'dsh/nowhere-0000'] })
+    const { ctx, route } = await mountHost({ teamScope: true }, { pair: ['agent-1', 'dsh/nowhere-0000'] })
     const exec = { agent: { id: SessionId('agent-1') } }
     // Admission passes; dispatch then fails the normal resolution way —
     // the scope gate must not be the error a member sees.
@@ -270,7 +270,7 @@ describe('a peer that still publishes teamMemberships (#282)', () => {
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
-    apply(ctx, makeConfig({ peers: ['http://peer-x'], dshHome: home, teamScopeInfo: false }))
+    apply(ctx, makeConfig({ peers: ['http://peer-x'], dshHome: home, teamScope: false }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     const listed = await ctx.tools.get('a2a_teams')?.execute({}, { agent: undefined } as never) as { ok: boolean; teams: Array<Record<string, unknown>> }
     expect(listed.ok).toBe(true)
@@ -316,7 +316,7 @@ describe('S3 phase-3 enforcement (default-on + inbound shared-team admission)', 
   const joinNet = async (port: number): Promise<void> => {
     await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/join`, { method: 'POST', body: JSON.stringify({ id: 'agent-1' }) })
   }
-  // The schema default (teamScopeRouting: true) is injected by the loader
+  // The schema default (teamScope: true) is injected by the loader
   // in production; unit tests pass it explicitly to simulate the
   // loader-resolved runtime config — see the three behavior tests below.
 
@@ -326,7 +326,7 @@ describe('S3 phase-3 enforcement (default-on + inbound shared-team admission)', 
   it('local unteamed caller is refused on the spot; a canvas seat passes', async () => {
     // Round 1: no seat anywhere — the caller is teamless.
     const home = mkdtempSync(join(tmpdir(), 'a2a-s3-p3-local-'))
-    const { ctx, port } = await mount({ teamScopeRouting: true, dshHome: home })
+    const { ctx, port } = await mount({ teamScope: true, dshHome: home })
     await joinNet(port)
     const refused = await direct(port, callerTeam, callerTeam)
     // The caller is the joined node itself, but it sits nowhere — a
@@ -337,7 +337,7 @@ describe('S3 phase-3 enforcement (default-on + inbound shared-team admission)', 
     const home2 = mkdtempSync(join(tmpdir(), 'a2a-s3-p3-local2-'))
     seedCanvas(home2, { pair: [sessionId] })
     writeFileSync(join(home2, 'a2a', 'joined.json'), JSON.stringify({ sessions: [sessionId] }))
-    const mounted = await mount({ teamScopeRouting: true, dshHome: home2 })
+    const mounted = await mount({ teamScope: true, dshHome: home2 })
     const allowed = await direct(mounted.port, callerTeam, callerTeam)
     // The gate's verdict is what this test proves; whatever comes after
     // (dispatch-layer text) is out of scope here.
@@ -368,7 +368,7 @@ describe('S3 phase-3 enforcement (default-on + inbound shared-team admission)', 
       return realFetch(url, init as never)
     })
     const home = mkdtempSync(join(tmpdir(), 'a2a-s3-p3-remote-'))
-    const { ctx, port } = await mount({ teamScopeRouting: true, dshHome: home, peers: ['http://peer-remote'] })
+    const { ctx, port } = await mount({ teamScope: true, dshHome: home, peers: ['http://peer-remote'] })
     await joinNet(port)
     // First contact: no operator link exists — refused immediately. The
     // old fail-open window (learn-and-admit-once) is gone with N3.
@@ -412,7 +412,7 @@ describe('discovery invisibility for unjoined sessions (owner ruling B)', () => 
     await ctx.plugin(TimerService)
     await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
     await ctx.plugin(FakeAgentsService)
-    apply(ctx, makeConfig({ teamScopeRouting: true, dshHome: home, announce: true }))
+    apply(ctx, makeConfig({ teamScope: true, dshHome: home, announce: true }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     const card = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/.well-known/agent-card.json`, { headers: envelopeFor(home, port, 'dsh') })).json() as { sessionTeams?: Array<{ team: string }> }
     // No session in this bare harness joined the network: the card must not

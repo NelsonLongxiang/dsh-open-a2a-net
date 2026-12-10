@@ -123,7 +123,7 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       expect(who.teamScope).toBe(true)
       expect(who.teamScopeRouting).toBe(true)
       // A panel from before writes the old name: it now turns the same one switch.
-      const legacy = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScopeInfo: false }) })).json() as { ok: boolean }
+      const legacy = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScope: false }) })).json() as { ok: boolean }
       expect(legacy.ok).toBe(true)
       const opened = await ctx.tools.get('a2a_whoami')?.execute({}, { signal: new AbortController().signal, agent } as never) as { teamScope?: boolean; teamScopeRouting?: boolean }
       expect(opened.teamScope).toBe(false)

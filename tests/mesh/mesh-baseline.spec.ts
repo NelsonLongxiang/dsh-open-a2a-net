@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { bootNode, postJson, reservePort, runContext, steerText, type MeshNode } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
-const LEGACY_OPEN_SCOPE = { teamScopeRouting: false, teamScopeInfo: false } as const
+const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('the decentralized client opens no socket') })
@@ -36,7 +36,7 @@ async function mutualPair(): Promise<{ alpha: MeshNode; cargo: MeshNode }> {
   // receipt contract branches on caller routability, and the closed loop
   // under test is the one where the peer CAN send the receipt back.
   // Wire and ledger baselines predate operator team membership: scope-off is explicit for this seam.
-  const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha/1a2b3c4d', team: 'alpha', sessionNodes: true, teamScopeRouting: false, teamScopeInfo: false, port: portA, peers: [cargo.baseUrl] })
+  const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha/1a2b3c4d', team: 'alpha', sessionNodes: true, teamScope: false, port: portA, peers: [cargo.baseUrl] })
   return { alpha, cargo }
 }
 
@@ -72,7 +72,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
     const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo' })
     const alphaPort = await reservePort()
     const relay = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'relay', session: 'mesh-relay', team: 'relay', peers: [cargo.baseUrl, 'http://127.0.0.1:' + alphaPort] })
-    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl] })
+    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScope: false, peers: [relay.baseUrl] })
     try {
       // The search pass chases one referral hop: relay's card offers cargo.
       // VISIBILITY still rides the whole tracked set (gh#8 scoped the fix
@@ -93,7 +93,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
       // #282 S4: the retired referralTeamResolution migration flag is removed —
       // even if a legacy config still carries `referralTeamResolution: true`,
       // gossip-learned peers never bind team names; only seeds/delegates do.
-      const alphaLegacy = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScopeInfo: false, peers: [relay.baseUrl], referralTeamResolution: true } as Parameters<typeof bootNode>[0])
+      const alphaLegacy = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', port: alphaPort, teamScope: false, peers: [relay.baseUrl], referralTeamResolution: true } as Parameters<typeof bootNode>[0])
       await alphaLegacy.ctx.tools.get('a2a_teams')?.execute({ query: 'cargo' }, runContext())
       const legacy = await alphaLegacy.ctx.tools.get('a2a_route')?.execute({ team: 'cargo', message: 'via gossip' }, runContext()) as { ok: boolean; error?: string }
       expect(legacy.ok).toBe(false)
@@ -151,7 +151,7 @@ describe('mesh baseline — real cross-machine closed loops', () => {
     const cargoPort = await reservePort()
     const alphaPort = await reservePort()
     const cargo = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', sessionNodes: true, port: cargoPort, peers: [`http://127.0.0.1:${String(alphaPort)}`] })
-    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', teamScopeInfo: false, port: alphaPort, peers: [`http://127.0.0.1:${String(cargoPort)}`] })
+    const alpha = await bootNode({ settlementAuth: 'observe', ...LEGACY_OPEN_SCOPE, name: 'alpha', session: 'mesh-alpha', team: 'alpha', teamScope: false, port: alphaPort, peers: [`http://127.0.0.1:${String(cargoPort)}`] })
     try {
       // cargo's agent went live at boot (harness) and now joins the network
       // from its own host.

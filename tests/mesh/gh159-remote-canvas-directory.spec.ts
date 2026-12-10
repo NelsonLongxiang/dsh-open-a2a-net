@@ -37,8 +37,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('lists a linked member canvas, routes to its owner, and withholds an unrelated canvas', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)], cardCacheTtlMs: 30_000 })
-    const b = await bootNode({ name: 'B', session: 'gh159-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)], cardCacheTtlMs: 30_000 })
+    const a = await bootNode({ name: 'A', session: 'gh159-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)], cardCacheTtlMs: 30_000 })
+    const b = await bootNode({ name: 'B', session: 'gh159-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)], cardCacheTtlMs: 30_000 })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -89,8 +89,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
       if (String(input) === base(pb) + '/a2a/direct') deliveries.push(String(init?.body ?? ''))
       return await nativeFetch(input, init)
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-cold-nonmember-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-cold-nonmember-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-cold-nonmember-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-cold-nonmember-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -106,8 +106,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('routes a joined remote canvas member from a cold peer-card cache', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-cold-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-cold-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-cold-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-cold-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -125,8 +125,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
     const pa = await reservePort()
     const pb = await reservePort()
     const nestedId = 'session-abcdef1233334444'
-    const a = await bootNode({ name: 'A', session: 'gh159-nested-a', team: 'home', agentId: A_ID, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-nested-b', team: 'zone-canvas', agentId: nestedId, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-nested-a', team: 'home', agentId: A_ID, sessionNodes: true, teamScope: false, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-nested-b', team: 'zone-canvas', agentId: nestedId, sessionNodes: true, teamScope: false, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: nestedId })
@@ -172,8 +172,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
     const otherUrl = base((other.address() as AddressInfo).port)
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-two-owners-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [otherUrl, base(pb)], cardCacheTtlMs: 30_000 })
-    const b = await bootNode({ name: 'B', session: 'gh159-two-owners-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)], cardCacheTtlMs: 30_000 })
+    const a = await bootNode({ name: 'A', session: 'gh159-two-owners-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [otherUrl, base(pb)], cardCacheTtlMs: 30_000 })
+    const b = await bootNode({ name: 'B', session: 'gh159-two-owners-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)], cardCacheTtlMs: 30_000 })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -202,7 +202,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       sessionTeams: [{ team, name: 'session', description: '' }],
     })
     const localId = 'session-abcdef1233334444'
-    const a = await bootNode({ name: 'A', session: 'gh159-local-session-only', team: 'zone/canvas', agentId: localId, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, peers: [peer.baseUrl] })
+    const a = await bootNode({ name: 'A', session: 'gh159-local-session-only', team: 'zone/canvas', agentId: localId, sessionNodes: true, teamScope: false, peers: [peer.baseUrl] })
     try {
       await post(a, '/__dsh_a2a/join', { id: localId })
       const result = await a.ctx.tools.get('a2a_route')!.execute({ team, message: 'local session', async: true }, runContext()) as Route
@@ -219,7 +219,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       canvasOrg: [{ name: 'abcdef12', team, members: ['zone/22222222'] }],
     })
     const localId = 'session-abcdef1233334444'
-    const a = await bootNode({ name: 'A', session: 'gh159-local-session', team: 'zone/canvas', agentId: localId, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, peers: [remote.baseUrl] })
+    const a = await bootNode({ name: 'A', session: 'gh159-local-session', team: 'zone/canvas', agentId: localId, sessionNodes: true, teamScope: false, peers: [remote.baseUrl] })
     try {
       await post(a, '/__dsh_a2a/join', { id: localId })
       const result = await a.ctx.tools.get('a2a_route')!.execute({ team, message: 'ambiguous payload', async: true }, runContext()) as Route
@@ -245,7 +245,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       started()
     })
     await new Promise<void>((resolve, reject) => { peer.once('error', reject); peer.listen(0, '127.0.0.1', resolve) })
-    const a = await bootNode({ name: 'A', session: 'gh159-aborted-remote', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeRouting: true, peers: [base((peer.address() as AddressInfo).port)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-aborted-remote', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, peers: [base((peer.address() as AddressInfo).port)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       const abort = new AbortController()
@@ -263,8 +263,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('preserves local-first for an existing local canvas with a same-named remote group', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-local-owner-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-local-owner-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-local-owner-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-local-owner-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     const localSteers: unknown[] = []
     const localId = 'session-cccccccc33334444'
     const localAgent = { id: SessionId(localId), session: { events: [] }, steer: (payload: unknown) => { localSteers.push(payload) }, followup(message:unknown){this.steer(message)} }
@@ -292,8 +292,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('#282 S2: an owner-qualified id picks that owner over a same-named local canvas; our own fingerprint stays local', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh282-qualified-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh282-qualified-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh282-qualified-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh282-qualified-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     const localSteers: unknown[] = []
     const localId = 'session-cccccccc33334444'
     const localAgent = { id: SessionId(localId), session: { events: [] }, steer: (payload: unknown) => { localSteers.push(payload) }, followup(message:unknown){this.steer(message)} }
@@ -355,8 +355,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
       if (String(input) === other.baseUrl + '/a2a/direct') deliveries.push(String(init?.body ?? ''))
       return await nativeFetch(input, init)
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-one-owner-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [other.baseUrl, base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-one-owner-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-one-owner-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [other.baseUrl, base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-one-owner-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -384,8 +384,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
       if (String(input) === other.baseUrl + '/a2a/direct') deliveries.push(String(init?.body ?? ''))
       return await nativeFetch(input, init)
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-two-groups-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [other.baseUrl, base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-two-groups-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-two-groups-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [other.baseUrl, base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-two-groups-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -412,8 +412,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
       if (String(input) === base(pb) + '/a2a/direct') deliveries.push(String(init?.body ?? ''))
       return await nativeFetch(input, init)
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-collision-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-collision-b', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, exposureExcerpt, port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-collision-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-collision-b', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, exposureExcerpt, port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: A_ID })
@@ -432,8 +432,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('still discovers and routes an unambiguous canvas when its owner hides excerpts', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-off-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-off-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, exposureExcerpt: 'off', port: pb, peers: [base(pa)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-off-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-off-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: true, exposureExcerpt: 'off', port: pb, peers: [base(pa)] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -467,7 +467,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       res.writeHead(404); res.end()
     })
     await new Promise<void>((resolve, reject) => { peer.once('error', reject); peer.listen(0, '127.0.0.1', resolve) })
-    const a = await bootNode({ name: 'A', session: 'gh159-host-face', team: 'home', teamScopeInfo: false, teamScopeRouting: true, peers: [base((peer.address() as AddressInfo).port)] })
+    const a = await bootNode({ name: 'A', session: 'gh159-host-face', team: 'home', teamScope: false, peers: [base((peer.address() as AddressInfo).port)] })
     try {
       // Agent-less host calls are exempt from teamScopeRouting; the peer can
       // still refuse under its own existing delivery rules.
@@ -490,7 +490,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       ...signCard({ name: 'relay', session: 'gh159-relay', team: 'relay', capabilities: { roster: true }, expiresAt: Date.now() + 60_000 }, key.privateKey),
       peers: [rogue.baseUrl],
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-seed-check', team: 'home', teamScopeInfo: false, teamScopeRouting: false, peers: [relay.baseUrl] })
+    const a = await bootNode({ name: 'A', session: 'gh159-seed-check', team: 'home', teamScope: false, peers: [relay.baseUrl] })
     try {
       // Existing open discovery may show referral-learned rows. Resolution is
       // still restricted to the operator's seed/delegate set (N9).
@@ -531,7 +531,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
       ...signCard({ name: 'relay', session: 'gh159-collision-relay', team: 'relay', capabilities: { roster: true }, expiresAt: Date.now() + 60_000 }, relayKey.privateKey),
       peers: [peerUrl],
     })
-    const a = await bootNode({ name: 'A', session: 'gh159-referral-local', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, teamScopeRouting: true, referralLearning: true, peers: [relay.baseUrl, peerUrl], cardCacheTtlMs: 30_000 })
+    const a = await bootNode({ name: 'A', session: 'gh159-referral-local', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: true, referralLearning: true, peers: [relay.baseUrl, peerUrl], cardCacheTtlMs: 30_000 })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       const context = runContext(a.agents.agent)
@@ -559,7 +559,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
     const rosterHome = tmpHome()
     mkdirSync(join(rosterHome, 'a2a'), { recursive: true })
     writeFileSync(join(rosterHome, 'a2a', 'teams.json'), JSON.stringify({ memberships: [{ session: A_ID, teams: ['team/shared'] }] }))
-    const a = await bootNode({ name: 'A', session: 'gh159-roster-scope', team: 'home', agentId: A_ID, sessionNodes: true, teamScopeInfo: true, peers: [peer.baseUrl], home: rosterHome })
+    const a = await bootNode({ name: 'A', session: 'gh159-roster-scope', team: 'home', agentId: A_ID, sessionNodes: true, teamScope: true, peers: [peer.baseUrl], home: rosterHome })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       const listed = await a.ctx.tools.get('a2a_teams')!.execute({ query: team }, runContext(a.agents.agent)) as Directory
@@ -570,8 +570,8 @@ describe('gh#159 remote canvas discovery and routing', () => {
   it('does not expose or route a one-sided unlinked peer canvas', async () => {
     const pa = await reservePort()
     const pb = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'gh159-unlinked-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, port: pa, peers: [base(pb)] })
-    const b = await bootNode({ name: 'B', session: 'gh159-unlinked-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScopeInfo: false, teamScopeRouting: false, port: pb, peers: [] })
+    const a = await bootNode({ name: 'A', session: 'gh159-unlinked-a', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: false, port: pa, peers: [base(pb)] })
+    const b = await bootNode({ name: 'B', session: 'gh159-unlinked-b', team: 'dsh', agentId: B_ID, sessionNodes: true, teamScope: false, port: pb, peers: [] })
     try {
       await post(a, '/__dsh_a2a/join', { id: A_ID })
       await post(b, '/__dsh_a2a/join', { id: B_ID })
@@ -589,7 +589,7 @@ describe('gh#159 remote canvas discovery and routing', () => {
     const key = generateKeyPairSync('ed25519')
     const card = signCard({ name: 'signed', session: 'gh159-bad', team: 'rogue', capabilities: { roster: true }, expiresAt: Date.now() + 60_000 }, key.privateKey)
     const bad = await ghostNode({ ...card, name: 'tampered', canvasOrg: [{ name: 'ops', team: 'rogue/canvas/ops', members: ['rogue/12345678'] }] })
-    const a = await bootNode({ name: 'A', session: 'gh159-bad-card', team: 'home', teamScopeInfo: false, teamScopeRouting: false, peers: [bad.baseUrl] })
+    const a = await bootNode({ name: 'A', session: 'gh159-bad-card', team: 'home', teamScope: false, peers: [bad.baseUrl] })
     try {
       const listed = await a.ctx.tools.get('a2a_teams')!.execute({ query: 'ops' }, runContext()) as Directory
       expect(listed.teams.some(row => row.team === 'rogue/canvas/ops')).toBe(false)

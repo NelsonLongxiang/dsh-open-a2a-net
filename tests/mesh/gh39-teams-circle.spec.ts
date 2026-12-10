@@ -71,7 +71,7 @@ async function mount(scopeInfo: boolean): Promise<Mounted> {
     dshHome: home,
     cardTtlMs: 172_800_000,
     teamJoinAllowlist: ['*'],
-    teamScopeInfo: scopeInfo,
+    teamScope: scopeInfo,
   } as Config)
   for (const agent of [a, b, c]) ctx.emit('agent/created', { agent })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
@@ -117,7 +117,7 @@ describe('gh#39 teams listing follows the caller circle', () => {
     }
   }, 30_000)
 
-  it('open plane (teamScopeInfo: false): A sees every local session row', async () => {
+  it('open plane (): A sees every local session row', async () => {
     const m = await mount(false)
     try {
       const listed = await m.tools<{ ok: boolean; teams: Array<{ team: string }>; note?: string }>('a2a_teams', {}, m.a)

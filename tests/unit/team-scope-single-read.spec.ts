@@ -1,9 +1,10 @@
 /**
- * #282 S4-T0 source guard (T0-6):
- * Before legacy `teamScopeRouting` / `teamScopeInfo` keys can be removed from schema (S4-T1),
+ * #282 S4-T0/T1 source guard:
+ * T1 (this spec) removed the legacy `teamScopeRouting` / `teamScopeInfo` keys from the schema, so
  * every runtime read under `src/` must go through the single resolution block in `src/index.ts`
  * (`ownerTeamScopeRouting` / `ownerTeamScopeInfo`), and user-facing guidance in `src/tools/info.ts`
- * must point to the unified `teamScope: false` switch rather than `teamScopeInfo: false`.
+ * must point to the unified `teamScope` switch and never name the removed per-half keys.
+ * The guard now REJECTS any legacy read coming back (zero tolerance — the fallback is gone).
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
@@ -36,21 +37,35 @@ describe('#282 S4-T0: teamScope legacy config reads stay confined to the single 
         }
       })
     }
-    expect(hits.length).toBeGreaterThan(0)
-    // Only the single boot-time resolution block in src/index.ts (ownerTeamScopeInfo / ownerTeamScopeRouting + deprecation warning).
-    for (const hit of hits) {
-      expect(hit.file, `${hit.file}:${String(hit.line)} -> ${hit.text}`).toBe('src/index.ts')
-      const allowedResolverLine =
-        /let ownerTeamScope(?:Info|Routing)\s*=\s*\(config\.teamScope\s*\?\?\s*config\.teamScope(?:Info|Routing)\)\s*===\s*true/.test(hit.text)
-        || /if\s*\(config\.teamScope\s*===\s*undefined\s*&&\s*\(config\.teamScopeInfo\s*===\s*false\s*\|\|\s*config\.teamScopeRouting\s*===\s*false\)\)/.test(hit.text)
-      expect(allowedResolverLine, `unexpected legacy config read at ${hit.file}:${String(hit.line)}: ${hit.text}`).toBe(true)
-    }
-    expect(hits).toHaveLength(3)
+    // T1 rejection: the legacy reads are GONE — any regression here is refused outright.
+    expect(hits, `legacy teamScopeRouting/teamScopeInfo reads must stay removed (#282 T1): ${JSON.stringify(hits)}`).toHaveLength(0)
   })
 
-  it('src/tools/info.ts guidance points operators to unified teamScope: false, not deprecated teamScopeInfo: false', () => {
+  it('T1: the schema no longer defines teamScopeRouting / teamScopeInfo; teamScope defaults on', () => {
+    const config = readFileSync(join(SRC, 'config.ts'), 'utf8')
+    expect(config).not.toMatch(/teamScopeRouting\s*:\s*s\.boolean\(\)/)
+    expect(config).not.toMatch(/teamScopeInfo\s*:\s*s\.boolean\(\)/)
+    expect(config).not.toContain('readonly teamScopeRouting')
+    expect(config).not.toContain('readonly teamScopeInfo')
+    expect(config).toContain('teamScope: s.boolean().default(true)')
+  })
+
+  it('T1: a config still carrying the legacy keys is told they are no longer supported and they are ignored', () => {
+    const index = readFileSync(join(SRC, 'index.ts'), 'utf8')
+    // The resolver must not fall back to the legacy keys any more.
+    expect(index).not.toContain('config.teamScope ?? config.teamScopeRouting')
+    expect(index).not.toContain('config.teamScope ?? config.teamScopeInfo')
+    // The rejection warning names the keys and says they are ignored.
+    expect(index).toContain('no longer supported')
+    expect(index).toContain('legacyScopeKeys')
+    // Resolution reads the one switch only.
+    expect(index).toContain('config.teamScope === true')
+  })
+
+  it('src/tools/info.ts guidance mentions the unified teamScope switch and never the removed per-half keys', () => {
     const info = readFileSync(join(SRC, 'tools/info.ts'), 'utf8')
     expect(info).not.toContain('teamScopeInfo: false')
+    expect(info).not.toContain('teamScopeRouting: false')
     expect(info).toContain('teamScope: false')
   })
 })

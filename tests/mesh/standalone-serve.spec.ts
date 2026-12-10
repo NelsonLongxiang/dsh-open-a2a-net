@@ -56,10 +56,10 @@ describe('a2a-net serve: a standalone network node', () => {
     const pa = await reservePort(), pb = await reservePort()
     const aUrl = 'http://127.0.0.1:' + pa
     const nodeHome = mkdtempSync(join(tmpdir(), 'serve-node-'))
-    const opts = nodeConfig({ team: 'alpha', agentName: 'standalone', session: 'standalone-a', peers: ['http://127.0.0.1:' + pb], settlementAuth: 'enforce', teamScopeRouting: true, teamScopeInfo: true, cardCacheTtlMs: 0, forwardDirect: true }, { port: String(pa), home: nodeHome })
+    const opts = nodeConfig({ team: 'alpha', agentName: 'standalone', session: 'standalone-a', peers: ['http://127.0.0.1:' + pb], settlementAuth: 'enforce', teamScope: true, cardCacheTtlMs: 0, forwardDirect: true }, { port: String(pa), home: nodeHome })
     let a = await startNode(opts)
     cleanupBeforeTempDirs(() => a.close())
-    const b: MeshNode = await bootNode({ name: 'B', session: 'serve-target', team: 'beta', agentId: targetId, port: pb, peers: [aUrl], sessionNodes: true, teamScopeRouting: true, teamScopeInfo: true, settlementAuth: 'enforce', forwardDirect: true, cardCacheTtlMs: 0 } as never)
+    const b: MeshNode = await bootNode({ name: 'B', session: 'serve-target', team: 'beta', agentId: targetId, port: pb, peers: [aUrl], sessionNodes: true, teamScope: true, settlementAuth: 'enforce', forwardDirect: true, cardCacheTtlMs: 0 } as never)
     const cliHome = mkdtempSync(join(tmpdir(), 'serve-cli-'))
     try {
       writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({ name: 'serve-cli', uuid: 'a1b2c3d4e5f60718', handle, home: aUrl, privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }) }), { mode: 0o600 })

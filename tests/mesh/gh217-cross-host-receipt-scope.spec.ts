@@ -27,7 +27,7 @@ describe('gh#217 cross-host auto-receipt with routing scope on', () => {
     it(`${sameZone ? 'one zone' : 'two zones'}: the member host's auto-receipt settles the caller's row, nothing refused`, async () => {
       const pA = await reservePort(); const pB = await reservePort()
       const zA = 'alpha'; const zB = sameZone ? 'alpha' : 'cargo'
-      const scoped = { sessionNodes: true, settlementAuth: 'enforce', teamScopeRouting: true, teamScopeInfo: true }
+      const scoped = { sessionNodes: true, settlementAuth: 'enforce', teamScope: true }
       const A = await bootNode({ name: 'A', session: 'hostA', team: zA, agentId: A_ID, port: pA, peers: [`http://127.0.0.1:${pB}`], home: tmpHome(), ...scoped } as never)
       const B = await bootNode({ name: 'B', session: 'hostB', team: zB, agentId: B_ID, port: pB, peers: [`http://127.0.0.1:${pA}`], home: tmpHome(), ...scoped } as never)
       try {
