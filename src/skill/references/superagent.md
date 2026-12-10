@@ -155,7 +155,7 @@ Other decisions stay with the owner or the outbound approvers. The checks, the r
 
 ### Using the owner's commands (`a2a_user`, observer, off by default)
 
-The owner turns it on in the team settings, from the browser: `assistantScope` with `enabled` and the commands it `allow`s. Until then the tool is not offered to you at all. Once it is, `a2a_user { command, args }` runs one of the commands the scope allows, for your own team.
+The owner turns it on in the team settings, from the browser (团队 tab → 设置 → 团队助理能做什么, shown to the owner's login only): `assistantScope` with `enabled` and the commands it `allow`s. Until then the tool is not offered to you at all. Once it is, `a2a_user { command, args }` runs one of the commands the scope allows, for your own team.
 
 - **Start with `help`.** It lists every command, whether the owner has allowed it (`allowed`, `not-in-scope`, `scope-disabled`) or it is never open to an assistant (`hard-forbidden`), and whether `a2a_user` can run it yet (`available`). The commands built in so far are `help`, `context`, `teams`, `state`, `decisions`, `sessions`, `request status`, `decide`, `answer`, `request`, `session read` and `session prompt`; the others answer `not-available` until they are.
 - **`context`** is `a2a_ticket_read` kind `context`: `{ session_id, view, turns }`, the same team, redaction and audit rules. A restricted seat (one that holds another team's result) is not read out: the answer is `restricted` with the seat, its number of turns and when it was last active.

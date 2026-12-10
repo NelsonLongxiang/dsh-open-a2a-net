@@ -21,6 +21,7 @@ import { createSenderRecovery, type RecoveryOutbound } from './request-recovery-
 import { createDecisionsGroup, type DecisionsDeps } from './wb-decisions'
 import { createPairingsBanner, type PairingsDeps } from './wb-pairings'
 import { createAssistantCallsGroup, type AssistantCallsDeps } from './wb-assistant-calls'
+import { createAssistantScopeSection, type AssistantScopeDeps } from './wb-assistant-scope'
 
 type Json = Record<string, unknown>
 
@@ -188,6 +189,8 @@ export interface SuperagentPaneDeps {
   decisions?: DecisionsDeps
   /** #931 R2c: the team's `a2a_user` calls (the 团队 view's 助理调用); absent: the group is left out. */
   assistantCalls?: AssistantCallsDeps
+  /** #931 5f: the owner's assistant scope (the 设置 view; shown to the owner's browser only); absent: the section is left out. */
+  assistantScope?: Pick<AssistantScopeDeps, 'read' | 'confirm'>
   /** #933: terminal pairings the owner allows or refuses. */
   pairings?: PairingsDeps
 }
@@ -389,6 +392,12 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   const decisionsGroup = deps.decisions === undefined ? undefined : createDecisionsGroup(deps.decisions)
   const pairingsBanner = deps.pairings === undefined ? undefined : createPairingsBanner(deps.pairings)
   const callsGroup = deps.assistantCalls === undefined ? undefined : createAssistantCallsGroup(deps.assistantCalls, { ago: iso => ago(iso, now), seat: id => sessionName(id) })
+  const scopeSection = deps.assistantScope === undefined ? undefined : createAssistantScopeSection({
+    read: () => deps.assistantScope!.read(),
+    ...(deps.assistantScope.confirm !== undefined ? { confirm: text => deps.assistantScope!.confirm!(text) } : {}),
+    // The state is read again too, so the settings history on this view shows the change.
+    save: async scope => { const out = await deps.act({ action: 'settings', settings: { assistantScope: scope } }); deps.refresh(); return out },
+  })
 
   // The sub-tab is a per-viewer convenience kept across reloads (every access guarded).
   let view: SaView = (() => {
@@ -901,6 +910,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
   function renderSettings(state: SaState): void {
     if (settingsForm === undefined || !settingsDirty) settingsForm = buildSettings(state.settings, state.canvases ?? [])
     body.appendChild(settingsForm)
+    if (scopeSection !== undefined) body.appendChild(scopeSection.root)
     // The team's recent settings saves: who, when, and what moved (rules keep their own 最近修改; this is the rest).
     const history = state.settingsHistory ?? []
     if (history.length > 0) {
@@ -1121,7 +1131,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
       if (state !== null && state.selectedTeam !== pendingTeam) return { badge: '' }
       pendingTeam = undefined
     }
-    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { callsGroup?.reset(); scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
+    if (last && (!state || (last.selectedTeam ?? '') !== (state.selectedTeam ?? ''))) { callsGroup?.reset(); scopeSection?.reset(); scoreTeamGeneration++; for (const form of recoveryForms.values()) form.invalidate(); recoveryForms.clear() }
     last = state
     sessions = rows
     now = at
@@ -1141,6 +1151,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     void pairingsBanner?.refresh()
     // Read only while the 团队 view is on: the other views never show it. A read that lands redraws just this group.
     if (view === 'team') void callsGroup?.refresh()
+    if (view === 'settings') void scopeSection?.refresh()
     // The rail badge counts every team's waiting tickets: the picker names the other teams' counts, and a badge that
     // showed only this team's would hide them (an owner on one team never learned another needed them).
     const waiting = personTickets(state).length + (decisionsGroup?.waiting() ?? 0) + (pairingsBanner?.waiting() ?? 0) + (state.teams ?? []).reduce((n, team) => n + (team.id !== state.selectedTeam ? team.waiting ?? 0 : 0), 0)
