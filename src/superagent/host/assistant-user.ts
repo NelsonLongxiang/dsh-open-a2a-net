@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto'
 import { USER_COMMAND_SPECS } from '../../user-commands-manifest.ts'
 import type { AssistantScopeRule } from './assistant-scope.ts'
+import { parseAssistantPrompt, type AssistantPrompt } from './assistant-session.ts'
 
 /** Why a command is, or is not, open to the assistant. */
 export type UserCommandStatus = 'allowed' | 'scope-disabled' | 'not-in-scope' | 'hard-forbidden'
@@ -72,6 +73,10 @@ export interface AssistantUserDeps {
   readonly note: (actor: string, ticketId: string, text: string) => Record<string, unknown>
   /** File a request, in the assistant's own name. */
   readonly request: (actor: string, text: string) => Record<string, unknown>
+  /** A teammate's newest turns (`session read`): the context read's own rules, redaction, limits and audit. */
+  readonly sessionRead: (actor: string, args: { session_id?: unknown; turns?: unknown }) => Record<string, unknown>
+  /** Put a line into a teammate's session, marked as the assistant's. */
+  readonly sessionPrompt: (actor: string, prompt: AssistantPrompt) => Record<string, unknown>
 }
 
 /** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
@@ -161,6 +166,11 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
     return { ...bounded, count: all.length, truncated: (bounded.truncated as string[]).length > 0 }
   }],
   ['sessions', deps => ({ ok: true, command: 'sessions', ...deps.membersView() })],
+  ['session read', (deps, actor, args) => ({ ...deps.sessionRead(actor, { session_id: args.session_id, turns: args.turns }), command: 'session read' })],
+  ['session prompt', (deps, actor, args) => {
+    const prompt = parseAssistantPrompt(args)
+    return typeof prompt === 'string' ? bad('session prompt', prompt) : { ...deps.sessionPrompt(actor, prompt), command: 'session prompt' }
+  }],
   ['decide', (deps, actor, args) => {
     const text = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() !== '' ? (args[key] as string) : undefined
     const card_id = text('card_id'), generation = text('generation'), option = text('option'), reason = text('reason')

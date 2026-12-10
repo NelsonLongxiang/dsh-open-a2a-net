@@ -63,6 +63,8 @@ function fixture(scope: AssistantScopeRule | null = on(['context']), over: Parti
     audit: row => { order.push('audit'); audits.push(row); return true },
     context: (actor, args) => { order.push('run'); contexts.push([actor, args]); return { ok: true, session: 'm1', view: 'summary' } },
     teamView: () => { order.push('run'); return { id: 'team-a' } },
+    sessionRead: () => { order.push('run'); return { ok: true } },
+    sessionPrompt: () => { order.push('run'); return { ok: true } },
     stateView: query => { order.push('run'); states.push(query); return { tickets: [] } },
     decisionView: () => { order.push('run'); return cards },
     membersView: () => { order.push('run'); return { teamId: 'team-a', members: [] } },
@@ -102,8 +104,8 @@ describe('a call', () => {
   })
 
   it('a command the scope allows but a2a_user does not have yet is not available', () => {
-    const f = fixture(on(['session read', 'session prompt', 'api']))
-    for (const command of ['session read', 'session prompt', 'api']) expect(f.call({ command }), command).toMatchObject({ ok: false, code: 'not-available' })
+    const f = fixture(on(['api']))
+    expect(f.call({ command: 'api' })).toMatchObject({ ok: false, code: 'not-available' })
     expect(f.order).toEqual([])
   })
 
@@ -168,7 +170,9 @@ describe('help', () => {
     expect(by.get('context')).toMatchObject({ status: 'allowed', available: true, cliCommand: 'not-in-cli' })
     expect(by.get('teams')).toMatchObject({ status: 'allowed', available: true })
     expect(by.get('decide')).toMatchObject({ status: 'not-in-scope', available: true })
-    expect(by.get('session prompt')).toMatchObject({ status: 'not-in-scope', available: false })
+    expect(by.get('session prompt')).toMatchObject({ status: 'not-in-scope', available: true })
+    expect(by.get('session read')).toMatchObject({ status: 'not-in-scope', available: true })
+    expect(by.get('api')).toMatchObject({ status: 'not-in-scope', available: false })
     expect(by.get('state')).toMatchObject({ status: 'not-in-scope' })
     expect(by.get('issue')).toMatchObject({ status: 'hard-forbidden', available: false })
     expect(by.get('help')).toMatchObject({ status: 'allowed', available: true })

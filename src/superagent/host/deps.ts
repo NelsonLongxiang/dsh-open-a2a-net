@@ -130,6 +130,10 @@ export interface SuperagentHostDeps {
   readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
   /** #931: whether the host has marked a local session as holding content from outside this host. */
   readonly externalMarkOf?: (sessionId: string) => boolean
+  /** #931 5d: marks a local session as holding content from outside this host (a line from an assistant that holds some). */
+  readonly markExternal?: (sessionId: string) => void
+  /** #931 5d: puts a message into a loaded session, into its running turn or queued for the next. Absent: `session prompt` is not available. */
+  readonly seatPrompt?: (sessionId: string, message: import('@deepseek-ai/dsh-llm').UserMessage, mode: 'steer' | 'queue') => import('./assistant-session.ts').SeatDelivery
   /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */

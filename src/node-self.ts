@@ -126,7 +126,7 @@ export function peerContentOf(name: string, value: unknown): boolean {
   if (name === 'a2a_status') return rows(v.peers).length > 0 || rows(v.inFlight).some(remotePeer) || rows(v.activity).some(remotePeer)
   if (name === 'a2a_probe') return rows(v.results).length > 0
   // #931: a ticket or context read says so itself when its text is from a seat holding outside content (host-written).
-  if (name === 'a2a_ticket_read') return v.carries_external === true
+  if (name === 'a2a_ticket_read' || name === 'a2a_user') return v.carries_external === true
   return false
 }
 
@@ -135,7 +135,7 @@ export function peerContentOf(name: string, value: unknown): boolean {
  * carries nothing from outside this host ({@link peerContentOf}).
  */
 export function toolTaint(name: string, value: unknown): string {
-  return (A2A_READ_TOOLS.has(name) || name === 'a2a_ticket_read') && peerContentOf(name, value) ? name.replace('_', '-') : ''
+  return (A2A_READ_TOOLS.has(name) || name === 'a2a_ticket_read' || name === 'a2a_user') && peerContentOf(name, value) ? name.replace('_', '-') : ''
 }
 
 /** The `tool/result` meta the A2A tools persist, so the log backstop reads the same verdict ({@link sessionSource}). */

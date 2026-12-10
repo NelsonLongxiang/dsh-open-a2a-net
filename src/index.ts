@@ -173,6 +173,8 @@ import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit,
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
 import { OwnerDelegates } from './superagent/host/owner-delegate.ts'
+import { deliverToSeat } from './superagent/host/assistant-session.ts'
+import type { PromptAgent } from './user-sessions.ts'
 import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
 import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
@@ -2689,6 +2691,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     restrict: id => nodeTaint.markRestricted(id),
     restricted: id => nodeTaint.isRestricted(id),
     externalMarkOf: id => nodeTaint.of(id) !== '',
+    // #931 5d: the assistant's `session prompt`: the line goes into a loaded, joined session as the owner's does, under its own source kind.
+    markExternal: id => { markLineage(sessionNodes.get(id), 'relay') },
+    seatPrompt: (id, message, mode) => deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => sessionNodes.get(s) as PromptAgent | undefined }, id, message, mode),
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))

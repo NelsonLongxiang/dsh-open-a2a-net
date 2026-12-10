@@ -64,6 +64,8 @@ import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
 import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
 import { runAssistantUser, scopeActive } from './assistant-user.ts'
+import { promptSeat } from './assistant-session.ts'
+import { PromptIdempotency } from '../../user-sessions.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -911,6 +913,36 @@ export class SuperagentHost {
     return this.observerOrApproverDecide(who, a.card_id, a.generation, a.option, a.reason)
   }
 
+  /** #931 5d: the request ids `session prompt` has seen lately (in memory, as the owner's prompt keeps them). */
+  private readonly assistantPromptIds = new PromptIdempotency(() => Date.parse(this.now()))
+
+  /** The router or a member of this team on this host: what an assistant reads and talks to. Never an assistant, an observer, a remote seat or a session of no team. */
+  private assistantSeat(session: string): boolean {
+    const role = this.toolRoleOf(session)
+    return (role === 'router' || role === 'member') && !this.peerRemote(session)
+  }
+
+  /** #931 5d `session read`: a teammate's newest turns, through the context read's own rules. A session that holds another team's result is not served. */
+  private assistantSessionRead(actor: string, args: { session_id?: unknown; turns?: unknown }): Record<string, unknown> {
+    const session = typeof args.session_id === 'string' ? args.session_id : ''
+    if (this.isObserver(actor) && this.assistantSeat(session) && this.d.restricted?.(session) === true) return { ok: false, code: 'restricted', error: 'that session holds another team\'s result, which is not read out' }
+    return this.observerContext(actor, { session_id: session, view: 'turns', turns: args.turns })
+  }
+
+  /** #931 5d `session prompt`. */
+  private assistantSessionPrompt(actor: string, prompt: Parameters<typeof promptSeat>[2]): Record<string, unknown> {
+    const deliver = this.d.seatPrompt
+    if (deliver === undefined) return { ok: false, code: 'not-available', error: 'this host cannot put a line into a session' }
+    return promptSeat({
+      isSeat: id => this.assistantSeat(id),
+      idempotency: this.assistantPromptIds,
+      deliver,
+      // Clean only when the host says so: a host that cannot tell, treats the line as carrying outside content.
+      actorClean: id => this.d.externalMarkOf?.(id) === false,
+      mark: id => { this.d.markExternal?.(id) },
+    }, actor, prompt)
+  }
+
   /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
   assistantUser(actor: string, args: unknown): Record<string, unknown> {
     const out = this.assistantUserCall(actor, args)
@@ -936,6 +968,8 @@ export class SuperagentHost {
       decisionView: () => this.decisionCards().map(card => ({ id: card.id, source: card.source, level: card.level, question: card.question, ...(card.reason !== undefined ? { reason: clip(card.reason, 600) } : {}),
         options: card.options, recommended: card.recommended, at: card.at, ...(card.title !== undefined ? { title: card.title } : {}),
         ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
+      sessionRead: (who, query) => this.assistantSessionRead(who, query),
+      sessionPrompt: (who, prompt) => this.assistantSessionPrompt(who, prompt),
       membersView: () => { const view = this.membersView(); return { teamId: view.teamId, canvas: view.canvas, router: view.router, members: view.members.filter(row => !this.isAssistant(row.sessionId)).map(row => ({ sessionId: row.sessionId, name: row.name, ...(row.seatId !== undefined ? { seatId: row.seatId } : {}), role: row.role, loaded: row.loaded, ...(row.remote === true ? { remote: true } : {}), ...(row.repo !== undefined ? { repo: row.repo } : {}) })) } },
       requestStatus: triggerId => this.requestStatus(triggerId),
       // The writes are the observer's own tools' doors: the same gates, the same audit, in the assistant's own name.
