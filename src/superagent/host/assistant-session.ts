@@ -37,8 +37,8 @@ export interface AssistantPrompt {
 
 /** How the owner's own delegated line opens (`ownerPromptMarker`), after the look-alike spellings are folded. */
 const OWNER_MARKER = /[\[【〔]\s*属\s*主\s*代\s*输\s*入/
-/** Characters that show nothing: removed before looking for the owner's marker, so they cannot split it. */
-const INVISIBLE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{e0000}-\u{e007f}]/gu
+/** Characters that show nothing (Unicode's default-ignorable ones: zero-width, direction controls, variation selectors, tags, …): removed before looking for the owner's marker, so they cannot split it. */
+const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu
 
 /** Whether a text carries the owner's delegated-input marker, however it is spelled to the eye. */
 export function carriesOwnerMarker(text: string): boolean {
