@@ -285,6 +285,13 @@ const bench = createWorkbench({
       const res = await controlFetch(`/__dsh_a2a/superagent?search=${encodeURIComponent(query)}${selectedTeam !== '' ? `&teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
     },
+    // #931 R2c: this team's a2a_user calls; the host lists only the team asked for.
+    assistantCalls: {
+      async read() {
+        const res = await controlFetch(`/__dsh_a2a/superagent/assistant-calls${selectedTeam !== '' ? `?teamId=${encodeURIComponent(selectedTeam)}` : ''}`, { cache: 'no-store' })
+        try { return await res.json() as Record<string, unknown> } catch { return { ok: false } }
+      },
+    },
     async models() {
       const res = await controlFetch('/__dsh_a2a/superagent/models', { cache: 'no-store' })
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false } }

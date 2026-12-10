@@ -63,7 +63,8 @@ import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignatur
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
 import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
-import { runAssistantUser, scopeActive } from './assistant-user.ts'
+import { assistantAuditMatch, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
+import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -905,6 +906,23 @@ export class SuperagentHost {
   /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
   assistantUserOffered(session: string): boolean { return this.isObserver(session) && scopeActive(this.settingsValue.assistantScope) }
 
+  /** The name this team's `a2a_user` calls carry in the audit (`a2a_user:<team>:<session>`): its id, else its canvas, else 'team'. */
+  assistantAuditTeam(): string { return this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team' }
+
+  /**
+   * #931 R2c: the `a2a_user` calls of this team's assistant, newest first, for the team panel: when, which seat, which command, what it
+   * named and the digest of its arguments. Only this team's rows, and never the arguments (they are not kept).
+   */
+  assistantCalls(limit = 50): Record<string, unknown> {
+    const read = this.d.assistantAuditRead
+    if (read === undefined) return { ok: false, code: 'not-available', error: 'this host keeps no audit to read' }
+    const team = this.assistantAuditTeam()
+    let rows: readonly OwnerDelegateAuditEntry[]
+    try { rows = read(assistantAuditMatch(team), limit) } catch { return { ok: false, code: 'unreadable', error: 'the audit could not be read' } }
+    const calls = rows.flatMap(row => { const call = projectAssistantCall(row, team); return call === undefined ? [] : [call] })
+    return { ok: true, team, calls }
+  }
+
   /** A decision for `a2a_user`: the observer's decide door. A team message grant is another design's to decide, so it is refused here. */
   private assistantDecide(who: string, a: { card_id: string; generation: string; option: string; reason: string }): Record<string, unknown> {
     if (this.isPeerChannelCard(a.card_id)) return { ok: false, code: 'not-granted', error: 'a team message grant is decided with a2a_decision_decide' }
@@ -921,7 +939,7 @@ export class SuperagentHost {
 
   private assistantUserCall(actor: string, args: unknown): Record<string, unknown> {
     return runAssistantUser({
-      observerTeam: id => this.isObserver(id) ? (this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team') : undefined,
+      observerTeam: id => this.isObserver(id) ? this.assistantAuditTeam() : undefined,
       scope: () => this.settingsValue.assistantScope,
       audit: row => this.d.assistantUserAudit?.(row) === true,
       context: (who, query) => this.observerContext(who, query),
