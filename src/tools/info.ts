@@ -246,7 +246,6 @@ export function createInfoTools(deps: InfoToolsDeps) {
               description: 'canvas: local workbench-assigned names (compatibility); canvasDetails: local/remote membership with qualified team, owner-qualified id (<zone>/canvas/<name>@<fp8>), owner URL and memberCount.',
             },
             teamScope: { type: 'boolean' },
-            teamScopeRouting: { type: 'boolean' },
             approval: { type: 'object', additionalProperties: true, description: 'This session only: current named local approver/observer status and whether observerDecides is enabled and unpaused.' },
             peerChannels: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'This session’s active team message grants and expiry.' },
             note: { type: 'string', description: 'What join does and does not gate, in one sentence.' },
@@ -272,7 +271,6 @@ export function createInfoTools(deps: InfoToolsDeps) {
         teams?: Record<string, JsonValue>
         allowlist?: Record<string, JsonValue>
         teamScope?: boolean
-        teamScopeRouting?: boolean
         approval?: Record<string, JsonValue>
         peerChannels?: Array<Record<string, JsonValue>>
         lastRefusals?: Array<Record<string, JsonValue>>
@@ -316,7 +314,6 @@ export function createInfoTools(deps: InfoToolsDeps) {
             canvasMigration: (() => { const s=deps.canvasMigrationState(); return Object.fromEntries(['canvasLegacyBareMembers','epoch','legacyBareMembers','legacyInferredMembers','legacyInferenceResolutions','legacyCollisionWarnings','suspendedMembersCount'].map(key=>[key,s[key] as JsonValue])) })(),
           },
           teamScope: deps.ownerTeamScopeRouting && deps.ownerTeamScopeInfo,
-          teamScopeRouting: deps.ownerTeamScopeRouting,
           ...(refusals.length > 0 ? { lastRefusals: refusals } : {}),
           note: joined
             ? 'join buys presence + being routed to; outbound routing needs no join (initiator face is exempt)'

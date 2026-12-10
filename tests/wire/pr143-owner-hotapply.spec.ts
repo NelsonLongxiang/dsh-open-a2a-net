@@ -65,15 +65,15 @@ describe('PR143 review: owner-settings hot apply', () => {
     } finally { await ctx.fiber.dispose() }
   }, 30_000)
 
-  // #454: a2a_status and a2a_probe read the owner panel's live teamScopeInfo too, not the boot value.
+  // #454: a2a_status and a2a_probe read the owner panel's live teamScope too, not the boot value.
   const PEER = 'http://127.0.0.1:9'
   const ownerScope = async (port: number, on: boolean): Promise<void> => {
     const write = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScopeInfo: on }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamScope: on }),
     })).json() as { ok: boolean }
     expect(write.ok).toBe(true)
   }
-  it('#454: a2a_status follows a hot teamScopeInfo change both ways', async () => {
+  it('#454: a2a_status follows a hot teamScope change both ways', async () => {
     const { ctx, agent, port } = await mounted({ peers: [PEER] })
     const status = async () => await ctx.tools.get('a2a_status')?.execute({}, { signal: new AbortController().signal, agent }) as { ok: boolean; peers: Array<{ url: string }> }
     try {
@@ -86,7 +86,7 @@ describe('PR143 review: owner-settings hot apply', () => {
     } finally { await ctx.fiber.dispose() }
   }, 30_000)
 
-  it('#454: a2a_probe follows a hot teamScopeInfo change both ways', async () => {
+  it('#454: a2a_probe follows a hot teamScope change both ways', async () => {
     const { ctx, agent, port } = await mounted({ peers: [PEER] })
     const probe = async () => await ctx.tools.get('a2a_probe')?.execute({ url: PEER }, { signal: new AbortController().signal, agent }) as { ok: boolean; results: Array<{ error?: string }> }
     try {

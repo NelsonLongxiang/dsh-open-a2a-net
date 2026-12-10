@@ -28,10 +28,12 @@ describe('mesh harness follows the shipped scope defaults', () => {
   it('without overrides both routing and information scope are on', async () => {
     const node = await bootNode({ name: 'defaults', session: 'mesh-defaults', team: 'dsh', sessionNodes: true })
     try {
-      const self = await node.ctx.tools.get('a2a_whoami')!.execute({}, runContext(node.agents.agent)) as { teamScopeRouting?: boolean }
-      expect(self.teamScopeRouting).toBe(true)
-      const owner = await globalThis.fetch(`${node.baseUrl}/__dsh_a2a/owner-settings`).then(async r => await r.json() as { teamScopeInfo: boolean })
-      expect(owner.teamScopeInfo).toBe(true)
+      const self = await node.ctx.tools.get('a2a_whoami')!.execute({}, runContext(node.agents.agent)) as { teamScope?: boolean }
+      expect(self.teamScope).toBe(true)
+      expect(self).not.toHaveProperty('teamScopeRouting')
+      const owner = await globalThis.fetch(`${node.baseUrl}/__dsh_a2a/owner-settings`).then(async r => await r.json() as { teamScope: boolean })
+      expect(owner.teamScope).toBe(true)
+      expect(owner).not.toHaveProperty('teamScopeInfo')
     } finally { await node.dispose() }
   })
 })

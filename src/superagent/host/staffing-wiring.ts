@@ -156,7 +156,7 @@ export function networkDeps(home: string, running: Readonly<Record<string, unkno
   }
 }
 
-/** #817 R1: teamScope as the host reads it (src/index.ts): unset means the two halves, which default to on. */
+/** #817 R1: teamScope as the host reads it (src/index.ts): unset defaults to on (#282 T2: the legacy per-half keys are gone). */
 export function effectiveTeamScope(at: Readonly<Record<string, unknown>>): boolean {
-  return at.teamScope !== undefined ? at.teamScope === true : at.teamScopeRouting !== false && at.teamScopeInfo !== false
+  return at.teamScope !== undefined ? at.teamScope === true : true
 }
