@@ -29,7 +29,8 @@ export const ASSISTANT_CALLS_REFRESH_MS = 30_000
 export const ASSISTANT_CALLS_SHOWN = 50
 
 const SESSION = /^[A-Za-z0-9._-]{1,100}$/
-const COMMAND = /^[a-z][a-z_]{0,31}$/
+/** A command name: words with one space between them (`request status`, `session prompt`), at most 32 characters. */
+const COMMAND = /^(?=.{1,32}$)[a-z][a-z_]*(?: [a-z][a-z_]*)*$/
 const DIGEST = /^[0-9a-f]{32}$/
 const TARGET = /^[A-Za-z0-9_.:-]{0,120}$/
 

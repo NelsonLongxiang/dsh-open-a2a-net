@@ -18,10 +18,13 @@ describe('a call as the host listed it', () => {
     expect(callOf({ ...call(), secret: 'MARKER', args: { text: 'MARKER' } })).toEqual(call())
     expect(callOf(call({ target: '' }))?.target).toBe('')
   })
+  it('takes a command of several words', () => {
+    for (const command of ['request status', 'session read', 'session prompt']) expect(callOf(call({ command }))?.command).toBe(command)
+  })
   it.each([
     ['no row', null], ['text', 'x'], ['no time', { at: undefined }], ['a time that is not one', { at: 'soon' }], ['a time that is too long', { at: `2026-12-10T10:00:00.000Z${' '.repeat(30)}` }],
     ['no seat', { session: undefined }], ['a seat with markup', { session: XSS }], ['a seat that is too long', { session: 'a'.repeat(101) }],
-    ['a command with markup', { command: XSS }], ['an upper-case command', { command: 'State' }], ['no command', { command: undefined }],
+    ['a command with markup', { command: XSS }], ['an upper-case command', { command: 'State' }], ['no command', { command: undefined }], ['a command with two spaces', { command: 'a  b' }], ['a command that ends in a space', { command: 'state ' }], ['a command too long', { command: 'a'.repeat(33) }],
     ['a target with markup', { target: XSS }], ['a target that is not text', { target: 7 }], ['a target that is too long', { target: 'a'.repeat(121) }],
     ['a digest that is not hex', { argsDigest: 'zz'.repeat(16) }], ['a digest of the wrong length', { argsDigest: 'ab' }], ['no digest', { argsDigest: undefined }],
   ])('leaves out a row with %s', (_name, over) => { expect(callOf(over === null || typeof over === 'string' ? over : call(over))).toBeUndefined() })
