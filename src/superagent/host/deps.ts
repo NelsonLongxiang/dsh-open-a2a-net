@@ -130,12 +130,18 @@ export interface SuperagentHostDeps {
   readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
   /** #931: whether the host has marked a local session as holding content from outside this host. */
   readonly externalMarkOf?: (sessionId: string) => boolean
+  /** #931 5d: marks a local session as holding content from outside this host (a line from an assistant that holds some). */
+  readonly markExternal?: (sessionId: string) => void
+  /** #931 5d: puts a message into a loaded session, into its running turn or queued for the next. Absent: `session prompt` is not available. */
+  readonly seatPrompt?: (sessionId: string, message: import('@deepseek-ai/dsh-llm').UserMessage, mode: 'steer' | 'queue') => import('./assistant-session.ts').SeatDelivery
   /** #931 R1c: raw source kinds that are an agent's, never the owner's; absent, every user line reads as the owner's (redacted). */
   readonly observerContextAgentKinds?: ReadonlySet<string>
   /** What a session's ended turn left: whether its shell jobs have ended, and its last words. */
   readonly memberTurn?: (sessionId: string) => MemberTurn | undefined
   /** #931 R2b: writes the owner-delegate audit row of an `a2a_user` call; false or absent refuses the call. */
   readonly assistantUserAudit?: (row: import('./assistant-user.ts').AssistantUserAudit) => boolean
+  /** #931 R2c: reads the node's audit for the rows `match` keeps, newest first (the `a2a_user` calls one team's panel lists). */
+  readonly assistantAuditRead?: (match: (row: import('./owner-delegate.ts').OwnerDelegateAuditEntry) => boolean, limit: number) => readonly import('./owner-delegate.ts').OwnerDelegateAuditEntry[]
   /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
   readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   /** #931 R1e: the reason kind of a loaded session's newest finished turn. */

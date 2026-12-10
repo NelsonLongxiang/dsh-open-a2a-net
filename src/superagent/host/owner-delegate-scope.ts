@@ -16,6 +16,7 @@ const routes = new Map<string, OwnerAction>([
   ['POST /__dsh_a2a/user/session/stop', 'session.stop'],
   ['GET /__dsh_a2a/superagent', 'team.read'],
   ['GET /__dsh_a2a/superagent/members', 'team.read'],
+  ['GET /__dsh_a2a/superagent/assistant-calls', 'team.read'],
   ['GET /__dsh_a2a/superagent/teams', 'team.read'],
   ['GET /__dsh_a2a/superagent/decisions', 'team.read'],
   ['POST /__dsh_a2a/superagent/decisions', 'decision.decide'],

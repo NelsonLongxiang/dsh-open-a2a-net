@@ -65,4 +65,14 @@ describe('gh#34 owner three-key panel', () => {
     v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click()
     await vi.waitFor(() => expect(v.root.querySelector('.wb-inspector')?.textContent).toContain('未提供主人设置面'))
   })
+
+  it('#282 T3: a reply carrying only the retired teamScopeInfo name is no longer read as the switch — the legacy name is ignored and the switch shows the default (on)', async () => {
+    const read = vi.fn(async () => ({ ok: true, teamScopeInfo: false, announce: false, announceRestartPending: false }))
+    const { v } = bench({ read })
+    v.update(state)
+    v.root.querySelector<HTMLElement>('[data-testid="wb-owner-btn"]')!.click()
+    await vi.waitFor(() => expect(v.root.querySelector('.wb-inspector')?.textContent).toContain('团队范围（teamScope）'))
+    expect(v.root.querySelector('.wb-inspector')?.textContent).toContain('已开：只能看见、只能发给同队')
+    expect(v.root.querySelector('.wb-inspector')?.textContent).not.toContain('已关：全舰队')
+  })
 })

@@ -63,7 +63,10 @@ import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignatur
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
 import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
-import { runAssistantUser, scopeActive } from './assistant-user.ts'
+import { assistantAuditMatch, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
+import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
+import { promptSeat } from './assistant-session.ts'
+import { PromptIdempotency } from '../../user-sessions.ts'
 import { armObserverDecisionRule, isObserverAnswerReceipt, observerAnswerNote, observerCardView, observerOptions, observerRefusal, OBSERVER_DECISION_WINDOW_MS, OBSERVER_QUOTA_WINDOW_MS, type ObserverDecision } from './observer-decisions.ts'
 import { TicketFileHost } from './ticket-file-host.ts'
 import { PEER_CHANNEL_APPROVE, PEER_CHANNEL_DECLINE, PEER_CHANNEL_LIFETIME, PeerChannelBook, peerGrantView, peerMessageId, peerObject, peerPayload, readPeerMessage, readPeerStatusQuery, verifyPeerStatus, validPeerGrantView, type PeerStatusQuery, type PeerChannelTarget, type PeerGrant, type PeerGrantView, type PeerMessage, type PeerMessageStatus } from './peer-channel.ts'
@@ -868,6 +871,7 @@ export class SuperagentHost {
       seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
       turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
       factsOf: id => this.seatFacts(id),
+      restricted: id => this.d.restricted?.(id) === true,
       now: () => Date.parse(this.now()),
       agentKinds: this.d.observerContextAgentKinds ?? new Set<string>(),
       audit: (row: ObserverContextAudit) => {
@@ -905,10 +909,57 @@ export class SuperagentHost {
   /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
   assistantUserOffered(session: string): boolean { return this.isObserver(session) && scopeActive(this.settingsValue.assistantScope) }
 
+  /** The name this team's `a2a_user` calls carry in the audit (`a2a_user:<team>:<session>`): its id, else its canvas, else 'team'. */
+  assistantAuditTeam(): string { return this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team' }
+
+  /**
+   * #931 R2c: the `a2a_user` calls of this team's assistant, newest first, for the team panel: when, which seat, which command, what it
+   * named and the digest of its arguments. Only this team's rows, and never the arguments (they are not kept).
+   */
+  assistantCalls(limit = 50): Record<string, unknown> {
+    const read = this.d.assistantAuditRead
+    if (read === undefined) return { ok: false, code: 'not-available', error: 'this host keeps no audit to read' }
+    const team = this.assistantAuditTeam()
+    let rows: readonly OwnerDelegateAuditEntry[]
+    try { rows = read(assistantAuditMatch(team), limit) } catch { return { ok: false, code: 'unreadable', error: 'the audit could not be read' } }
+    const calls = rows.flatMap(row => { const call = projectAssistantCall(row, team); return call === undefined ? [] : [call] })
+    return { ok: true, team, calls }
+  }
+
   /** A decision for `a2a_user`: the observer's decide door. A team message grant is another design's to decide, so it is refused here. */
   private assistantDecide(who: string, a: { card_id: string; generation: string; option: string; reason: string }): Record<string, unknown> {
     if (this.isPeerChannelCard(a.card_id)) return { ok: false, code: 'not-granted', error: 'a team message grant is decided with a2a_decision_decide' }
     return this.observerOrApproverDecide(who, a.card_id, a.generation, a.option, a.reason)
+  }
+
+  /** #931 5d: the request ids `session prompt` has seen lately (in memory, as the owner's prompt keeps them). */
+  private readonly assistantPromptIds = new PromptIdempotency(() => Date.parse(this.now()))
+
+  /** The router or a member of this team on this host: what an assistant reads and talks to. Never an assistant, an observer, a remote seat or a session of no team. */
+  private assistantSeat(session: string): boolean {
+    const role = this.toolRoleOf(session)
+    return (role === 'router' || role === 'member') && !this.peerRemote(session)
+  }
+
+  /** #931 5d `session read`: a teammate's newest turns, through the context read's own rules. A session that holds another team's result is not served. */
+  private assistantSessionRead(actor: string, args: { session_id?: unknown; turns?: unknown }): Record<string, unknown> {
+    const session = typeof args.session_id === 'string' ? args.session_id : ''
+    if (this.isObserver(actor) && this.assistantSeat(session) && this.d.restricted?.(session) === true) return { ok: false, code: 'restricted', error: 'that session holds another team\'s result, which is not read out' }
+    return this.observerContext(actor, { session_id: session, view: 'turns', turns: args.turns })
+  }
+
+  /** #931 5d `session prompt`. */
+  private assistantSessionPrompt(actor: string, prompt: Parameters<typeof promptSeat>[2]): Record<string, unknown> {
+    const deliver = this.d.seatPrompt
+    if (deliver === undefined) return { ok: false, code: 'not-available', error: 'this host cannot put a line into a session' }
+    return promptSeat({
+      isSeat: id => this.assistantSeat(id),
+      idempotency: this.assistantPromptIds,
+      deliver,
+      // Clean only when the host says so: a host that cannot tell, treats the line as carrying outside content.
+      actorClean: id => this.d.externalMarkOf?.(id) === false,
+      mark: id => { this.d.markExternal?.(id) },
+    }, actor, prompt)
   }
 
   /** #931 R2b: one `a2a_user` call by the observer, through the gates, the audit that comes first, and the sweep. */
@@ -921,7 +972,7 @@ export class SuperagentHost {
 
   private assistantUserCall(actor: string, args: unknown): Record<string, unknown> {
     return runAssistantUser({
-      observerTeam: id => this.isObserver(id) ? (this.d.decisionTeamId ?? this.settingsValue.canvas ?? 'team') : undefined,
+      observerTeam: id => this.isObserver(id) ? this.assistantAuditTeam() : undefined,
       scope: () => this.settingsValue.assistantScope,
       audit: row => this.d.assistantUserAudit?.(row) === true,
       context: (who, query) => this.observerContext(who, query),
@@ -936,6 +987,8 @@ export class SuperagentHost {
       decisionView: () => this.decisionCards().map(card => ({ id: card.id, source: card.source, level: card.level, question: card.question, ...(card.reason !== undefined ? { reason: clip(card.reason, 600) } : {}),
         options: card.options, recommended: card.recommended, at: card.at, ...(card.title !== undefined ? { title: card.title } : {}),
         ...(card.ticketId !== undefined ? { ticketId: card.ticketId } : {}), ...(card.relatedTicketId !== undefined ? { relatedTicketId: card.relatedTicketId } : {}) })),
+      sessionRead: (who, query) => this.assistantSessionRead(who, query),
+      sessionPrompt: (who, prompt) => this.assistantSessionPrompt(who, prompt),
       membersView: () => { const view = this.membersView(); return { teamId: view.teamId, canvas: view.canvas, router: view.router, members: view.members.filter(row => !this.isAssistant(row.sessionId)).map(row => ({ sessionId: row.sessionId, name: row.name, ...(row.seatId !== undefined ? { seatId: row.seatId } : {}), role: row.role, loaded: row.loaded, ...(row.remote === true ? { remote: true } : {}), ...(row.repo !== undefined ? { repo: row.repo } : {}) })) } },
       requestStatus: triggerId => this.requestStatus(triggerId),
       // The writes are the observer's own tools' doors: the same gates, the same audit, in the assistant's own name.

@@ -940,6 +940,27 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         send(200, asked.membersView())
       }),
     }), 'a2a: superagent members face')
+    // #931 R2c: this team's `a2a_user` calls (when, seat, command, what it named, a digest of the arguments), newest first. Only this team's rows.
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/__dsh_a2a/superagent/assistant-calls',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        if (req.method !== 'GET') { send(405, { ok: false, error: 'method not allowed' }); return }
+        if (needsTeamDelegateProof(req) && !requireBrowserOwner(req, send)) return
+        const params = new URL(req.url ?? '/', 'http://x').searchParams
+        const asked = superagentTeams.get(params.get('teamId') ?? undefined)
+        if (asked === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+        const rawLimit = params.get('limit')
+        let limit: number | undefined
+        if (rawLimit !== null) {
+          const parsed = /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > OWNER_DELEGATE_AUDIT_LIMIT_MAX) { send(400, { ok: false, code: 'limit', error: `limit must be an integer 1..${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)}` }); return }
+          limit = parsed
+        }
+        send(200, asked.assistantCalls(limit))
+      }),
+    }), 'a2a: superagent assistant calls face')
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: '/__dsh_a2a/superagent/teams',
