@@ -781,15 +781,17 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     name: 'a2a_user',
     description: 'Observer only, and only while the owner has turned the assistant scope on: use the owner\'s commands the scope allows, for your own team. command help lists each one and whether it is open; give args as an object. Every call is audited first.',
     parameters: {
-      command: { type: 'string', required: true, description: 'help, or a command the scope allows (for example context).' },
-      args: { type: 'object', additionalProperties: true, description: 'The command\'s arguments, for example { session_id } for context.' },
+      command: { type: 'string', required: true, description: 'help, or a command the scope allows (for example context, session read, session prompt).' },
+      args: { type: 'object', additionalProperties: true, description: 'The command\'s arguments: { session_id } for context; { session_id, turns } for session read; { session_id, mode: steer|queue, text, reason, request_id } for session prompt.' },
     },
-    output: { ...anyProps, render: (_args, value) => said('a2a_user', value) },
+    output: { ...anyProps, render: (_args, value) => said('a2a_user', value), presentationMeta: (_args: unknown, value: unknown) => ticketReadMeta({}, value) },
     presentCall: args => ({ card: 'generic', title: `a2a_user ${String(args.command)}`, kind: 'other', rawInput: null }),
     execute: async (args: { command?: string; args?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
       if (h === undefined || me === undefined || !h.assistantUserOffered(me)) return { ok: false, code: 'not-granted' }
-      return json(h.assistantUser(me, args)) as Record<string, JsonValue>
+      const out = h.assistantUser(me, args)
+      // What was read from a seat that holds outside content marks the reader, as the ticket and context reads do.
+      return json(h.readCarriesExternal(me, out) ? { ...out, carries_external: true } : out) as Record<string, JsonValue>
     },
   }))
 
