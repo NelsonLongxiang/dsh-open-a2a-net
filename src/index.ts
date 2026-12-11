@@ -164,6 +164,7 @@ import { consentWaiting } from './superagent/host/consent-waiting.ts'
 import { deadProposal } from './superagent/host/consent-liveness.ts'
 import { StructuredConsentGate, type ConsentRecord } from './superagent/host/consent-gate.ts'
 import { deliverConsentNotice } from './superagent/host/consent-notice.ts'
+import { OBSERVER_VISIBLE_INPUT_KINDS } from './superagent/host/observer-context.ts'
 import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
@@ -2626,8 +2627,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     },
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
     // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
-    // No source kinds are named as an agent's (observerContextAgentKinds), so every user line stays redacted.
     sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
+    // #1259: of the input lines, only those whose author the host proves are shown; the rest stay redacted.
+    observerContextAgentKinds: OBSERVER_VISIBLE_INPUT_KINDS,
     // #931 R1e: the summary view's facts about a loaded seat: counts and a reason kind, never a message.
     seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
     sessionStopReason: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent)) },

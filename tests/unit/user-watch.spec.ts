@@ -40,17 +40,17 @@ describe('#924 read-only watch projection', () => {
       reason: 'session-no-selfcheck', minutes: 5,
       report: { state: 'progress', summary: 'Waiting for an explicit result' },
     }
-    const before: WatchState = new Map([['a', { kind: 'idle', name: 'Worker', alerts: [idle] }]])
+    const before: WatchState = new Map([['a', { kind: 'idle', name: 'Worker', alerts: [{ assignmentId: 'as', event: idle }] }]])
     // Independent snapshots: all event and member fields are retained; only minutes changes.
     const later = structuredClone(idle)
     later.minutes = 90
-    const minutesOnly: WatchState = new Map([['a', { ...before.get('a')!, alerts: [later] }]])
+    const minutesOnly: WatchState = new Map([['a', { ...before.get('a')!, alerts: [{ assignmentId: 'as', event: later }] }]])
     expect(watchChanges(before, minutesOnly)).toEqual([])
 
     // Keep minutes fixed for the second transition: report summary alone must still emit IDLE.
     const reported = structuredClone(later)
     reported.report!.summary = 'New explicit evidence'
-    const reportOnly: WatchState = new Map([['a', { ...minutesOnly.get('a')!, alerts: [reported] }]])
+    const reportOnly: WatchState = new Map([['a', { ...minutesOnly.get('a')!, alerts: [{ assignmentId: 'as', event: reported }] }]])
     expect(watchChanges(minutesOnly, reportOnly)).toEqual([reported])
   })
 
@@ -152,10 +152,29 @@ describe('#924 read-only watch projection', () => {
       await vi.waitFor(() => expect(h.executor.bindingOf('session-m')?.ticketId).toBe(id))
       const original = JSON.stringify(h.store.tickets.get(id))
       const idle = watchState(h.state())
-      expect(idle.get('session-m')?.alerts).toMatchObject([{ type: 'IDLE', reason: 'session-orphan-stop', ticket: id }])
+      expect(watchChanges(new Map(), idle)).toMatchObject([{ type: 'IDLE', reason: 'session-orphan-stop', ticket: id }])
       expect(h.health().find(p => p.session === 'session-m')?.code).toBe(selfCheckIdle(rows, t0, t0, 60)?.code)
-      rows = [{ kind: 'concluded', conclusion: 'done', deadline: null, at: '2026-11-20T08:02:00Z' }]
-      expect(watchChanges(idle, watchState(h.state()))).toEqual([{ type: 'BACK', member: 'session-m' }])
+
+      // Drive the CLI's NDJSON loop with snapshots published by the actual host.
+      const { userWatch, watchOptions } = await import('../../cli/user-watch.mjs')
+      const controller = new AbortController()
+      const lines: string[] = []
+      let polls = 0
+      await userWatch(async () => {
+        polls += 1
+        if (polls === 3) {
+          rows = [{ kind: 'concluded', conclusion: 'done', deadline: null, at: '2026-11-20T08:02:00Z' }]
+        }
+        if (polls === 5) controller.abort()
+        return h.state()
+      }, watchOptions('team'), true, (line: string) => lines.push(line), {
+        signal: controller.signal,
+        sleep: async () => {},
+      })
+      expect(lines.map(line => JSON.parse(line))).toEqual([
+        expect.objectContaining({ type: 'IDLE', member: 'session-m', ticket: id, reason: 'session-orphan-stop' }),
+        { type: 'BACK', member: 'session-m' },
+      ])
       expect(JSON.stringify(h.store.tickets.get(id))).toBe(original)
     } finally { await h.stop() }
   })

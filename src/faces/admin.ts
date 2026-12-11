@@ -827,8 +827,6 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ok: true,
           seatNames: { ...d.ownerSeatNames },
           teamScope: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
-          // A panel from before 2026-11-18 reads this name; it is the same one switch now.
-          teamScopeInfo: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
           network: { peers: currentNetworkState().peers },
@@ -859,9 +857,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           }
           changes.seatNames = parsedNames
         }
-        // One switch (owner ruling 2026-11-18); a panel from before writes the old name, which now means the same switch.
         if (typeof body.teamScope === 'boolean') changes.teamScope = body.teamScope
-        else if (typeof body.teamScopeInfo === 'boolean') changes.teamScope = body.teamScopeInfo
         if (typeof body.announce === 'boolean') changes.announce = body.announce
         if (touchesNetwork) {
           const netState = currentNetworkState()

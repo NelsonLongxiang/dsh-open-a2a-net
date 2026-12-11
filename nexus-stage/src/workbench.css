@@ -407,6 +407,10 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-field{display:flex;align-items:flex-start;gap:8px;font-size:12px}
 .wb-sa-checks{display:flex;flex-direction:column;gap:3px}
 .wb-sa-check{display:flex;align-items:center;gap:6px;font-size:12px}
+.wb-sa-scope-group{display:flex;flex-direction:column;gap:3px;margin-top:6px}
+.wb-sa-scope-group .wb-sa-hint{margin:0 0 3px 19px}
+.wb-sa-scope .wb-sa-scope-now{margin-top:6px;color:var(--n-ink)}
+.wb-sa-scope>.wb-btn{align-self:flex-start}
 .wb-sa-section{display:flex;flex-direction:column;gap:5px;padding-top:8px;margin-top:4px;border-top:1px solid var(--n-border)}
 .wb-sa-section-title{font-size:12.5px;font-weight:600;color:var(--n-ink)}
 .wb-sa-section .wb-sa-field>.wb-sa-input{flex:1;min-width:0}

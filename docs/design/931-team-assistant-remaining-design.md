@@ -63,7 +63,7 @@ interface TicketReadContextArgs {
 #### 强安全边界（fail-closed）
 
 1. **同队严格校验**：仅允许本队 `observer` 读取**同一团队的 `router` 或 `member`**；目标为跨队会话、未入队会话、`personal-assistant`、或不存在的会话时，一律返回 `{ ok: false, code: 'not-team' }`（不泄露跨队会话是否存在）。
-2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`；`turns` 中 `inputKind === 'owner'` 的用户输入替换为 `[owner-input-redacted]`，不回传属主私聊原文。
+2. **凭据与隐私遮蔽**：复用 `src/superagent/host/credential-audit.ts` 的敏感路径/模式与授权头规则（`Authorization`、`x-dsh-owner-delegate`、`cookie`、`token`、`password`、私钥块等全部替换为 `[redacted]`）；任何命中凭据文件的读取结果正文直接替换为 `[credential-content-redacted]`；`turns` 中的用户输入默认替换为 `[owner-input-redacted]`，不回传属主私聊原文；只放出宿主能证明作者的两种来源（团队助理自己投入的话 `a2a-team-assistant`、宿主的提案决定通知 `consent-notice`，#1259）。一轮里混有任何别的来源就整轮遮蔽；宿主自动加的环境行（运行时、时间、技能目录等）不展示，也不参与这个判断。`a2a-relay` 一种来源里混着派单、队友与别的节点，仍遮蔽。
 3. **审计先行（fail-closed）**：每次读取在返回数据前，向宿主审计流写入 `{ kind: 'observer.context.read', team, actor: me, target: session_id, view, turns, bytes }`（`bytes` 为**脱敏后实际返回给助理的 JSON 响应 UTF-8 字节数**，仅记元数据与字节数，绝不落正文或 `inputText`/`assistantText`）；审计写入失败时拒绝返回（`code: 'audit-unavailable'`）。
 
 ---

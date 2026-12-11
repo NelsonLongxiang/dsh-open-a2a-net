@@ -940,6 +940,23 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         send(200, asked.membersView())
       }),
     }), 'a2a: superagent members face')
+    // #931 5f: the assistant scope for the owner's settings page. The owner's own browser only: a control key or a delegate is
+    // refused, and the page leaves the setting out for it. Asking is not an attempt to write, so a refusal here is not kept.
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/__dsh_a2a/superagent/assistant-scope',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
+        if (req.method !== 'GET') { send(405, { ok: false, error: 'method not allowed' }); return }
+        let connection: unknown
+        try { connection = ctx.get('connection') } catch { /* inactive provider: the proof below refuses */ }
+        const proof = browserOwnerProof(connection, req, { delegate: false, probe: true })
+        if (!proof.ok) { send(proof.status, proof); return }
+        const asked = superagentTeams.get(new URL(req.url ?? '/', 'http://x').searchParams.get('teamId') ?? undefined)
+        if (asked === undefined) { send(404, { ok: false, error: 'no such team on this instance' }); return }
+        send(200, asked.assistantScopeView())
+      }),
+    }), 'a2a: superagent assistant scope face')
     // #931 R2c: this team's `a2a_user` calls (when, seat, command, what it named, a digest of the arguments), newest first. Only this team's rows.
     ctx.effect(() => webServer.register({
       kind: 'exact',

@@ -39,7 +39,8 @@ export interface WatchNoteEvent {
   detail: string
 }
 export type WatchOutputEvent = WatchEvent | WatchNoteEvent
-export interface WatchMember { kind: 'idle' | 'free' | 'busy'; name?: string; alerts: readonly WatchEvent[] }
+interface WatchAlert { assignmentId: string; event: WatchEvent }
+export interface WatchMember { kind: 'idle' | 'free' | 'busy'; name?: string; alerts: readonly WatchAlert[] }
 export type WatchState = ReadonlyMap<string, WatchMember>
 type Row = Record<string, unknown>
 const object = (v: unknown): v is Row => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -64,7 +65,7 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
   const bindings = executor.bindings.map(value => {
     if (!object(value) || typeof value.member !== 'string' || typeof value.ticketId !== 'string' || typeof value.assignmentId !== 'string') return bad()
     if (!tickets.has(value.ticketId)) return bad()
-    return value
+    return { member: value.member, ticketId: value.ticketId, assignmentId: value.assignmentId }
   })
   const health: Row[] = []
   for (const value of snapshot.health) {
@@ -77,8 +78,8 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
   }
   const out = new Map<string, WatchMember>()
   for (const member of members) {
-    const held = bindings.filter(b => b.member === member && !tickets.get(b.ticketId as string)!.ended)
-    const name = names.get(member), alerts: WatchEvent[] = []
+    const held = bindings.filter(b => b.member === member && !tickets.get(b.ticketId)!.ended)
+    const name = names.get(member), alerts: WatchAlert[] = []
     // If idleSweep is off or its reader is absent, the host emits no findings: do not invent IDLE from idleAt/report.
     for (const problem of health) {
       if (!idleCodes.has(problem.code) || problem.session !== member || typeof problem.ticketId !== 'string') continue
@@ -88,18 +89,20 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
       if (focus) { focus.lastIndex = 0; if (!focus.test(String(ticket.title ?? ''))) continue }
       const assignment = (ticket.assignments as unknown[]).find(v => object(v) && v.id === binding.assignmentId)
       const report = object(assignment) && object(assignment.report) ? assignment.report : undefined
-      alerts.push({ type: 'IDLE', member, ...(name ? { name } : {}), ticket: problem.ticketId, title,
+      const event: WatchEvent = { type: 'IDLE', member, ...(name ? { name } : {}), ticket: problem.ticketId, title,
         reason: problem.code as IdleCode,
         ...(typeof problem.minutes === 'number' && Number.isFinite(problem.minutes) ? { minutes: problem.minutes } : {}),
         ...(report && typeof report.state === 'string' && typeof report.summary === 'string'
-          ? { report: { state: safe(report.state) ?? '', summary: safe(report.summary) ?? '' } } : {}) })
+          ? { report: { state: safe(report.state) ?? '', summary: safe(report.summary) ?? '' } } : {}) }
+      alerts.push({ assignmentId: binding.assignmentId, event })
     }
-    alerts.sort((a, b) => (a.ticket ?? '').localeCompare(b.ticket ?? '') || (a.reason ?? '').localeCompare(b.reason ?? ''))
+    alerts.sort(({ event: a }, { event: b }) => (a.ticket ?? '').localeCompare(b.ticket ?? '') || (a.reason ?? '').localeCompare(b.reason ?? ''))
     out.set(member, { kind: alerts.length > 0 ? 'idle' : held.length === 0 ? 'free' : 'busy', ...(name ? { name } : {}), alerts })
   }
   return out
 }
-const fingerprint = (event: WatchEvent): string => JSON.stringify([event.ticket, event.title, event.reason, event.report])
+const fingerprint = ({ assignmentId, event }: WatchAlert): string =>
+  JSON.stringify([assignmentId, event.ticket, event.title, event.reason, event.report])
 /** Minutes passing alone is not a new incident. Removed members disappear; missing data never implies BACK/FREE. */
 export function watchChanges(previous: WatchState, current: WatchState): WatchEvent[] {
   const out: WatchEvent[] = []
@@ -107,7 +110,9 @@ export function watchChanges(previous: WatchState, current: WatchState): WatchEv
     const before = previous.get(member), base = { member, ...(row.name ? { name: row.name } : {}) }
     if (row.kind === 'idle') {
       const known = new Set(before?.kind === 'idle' ? before.alerts.map(fingerprint) : [])
-      out.push(...row.alerts.filter(event => !known.has(fingerprint(event))))
+      for (const alert of row.alerts) {
+        if (!known.has(fingerprint(alert))) out.push(alert.event)
+      }
     } else if (row.kind === 'free') {
       if (before?.kind !== 'free') out.push({ type: 'FREE', ...base })
     } else if (before && before.kind !== 'busy') out.push({ type: 'BACK', ...base })

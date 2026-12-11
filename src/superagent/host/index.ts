@@ -63,7 +63,7 @@ import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignatur
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
 import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
-import { assistantAuditMatch, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
+import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { promptSeat } from './assistant-session.ts'
 import { PromptIdempotency } from '../../user-sessions.ts'
@@ -904,6 +904,12 @@ export class SuperagentHost {
       ...(selfChecks !== undefined ? { selfChecks } : {}),
       ...part(() => this.d.seatNotes?.(session)),
     }
+  }
+
+  /** #931 5f: the assistant scope as it stands, and the commands an owner can turn on, for the owner's settings page. */
+  assistantScopeView(): Record<string, unknown> {
+    const scope = this.settingsValue.assistantScope
+    return { ok: true, scope: scope ?? null, active: scopeActive(scope), commands: assistantScopeCommands() }
   }
 
   /** #931 R2b: whether `a2a_user` is offered to this session: an observer of this team, with the owner's assistant scope on. */
