@@ -122,6 +122,8 @@ export function superagentFaceRefusalNext(code: string): string {
       return `pass limit as an integer between 1 and ${String(OWNER_DELEGATE_AUDIT_LIMIT_MAX)} and retry`
     case 'team':
       return 'run GET /__dsh_a2a/superagent/teams to list the teams on this instance and retry with an existing teamId'
+    case 'team-required':
+      return 'resend the same request with the teamId this answer names'
     case 'query':
       return `fix the state query parameters to the listed sections (${STATE_SECTIONS.join(', ')}) and retry`
     case 'body':
@@ -558,6 +560,15 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
+              // #1330: with no teamId the primary team was picked above, so another team's ticket read as "Unknown ticket".
+              if (typeof fields.teamId !== 'string' && sa.store.tickets.get(ticketId) === undefined) {
+                const holder = superagentTeams!.all().find(team => team.store.tickets.get(ticketId) !== undefined)
+                if (holder !== undefined) {
+                  const teamId = superagentTeams!.idOf(holder)!
+                  send(200, { ok: false, code: 'team-required', teamId, error: `ticket ${ticketId} is not on the primary team: send teamId "${teamId}"` })
+                  return
+                }
+              }
               const ticket = fields.action === 'stop'
                 ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
                 : sa.retryTicket(ticketId)

@@ -24,6 +24,8 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['scope', 400],
   ['limit', 400],
   ['team', 404],
+  // #1330: stop / retry sent without a teamId for another team's ticket.
+  ['team-required', 200],
   ['query', 400],
   ['body', 400],
   ['score', 400],
