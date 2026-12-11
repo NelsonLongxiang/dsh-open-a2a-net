@@ -19,6 +19,13 @@ vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   }
 })
 
+// Keep issue filing on a synthetic transport even if a regression lets the tool reach it.
+const gh = vi.hoisted(() => vi.fn(async (_args: string[]) => JSON.stringify({ html_url: 'https://example.invalid/issues/1', number: 1 })))
+vi.mock('../../src/superagent/host/pr-follow.ts', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/superagent/host/pr-follow.ts')>(),
+  defaultGh: gh,
+}))
+
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -98,7 +105,7 @@ async function boot(consent: boolean | 'omit' = true, givenHome?: string) {
   const asVisitor = (method: string, path: string, body?: unknown) =>
     fetch(`${baseUrl}${path}`, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
   const tool = (name: string, agent: Agent, args: Record<string, unknown>) => ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent } as never) as Promise<Record<string, any>>
-  return { home, builder, router, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
+  return { home, builder, router, member, asOwner, asVisitor, tool, close: async () => { await ctx.fiber.dispose() }, dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) } }
 }
 
 const json = async (res: Response) => (await res.json()) as Record<string, any>
@@ -182,6 +189,64 @@ describe('#967 S1: structured consent is on by default; an explicit false keeps 
       expect(await f.tool('superagent_blueprint_apply', f.builder, { id: String(proposed.id) })).toMatchObject({ ok: true })
     } finally { await f.dispose() }
   })
+  it('with the key left out, all four tools require a matching owner decision', async () => {
+    gh.mockClear()
+    const f = await boot('omit')
+    try {
+      const team = await f.tool('superagent_blueprint_propose', f.builder, { summary: 'consent acceptance', ops: [
+        { op: 'team.create', params: { canvas: 'consent-acceptance', router: ROUTER_ID } },
+        { op: 'member.add', params: { team: 'consent-acceptance', session: MEMBER_ID, profile: { role: 'dev', rules: [], repo: 'octo/demo' } } },
+      ] })
+      expect(team).toMatchObject({ ok: true })
+      const decide = async (kind: string, proposalId: string, contentHash: string) =>
+        f.asOwner('POST', CONSENT, { kind, proposalId, contentHash, decision: 'approve' })
+      const requireClick = async (agent: TestAgent, tool: string, args: Record<string, unknown>) => {
+        for (const [i, text] of ['不要做', '同意'].entries()) {
+          agent.events.push({ type: 'user/message', time: Date.now() + 1000 + i, data: {
+            id: 'fixture-owner-' + i, source: { kind: 'user' }, content: [{ type: 'text', text }],
+          } })
+          expect(await f.tool(tool, agent, args), tool + ': ' + text).toMatchObject({ ok: false, code: 'not-confirmed' })
+        }
+      }
+      await requireClick(f.builder, 'superagent_blueprint_apply', { id: team.id })
+      expect((await decide('blueprint', String(team.id), String(team.consentHash))).status).toBe(200)
+      expect(await f.tool('superagent_blueprint_apply', f.builder, { id: team.id })).toMatchObject({ ok: true })
+
+      const teams = await json(await f.asOwner('GET', '/__dsh_a2a/superagent/teams'))
+      const teamId = teams.teams.find((row: { canvas?: string }) => row.canvas === 'consent-acceptance')?.id
+      expect(teamId).toBeTruthy()
+      const configured = await json(await f.asOwner('POST', '/__dsh_a2a/superagent', {
+        action: 'settings', teamId, settings: { repos: { [MEMBER_ID]: 'octo/demo' } },
+      }))
+      expect(configured).toMatchObject({ ok: true })
+
+      const entries = [
+        { kind: 'issue', agent: f.builder, propose: 'superagent_issue_propose', apply: 'superagent_issue_file',
+          input: { repo: 'octo/demo', title: 'fixture', body: 'fixture body' } },
+        { kind: 'router-rules', agent: f.router, propose: 'superagent_rules_propose', apply: 'superagent_rules_apply',
+          input: { scope: 'dispatch', text: 'fixture dispatch', reason: 'regression test' } },
+        { kind: 'member-rules', agent: f.member, propose: 'a2a_member_rules_propose', apply: 'a2a_member_rules_apply',
+          input: { role: 'QA', rules: [{ name: 'check', text: 'verify', enabled: true }], reason: 'regression test' } },
+      ] as const
+      for (const entry of entries) {
+        const proposal = await f.tool(entry.propose, entry.agent, entry.input)
+        expect(proposal, entry.propose).toMatchObject({ ok: true, consentHash: expect.stringMatching(/^[a-f0-9]{64}$/) })
+        const id = String(proposal.id ?? proposal.proposal_id)
+        const args = entry.kind === 'issue' ? { id } : entry.kind === 'router-rules' ? { scope: 'dispatch' } : {}
+        await requireClick(entry.agent, entry.apply, args)
+        expect((await decide(entry.kind, id, '0'.repeat(64))).status).toBe(409)
+        expect(await f.tool(entry.apply, entry.agent, args), entry.apply).toMatchObject({ ok: false, code: 'not-confirmed' })
+        if (entry.kind === 'issue') expect(gh).not.toHaveBeenCalled()
+        expect((await decide(entry.kind, id, String(proposal.consentHash))).status).toBe(200)
+        expect(await f.tool(entry.apply, entry.agent, args), entry.apply).toMatchObject({ ok: true })
+        const records = (await json(await f.asOwner('GET', CONSENT))).records
+        expect(records).toContainEqual(expect.objectContaining({ kind: entry.kind, proposalId: id, status: 'executed' }))
+      }
+      expect(gh).toHaveBeenCalledTimes(1)
+      expect(gh.mock.calls[0]?.[0]).toContain('repos/octo/demo/issues')
+    } finally { await f.dispose() }
+  })
+
   it('an explicit false keeps the old timestamp gate: the face reports disabled and refuses a decision, and apply asks for the owner\'s message', async () => {
     const f = await boot(false)
     try {
