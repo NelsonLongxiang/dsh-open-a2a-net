@@ -53,6 +53,11 @@ const EVENTS = [
   { type: 'tool/result', time: 4, data: { turn: 7, message: { toolCallId: 'c1', isError: true }, error: { code: 'exit-1' } } },
   { type: 'assistant/message', time: 5, data: { turn: 7, message: { content: [{ type: 'text', text: 'the build is red' }] } } },
   { type: 'turn/end', time: 6, data: { turn: 7, reason: { kind: 'completed' } } },
+  // #1259: the next turn opens with an environment line and the team assistant's own words.
+  { type: 'turn/start', time: 7, data: { turn: 8 } },
+  { type: 'user/message', time: 8, data: { content: [{ type: 'text', text: 'environment words' }], source: { kind: 'runtime-context' } } },
+  { type: 'user/message', time: 9, data: { content: [{ type: 'text', text: 'please rebase before you push' }], source: { kind: 'a2a-team-assistant' } } },
+  { type: 'turn/end', time: 10, data: { turn: 8, reason: { kind: 'completed' } } },
 ]
 
 let ctx: Context
@@ -95,11 +100,14 @@ describe('#931 R1d the observer context read on the real wiring', () => {
 
   afterAll(async () => { await ctx.fiber.dispose(); vi.unstubAllGlobals() })
 
-  it('reads the teammate\'s turn: its reply and its failed call, with the input line redacted', async () => {
+  it('reads the teammate\'s turns: the owner\'s line redacted, the team assistant\'s own line shown (#1259)', async () => {
     const out = await read({ kind: 'context', session_id: MEMBER, view: 'turns' })
     expect(out).toMatchObject({ ok: true, session: MEMBER, view: 'turns' })
-    expect(out.turns).toEqual([{ turnIndex: 7, at: 2, inputKind: 'user', inputText: OWNER_INPUT_REDACTED, assistantText: 'the build is red', toolCalls: [{ name: 'bash', ok: false, errorCode: 'exit-1' }] }])
-    expect(JSON.stringify(out)).not.toContain('must not see')
+    expect(out.turns).toEqual([
+      { turnIndex: 7, at: 2, inputKind: 'user', inputText: OWNER_INPUT_REDACTED, assistantText: 'the build is red', toolCalls: [{ name: 'bash', ok: false, errorCode: 'exit-1' }] },
+      { turnIndex: 8, at: 8, inputKind: 'a2a-team-assistant', inputText: 'please rebase before you push', assistantText: null, toolCalls: [] },
+    ])
+    expect(JSON.stringify(out)).not.toMatch(/must not see|environment words/)
   })
 
   it('the errors view names the failed call', async () => {

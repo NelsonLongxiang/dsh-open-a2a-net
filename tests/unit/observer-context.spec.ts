@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { TranscriptTurn } from '../../src/session-transcript.ts'
 import {
-  contextErrors, contextTurns, CREDENTIAL_CONTENT_REDACTED, OBSERVER_CONTEXT_RESPONSE_CAP, OBSERVER_CONTEXT_TURNS_DEFAULT, OWNER_INPUT_REDACTED,
+  contextErrors, contextTurns, CREDENTIAL_CONTENT_REDACTED, OBSERVER_CONTEXT_RESPONSE_CAP, OBSERVER_CONTEXT_TURNS_DEFAULT, OBSERVER_ENVIRONMENT_KINDS,
+  OBSERVER_VISIBLE_INPUT_KINDS, OWNER_INPUT_REDACTED,
   parseContextTurns, readObserverContext, redactContextText, type ObserverContextAudit, type ObserverContextDeps,
 } from '../../src/superagent/host/observer-context.ts'
 
@@ -370,5 +371,50 @@ describe('a restricted seat is not read out', () => {
     expect(readObserverContext(d, 'obs', { session_id: 'o1' })).toMatchObject({ code: 'not-team' })
     expect(readObserverContext(d, 'obs', { session_id: 'm1', view: 'everything' })).toMatchObject({ code: 'view' })
     expect(readObserverContext(d, 'obs', { session_id: 'm1', turns: 99 })).toMatchObject({ code: 'turns' })
+  })
+})
+
+describe('#1259 only input whose author the host proves is shown', () => {
+  const line = (kind: string, text: string) => ({ role: 'user' as const, text, origin: { kind }, time: 1 })
+  const read = (...lines: ReturnType<typeof line>[]) => contextTurns([{ turn: 1, lines, toolCalls: [] }], 1, OBSERVER_VISIBLE_INPUT_KINDS)[0]!
+
+  it('shows exactly two kinds: the team assistant\'s own line and the host\'s decision note', () => {
+    expect([...OBSERVER_VISIBLE_INPUT_KINDS].sort()).toEqual(['a2a-team-assistant', 'consent-notice'])
+    for (const kind of OBSERVER_VISIBLE_INPUT_KINDS) expect(read(line(kind, `from ${kind}`)), kind).toMatchObject({ inputKind: kind, inputText: `from ${kind}` })
+  })
+
+  it('hides every other kind: the owner, relayed dispatches and messages, results, timers, summaries, unknown', () => {
+    for (const kind of ['user', 'a2a-owner-proxy', 'owner-delegate', 'a2a-relay', 'agent-message', 'subagent-settled', 'session-reference', 'tool-jobs', 'user-approval', 'schedule', 'goal', 'skill-invocation', 'compact-checkpoint', 'unknown', 'something-new']) {
+      expect(read(line(kind, 'SECRET-WORDS')), kind).toMatchObject({ inputKind: kind, inputText: OWNER_INPUT_REDACTED })
+    }
+  })
+
+  it('environment lines neither show nor hide: the other lines decide, and environment text never appears', () => {
+    const env = [...OBSERVER_ENVIRONMENT_KINDS].map(kind => line(kind, `ENV-${kind}`))
+    const shown = read(...env, line('a2a-team-assistant', 'please rebase'))
+    expect(shown).toMatchObject({ inputKind: 'a2a-team-assistant', inputText: 'please rebase' })
+    const hidden = read(...env, line('user', 'SECRET-WORDS'))
+    expect(hidden).toMatchObject({ inputKind: 'user', inputText: OWNER_INPUT_REDACTED })
+    expect(JSON.stringify([shown, hidden])).not.toMatch(/ENV-|SECRET/)
+    expect(read(...env)).toMatchObject({ inputKind: null, inputText: null })
+  })
+
+  it('no kind is both environment and shown, and nothing that can carry a person\'s or another session\'s words is environment', () => {
+    for (const kind of OBSERVER_ENVIRONMENT_KINDS) expect(OBSERVER_VISIBLE_INPUT_KINDS.has(kind), kind).toBe(false)
+    for (const kind of ['user', 'a2a-relay', 'owner-delegate', 'compact-checkpoint', 'schedule', 'goal', 'tool-jobs', 'subagent-settled', 'agent-message', 'skill-invocation', 'user-approval']) expect(OBSERVER_ENVIRONMENT_KINDS.has(kind), kind).toBe(false)
+  })
+
+  it('one hidden line beside a shown one hides the whole turn, in either order', () => {
+    for (const other of ['user', 'a2a-relay', 'compact-checkpoint']) {
+      for (const lines of [[line('a2a-team-assistant', 'shown-words'), line(other, 'SECRET-WORDS')], [line(other, 'SECRET-WORDS'), line('consent-notice', 'shown-words')]]) {
+        const row = read(...lines)
+        expect(row.inputText).toBe(OWNER_INPUT_REDACTED)
+        expect(JSON.stringify(row)).not.toMatch(/SECRET|shown-words/)
+      }
+    }
+  })
+
+  it('a shown line is still redacted for credentials', () => {
+    expect(read(line('a2a-team-assistant', 'call it with Authorization: Bearer abcdefghijklmnop')).inputText).not.toContain('abcdefghijklmnop')
   })
 })
