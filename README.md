@@ -357,6 +357,12 @@ Set an `apiKey` before exposing the listener beyond loopback.
 | `GET /__dsh_a2a/net-doctor` | The network doctor (#838): per hot key (`peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer`) the effective value, its layer and whether the home file and the running value agree, plus offline checks. `?peer=<one of our peers>` also asks that peer's `POST /a2a/link-check` how it sees this host. When this host's own verified findings have one clear fix (an audience a verified caller signed for, one peer written two ways), `suggestion` carries a blueprint fragment `{ targetHost, ops, basis }` bound to this host for the owner to propose; it is never run here and never derived from peers' reject rows (#838 T1). Read-only. |
 | `POST /__dsh_a2a/blob` | Stage a file for a recipient (`?to=&name=`) — the file channel's write side; peers pull through `GET /a2a/blob`. |
 
+For [#967](https://github.com/NelsonLongxiang/dsh-open-a2a-net/issues/967) acceptance, use a fixture host with `superagentStructuredConsent` omitted:
+
+- Propose a blueprint, an issue draft, a router rules change and a member rules change. For each, a newer reply in the session leaves the execution tool at `not-confirmed`.
+- Use the browser owner consent page to decide each proposal. The page binds the decision to the proposal ID and content hash. An approval for a different hash is refused. A matching approval lets the proposing tool run. Use a synthetic transport for issue filing in the test.
+- Check the explicit `false` compatibility path and the [upgrade notes](docs/release.md#升级注意) alongside the default path. A production host's use of the compatibility setting must be verified separately before retiring it.
+
 The state face's ledger: `tasks` (pending, each with `settleable`), `tasksStaleCount`, `tasksDead` (with
 `direction` when known), and `archived` — the newest 64 settled rows, newest first, each with `outcome`,
 `endedBy` (`receipt` | `echo` | `abandoned` | `cancelled` | `evicted`), `late: true` when a receipt arrived after the
