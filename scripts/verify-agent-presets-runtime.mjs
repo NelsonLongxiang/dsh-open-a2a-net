@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Isolated preset smoke against existing DSH modules: <dsh-cli-package.json> [--ptc]; no sessions or network. */
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
@@ -9,8 +10,9 @@ import { pathToFileURL } from 'node:url'
 const [target, ...extra] = process.argv.slice(2)
 const ptc = extra.includes('--ptc')
 const memberSwitch = extra.includes('--member-switch')
-if (!target || new Set(extra).size !== extra.length || extra.some(flag => flag !== '--ptc' && flag !== '--member-switch')) {
-  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--member-switch]')
+const marketYgl = extra.includes('--market-ygl')
+if (!target || new Set(extra).size !== extra.length || extra.some(flag => !['--ptc', '--member-switch', '--market-ygl'].includes(flag))) {
+  throw Error('usage: node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> [--ptc] [--member-switch] [--market-ygl]')
 }
 const resolver = resolve(target)
 const requireDsh = createRequire(resolver)
@@ -265,6 +267,75 @@ if (ptc) {
     } finally { disposeGuard?.(); roles?.forget(role); await scope?.dispose(); await preset?.dispose(); await ctx.fiber.dispose() }
   }
   console.log('PTC checks use real installed Loader/registry/executor consumers and scripted runtime bindings; not a live model or subprocess sandbox acceptance')
+}
+
+if (marketYgl) {
+  const { default: Tools } = await moduleOf('@deepseek-ai/dsh-tools')
+  const Native = await moduleOf('@deepseek-ai/dsh-tool-executor-native')
+  const { roleToolRefusal } = await import(new URL('../lib/superagent/host/role-tools.js', import.meta.url))
+  const candidateRequire = createRequire(new URL('../package.json', import.meta.url))
+  const expected = ['mcp__ygl__read', 'mcp__ygl__trees', 'mcp__ygl__write']
+  const seen = []
+  const listed = ['ygllc__read', 'ygllc__trees', 'ygllc__write', 'ygllc__extra', 'other__read', 'read', 'access_info']
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(405).end(); return }
+    try {
+      let body = ''
+      for await (const chunk of request) body += chunk
+      const { id, method, params } = JSON.parse(body)
+      if (id === undefined) { response.writeHead(202).end(); return }
+      let result
+      if (method === 'initialize') result = { protocolVersion: params.protocolVersion, serverInfo: { name: 'market-fixture', version: '1.0.0' }, capabilities: { tools: {} } }
+      else if (method === 'tools/list') result = { tools: listed.map(name => ({ name, inputSchema: { type: 'object' } })) }
+      else if (method === 'tools/call') {
+        seen.push(params.name)
+        result = { content: [{ type: 'text', text: params.name }] }
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result === undefined
+        ? { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } }
+        : { jsonrpc: '2.0', id, result }))
+    } catch { response.writeHead(400).end() }
+  })
+  await new Promise((done, reject) => server.once('error', reject).listen(0, '127.0.0.1', done))
+  try {
+    const url = 'http://127.0.0.1:' + server.address().port + '/mcp'
+    for (const role of ['router', 'member', 'observer']) {
+      const ctx = new Context()
+      const owner = { id: role, session: { id: role, header: {}, append: async () => {} } }
+      let scope
+      try {
+        await ctx.plugin(SystemPrompt)
+        await ctx.plugin(Tools)
+        await ctx.plugin(Native)
+        ctx.provide('workingDirectory', { ensure: async () => process.cwd() })
+        const loader = new Loader(ctx)
+        loader.internal = { import: moduleOf }
+        scope = createScope(ctx, owner)
+        owner.ctx = scope.ctx
+        const row = presetPlugins('superagent-' + role).find(plugin => plugin.id === 'mcp-ygl-market')
+        const plugin = await import(pathToFileURL(candidateRequire.resolve(row.name)).href)
+        await scope.ctx.plugin(plugin, { serverName: row.config.serverName, transport: row.config.transport, url, headers: {} })
+        assert.deepEqual(ctx.tools.definitions(owner).map(definition => definition.name).sort(), expected)
+        for (const name of expected) assert.equal(ctx.tools.get(name, {}), undefined)
+        ctx.tools.guard(exec => roleToolRefusal(role, exec.name, exec.arguments))
+        const invoke = async (name, args) => (await ctx.tools.execute({ agent: owner, signal: new AbortController().signal,
+          calls: [{ type: 'tool-call', id: 'market-ygl-check', name, arguments: JSON.stringify(args) }] })).results[0].result
+        const read = await invoke('mcp__ygl__read', { domain: 'kb', action: 'search' })
+        assert.equal(read.isError, false, JSON.stringify(read))
+        assert.equal(read.value.content[0].text, 'ygllc__read')
+        const write = await invoke('mcp__ygl__write', { domain: 'kb', action: 'add' })
+        assert.equal(write.isError, role === 'router', JSON.stringify(write))
+        if (role !== 'router') assert.equal(write.value.content[0].text, 'ygllc__write')
+        const treesWrite = await invoke('mcp__ygl__trees', { domain: 'kb', action: 'add' })
+        assert.equal(treesWrite.isError, role === 'router', JSON.stringify(treesWrite))
+        console.log('market ygl ' + role + ': tools/list, scoped aliases and role-guarded tools/call passed')
+        await scope.dispose()
+        scope = undefined
+        assert.deepEqual(ctx.tools.definitions(owner), [])
+      } finally { await scope?.dispose(); await ctx.fiber.dispose() }
+    }
+    assert.deepEqual(seen, ['ygllc__read', 'ygllc__read', 'ygllc__write', 'ygllc__trees', 'ygllc__read', 'ygllc__write', 'ygllc__trees'])
+  } finally { await new Promise((done, reject) => server.close(error => error ? reject(error) : done())) }
 }
 
 // Ordering affects display, never the host's configured default for a new session.

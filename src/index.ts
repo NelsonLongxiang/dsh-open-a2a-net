@@ -177,7 +177,7 @@ import { OwnerDelegates, readOwnerDelegateAudit } from './superagent/host/owner-
 import { ASSISTANT_AUDIT_NAME, ASSISTANT_AUDIT_PATH } from './superagent/host/assistant-user.ts'
 import { deliverToSeat } from './superagent/host/assistant-session.ts'
 import type { PromptAgent } from './user-sessions.ts'
-import { SuperagentTeams, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
+import { SuperagentTeams, ensureMarketYglRoute, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, startWhenYglKnown, yglCapabilities, yglSettled } from './superagent/host/teams.ts'
 import { registerWireFaces } from './faces/wire.ts'
 import { IntakeOrigins } from './intake-origins.ts'
 import { redeliverLost, TaskBodies } from './task-bodies.ts'
@@ -2774,6 +2774,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   if (superagentHost !== undefined) {
     whenWebServerSettled(webServer => { superagentHomeUrl = `http://127.0.0.1:${String((webServer as { port: number }).port)}` })
     exportYglBin() // #900: the host's own ygl-trees runs (db init, --version) use this node directly on Windows
+    ensureMarketYglRoute() // wm#474: a malformed market route fails the host's start; it never degrades to a silently missing ygl
     ctx.effect(() => {
       void ensureTeamYglHome({ logger })
       // Design Y1d (#739 review R1): the engines start at boot, as before #739 (a late start's recovery restarted assignments

@@ -50,6 +50,10 @@
       "types": "./lib/types/superagent/ptc.d.ts",
       "default": "./lib/superagent/ptc.js"
     },
+    "./superagent-ygl-market": {
+      "types": "./lib/types/superagent/ygl-market.d.ts",
+      "default": "./lib/superagent/ygl-market.js"
+    },
     "./general-ptc": {
       "types": "./lib/types/presets/ptc.d.ts",
       "default": "./lib/presets/ptc.js"

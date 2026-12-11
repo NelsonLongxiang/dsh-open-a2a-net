@@ -151,6 +151,7 @@ describe('#83 the builder preset carries the skill tool, and still no way to act
 
   it('the router, member and observer presets are not touched by this change', () => {
     const shipped = JSON.parse(readFileSync(new URL('./__fixtures__/issue-83-presets-untouched.json', import.meta.url), 'utf8')) as Record<string, string>
+    // wm#474 re-took all three: the optional mcp-ygl-market row maps the configured upstream’s tool names.
     // #1231 re-took all three: the ygl MCP rows' YGL_HOME expression now matches the host's.
     // SHA-256 of each block as shipped (re-taken when the ygl-trees single tool changed the three role prompts, again after merging #900's Windows ygl row, for the observer after #902 S1's and S2's card lines, for all three after the 2026-11-25 forward-persona rewrite, and for the router and observer when they gained the Fewer steps rules, and for the router after #921 local-handle refusal guidance): the fixture holds no preset text (the push gate's privacy scan reads fixtures too).
     for (const id of ['superagent-router', 'superagent-member', 'superagent-observer']) expect(createHash('sha256').update(block(id)).digest('hex'), id).toBe(shipped[id])

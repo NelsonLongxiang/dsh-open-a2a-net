@@ -29,6 +29,53 @@ export type YglRun = (args: readonly string[], env: NodeJS.ProcessEnv) => Promis
 export const YGL_BIN_ENV = 'SUPERAGENT_YGL_BIN'
 
 /**
+ * wm#474: the optional market route of the presets' ygl MCP server. Set `SUPERAGENT_YGL_MCP_URL` to the workbench market's MCP
+ * endpoint and every team preset connects to it over Streamable HTTP, under the same server name `ygl` (so `mcp__ygl__*` keeps
+ * the host's per-role narrowing), instead of starting `ygl-trees mcp` on this host. Unset or blank: the local rows, as before.
+ * `SUPERAGENT_YGL_MCP_TOKEN`, when set, is sent as the bearer; team seats should use the host-signed seat tokens (docs/ops/
+ * superagent-mcp.md 1.2) rather than a long-lived one.
+ */
+export const YGL_MCP_URL_ENV = 'SUPERAGENT_YGL_MCP_URL'
+/** Optional bearer for the market route; absent sends no Authorization header. */
+export const YGL_MCP_TOKEN_ENV = 'SUPERAGENT_YGL_MCP_TOKEN'
+/** Name of the selected ygl-trees upstream in the market. */
+export const YGL_MCP_PREFIX_ENV = 'SUPERAGENT_YGL_MCP_PREFIX'
+export const MARKET_YGL_PREFIX = /^[a-z][a-z0-9]{0,15}$/
+
+/**
+ * What is wrong with a configured market endpoint, or undefined when it is none (local mode) or a usable absolute http(s) URL
+ * without credentials, query or fragment: those would misroute or leak in diagnostics.
+ */
+export function marketYglProblem(url: string | undefined): string | undefined {
+  if (url === undefined || url.trim() === '') return undefined
+  let parsed: URL
+  try { parsed = new URL(url.trim()) } catch { return `${YGL_MCP_URL_ENV} must be an absolute http(s) URL` }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return `${YGL_MCP_URL_ENV} must be http or https`
+  if (url.trim() !== parsed.href || /\s/.test(url.trim()) || parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
+    return `${YGL_MCP_URL_ENV} must be a plain http(s) URL without spaces, credentials, query or fragment`
+  }
+  return undefined
+}
+
+/**
+ * The host's start-time check of the market route (fail-closed): a malformed endpoint is an error, not a silent return to the
+ * local rows, and a configured one is trimmed in place so the presets read exactly what was checked.
+ * @returns the normalized endpoint, or undefined in local mode.
+ */
+export function ensureMarketYglRoute(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const problem = marketYglProblem(env[YGL_MCP_URL_ENV])
+  if (problem !== undefined) throw new Error(problem)
+  const url = env[YGL_MCP_URL_ENV]?.trim()
+  if (url === undefined || url === '') return undefined
+  const prefix = env[YGL_MCP_PREFIX_ENV]?.trim()
+  if (prefix && !MARKET_YGL_PREFIX.test(prefix)) throw new Error(
+    `${YGL_MCP_PREFIX_ENV} must be a lowercase letter followed by up to 15 lowercase letters or digits`,
+  )
+  env[YGL_MCP_URL_ENV] = url
+  return url
+}
+
+/**
  * #900: the absolute path of the installed ygl-trees entry script, so Windows can run it with this node directly. The npm
  * install on Windows is a `.cmd` shim that only `cmd` starts; `windowsHide` covers only the process spawned directly, so the
  * node.exe under `cmd` → `.cmd` opened a visible console for every team session. Looked up where npm puts a global package:

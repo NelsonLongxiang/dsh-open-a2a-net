@@ -92,7 +92,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -104,7 +104,7 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -118,6 +118,16 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -220,7 +230,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -232,7 +242,7 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -246,6 +256,16 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -390,7 +410,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -402,7 +422,7 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -416,6 +436,16 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
@@ -551,7 +581,7 @@
           # every team session would share ygl-trees' default session and its project selection.
           - id: mcp-ygl
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform === 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform === 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -563,7 +593,7 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
           - id: mcp-ygl-win
             name: '@deepseek-ai/dsh-mcp-client'
-            disabled: !!js process.platform !== 'win32'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() !== '' || process.platform !== 'win32'
             config:
               serverName: ygl
               transport: stdio
@@ -577,6 +607,16 @@
                 YGL_HOME: !!js process.env.SUPERAGENT_YGL_HOME ?? (process.env.HOME ?? process.env.USERPROFILE ?? process.getBuiltinModule('node:os').homedir()).replace(/[\\/]+$/, "") + "/.ygl-trees-superagent"
                 YGL_SESSION: !!js '`superagent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`'
                 ELECTRON_RUN_AS_NODE: '1'
+          # wm#474: the market row maps only the selected upstream's ygl tools to the team's existing names.
+          - id: mcp-ygl-market
+            name: '@nelsonlongxiang/dsh-open-a2a-net/superagent-ygl-market'
+            disabled: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim() === ''
+            config:
+              serverName: ygl
+              transport: streamable-http
+              url: !!js (process.env.SUPERAGENT_YGL_MCP_URL ?? '').trim()
+              upstreamPrefix: !!js (process.env.SUPERAGENT_YGL_MCP_PREFIX ?? '').trim() || 'ygllc'
+              headers: !!js '((process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() !== '''' ? { Authorization: ''Bearer '' + (process.env.SUPERAGENT_YGL_MCP_TOKEN ?? '''').trim() } : {})'
           - id: compaction
             name: cordis:group
             group: true
