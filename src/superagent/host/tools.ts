@@ -524,7 +524,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'a2a_member_rules_propose',
-    description: 'Team member only: propose the whole new text of your own role and rules, for yourself only. Nothing changes: show the owner the text and wait for their reply.',
+    description: alias('a2a_member_rules_propose', 'Team member only: propose the whole new text of your own role and rules, for yourself only. Nothing changes: show the owner the text and wait for their reply.'),
     parameters: {
       role: { type: 'string', description: 'One line: what you are for.' },
       rules: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'The whole list: { name, text, enabled }.' },
@@ -545,7 +545,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'a2a_member_rules_apply',
-    description: 'Team member only: apply your pending proposal about your own role and rules after the owner has agreed to it in this session.',
+    description: alias('a2a_member_rules_apply', 'Team member only: apply your pending proposal about your own role and rules after the owner has agreed to it in this session.'),
     parameters: {},
     output: { ...anyProps, render: (_args, value) => said('a2a_member_rules_apply', value) },
     presentCall: () => ({ card: 'generic', title: 'a2a_member_rules_apply', kind: 'other', rawInput: {} }),
@@ -647,7 +647,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Observer phase 2 (T5-A): the observer casts a card into one of its team's sessions; off unless the owner turns it on.
   ctx.tools.register(defineTool({
     name: 'a2a_card_cast',
-    description: 'Team observer only: cast one card from this host\'s prompt-template library into another session of your team. It goes in at that session\'s next step as a visible message naming you, your reason and its basis; it is not an instruction and grants nothing. Pick the card with a2a_ticket_read kind library or templates (each card says kind workshop or template). Name what the cast rests on in basis: ticket:<id> of this team, event:<id>, or none: <why>. Works only while the owner has turned observerCast on and the host has dsh-prompt-templates with the cast service; one copy of a card waits per session, and a queued card survives a restart. How it goes in (mode): insert (default: at the session\'s next step, waking it), queue (at the first step of its next turn, without waking it), trigger (only into an idle session, and into the router only if the owner allows it: queued and woken now; at most once every 30 minutes per session), or release (armed now and cast later, once, when its condition holds: when ticket:<id> <person|person:<action>|working|idle|ended>, idle:<minutes 10..1440>, or at:<ISO time>; then says how it goes in; it expires after expires_hours, default 24; at most 5 armed per session). A member the owner turned casting off for takes no card (member-off). An event basis must name a trigger this team recorded; otherwise write none: <what you saw>. See or withdraw what waits, and the releases, with a2a_card_queue. Record each cast in ygl-trees.',
+    description: alias('a2a_card_cast', 'Team observer only: cast one card from this host\'s prompt-template library into another session of your team. It goes in at that session\'s next step as a visible message naming you, your reason and its basis; it is not an instruction and grants nothing. Pick the card with a2a_ticket_read kind library or templates (each card says kind workshop or template). Name what the cast rests on in basis: ticket:<id> of this team, event:<id>, or none: <why>. Works only while the owner has turned observerCast on and the host has dsh-prompt-templates with the cast service; one copy of a card waits per session, and a queued card survives a restart. How it goes in (mode): insert (default: at the session\'s next step, waking it), queue (at the first step of its next turn, without waking it), trigger (only into an idle session, and into the router only if the owner allows it: queued and woken now; at most once every 30 minutes per session), or release (armed now and cast later, once, when its condition holds: when ticket:<id> <person|person:<action>|working|idle|ended>, idle:<minutes 10..1440>, or at:<ISO time>; then says how it goes in; it expires after expires_hours, default 24; at most 5 armed per session). A member the owner turned casting off for takes no card (member-off). An event basis must name a trigger this team recorded; otherwise write none: <what you saw>. See or withdraw what waits, and the releases, with a2a_card_queue. Record each cast in ygl-trees.'),
     parameters: {
       session_id: { type: 'string', required: true, description: 'The team session to cast into.' },
       template_id: { type: 'string', required: true, description: 'The card id, from kind library or templates.' },
@@ -673,7 +673,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // #902 S2: the observer writes its own cards for named members of its team.
   ctx.tools.register(defineTool({
     name: 'a2a_card_draft',
-    description: 'Team observer only: write your own cards for your team — for a business situation a library card does not fit, adapt one (from) or write it fresh. A card is a template of your own session, written for named members of your team (for: a list of their sessions, or ["team"]), with a one-line scene. Cast it with a2a_card_cast like a library card; it goes only to the members it is for, marked 定制. Actions: list (default), create (name, content, for, scene, from?), update (id and the same fields), delete (id). Works only while the owner has turned observerCardDraft on; at most 50 cards of your own per team. A card is guidance, never a grant: do not write one that asks for a tool, a credential or an action outside the member\'s rules.',
+    description: alias('a2a_card_draft', 'Team observer only: write your own cards for your team — for a business situation a library card does not fit, adapt one (from) or write it fresh. A card is a template of your own session, written for named members of your team (for: a list of their sessions, or ["team"]), with a one-line scene. Cast it with a2a_card_cast like a library card; it goes only to the members it is for, marked 定制. Actions: list (default), create (name, content, for, scene, from?), update (id and the same fields), delete (id). Works only while the owner has turned observerCardDraft on; at most 50 cards of your own per team. A card is guidance, never a grant: do not write one that asks for a tool, a credential or an action outside the member\'s rules.'),
     parameters: {
       action: { type: 'string', description: 'list (default), create, update or delete.' },
       id: { type: 'string', description: 'The card, for update or delete.' },
@@ -696,7 +696,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // #902 S1: the observer sees, and may withdraw, the cards waiting for its own team's sessions.
   ctx.tools.register(defineTool({
     name: 'a2a_card_queue',
-    description: 'Team observer only: list the cards cast into your team\'s sessions — waiting, delivered, withdrawn or expired, newest first, with the reason and basis but not the text — or withdraw one that still waits (action withdraw, with its session_id and id). Also lists your team\'s releases (armed, releasing, released, expired, withdrawn or failed, with the result); withdraw an armed one by its id (r-…). Rows say mine when you cast them; you withdraw only your own, and the owner withdraws the rest. A withdrawn card never goes in. Only your own team\'s sessions are shown or touched.',
+    description: alias('a2a_card_queue', 'Team observer only: list the cards cast into your team\'s sessions — waiting, delivered, withdrawn or expired, newest first, with the reason and basis but not the text — or withdraw one that still waits (action withdraw, with its session_id and id). Also lists your team\'s releases (armed, releasing, released, expired, withdrawn or failed, with the result); withdraw an armed one by its id (r-…). Rows say mine when you cast them; you withdraw only your own, and the owner withdraws the rest. A withdrawn card never goes in. Only your own team\'s sessions are shown or touched.'),
     parameters: {
       action: { type: 'string', description: 'list (default) or withdraw.' },
       session_id: { type: 'string', description: 'One team session; required to withdraw.' },

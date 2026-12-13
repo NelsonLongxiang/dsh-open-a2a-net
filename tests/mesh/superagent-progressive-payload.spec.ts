@@ -196,6 +196,26 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(t.description.startsWith('Legacy alias: a2a builder/'), t.name).toBe(true)
       expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
+    const cardTools = (name: string): boolean => name === 'a2a_card_cast' || name === 'a2a_card_draft' || name === 'a2a_card_queue'
+    const beforeCard = chars(off.observer.filter(t => cardTools(t.name)))
+    const afterCard = chars(on.observer.filter(t => cardTools(t.name)))
+    expect(beforeCard).toBeGreaterThan(0)
+    expect(afterCard).toBeLessThanOrEqual(beforeCard * 0.2)
+    for (const t of on.observer.filter(x => cardTools(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a card/'), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+    }
+    const memberRules = (name: string): boolean => name === 'a2a_member_rules_propose' || name === 'a2a_member_rules_apply'
+    for (const kind of ['member', 'observer'] as const) {
+      const beforeMember = chars(off[kind].filter(t => memberRules(t.name)))
+      const afterMember = chars(on[kind].filter(t => memberRules(t.name)))
+      expect(beforeMember, kind).toBeGreaterThan(0)
+      expect(afterMember, kind).toBeLessThan(beforeMember)
+      for (const t of on[kind].filter(x => memberRules(x.name))) {
+        expect(t.description.startsWith('Legacy alias: a2a member/'), `${kind}:${t.name}`).toBe(true)
+        expect(t.description.length, `${kind}:${t.name}`).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+      }
+    }
   })
 
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {
