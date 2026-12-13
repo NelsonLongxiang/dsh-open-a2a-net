@@ -160,4 +160,116 @@ describe('the whole way, on a team (O1–O5)', () => {
     expect(h.approverDecide('session-o', raised.card_id, OUTBOUND_DECLINE, 'r')).toMatchObject({ ok: false })
     await h.stop()
   })
+
+  it('#1338: three peer-refused outbound requests on one ticket do not exhaust the quota; a fourth submission succeeds, while unknown outcomes still count', async () => {
+    const sender = 'superagent-team/0123456789abcdef'
+    const note = vi.fn()
+    const askFn = vi.fn(async (_address: string, _text: string, task?: string) => {
+      throw Object.assign(new Error('a2a-net route refused: [superagent-member-inbound] member takes work only from executor'), { task, refused: true as const })
+    })
+    const out = new OutboundRequests({
+      path: join(mkdtempSync(join(tmpdir(), 'sa-out-1338-')), 'outbound.json'),
+      ask: askFn, note, logger: quiet, now, sender: async () => sender,
+      approval: r => ({ ok: true, at: now(), team: 'team', message: `[来自 superagent 团队 team 的请求 · 工单「调研」]\n${r.text}` }),
+      query: async () => ({ delivery: 'not-sent' }),
+    })
+    // Three consecutive refused outbound requests on ticket t1
+    for (const n of ['1', '2', '3']) {
+      expect(out.check('session-m', { ...askPayload(n) }, ctx())).toMatchObject({ ok: true })
+      out.waiting(`c${n}`, 't1', 'dsh/11111111', `请求 ${n}`, 'session-m')
+      expect(await out.decided(`c${n}`, true, 'team', () => '调研')).toBeUndefined()
+      const rec = out.list().find(r => r.card === `c${n}`)!
+      expect(rec).toMatchObject({ state: 'refused', attempts: [{ delivery: 'unknown' }] })
+      expect(rec.error).toContain('superagent-member-inbound')
+      // Peer refusal is terminal and MUST NOT authorize outbound-retry
+      expect(await out.recover(`c${n}`, rec.task!, true)).toMatchObject({ ok: false, code: 'outbound-state' })
+    }
+    expect(note.mock.calls.every(call => String(call[1]).includes('被对端拒收'))).toBe(true)
+    expect(askFn).toHaveBeenCalledTimes(3)
+    // Fourth submission on the SAME ticket (e.g. now targeting the team canvas) succeeds!
+    expect(out.check('session-m', ask, ctx())).toMatchObject({ ok: true, ticketId: 't1', address: 'dsh/canvas/other' })
+
+    // A late trusted settled receipt for a refused record still settles to answered
+    const firstTask = out.list().find(r => r.card === 'c1')!.task!
+    out.received({ id: 'r-late', source: 'a2a', threads: [], actor: { source: 'a2a', id: 'dsh/11111111' }, human: false, at: now(), text: `[A2A receipt] task ${firstTask} 补发回执`, meta: { receiptFor: firstTask, proof: 'origin-claim', settlement: 'settled' } } as never)
+    expect(out.list().find(r => r.card === 'c1')!.state).toBe('answered')
+
+    // Contrast: three uncertain (unknown) outcomes STILL consume the 3-slot quota
+    const askUnknown = vi.fn(async () => { throw new Error('HTTP timeout: acceptance unknown') })
+    const outUnknown = new OutboundRequests({
+      path: join(mkdtempSync(join(tmpdir(), 'sa-out-1338-unk-')), 'outbound.json'),
+      ask: askUnknown, note: vi.fn(), logger: quiet, now, sender: async () => sender,
+    })
+    for (const n of ['1', '2', '3']) {
+      outUnknown.waiting(`u${n}`, 't1', 'dsh/11111111', `未知 ${n}`, 'session-m')
+      await outUnknown.decided(`u${n}`, true, 'team', () => '调研')
+      expect(outUnknown.list().find(r => r.card === `u${n}`)!.state).toBe('unknown')
+    }
+    expect(outUnknown.check('session-m', ask, ctx())).toMatchObject({ ok: false, code: 'too-many' })
+    function askPayload(n: string) { return { ticket_id: 't1', address: 'dsh/11111111', text: `请求 ${n}`, why: '需要协作' } }
+  })
+
+  it('#1338 end-to-end on SuperagentHost: 3 wire route refusals (local + forwarded) free quota so the 4th request to team canvas succeeds', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const { routeItem } = await import('../../src/superagent/host/tools.ts')
+    let routeCalls = 0
+    const presets: Record<string, string> = { 'session-o': 'superagent-observer' }
+    const h = new SuperagentHost({
+      canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m', 'session-o'], remote: [] } : undefined,
+      home: mkdtempSync(join(tmpdir(), 'sa-out-1338-host-')),
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      presetOf: (id: string) => presets[id],
+      handleOf: (id: string) => `dsh/${id}`,
+      homeUrl: () => 'http://127.0.0.1:1',
+      runCli: async (args: string[], env: NodeJS.ProcessEnv) => {
+        if (args[0] === 'init') { mkdirSync(env.A2A_CLI_HOME!, { recursive: true }); writeFileSync(join(env.A2A_CLI_HOME!, 'cli.json'), JSON.stringify({ handle: 'superagent-team/0123456789abcdef' })); return '{}' }
+        if (args[0] === 'route') {
+          routeCalls += 1
+          const target = args[1]
+          const taskId = args[args.indexOf('--task') + 1]
+          if (target === 'dsh/aaaaaaaa') {
+            // Mix local refusal (no task_id) and forwarded remote refusal (code -32004 with task_id)
+            const payload = routeCalls === 1
+              ? { error: '[superagent-member-inbound] a team member takes work only as assignments from the team\'s executor', code: -32000, team: target, task_status: 'TASK_STATE_FAILED', next: 'send to team canvas' }
+              : { error: `No live DSH session node — forwarding to "${target}" failed: http://peer: [superagent-member-inbound] member only`, code: -32004, task_id: taskId, team: target, task_status: 'TASK_STATE_FAILED' }
+            throw Object.assign(new Error('a2a-net route exited 1'), { exitCode: 1, stdout: JSON.stringify(payload) })
+          }
+          return JSON.stringify({ delivered: true, task_id: taskId })
+        }
+        return '{}'
+      },
+    } as never)
+    expect(h.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, approvers: ['session-o'] }, () => true)).toMatchObject({ ok: true })
+    h.start()
+    const asked = h.request('需要跨队协助') as { triggerId: string }
+    h.pass()
+    const ticket = (routeItem(h, { trigger_id: asked.triggerId, kind: 'accept', title: '跨队', scope: 's', reason: 'r', member: 'session-m' } as never) as { ticket_id: string }).ticket_id
+    await vi.waitFor(() => { expect(h.executor.list().find(b => b.ticketId === ticket)?.member).toBe('session-m') })
+
+    for (const n of ['1', '2', '3']) {
+      const raised = await h.requestOutbound('session-m', { ticket_id: ticket, address: 'dsh/aaaaaaaa', text: `成员节点请求 ${n}`, why: '尝试发给成员' }) as { ok: boolean; card_id: string }
+      expect(raised.ok).toBe(true)
+      expect(h.approverDecide('session-o', raised.card_id, OUTBOUND_APPROVE, '批准')).toMatchObject({ ok: true, approved: true })
+      await vi.waitFor(() => {
+        const rec = (h.state().outbound as Array<{ card: string; state: string; task?: string }>).find(r => r.card === raised.card_id)
+        expect(rec?.state).toBe('refused')
+      })
+      const rec = (h.state().outbound as Array<{ card: string; state: string; task: string }>).find(r => r.card === raised.card_id)!
+      expect(h.outboundResult('session-r', ticket, rec.task)).toEqual({ ok: true, status: 'unavailable' })
+    }
+
+    // 4th request (now switched to team canvas) MUST be accepted and sent!
+    const fourth = await h.requestOutbound('session-m', { ticket_id: ticket, address: 'dsh/canvas/other', text: '改走团队画布的第四次请求', why: '按路线改走团队画布' }) as { ok: boolean; card_id: string }
+    expect(fourth.ok).toBe(true)
+    expect(h.approverDecide('session-o', fourth.card_id, OUTBOUND_APPROVE, '改走画布')).toMatchObject({ ok: true, approved: true })
+    await vi.waitFor(() => {
+      const rec = (h.state().outbound as Array<{ card: string; state: string }>).find(r => r.card === fourth.card_id)
+      expect(rec?.state).toBe('sent')
+    })
+    await h.stop()
+  })
 })

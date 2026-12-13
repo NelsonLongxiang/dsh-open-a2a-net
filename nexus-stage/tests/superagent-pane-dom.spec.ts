@@ -100,14 +100,15 @@ describe('team tab', () => {
     expect(act.mock.calls.every(([body]) => !('address' in body) && !('text' in body))).toBe(true)
   })
 
-  it('never offers resend for unknown, legacy, accepted, ended or declined outbound records', async () => {
+  it('never offers resend for unknown, legacy, accepted, ended, refused or declined outbound records', async () => {
     const { pane } = mount()
     const base = { card: 'record', ticketId: 't-fail', address: 'other/aaaaaaaa', text: 'approved', state: 'unknown', task: 'out-current' }
-    for (const row of [base, { ...base, state: 'failed' }, { ...base, state: 'sent', approval: {}, attempts: [{ task: base.task, delivery: 'accepted' }] }, { ...base, state: 'declined' }]) {
+    for (const row of [base, { ...base, state: 'failed' }, { ...base, state: 'refused', approval: {}, attempts: [{ task: base.task, delivery: 'unknown' }] }, { ...base, state: 'sent', approval: {}, attempts: [{ task: base.task, delivery: 'accepted' }] }, { ...base, state: 'declined' }]) {
       pane.update(state({ outbound: [row] }), sessions, NOW)
       const detail = pane.root.querySelector<HTMLElement>('[data-outbound="record"]')!
       expect(detail).not.toBeNull()
       expect(Array.from(detail.querySelectorAll('button')).some(b => b.textContent === '恢复原批准外发')).toBe(false)
+      if (row.state === 'refused') expect(text(detail)).toContain('对端拒收')
     }
     pane.update(state({ tickets: [ticket('t-fail', { ended: { at: at(1), outcome: 'completed' } })], outbound: [{ ...base, state: 'failed', approval: {}, attempts: [{ task: base.task, delivery: 'not-sent' }] }] }), sessions, NOW)
     onTestFinished(() => pane.select('person'))
