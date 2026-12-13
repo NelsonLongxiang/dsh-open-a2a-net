@@ -192,6 +192,8 @@ import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
+import { registerPairFaces } from './faces/pair.ts'
+import { networkDeps } from './superagent/host/staffing-wiring.ts'
 import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
@@ -4407,6 +4409,18 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
       boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
       report: netDoctorReport, linkCheck: linkCheckPeer,
+    })
+    const pairNet = networkDeps(home, config as unknown as Record<string, unknown>)
+    registerPairFaces(webServer, {
+      ctx, controlRoute, nodePrivateKey,
+      ownTeam: () => config.team,
+      ownCardUrl: () => ownCardUrl,
+      currentNetwork: pairNet.networkRead,
+      writeNetwork: pairNet.networkWrite,
+      pairedPeersPath: join(home, 'a2a', 'paired-peers.json'),
+      fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
+      peerFetch,
+      logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })
   })

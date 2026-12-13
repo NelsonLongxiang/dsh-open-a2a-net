@@ -1,0 +1,780 @@
+/**
+ * #838 S2a-4: wire the three Slice 2a pure modules (`pair-blueprint.ts`, `pair-intake.ts`, `paired-peers.ts`)
+ * into the host's pairing faces:
+ *
+ * - `GET` / `POST /__dsh_a2a/pair` — control-gated AND browser-owner-only (`browserOwnerProof(..., { delegate: false })`).
+ *   Owner delegates and API peers are refused. Issues one-time 15-minute invites (`invite`), initiates first-contact
+ *   pairing with a signed paired blueprint (`propose`), lists pending proposals and `paired-peers.json` (`GET`),
+ *   confirms or rejects pending proposals locally (`accept` / `reject`), and revokes or unpairs stored peers
+ *   (`revoke` / `unpair`). Confirming applies ONLY this host's `halfFor` ops atomically via `writeHomeA2a`
+ *   (hot-reloaded immediately, zero restart) and records the pinned peer in `paired-peers.json` (mode 0600),
+ *   rolling back the config write if recording fails.
+ * - `POST /a2a/pair/propose` — external first-contact intake face. Gate order:
+ *     1. method check;
+ *     2. `PairRateLimit` on observed socket address (BEFORE reading body or making any network request);
+ *     3. bounded JSON body (`PAIR_WIRE_MAX`);
+ *     4. pure `verifyPairBlueprint` + `halfFor` (must name this host with this host's key, signed by the other host)
+ *        + fail-closed check that `paired-peers.json` is readable;
+ *     5. atomic single-use `PairInviteBook.spend` (BEFORE any outbound card fetch — prevents unauthenticated SSRF);
+ *     6. live `/.well-known/agent-card.json` fetch from `fromUrl`, pinning exact `publicKey` + `team`;
+ *     7. enqueue in bounded `PendingPairs` (20 total / 3 per observed source / 24h TTL; ZERO config written until owner accepts).
+ *   Every refusal on `/a2a/pair/propose` except `429 rate-limited` returns one bare opaque `404 { ok: false, error: 'not found' }`,
+ *   logging the real reason locally so a remote presenter cannot probe invite or queue state.
+ *
+ * Scope boundary: this module does NOT alter inbound `verifyOriginClaim` (`#952` P4 shortcut requires a separate owner ruling)
+ * and does NOT add third-host relays (`#838` Slice 3).
+ * @module @nelsonlongxiang/dsh-open-a2a-net/faces/pair
+ */
+import { createPublicKey, randomBytes, type KeyObject } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
+import type WebServer from '@deepseek-ai/dsh-host-webserver'
+import { canvasOwnerFingerprint } from '../canvas-id.ts'
+import { encodePublicKey } from '../card.ts'
+import { sameHostUrl } from '../live-net-config.ts'
+import {
+  halfFor, PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint,
+  type PairBlueprint, type PairOpInput, type SignedPairBlueprint,
+} from '../pair-blueprint.ts'
+import {
+  hostKeyFingerprint, INVITE_ADDRESSES_MAX, INVITE_VERSION, inviteMatchesKey,
+  PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
+} from '../pair-intake.ts'
+import {
+  PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_TEXT_MAX, PairedPeers,
+  type PairedInput, type PairedPeer, type PairedRefusal,
+} from '../paired-peers.ts'
+import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
+import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
+import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
+import type { A2aPeerCard } from '../types.ts'
+
+const PAIR_FETCH_TIMEOUT_MS = 10_000
+const FINGERPRINT_HEX = /^[0-9a-f]{64}$/
+const PAIR_ID_RE = /^pair_[0-9a-f]{16}$/
+
+/** What `PendingPairs` holds on the receiving host while waiting for its browser owner. */
+export interface PendingPairProposal {
+  readonly blueprint: SignedPairBlueprint
+  readonly fromUrl: string
+  readonly peerName: string
+  readonly peerTeam: string
+  readonly peerAudiences: readonly string[]
+  /** The host's own addresses carried in the spent invite; bounds local audience / claim ops at confirm time. */
+  readonly inviteAddresses: readonly string[]
+}
+
+/** One atomic network write onto the home patch layer (reuses `networkDeps().networkWrite` -> `writeHomeA2a`). */
+export type WritePairNetwork = (
+  patch: Partial<Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>>,
+) => { readonly ok: true } | { readonly ok: false; readonly error: string }
+
+export interface PairFaceDeps {
+  readonly ctx: Context
+  readonly controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => void
+  readonly nodePrivateKey: KeyObject
+  readonly ownTeam: () => string
+  readonly ownCardUrl: () => string
+  readonly currentNetwork: () => NetworkSettings
+  readonly writeNetwork: WritePairNetwork
+  readonly pairedPeersPath: string
+  /** Pure card fetch + signature verify (`client.fetchCardDetail`), never mutating `peerStore`. */
+  readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
+  /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
+  readonly peerFetch: typeof globalThis.fetch
+  readonly logger?: { readonly info: (msg: string) => void; readonly warn: (msg: string) => void }
+  readonly now?: () => number
+  readonly nonce?: () => string
+  readonly pairId?: () => string
+}
+
+/**
+ * #282 S1: map every control-face refusal code on `/__dsh_a2a/pair` to one concrete next step.
+ * Wire-face refusals on `/a2a/pair/propose` stay opaque `404` (except `429 rate-limited`).
+ */
+export function pairRefusalNext(code: string): string {
+  switch (code) {
+    case 'method':
+      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|revoke|unpair'
+    case 'owner-auth-unavailable':
+      return 'restore or upgrade the host DSH browser owner auth service, then retry'
+    case 'owner-delegate':
+      return 'host pairing requires the logged-in DSH browser owner directly; an owner-delegate token cannot authorize it'
+    case 'owner-proof':
+      return 'retry from a logged-in DSH browser owner session; API credentials cannot authorize host pairing'
+    case 'body':
+    case 'too-large':
+      return 'send a JSON object within 32 KiB with a valid action and parameters'
+    case 'action':
+      return 'pass action: "invite", "propose", "accept", "reject", "revoke", or "unpair"'
+    case 'address':
+      return 'pass valid plain http(s) host URLs without credentials; for propose, ownAddress must match one of this host\'s confirmed pairing addresses'
+    case 'invite':
+      return 'pass an unexpired v1 PairInvite returned by the other host\'s POST /__dsh_a2a/pair { action: "invite" }'
+    case 'target':
+      return 'pass targetUrl matching one of the plain http(s) addresses carried in the invite'
+    case 'ops':
+      return 'omit ops for symmetric peer linking, or pass non-empty own and peer network op lists from the allowed pair ops'
+    case 'ops-scope':
+      return 'each pairing op may only target the paired peer URL or this host\'s own invite/pair addresses; third-party targets and network.audience.remove are refused'
+    case 'self-pair':
+      return 'use an invite issued by a different host; a host cannot pair with itself'
+    case 'peer-unreachable':
+      return 'verify the peer host is running and reachable at targetUrl with a valid signed agent card, then retry'
+    case 'key-mismatch':
+      return 'the card fetched from targetUrl does not match the invite\'s full public-key fingerprint; obtain a fresh invite from the intended host'
+    case 'peer-refused':
+      return 'the peer rejected the pairing proposal (invite expired/used, rate limit, pending cap, or card mismatch); issue a fresh invite on the peer and retry'
+    case 'id':
+      return 'pass a valid pairId (pair_<16 hex>)'
+    case 'unknown':
+      return 'run GET /__dsh_a2a/pair to list current pending proposals and paired peers, then retry with a valid id'
+    case 'wrong-host':
+    case 'invalid-blueprint':
+      return 'the stored proposal does not match this host\'s current identity or signature; reject it and start a fresh pairing'
+    case 'op-conflict':
+      return 'inspect current network settings via GET /__dsh_a2a/net-doctor and propose ops that apply cleanly to this host'
+    case 'exists':
+      return 'this host is already actively paired with that peer address or public key; unpair or revoke it first if you intend to replace it'
+    case 'revoked':
+      return 'this peer has a revocation tombstone; pass replaceRevoked: true after owner confirmation to re-pair, or leave it revoked'
+    case 'full':
+      return 'paired-peers.json has reached its 256-entry capacity; unpair an unused active peer before adding a new one'
+    case 'unreadable':
+      return 'inspect and repair <dsh-home>/a2a/paired-peers.json before retrying; this host refuses to overwrite an unreadable pairing book'
+    case 'write-failed':
+      return 'check home config and <dsh-home>/a2a/ file permissions and disk space, then retry'
+    case 'rate-limited':
+      return 'wait a minute before sending another pairing proposal from this address'
+    default:
+      return 'inspect the error in this reply, correct the request, and retry'
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+const cleanText = (value: unknown, fallback: string): string => {
+  const s = typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback.trim()
+  return (s === '' ? 'peer' : s).slice(0, PAIRED_TEXT_MAX)
+}
+
+function normalizeAddresses(raw: unknown, fallback: readonly string[]): readonly string[] | undefined {
+  const list = raw === undefined ? [...fallback] : Array.isArray(raw) ? raw : undefined
+  if (list === undefined) return undefined
+  const out: string[] = []
+  for (const item of list) {
+    if (typeof item !== 'string' || !blueprintHttpUrl(item)) return undefined
+    if (!out.includes(item)) out.push(item)
+  }
+  if (out.length === 0 || out.length > INVITE_ADDRESSES_MAX) return undefined
+  return out
+}
+
+function parseInviteInput(raw: unknown, now: number): PairInvite | undefined {
+  if (!isRecord(raw)) return undefined
+  if (raw.v !== INVITE_VERSION || typeof raw.nonce !== 'string' || raw.nonce.length === 0 || raw.nonce.length > 128) return undefined
+  if (typeof raw.fingerprint !== 'string' || !FINGERPRINT_HEX.test(raw.fingerprint)) return undefined
+  if (!Number.isSafeInteger(raw.expires) || (raw.expires as number) <= now) return undefined
+  const addresses = normalizeAddresses(raw.addresses, [])
+  if (addresses === undefined) return undefined
+  return { v: INVITE_VERSION, nonce: raw.nonce, fingerprint: raw.fingerprint, addresses, expires: raw.expires as number }
+}
+
+function parseOpList(raw: unknown): readonly PairOpInput[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: PairOpInput[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.op !== 'string' || !isRecord(item.params)) return undefined
+    const params: Record<string, string> = {}
+    for (const [k, v] of Object.entries(item.params)) {
+      if (typeof v !== 'string') return undefined
+      params[k] = v
+    }
+    out.push({ op: item.op as PairOpInput['op'], params })
+  }
+  return out
+}
+
+async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<{ readonly ok: true; readonly body: unknown } | { readonly ok: false; readonly code: 'too-large' | 'body' }> {
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      size += buf.length
+      if (size > maxBytes) return { ok: false, code: 'too-large' }
+      chunks.push(buf)
+    }
+  } catch {
+    return { ok: false, code: 'body' }
+  }
+  const text = Buffer.concat(chunks).toString('utf8')
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) return { ok: false, code: 'too-large' }
+  try {
+    return { ok: true, body: JSON.parse(text) as unknown }
+  } catch {
+    return { ok: false, code: 'body' }
+  }
+}
+
+/**
+ * #838 S2a-4 security boundary: a pairing proposal's operations for one host may ONLY touch entries
+ * belonging to the paired peer (`peerUrl`) or this host's own invite/pair addresses (`allowedLocalAudiences`).
+ * Third-party peers, third-party `originClaimByPeer` entries, arbitrary audiences, and `network.audience.remove`
+ * (which could break existing third-party peers sharing an audience) are refused.
+ */
+export function pairOpsScopeRefusal(
+  ops: readonly PairOpInput[],
+  scope: { readonly peerUrl: string; readonly allowedLocalAudiences: readonly string[] },
+): string | undefined {
+  const isPeer = (url: string): boolean => sameHostUrl(url, scope.peerUrl)
+  const isLocalAudience = (url: string): boolean => scope.allowedLocalAudiences.some(addr => sameHostUrl(addr, url))
+  for (const step of ops) {
+    if (step.op === 'network.peer.add' || step.op === 'network.peer.remove') {
+      const url = step.params.url ?? ''
+      if (!isPeer(url)) return `${step.op} target ${url} does not match the paired peer ${scope.peerUrl}`
+    } else if (step.op === 'network.originClaimByPeer.set') {
+      const peer = step.params.peer ?? ''
+      const url = step.params.url ?? ''
+      if (!isPeer(peer)) return `network.originClaimByPeer.set peer ${peer} does not match the paired peer ${scope.peerUrl}`
+      if (url !== '' && !isLocalAudience(url)) return `network.originClaimByPeer.set claim url ${url} is not one of this host's pair addresses`
+    } else if (step.op === 'network.audience.add') {
+      const url = step.params.url ?? ''
+      if (!isLocalAudience(url)) return `network.audience.add url ${url} is not one of this host's pair addresses`
+    } else if (step.op === 'network.audience.remove') {
+      return 'network.audience.remove is not allowed in a pairing proposal (it could remove an audience used by existing third-party peers)'
+    } else {
+      return `operation ${String(step.op)} is not allowed in a pairing proposal`
+    }
+  }
+  return undefined
+}
+
+/** Dry-run one host's half against current network settings using the same `applyNetworkOp` rules as staffing blueprints. */
+function simulateHalfOps(
+  ops: readonly PairOpInput[],
+  initial: NetworkSettings,
+): { readonly ok: true; readonly next: NetworkSettings; readonly keys: ReadonlySet<'peers' | 'originClaimAudiences' | 'originClaimByPeer'> } | { readonly ok: false; readonly error: string } {
+  let state: NetworkSettings = {
+    ...initial,
+    peers: [...initial.peers],
+    originClaimAudiences: [...initial.originClaimAudiences],
+    originClaimByPeer: { ...initial.originClaimByPeer },
+  }
+  const keys = new Set<'peers' | 'originClaimAudiences' | 'originClaimByPeer'>()
+  for (const step of ops) {
+    const out = applyNetworkOp(step.op, step.params, state)
+    if (!out.ok) return out
+    state = out.next
+    for (const k of out.keys) {
+      if (k === 'peers' || k === 'originClaimAudiences' || k === 'originClaimByPeer') keys.add(k)
+    }
+  }
+  return { ok: true, next: state, keys }
+}
+
+/** Pre-check whether `PairedPeers.add` will accept `(baseUrl, publicKey)` before burning an invite or mutating config. */
+function checkPairedEligible(
+  rows: readonly PairedPeer[] | undefined,
+  candidate: { readonly id?: string; readonly baseUrl: string; readonly publicKey?: string },
+  replaceRevoked: boolean,
+): { readonly ok: true } | { readonly ok: false; readonly status: number; readonly code: PairedRefusal; readonly error: string } {
+  if (rows === undefined) return { ok: false, status: 503, code: 'unreadable', error: 'paired-peers.json is unreadable; refusing to modify pairing state' }
+  const candidateFp = candidate.publicKey === undefined ? undefined : hostKeyFingerprint(candidate.publicKey)
+  const matches = (row: PairedPeer): boolean =>
+    sameHostUrl(row.baseUrl, candidate.baseUrl)
+    || (candidateFp !== undefined && hostKeyFingerprint(row.publicKey) === candidateFp)
+  if (rows.some(row => (candidate.id !== undefined && row.id === candidate.id) || (row.revokedAt === null && matches(row)))) {
+    return { ok: false, status: 409, code: 'exists', error: 'an active pairing already exists for this peer address or public key' }
+  }
+  if (!replaceRevoked && rows.some(matches)) {
+    return { ok: false, status: 409, code: 'revoked', error: 'this peer has a revocation tombstone; pass replaceRevoked: true after owner confirmation to re-pair' }
+  }
+  const kept = rows.filter(row => !matches(row))
+  if (kept.length >= PAIRED_PEERS_MAX) {
+    return { ok: false, status: 409, code: 'full', error: `paired-peers.json already holds ${String(PAIRED_PEERS_MAX)} entries` }
+  }
+  return { ok: true }
+}
+
+function statusForPairedRefusal(reason: PairedRefusal): number {
+  if (reason === 'unreadable') return 503
+  if (reason === 'unknown') return 404
+  if (reason === 'input') return 400
+  return 409
+}
+
+export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
+  const now = d.now ?? (() => Date.now())
+  const ownPublicKey = encodePublicKey(createPublicKey(d.nodePrivateKey))
+  const ownFp8 = canvasOwnerFingerprint(ownPublicKey)
+  const ownFingerprint = hostKeyFingerprint(ownPublicKey) ?? ''
+  const ownHostId = (): string => `${d.ownTeam()}@${ownFp8}`
+  const newPairId = d.pairId ?? (() => `pair_${randomBytes(8).toString('hex')}`)
+
+  const inviteBook = new PairInviteBook(now, d.nonce)
+  const pendingPairs = new PendingPairs<PendingPairProposal>(now)
+  const rateLimit = new PairRateLimit(now)
+  const pairedPeers = new PairedPeers(d.pairedPeersPath, now)
+
+  const sendJson = (res: ServerResponse, status: number, body: Record<string, unknown>, extraHeaders?: Record<string, string>): void => {
+    const payload = JSON.stringify(body)
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...extraHeaders })
+    res.end(payload)
+  }
+  const refuseControl = (res: ServerResponse, status: number, code: string, error: string): void =>
+    sendJson(res, status, { ok: false, code, error, next: pairRefusalNext(code) })
+  // Wire intake returns ONE bare opaque answer for every refusal except 429 rate-limited (#1218).
+  const notFound = (res: ServerResponse): void => sendJson(res, 404, { ok: false, error: 'not found' })
+
+  /** Browser owner ONLY: rejects missing login, API peers, and owner delegates (`delegate: false`). */
+  const requireBrowserOwnerOnly = (req: IncomingMessage, res: ServerResponse): boolean => {
+    if (req.headers[OWNER_DELEGATE_HEADER] !== undefined) {
+      refuseControl(res, 403, 'owner-delegate', 'host pairing requires the logged-in DSH browser owner; owner-delegate tokens are not accepted')
+      return false
+    }
+    let connection: unknown
+    try { connection = d.ctx.get('connection') } catch { /* fail closed below */ }
+    const proof = browserOwnerProof(connection, req, { delegate: false })
+    if (!proof.ok) {
+      refuseControl(res, proof.status, proof.code, proof.error)
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Confirmed local pairing addresses belonging to this host (`ownCardUrl` and configured `originClaimUrl`).
+   * Deliberately excludes global `originClaimAudiences` (which may hold audiences for existing third-party peers)
+   * and never accepts unverified request-supplied URLs.
+   */
+  const confirmedOwnAddresses = (): string[] => {
+    const net = d.currentNetwork()
+    const raw = [d.ownCardUrl(), net.originClaimUrl]
+    const out: string[] = []
+    for (const candidate of raw) {
+      if (blueprintHttpUrl(candidate) && !out.some(existing => sameHostUrl(existing, candidate))) out.push(candidate)
+      if (out.length >= INVITE_ADDRESSES_MAX) break
+    }
+    return out
+  }
+
+  /** Apply `ops` via `writeNetwork` and persist `PairedPeers.add`, rolling back the network write if `add` fails. */
+  const commitHalfAndPair = (
+    ops: readonly PairOpInput[],
+    input: PairedInput,
+    replaceRevoked: boolean,
+  ): { readonly ok: true; readonly peer: PairedPeer } | { readonly ok: false; readonly status: number; readonly code: string; readonly error: string } => {
+    const before = d.currentNetwork()
+    const simulated = simulateHalfOps(ops, before)
+    if (!simulated.ok) return { ok: false, status: 409, code: 'op-conflict', error: simulated.error }
+
+    const patch: Partial<Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>> = {
+      ...(simulated.keys.has('peers') ? { peers: simulated.next.peers } : {}),
+      ...(simulated.keys.has('originClaimAudiences') ? { originClaimAudiences: simulated.next.originClaimAudiences } : {}),
+      ...(simulated.keys.has('originClaimByPeer') ? { originClaimByPeer: simulated.next.originClaimByPeer } : {}),
+    }
+    const rollback: Partial<Pick<NetworkSettings, 'peers' | 'originClaimAudiences' | 'originClaimByPeer'>> = {
+      ...(simulated.keys.has('peers') ? { peers: before.peers } : {}),
+      ...(simulated.keys.has('originClaimAudiences') ? { originClaimAudiences: before.originClaimAudiences } : {}),
+      ...(simulated.keys.has('originClaimByPeer') ? { originClaimByPeer: before.originClaimByPeer } : {}),
+    }
+
+    const wrote = Object.keys(patch).length > 0 ? d.writeNetwork(patch) : { ok: true as const }
+    if (!wrote.ok) return { ok: false, status: 500, code: 'write-failed', error: wrote.error }
+
+    let added: ReturnType<PairedPeers['add']>
+    try {
+      added = pairedPeers.add(input, { replaceRevoked })
+    } catch (error) {
+      if (Object.keys(rollback).length > 0) d.writeNetwork(rollback)
+      return { ok: false, status: 500, code: 'write-failed', error: error instanceof Error ? error.message : String(error) }
+    }
+    if (!added.ok) {
+      if (Object.keys(rollback).length > 0) d.writeNetwork(rollback)
+      return { ok: false, status: statusForPairedRefusal(added.reason), code: added.reason, error: `paired-peers refused: ${added.reason}` }
+    }
+    return { ok: true, peer: added.peer }
+  }
+
+  ctx_effect(d.ctx, () => webServer.register({
+    kind: 'exact',
+    path: '/__dsh_a2a/pair',
+    handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      void (async () => {
+        if (req.method !== 'GET' && req.method !== 'POST') {
+          refuseControl(res, 405, 'method', 'GET or POST only')
+          return
+        }
+        if (!requireBrowserOwnerOnly(req, res)) return
+
+        if (req.method === 'GET') {
+          const rows = pairedPeers.list()
+          const hostId = ownHostId()
+          const pending = pendingPairs.list().map(entry => {
+            const half = halfFor(entry.proposal.blueprint, { id: hostId, publicKey: ownPublicKey })
+            const validHalf = !('ok' in half)
+            return {
+              pairId: entry.pairId,
+              source: entry.source,
+              fromUrl: entry.proposal.fromUrl,
+              peer: {
+                id: validHalf ? half.other.id : '',
+                name: entry.proposal.peerName,
+                team: entry.proposal.peerTeam,
+                fp8: validHalf ? canvasOwnerFingerprint(half.other.publicKey) : '',
+                fingerprint: validHalf ? (hostKeyFingerprint(half.other.publicKey) ?? '') : '',
+              },
+              ops: validHalf ? half.ops : [],
+              receivedAt: entry.receivedAt,
+              expires: entry.expires,
+            }
+          })
+          sendJson(res, 200, {
+            ok: true,
+            own: { hostId, team: d.ownTeam(), fp8: ownFp8, fingerprint: ownFingerprint, addresses: confirmedOwnAddresses() },
+            pending,
+            paired: rows === undefined ? { ok: false, code: 'unreadable' } : { ok: true, peers: rows },
+          })
+          return
+        }
+
+        const parsed = await readBoundedJson(req, PAIR_WIRE_MAX)
+        if (!parsed.ok || !isRecord(parsed.body)) {
+          const code = parsed.ok ? 'body' : parsed.code
+          refuseControl(res, code === 'too-large' ? 413 : 400, code, code === 'too-large' ? `body exceeds ${String(PAIR_WIRE_MAX)} bytes` : 'expected JSON object body')
+          return
+        }
+        const body = parsed.body
+        const action = typeof body.action === 'string' ? body.action : ''
+
+        if (action === 'invite') {
+          const addresses = normalizeAddresses(body.addresses, confirmedOwnAddresses())
+          if (addresses === undefined) {
+            refuseControl(res, 400, 'address', 'invite requires 1 to 8 plain http(s) addresses without credentials')
+            return
+          }
+          const issued = inviteBook.issue(ownPublicKey, addresses)
+          if (!issued.ok) {
+            refuseControl(res, 400, issued.reason === 'address' ? 'address' : 'write-failed', `could not issue invite (${issued.reason})`)
+            return
+          }
+          sendJson(res, 200, { ok: true, invite: issued.invite }, { 'Cache-Control': 'no-store' })
+          return
+        }
+
+        if (action === 'propose') {
+          const ts = now()
+          const invite = parseInviteInput(body.invite, ts)
+          if (invite === undefined) {
+            refuseControl(res, 400, 'invite', 'invite must be an unexpired v1 PairInvite')
+            return
+          }
+          const targetUrl = typeof body.targetUrl === 'string' ? body.targetUrl : invite.addresses[0] ?? ''
+          if (!blueprintHttpUrl(targetUrl) || !invite.addresses.includes(targetUrl)) {
+            refuseControl(res, 400, 'target', 'targetUrl must match one of the addresses in the invite')
+            return
+          }
+          const ownConfirmed = confirmedOwnAddresses()
+          let ownAddress: string
+          if (body.ownAddress === undefined) {
+            ownAddress = ownConfirmed[0] ?? ''
+            if (ownAddress === '') {
+              refuseControl(res, 400, 'address', 'this host has no confirmed pairing address')
+              return
+            }
+          } else {
+            if (typeof body.ownAddress !== 'string' || !blueprintHttpUrl(body.ownAddress)) {
+              refuseControl(res, 400, 'address', 'ownAddress must be a plain http(s) URL without credentials')
+              return
+            }
+            const matchedOwn = ownConfirmed.find(addr => sameHostUrl(addr, body.ownAddress as string))
+            if (matchedOwn === undefined) {
+              refuseControl(res, 400, 'address', 'ownAddress must match one of this host\'s confirmed pairing addresses')
+              return
+            }
+            ownAddress = matchedOwn
+          }
+          let ownOps: readonly PairOpInput[]
+          let peerOps: readonly PairOpInput[]
+          if (body.ops === undefined) {
+            ownOps = [{ op: 'network.peer.add', params: { url: targetUrl } }]
+            peerOps = [{ op: 'network.peer.add', params: { url: ownAddress } }]
+          } else {
+            if (!isRecord(body.ops)) { refuseControl(res, 400, 'ops', 'ops must be { own, peer }'); return }
+            const parsedOwn = parseOpList(body.ops.own)
+            const parsedPeer = parseOpList(body.ops.peer)
+            if (parsedOwn === undefined || parsedPeer === undefined) {
+              refuseControl(res, 400, 'ops', 'ops.own and ops.peer must each be a non-empty list of valid pair operations')
+              return
+            }
+            ownOps = parsedOwn
+            peerOps = parsedPeer
+          }
+
+          const ownScopeErr = pairOpsScopeRefusal(ownOps, {
+            peerUrl: targetUrl,
+            allowedLocalAudiences: ownConfirmed,
+          })
+          if (ownScopeErr !== undefined) { refuseControl(res, 400, 'ops-scope', ownScopeErr); return }
+          const peerScopeErr = pairOpsScopeRefusal(peerOps, {
+            peerUrl: ownAddress,
+            allowedLocalAudiences: invite.addresses,
+          })
+          if (peerScopeErr !== undefined) { refuseControl(res, 400, 'ops-scope', peerScopeErr); return }
+
+          const replaceRevoked = body.replaceRevoked === true
+          // Pre-check our own paired-peers.json and own ops BEFORE fetching or spending the peer's one-time invite.
+          const preUrl = checkPairedEligible(pairedPeers.list(), { baseUrl: targetUrl }, replaceRevoked)
+          if (!preUrl.ok) { refuseControl(res, preUrl.status, preUrl.code, preUrl.error); return }
+          const dryOwn = simulateHalfOps(ownOps, d.currentNetwork())
+          if (!dryOwn.ok) { refuseControl(res, 409, 'op-conflict', dryOwn.error); return }
+
+          const card = await d.fetchCard(targetUrl).catch(() => undefined)
+          if (card === undefined || typeof card.publicKey !== 'string' || typeof card.team !== 'string' || card.team.trim() === '') {
+            refuseControl(res, 502, 'peer-unreachable', `could not fetch a valid signed agent card from ${targetUrl}`)
+            return
+          }
+          if (!inviteMatchesKey(invite, card.publicKey)) {
+            refuseControl(res, 409, 'key-mismatch', 'the card public key at targetUrl does not match the invite fingerprint')
+            return
+          }
+          if (hostKeyFingerprint(card.publicKey) === ownFingerprint) {
+            refuseControl(res, 400, 'self-pair', 'a host cannot pair with itself')
+            return
+          }
+
+          const pairId = newPairId()
+          const preKey = checkPairedEligible(pairedPeers.list(), { id: pairId, baseUrl: targetUrl, publicKey: card.publicKey }, replaceRevoked)
+          if (!preKey.ok) { refuseControl(res, preKey.status, preKey.code, preKey.error); return }
+
+          const peerHostId = `${card.team}@${canvasOwnerFingerprint(card.publicKey)}`
+          const fields: PairBlueprint = {
+            v: PAIR_VERSION,
+            pairId,
+            issuedAt: ts,
+            expires: Math.min(ts + PAIR_TTL_MAX_MS, invite.expires),
+            hosts: [{ id: ownHostId(), publicKey: ownPublicKey }, { id: peerHostId, publicKey: card.publicKey }],
+            ops: [ownOps, peerOps],
+            signer: 0,
+          }
+          const signed = signPairBlueprint(fields, d.nodePrivateKey)
+          if ('ok' in signed) {
+            refuseControl(res, 400, 'ops', signed.detail)
+            return
+          }
+
+          const proposeUrl = `${targetUrl.replace(/\/+$/, '')}/a2a/pair/propose`
+          let reply: Response
+          try {
+            reply = await d.peerFetch(proposeUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ invite: { nonce: invite.nonce, fingerprint: invite.fingerprint }, fromUrl: ownAddress, blueprint: signed }),
+              signal: AbortSignal.timeout(PAIR_FETCH_TIMEOUT_MS),
+            })
+          } catch (error) {
+            refuseControl(res, 502, 'peer-unreachable', `could not deliver pairing proposal to ${targetUrl}: ${error instanceof Error ? error.message : String(error)}`)
+            return
+          }
+          const replyText = await reply.text().catch(() => '')
+          let replyJson: Record<string, unknown> | undefined
+          try { const v = JSON.parse(replyText) as unknown; if (isRecord(v)) replyJson = v } catch { /* handled below */ }
+          if (reply.status !== 200 || replyJson?.ok !== true || replyJson?.pairId !== pairId) {
+            refuseControl(res, reply.status === 429 ? 429 : 502, reply.status === 429 ? 'rate-limited' : 'peer-refused', `peer ${targetUrl} refused the pairing proposal (HTTP ${String(reply.status)})`)
+            return
+          }
+
+          const ownHalf = halfFor(signed, { id: ownHostId(), publicKey: ownPublicKey })
+          if ('ok' in ownHalf) {
+            refuseControl(res, 500, 'wrong-host', ownHalf.detail)
+            return
+          }
+          const peerInput: PairedInput = {
+            id: pairId,
+            name: cleanText(card.name, card.team),
+            baseUrl: targetUrl,
+            team: cleanText(card.team, 'peer'),
+            publicKey: card.publicKey,
+            audiences: [targetUrl].slice(0, PAIRED_AUDIENCES_MAX),
+          }
+          const committed = commitHalfAndPair(ownHalf.ops, peerInput, replaceRevoked)
+          if (!committed.ok) {
+            refuseControl(res, committed.status, committed.code, committed.error)
+            return
+          }
+          d.logger?.info(`a2a pair: proposed ${pairId} to ${targetUrl} and applied local half`)
+          sendJson(res, 200, { ok: true, pairId, state: 'proposed', applied: ownHalf.ops, peer: committed.peer, takesEffect: 'at once' })
+          return
+        }
+
+        if (action === 'accept') {
+          const pairId = typeof body.pairId === 'string' ? body.pairId : ''
+          if (!PAIR_ID_RE.test(pairId)) { refuseControl(res, 400, 'id', 'pairId must be pair_<16 hex>'); return }
+          const waiting = pendingPairs.list().find(entry => entry.pairId === pairId)
+          if (waiting === undefined) { refuseControl(res, 404, 'unknown', `no pending pairing proposal ${pairId}`); return }
+
+          // The 15-minute blueprint TTL gates wire intake; once accepted into PendingPairs, the owner has PENDING_TTL_MS (24h)
+          // to confirm (enforced by pendingPairs.list() above). Re-verify signature & structure as of receipt time.
+          const verified = verifyPairBlueprint(waiting.proposal.blueprint, waiting.receivedAt)
+          if (!verified.ok) {
+            pendingPairs.take(pairId)
+            refuseControl(res, 409, 'invalid-blueprint', verified.detail)
+            return
+          }
+          const half = halfFor(verified.blueprint, { id: ownHostId(), publicKey: ownPublicKey })
+          if ('ok' in half) {
+            refuseControl(res, 409, 'wrong-host', half.detail)
+            return
+          }
+          const scopeErr = pairOpsScopeRefusal(half.ops, {
+            peerUrl: waiting.proposal.fromUrl,
+            allowedLocalAudiences: waiting.proposal.inviteAddresses,
+          })
+          if (scopeErr !== undefined) {
+            refuseControl(res, 409, 'ops-scope', scopeErr)
+            return
+          }
+          const replaceRevoked = body.replaceRevoked === true
+          const eligible = checkPairedEligible(pairedPeers.list(), { id: half.pairId, baseUrl: waiting.proposal.fromUrl, publicKey: half.other.publicKey }, replaceRevoked)
+          if (!eligible.ok) { refuseControl(res, eligible.status, eligible.code, eligible.error); return }
+
+          const peerInput: PairedInput = {
+            id: half.pairId,
+            name: cleanText(waiting.proposal.peerName, waiting.proposal.peerTeam),
+            baseUrl: waiting.proposal.fromUrl,
+            team: cleanText(waiting.proposal.peerTeam, 'peer'),
+            publicKey: half.other.publicKey,
+            audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
+          }
+          const committed = commitHalfAndPair(half.ops, peerInput, replaceRevoked)
+          if (!committed.ok) { refuseControl(res, committed.status, committed.code, committed.error); return }
+
+          pendingPairs.take(pairId)
+          d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl} and applied local half`)
+          sendJson(res, 200, { ok: true, pairId, state: 'accepted', applied: half.ops, peer: committed.peer, takesEffect: 'at once' })
+          return
+        }
+
+        if (action === 'reject') {
+          const pairId = typeof body.pairId === 'string' ? body.pairId : ''
+          if (!PAIR_ID_RE.test(pairId)) { refuseControl(res, 400, 'id', 'pairId must be pair_<16 hex>'); return }
+          const taken = pendingPairs.take(pairId)
+          if (taken === undefined) { refuseControl(res, 404, 'unknown', `no pending pairing proposal ${pairId}`); return }
+          d.logger?.info(`a2a pair: rejected pending proposal ${pairId}`)
+          sendJson(res, 200, { ok: true, pairId, state: 'rejected' })
+          return
+        }
+
+        if (action === 'revoke' || action === 'unpair') {
+          const id = typeof body.id === 'string' ? body.id : ''
+          if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
+          const result = action === 'revoke' ? pairedPeers.revoke(id) : pairedPeers.unpair(id)
+          if (!result.ok) {
+            refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `${action} refused: ${result.reason}`)
+            return
+          }
+          d.logger?.info(`a2a pair: ${action} ${id}`)
+          sendJson(res, 200, { ok: true, peer: result.peer })
+          return
+        }
+
+        refuseControl(res, 400, 'action', 'action must be invite, propose, accept, reject, revoke, or unpair')
+      })()
+    }),
+  }), 'a2a: host pairing control face')
+
+  ctx_effect(d.ctx, () => webServer.register({
+    kind: 'exact',
+    path: '/a2a/pair/propose',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (req.method !== 'POST') { notFound(res); return }
+      // Gate 1 (BEFORE reading body or fetching anything): sliding-window rate limit on observed remote address.
+      const source = req.socket.remoteAddress ?? 'unknown'
+      const rateRefusal = rateLimit.admit(source)
+      if (rateRefusal !== undefined) {
+        d.logger?.warn(`a2a pair intake: rate-limited (${rateRefusal}) from ${source}`)
+        sendJson(res, 429, { ok: false, error: 'rate-limited' })
+        return
+      }
+      const parsed = await readBoundedJson(req, PAIR_WIRE_MAX)
+      if (!parsed.ok || !isRecord(parsed.body)) {
+        d.logger?.warn(`a2a pair intake: malformed or oversize body from ${source}`)
+        notFound(res)
+        return
+      }
+      const { invite, fromUrl, blueprint } = parsed.body
+      if (!isRecord(invite) || typeof invite.nonce !== 'string' || typeof invite.fingerprint !== 'string' || !blueprintHttpUrl(fromUrl)) {
+        d.logger?.warn(`a2a pair intake: missing invite or invalid fromUrl from ${source}`)
+        notFound(res)
+        return
+      }
+      const verified = verifyPairBlueprint(blueprint, now())
+      if (!verified.ok) {
+        d.logger?.warn(`a2a pair intake: blueprint refused (${verified.reason}) from ${source}`)
+        notFound(res)
+        return
+      }
+      const half = halfFor(verified.blueprint, { id: ownHostId(), publicKey: ownPublicKey })
+      if ('ok' in half) {
+        d.logger?.warn(`a2a pair intake: halfFor refused (${half.reason}) from ${source}`)
+        notFound(res)
+        return
+      }
+      // The remote peer must be the signer of the proposal, never a spoofed claim that we signed it.
+      if (verified.blueprint.hosts[verified.blueprint.signer].publicKey !== half.other.publicKey) {
+        d.logger?.warn(`a2a pair intake: signer is not the proposing host from ${source}`)
+        notFound(res)
+        return
+      }
+      // Fail closed if our own paired-peers.json is unreadable before consuming the invite.
+      if (pairedPeers.list() === undefined) {
+        d.logger?.warn(`a2a pair intake: paired-peers.json unreadable; refusing proposal from ${source}`)
+        notFound(res)
+        return
+      }
+      // Spend the one-time invite atomically BEFORE making any outbound card fetch (prevents unauthenticated SSRF).
+      const spent = inviteBook.spend({ nonce: invite.nonce, fingerprint: invite.fingerprint })
+      if (!spent.ok) {
+        d.logger?.warn(`a2a pair intake: invite refused (${spent.reason}) from ${source}`)
+        notFound(res)
+        return
+      }
+      // Enforce pairing scope on this host's half: every op may only target the verified proposer or this host's invite addresses.
+      const scopeErr = pairOpsScopeRefusal(half.ops, {
+        peerUrl: fromUrl,
+        allowedLocalAudiences: spent.invite.addresses,
+      })
+      if (scopeErr !== undefined) {
+        d.logger?.warn(`a2a pair intake: out-of-scope ops refused (${scopeErr}) from ${source}`)
+        notFound(res)
+        return
+      }
+      // First-contact trust anchor: fetch the proposer's live signed card from fromUrl and pin exact publicKey + team.
+      const card = await d.fetchCard(fromUrl).catch(() => undefined)
+      const expectedTeam = half.other.id.split('@')[0]
+      if (card === undefined || card.publicKey !== half.other.publicKey || card.team !== expectedTeam) {
+        d.logger?.warn(`a2a pair intake: first-contact card verification failed for ${fromUrl} from ${source}`)
+        notFound(res)
+        return
+      }
+      const queued = pendingPairs.add(verified.blueprint.pairId, source, {
+        blueprint: verified.blueprint,
+        fromUrl,
+        peerName: cleanText(card.name, card.team),
+        peerTeam: cleanText(card.team, expectedTeam ?? 'peer'),
+        peerAudiences: [fromUrl],
+        inviteAddresses: spent.invite.addresses,
+      })
+      if (!queued.ok) {
+        d.logger?.warn(`a2a pair intake: pending queue refused (${queued.reason}) from ${source}`)
+        notFound(res)
+        return
+      }
+      d.logger?.info(`a2a pair intake: queued pending proposal ${verified.blueprint.pairId} from ${fromUrl} (${source})`)
+      sendJson(res, 200, { ok: true, pairId: verified.blueprint.pairId, state: 'pending' })
+    },
+  }), 'a2a: host pairing intake face')
+}
+
+const ctx_effect = (ctx: Context, fn: () => (() => void) | void, label: string): void => { ctx.effect(fn as never, label) }
