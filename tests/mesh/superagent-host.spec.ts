@@ -1154,7 +1154,7 @@ describe('superagent engine in the a2a host', () => {
         const cards = m.M.steered.filter(t => t.includes('[superagent assignment]') && t.includes(ticketId)).length
         expect(await m.tool('a2a_ticket_report', m.M, { ticket_id: ticketId, state, summary: `${state}: 缺少权限` })).toMatchObject({ ok: true })
         await vi.waitFor(async () => { expect((await m.state()).tickets.find((t: any) => t.id === ticketId).stage).toEqual({ stage: 'person', action: state }) }, { timeout: 8000 })
-        expect(await m.sa({ action: 'retry', ticket_id: ticketId })).toMatchObject({ ok: true })
+        expect(await m.sa({ action: 'retry', teamId: '', ticket_id: ticketId })).toMatchObject({ ok: true })
         await vi.waitFor(async () => { expect((await m.state()).tickets.find((t: any) => t.id === ticketId).assignments.length).toBe(before.assignments.length + 1) }, { timeout: 8000 })
         await vi.waitFor(() => { expect(m.M.steered.filter(t => t.includes('[superagent assignment]') && t.includes(ticketId)).length).toBe(cards + 1) }, { timeout: 8000 })
         expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })

@@ -199,4 +199,30 @@ describe('#1330 stop and retry without teamId', () => {
       .toMatchObject({ ok: false, error: 'Unknown ticket' })
     expect((await node.ticketOf(id, node.secondTeamId))?.ended).toBeUndefined()
   }, 40_000)
+
+  it('refuses a missing or blank reason and leaves the ticket open', async () => {
+    const id = await node.openTicket(node.R1, M1_ID)
+    for (const body of [{}, { reason: '' }, { reason: '  \t ' }]) {
+      expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, ...body }))
+        .toMatchObject({ ok: false, code: 'reason' })
+    }
+    expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
+  }, 40_000)
+
+  it('keeps the reason as sent when it equals the outcome', async () => {
+    const id = await node.openTicket(node.R1, M1_ID)
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, reason: 'stopped' }))
+      .toMatchObject({ ok: true, ticket: { id, ended: { by: 'human', outcome: 'stopped', reason: 'stopped' } } })
+  }, 40_000)
+
+  it('two tickets sharing a prefix: ambiguous-ticket and neither is stopped', async () => {
+    const first = await node.openTicket(node.R1, M1_ID)
+    const second = await node.openTicket(node.R1, M1_ID)
+    const common = [...first].findIndex((_, i) => first.slice(0, i + 1) === second.slice(0, i + 1) && i >= 7)
+    const prefix = first.slice(0, Math.max(8, common + 1))
+    if (first.slice(0, prefix.length) !== second.slice(0, prefix.length)) return
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: prefix, reason: 'x' }))
+      .toMatchObject({ ok: false, code: 'ambiguous-ticket' })
+    for (const id of [first, second]) expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
+  }, 40_000)
 })

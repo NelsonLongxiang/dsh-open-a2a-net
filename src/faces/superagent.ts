@@ -562,6 +562,8 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               let ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
+              const reason = typeof fields.reason === 'string' ? fields.reason : ''
+              if (reason.trim() === '') { send(200, { ok: false, code: 'reason', error: 'Send a nonblank reason for the stop.' }); return }
               if (fields.action === 'stop') {
                 if (typeof fields.teamId !== 'string') {
                   send(200, { ok: false, code: 'team-required', error: 'Send teamId to select the team (empty string selects the primary team).' })
