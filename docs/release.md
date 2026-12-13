@@ -26,6 +26,20 @@
   - 看板上的名册框与主人设置里的入网白名单编辑。
 - **保留的**：以 `roster:` 开头的画布队名仍不可用（旧布局按它存框）；历史记录里的准入规则名 `roster-shared` 照常读取，但不再产生。
 
+## 0.8.10-hotfix.7（已发布到 npm 的 `preview` 标签）
+
+- 发布源为 `next/0.8@db968824dad0e9d2e6080dbe6f949b9df270497d`。以该提交构建，打包前仅将 `package.json` 的版本设为 `0.8.10-hotfix.7`。
+- **升级注意（[#1319](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1319)）**。旧 `teamScopeInfo` 和 `teamScopeRouting` 已移除，宿主启动时提示并忽略旧键。原先只设 `teamScopeInfo:false`、未显式设置 `teamScope` 的配置会收紧为缺省 `teamScope=true`。现在信息可见性与任务路由使用同一个开关。如需保留开放信息范围，可显式设 `teamScope:false`，它同时关闭路由范围限制。
+- **市场卡片推送（[#1217](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1217)）**。共享的 OriginClaim 签名路径在近期自查确认默认 `callerUrl` 返回其他节点公钥时，会在签名前报出名片地址冲突。`net doctor` 的链接检查会重新读取自家名片，可在修正地址后确认。该改动覆盖经此签名路径发送的市场卡片推送。接收端仍按名片公钥与 `card.team === caller` 验证。
+- [#1328](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1328) 给预设的 ygl MCP 增加可选市场 Streamable HTTP 通道。
+- [#1331](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1331) 让观察者看到宿主可验证作者的助理输入与提案决定通知。
+- [#1332](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1332) 让停单缺 `teamId` 时提示 `team-required`，并在总帮助列出 `user ticket stop`。
+- [#1333](https://github.com/NelsonLongxiang/dsh-open-a2a-net/pull/1333) 补齐未配置时四个执行入口默认要求属主明确同意的验收用例与文档。
+
+- 构建和打包自检通过。核验了 30 个包入口、601 个文件的摘要和包内 CLI 版本。Windows 定向回归 69 项通过，1 项在 POSIX 文件权限断言失败。原生 Linux 复跑该测试文件 16 项通过。完整 `pnpm verify` 未跑。
+
+- npmjs 于 `2026-12-13T06:32:31.334Z` 记录发布，`preview=0.8.10-hotfix.7`，`latest=0.8.9`。发布机环境为 Windows、Node 24.12.0、pnpm 11.28.5。压缩包共 2,989,657 字节，SHA-256 为 `7076718c3aac65a6d24899f2ef0e470e59c7f0852ba6ea49d334e2641200c1b7`，SHA-1 为 `748535de321fa4b1b52865f63c315cd700a1a934`。公网下载包与本地发布包逐字节一致，npm 元数据的 `dist.integrity` 为 `sha512-yERRjbgCjfBSXAmSQAOLZN2Q0PosOa45Awp53Nex7xgDd+Y9JBONTb5M+9j5VH/GOe/HGmItzZNViCKGwLAWBg==`。[npm 版本](https://www.npmjs.com/package/@nelsonlongxiang/dsh-open-a2a-net/v/0.8.10-hotfix.7)
+
 ## 0.8.9（正式版，已发布到 npm 的 `latest` 标签）
 
 - 状态（2026-12-07 按标签与 npmjs 读回核正）：标签 `v0.8.9` 指向发布提交 `1fa1ed4175abc2b4b393ca3642dce2f5fb942ad1`（父为属主钉定的截点 `next/0.8@2a9b983b`，#1192 的合并提交；发布提交快进推到 `next/0.8`）。npmjs 发布时间 `2026-12-07T22:39:20.306Z`；`dist.shasum=3f0ed3eecfbb664cdd5108171e06109b9684be8e`，`dist.integrity=sha512-2a3wUjKtlhuooBXeG6+0d1bA0Gvw7xE0D6VZryjlvxegNX86Vq7odLEIYA9cnaj+H22dEb0N9FS5Q6zNJcLoYA==`。包 `nelsonlongxiang-dsh-open-a2a-net-0.8.9.tgz`：2,839,785 字节，560 个文件，sha256 `9ccdc4ed3b3b77d0485b9794088ff570efd1a80d70049d24f428da7ec412f327`；从 npmjs 下载后重算 sha1、sha256 与本地打包一致，全新目录安装后 `a2a-net --version` 输出 `0.8.9`。打包环境：Windows、Node v24.12.0、pnpm 11.28.5。发布命令按[发布闸门](release-gate.md)第 3 条带 `--@nelsonlongxiang:registry=https://registry.npmjs.org/`（只带 `--registry` 会被作用域配置改投内网源）。GitHub 上没有对应的 Release 条目。
