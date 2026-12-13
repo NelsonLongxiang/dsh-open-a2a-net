@@ -58,6 +58,8 @@ export interface DispatchCallerContext {
   readonly allowedMcpServers?: readonly string[]
   /** Real agent object forwarded untouched to the canonical handler (never replaced by parent session). */
   readonly agent?: unknown
+  /** Optional abort signal from the tool runtime, forwarded untouched to handlers that honor cancellation (e.g. `builder/issue-file`, `file/fetch`). */
+  readonly signal?: AbortSignal
   readonly transportName?: string
   readonly callId?: string
   readonly rootCallId?: string

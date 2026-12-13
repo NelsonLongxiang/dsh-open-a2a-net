@@ -63,11 +63,14 @@ export function fileCapabilityId(domain: string, action: string): string {
   return entry.capabilityId
 }
 
-function callerExec(ctx: DispatchCallerContext): { readonly agent?: { readonly id: unknown } } {
+function callerExec(ctx: DispatchCallerContext): { readonly agent?: { readonly id: unknown }; readonly signal: AbortSignal } {
   const agent = ctx.agent !== undefined && typeof ctx.agent === 'object' && ctx.agent !== null
     ? ctx.agent as { readonly id: unknown }
     : (ctx.executorSession !== undefined ? { id: ctx.executorSession } : undefined)
-  return agent !== undefined ? { agent } : {}
+  return {
+    ...(agent !== undefined ? { agent } : {}),
+    signal: ctx.signal ?? new AbortController().signal,
+  }
 }
 
 function wrap(key: FilePilotKey, raw: unknown): EnrolledHandlerResult {

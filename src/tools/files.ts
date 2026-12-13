@@ -40,6 +40,7 @@ import { fileRefusalNext, grantAdmits, grantView } from '../faces/files.ts'
 import { LOCAL_ROUTE } from '../node-self.ts'
 import { originOf, type OriginClaimTarget } from '../origin-claim.ts'
 import { normalizeLinkKeys, outboundKeyFor } from '../link-keys.ts'
+import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -64,6 +65,7 @@ export interface FileToolsDeps {
   readonly originClaimHeaders: (target: OriginClaimTarget) => Record<string, string>
   /** #922: true only when `team` resolves strictly to local session(s) sharing this host's filesystem (never remote peers or CLI deposits). */
   readonly isSameHostTarget?: (team: string) => boolean
+  readonly alias?: DescriptionAlias
 }
 
 /** Pure same-host predicate (#922): true only when `team` resolves strictly to local DSH session(s) on this host (never remote peers or CLI deposits). */
@@ -99,6 +101,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
   const stageGens = new Map<string, { gen: number; inflight: number }>()
   const genKey = (sha: string, to: string, by: string): string => `${sha}\u0000${to}\u0000${by}`
   const { ctx, config, blobStore } = d
+  const alias: DescriptionAlias = d.alias ?? ((_id, full) => full)
 
   function registerFileSend(): void {
     ctx.tools.register(defineTool({
@@ -268,11 +271,13 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
   function registerFileFetch(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_file_fetch',
-      description:
+      description: alias(
+        'a2a_file_fetch',
         'Pull a file another node sent you with a2a_file_send: pass the whole "[A2A file] v1 …" (or same-host "[A2A file] v1 local …") reference line. '
         + 'Same-host local references (#922) are verified in place against size and sha256 without copying bytes; '
         + 'cross-host references are checked against sha256 and size and saved under a2a-inbox/ in your workspace. '
         + 'Fetched content counts as peer content.',
+      ),
       parameters: {
         ref: { type: 'string', required: true, description: 'The reference line, as received.' },
       },
@@ -384,10 +389,12 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
   function registerFileGrants(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_file_grants',
-      description:
+      description: alias(
+        'a2a_file_grants',
         'List the file-channel grants YOU made that are still live: per file its sha256, size, name, target (to), when it was '
         + 'granted and expires, the task it went out in, and whether the target has fetched it; plus the store\'s occupancy '
         + 'and ceilings (files, bytes). Use it to see what still holds space, then a2a_file_revoke what is no longer needed.',
+      ),
       parameters: {},
       output: {
         schema: { type: 'object', additionalProperties: true },
@@ -405,10 +412,12 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
   function registerFileRevoke(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_file_revoke',
-      description:
+      description: alias(
+        'a2a_file_revoke',
         'Revoke one file-channel grant YOU made: the file (sha256) for one target (to), exactly as a2a_file_grants lists it. '
         + 'The target can no longer pull it; when no grant names the file any more its bytes are deleted and the space is free. '
         + 'You can revoke only your own grants.',
+      ),
       parameters: {
         sha256: { type: 'string', required: true, description: 'The file\'s sha256 (64 hex).' },
         to: { type: 'string', required: true, description: 'The grant\'s target, as listed.' },
