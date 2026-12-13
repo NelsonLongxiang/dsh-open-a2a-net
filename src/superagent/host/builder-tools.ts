@@ -400,6 +400,13 @@ export const BLUEPRINT_LEGACY_FULL_DESCRIPTIONS = Object.freeze({
   withdraw: 'Team builder only: withdraw your own blueprint that is still pending.',
 })
 
+/** Full legacy descriptions for the three read-only builder tools (#909 S3b: shortened only when `superagentProgressiveDisclosure` is on). */
+export const BUILDER_READ_LEGACY_FULL_DESCRIPTIONS = Object.freeze({
+  inventory: 'Team builder only: a read-only inventory of this instance — teams with their canvas, router and members (by seatId), each member\'s preset, role, intake rules and repository, the team and dispatch rules with their revisions, root teams and their children, the local sessions on no team (candidates) and the staffing ledger. It never shows credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings or file paths.',
+  ruleTemplates: 'Team builder only: the built-in rule templates to start a draft from — the router\'s intake rules (team), dispatch, and a member\'s intake rules (member). Text only; <…> marks what to fill in with the owner. Each says which running team it comes from.',
+  netDoctor: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting. A `suggestion` (when present) is a fragment for this host only, from its own verified findings: propose it as a blueprint with its targetHost; it never runs by itself.',
+})
+
 /** Opt-in #909 S1 compatibility options for `registerBuilderTools` (defaults off so existing registrations stay unchanged). */
 export interface RegisterBuilderToolsOptions {
   /** When true together with `dispatcher`, enrolls `blueprint/*` on `dispatcher` and shrinks legacy blueprint descriptions to ≤58-char aliases. */
@@ -494,9 +501,10 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
   const said = (title: string, value: Record<string, unknown>) => [{ type: 'text' as const, text: `${title}: ${JSON.stringify(value)}` }]
   const caller = (exec: { agent?: { id: unknown } }): boolean => exec.agent !== undefined && isBuilder(String(exec.agent.id))
+  const useProgressive = options?.progressiveDisclosure === true && options.dispatcher !== undefined
   ctx.tools.register(defineTool({
     name: 'superagent_org_read',
-    description: 'Team builder only: a read-only inventory of this instance — teams with their canvas, router and members (by seatId), each member\'s preset, role, intake rules and repository, the team and dispatch rules with their revisions, root teams and their children, the local sessions on no team (candidates) and the staffing ledger. It never shows credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings or file paths.',
+    description: useProgressive ? legacyAliasDescription('builder', 'inventory') : BUILDER_READ_LEGACY_FULL_DESCRIPTIONS.inventory,
     parameters: {},
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('organisation', value) },
     presentCall: () => ({ card: 'generic', title: 'organisation (read)', kind: 'other', rawInput: {} }),
@@ -504,7 +512,7 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   } as never))
   ctx.tools.register(defineTool({
     name: 'superagent_rule_templates',
-    description: 'Team builder only: the built-in rule templates to start a draft from — the router\'s intake rules (team), dispatch, and a member\'s intake rules (member). Text only; <…> marks what to fill in with the owner. Each says which running team it comes from.',
+    description: useProgressive ? legacyAliasDescription('builder', 'rule-templates') : BUILDER_READ_LEGACY_FULL_DESCRIPTIONS.ruleTemplates,
     parameters: { scope: { type: 'string', description: 'team, dispatch or member; empty for all.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('rule templates', value) },
     presentCall: () => ({ card: 'generic', title: 'rule templates', kind: 'other', rawInput: {} }),
@@ -518,14 +526,13 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
   const netDoctor = blueprints.netDoctor
   if (netDoctor !== undefined) ctx.tools.register(defineTool({
     name: 'superagent_net_doctor',
-    description: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting. A `suggestion` (when present) is a fragment for this host only, from its own verified findings: propose it as a blueprint with its targetHost; it never runs by itself.',
+    description: useProgressive ? legacyAliasDescription('builder', 'net-doctor') : BUILDER_READ_LEGACY_FULL_DESCRIPTIONS.netDoctor,
     parameters: { peer: { type: 'string', description: 'A peer URL already in this host\'s peers; empty for this host only.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('network doctor', value) },
     presentCall: () => ({ card: 'generic', title: 'network doctor (read)', kind: 'other', rawInput: {} }),
     execute: async (args: { peer?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => caller(exec) ? JSON.parse(JSON.stringify({ ok: true, ...await netDoctor(typeof args.peer === 'string' ? args.peer : undefined) })) as Record<string, JsonValue> : refused,
   } as never))
   const handlers = createBlueprintHandlers(isBuilder, blueprints)
-  const useProgressive = options?.progressiveDisclosure === true && options.dispatcher !== undefined
   if (useProgressive) enrollBlueprintPilot(options.dispatcher!, handlers)
   ctx.tools.register(defineTool({
     name: 'superagent_blueprint_propose',
