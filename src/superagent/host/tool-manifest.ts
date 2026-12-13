@@ -237,10 +237,21 @@ export function canonicalCapabilityRefusal(opts: {
   readonly blocked?: readonly string[]
   readonly allowedMcpServers?: readonly string[]
   readonly authenticatedSession?: boolean
+  /** #909 S3g: per-session peer-channel grant (`RoleTools.peerMessageOf`), never inherited by subagents. */
+  readonly peerMessage?: boolean
+  /** #909 S3g: false when a subagent calls under a parent session's authority (`executorSession !== authoritySession`). */
+  readonly ownSession?: boolean
 }): string | undefined {
   // Missing session identity must never masquerade as an ordinary unroled session (#909 §2.3).
   if (opts.authenticatedSession === false) {
     return '[a2a-dispatch] missing authenticated session identity'
+  }
+  // #909 S3g: mirror RoleTools.guard's per-session peer-channel gate identically across help and dispatch.
+  if (opts.entry.capabilityId === 'a2a_team_message') {
+    const ownSession = opts.ownSession !== false
+    return ownSession && (opts.role === 'member' || opts.role === 'observer') && opts.peerMessage === true
+      ? undefined
+      : '[superagent] not-granted'
   }
   const normalizedBlocked = normalizeBlockedCapabilities(opts.blocked ?? [])
   if (opts.role === undefined) {

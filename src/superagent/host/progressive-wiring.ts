@@ -17,6 +17,7 @@ import { BUILDER_READ_PILOT_ACTIONS, builderReadCapabilityId, enrollBuilderReadP
 import { CORE_WRITE_PILOT_ACTIONS, coreWriteCapabilityId, enrollCoreWritePilot } from './core-write-dispatch.ts'
 import { enrollFilePilot, FILE_PILOT_ACTIONS, fileCapabilityId } from './file-dispatch.ts'
 import { enrollMemberCardPilot, MEMBER_CARD_PILOT_ACTIONS, memberCardCapabilityId } from './member-card-dispatch.ts'
+import { enrollPeerMessagePilot, PEER_MESSAGE_PILOT_ACTIONS, peerMessageCapabilityId } from './peer-message-dispatch.ts'
 import { enrollSelfNetworkPilot, SELF_NETWORK_PILOT_ACTIONS, selfNetworkCapabilityId } from './self-network-dispatch.ts'
 import { enrollTeamToolPilot, TEAM_TOOL_PILOT_ACTIONS, teamToolCapabilityId } from './team-tool-dispatch.ts'
 import { enrollTicketPilot, TICKET_PILOT_ACTIONS, ticketCapabilityId, type RegisteredLegacyTool } from './ticket-dispatch.ts'
@@ -39,6 +40,7 @@ export const PILOT_ALIASES: ReadonlyMap<string, string> = new Map([
   ...CORE_WRITE_PILOT_ACTIONS.map(([domain, action]) => [coreWriteCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...MEMBER_CARD_PILOT_ACTIONS.map(([domain, action]) => [memberCardCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...TEAM_TOOL_PILOT_ACTIONS.map(([domain, action]) => [teamToolCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
+  ...PEER_MESSAGE_PILOT_ACTIONS.map(([domain, action]) => [peerMessageCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
 ])
 
 /** Enrolled but keeping their full text: a session that gets no root may still call them (router, assistant: `a2a_whoami`). */
@@ -81,8 +83,8 @@ export interface ProgressiveDisclosure {
 export function createProgressiveDisclosure(): ProgressiveDisclosure {
   const dispatcher = new A2aToolDispatcher()
   let registered = false
-  const caller = (c: { readonly role: Parameters<RoleToolsProgressive['rootVisible']>[0]['role']; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[] }): DispatchCallerContext => ({
-    authenticated: true, role: c.role, executorSession: c.session, authoritySession: c.session, granted: c.granted, blocked: c.blocked, allowedMcpServers: c.allowedMcpServers,
+  const caller = (c: { readonly role: Parameters<RoleToolsProgressive['rootVisible']>[0]['role']; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[]; readonly peerMessage?: boolean }): DispatchCallerContext => ({
+    authenticated: true, role: c.role, executorSession: c.session, authoritySession: c.session, granted: c.granted, blocked: c.blocked, allowedMcpServers: c.allowedMcpServers, peerMessage: c.peerMessage === true,
   })
   const roleHooks: RoleToolsProgressive = {
     rootRegistered: () => registered,
@@ -107,6 +109,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
       enrollCoreWritePilot(dispatcher, lookup)
       enrollMemberCardPilot(dispatcher, lookup)
       enrollTeamToolPilot(dispatcher, lookup)
+      enrollPeerMessagePilot(dispatcher, lookup)
       const enrolled = dispatcher.enrolledCapabilityIds()
       if (enrolled.length === 0) return { enrolled, rootRegistered: false }
       registerRootTool(ctx, dispatcher, roleTools)
@@ -152,7 +155,7 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
       const outcome = await dispatcher.dispatch({
         authenticated: true, executorSession: session, authoritySession: held.authoritySession ?? session,
         ...(held.role !== undefined ? { role: held.role } : {}),
-        granted: held.granted, blocked: held.blocked, allowedMcpServers: held.allowedMcpServers,
+        granted: held.granted, blocked: held.blocked, allowedMcpServers: held.allowedMcpServers, peerMessage: held.peerMessage,
         agent: exec.agent, ...(exec.signal !== undefined ? { signal: exec.signal } : {}), transportName: A2A_ROOT_TOOL_NAME, ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
       }, args)
       if (!outcome.ok) return { ok: false, code: outcome.code, error: outcome.error }

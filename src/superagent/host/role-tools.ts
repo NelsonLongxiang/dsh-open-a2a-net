@@ -278,7 +278,7 @@ export interface RoleToolsProgressive {
   /** The legacy tool a root call resolves to, with its params; 'help' for a help call; undefined when it resolves to nothing. */
   readonly targetOf: (args: unknown) => { readonly legacy: string; readonly params: unknown } | 'help' | undefined
   /** Whether this caller sees enough enrolled actions for the root tool to be worth showing it. */
-  readonly rootVisible: (caller: { readonly role: Role | undefined; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[] }) => boolean
+  readonly rootVisible: (caller: { readonly role: Role | undefined; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[]; readonly peerMessage?: boolean }) => boolean
 }
 
 export interface RoleToolsDeps {
@@ -343,15 +343,17 @@ export class RoleTools {
   }
 
   /** What a root `a2a` call is dispatched under: the role the agent acts in, the session that holds it, its grants and blocks (as the guard reads them). */
-  dispatchContextOf(agent: RoleAgent | undefined): { readonly role?: Role; readonly authoritySession?: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[] } {
+  dispatchContextOf(agent: RoleAgent | undefined): { readonly role?: Role; readonly authoritySession?: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[]; readonly peerMessage: boolean } {
     const held = this.roleSessionOf(agent)
-    if (held === undefined) return { granted: [], blocked: [], allowedMcpServers: [] }
+    if (held === undefined) return { granted: [], blocked: [], allowedMcpServers: [], peerMessage: false }
+    const isOwnSession = agent !== undefined && held.session === String(agent.id)
     return {
       role: held.role,
       authoritySession: held.session,
       granted: this.d.grantedOf?.(held.session) ?? [],
       blocked: this.d.blockedOf?.(held.session) ?? [],
       allowedMcpServers: held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : [],
+      peerMessage: isOwnSession && (held.role === 'member' || held.role === 'observer') && this.d.peerMessageOf?.(held.session) === true,
     }
   }
 
@@ -403,7 +405,7 @@ export class RoleTools {
     const userTool = role === 'observer' && this.d.assistantUserOf?.(id) === true
     const assistantMcp = role === 'assistant' ? (this.d.assistantMcpServersOf?.(id) ?? []) : []
     // #909 S4w: whether the root `a2a` is shown to this session (never while the switch is off, so nothing changes then).
-    const root = this.d.progressive?.rootRegistered() === true && this.d.progressive.rootVisible({ role, session: id, granted, blocked, allowedMcpServers: assistantMcp })
+    const root = this.d.progressive?.rootRegistered() === true && this.d.progressive.rootVisible({ role, session: id, granted, blocked, allowedMcpServers: assistantMcp, peerMessage })
     const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${userTool}|${assistantMcp.join(',')}|${root}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
