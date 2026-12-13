@@ -71,7 +71,7 @@ describe('what an owner-proxy line does to its session (design B1, M1)', () => {
     expect(NEUTRAL_SOURCES.has('a2a-owner-proxy')).toBe(false)
     expect(sessionSource([person, proxy])).toEqual({ local: false, via: 'a2a-owner-proxy', evidence: false })
     expect(sessionSource([person])).toEqual({ local: true })
-    const asText = { type: 'user/message', time: 5, data: { id: 'm', source: { kind: 'a2a-owner-proxy' }, content: [{ type: 'text', text: '[属主代输入 · x · steer]\n问' }] } }
+    const asText = { type: 'user/message', time: 5, data: { id: 'm', source: { kind: 'a2a-owner-proxy' }, content: [{ type: 'text', text: '[来源：属主授权的运维 CLI · x · steer]\n问' }] } }
     expect(personMessageFrom([{ type: 'user/message', time: 1, data: { id: 'p', source: { kind: 'user' }, content: [{ type: 'text', text: '我说' }] } }, asText])).toBeUndefined()
   })
   it('node_update_self in such a session is queued for review, not applied, and leaves no persistent taint mark', () => {
@@ -123,6 +123,6 @@ describe('transcript paging', () => {
 describe('the skill text', () => {
   it('cli.md documents the three commands, the audit and source rules', () => {
     const cli = readFileSync(join(process.cwd(), 'src/skill/references/cli.md'), 'utf8')
-    for (const clause of ['user sessions [--team T]', 'user session read <id> [--before N] [--limit N] [--chars N]', 'user session prompt <id> (--steer | --queue)', '[属主代输入 · <delegate> · steer|queue]', 'a2a-owner-proxy', 'go by the source, not by that line', 'queued for review instead of applied', 'replayed: true', 'never the text']) expect(cli).toContain(clause)
+    for (const clause of ['user sessions [--team T]', 'user session read <id> [--before N] [--limit N] [--chars N]', 'user session prompt <id> (--steer | --queue)', '[来源：属主授权的运维 CLI · <delegate> · steer|queue]', '[来源：属主浏览器登录 · browser-owner · steer|queue]', 'a2a-owner-proxy', 'go by the source, not by that line', 'queued for review instead of applied', 'replayed: true', 'never the text']) expect(cli).toContain(clause)
   })
 })

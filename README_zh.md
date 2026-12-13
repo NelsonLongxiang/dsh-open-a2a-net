@@ -208,7 +208,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
 | `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
 | `seatNames` | `{}` | 按完整本机会话 id（`session-…` 形式，至多 1024 条）保存的人工席位展示名（≤64 字）；拒绝 Cc/Cf 控制/格式字符、行段分隔符、无可见内容的名字，以及形似路由地址的名字（如 `dsh/66abc2cf`、`zone/canvas/x`）。启动配置逐条丢弃非法项并警告，不拖垮插件；属主写入仍整次校验。工作台主人设置中选择会话、输入并显式保存；留空保存清除。即时用于卡面、whoami、CLI teams 和画布，不改标题、句柄或准入；A2A 模型工具携带命名字段会被拒。 |
-| `teamScope` | `true` | 团队范围的一个开关（属主 2026-11-18；两个按半拆分的旧键已随 #282 T1 移除）：路由检查调用方与目标是否同队（S3，未声明任何团队的会话没有网络），`a2a_teams` / `a2a_status` / `a2a_probe` 只在已加入团队范围内作答（S5）。`false` 两者一起放开。属主面板改后立即生效。旧的 `teamScopeRouting` / `teamScopeInfo` 在没有 `teamScope` 时再读一个版本。 |
+| `teamScope` | `true` | 团队范围的一个开关（属主 2026-11-18；两个按半拆分的旧键 `teamScopeRouting` / `teamScopeInfo` 已随 #282 T1 移除，配置中若仍保留则启动时忽略并记录一条警告、宿主照常启动，唯一生效的是 `teamScope`）：路由检查调用方与目标是否同队（S3，未声明任何团队的会话没有网络），`a2a_teams` / `a2a_status` / `a2a_probe` 只在已加入团队范围内作答（S5）。`false` 两者一起放开。属主面板改后立即生效。 |
 | `peerAllowlist` | `[]` | 非空时，引荐只有在主机匹配某条目时才被接纳（精确 `host[:port]`、裸域名后缀或完整 URL）。种子从不过滤。 |
 | `referralLearning` | `true` | `false` 把跟踪集冻结为配置的种子：既不学习也不提供引荐。 |
 | `exposureExcerpt` | `'full'` | 卡片发布会话活动摘录的程度：`full`、`masked`（仅形状前缀）或 `off`。标题与句柄始终保留。 |
@@ -274,7 +274,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `GET /__dsh_a2a/user/session` | #951 S1：读一页会话转录，`?id=&before=&limit=&chars=`（条目带序号；`before` 向前翻页，`stale` 表示日志在游标下变过；`chars` 至多 4000）。属主证明与审计同列表。 |
 | `GET /__dsh_a2a/user/session/state` | 属主鉴权并审计的单席状态读取（`?id=`）。只返回可取得的运行状态、排队计数和来源种类计数，缺省字段表示未知。 |
 | `POST /__dsh_a2a/user/session/model` | 核验属主权限及在线、已加入目标后，返回 `501 no-model-api`。实际单席选模延期。 |
-| `POST /__dsh_a2a/user/session/prompt` | #951 S1：`{ id, mode: 'steer'|'queue'|'trigger', text, request_id? }` 把一行话放进在线且已加入的席位，首行 `[属主代输入 · <代理名> · mode]`，`source.kind` 为 `a2a-owner-proxy`。被拒的请求不写审计：id/mode/text 400、未知 404、已归档 / 未加入 / 未在线 409、同一 request_id 换了内容 409。受理的在投递前写审计（动作、目标、大小、SHA-256，从不写原文）；请求体上限 100 000 字节，文本 8000 字。 |
+| `POST /__dsh_a2a/user/session/prompt` | #951 S1：`{ id, mode: 'steer'|'queue'|'trigger', text, request_id? }` 把一行话放进在线且已加入的席位，首行按已验证的授权渠道标明来源（属主委托为 `[来源：属主授权的运维 CLI · <代理名> · mode]`，属主浏览器登录为 `[来源：属主浏览器登录 · browser-owner · mode]`），`source.kind` 为 `a2a-owner-proxy`。被拒的请求不写审计：id/mode/text 400、未知 404、已归档 / 未加入 / 未在线 409、同一 request_id 换了内容 409。受理的在投递前写审计（动作、目标、大小、SHA-256，从不写原文）；请求体上限 100 000 字节，文本 8000 字。 |
 | `POST /__dsh_a2a/user/session/release` | 属主鉴权并审计的条件投递。`action: arm` 接收 `id`、`text`、`when`（`idle:` 或 `at:`）、`then` 和可选 `expires_hours`、`request_id`；`action: withdraw` 接收 `release` 以撤回已挂起项。 |
 | `GET /__dsh_a2a/user/session/releases` | 属主鉴权并审计的条件投递列表。支持 `?id=`，只返回元数据。尝试结果未知时不会重投。 |
 | `POST /__dsh_a2a/user/session/stop` | 属主鉴权并审计的单席取消请求（`id`、可选 `request_id`）。保留排队中的消息，空闲时返回 `stopped: false`。 |

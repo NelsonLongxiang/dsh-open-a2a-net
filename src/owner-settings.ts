@@ -113,7 +113,7 @@ export function ownerSettingsRefusalNext(code: OwnerSettingsRefusalCode): string
     case 'peer-exists': return 'there is nothing to add: GET lists this URL under network.peers already'
     case 'peer-missing': return 'read network.peers with GET and send the URL to remove exactly as it is listed there'
     case 'peer-in-use': return 'first take that URL out of originClaimByPeer in this host\'s a2a config and have the host load the change, then send the remove again'
-    case 'no-recognized-keys': return 'send at least one of teamJoinAllowlist, teamScope, announce, seatNames or network with the type GET shows; nothing was written'
+    case 'no-recognized-keys': return 'send at least one of teamScope, announce, seatNames or network with the type GET shows; nothing was written'
     case 'credentials': return 'add the a2a config, with the keys the error names, to the home patch layer by hand first, then send the change again; nothing was written'
     case 'audit': return 'nothing was done: restore the host\'s owner audit log so it can be written, then retry; a new token or login will not help'
     case 'write-failed': return 'clear what the error names, read the settings with GET to see what is in effect, then send what is still missing'

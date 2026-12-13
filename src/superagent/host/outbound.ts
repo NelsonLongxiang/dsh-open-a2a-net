@@ -34,7 +34,7 @@ export interface OutboundRecord {
   readonly files?: readonly DecisionFile[]
   readonly by: string
   readonly at: string
-  state: 'waiting' | 'sending' | 'unknown' | 'sent' | 'failed' | 'declined' | 'answered'
+  state: 'waiting' | 'sending' | 'unknown' | 'sent' | 'failed' | 'refused' | 'declined' | 'answered'
   /** Immutable original approval envelope and every transport attempt, never cleared by recovery. */
   approval?: { readonly at: string; readonly team: string; readonly message: string }
   attempts?: OutboundAttempt[]
@@ -286,7 +286,7 @@ export class OutboundRequests {
     if (record === undefined || record.task !== expectedTask || expectedTask === '') return refuse('outbound-changed', '外发记录已变化，请刷新后按原 task 对账。')
     if(record.narrowRecovery)return refuse('outbound-narrow-recovery','该原请求已有固定窄恢复链，只能按该恢复 task 对账，不可普通重试。')
     if (this.busy.has(card)) return refuse('outbound-busy', '该外发正在处理，请勿重复提交。')
-    if (record.state !== 'failed' && record.state !== 'unknown' && record.state !== 'sending') return refuse('outbound-state', '该记录不需要恢复；已发送的请求只等原回执。')
+    if (record.state !== 'failed' && record.state !== 'unknown' && record.state !== 'sending') return refuse('outbound-state', record.state === 'refused' ? '该外发已被对端拒收，不计入工单名额，不可原样恢复重发；如需改发其他目标请重新申报。' : '该记录不需要恢复；已发送的请求只等原回执。')
     const approval = this.d.approval?.(record)
     if (approval === undefined) return refuse('outbound-approval', '无法核实原批准，未发送。')
     if (!approval.ok) return approval
@@ -359,7 +359,7 @@ export class OutboundRequests {
     const dispatching: OutboundRecord = { ...prepared, state: 'sending', attempts: prepared.attempts!.map(a => a.task === task ? { ...a, sender: identity, phase: 'dispatching' as const, delivery: 'unknown' as const } : a) }
     delete dispatching.error
     this.put(dispatching, prepared)
-    let sent: string | undefined, errorText: string | undefined, notSent = false
+    let sent: string | undefined, errorText: string | undefined, notSent = false, refused = false
     this.sending.set(record.address, (this.sending.get(record.address) ?? 0) + 1)
     try {
       sent = await this.d.ask(record.address, approval.message, task, identity)
@@ -370,8 +370,9 @@ export class OutboundRequests {
     } catch (error) {
       errorText = clip(error instanceof Error ? error.message : String(error), 600)
       if (error !== null && typeof error === 'object') {
-        const failure = error as { delivery?: unknown; task?: unknown }
+        const failure = error as { delivery?: unknown; task?: unknown; refused?: unknown }
         notSent = failure.delivery === 'not-sent' && failure.task === task
+        refused = !notSent && failure.refused === true && failure.task === task
       }
     } finally {
       const left = (this.sending.get(record.address) ?? 1) - 1
@@ -381,14 +382,15 @@ export class OutboundRequests {
     const latest = this.records[record.card]!
     if (latest.state === 'answered') return latest.task
     const delivery: OutboundAttempt['delivery'] = sent !== undefined ? 'accepted' : notSent ? 'not-sent' : 'unknown'
-    const next: OutboundRecord = { ...latest, state: sent !== undefined ? 'sent' : notSent || identity === '' ? 'failed' : 'unknown', task: sent ?? task,
+    const nextState: OutboundRecord['state'] = sent !== undefined ? 'sent' : notSent ? 'failed' : refused ? 'refused' : identity === '' ? 'failed' : 'unknown'
+    const next: OutboundRecord = { ...latest, state: nextState, task: sent ?? task,
       attempts: latest.attempts!.map(a => a.task === task ? { ...a, delivery, ...(errorText !== undefined ? { error: errorText } : {}) } : a),
       ...(sent === undefined ? { error: errorText ?? '没有取得确定投递结果，请按原 task 对账。' } : {}) }
     if (sent !== undefined) delete next.error
     this.put(next)
     this.d.note(record.ticketId, sent !== undefined
       ? '对外请求已发往 ' + record.address + '（task ' + sent + '）；对方的回执到了会再告诉你。'
-      : '对外请求（发往 ' + record.address + '，task ' + task + '）已获批准，但' + (notSent ? '未发送' : '接纳状态未知') + '：' + next.error)
+      : '对外请求（发往 ' + record.address + '，task ' + task + '）已获批准，但' + (notSent ? '未发送' : refused ? '被对端拒收' : '接纳状态未知') + '：' + next.error)
     return sent
   }
 
@@ -461,7 +463,7 @@ export class OutboundRequests {
     const receiptFor = trigger.meta.receiptFor
     if (typeof receiptFor !== 'string') return
     if(this.receivedNarrow(trigger,receiptFor))return
-    const record = Object.values(this.records).find(r => r.task === receiptFor && (r.state === 'sent' || r.state === 'sending' || r.state === 'unknown' || (r.state === 'failed' && r.attempts?.at(-1)?.phase === 'dispatching' && r.attempts.at(-1)?.delivery === 'not-sent')))
+    const record = Object.values(this.records).find(r => r.task === receiptFor && (r.state === 'sent' || r.state === 'sending' || r.state === 'unknown' || r.state === 'refused' || (r.state === 'failed' && r.attempts?.at(-1)?.phase === 'dispatching' && r.attempts.at(-1)?.delivery === 'not-sent')))
     if (record === undefined) return
     if (typeof trigger.meta.proof !== 'string' || !TRUSTED_PROOFS.has(trigger.meta.proof)) return
     const accepted = record.attempts !== undefined ? { attempts: record.attempts.map(a => a.task === receiptFor ? { ...a, delivery: 'accepted' as const } : a) } : {}

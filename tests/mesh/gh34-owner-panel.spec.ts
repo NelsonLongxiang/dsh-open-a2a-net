@@ -85,9 +85,11 @@ describe('gh#34 owner-settings face (end-to-end)', () => {
       const before = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`)).json() as { ok: boolean; teamScope: boolean; announce: boolean; announceRestartPending: boolean }
       expect(before.ok).toBe(true)
       expect(before).not.toHaveProperty('teamJoinAllowlist')
-      const listOnly = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamJoinAllowlist: ['dsh/review-gate'] }) })).json() as { ok: boolean; error?: string }
+      const listOnly = await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/owner-settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ teamJoinAllowlist: ['dsh/review-gate'] }) })).json() as { ok: boolean; error?: string; next?: string }
       expect(listOnly.ok).toBe(false)
       expect(listOnly.error).toContain('no recognized keys')
+      expect(listOnly.error).not.toContain('teamJoinAllowlist')
+      expect(listOnly.next).not.toContain('teamJoinAllowlist')
       expect(before.teamScope).toBe(false)
       expect(before).not.toHaveProperty('teamScopeInfo')
       expect(before.announce).toBe(true)

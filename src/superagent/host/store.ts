@@ -6,10 +6,11 @@
  * Outbox's queued messages live in the same document, so a decision and the reply it queued commit together.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/store
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { ReplyRetry } from './reply-backoff.ts'
 import { callerNames, StoreMeter } from './store-meter.ts'
+import { streamParseStoreFile } from './store-stream.ts'
 import { dirname } from 'node:path'
 import { latestAssignment, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
 
@@ -68,15 +69,28 @@ export class JsonRepositories implements Repositories {
   private load(): string | undefined {
     if (this.path === '' || !existsSync(this.path)) return undefined
     try {
-      const doc = JSON.parse(readFileSync(this.path, 'utf8')) as Snapshot
-      if (doc?.v !== 1 || !Array.isArray(doc.triggers) || !Array.isArray(doc.dispositions) || !Array.isArray(doc.threads)
-        || !Array.isArray(doc.tickets) || !Array.isArray(doc.decisions) || !Array.isArray(doc.outbox)) throw Error('not a v1 superagent store')
-      for (const row of doc.triggers) this.triggerRows.set(row.id, row)
-      for (const [id, row] of doc.dispositions) this.dispositionRows.set(id, row)
-      for (const row of doc.threads) this.threadRows.set(row.key, row)
-      for (const row of doc.tickets) this.ticketRows.set(row.id, row)
-      for (const row of doc.decisions) this.decisionRows.set(row.id, row)
-      for (const row of doc.outbox) this.outboxRows.set(row.message.id, row)
+      streamParseStoreFile(this.path, {
+        onSection: section => {
+          switch (section) {
+            case 'triggers': this.triggerRows.clear(); break
+            case 'dispositions': this.dispositionRows.clear(); break
+            case 'threads': this.threadRows.clear(); break
+            case 'tickets': this.ticketRows.clear(); break
+            case 'decisions': this.decisionRows.clear(); break
+            case 'outbox': this.outboxRows.clear(); break
+          }
+        },
+        onElement: (section, value) => {
+          switch (section) {
+            case 'triggers': { const row = value as Trigger; this.triggerRows.set(row.id, row); break }
+            case 'dispositions': { const [id, row] = value as [string, TriggerDisposition]; this.dispositionRows.set(id, row); break }
+            case 'threads': { const row = value as Thread; this.threadRows.set(row.key, row); break }
+            case 'tickets': { const row = value as Ticket; this.ticketRows.set(row.id, row); break }
+            case 'decisions': { const row = value as Decision; this.decisionRows.set(row.id, row); break }
+            case 'outbox': { const row = value as StoredMessage; this.outboxRows.set(row.message.id, row); break }
+          }
+        },
+      })
       return undefined
     } catch (error) {
       for (const map of this.maps()) map.clear()
