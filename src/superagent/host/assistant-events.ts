@@ -312,6 +312,7 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
       cards[card.id] = { stale, waitTold, ...(adoptedAt !== undefined ? { adoptedAt } : {}) }
     }
   }
-  events.sort((a, b) => rank(a) - rank(b) || (a.subject ?? '').localeCompare(b.subject ?? '') || String(a.detail.reason ?? '').localeCompare(String(b.detail.reason ?? '')))
+  const byCode = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0)
+  events.sort((a, b) => rank(a) - rank(b) || byCode(a.subject ?? '', b.subject ?? '') || byCode(String(a.detail.reason ?? ''), String(b.detail.reason ?? '')))
   return { events, state: { v: 1, baselined: true, conditions, cards } }
 }

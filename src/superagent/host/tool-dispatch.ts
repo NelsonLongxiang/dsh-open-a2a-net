@@ -156,7 +156,11 @@ export class A2aToolDispatcher {
       if (this.authorizeFn(ctx, item.entry) !== undefined) continue
       out.push(item)
     }
-    return out.sort((a, b) => `${a.entry.domain}/${a.entry.action}`.localeCompare(`${b.entry.domain}/${b.entry.action}`))
+    return out.sort((a, b) => {
+      const left = `${a.entry.domain}/${a.entry.action}`
+      const right = `${b.entry.domain}/${b.entry.action}`
+      return left < right ? -1 : left > right ? 1 : 0
+    })
   }
 
   /**
@@ -189,7 +193,7 @@ export class A2aToolDispatcher {
       const domainCounts = new Map<string, number>()
       for (const { entry } of visible) domainCounts.set(entry.domain, (domainCounts.get(entry.domain) ?? 0) + 1)
       const domains = [...domainCounts.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([domain, actions]) => ({ domain, actions }))
       const payload = {
         ...header,
