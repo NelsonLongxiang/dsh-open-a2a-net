@@ -2982,7 +2982,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         // #125: a bound team's internal mailbox handle (`superagent-team/<hex>`) is never an on-chain settler for a canvas
         // request; fail closed as gone instead of falling through to the uncorrelated CLI transport and emitting `settler-off-chain`.
         const boundTeam = mailbox !== undefined && superagentTeams?.all().some(host => host.a2aAddress === mailbox && host.settings.canvas !== undefined) === true
-        if (boundTeam || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)) {
+        if (boundTeam) {
           return fail(4, 'original canvas receipt return has no inbound ledger record')
         }
         return undefined
