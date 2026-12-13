@@ -152,9 +152,17 @@ export function lastTurnReason(events: readonly unknown[]): string | undefined {
   return undefined
 }
 
-/** The marker line: who put this in, in what mode. Delegate names are the owner's own words; control characters and brackets are replaced. */
+const sanitizeMarkerPart = (text: string): string => text.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)
+
+/**
+ * The neutral provenance line (#1341): states the authorization channel (owner-authorized ops CLI), the verified identity
+ * (delegate and optional onBehalfOf), and the delivery mode. Delegate names are the owner's own words; control characters
+ * and brackets are replaced.
+ */
 export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf): string {
-  return `[属主代输入 · ${name.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)} · ${onBehalfOf === undefined ? '' : onBehalfOf.name + ' · '}${mode}]`
+  const who = sanitizeMarkerPart(name)
+  const behalf = onBehalfOf === undefined ? '' : `${sanitizeMarkerPart(onBehalfOf.name)} · `
+  return `[来源：属主授权的运维 CLI · ${who} · ${behalf}${mode}]`
 }
 
 export interface OwnerPromptInput {

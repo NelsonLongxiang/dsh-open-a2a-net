@@ -104,7 +104,8 @@ describe('#1281: a prompt from outside the ticket', () => {
       expect(await prompted(M_ID, M, '把帮助行补上')).not.toContain('[superagent]')
       const said = await prompted(N_ID, N, '把帮助行补上')
       expect(said).toContain(`[superagent] 这条代输入没有经工单，不是工单 ${ticketId}`)
-      expect(said.split('\n')[0]).toContain('[属主代输入')
+      expect(said.split('\n')[0]).toContain('[来源：属主授权的运维 CLI')
+      expect(said.split('\n')[0]).not.toContain('代输入')
       expect(said.endsWith('\n把帮助行补上')).toBe(true)
 
       const other = await tool('a2a_ticket_report', N, { state: 'ready', ticket_id: ticketId, summary: '帮助行已补上，见 #9999' })
