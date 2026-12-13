@@ -576,6 +576,15 @@ export class SuperagentHost {
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
       emit: event => {
+        if (event.type === 'ticket.ended' && event.data.ticketId === this.explicitStoppedReasonFor && event.data.by === 'human' && event.data.outcome === 'stopped') {
+          // The pinned core omits reasons equal to the outcome. Restore the explicit reason inside its unit of work.
+          const ticket = this.store.tickets.get(event.data.ticketId)
+          if (ticket?.ended !== undefined) {
+            ticket.ended = { ...ticket.ended, reason: 'stopped' }
+            this.store.tickets.save(ticket)
+            event.data.reason = 'stopped'
+          }
+        }
         if (event.type === 'ticket.resumed') { this.noteReopened(event.data as { ticketId: string; triggerId: string }); return }
         if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id)
       },
@@ -1967,6 +1976,18 @@ export class SuperagentHost {
    * state with a host note so `retry` never deadlocks on an unbound running assignment. A healthy `running` assignment
    * still bound to a seat keeps upstream's `notRetryable` refusal.
    */
+  private explicitStoppedReasonFor: string | undefined
+
+  stopTicket(ticketId: string, reason: string): Ticket {
+    const previous = this.explicitStoppedReasonFor
+    this.explicitStoppedReasonFor = reason === 'stopped' ? ticketId : undefined
+    try {
+      return this.engine.stopTicket(ticketId, reason)
+    } finally {
+      this.explicitStoppedReasonFor = previous
+    }
+  }
+
   retryTicket(ticketId: string): Ticket {
     const ticket = this.store.tickets.get(ticketId)
     const latest = ticket?.assignments.at(-1)

@@ -590,7 +590,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 }
               }
               const ticket = fields.action === 'stop'
-                ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
+                ? sa.stopTicket(ticketId, fields.reason as string)
                 : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })

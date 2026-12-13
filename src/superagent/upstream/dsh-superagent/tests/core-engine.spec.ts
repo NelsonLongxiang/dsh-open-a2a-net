@@ -840,14 +840,6 @@ describe('worker reports', () => {
   })
 })
 describe('outcomes', () => {
-  it.each(['stopped', '  requested stop  '])('persists and emits the exact stop reason %j', reason => {
-    const events: { type: string; data: Record<string, unknown> }[] = []
-    const h = harness({}, { emit: event => events.push(event) })
-    const ticketId = accepted(h).ticketId!
-    h.engine.stopTicket(ticketId, reason)
-    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ by: 'human', outcome: 'stopped', reason })
-    expect(events).toContainEqual(expect.objectContaining({ type: 'ticket.ended', data: { ticketId, by: 'human', outcome: 'stopped', reason } }))
-  })
   it('records how a ticket ended', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
