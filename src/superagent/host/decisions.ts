@@ -98,6 +98,8 @@ export interface StoredCard extends DecisionSpec {
   readonly ticketId?: string
   /** #1125: optional open ticket a router/observer card relates to (kept separate from `ticketId`, which is exclusively for `source: 'ticket'` question cards). */
   readonly relatedTicketId?: string
+  /** Host-owned target of a #1330 health decision. */
+  readonly orphanStop?: { readonly ticketId: string; readonly assignmentId: string; readonly reason: string }
   /** #1125: when a newer card supersedes this card, persisted durably so seats never act on stale cards. */
   readonly supersededBy?: { readonly cardId: string; readonly at: string; readonly by: string; readonly reason?: string }
   /** #1125: optional back-pointer naming the card this replacement card superseded. */
@@ -114,7 +116,7 @@ export interface StoredCard extends DecisionSpec {
   readonly observerDecision?: ObserverDecision
   readonly ownerDecisionAttempt?: { readonly at: string; readonly generation: string; readonly option?: number; readonly kind?: 'decide' | 'withdraw'; readonly reason?: string }
   /** `by` is absent only on the owner's own decision: `host` is the automatic one (#888 D5), `delegate` (#1248, with its name) one taken by an owner delegate. */
-  readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer' | 'delegate'; readonly delegate?: string; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
+  readonly decided?: { readonly at: string; readonly text: string; readonly triggerId?: string; readonly files?: readonly DecisionFile[]; readonly by?: 'host' | 'observer' | 'delegate'; readonly delegate?: string; readonly orphanStopReason?: string; /** #935 review: the chosen option's position in `options`, recorded when an option was chosen (absent for words only, and on older records). */ readonly option?: number }
   /** #929 / #951 S1b: this waiting card was withdrawn with an explicit reason (never treated as decided). */
   readonly withdrawn?: CardWithdrawal
   /** The host closed this card as 「知道了」 on a timeout (owner 2026-11-23): the audit record; it stays when the owner decides again. */
@@ -128,7 +130,7 @@ export interface StoredCard extends DecisionSpec {
 
 /** Who withdrew a card: the owner, or (#1248, with its name) an owner delegate acting for them. */
 export type CardWithdrawer = { readonly by: 'owner' } | { readonly by: 'delegate'; readonly delegate: string }
-export type CardWithdrawal = CardWithdrawer & { readonly at: string; readonly reason: string; /** The ticket question generation (attention id) that was withdrawn; absent on older records and outbound cards. */ readonly questionVersion?: string }
+export type CardWithdrawal = (CardWithdrawer | { readonly by: 'host' }) & { readonly at: string; readonly reason: string; /** The ticket question generation (attention id) that was withdrawn; absent on older records and outbound cards. */ readonly questionVersion?: string }
 export const withdrawerOf = (delegate: string | undefined): CardWithdrawer => delegate === undefined ? { by: 'owner' } : { by: 'delegate', delegate }
 
 /** One access a summary card stands for. */
@@ -286,7 +288,7 @@ export class DecisionBook {
     const keepClosed = new Set(closed.filter(card => Date.parse(closedAt(card)!) >= cutoff).slice(0, DECIDED_KEEP_MAX).map(card => card.id))
     const before = this.cards.length
     const keepObserverSince = this.now() - 24 * 3_600_000
-    this.cards = this.cards.filter(card => card.observerDecision !== undefined && (card.observerDecision.state === 'pending' || card.observerDecision.state === 'attempting' || Date.parse(card.observerDecision.at) > keepObserverSince) || (closedAt(card) !== undefined ? keepClosed.has(card.id) : card.source !== 'ticket' || card.ticketId === undefined || this.ticketOpen(card.ticketId)))
+    this.cards = this.cards.filter(card => (card.orphanStop !== undefined && this.ticketOpen(card.orphanStop.ticketId)) || card.observerDecision !== undefined && (card.observerDecision.state === 'pending' || card.observerDecision.state === 'attempting' || Date.parse(card.observerDecision.at) > keepObserverSince) || (closedAt(card) !== undefined ? keepClosed.has(card.id) : card.source !== 'ticket' || card.ticketId === undefined || this.ticketOpen(card.ticketId)))
     return before - this.cards.length
   }
 
@@ -448,8 +450,10 @@ export class DecisionBook {
     return this.cards.filter(card => card.source === source && card.by === by && card.decided !== undefined).sort((a, b) => b.decided!.at.localeCompare(a.decided!.at))[0]
   }
 
+  orphanStopCards(): StoredCard[] { return this.cards.filter(card => card.source === 'health' && card.orphanStop !== undefined) }
+
   /** A card of the router's or an observer's own. An identical open question returns the existing card. */
-  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; supersedes?: string; relatedTicketId?: string }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
+  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; supersedes?: string; relatedTicketId?: string; orphanStop?: StoredCard['orphanStop'] }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
     const question = input.question.trim()
     if (question === '' || question.length > QUESTION_MAX) return { ok: false, code: 'question', error: `question is required, at most ${String(QUESTION_MAX)} characters` }
     // #888 D2: only the router's and an observer's own cards may ask the owner to fill something in; host-fixed cards never.
@@ -485,6 +489,7 @@ export class DecisionBook {
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
       source: input.source, by: input.by, at: input.at, ...input.spec,
       ...(relatedTicketId !== undefined ? { relatedTicketId } : {}),
+      ...(input.orphanStop !== undefined ? { orphanStop: input.orphanStop } : {}),
       ...(oldCard !== undefined ? { supersedes: oldCard.id } : {}),
       ...(input.observerTarget === undefined ? {} : { observerBinding: { generation: randomUUID(), createdAt: input.at, proposer: input.by, target: input.observerTarget } }),
       ...(input.outbound !== undefined ? { outbound: { ...input.outbound } } : {}),
@@ -501,8 +506,7 @@ export class DecisionBook {
       this.changed('created', this.get(id))
       return { ok: true, id, superseded: oldCard.id }
     }
-    this.cards.push(created)
-    this.save()
+    this.replaceCards([...this.cards, created])
     this.changed('created', this.get(id))
     return { ok: true, id }
   }
