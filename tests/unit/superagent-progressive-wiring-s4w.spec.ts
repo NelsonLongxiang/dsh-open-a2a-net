@@ -95,7 +95,7 @@ describe('#909 S4w aliases', () => {
       expect(mine.length).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
     expect(seen.sort()).toEqual(expect.arrayContaining(['a2a_ticket_read', 'a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_ticket_request']))
-    expect((on.ctx.tools.get('superagent_route') as unknown as { description: string }).description).toBe((off.ctx.tools.get('superagent_route') as unknown as { description: string }).description)
+    expect((on.ctx.tools.get('a2a_decision_propose') as unknown as { description: string }).description).toBe((off.ctx.tools.get('a2a_decision_propose') as unknown as { description: string }).description)
     expect(PILOT_ALIASES.get('a2a_ticket_read')).toBe(legacyAliasDescription('ticket', 'read'))
   })
 })
@@ -126,14 +126,14 @@ describe('#909 S4w enrollment and the root tool', () => {
   it('shows the root to roles that see at least MIN_ROOT_ACTIONS enrolled actions and to no one else', async () => {
     const w = await world()
     expect(MIN_ROOT_ACTIONS).toBe(2)
-    const expected: Record<string, boolean> = { r1: false, m1: true, o1: true, b1: true, a1: false, p1: true }
+    const expected: Record<string, boolean> = { r1: true, m1: true, o1: true, b1: true, a1: false, p1: true }
     for (const [id, want] of Object.entries(expected)) expect(w.visible(id, 'a2a'), id).toBe(want)
   })
 
   it('a role with the root keeps what it saw before: nothing else appears or goes', async () => {
     const off = await world({ progressive: false })
     const on = await world()
-    const names = [...PILOT_ALIASES.keys(), 'a2a_route', 'superagent_route']
+    const names = [...PILOT_ALIASES.keys(), 'a2a_route', 'a2a_decision_propose']
     for (const id of Object.keys(ROLES)) expect(names.filter(n => on.visible(id, n)), id).toEqual(names.filter(n => off.visible(id, n)))
   })
 })
