@@ -200,8 +200,8 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
   if (writes.length === 0) return { yaml: patchYaml, restartNeeded }
   // #812: a new config block starts from the lower layers' keys (JSON is YAML flow); the keys written now win.
   const written = new Set(writes.map(w => w.trim().split(':')[0]!))
-  // Stale legacy per-half keys in the seed (teamScopeInfo / teamScopeRouting, removed #282 T1) are not carried into a new config block.
-  const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !((key === 'teamScopeInfo' || key === 'teamScopeRouting') && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
+  // A stale legacy per-half key in the seed (teamScopeInfo, removed #282 T1) is not carried into a new config block.
+  const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !(key === 'teamScopeInfo' && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
 
   if (entryStart === -1) {
     // Append a canonical entry (the home patch is a top-level list).

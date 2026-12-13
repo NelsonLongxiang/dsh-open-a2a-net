@@ -216,7 +216,9 @@ export interface Config {
    * (S3), and the information tools disclose only joined teams (S5). Set
    * false for the open plane on both. Hot-applied by the owner panel.
    * The deprecated per-half keys (`teamScopeRouting` / `teamScopeInfo`) were
-   * removed in #282 T1 and are refused on boot.
+   * removed in #282 T1; if still present in config, they are ignored with a
+   * boot warning while the host starts normally and only `teamScope` takes
+   * effect.
    */
   readonly teamScope: boolean
   /**

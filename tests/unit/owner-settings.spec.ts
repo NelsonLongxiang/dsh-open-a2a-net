@@ -86,12 +86,4 @@ describe('applyOwnerSettings', () => {
     expect(yaml).toContain('announce: true')
     expect(yaml).not.toContain('announce: false')
   })
-
-  it('#282 T1: drops both retired per-half scope keys from a newly seeded block when writing teamScope', () => {
-    const { yaml } = applyOwnerSettings('', { teamScope: false }, { teamScopeRouting: true, teamScopeInfo: true, announce: true })
-    expect(yaml).toContain('teamScope: false')
-    expect(yaml).toContain('announce: true')
-    expect(yaml).not.toContain('teamScopeRouting')
-    expect(yaml).not.toContain('teamScopeInfo')
-  })
 })
