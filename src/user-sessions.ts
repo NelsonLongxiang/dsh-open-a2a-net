@@ -312,6 +312,6 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
       ...(live ? seatState(deps.agent(id)) : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }
-  rows.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || a.id.localeCompare(b.id))
+  rows.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return { sessions: rows.slice(0, USER_SESSIONS_MAX), truncated: rows.length > USER_SESSIONS_MAX }
 }

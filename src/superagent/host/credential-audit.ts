@@ -1816,7 +1816,8 @@ export function credentialTargetDigest(args: unknown, cardKinds: readonly Creden
 /** A digest of this very call: its arguments but for the description, so only the same call again has the same one. */
 export function credentialCallDigest(args: unknown): string {
   const call = args !== null && typeof args === 'object' && !Array.isArray(args)
-    ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b))
+    // Preserve the established en-US digest order for existing approvals across host locales.
+    ? Object.entries(args).filter(([key]) => key !== 'description').sort(([a], [b]) => a.localeCompare(b, 'en-US'))
     : args
   return 'call:' + createHash('sha256').update(JSON.stringify(call) ?? '').digest('hex')
 }

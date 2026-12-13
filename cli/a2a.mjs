@@ -436,7 +436,7 @@ function loadSkills(roots) {
       } catch { /* unreadable: skip */ }
     }
   }
-  out.sort((a, b) => a.name.localeCompare(b.name))
+  out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   return out
 }
 

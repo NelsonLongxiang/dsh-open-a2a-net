@@ -17,7 +17,7 @@ export class NarrowOutboundRecovery {
  private original(card:string,task:string):{records:OutboundRecord[];approvals:LegacyApproval[];identity:NarrowIdentity} {
   const all=this.d.outbound.recoveryRecords(),r=all.find(x=>x.card===card)
   if(!r||r.task!==task||!task||r.state!=='failed'||r.answer)throw Error('original failed outbound changed or already answered')
-  const records=all.filter(x=>x.ticketId===r.ticketId&&x.address===r.address&&x.text===r.text).sort((a,b)=>a.card.localeCompare(b.card))
+  const records=all.filter(x=>x.ticketId===r.ticketId&&x.address===r.address&&x.text===r.text).sort((a,b)=>a.card<b.card?-1:a.card>b.card?1:0)
   if(records.length<1||records.length>20||records.some(x=>x.state!=='failed'||x.answer||!x.task||x.by!==r.by))throw Error('all original same-request attempts must be failed and retained')
   const approvals=records.map(x=>this.d.approval(x))
   if(approvals.some(a=>!a)||new Set(approvals.map(a=>a!.message)).size!==1)throw Error('retained original approval is unavailable or inconsistent')

@@ -96,7 +96,8 @@ export function watchState(snapshot: unknown, focus?: RegExp): WatchState {
           ? { report: { state: safe(report.state) ?? '', summary: safe(report.summary) ?? '' } } : {}) }
       alerts.push({ assignmentId: binding.assignmentId, event })
     }
-    alerts.sort(({ event: a }, { event: b }) => (a.ticket ?? '').localeCompare(b.ticket ?? '') || (a.reason ?? '').localeCompare(b.reason ?? ''))
+    const compare = (left: string, right: string): number => left < right ? -1 : left > right ? 1 : 0
+    alerts.sort(({ event: a }, { event: b }) => compare(a.ticket ?? '', b.ticket ?? '') || compare(a.reason ?? '', b.reason ?? ''))
     out.set(member, { kind: alerts.length > 0 ? 'idle' : held.length === 0 ? 'free' : 'busy', ...(name ? { name } : {}), alerts })
   }
   return out
