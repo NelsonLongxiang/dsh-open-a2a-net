@@ -385,7 +385,7 @@ describe('#125: bound superagent team never falls back to off-chain CLI receipts
       expect((await b.state()).settings.canvas).toBeUndefined()
 
       // Owner stops the ticket from the now-unbound mailbox: teamCanvasSend must return undefined (not gone) so A2ASource delivers via normal CLI receipt.
-      expect(await b.sa({ action: 'stop', ticket_id: bTicket, reason: 'stopped after canvas unbind' })).toMatchObject({ ok: true })
+      expect(await b.sa({ action: 'stop', teamId: '', ticket_id: bTicket, reason: 'stopped after canvas unbind' })).toMatchObject({ ok: true })
 
       await vi.waitFor(async () => {
         const aNet = await a.a2aState()
