@@ -3,7 +3,7 @@
  * #1330: on a node with more than one team, the owner's `stop` / `retry` without a teamId used to look the ticket up
  * in the primary team and answer "Unknown ticket". It now says `team-required` and names the team that has it.
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 vi.mock('../../src/superagent/upstream/dsh-superagent/src/core/ids.ts', async importOriginal => {
@@ -29,6 +29,8 @@ import ToolRuntime from '@deepseek-ai/dsh-tools'
 import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SuperagentHost } from '../../src/superagent/host/index.ts'
+import { issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { MockGuiConnection, mockGuiLogin, tmpHome } from './harness.ts'
@@ -165,8 +167,86 @@ async function mountMultiTeam() {
   const ticketOf = async (id: string, teamId?: string): Promise<Record<string, any> | undefined> =>
     ((await stateOf(teamId)).tickets as Array<Record<string, any>>).find(t => t.id === id)
 
-  return { R1: R1!, R2: R2!, secondTeamId, ownerPost, openTicket, ticketOf, dispose: async () => { await ctx.fiber.dispose() } }
+
+  return { R1: R1!, R2: R2!, secondTeamId, baseUrl, home, ownerPost, openTicket, ticketOf, stateOf, dispose: async () => { await ctx.fiber.dispose() } }
 }
+
+describe('#1330 an orphaned ticket\'s stop card takes the stop authority', () => {
+  let node: Awaited<ReturnType<typeof mountMultiTeam>>
+  let scoped: Record<string, string>
+  let host: SuperagentHost
+  const decisions = '/__dsh_a2a/superagent/decisions'
+  const reason = '  owner ended the orphaned ticket  '
+  const decide = async (cardId: string, headers: Record<string, string>, option: string) => {
+    const res = await fetch(node.baseUrl + decisions, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...headers },
+      body: JSON.stringify({ id: cardId, how: 'choose', option, note: reason }),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+  beforeEach(async () => {
+    vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
+    node = await mountMultiTeam()
+    const state = SuperagentHost.prototype.state
+    const spy = vi.spyOn(SuperagentHost.prototype, 'state').mockImplementation(function (this: SuperagentHost, ...args) {
+      host = this
+      return state.apply(this, args)
+    })
+    try { await node.stateOf() } finally { spy.mockRestore() }
+    // Advance the clock after mounting so the production boot grace has elapsed when health runs.
+    const now = Date.now.bind(Date)
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 121_000)
+    const delegate = issueOwnerDelegate(join(node.home, 'a2a', 'owner-delegates.json'), 'Scoped decider', 1, {
+      read: path => { try { return readFileSync(path, 'utf8') } catch { return undefined } },
+      write: (path, value) => writeFileSync(path, value),
+      random: () => ({ token: 'scoped-decider-1', id: '1' }), now: () => new Date(),
+    }, ['decision.decide'])
+    scoped = { 'x-dsh-owner-delegate': delegate.token }
+  }, 60_000)
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await node.dispose()
+    vi.unstubAllGlobals()
+  })
+
+  async function orphanCard(): Promise<{ cardId: string; ticketId: string }> {
+    const ticketId = await node.openTicket(node.R1, M1_ID)
+    await vi.waitFor(() => expect(host.store.tickets.get(ticketId)?.assignments.at(-1)?.state).toBe('running'))
+    const assignment = host.store.tickets.get(ticketId)!.assignments.at(-1)!
+    host.executor.dropBinding(assignment.id)
+    // Run the same orphan scan as the health timer without waiting for the real interval.
+    const problems = host.health()
+    expect(problems).toContainEqual(expect.objectContaining({ code: 'ticket-orphaned', ticketId }))
+    Reflect.apply(Reflect.get(host, 'orphanStopTick'), host, [problems])
+    const res = await fetch(node.baseUrl + decisions, { headers: mockGuiLogin() })
+    expect(res.status).toBe(200)
+    const view = await res.json() as { decisions: Array<{ id: string; orphanStop?: { ticketId: string } }> }
+    const card = view.decisions.find(c => c.orphanStop?.ticketId === ticketId)
+    expect(card).toBeDefined()
+    return { cardId: card!.id, ticketId }
+  }
+
+  it('refuses a scoped decider on both the initial choice and a saved stop retry', async () => {
+    const { cardId, ticketId } = await orphanCard()
+    const refusal = { status: 403, body: { ok: false, code: 'owner-delegate-scope' } }
+    expect(await decide(cardId, scoped, 'o1')).toMatchObject(refusal)
+    expect(await node.ticketOf(ticketId)).not.toHaveProperty('ended')
+
+    const stop = vi.spyOn(host, 'stopTicket').mockImplementationOnce(() => { throw new Error('fixture stop storage failure') })
+    expect(await decide(cardId, mockGuiLogin(), '结掉')).toMatchObject({ status: 200, body: { ok: false, code: 'storage', retryable: true } })
+    expect(await decide(cardId, scoped, '1')).toMatchObject(refusal)
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(await node.ticketOf(ticketId)).not.toHaveProperty('ended')
+    expect(await decide(cardId, mockGuiLogin(), 'o1')).toMatchObject({ status: 200, body: { ok: true, stopped: true } })
+    expect(stop).toHaveBeenCalledTimes(2)
+  }, 15_000)
+
+  it('lets the browser owner stop the ticket and preserves the reason as sent', async () => {
+    const { cardId, ticketId } = await orphanCard()
+    expect(await decide(cardId, mockGuiLogin(), '结掉')).toMatchObject({ status: 200, body: { ok: true, stopped: true, ticket_id: ticketId } })
+    expect(await node.ticketOf(ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'stopped', reason } })
+  }, 15_000)
+})
 
 describe('#1330 stop and retry without teamId', () => {
   let node: Awaited<ReturnType<typeof mountMultiTeam>>

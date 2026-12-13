@@ -2023,6 +2023,14 @@ export class SuperagentHost {
     }
   }
 
+  /** #1330: the ticket a decision on this card would stop through the control action, for the face's stop authority check. */
+  orphanStopTargetOf(id: string, how: unknown, option: unknown): string | undefined {
+    const card = this.decisions.get(id)
+    if (card === undefined || card.source !== 'health' || card.orphanStop === undefined || how !== 'choose') return undefined
+    if (card.decided !== undefined && card.decided.orphanStopReason === undefined) return undefined
+    return resolveOption(card.options, option) === '结掉' ? card.orphanStop.ticketId : undefined
+  }
+
   private applyOrphanStop(card: StoredCard): Record<string, unknown> {
     const target = card.orphanStop!
     const reason = card.decided?.orphanStopReason

@@ -792,6 +792,20 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               return
             }
           }
+          // #1330: a health card's stop is the ticket-stop control action itself, so first choice and retry both take
+          // that action's authority: a scoped delegate admitted for decision.decide alone may not end the ticket.
+          const stopTarget = team.orphanStopTargetOf(id, fields.how, fields.option)
+          if (stopTarget !== undefined) {
+            let connection: unknown
+            try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+            const proof = browserOwnerProof(connection, req, { deferAudit: true })
+            if (!proof.ok) { send(proof.status, proof); return }
+            if (proof.scope !== undefined) { keepControlRefusal(req, 403, scopeRefusal.code); send(scopeRefusal.status, scopeRefusal); return }
+            if (proof.delegate !== undefined && !proof.commit({ action: 'ticket.stop', ticket_id: stopTarget, card_id: id })) {
+              send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+              return
+            }
+          }
           if (fields.how === 'withdraw') {
             send(200, team.decide(id, 'withdraw', undefined, fields.reason ?? fields.note, undefined, false, questionVersion, sender.proxy))
             return
