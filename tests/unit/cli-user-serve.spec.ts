@@ -273,6 +273,20 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(stop.status).toBe(200)
       expect(stop.json.echoedBody).toEqual({ id: 'session-1', request_id: 'req-1' })
 
+      const releaseList = '/nodes/coach/session-releases'
+      const beforeList = upstream.hits.length
+      expect((await call('GET', releaseList)).status).toBe(401)
+      expect((await call('POST', releaseList, auth, '{}')).status).toBe(405)
+      expect(upstream.hits).toHaveLength(beforeList)
+      const unfiltered = await call('GET', releaseList, auth)
+      expect(unfiltered.status).toBe(200)
+      expect(unfiltered.json.echoedUrl).toBe('/__dsh_a2a/user/session/releases')
+      const filtered = await call('GET', `${releaseList}?id=session-1&action=withdraw&id=session-2`, auth)
+      expect(filtered.status).toBe(200)
+      expect(filtered.json.echoedUrl).toBe('/__dsh_a2a/user/session/releases?id=session-1')
+      expect(upstream.hits.at(-1)?.headers['x-dsh-owner-delegate']).toBe(delegateToken)
+      expect(upstream.hits.at(-1)?.headers['x-dsh-owner-caller']).toBe(`user-serve:${daemon.instance}`)
+
       // Decisions GET + POST /decisions/<id>
       expect((await call('GET', '/nodes/coach/decisions', auth)).json.echoedUrl).toBe('/__dsh_a2a/superagent/decisions')
       const decide = await call('POST', '/nodes/coach/decisions/card-9', { ...auth, 'Content-Type': 'application/json' },

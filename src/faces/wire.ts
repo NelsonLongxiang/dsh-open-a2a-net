@@ -830,7 +830,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             }catch{const payload=JSON.stringify({error:'one-request recovery consent unavailable or mismatched; no delivery',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-consent')});res.writeHead(403,{'Content-Type':'application/json'});res.end(payload);return}
           }else if(d.requestRecovery){
             try{if(d.requestRecovery.fences(caller,team,message,taskId))throw Error('original request is fenced')}
-            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request has a recovery fence or corrupt recovery journal; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-fence')}));return}
+            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request has a recovery fence or corrupt recovery journal; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,acceptance:'unknown',next:wireFaceRefusalNext('recovery-fence')}));return}
           }
           const priorFingerprint=peerPayloadFingerprint({caller,message,noWait,team})
           const priorTransport=idempotencyStore.query(taskId,priorFingerprint)
@@ -926,7 +926,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           // or the existing grant fences this old request before any correspondence/effect.
           if(!narrow&&d.requestRecovery){
             try{if(d.requestRecovery.fences(caller,team,message,taskId))throw Error('original request is fenced')}
-            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request acquired a recovery fence during verification; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,next:wireFaceRefusalNext('recovery-fence')}));return}
+            catch{res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'original request acquired a recovery fence during verification; reconcile without replay',task_id:taskId,task_status:'TASK_STATE_FAILED',delivered:false,code:-32000,acceptance:'unknown',next:wireFaceRefusalNext('recovery-fence')}));return}
           }
           const idemFingerprint = peerPayloadFingerprint({ caller, message, noWait, team })
           const priorDelivery=taskLedger.deliveryFor(taskId)
@@ -1433,7 +1433,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             logger.warn('a2a: direct request callback failed: %s', String(error))
             if (!res.headersSent) {
               res.writeHead(500, { 'Content-Type': 'application/json' })
-              res.end(JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED' }))
+              res.end(JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED', acceptance: 'unknown' }))
             } else if (!res.writableEnded) res.end()
           })
         })

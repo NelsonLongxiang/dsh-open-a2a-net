@@ -223,7 +223,7 @@ describe('prompt', () => {
   it('delivers a steer and a queue to the right agent method with the marker, and writes one accepted line with sizes and a digest but not the text', async () => {
     const steer = await prompt({ text: '请先看 #12 的评审' })
     expect(steer).toMatchObject({ status: 200, json: { ok: true, delivered: 'steered', role: 'member' } })
-    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[属主代输入 · 带教 · steer]\n请先看 #12 的评审')
+    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[来源：属主授权的运维 CLI · 带教 · steer]\n请先看 #12 的评审')
     const queued = await prompt({ mode: 'queue', text: '稍后' })
     expect(queued.json.delivered).toBe('queued'); expect(agent.followup).toHaveBeenCalledTimes(1); expect(agent.steer).toHaveBeenCalledTimes(1)
     const lines = audit()
@@ -236,6 +236,7 @@ describe('prompt', () => {
     expect((await prompt({}, { cookie: 'login=ok' })).status).toBe(200)
     expect(audit()[0]).toMatchObject({ id: null, name: 'browser-owner', action: 'prompt-steer' })
     expect(agent.steer.mock.calls[0]![0].source).toMatchObject({ delegateName: 'browser-owner' }); expect(agent.steer.mock.calls[0]![0].source).not.toHaveProperty('delegateId')
+    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[来源：属主浏览器登录 · browser-owner · steer]\n看一下 #12')
   })
   it.each([
     ['unknown', { id: UNKNOWN }, 404], ['archived', { id: ARCHIVED }, 409], ['live not joined', { id: UNJOINED }, 409], ['cold', { id: COLD }, 409],

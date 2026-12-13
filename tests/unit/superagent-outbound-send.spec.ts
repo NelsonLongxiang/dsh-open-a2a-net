@@ -160,6 +160,55 @@ describe('persisted single-use approved attempts', () => {
       expect(cliRefusal(JSON.stringify({ error: 'no', task_id: task, delivery: 'not-sent', ...contradiction }))).not.toHaveProperty('delivery')
     }
   })
+  it('#1338: definitive wire refusals mark refused without not-sent; uncertain/contradictory/mismatched outputs stay unknown', async () => {
+    // Local peer refusal (no task_id echoed, e.g. [superagent-member-inbound])
+    const localRefusal = { error: '[superagent-member-inbound] a team member takes work only as assignments from the team\'s executor', code: -32000, team: 'beta/aaaaaaaa', task_status: 'TASK_STATE_FAILED', next: 'send to team canvas' }
+    expect(cliRefusal(JSON.stringify(localRefusal))).toMatchObject({ refused: true, error: localRefusal.error })
+    expect(cliRefusal(JSON.stringify(localRefusal))).not.toHaveProperty('delivery')
+    const xLocal = held(async args => { throw exited(args, localRefusal) })
+    const localErr = await xLocal.a2a.askApproved('beta/aaaaaaaa', 'original', task, sender).catch(e => e)
+    expect(localErr).toMatchObject({ task, refused: true })
+    expect(localErr.delivery).toBeUndefined()
+
+    // Forwarded remote peer refusal (task_id echoed, code -32004, TASK_STATE_FAILED)
+    const remoteRefusal = { error: 'No live DSH session node — forwarding to "beta/aaaaaaaa" failed: http://peer: [superagent-member-inbound] ...', code: -32004, task_id: task, team: 'beta/aaaaaaaa', task_status: 'TASK_STATE_FAILED' }
+    expect(cliRefusal(JSON.stringify(remoteRefusal))).toMatchObject({ refused: true, task })
+    const xRemote = held(async args => { throw exited(args, remoteRefusal) })
+    const remoteErr = await xRemote.a2a.askApproved('beta/aaaaaaaa', 'original', task, sender).catch(e => e)
+    expect(remoteErr).toMatchObject({ task, refused: true })
+    expect(remoteErr.delivery).toBeUndefined()
+
+    // Payload too large (-32001) without task_status is also a definitive refusal
+    expect(cliRefusal(JSON.stringify({ error: 'payload too large', code: -32001 }))).toMatchObject({ refused: true })
+
+    // Home pre-dispatch not-sent stays delivery:not-sent (recoverable), NOT refused
+    expect(cliRefusal(JSON.stringify({ ...DEPOSIT, task_id: task, delivery: 'not-sent', task_status: 'TASK_STATE_FAILED' }))).toMatchObject({ delivery: 'not-sent' })
+    expect(cliRefusal(JSON.stringify({ ...DEPOSIT, task_id: task, delivery: 'not-sent', task_status: 'TASK_STATE_FAILED' }))).not.toHaveProperty('refused')
+
+    // Uncertain / contradictory / non-JSON / missing-error outputs MUST NOT set refused
+    for (const uncertain of [
+      JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED', acceptance: 'unknown' }),
+      JSON.stringify({ error: 'maybe inserted', code: -32000, task_status: 'TASK_STATE_FAILED', acceptance: 'inserted' }),
+      JSON.stringify({ error: 'conflict', code: -32000, task_status: 'TASK_STATE_FAILED', delivered: true }),
+      JSON.stringify({ error: 'conflict', code: -32000, task_status: 'TASK_STATE_FAILED', routed: true }),
+      JSON.stringify({ error: 'timeout', code: -32005, task_status: 'TASK_STATE_FAILED' }),
+      JSON.stringify({ error: 'replay', code: -32003, task_status: 'TASK_STATE_FAILED', replay: true }),
+      JSON.stringify({ error: 'replay', code: -32000, task_status: 'TASK_STATE_FAILED', received: true }),
+      JSON.stringify({ error: 'ledger commit failed', code: -32011, task_status: 'TASK_STATE_FAILED' }),
+      JSON.stringify({ task_status: 'TASK_STATE_FAILED' }),
+      'not json',
+      '',
+    ]) {
+      expect(cliRefusal(uncertain)).not.toHaveProperty('refused')
+    }
+
+    // Mismatched task_id on a wire refusal MUST NOT mark this attempt refused
+    const xMismatch = held(async args => { throw exited(args, { ...remoteRefusal, task_id: 'other-task' }) })
+    const mismatchErr = await xMismatch.a2a.askApproved('beta/aaaaaaaa', 'original', task, sender).catch(e => e)
+    expect(mismatchErr).toMatchObject({ task })
+    expect(mismatchErr.refused).toBeUndefined()
+    expect(mismatchErr.delivery).toBeUndefined()
+  })
 })
 describe('the outbound record of a refused send', () => {
   it('keeps the reason and the task id; the ticket note names both', async () => {

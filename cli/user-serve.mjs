@@ -205,6 +205,12 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'upstream', nodeName, method: 'POST', path: '/__dsh_a2a/user/session/stop', body: { ...(body ?? {}), id: rest[1] } }
   }
 
+  // /nodes/<name>/session-releases
+  if (rest.length === 1 && rest[0] === 'session-releases') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /session-releases is not allowed` }
+    return { kind: 'upstream', nodeName, method: 'GET', path: `/__dsh_a2a/user/session/releases${copyParams(searchParams, ['id'])}` }
+  }
+
   // /nodes/<name>/decisions
   if (rest.length === 1 && rest[0] === 'decisions') {
     if (method === 'GET') return { kind: 'upstream', nodeName, method: 'GET', path: '/__dsh_a2a/superagent/decisions' }

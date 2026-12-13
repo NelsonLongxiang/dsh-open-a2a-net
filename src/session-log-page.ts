@@ -23,6 +23,7 @@ import {
 export const SESSION_ID_SHAPE = /^session-[0-9a-f][0-9a-f-]{7,63}$/i
 
 const CACHE_MAX = 4
+// Charge each cached transcript by its source’s decoded size. A single file can use the whole budget.
 const CACHE_DECODED_MAX = 16 * 1024 * 1024
 
 /**
@@ -50,7 +51,7 @@ export function findSessionLogPath(roots: readonly string[], id: string): string
 
 /** Parsed transcripts of the files read lately, so paging back through one session does not decode it again each page. */
 export class TranscriptCache {
-  private readonly rows = new Map<string, { entries: readonly TranscriptEntry[]; textBytes: number }>()
+  private readonly rows = new Map<string, { entries: readonly TranscriptEntry[]; textBytes: number; decodedBytes: number }>()
 
   /** UTF-8 size of text retained in the parsed cache, excluding object overhead. */
   parsedBytesEstimate(): number {
@@ -72,10 +73,21 @@ export class TranscriptCache {
     if (hit !== undefined) { this.rows.delete(key); this.rows.set(key, hit); return hit.entries }
     const parsed = parse()
     if (parsed.decodedBytes <= CACHE_DECODED_MAX) {
-      for (const stale of [...this.rows.keys()].filter(k => k.startsWith(path + '|'))) this.rows.delete(stale)
-      const textBytes = parsed.entries.reduce((total, entry) => total + Buffer.byteLength(entry.text), 0)
-      this.rows.set(key, { entries: parsed.entries, textBytes })
-      while (this.rows.size > CACHE_MAX) this.rows.delete(this.rows.keys().next().value as string)
+      let decodedBytes = parsed.decodedBytes
+      for (const [cachedKey, row] of this.rows) {
+        if (cachedKey.startsWith(path + '|')) this.rows.delete(cachedKey)
+        else decodedBytes += row.decodedBytes
+      }
+      this.rows.set(key, {
+        entries: parsed.entries,
+        textBytes: parsed.entries.reduce((total, entry) => total + Buffer.byteLength(entry.text), 0),
+        decodedBytes: parsed.decodedBytes,
+      })
+      for (const [oldestKey, row] of this.rows) {
+        if (this.rows.size <= CACHE_MAX && decodedBytes <= CACHE_DECODED_MAX) break
+        this.rows.delete(oldestKey)
+        decodedBytes -= row.decodedBytes
+      }
     }
     return parsed.entries
   }
@@ -272,7 +284,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       const entries = on.cache.entries(path, stat.size, stat.mtimeMs, () => {
         raw = readFileSync(path)
         const text = decodeFull(raw)
-        return { entries: parseTranscriptEntries(text), decodedBytes: text.length }
+        return { entries: parseTranscriptEntries(text), decodedBytes: Buffer.byteLength(text, 'utf8') }
       })
       return { ok: true, id, ...pageTranscript(entries, page) }
     } catch (error) {

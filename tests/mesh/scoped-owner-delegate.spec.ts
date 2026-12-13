@@ -98,7 +98,7 @@ describe('scoped owner delegate', () => {
       expect(ok.status).toBe(200)
       expect(f.n.steered).toEqual([expect.objectContaining({
         source: expect.objectContaining({ kind: 'a2a-owner-proxy', onBehalfOf }),
-        content: [{ type: 'text', text: '[属主代输入 · Market · Morgan · steer]\nfixture prompt' }],
+        content: [{ type: 'text', text: '[来源：属主授权的运维 CLI · Market · Morgan · steer]\nfixture prompt' }],
       })])
       expect(JSON.parse(f.audit())).toMatchObject({ onBehalfOf, action: 'prompt-steer' })
       expect(f.audit()).not.toContain(body.text)
