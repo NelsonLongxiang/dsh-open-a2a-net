@@ -6,6 +6,13 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+vi.mock('../../src/superagent/upstream/dsh-superagent/src/core/ids.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/upstream/dsh-superagent/src/core/ids.ts')>()
+  return { ...actual, key: (...values: string[]) => {
+    const id = actual.key(...values)
+    return values[0] === 'ticket' ? '1330abcd' + id.slice(8) : id
+  } }
+})
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
   return {
@@ -218,9 +225,10 @@ describe('#1330 stop and retry without teamId', () => {
   it('two tickets sharing a prefix: ambiguous-ticket and neither is stopped', async () => {
     const first = await node.openTicket(node.R1, M1_ID)
     const second = await node.openTicket(node.R1, M1_ID)
-    const common = [...first].findIndex((_, i) => first.slice(0, i + 1) === second.slice(0, i + 1) && i >= 7)
-    const prefix = first.slice(0, Math.max(8, common + 1))
-    if (first.slice(0, prefix.length) !== second.slice(0, prefix.length)) return
+    const prefix = '1330abcd'
+    expect(first).not.toBe(second)
+    expect(first.startsWith(prefix)).toBe(true)
+    expect(second.startsWith(prefix)).toBe(true)
     expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: prefix, reason: 'x' }))
       .toMatchObject({ ok: false, code: 'ambiguous-ticket' })
     for (const id of [first, second]) expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
