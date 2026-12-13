@@ -60,7 +60,7 @@ export function listRegisteredNodes(book) {
     if (typeof row.name !== 'string' || row.name.trim() === '') continue
     out.push({ name: row.name, expiresAt: row.expiresAt ?? null })
   }
-  out.sort((a, b) => a.name.localeCompare(b.name))
+  out.sort((a, b) => a.name.localeCompare(b.name, 'en-US'))
   return out
 }
 

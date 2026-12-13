@@ -56,7 +56,7 @@ export function locateTeam(team: string, linked: readonly string[], cards: Reado
     const how = seenAs(card, plainTeam)
     if (how !== undefined) hosts.push({ url: bare(url), session: clean(card.session), seenAs: how, linked: linkedSet.has(url) })
   }
-  hosts.sort((a, b) => Number(b.linked) - Number(a.linked) || a.url.localeCompare(b.url))
+  hosts.sort((a, b) => Number(b.linked) - Number(a.linked) || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0))
   const shown = hosts.slice(0, LOCATE_HOSTS_MAX)
   const name = clean(team)
   const live = shown.filter(host => host.linked)

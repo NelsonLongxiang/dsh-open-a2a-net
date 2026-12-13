@@ -115,7 +115,7 @@ export function closestTools(target: string, registered: readonly string[], limi
       scored.push({ name: cand, score: 2000 + d })
     }
   }
-  scored.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name))
+  scored.sort((a, b) => a.score - b.score || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   const exactToolHits = scored.filter(s => s.score < 1000)
   const pool = exactToolHits.length > 0 ? exactToolHits : scored
   return pool.slice(0, limit).map(s => s.name)
