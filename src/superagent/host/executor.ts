@@ -707,6 +707,13 @@ export class MemberExecutor implements Executor {
   private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }
   /** Every binding (for the workbench). */
   list(): readonly Binding[] { return [...this.bindings, ...this.parked] }
+
+  /** A holder or a dispatch in flight rules out an orphaned running ticket. */
+  holdsOrLaunches(ticketId: string): boolean {
+    return this.list().some(b => b.ticketId === ticketId && typeof b.member === 'string' && b.member.trim() !== '')
+      || this.waiting.some(w => w.ticketId === ticketId)
+      || [...this.assigning.values()].some(({ binding }) => binding.ticketId === ticketId)
+  }
   /**
    * Every open ticket a member owns now: running, parked waiting on a person, or named for it and not yet launched
    * (#741 review R2: retiring a member checks all three; bindingOf keeps its active-only meaning).

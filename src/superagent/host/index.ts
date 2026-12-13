@@ -524,7 +524,7 @@ export class SuperagentHost {
     this.healthReminders = new HealthReminders(
       (question, key, at) => { const out = this.decisions.propose({ source: 'health', by: 'health', question, reason: key, at, spec: { level: 'P2', options: ['去处理', '先忽略 24 小时'], recommended: '去处理' } }); return out.ok ? out.id : undefined },
       cardId => this.decisions.withdraw(cardId),
-      () => this.decisions.open().filter(card => card.source === 'health').map(card => ({ id: card.id, ...(card.reason !== undefined ? { reason: card.reason } : {}) })),
+      () => this.decisions.open().filter(card => card.source === 'health' && card.orphanStop === undefined).map(card => ({ id: card.id, ...(card.reason !== undefined ? { reason: card.reason } : {}) })),
       () => this.now(),
       // R7a (workbench-market 18 §八): a loaded observer the problem is not about sees it first.
       { pick: problem => this.settings.observers.find(id => id !== problem.session && (d.sessionLoaded?.(id) ?? true)),
@@ -676,7 +676,11 @@ export class SuperagentHost {
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
     this.healthTimer = this.d.interval(() => {
-      try { this.healthReminders.tick(this.health() as readonly HealthProblem[], Date.parse(this.now())) } catch (error) { this.d.logger.warn('superagent: health look skipped: %s', String(error)) }
+      try {
+        const problems = this.health()
+        this.healthReminders.tick(problems.filter(problem => problem.code !== 'ticket-orphaned'), Date.parse(this.now()))
+        this.orphanStopTick(problems)
+      } catch (error) { this.d.logger.warn('superagent: health look skipped: %s', String(error)) }
       this.questionTick()
     }, HEALTH_TICK_MS)
     this.roster.start(this.d.interval)
@@ -1977,6 +1981,65 @@ export class SuperagentHost {
    * still bound to a seat keeps upstream's `notRetryable` refusal.
    */
   private explicitStoppedReasonFor: string | undefined
+
+  private orphanStopTarget(ticket: Ticket): StoredCard['orphanStop'] {
+    const assignment = ticket.assignments.at(-1)
+    if (ticket.ended !== undefined || assignment?.state !== 'running' || this.executor.isUnbound(assignment.id)
+      || this.executor.holdsOrLaunches(ticket.id) || this.root.open().some(row => row.ticketId === ticket.id)) return undefined
+    return { ticketId: ticket.id, assignmentId: assignment.id, reason: '健康自检：running 工单没有持票席' }
+  }
+
+  private orphanStopReady(): boolean {
+    return this.teamBound() && this.store.loadError === undefined && this.d.bootSettled?.() !== false && !this.executor.hasPendingReconcile()
+  }
+
+  private orphanStopCurrent(target: NonNullable<StoredCard['orphanStop']>): boolean {
+    if (!this.orphanStopReady()) return false
+    const ticket = this.store.tickets.get(target.ticketId)
+    return ticket !== undefined && this.orphanStopTarget(ticket)?.assignmentId === target.assignmentId
+  }
+
+  private orphanStopTick(problems: readonly HealthProblem[]): void {
+    if (!this.orphanStopReady()) return
+    const seen = new Map(this.decisions.orphanStopCards().map(card => [card.orphanStop!.ticketId, card]))
+    for (const card of seen.values()) {
+      if (!card.decided && !card.withdrawn && !this.orphanStopCurrent(card.orphanStop!)) {
+        this.decisions.ownerWithdraw(card.id, { by: 'host', at: this.now(), reason: '工单已结束或原分派已恢复持票席或发生变化' })
+      }
+    }
+    for (const problem of problems) {
+      if (problem.code !== 'ticket-orphaned' || problem.ticketId === undefined || seen.has(problem.ticketId)) continue
+      const ticket = this.store.tickets.get(problem.ticketId)
+      if (ticket === undefined) continue
+      const target = this.orphanStopTarget(ticket)
+      if (target === undefined) continue
+      const out = this.decisions.propose({
+        source: 'health', by: 'health:orphan-stop', at: this.now(), orphanStop: target,
+        question: `工单 ${target.ticketId}「${clip(ticket.title, 100)}」没有持票席。结掉还是保留？`,
+        reason: target.reason,
+        spec: { level: 'P0', options: ['结掉', '保留'], recommended: '保留' },
+      })
+      if (!out.ok) this.d.logger.warn('superagent: orphan stop card for %s not raised: %s', target.ticketId, out.code)
+    }
+  }
+
+  private applyOrphanStop(card: StoredCard): Record<string, unknown> {
+    const target = card.orphanStop!
+    const reason = card.decided?.orphanStopReason
+    if (reason === undefined) return this.staleDecision(card.id)
+    const ticket = this.store.tickets.get(target.ticketId)
+    if (ticket?.assignments.at(-1)?.id === target.assignmentId && ticket.ended?.outcome === 'stopped' && ticket.ended.reason === reason) {
+      return { ok: true, ticket_id: target.ticketId, stopped: true, replayed: true }
+    }
+    if (!this.orphanStopCurrent(target)) return { ok: false, code: 'stale', error: 'the original assignment is no longer an orphan' }
+    try {
+      this.stopTicket(target.ticketId, reason)
+      this.pass()
+      return { ok: true, ticket_id: target.ticketId, stopped: true }
+    } catch {
+      return { ok: false, code: 'storage', retryable: true, error: 'decision saved; retry the same choice to finish stopping the ticket' }
+    }
+  }
 
   stopTicket(ticketId: string, reason: string): Ticket {
     const previous = this.explicitStoppedReasonFor
@@ -4398,6 +4461,7 @@ export class SuperagentHost {
 
   /** Retire ticket-bound cards from owner views, while keeping their durable decisions for audit and receipts. */
   private decisionTicketOpen(card: StoredCard): boolean {
+    if (card.orphanStop !== undefined && !this.orphanStopCurrent(card.orphanStop)) return false
     const target = card.observerDecision?.target ?? card.observerBinding?.target
     const id = card.ticketId ?? (target?.kind === 'ticket-answer' ? target.ticketId : undefined)
     if (id === undefined) return true
@@ -4832,6 +4896,14 @@ export class SuperagentHost {
         }
       }
     }
+    // The choice is durable before stopping. A caller can retry the same choice after interruption.
+    if (card === undefined && how === 'choose') {
+      const known = this.decisions.get(id)
+      if (known?.source === 'health' && known.orphanStop !== undefined && known.decided?.orphanStopReason !== undefined
+        && resolveOption(known.options, option) === '结掉' && (typeof note !== 'string' || note.trim() === '' || note === known.decided.orphanStopReason)) {
+        return this.applyOrphanStop(known)
+      }
+    }
     // #934: say where a card that is no longer waiting went, instead of a bare refusal.
     if (card === undefined) {
       this.discardPendingFiles(id, files, expectedQuestionVersion)
@@ -4952,6 +5024,15 @@ export class SuperagentHost {
       try { this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored) } catch { cards.release(card.by, card.id); return { ok: false, code: 'storage', error: 'the decision could not be saved; nothing ran' } }
       void cards.run(card.by, card.id, `owner browser P0 card ${card.id} hash ${claimed.entry.hash.slice(0, 12)}`)
       return { ok: true, approved: true, claimed: true }
+    }
+    if (card.source === 'health' && card.orphanStop !== undefined) {
+      if (optionAt < 0 || attached.length > 0) return reject({ ok: false, code: 'choice', error: 'choose 结掉 or 保留; this card takes no files' })
+      if (!this.orphanStopCurrent(card.orphanStop)) return reject({ ok: false, code: 'stale', error: 'the original assignment is no longer an orphan' })
+      const reason = chosen === '结掉' ? (typeof note === 'string' && words !== '' ? note : card.orphanStop.reason) : undefined
+      try {
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...(reason === undefined ? {} : { orphanStopReason: reason }) }, stored)
+      } catch { return { ok: false, code: 'storage', retryable: true, error: 'the decision could not be saved' } }
+      return reason === undefined ? { ok: true, stopped: false } : this.applyOrphanStop(this.decisions.get(card.id)!)
     }
     // A health reminder's decision is a dismissal: it opens no ticket and answers no question (reliability R7).
     if (card.source === 'health') {
@@ -5202,16 +5283,17 @@ export class SuperagentHost {
    */
   private staleDecision(id: string): Record<string, unknown> {
     const known = this.decisions.get(id)
-    const ticketId = known?.ticketId ?? known?.outbound?.ticketId
+    const ticketId = known?.ticketId ?? known?.outbound?.ticketId ?? known?.orphanStop?.ticketId
     let now: Record<string, unknown> | undefined
     let where = 'this host has no record of it'
     if (known?.supersededBy !== undefined) {
       now = { state: 'superseded', supersededBy: { cardId: known.supersededBy.cardId, at: known.supersededBy.at, by: known.supersededBy.by, ...(known.supersededBy.reason !== undefined ? { reason: known.supersededBy.reason } : {}) } }
       where = `it was superseded at ${known.supersededBy.at} by ${known.supersededBy.cardId}`
     } else if (known?.withdrawn !== undefined) {
-      const who = known.withdrawn.by === 'delegate' ? known.withdrawn.delegate : undefined
-      now = { state: 'withdrawn', withdrawn: { at: known.withdrawn.at, ...withdrawerOf(who), reason: known.withdrawn.reason } }
-      where = `it was withdrawn at ${known.withdrawn.at} by ${who === undefined ? 'owner' : `the owner's delegate ${who}`}: ${known.withdrawn.reason}`
+      const withdrawn = known.withdrawn
+      const who = withdrawn.by === 'delegate' ? `the owner's delegate ${withdrawn.delegate}` : withdrawn.by
+      now = { state: 'withdrawn', withdrawn }
+      where = `it was withdrawn at ${withdrawn.at} by ${who}: ${withdrawn.reason}`
     } else if (known?.decided !== undefined) {
       // #938 review B1: a credential card the host closed on its timeout carries autoAck and no decided.by. The autoAck record
       // stays when the owner decides again, so the host is named only while the decision is still that auto-ack itself (same
@@ -6970,8 +7052,8 @@ export class SuperagentHost {
    */
   // #722: default to the host's clock, the one routerFailure.at and the engine's updatedAt are stamped with (as #721 did for the
   // decision book); the real clock here misreported a ticket quiet for days whenever the host's clock was injected.
-  health(now = Date.parse(this.now()), readOnly = false): Array<{ code: string; session?: string; name?: string; ticketId?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> {
-    const out: Array<{ code: string; session?: string; ticketId?: string; task?: string; title?: string; minutes?: number; detail?: string; reason?: string; repo?: string; count?: number }> = []
+  health(now = Date.parse(this.now()), readOnly = false): HealthProblem[] {
+    const out: HealthProblem[] = []
     const loaded = this.d.sessionLoaded
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
@@ -6983,9 +7065,16 @@ export class SuperagentHost {
     const registered = this.d.registeredTools?.()
     out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
+    const orphaned = new Set<string>()
+    if (this.orphanStopReady()) for (const ticket of this.store.tickets.open()) {
+      const target = this.orphanStopTarget(ticket)
+      if (target === undefined) continue
+      orphaned.add(ticket.id)
+      out.push({ code: 'ticket-orphaned', ticketId: ticket.id, title: ticket.title, detail: target.reason })
+    }
     for (const binding of this.executor.list()) {
       const ticket = this.store.tickets.get(binding.ticketId)
-      if (ticket === undefined || ticket.ended !== undefined || ticketStage(ticket).stage !== 'working') continue
+      if (ticket === undefined || ticket.ended !== undefined || orphaned.has(ticket.id) || ticketStage(ticket).stage !== 'working') continue
       const minutes = Math.floor((now - Date.parse(ticket.updatedAt)) / 60_000)
       if (minutes >= QUIET_MINUTES) out.push({ code: 'ticket-quiet', ticketId: ticket.id, title: ticket.title, minutes })
     }
