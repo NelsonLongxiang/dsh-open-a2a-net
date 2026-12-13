@@ -337,6 +337,16 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
     expect(new Set(codes.map(ownerSettingsRefusalNext)).size).toBe(codes.length)
     for (const code of codes) expect(ownerSettingsRefusalNext(code)).not.toMatch(/https?:\/\/|\/Users\//)
     expect(ownerSettingsRefusalNext('owner-auth-unavailable')).toContain('auth service')
+    expect(ownerSettingsRefusalNext('no-recognized-keys')).not.toContain('teamJoinAllowlist')
+    for (const key of ['teamScope', 'announce', 'seatNames', 'network']) expect(ownerSettingsRefusalNext('no-recognized-keys')).toContain(key)
+  })
+
+  it('#282: no-recognized-keys HTTP refusal omits retired teamJoinAllowlist and names seatNames', async () => {
+    const refused = await post({ teamJoinAllowlist: ['dsh/ops'] }, {})
+    expect(refused).toMatchObject(stepped(200, 'no-recognized-keys'))
+    expect(refused.json.error).not.toContain('teamJoinAllowlist')
+    expect(refused.json.next).not.toContain('teamJoinAllowlist')
+    for (const key of ['teamScope', 'announce', 'seatNames', 'network.peers']) expect(refused.json.error).toContain(key)
   })
 
   it('keeps legacy non-network owner-settings writes working without owner delegate', async () => {
