@@ -714,6 +714,34 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
                 refuseControl(res, 400, 'admit-scope', `requester ${checked.admission.requester} is not an active signed CLI deposit on paired host ${checked.admission.observedHome}`)
                 return
               }
+              // Re-check all mutable state synchronously after the async card fetch so a concurrent reject,
+              // concurrent accept, expiry, or canvas/pairing change cannot commit a stale proposal (TOCTOU).
+              const stillWaiting = pendingPairs.list().find(entry => entry.pairId === pairId)
+              if (stillWaiting === undefined || stillWaiting !== waiting) {
+                refuseControl(res, 404, 'unknown', `no pending pairing proposal ${pairId}`)
+                return
+              }
+              if (d.autoAdmitEnabled?.() !== true) {
+                refuseControl(res, 403, 'auto-admit-disabled', 'pairReceiverAutoAdmit is off on this host; receiver auto-admission on accept is disabled')
+                return
+              }
+              if (!d.canvasAdmit.hasCanvas(checked.admission.canvas)) {
+                refuseControl(res, 404, 'admit-canvas', `canvas ${checked.admission.canvas} does not exist on this host`)
+                return
+              }
+              if (d.canvasAdmit.isSuperagentCanvas?.(checked.admission.canvas) !== true) {
+                refuseControl(res, 409, 'admit-target', `canvas ${checked.admission.canvas} is not a superagent team's canvas`)
+                return
+              }
+              if (d.canvasAdmit.isLocalCliDeposited?.(checked.admission.requester) === true) {
+                refuseControl(res, 400, 'admit-scope', `requester ${checked.admission.requester} is deposited on this host; external requesters must belong to the paired remote host`)
+                return
+              }
+              const stillEligible = checkPairedEligible(pairedPeers.list(), { id: half.pairId, baseUrl: waiting.proposal.fromUrl, publicKey: half.other.publicKey }, replaceRevoked)
+              if (!stillEligible.ok) {
+                refuseControl(res, stillEligible.status, stillEligible.code, stillEligible.error)
+                return
+              }
             }
             validatedAdmission = checked.admission
           }

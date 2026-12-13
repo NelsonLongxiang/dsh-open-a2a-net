@@ -16,7 +16,7 @@ import { Config } from '../../src/config.ts'
 import { pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
 import { validatePairAutoAdmission } from '../../src/pair-admission.ts'
 import { PAIR_TTL_MAX_MS, PAIR_VERSION, signPairBlueprint, type PairBlueprint, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
-import { hostKeyFingerprint, type PairInvite } from '../../src/pair-intake.ts'
+import { hostKeyFingerprint, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import type { NetworkSettings } from '../../src/superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
@@ -61,6 +61,7 @@ function makeHost(opts: {
   now: () => number
   cards: Map<string, A2aPeerCard>
   cliCards?: Map<string, A2aPeerCard>
+  fetchCliCard?: (homeOrigin: string, handle: string) => Promise<A2aPeerCard | undefined>
   autoAdmit?: boolean
 }): FakeHost {
   const dir = mkdtempSync(join(tmpdir(), `pair-admit-${opts.team}-`))
@@ -141,7 +142,7 @@ function makeHost(opts: {
       admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
       isSuperagentCanvas: name => superagentCanvases.has(name),
       isLocalCliDeposited: handle => localClis.has(handle),
-      fetchCliCard: async (homeOrigin, handle) => opts.cliCards?.get(`${homeOrigin}|${handle}`),
+      fetchCliCard: opts.fetchCliCard ?? (async (homeOrigin, handle) => opts.cliCards?.get(`${homeOrigin}|${handle}`)),
       hasRequester: (name, handle) => canvasStore.requestersOf(name).includes(handle),
       admitRequester: (name, handle, homeOrigin, pairId) => canvasStore.addRequester(name, handle, homeOrigin, { pairId }),
       revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
@@ -636,5 +637,101 @@ describe('#838 S2b — Face wiring, default-off enforcement, named-party scoping
     const badReqStore = new CanvasStore(badReqPath, { ownPublicKey: hostB.publicKey })
     expect(badReqStore.requestersOf('sa-team')).toEqual([])
     expect(badReqStore.state().error).toBe('invalid canvas v2 snapshot')
+  })
+
+  it('#838 S2c TOCTOU: concurrent reject, expiry, or racing accept during remote CLI verification aborts with zero writes', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const cliHandle = 'cli-race/0123456789abcdef'
+    const cliKey = makeKeypair()
+    const cliCard = signCard({ name: 'cli-race', session: 'cli-race', team: cliHandle, capabilities: {}, expiresAt: clock + 3_600_000 }, cliKey.privateKey)
+
+    let releaseFetch!: () => void
+    let fetchStarted!: () => void
+    let fetchGate = new Promise<void>(resolve => { releaseFetch = resolve })
+    let waitForFetchStart = new Promise<void>(resolve => { fetchStarted = resolve })
+    const resetGate = () => {
+      fetchGate = new Promise<void>(resolve => { releaseFetch = resolve })
+      waitForFetchStart = new Promise<void>(resolve => { fetchStarted = resolve })
+    }
+
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({
+      team: 'beta',
+      baseUrl: 'http://beta.test:2',
+      now: () => clock,
+      cards,
+      autoAdmit: true,
+      fetchCliCard: async () => {
+        fetchStarted()
+        await fetchGate
+        return cliCard
+      },
+    })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    hostB.canvasStore.create('sa-team')
+    hostB.superagentCanvases.add('sa-team')
+
+    const queue = async (pid: string) => {
+      clock += 120_000
+      const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      expect((await hostB.call('/a2a/pair/propose', 'POST', {
+        invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+        fromUrl: hostA.baseUrl,
+        blueprint: signProposal(hostA, hostB, clock, pid),
+      })).status).toBe(200)
+    }
+
+    // 1. Concurrent REJECT wins while accept is awaiting remote CLI verification -> accept aborts 404 unknown with ZERO writes!
+    const pidReject = 'pair_0000000000000061'
+    await queue(pidReject)
+    const acceptWhileReject = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidReject, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    await waitForFetchStart
+    const rejected = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'reject', pairId: pidReject }, { headers: ownerHeaders })
+    expect(rejected).toMatchObject({ status: 200, body: { ok: true, pairId: pidReject, state: 'rejected' } })
+    releaseFetch()
+    const acceptOutcome = await acceptWhileReject
+    expect(acceptOutcome).toMatchObject({ status: 404, body: { ok: false, code: 'unknown' } })
+    expect(hostB.network.peers).toEqual([])
+    expect(existsSync(hostB.pairedPath)).toBe(false)
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+
+    // 2. Proposal expires past PENDING_TTL_MS while accept awaits remote CLI verification -> aborts 404 unknown with ZERO writes!
+    resetGate()
+    const pidExpire = 'pair_0000000000000062'
+    await queue(pidExpire)
+    const acceptWhileExpire = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidExpire, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    await waitForFetchStart
+    clock += PENDING_TTL_MS
+    releaseFetch()
+    expect(await acceptWhileExpire).toMatchObject({ status: 404, body: { ok: false, code: 'unknown' } })
+    expect(hostB.network.peers).toEqual([])
+    expect(existsSync(hostB.pairedPath)).toBe(false)
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+
+    // 3. Two concurrent ACCEPT calls for the same pending proposal -> exactly ONE commits (200) and the second aborts (404 unknown)!
+    resetGate()
+    const pidRace = 'pair_0000000000000063'
+    await queue(pidRace)
+    const firstAccept = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidRace, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    const secondAccept = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidRace, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    await waitForFetchStart
+    releaseFetch()
+    const outcomes = await Promise.all([firstAccept, secondAccept])
+    expect(outcomes.map(o => o.status).sort()).toEqual([200, 404])
+    expect(outcomes.find(o => o.status === 404)?.body).toMatchObject({ ok: false, code: 'unknown' })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([cliHandle])
+    expect(hostB.canvasStore.requesterPairGrantOf('sa-team', cliHandle)).toBe(pidRace)
   })
 })
