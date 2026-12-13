@@ -4432,6 +4432,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         hasCanvas: name => canvasStore.hasTeam(name),
         hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
         admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
+        isSuperagentCanvas: name => superagentTeams?.ofCanvas(name) !== undefined,
+        isLocalCliDeposited: handle => cliDeposits.directoryRows().some(row => row.team === handle),
+        fetchCliCard: async (homeOrigin, handle) => {
+          const out = await client.fetchCardDetail(`${homeOrigin}/a2a/cli/${encodeURIComponent(handle)}`)
+          return out.ok ? out.card : undefined
+        },
+        hasRequester: (name, handle) => canvasStore.requestersOf(name).includes(handle),
+        admitRequester: (name, handle, homeOrigin, pairId) => canvasStore.addRequester(name, handle, homeOrigin, { pairId }),
         revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
         onPairChanged: () => {
           observeAuthorization('pair')

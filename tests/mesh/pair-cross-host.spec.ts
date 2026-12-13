@@ -6,10 +6,11 @@
  * pass live bilateral `net-doctor?peer=...` (`link-check`), persist `paired-peers.json` (0600),
  * and enforce browser-owner proof, invite single-use, fingerprint pinning, tombstones, and fail-closed corruption handling.
  */
-import { createPrivateKey } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import type { PairInvite } from '../../src/pair-intake.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
@@ -476,4 +477,127 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       await b.dispose()
     }
   })
+
+  it('#838 S2c: real two-host superagent CLI requester auto-admission is default-off, verifies paired host CLI deposit, pins observedHome, and revokes immediately on revoke/unpair while preserving independent authorization', async () => {
+    const portA = await reservePort()
+    const portB = await reservePort()
+    const portC = await reservePort()
+    const sessionA = 'session-a000000111112222'
+    const sessionB = 'session-b000000111112222'
+    const a = await bootNode({ name: 'HostA7', session: 'pair-a7', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB7', session: 'pair-b7', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, superagent: true, pairReceiverAutoAdmit: true } as never)
+    const c = await bootNode({ name: 'HostC7', session: 'pair-c7', team: 'gamma', agentId: 'session-c000000111112222', port: portC, sessionNodes: true, peers: [], teamScope: true })
+    a.ctx.plugin(MockGuiConnection)
+    b.ctx.plugin(MockGuiConnection)
+    c.ctx.plugin(MockGuiConnection)
+    try {
+      expect((await fetch(`${b.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionB }) })).status).toBe(200)
+      const postCanvas = async (body: Record<string, unknown>) =>
+        await (await fetch(`${b.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify(body) })).json() as Record<string, unknown>
+      expect((await postCanvas({ action: 'create', name: 'plain' })).ok).toBe(true)
+      expect((await postCanvas({ action: 'create', name: 'sa-team' })).ok).toBe(true)
+      expect((await postCanvas({ action: 'add-member', name: 'sa-team', id: sessionB })).ok).toBe(true)
+      expect((await fetch(`${b.baseUrl}/__dsh_a2a/superagent`, {
+        method: 'POST', headers: ownerHeaders(),
+        body: JSON.stringify({ action: 'settings', settings: { canvas: 'sa-team', router: sessionB } }),
+      })).status).toBe(200)
+
+      // Publish a REAL signed CLI identity on Host A and a DIFFERENT CLI identity on third-party Host C.
+      const cliHandleA = 'cli-alpha/0123456789abcdef'
+      const cliHandleC = 'cli-gamma/fedcba9876543210'
+      const cliKeyA = generateKeyPairSync('ed25519').privateKey
+      const cliKeyC = generateKeyPairSync('ed25519').privateKey
+      const cliCardA = signCard({ name: 'cli-alpha', session: 'cli-alpha', team: cliHandleA, capabilities: {}, expiresAt: Date.now() + 3_600_000 }, cliKeyA)
+      const cliCardC = signCard({ name: 'cli-gamma', session: 'cli-gamma', team: cliHandleC, capabilities: {}, expiresAt: Date.now() + 3_600_000 }, cliKeyC)
+      expect((await (await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'publish', card: JSON.stringify(cliCardA) }) })).json()).ok).toBe(true)
+      expect((await (await fetch(`${c.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'publish', card: JSON.stringify(cliCardC) }) })).json()).ok).toBe(true)
+
+      const keyA = createPrivateKey(readFileSync(join(a.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const deliverAsCli = async (canvas: string, taskId: string) => {
+        const target = `${b.baseUrl}/a2a/direct`
+        const body = JSON.stringify({ team: `beta/canvas/${canvas}`, caller_session: cliHandleA, task_id: taskId, message: `cli probe ${taskId}`, wait: false })
+        const res = await fetch(target, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...signOriginClaim({ url: target, method: 'POST', body }, { caller: 'alpha', callerUrl: a.baseUrl, privateKey: keyA, unbound: false, now: Date.now() }),
+          },
+          body,
+        })
+        return await res.json() as Record<string, unknown>
+      }
+
+      // 1. Pair A <-> B; refuse plain non-superagent canvas and refuse third-party Host C's CLI before admitting Host A's CLI.
+      const inv1 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop1 = await postPair(a.baseUrl, { action: 'propose', invite: inv1, targetUrl: b.baseUrl })
+      expect(prop1.status).toBe(200)
+      const pairId1 = prop1.body.pairId as string
+
+      expect(await postPair(b.baseUrl, { action: 'accept', pairId: pairId1, admit: { canvas: 'plain', requester: cliHandleA } }))
+        .toMatchObject({ status: 409, body: { ok: false, code: 'admit-target' } })
+      expect(await postPair(b.baseUrl, { action: 'accept', pairId: pairId1, admit: { canvas: 'sa-team', requester: cliHandleC } }))
+        .toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+
+      const acc1 = await postPair(b.baseUrl, { action: 'accept', pairId: pairId1, admit: { canvas: 'sa-team', requester: cliHandleA } })
+      expect(acc1).toMatchObject({
+        status: 200,
+        body: { ok: true, pairId: pairId1, state: 'accepted', admitted: { canvas: 'sa-team', requester: cliHandleA, observedHome: a.baseUrl, grantedByPair: true } },
+      })
+
+      const bookAfterAccept = JSON.parse(readFileSync(join(b.home, 'a2a', 'canvas.json'), 'utf8')) as {
+        requesters?: Record<string, string[]>
+        cliHome?: Record<string, string>
+        requesterPairGrants?: Record<string, Record<string, string>>
+      }
+      expect(bookAfterAccept.requesters?.['sa-team']).toEqual([cliHandleA])
+      expect(bookAfterAccept.cliHome?.[cliHandleA]).toBe(a.baseUrl)
+      expect(bookAfterAccept.requesterPairGrants?.['sa-team']?.[cliHandleA]).toBe(pairId1)
+
+      // 2. Signed cross-host delivery as Host A's CLI requester is ADMITTED before revoke.
+      const beforeRevoke = await deliverAsCli('sa-team', 'direct-s2c-before-revoke')
+      expect(beforeRevoke.routed, JSON.stringify(beforeRevoke)).toBe(true)
+
+      // 3. REVOKE pairId1 -> pair-granted CLI requester link & cliHome are IMMEDIATELY removed, and inbound delivery is IMMEDIATELY REFUSED!
+      const rev1 = await postPair(b.baseUrl, { action: 'revoke', id: pairId1 })
+      expect(rev1).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'sa-team', requester: cliHandleA }] } })
+
+      const afterRevokeDenied = await deliverAsCli('sa-team', 'direct-s2c-after-revoke-denied')
+      expect(afterRevokeDenied.routed).not.toBe(true)
+      expect(afterRevokeDenied.task_status).toBe('TASK_STATE_FAILED')
+      expect(String(afterRevokeDenied.error ?? '')).toContain('no operator-established canvas link')
+
+      const bookAfterRevoke = JSON.parse(readFileSync(join(b.home, 'a2a', 'canvas.json'), 'utf8')) as {
+        requesters?: Record<string, string[]>
+        cliHome?: Record<string, string>
+        requesterPairGrants?: Record<string, Record<string, string>>
+      }
+      expect(bookAfterRevoke.requesters?.['sa-team']).toBeUndefined()
+      expect(bookAfterRevoke.cliHome?.[cliHandleA]).toBeUndefined()
+      expect(bookAfterRevoke.requesterPairGrants).toBeUndefined()
+
+      // 4. Independent authorization preservation: re-pair onto `sa-team`, independently add the SAME CLI onto another canvas `plain` as member,
+      //    then UNPAIR -> `sa-team` requester link is removed, while independent authorization on `plain` keeps cliHome & admission alive!
+      expect((await postPair(a.baseUrl, { action: 'unpair', id: pairId1 })).status).toBe(200)
+      const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop2 = await postPair(a.baseUrl, {
+        action: 'propose', invite: inv2, targetUrl: b.baseUrl,
+        ops: { own: [{ op: 'network.originClaimByPeer.set', params: { peer: b.baseUrl, url: a.baseUrl } }], peer: [{ op: 'network.originClaimByPeer.set', params: { peer: a.baseUrl, url: b.baseUrl } }] },
+      })
+      expect(prop2.status).toBe(200)
+      const pairId2 = prop2.body.pairId as string
+      expect((await postPair(b.baseUrl, { action: 'accept', pairId: pairId2, replaceRevoked: true, admit: { canvas: 'sa-team', requester: cliHandleA } })).status).toBe(200)
+      expect((await postCanvas({ action: 'add-member', name: 'plain', id: cliHandleA, home: a.baseUrl })).ok).toBe(true)
+
+      const unp2 = await postPair(b.baseUrl, { action: 'unpair', id: pairId2 })
+      expect(unp2).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'sa-team', requester: cliHandleA }] } })
+      const stillAdmitted = await deliverAsCli('sa-team', 'direct-s2c-after-unpair-indep-ok')
+      expect(stillAdmitted.routed, JSON.stringify(stillAdmitted)).toBe(true)
+      const st = await (await fetch(`${b.baseUrl}/__dsh_a2a/state`)).json() as { tasks: Array<{ taskId: string; auth?: { basis?: string[] } }> }
+      expect(st.tasks.find(t => t.taskId === 'direct-s2c-after-unpair-indep-ok')?.auth?.basis).toEqual(['beta/canvas/plain'])
+    } finally {
+      await a.dispose()
+      await b.dispose()
+      await c.dispose()
+    }
+  }, 30_000)
 })

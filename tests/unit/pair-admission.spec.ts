@@ -47,6 +47,8 @@ interface FakeHost {
   readonly pairedPath: string
   readonly canvasPath: string
   readonly canvasStore: CanvasStore
+  readonly superagentCanvases: Set<string>
+  readonly localClis: Set<string>
   network: NetworkSettings
   writeError?: string
   readonly card: A2aPeerCard
@@ -58,6 +60,7 @@ function makeHost(opts: {
   baseUrl: string
   now: () => number
   cards: Map<string, A2aPeerCard>
+  cliCards?: Map<string, A2aPeerCard>
   autoAdmit?: boolean
 }): FakeHost {
   const dir = mkdtempSync(join(tmpdir(), `pair-admit-${opts.team}-`))
@@ -72,6 +75,8 @@ function makeHost(opts: {
     ownPublicKey: publicKey,
     isPairActive: pairId => pairedBook.isActive(pairId),
   })
+  const superagentCanvases = new Set<string>()
+  const localClis = new Set<string>()
   const card = signCard({ name: `Host ${opts.team}`, session: `sess-${opts.team}`, team: opts.team, peers: [] }, privateKey, { now: opts.now() })
   const routes: Record<string, Handler> = {}
   let nonceSeq = 0
@@ -88,6 +93,8 @@ function makeHost(opts: {
     pairedPath,
     canvasPath,
     canvasStore,
+    superagentCanvases,
+    localClis,
     network: { peers: [], announce: false, teamScope: true, originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} },
     card,
     call: async (path, method, body, options = {}) => {
@@ -132,6 +139,11 @@ function makeHost(opts: {
       hasCanvas: name => canvasStore.hasTeam(name),
       hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
       admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
+      isSuperagentCanvas: name => superagentCanvases.has(name),
+      isLocalCliDeposited: handle => localClis.has(handle),
+      fetchCliCard: async (homeOrigin, handle) => opts.cliCards?.get(`${homeOrigin}|${handle}`),
+      hasRequester: (name, handle) => canvasStore.requestersOf(name).includes(handle),
+      admitRequester: (name, handle, homeOrigin, pairId) => canvasStore.addRequester(name, handle, homeOrigin, { pairId }),
       revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
     },
     now: opts.now,
@@ -178,6 +190,7 @@ describe('#838 S2b — Config switch default & pure validatePairAutoAdmission co
     expect(ok).toEqual({
       ok: true,
       admission: {
+        kind: 'member',
         canvas: 'shared',
         member: `alpha/a0000001@${hostA.fp8}`,
         ownerKey: hostA.publicKey,
@@ -185,6 +198,29 @@ describe('#838 S2b — Config switch default & pure validatePairAutoAdmission co
         observedHome: 'http://alpha.test:3080',
       },
     })
+
+    // Positive (S2c): remote CLI requester anchored to a canonical root-origin observedFromUrl
+    const rootParty = { ...party, observedFromUrl: 'http://alpha.test:3080' }
+    const okReq = validatePairAutoAdmission({ canvas: 'team-sa', requester: 'cli-bot/0123456789abcdef' }, rootParty)
+    expect(okReq).toEqual({
+      ok: true,
+      admission: {
+        kind: 'requester',
+        canvas: 'team-sa',
+        requester: 'cli-bot/0123456789abcdef',
+        ownerKey: hostA.publicKey,
+        ownerFingerprint: hostA.fp8,
+        observedHome: 'http://alpha.test:3080',
+      },
+    })
+
+    // Refused (S2c): non-root observedFromUrl, mixed member+requester, non-CLI requester, extra home field
+    expect(validatePairAutoAdmission({ canvas: 'team-sa', requester: 'cli-bot/0123456789abcdef' }, party)).toMatchObject({ ok: false, code: 'admit-scope' })
+    expect(validatePairAutoAdmission({ canvas: 'team-sa', member: `alpha/a0000001@${hostA.fp8}`, requester: 'cli-bot/0123456789abcdef' }, rootParty)).toMatchObject({ ok: false, code: 'admit' })
+    expect(validatePairAutoAdmission({ canvas: 'team-sa' }, rootParty)).toMatchObject({ ok: false, code: 'admit' })
+    expect(validatePairAutoAdmission({ canvas: 'team-sa', requester: `alpha/a0000001@${hostA.fp8}` }, rootParty)).toMatchObject({ ok: false, code: 'admit-scope' })
+    expect(validatePairAutoAdmission({ canvas: 'team-sa', requester: 'cli-bot/0123456789abcdef', home: 'http://evil.test:9' }, rootParty)).toMatchObject({ ok: false, code: 'admit' })
+    expect(validatePairAutoAdmission({ canvas: 'team-sa', requester: 'cli-bot/0123456789abcdef' }, { ...rootParty, ownPublicKey: hostA.publicKey })).toMatchObject({ ok: false, code: 'admit-scope' })
 
     // Refused: extra caller-supplied fields (home, ownerKey, publicKey, handle)
     expect(validatePairAutoAdmission({ canvas: 'shared', member: `alpha/a0000001@${hostA.fp8}`, home: 'http://evil.test:9' }, party)).toMatchObject({ ok: false, code: 'admit' })
@@ -455,5 +491,150 @@ describe('#838 S2b — Face wiring, default-off enforcement, named-party scoping
     const badStore = new CanvasStore(badPath, { ownPublicKey: hostB.publicKey })
     expect(badStore.membersOf('sole')).toEqual([])
     expect(badStore.state().error).toBe('invalid canvas v2 snapshot')
+  })
+
+  it('#838 S2c: opt-in requester auto-admission gates on default-off, superagent canvas, paired host live CLI card, atomic rollback, and immediate revoke/unpair preserving independent authorizations', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const cliCards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards, cliCards })
+    const hostBOff = makeHost({ team: 'beta', baseUrl: 'http://beta-off.test:2', now: () => clock, cards, cliCards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards, cliCards, autoAdmit: true })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostBOff.baseUrl, hostBOff.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    const cliHandle = 'cli-bot/0123456789abcdef'
+    const otherCli = 'third-cli/fedcba9876543210'
+    const cliKey = makeKeypair()
+    const cliCard = signCard({ name: 'cli-bot', session: 'cli-bot', team: cliHandle, capabilities: {}, expiresAt: clock + 3_600_000 }, cliKey.privateKey)
+    cliCards.set(`${hostA.baseUrl}|${cliHandle}`, cliCard)
+
+    hostBOff.canvasStore.create('sa-team')
+    hostBOff.superagentCanvases.add('sa-team')
+    hostB.canvasStore.create('plain')
+    for (const name of ['sa-team', 'sa-manual', 'sa-pre', 'sa-promoted']) {
+      hostB.canvasStore.create(name)
+      hostB.superagentCanvases.add(name)
+    }
+
+    // 1. Default OFF refuses accept with admit.requester (403 auto-admit-disabled) and writes zero state.
+    const invOff = (await hostBOff.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const pidOff = 'pair_0000000000000050'
+    expect((await hostBOff.call('/a2a/pair/propose', 'POST', { invite: { nonce: invOff.nonce, fingerprint: invOff.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostBOff, clock, pidOff) })).status).toBe(200)
+    expect(await hostBOff.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pidOff, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 403, body: { ok: false, code: 'auto-admit-disabled' } })
+    expect(hostBOff.canvasStore.requestersOf('sa-team')).toEqual([])
+
+    const queueProposal = async (pid: string) => {
+      clock += 120_000
+      const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      expect((await hostB.call('/a2a/pair/propose', 'POST', {
+        invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+        fromUrl: hostA.baseUrl,
+        blueprint: signProposal(hostA, hostB, clock, pid),
+      })).status).toBe(200)
+    }
+
+    // 2. Opt-in ON: refuses plain non-superagent canvas (409 admit-target), locally deposited CLI (400 admit-scope),
+    //    and third-party/non-deposited CLI not served by paired host A (400 admit-scope), writing zero state.
+    const pid1 = 'pair_0000000000000051'
+    await queueProposal(pid1)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid1, admit: { canvas: 'plain', requester: cliHandle } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 409, body: { ok: false, code: 'admit-target', next: pairRefusalNext('admit-target') } })
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid1, admit: { canvas: 'sa-team', requester: otherCli } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    hostB.localClis.add(cliHandle)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid1, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    hostB.localClis.delete(cliHandle)
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+
+    // 3. Atomic rollback on writeNetwork failure rolls back requester AND cliHome cleanly.
+    hostB.writeError = 'disk full'
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid1, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 500, body: { ok: false, code: 'write-failed' } })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+    hostB.writeError = undefined
+
+    // 4. Valid accept admits requester onto superagent canvas, pins observedHome, and tracks requesterPairGrant.
+    const acc1 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid1, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders })
+    expect(acc1).toMatchObject({
+      status: 200,
+      body: { ok: true, pairId: pid1, state: 'accepted', admitted: { canvas: 'sa-team', requester: cliHandle, ownerFingerprint: hostA.fp8, observedHome: hostA.baseUrl, grantedByPair: true } },
+    })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([cliHandle])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBe(hostA.baseUrl)
+    expect(hostB.canvasStore.requesterPairGrantOf('sa-team', cliHandle)).toBe(pid1)
+
+    // 5. REVOKE immediately removes pair-granted requester AND cleans cliHome when no other canvas holds it.
+    const rev1 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid1 }, { headers: ownerHeaders })
+    expect(rev1).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'sa-team', requester: cliHandle }] } })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+    expect(hostB.canvasStore.requesterPairGrantOf('sa-team', cliHandle)).toBeUndefined()
+
+    // 6. Independent authorizations for the SAME CLI requester are preserved across revoke/unpair:
+    //    (a) separate canvas `sa-manual`; (b) pre-existing `sa-pre`; (c) promoted `sa-promoted`.
+    expect(hostB.canvasStore.addRequester('sa-manual', cliHandle, hostA.baseUrl)).toBe(true)
+    expect(hostB.canvasStore.addRequester('sa-pre', cliHandle, hostA.baseUrl)).toBe(true)
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid2 = 'pair_0000000000000052'
+    await queueProposal(pid2)
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid2, replaceRevoked: true, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders })).status).toBe(200)
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: pid2 }, { headers: ownerHeaders }))).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'sa-team', requester: cliHandle }] } })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.requestersOf('sa-manual')).toEqual([cliHandle])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBe(hostA.baseUrl)
+
+    // Pre-existing independent requester on `sa-pre` is NOT downgraded (`grantedByPair: false`).
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid3 = 'pair_0000000000000053'
+    await queueProposal(pid3)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid3, admit: { canvas: 'sa-pre', requester: cliHandle } }, { headers: ownerHeaders }))
+      .toMatchObject({ status: 200, body: { ok: true, admitted: { canvas: 'sa-pre', requester: cliHandle, grantedByPair: false } } })
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid3 }, { headers: ownerHeaders })).body.revokedAdmissions).toBeUndefined()
+    expect(hostB.canvasStore.requestersOf('sa-pre')).toEqual([cliHandle])
+
+    // Post-accept independent promotion on `sa-promoted` survives revoke.
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid4 = 'pair_0000000000000054'
+    await queueProposal(pid4)
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid4, replaceRevoked: true, admit: { canvas: 'sa-promoted', requester: cliHandle } }, { headers: ownerHeaders })).status).toBe(200)
+    expect(hostB.canvasStore.addRequester('sa-promoted', cliHandle, hostA.baseUrl)).toBe(true)
+    expect(hostB.canvasStore.requesterPairGrantOf('sa-promoted', cliHandle)).toBeUndefined()
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid4 }, { headers: ownerHeaders })).body.revokedAdmissions).toBeUndefined()
+    expect(hostB.canvasStore.requestersOf('sa-promoted')).toEqual([cliHandle])
+
+    // 7. Defense-in-depth fail-closed read check on external revoke / corrupt paired-peers.json + corrupt v2 requesterPairGrants.
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid5 = 'pair_0000000000000055'
+    await queueProposal(pid5)
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: pid5, replaceRevoked: true, admit: { canvas: 'sa-team', requester: cliHandle } }, { headers: ownerHeaders })).status).toBe(200)
+    expect(new PairedPeers(hostB.pairedPath, () => clock).revoke(pid5).ok).toBe(true)
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.requestersOf('sa-manual')).toEqual([cliHandle])
+    const reloaded = new CanvasStore(hostB.canvasPath, { ownPublicKey: hostB.publicKey, isPairActive: id => new PairedPeers(hostB.pairedPath, () => clock).isActive(id) })
+    expect(reloaded.requestersOf('sa-team')).toEqual([])
+    expect(reloaded.requestersOf('sa-manual')).toEqual([cliHandle])
+    writeFileSync(hostB.pairedPath, '{corrupt', { mode: 0o600 })
+    expect(reloaded.requestersOf('sa-team')).toEqual([])
+    expect(reloaded.requestersOf('sa-manual')).toEqual([cliHandle])
+
+    const badReqPath = join(hostB.canvasPath + '.bad-req.json')
+    writeFileSync(badReqPath, JSON.stringify({
+      formatVersion: 2,
+      revision: 1,
+      suspendedMembers: [],
+      teams: [{ name: 'sa-team', members: [] }],
+      requesters: { 'sa-team': [cliHandle] },
+      cliHome: { [cliHandle]: hostA.baseUrl },
+      requesterPairGrants: { 'sa-team': { [cliHandle]: 'not-a-pair-id' } },
+    }))
+    const badReqStore = new CanvasStore(badReqPath, { ownPublicKey: hostB.publicKey })
+    expect(badReqStore.requestersOf('sa-team')).toEqual([])
+    expect(badReqStore.state().error).toBe('invalid canvas v2 snapshot')
   })
 })
