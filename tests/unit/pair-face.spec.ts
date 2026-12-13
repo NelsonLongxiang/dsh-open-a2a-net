@@ -11,8 +11,8 @@ import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { encodePublicKey, signCard } from '../../src/card.ts'
-import { pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
-import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type PairBlueprint, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
+import { pairOpsScopeRefusal, pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
+import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type PairBlueprint, type PairOpInput, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
 import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
 import { PairedPeers } from '../../src/paired-peers.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
@@ -408,5 +408,108 @@ describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', (
     } finally {
       chmodSync(hostB.dir, 0o700)
     }
+  })
+
+  it('refuses out-of-scope ops targeting third-party peers/audiences or audience.remove at propose and wire intake, while allowing in-scope custom ops', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    let hostB!: FakeHost
+    const hostA = makeHost({
+      team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards,
+      peerRouter: async (_url, init) => {
+        const res = await hostB.call('/a2a/pair/propose', 'POST', undefined, { rawBody: String(init?.body ?? ''), remoteAddress: '10.5.0.1' })
+        return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    // Pre-populate Host B with a third-party peer, audience, and per-peer override that pairing must never touch.
+    hostB.network = {
+      ...hostB.network,
+      peers: ['http://third.test:9'],
+      originClaimAudiences: ['http://third-aud.test:9'],
+      originClaimByPeer: { 'http://third.test:9': 'http://beta-third.test:2' },
+    }
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    const badPeerOpsList: Array<{ label: string; ops: readonly PairOpInput[] }> = [
+      { label: 'third-party peer.remove', ops: [{ op: 'network.peer.remove', params: { url: 'http://third.test:9' } }] },
+      { label: 'third-party peer.add', ops: [{ op: 'network.peer.add', params: { url: 'http://third.test:9' } }] },
+      { label: 'third-party audience.remove', ops: [{ op: 'network.audience.remove', params: { url: 'http://third-aud.test:9' } }] },
+      { label: 'own audience.remove', ops: [{ op: 'network.audience.remove', params: { url: hostB.baseUrl } }] },
+      { label: 'third-party audience.add', ops: [{ op: 'network.audience.add', params: { url: 'http://evil-aud.test:9' } }] },
+      { label: 'third-party originClaimByPeer peer', ops: [{ op: 'network.originClaimByPeer.set', params: { peer: 'http://third.test:9', url: '' } }] },
+      { label: 'third-party originClaimByPeer claim url', ops: [{ op: 'network.originClaimByPeer.set', params: { peer: hostA.baseUrl, url: 'http://evil-claim.test:9' } }] },
+    ]
+
+    const invControl = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    for (const { label, ops } of badPeerOpsList) {
+      expect(pairOpsScopeRefusal(ops, { peerUrl: hostA.baseUrl, allowedLocalAudiences: invControl.addresses }), label).toBeDefined()
+      // Blocked at Host A propose BEFORE fetching or spending Host B's invite.
+      const res = await hostA.call('/__dsh_a2a/pair', 'POST', {
+        action: 'propose', invite: invControl, targetUrl: hostB.baseUrl,
+        ops: { own: [{ op: 'network.peer.add', params: { url: hostB.baseUrl } }], peer: ops },
+      }, { headers: ownerHeaders })
+      expect(res, label).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope', next: pairRefusalNext('ops-scope') } })
+    }
+    expect(hostA.fetchedUrls).toEqual([])
+
+    // Also blocked at Host A propose when ops.own targets a third party.
+    const badOwn = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose', invite: invControl, targetUrl: hostB.baseUrl,
+      ops: { own: [{ op: 'network.peer.remove', params: { url: 'http://third.test:9' } }], peer: [{ op: 'network.peer.add', params: { url: hostA.baseUrl } }] },
+    }, { headers: ownerHeaders })
+    expect(badOwn).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope' } })
+
+    // Even if a malicious proposer bypasses Host A's control route and POSTs a signed blueprint directly to Host B's /a2a/pair/propose,
+    // Host B rejects every out-of-scope op with opaque 404 and queues NOTHING.
+    let idx = 10
+    for (const { label, ops } of badPeerOpsList) {
+      clock += 120_000 // clear rate-limit window
+      const invWire = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      const signed = signPairBlueprint({
+        v: PAIR_VERSION,
+        pairId: `pair_${String(++idx).padStart(16, '0')}`,
+        issuedAt: clock,
+        expires: clock + PAIR_TTL_MAX_MS,
+        hosts: [{ id: hostA.hostId, publicKey: hostA.publicKey }, { id: hostB.hostId, publicKey: hostB.publicKey }],
+        ops: [[{ op: 'network.peer.add', params: { url: hostB.baseUrl } }], ops],
+        signer: 0,
+      }, hostA.key)
+      if ('ok' in signed) throw new Error(signed.detail)
+      const wireRes = await hostB.call('/a2a/pair/propose', 'POST', {
+        invite: { nonce: invWire.nonce, fingerprint: invWire.fingerprint },
+        fromUrl: hostA.baseUrl,
+        blueprint: signed,
+      }, { remoteAddress: `10.6.0.${String(idx)}` })
+      expect(wireRes, label).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    }
+    expect((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending).toEqual([])
+    expect(hostB.network.peers).toEqual(['http://third.test:9'])
+    expect(hostB.network.originClaimAudiences).toEqual(['http://third-aud.test:9'])
+    expect(hostB.network.originClaimByPeer).toEqual({ 'http://third.test:9': 'http://beta-third.test:2' })
+
+    // Positive custom ops strictly scoped to this pair's peer URL and Host B's invite address succeed and preserve third-party entries.
+    clock += 120_000
+    const invGood = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite', addresses: [hostB.baseUrl, 'http://beta-alias.test:2'] }, { headers: ownerHeaders })).body.invite as PairInvite
+    const propGood = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: invGood,
+      targetUrl: hostB.baseUrl,
+      ops: {
+        own: [{ op: 'network.peer.add', params: { url: hostB.baseUrl } }],
+        peer: [
+          { op: 'network.peer.add', params: { url: hostA.baseUrl } },
+          { op: 'network.audience.add', params: { url: 'http://beta-alias.test:2' } },
+          { op: 'network.originClaimByPeer.set', params: { peer: hostA.baseUrl, url: 'http://beta-alias.test:2' } },
+        ],
+      },
+    }, { headers: ownerHeaders })
+    expect(propGood.status).toBe(200)
+    const accGood = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: propGood.body.pairId }, { headers: ownerHeaders })
+    expect(accGood.status).toBe(200)
+    expect(hostB.network.peers).toEqual(['http://third.test:9', hostA.baseUrl])
+    expect(hostB.network.originClaimAudiences).toEqual(['http://third-aud.test:9', 'http://beta-alias.test:2'])
+    expect(hostB.network.originClaimByPeer).toEqual({ 'http://third.test:9': 'http://beta-third.test:2', [hostA.baseUrl]: 'http://beta-alias.test:2' })
   })
 })

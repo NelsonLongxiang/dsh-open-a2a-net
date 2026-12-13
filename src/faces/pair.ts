@@ -60,6 +60,8 @@ export interface PendingPairProposal {
   readonly peerName: string
   readonly peerTeam: string
   readonly peerAudiences: readonly string[]
+  /** The host's own addresses carried in the spent invite; bounds local audience / claim ops at confirm time. */
+  readonly inviteAddresses: readonly string[]
 }
 
 /** One atomic network write onto the home patch layer (reuses `networkDeps().networkWrite` -> `writeHomeA2a`). */
@@ -113,6 +115,8 @@ export function pairRefusalNext(code: string): string {
       return 'pass targetUrl matching one of the plain http(s) addresses carried in the invite'
     case 'ops':
       return 'omit ops for symmetric peer linking, or pass non-empty own and peer network op lists from the allowed pair ops'
+    case 'ops-scope':
+      return 'each pairing op may only target the paired peer URL or this host\'s own invite/pair addresses; third-party targets and network.audience.remove are refused'
     case 'self-pair':
       return 'use an invite issued by a different host; a host cannot pair with itself'
     case 'peer-unreachable':
@@ -211,6 +215,39 @@ async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<
   } catch {
     return { ok: false, code: 'body' }
   }
+}
+
+/**
+ * #838 S2a-4 security boundary: a pairing proposal's operations for one host may ONLY touch entries
+ * belonging to the paired peer (`peerUrl`) or this host's own invite/pair addresses (`allowedLocalAudiences`).
+ * Third-party peers, third-party `originClaimByPeer` entries, arbitrary audiences, and `network.audience.remove`
+ * (which could break existing third-party peers sharing an audience) are refused.
+ */
+export function pairOpsScopeRefusal(
+  ops: readonly PairOpInput[],
+  scope: { readonly peerUrl: string; readonly allowedLocalAudiences: readonly string[] },
+): string | undefined {
+  const isPeer = (url: string): boolean => sameHostUrl(url, scope.peerUrl)
+  const isLocalAudience = (url: string): boolean => scope.allowedLocalAudiences.some(addr => sameHostUrl(addr, url))
+  for (const step of ops) {
+    if (step.op === 'network.peer.add' || step.op === 'network.peer.remove') {
+      const url = step.params.url ?? ''
+      if (!isPeer(url)) return `${step.op} target ${url} does not match the paired peer ${scope.peerUrl}`
+    } else if (step.op === 'network.originClaimByPeer.set') {
+      const peer = step.params.peer ?? ''
+      const url = step.params.url ?? ''
+      if (!isPeer(peer)) return `network.originClaimByPeer.set peer ${peer} does not match the paired peer ${scope.peerUrl}`
+      if (url !== '' && !isLocalAudience(url)) return `network.originClaimByPeer.set claim url ${url} is not one of this host's pair addresses`
+    } else if (step.op === 'network.audience.add') {
+      const url = step.params.url ?? ''
+      if (!isLocalAudience(url)) return `network.audience.add url ${url} is not one of this host's pair addresses`
+    } else if (step.op === 'network.audience.remove') {
+      return 'network.audience.remove is not allowed in a pairing proposal (it could remove an audience used by existing third-party peers)'
+    } else {
+      return `operation ${String(step.op)} is not allowed in a pairing proposal`
+    }
+  }
+  return undefined
 }
 
 /** Dry-run one host's half against current network settings using the same `applyNetworkOp` rules as staffing blueprints. */
@@ -455,6 +492,17 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             peerOps = parsedPeer
           }
 
+          const ownScopeErr = pairOpsScopeRefusal(ownOps, {
+            peerUrl: targetUrl,
+            allowedLocalAudiences: [...new Set([ownAddress, ...defaultOwnAddresses()])],
+          })
+          if (ownScopeErr !== undefined) { refuseControl(res, 400, 'ops-scope', ownScopeErr); return }
+          const peerScopeErr = pairOpsScopeRefusal(peerOps, {
+            peerUrl: ownAddress,
+            allowedLocalAudiences: invite.addresses,
+          })
+          if (peerScopeErr !== undefined) { refuseControl(res, 400, 'ops-scope', peerScopeErr); return }
+
           const replaceRevoked = body.replaceRevoked === true
           // Pre-check our own paired-peers.json and own ops BEFORE fetching or spending the peer's one-time invite.
           const preUrl = checkPairedEligible(pairedPeers.list(), { baseUrl: targetUrl }, replaceRevoked)
@@ -557,6 +605,14 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           const half = halfFor(verified.blueprint, { id: ownHostId(), publicKey: ownPublicKey })
           if ('ok' in half) {
             refuseControl(res, 409, 'wrong-host', half.detail)
+            return
+          }
+          const scopeErr = pairOpsScopeRefusal(half.ops, {
+            peerUrl: waiting.proposal.fromUrl,
+            allowedLocalAudiences: waiting.proposal.inviteAddresses,
+          })
+          if (scopeErr !== undefined) {
+            refuseControl(res, 409, 'ops-scope', scopeErr)
             return
           }
           const replaceRevoked = body.replaceRevoked === true
@@ -664,6 +720,16 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         notFound(res)
         return
       }
+      // Enforce pairing scope on this host's half: every op may only target the verified proposer or this host's invite addresses.
+      const scopeErr = pairOpsScopeRefusal(half.ops, {
+        peerUrl: fromUrl,
+        allowedLocalAudiences: spent.invite.addresses,
+      })
+      if (scopeErr !== undefined) {
+        d.logger?.warn(`a2a pair intake: out-of-scope ops refused (${scopeErr}) from ${source}`)
+        notFound(res)
+        return
+      }
       // First-contact trust anchor: fetch the proposer's live signed card from fromUrl and pin exact publicKey + team.
       const card = await d.fetchCard(fromUrl).catch(() => undefined)
       const expectedTeam = half.other.id.split('@')[0]
@@ -678,6 +744,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         peerName: cleanText(card.name, card.team),
         peerTeam: cleanText(card.team, expectedTeam ?? 'peer'),
         peerAudiences: [fromUrl],
+        inviteAddresses: spent.invite.addresses,
       })
       if (!queued.ok) {
         d.logger?.warn(`a2a pair intake: pending queue refused (${queued.reason}) from ${source}`)
