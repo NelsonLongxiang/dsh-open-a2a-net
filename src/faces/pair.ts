@@ -108,7 +108,7 @@ export function pairRefusalNext(code: string): string {
     case 'action':
       return 'pass action: "invite", "propose", "accept", "reject", "revoke", or "unpair"'
     case 'address':
-      return 'pass 1 to 8 plain http(s) host URLs without credentials (or ensure this host has an addressable card URL)'
+      return 'pass valid plain http(s) host URLs without credentials; for propose, ownAddress must match one of this host\'s confirmed pairing addresses'
     case 'invite':
       return 'pass an unexpired v1 PairInvite returned by the other host\'s POST /__dsh_a2a/pair { action: "invite" }'
     case 'target':
@@ -343,12 +343,17 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     return true
   }
 
-  const defaultOwnAddresses = (): string[] => {
+  /**
+   * Confirmed local pairing addresses belonging to this host (`ownCardUrl` and configured `originClaimUrl`).
+   * Deliberately excludes global `originClaimAudiences` (which may hold audiences for existing third-party peers)
+   * and never accepts unverified request-supplied URLs.
+   */
+  const confirmedOwnAddresses = (): string[] => {
     const net = d.currentNetwork()
-    const raw = [d.ownCardUrl(), ...net.originClaimAudiences]
+    const raw = [d.ownCardUrl(), net.originClaimUrl]
     const out: string[] = []
     for (const candidate of raw) {
-      if (blueprintHttpUrl(candidate) && !out.includes(candidate)) out.push(candidate)
+      if (blueprintHttpUrl(candidate) && !out.some(existing => sameHostUrl(existing, candidate))) out.push(candidate)
       if (out.length >= INVITE_ADDRESSES_MAX) break
     }
     return out
@@ -427,7 +432,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           })
           sendJson(res, 200, {
             ok: true,
-            own: { hostId, team: d.ownTeam(), fp8: ownFp8, fingerprint: ownFingerprint, addresses: defaultOwnAddresses() },
+            own: { hostId, team: d.ownTeam(), fp8: ownFp8, fingerprint: ownFingerprint, addresses: confirmedOwnAddresses() },
             pending,
             paired: rows === undefined ? { ok: false, code: 'unreadable' } : { ok: true, peers: rows },
           })
@@ -444,7 +449,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         const action = typeof body.action === 'string' ? body.action : ''
 
         if (action === 'invite') {
-          const addresses = normalizeAddresses(body.addresses, defaultOwnAddresses())
+          const addresses = normalizeAddresses(body.addresses, confirmedOwnAddresses())
           if (addresses === undefined) {
             refuseControl(res, 400, 'address', 'invite requires 1 to 8 plain http(s) addresses without credentials')
             return
@@ -470,10 +475,25 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, 400, 'target', 'targetUrl must match one of the addresses in the invite')
             return
           }
-          const ownAddress = typeof body.ownAddress === 'string' ? body.ownAddress : d.ownCardUrl()
-          if (!blueprintHttpUrl(ownAddress)) {
-            refuseControl(res, 400, 'address', 'ownAddress must be a plain http(s) URL without credentials')
-            return
+          const ownConfirmed = confirmedOwnAddresses()
+          let ownAddress: string
+          if (body.ownAddress === undefined) {
+            ownAddress = ownConfirmed[0] ?? ''
+            if (ownAddress === '') {
+              refuseControl(res, 400, 'address', 'this host has no confirmed pairing address')
+              return
+            }
+          } else {
+            if (typeof body.ownAddress !== 'string' || !blueprintHttpUrl(body.ownAddress)) {
+              refuseControl(res, 400, 'address', 'ownAddress must be a plain http(s) URL without credentials')
+              return
+            }
+            const matchedOwn = ownConfirmed.find(addr => sameHostUrl(addr, body.ownAddress as string))
+            if (matchedOwn === undefined) {
+              refuseControl(res, 400, 'address', 'ownAddress must match one of this host\'s confirmed pairing addresses')
+              return
+            }
+            ownAddress = matchedOwn
           }
           let ownOps: readonly PairOpInput[]
           let peerOps: readonly PairOpInput[]
@@ -494,7 +514,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
           const ownScopeErr = pairOpsScopeRefusal(ownOps, {
             peerUrl: targetUrl,
-            allowedLocalAudiences: [...new Set([ownAddress, ...defaultOwnAddresses()])],
+            allowedLocalAudiences: ownConfirmed,
           })
           if (ownScopeErr !== undefined) { refuseControl(res, 400, 'ops-scope', ownScopeErr); return }
           const peerScopeErr = pairOpsScopeRefusal(peerOps, {

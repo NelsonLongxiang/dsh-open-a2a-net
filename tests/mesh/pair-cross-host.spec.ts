@@ -159,12 +159,34 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
     const portB = await reservePort()
     const thirdPeer = 'http://third.example:9'
     const thirdAud = 'http://third-aud.example:9'
-    const a = await bootNode({ name: 'HostA3', session: 'pair-a3', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
+    const aGlobalAud = 'http://alpha-global-aud.example:9'
+    const a = await bootNode({ name: 'HostA3', session: 'pair-a3', team: 'alpha', port: portA, sessionNodes: true, peers: [], originClaimAudiences: [aGlobalAud] })
     const b = await bootNode({ name: 'HostB3', session: 'pair-b3', team: 'beta', port: portB, sessionNodes: true, peers: [thirdPeer], originClaimAudiences: [thirdAud] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
       const invite = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      expect(invite.addresses).toEqual([b.baseUrl])
+      // Attempt to pass an unconfirmed ownAddress or global originClaimAudiences entry -> refused with 400 address / ops-scope.
+      const spoofedOwn = await postPair(a.baseUrl, {
+        action: 'propose', invite, targetUrl: b.baseUrl, ownAddress: 'http://spoofed-own.example:9',
+      })
+      expect(spoofedOwn).toMatchObject({ status: 400, body: { ok: false, code: 'address' } })
+      const globalOwn = await postPair(a.baseUrl, {
+        action: 'propose', invite, targetUrl: b.baseUrl, ownAddress: aGlobalAud,
+      })
+      expect(globalOwn).toMatchObject({ status: 400, body: { ok: false, code: 'address' } })
+      const globalOwnOp = await postPair(a.baseUrl, {
+        action: 'propose', invite, targetUrl: b.baseUrl,
+        ops: {
+          own: [
+            { op: 'network.peer.add', params: { url: b.baseUrl } },
+            { op: 'network.originClaimByPeer.set', params: { peer: b.baseUrl, url: aGlobalAud } },
+          ],
+          peer: [{ op: 'network.peer.add', params: { url: a.baseUrl } }],
+        },
+      })
+      expect(globalOwnOp).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope' } })
       // Attempt to remove Host B's existing third-party peer or audience via custom ops.peer -> refused with ops-scope.
       const rmPeer = await postPair(a.baseUrl, {
         action: 'propose', invite, targetUrl: b.baseUrl,

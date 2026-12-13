@@ -512,4 +512,136 @@ describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', (
     expect(hostB.network.originClaimAudiences).toEqual(['http://third-aud.test:9', 'http://beta-alias.test:2'])
     expect(hostB.network.originClaimByPeer).toEqual({ 'http://third.test:9': 'http://beta-third.test:2', [hostA.baseUrl]: 'http://beta-alias.test:2' })
   })
+
+  it('refuses unconfirmed ownAddress sources and excludes global originClaimAudiences from propose allowedLocalAudiences', async () => {
+    const clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    let hostB!: FakeHost
+    const hostA = makeHost({
+      team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards,
+      peerRouter: async (_url, init) => {
+        const res = await hostB.call('/a2a/pair/propose', 'POST', undefined, { rawBody: String(init?.body ?? ''), remoteAddress: '10.7.0.1' })
+        return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    // Pre-populate both hosts with global originClaimAudiences entries that are NOT confirmed local pairing addresses.
+    hostA.network = { ...hostA.network, originClaimAudiences: ['http://alpha-global-aud.test:9'] }
+    hostB.network = { ...hostB.network, originClaimAudiences: ['http://beta-global-aud.test:9'] }
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    // GET /__dsh_a2a/pair and default invite MUST NOT include global originClaimAudiences.
+    const stateA = await hostA.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })
+    expect((stateA.body.own as { addresses: string[] }).addresses).toEqual([hostA.baseUrl])
+    const inviteB = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    expect(inviteB.addresses).toEqual([hostB.baseUrl])
+
+    // 1. Arbitrary http(s) ownAddress NOT confirmed as belonging to Host A -> 400 address, zero fetch, invite unspent.
+    const spoofedOwn = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ownAddress: 'http://spoofed-own.test:9',
+      ops: {
+        own: [
+          { op: 'network.peer.add', params: { url: hostB.baseUrl } },
+          { op: 'network.audience.add', params: { url: 'http://spoofed-own.test:9' } },
+          { op: 'network.originClaimByPeer.set', params: { peer: hostB.baseUrl, url: 'http://spoofed-own.test:9' } },
+        ],
+        peer: [{ op: 'network.peer.add', params: { url: 'http://spoofed-own.test:9' } }],
+      },
+    }, { headers: ownerHeaders })
+    expect(spoofedOwn).toMatchObject({ status: 400, body: { ok: false, code: 'address', next: pairRefusalNext('address') } })
+
+    // 2. ownAddress taken from Host A's global originClaimAudiences -> 400 address.
+    const globalAudOwn = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ownAddress: 'http://alpha-global-aud.test:9',
+    }, { headers: ownerHeaders })
+    expect(globalAudOwn).toMatchObject({ status: 400, body: { ok: false, code: 'address', next: pairRefusalNext('address') } })
+
+    // 3. Non-string ownAddress -> 400 address (never silently falls back).
+    const nonStringOwn = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ownAddress: 12345,
+    }, { headers: ownerHeaders })
+    expect(nonStringOwn).toMatchObject({ status: 400, body: { ok: false, code: 'address' } })
+
+    // 4. Valid default ownAddress, but ops.own tries to use Host A's global originClaimAudiences entry -> 400 ops-scope.
+    const ownGlobalClaim = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ops: {
+        own: [
+          { op: 'network.peer.add', params: { url: hostB.baseUrl } },
+          { op: 'network.originClaimByPeer.set', params: { peer: hostB.baseUrl, url: 'http://alpha-global-aud.test:9' } },
+        ],
+        peer: [{ op: 'network.peer.add', params: { url: hostA.baseUrl } }],
+      },
+    }, { headers: ownerHeaders })
+    expect(ownGlobalClaim).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope', next: pairRefusalNext('ops-scope') } })
+
+    const ownGlobalAdd = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ops: {
+        own: [
+          { op: 'network.peer.add', params: { url: hostB.baseUrl } },
+          { op: 'network.audience.add', params: { url: 'http://alpha-global-aud.test:9' } },
+        ],
+        peer: [{ op: 'network.peer.add', params: { url: hostA.baseUrl } }],
+      },
+    }, { headers: ownerHeaders })
+    expect(ownGlobalAdd).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope', next: pairRefusalNext('ops-scope') } })
+
+    // 5. ops.peer trying to use Host B's global originClaimAudiences entry (not in default invite) -> 400 ops-scope.
+    const peerGlobalClaim = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ops: {
+        own: [{ op: 'network.peer.add', params: { url: hostB.baseUrl } }],
+        peer: [
+          { op: 'network.peer.add', params: { url: hostA.baseUrl } },
+          { op: 'network.originClaimByPeer.set', params: { peer: hostA.baseUrl, url: 'http://beta-global-aud.test:9' } },
+        ],
+      },
+    }, { headers: ownerHeaders })
+    expect(peerGlobalClaim).toMatchObject({ status: 400, body: { ok: false, code: 'ops-scope' } })
+
+    // None of the refused proposals fetched cards, wrote config, or spent Host B's invite!
+    expect(hostA.fetchedUrls).toEqual([])
+    expect(hostA.network.peers).toEqual([])
+    expect(hostA.network.originClaimByPeer).toEqual({})
+
+    // 6. Positive: confirmed local pairing address (configured originClaimUrl) IS accepted in ownAddress and ownOps.
+    hostA.network = { ...hostA.network, originClaimUrl: 'http://alpha-public.test:1' }
+    cards.set('http://alpha-public.test:1', hostA.card)
+    const stateA2 = await hostA.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })
+    expect((stateA2.body.own as { addresses: string[] }).addresses).toEqual([hostA.baseUrl, 'http://alpha-public.test:1'])
+
+    const okProp = await hostA.call('/__dsh_a2a/pair', 'POST', {
+      action: 'propose',
+      invite: inviteB,
+      targetUrl: hostB.baseUrl,
+      ownAddress: 'http://alpha-public.test:1',
+      ops: {
+        own: [
+          { op: 'network.peer.add', params: { url: hostB.baseUrl } },
+          { op: 'network.originClaimByPeer.set', params: { peer: hostB.baseUrl, url: 'http://alpha-public.test:1' } },
+        ],
+        peer: [{ op: 'network.peer.add', params: { url: 'http://alpha-public.test:1' } }],
+      },
+    }, { headers: ownerHeaders })
+    expect(okProp.status).toBe(200)
+    expect(hostA.network.peers).toEqual([hostB.baseUrl])
+    expect(hostA.network.originClaimByPeer).toEqual({ [hostB.baseUrl]: 'http://alpha-public.test:1' })
+  })
 })
