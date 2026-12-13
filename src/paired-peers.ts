@@ -105,6 +105,13 @@ export class PairedPeers {
     return held[0] === undefined ? { state: 'none' } : { state: 'active', peer: held[0] }
   }
 
+  /** Whether `id` is currently held as an active (non-revoked) pairing; unreadable files fail closed (false). */
+  isActive(id: string): boolean {
+    const rows = this.list()
+    if (rows === undefined) return false
+    return rows.some(row => row.id === id && row.revokedAt === null)
+  }
+
   /**
    * Keep one pairing the owner confirmed. A host is known by its address or by its key: either one already held refuses.
    * A disk failure throws and changes nothing.
