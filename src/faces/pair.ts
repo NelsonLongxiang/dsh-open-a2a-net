@@ -85,12 +85,13 @@ export interface PairFaceDeps {
   readonly peerFetch: typeof globalThis.fetch
   /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
   readonly autoAdmitEnabled?: () => boolean
-  /** #838 S2b: receiver-side canvas member admission, called ONLY on `accept` after `validatePairAutoAdmission` passes. */
+  /** #838 S2b: receiver-side canvas member admission & pair-grant revocation. */
   readonly canvasAdmit?: {
     readonly hasCanvas: (canvas: string) => boolean
     readonly hasMember: (canvas: string, member: string) => boolean
-    readonly admitMember: (canvas: string, member: string, ownerKey: string) => boolean
-    readonly removeMember: (canvas: string, member: string) => boolean
+    readonly admitMember: (canvas: string, member: string, ownerKey: string, pairId: string) => boolean
+    readonly revokePairGrants: (pairId: string) => readonly { readonly canvas: string; readonly member: string }[]
+    readonly onPairChanged?: () => void
   }
   readonly logger?: { readonly info: (msg: string) => void; readonly warn: (msg: string) => void }
   readonly now?: () => number
@@ -691,14 +692,14 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
           }
 
-          let addedCanvasMember = false
+          let grantedByPair = false
           if (validatedAdmission !== undefined && d.canvasAdmit !== undefined) {
             const dryHalf = simulateHalfOps(half.ops, d.currentNetwork())
             if (!dryHalf.ok) { refuseControl(res, 409, 'op-conflict', dryHalf.error); return }
             const hadBefore = d.canvasAdmit.hasMember(validatedAdmission.canvas, validatedAdmission.member)
             let admitted = false
             try {
-              admitted = d.canvasAdmit.admitMember(validatedAdmission.canvas, validatedAdmission.member, validatedAdmission.ownerKey)
+              admitted = d.canvasAdmit.admitMember(validatedAdmission.canvas, validatedAdmission.member, validatedAdmission.ownerKey, half.pairId)
             } catch (error) {
               refuseControl(res, 500, 'admit-failed', error instanceof Error ? error.message : String(error))
               return
@@ -707,19 +708,20 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
               refuseControl(res, 409, 'admit-failed', `could not admit ${validatedAdmission.member} onto canvas ${validatedAdmission.canvas} (capacity or key conflict)`)
               return
             }
-            addedCanvasMember = !hadBefore
+            grantedByPair = !hadBefore
           }
 
           const committed = commitHalfAndPair(half.ops, peerInput, replaceRevoked)
           if (!committed.ok) {
-            if (addedCanvasMember && validatedAdmission !== undefined && d.canvasAdmit !== undefined) {
-              try { d.canvasAdmit.removeMember(validatedAdmission.canvas, validatedAdmission.member) } catch { /* best-effort rollback */ }
+            if (grantedByPair && validatedAdmission !== undefined && d.canvasAdmit !== undefined) {
+              try { d.canvasAdmit.revokePairGrants(half.pairId) } catch { /* best-effort rollback */ }
             }
             refuseControl(res, committed.status, committed.code, committed.error)
             return
           }
 
           pendingPairs.take(pairId)
+          if (validatedAdmission !== undefined) d.canvasAdmit?.onPairChanged?.()
           d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl} and applied local half${validatedAdmission !== undefined ? ` (auto-admitted ${validatedAdmission.member} to ${validatedAdmission.canvas})` : ''}`)
           sendJson(res, 200, {
             ok: true,
@@ -733,6 +735,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
                 member: validatedAdmission.member,
                 ownerFingerprint: validatedAdmission.ownerFingerprint,
                 observedHome: validatedAdmission.observedHome,
+                grantedByPair,
               },
             } : {}),
             takesEffect: 'at once',
@@ -758,8 +761,17 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `${action} refused: ${result.reason}`)
             return
           }
-          d.logger?.info(`a2a pair: ${action} ${id}`)
-          sendJson(res, 200, { ok: true, peer: result.peer })
+          let revokedAdmissions: readonly { readonly canvas: string; readonly member: string }[] = []
+          if (d.canvasAdmit !== undefined) {
+            try {
+              revokedAdmissions = d.canvasAdmit.revokePairGrants(id)
+            } catch (error) {
+              d.logger?.warn(`a2a pair: ${action} ${id} updated paired-peers.json, but canvas pair-grant cleanup failed (${error instanceof Error ? error.message : String(error)}); inactive pair grants remain fail-closed`)
+            }
+            d.canvasAdmit.onPairChanged?.()
+          }
+          d.logger?.info(`a2a pair: ${action} ${id}${revokedAdmissions.length > 0 ? ` (revoked ${String(revokedAdmissions.length)} pair-granted canvas admission(s))` : ''}`)
+          sendJson(res, 200, { ok: true, peer: result.peer, ...(revokedAdmissions.length > 0 ? { revokedAdmissions } : {}) })
           return
         }
 

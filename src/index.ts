@@ -193,6 +193,7 @@ import { controlRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
+import { PairedPeers } from './paired-peers.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
 import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { pairingInventory } from './pairing-inventory.ts'
@@ -938,7 +939,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // Canvas teams: user-composed multi-member routing groups. A session node
   // may sit in many teams; routing to <team>/canvas/<name> resolves the
   // first live member or wakes the first cold one (member order = priority).
-  const canvasStore = new CanvasStore(join(home, 'a2a', 'canvas.json'), { legacyBareMembers: config.canvasLegacyBareMembers !== false, ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) })
+  const pairedPeersPath = join(home, 'a2a', 'paired-peers.json')
+  const pairedPeersBook = new PairedPeers(pairedPeersPath)
+  const canvasStore = new CanvasStore(join(home, 'a2a', 'canvas.json'), {
+    legacyBareMembers: config.canvasLegacyBareMembers !== false,
+    ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
+    isPairActive: pairId => pairedPeersBook.isActive(pairId),
+  })
   // #91 file channel: the sender host's blob store (docs/design/file-channel.md).
   const blobStore = new BlobStore(join(home, 'a2a'))
   // #697 review: the origin and key each superagent-intake caller was admitted under, for the rechecks.
@@ -4417,15 +4424,19 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       ownCardUrl: () => ownCardUrl,
       currentNetwork: pairNet.networkRead,
       writeNetwork: pairNet.networkWrite,
-      pairedPeersPath: join(home, 'a2a', 'paired-peers.json'),
+      pairedPeersPath,
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
       autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
       canvasAdmit: {
         hasCanvas: name => canvasStore.hasTeam(name),
         hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
-        admitMember: (name, member, ownerKey) => canvasStore.addMember(name, member, undefined, { ownerKey }),
-        removeMember: (name, member) => canvasStore.removeMember(name, member),
+        admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
+        revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
+        onPairChanged: () => {
+          observeAuthorization('pair')
+          if (superagentTeams !== undefined) for (const team of superagentTeams.all()) team.poolChanged()
+        },
       },
       logger,
     })

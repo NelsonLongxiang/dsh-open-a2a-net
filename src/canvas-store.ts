@@ -53,7 +53,11 @@ export interface CanvasSnapshot {
   readonly seatKeys?: Readonly<Record<string, string>>
   /** #953: display-only labels of teams, by team name. */
   readonly labels?: Readonly<Record<string, string>>
+  /** #838 S2b: canvas memberships granted solely by a pairing (`canvas -> { member -> pairId }`); independent authorizations are never listed here. */
+  readonly pairGrants?: Readonly<Record<string, Readonly<Record<string, string>>>>
 }
+
+const PAIR_GRANT_ID_RE = /^pair_[0-9a-f]{16}$/
 
 /** A root team's child: another team (`<zone>/canvas/<name>@<fp8>`), the key of its owning host, and how many root tickets it takes at once. */
 export interface CanvasChild { readonly ref: string; readonly key: string; readonly slots: number; /** S5: a child on another host: its team identity, a requester of the root's canvas. */ readonly identity?: string }
@@ -131,6 +135,8 @@ export class CanvasStore {
   private seatKeys: Record<string, string> = {}
   /** #953: display labels by team name; the name stays the address. */
   private labels = new Map<string, string>()
+  /** #838 S2b: memberships granted solely by host pairing (`team -> { member -> pairId }`). */
+  private pairGrants: Record<string, Record<string, string>> = {}
   private disk: string | undefined
   private readOnlyReason = ''
   private lastWriteError = ''
@@ -141,7 +147,7 @@ export class CanvasStore {
   /**
    * @param path - the snapshot file; an empty path keeps the store in memory.
    */
-  constructor(path: string, private readonly options: { legacyBareMembers?: boolean; ownPublicKey?: string } = {}) {
+  constructor(path: string, private readonly options: { legacyBareMembers?: boolean; ownPublicKey?: string; isPairActive?: (pairId: string) => boolean } = {}) {
     this.path = path
     this.restore()
     this.committed = this.serialize()
@@ -187,6 +193,16 @@ export class CanvasStore {
         }
         if (snapshot.cliHome !== undefined && (snapshot.cliHome === null || typeof snapshot.cliHome !== 'object' || Array.isArray(snapshot.cliHome) || Object.entries(snapshot.cliHome).some(([handle, home]) => !CLI_HANDLE_RE.test(handle) || typeof home !== 'string' || !validHomeOrigin(home) || !linkedIn(snapshot, handle)))) throw Error('invalid canvas v2 CLI homes')
         if (snapshot.cliHomeCleared !== undefined && (!Array.isArray(snapshot.cliHomeCleared) || new Set(snapshot.cliHomeCleared).size !== snapshot.cliHomeCleared.length || snapshot.cliHomeCleared.some(handle => typeof handle !== 'string' || !CLI_HANDLE_RE.test(handle) || !linkedIn(snapshot, handle)))) throw Error('invalid canvas v2 cleared homes')
+        if (snapshot.pairGrants !== undefined) {
+          if (snapshot.pairGrants === null || typeof snapshot.pairGrants !== 'object' || Array.isArray(snapshot.pairGrants)) throw Error('invalid canvas v2 pairGrants')
+          for (const [teamName, grants] of Object.entries(snapshot.pairGrants)) {
+            const team = snapshot.teams.find(t => t.name === teamName)
+            if (team === undefined || grants === null || typeof grants !== 'object' || Array.isArray(grants)) throw Error('invalid canvas v2 pairGrants')
+            for (const [member, pairId] of Object.entries(grants)) {
+              if (!team.members.includes(member) || typeof pairId !== 'string' || !PAIR_GRANT_ID_RE.test(pairId)) throw Error('invalid canvas v2 pairGrants')
+            }
+          }
+        }
       }
       this.revision = Number.isSafeInteger(snapshot?.revision) && snapshot!.revision! >= 0 ? snapshot!.revision! : 0
       if (snapshot?.suspendedMembers !== undefined) {
@@ -215,6 +231,7 @@ export class CanvasStore {
       this.restoreRequesters(snapshot)
       this.restoreSeatKeys(snapshot)
       this.restoreLabels(snapshot)
+      this.restorePairGrants(snapshot)
       if (snapshot.cliHome !== null && typeof snapshot.cliHome === 'object' && !Array.isArray(snapshot.cliHome)) {
         for (const [handle, home] of Object.entries(snapshot.cliHome)) {
           if (CLI_HANDLE_RE.test(handle) && typeof home === 'string' && validHomeOrigin(home) && this.linked(handle)) this.cliHome[handle] = home
@@ -225,7 +242,7 @@ export class CanvasStore {
         if (typeof handle === 'string' && CLI_HANDLE_RE.test(handle) && this.cliHome[handle] === undefined && this.linked(handle)) this.cliHomeCleared.add(handle)
       }
     } catch {
-      this.teams = []; this.suspended = []; this.requesters = {}
+      this.teams = []; this.suspended = []; this.requesters = {}; this.pairGrants = {}
       // A malformed v2 suspension must never silently reactivate members.
       if (this.disk?.includes('suspendedMembers') || this.disk?.includes('formatVersion')) this.readOnlyReason = 'invalid canvas v2 snapshot'
     }
@@ -273,6 +290,39 @@ export class CanvasStore {
     }
   }
 
+  /** #838 S2b: pair-granted memberships survive restart only for existing team members with valid pairIds. */
+  private restorePairGrants(snapshot: Partial<CanvasSnapshot>): void {
+    this.pairGrants = {}
+    const raw = snapshot.pairGrants
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return
+    for (const [name, grants] of Object.entries(raw)) {
+      const team = this.teams.find(t => t.name === name)
+      if (team === undefined || grants === null || typeof grants !== 'object' || Array.isArray(grants)) continue
+      const kept: Record<string, string> = {}
+      for (const [member, pairId] of Object.entries(grants)) {
+        if (team.members.includes(member) && typeof pairId === 'string' && PAIR_GRANT_ID_RE.test(pairId)) kept[member] = pairId
+      }
+      if (Object.keys(kept).length > 0) this.pairGrants[name] = kept
+    }
+  }
+
+  private setPairGrant(team: string, member: string, pairId: string): void {
+    const map = this.pairGrants[team] ?? {}
+    map[member] = pairId
+    this.pairGrants[team] = map
+  }
+
+  private clearPairGrant(team: string, member: string): boolean {
+    const map = this.pairGrants[team]
+    if (map === undefined || !Object.hasOwn(map, member)) return false
+    delete map[member]
+    if (Object.keys(map).length === 0) delete this.pairGrants[team]
+    return true
+  }
+
+  /** #838 S2b: the pairId that solely granted `(name, member)`, or undefined when independently authorized. */
+  pairGrantOf(name: string, member: string): string | undefined { return this.pairGrants[name]?.[member] }
+
   /** Pi platform P2: pinned seat keys of CLI handles that are still members somewhere; anything else is dropped. */
   private restoreSeatKeys(snapshot: Partial<CanvasSnapshot>): void {
     this.seatKeys = {}
@@ -305,6 +355,7 @@ export class CanvasStore {
       this.requesters = Object.fromEntries(Object.entries(previous.requesters ?? {}).map(([name, list]) => [name, [...list]]))
       this.seatKeys = { ...previous.seatKeys }
       this.labels = new Map(Object.entries(previous.labels ?? {}))
+      this.pairGrants = Object.fromEntries(Object.entries(previous.pairGrants ?? {}).map(([name, grants]) => [name, { ...grants }]))
       this.revision = previous.revision ?? 0
       throw error
     }
@@ -314,7 +365,7 @@ export class CanvasStore {
   }
 
   private serialize(): string {
-    return JSON.stringify({ teams: this.teams, memberOwners: this.memberOwners, suspendedMembers: this.suspended, cliHome: this.cliHome, cliHomeCleared: [...this.cliHomeCleared], roots: [...this.roots], children: this.children, requesters: this.requesters, seatKeys: this.seatKeys, labels: Object.fromEntries(this.labels), revision: this.revision })
+    return JSON.stringify({ teams: this.teams, memberOwners: this.memberOwners, suspendedMembers: this.suspended, cliHome: this.cliHome, cliHomeCleared: [...this.cliHomeCleared], roots: [...this.roots], children: this.children, requesters: this.requesters, seatKeys: this.seatKeys, labels: Object.fromEntries(this.labels), pairGrants: this.pairGrants, revision: this.revision })
   }
   private write(): void {
     if (this.readOnlyReason) throw Error(this.readOnlyReason)
@@ -329,7 +380,8 @@ export class CanvasStore {
       ...(Object.keys(this.children).length ? { children: Object.fromEntries(Object.entries(this.children).map(([name, list]) => [name, list.map(c => ({ ...c }))])) } : {}),
       ...(Object.keys(this.requesters).length ? { requesters: Object.fromEntries(Object.entries(this.requesters).map(([name, list]) => [name, [...list]])) } : {}),
       ...(Object.keys(this.seatKeys).length ? { seatKeys: { ...this.seatKeys } } : {}),
-      ...(this.labels.size > 0 ? { labels: Object.fromEntries(this.labels) } : {}) }
+      ...(this.labels.size > 0 ? { labels: Object.fromEntries(this.labels) } : {}),
+      ...(Object.keys(this.pairGrants).length ? { pairGrants: Object.fromEntries(Object.entries(this.pairGrants).map(([name, grants]) => [name, { ...grants }])) } : {}) }
     const bytes = JSON.stringify(snapshot)
     if (this.path !== '') {
       mkdirSync(dirname(this.path), { recursive: true })
@@ -395,6 +447,8 @@ export class CanvasStore {
     if (this.readOnlyReason || this.failedSuspension) return []
     return entry === undefined ? [] : entry.members.filter(id => {
       if (this.isSuspended(name,id) || (this.options.legacyBareMembers === false && legacyBareMember(id))) return false
+      const grantPairId = this.pairGrants[name]?.[id]
+      if (grantPairId !== undefined && this.options.isPairActive !== undefined && !this.options.isPairActive(grantPairId)) return false
       if (this.options.ownPublicKey && id.includes('@') && !CLI_HANDLE_RE.test(id)) {
         const provenance=memberProvenance(id,this.memberOwners[id],this.options.ownPublicKey)
         return provenance==='confirmed-local'||provenance==='confirmed-remote'
@@ -439,6 +493,8 @@ export class CanvasStore {
     this.suspended = this.suspended.map(row => row.team === team && row.member === member ? { ...row, member: replacement } : row)
       .filter((row, i, all) => all.findIndex(other => other.team === row.team && other.member === row.member && other.reason === row.reason && other.localSessionId === row.localSessionId) === i)
     if (qualified) this.memberOwners[replacement] = ownerKey!
+    this.clearPairGrant(team, member)
+    this.clearPairGrant(team, replacement)
     try { this.persist(); return { ok: true } } catch (error) { return { ok: false, error: String(error) } }
   }
   /** Durably revoke canvas consent BEFORE join/agent state is removed. */
@@ -464,7 +520,7 @@ export class CanvasStore {
     const old = this.suspended
     const entry = this.teams.find(t => t.name === team)!, members = entry.members
     this.suspended = this.suspended.filter(r => r.team !== team || r.member !== member)
-    if (action === 'delete') entry.members = entry.members.filter(m => m !== member)
+    if (action === 'delete') { entry.members = entry.members.filter(m => m !== member); this.clearPairGrant(team, member) }
     try { this.persist(); return { ok: true } } catch (error) { this.suspended = old; entry.members = members; return { ok: false, error: String(error) } }
   }
 
@@ -562,6 +618,7 @@ export class CanvasStore {
     this.roots.delete(name)
     Reflect.deleteProperty(this.children, name)
     this.labels.delete(name)
+    delete this.pairGrants[name]
     this.persist()
     return true
   }
@@ -658,8 +715,9 @@ export class CanvasStore {
    * @param name - the existing team name.
    * @param id - the member session id.
    */
-  addMember(name: string, id: string, home?: string, options: { replaceHome?: boolean; ownerKey?: string } = {}): boolean {
+  addMember(name: string, id: string, home?: string, options: { replaceHome?: boolean; ownerKey?: string; pairId?: string } = {}): boolean {
     if (id === '' || (home !== undefined && (!CLI_HANDLE_RE.test(id) || !validHomeOrigin(home)))) return false
+    if (options.pairId !== undefined && !PAIR_GRANT_ID_RE.test(options.pairId)) return false
     if (home !== undefined && this.cliHome[id] !== undefined && this.cliHome[id] !== home && options.replaceHome !== true) return false
     const qualified = splitQualifiedMember(id)
     if (qualified && (!options.ownerKey || !validMemberOwner(id, options.ownerKey) || this.ownerConflict(id, options.ownerKey))) return false
@@ -670,17 +728,58 @@ export class CanvasStore {
     const seatKey = !qualified && CLI_HANDLE_RE.test(id) && options.ownerKey !== undefined ? options.ownerKey : undefined
     if (entry.members.includes(id)) {
       if (qualified && this.memberOwners[id] === undefined) return false // Existing unknown slots require explicit confirmation, not re-add.
-      if (seatKey !== undefined && this.seatKeys[id] === undefined) { this.seatKeys[id] = seatKey; this.persist() }
-      if (home !== undefined && this.cliHome[id] !== home) { this.cliHome[id] = home; this.cliHomeCleared.delete(id); this.persist() }
+      let dirty = false
+      if (seatKey !== undefined && this.seatKeys[id] === undefined) { this.seatKeys[id] = seatKey; dirty = true }
+      if (home !== undefined && this.cliHome[id] !== home) { this.cliHome[id] = home; this.cliHomeCleared.delete(id); dirty = true }
+      const existingGrant = this.pairGrants[name]?.[id]
+      if (options.pairId === undefined) {
+        // Independent owner authorization promotes any pair-granted slot so revoking the pairing preserves it.
+        if (existingGrant !== undefined && this.clearPairGrant(name, id)) dirty = true
+      } else if (existingGrant !== undefined && this.options.isPairActive !== undefined && !this.options.isPairActive(existingGrant)) {
+        // Re-bind only a stale inactive pair grant; never overwrite an independent authorization.
+        this.setPairGrant(name, id, options.pairId)
+        dirty = true
+      }
+      if (dirty) this.persist()
       return true
     }
     if (entry.members.length >= CANVAS_MEMBER_CAP) return false
     entry.members.push(id)
     if (qualified) this.memberOwners[id] = options.ownerKey!
+    if (options.pairId !== undefined) this.setPairGrant(name, id, options.pairId)
     if (seatKey !== undefined && this.seatKeys[id] === undefined) this.seatKeys[id] = seatKey
     if (home !== undefined) { this.cliHome[id] = home; this.cliHomeCleared.delete(id) }
     this.persist()
     return true
+  }
+
+  /**
+   * #838 S2b: immediately revoke every canvas membership granted solely by `pairId`.
+   * Independent authorizations (slots without a matching `pairGrants` entry) are preserved untouched.
+   */
+  revokePairGrants(pairId: string): readonly { readonly canvas: string; readonly member: string }[] {
+    if (!PAIR_GRANT_ID_RE.test(pairId)) return []
+    const revoked: Array<{ canvas: string; member: string }> = []
+    for (const [name, grants] of Object.entries(this.pairGrants)) {
+      const entry = this.teams.find(t => t.name === name)
+      for (const [member, grantedBy] of Object.entries(grants)) {
+        if (grantedBy !== pairId) continue
+        if (entry !== undefined && !this.isSuspended(name, member)) {
+          const idx = entry.members.indexOf(member)
+          if (idx >= 0) entry.members.splice(idx, 1)
+        }
+        this.clearPairGrant(name, member)
+        revoked.push({ canvas: name, member })
+      }
+    }
+    if (revoked.length > 0) {
+      for (const { member } of revoked) {
+        this.forgetUnusedHome(member)
+        if (!this.teams.some(t => t.members.includes(member))) delete this.memberOwners[member]
+      }
+      this.persist()
+    }
+    return revoked
   }
 
   /**
@@ -694,6 +793,7 @@ export class CanvasStore {
     const index = entry.members.indexOf(id)
     if (index < 0) return false
     entry.members.splice(index, 1)
+    this.clearPairGrant(name, id)
     this.forgetUnusedHome(id)
     this.persist()
     return true
@@ -715,6 +815,7 @@ export class CanvasStore {
       const index = entry.members.indexOf(id)
       if (index >= 0 && !this.isSuspended(entry.name, id)) {
         entry.members.splice(index, 1)
+        this.clearPairGrant(entry.name, id)
         dirty = true
       }
     }

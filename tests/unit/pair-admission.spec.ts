@@ -4,7 +4,7 @@
  * and opt-in receiver auto-admission in `src/faces/pair.ts` (default OFF).
  */
 import { generateKeyPairSync, type KeyObject } from 'node:crypto'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -17,6 +17,7 @@ import { pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src
 import { validatePairAutoAdmission } from '../../src/pair-admission.ts'
 import { PAIR_TTL_MAX_MS, PAIR_VERSION, signPairBlueprint, type PairBlueprint, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
 import { hostKeyFingerprint, type PairInvite } from '../../src/pair-intake.ts'
+import { PairedPeers } from '../../src/paired-peers.ts'
 import type { NetworkSettings } from '../../src/superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 
@@ -44,6 +45,7 @@ interface FakeHost {
   readonly baseUrl: string
   readonly hostId: string
   readonly pairedPath: string
+  readonly canvasPath: string
   readonly canvasStore: CanvasStore
   network: NetworkSettings
   writeError?: string
@@ -64,7 +66,12 @@ function makeHost(opts: {
   const fingerprint = hostKeyFingerprint(publicKey)!
   const hostId = `${opts.team}@${fp8}`
   const pairedPath = join(dir, 'paired-peers.json')
-  const canvasStore = new CanvasStore(join(dir, 'canvas.json'))
+  const canvasPath = join(dir, 'canvas.json')
+  const pairedBook = new PairedPeers(pairedPath, opts.now)
+  const canvasStore = new CanvasStore(canvasPath, {
+    ownPublicKey: publicKey,
+    isPairActive: pairId => pairedBook.isActive(pairId),
+  })
   const card = signCard({ name: `Host ${opts.team}`, session: `sess-${opts.team}`, team: opts.team, peers: [] }, privateKey, { now: opts.now() })
   const routes: Record<string, Handler> = {}
   let nonceSeq = 0
@@ -79,6 +86,7 @@ function makeHost(opts: {
     baseUrl: opts.baseUrl,
     hostId,
     pairedPath,
+    canvasPath,
     canvasStore,
     network: { peers: [], announce: false, teamScope: true, originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} },
     card,
@@ -123,8 +131,8 @@ function makeHost(opts: {
     canvasAdmit: {
       hasCanvas: name => canvasStore.hasTeam(name),
       hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
-      admitMember: (name, member, ownerKey) => canvasStore.addMember(name, member, undefined, { ownerKey }),
-      removeMember: (name, member) => canvasStore.removeMember(name, member),
+      admitMember: (name, member, ownerKey, pairId) => canvasStore.addMember(name, member, undefined, { ownerKey, pairId }),
+      revokePairGrants: pairId => canvasStore.revokePairGrants(pairId),
     },
     now: opts.now,
     nonce: () => `nonce-${String(++nonceSeq).padStart(4, '0')}`,
@@ -286,10 +294,166 @@ describe('#838 S2b — Face wiring, default-off enforcement, named-party scoping
           member: memberRef,
           ownerFingerprint: hostA.fp8,
           observedHome: hostA.baseUrl,
+          grantedByPair: true,
         },
       },
     })
     expect(hostB.canvasStore.membersOf('shared')).toEqual([memberRef])
     expect(hostB.canvasStore.ownerKeyOf(memberRef)).toBe(hostA.publicKey)
+    expect(hostB.canvasStore.pairGrantOf('shared', memberRef)).toBe(pid)
+  })
+
+  it('revoke and unpair immediately invalidate pair-granted canvas admission while preserving independent authorizations', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards, autoAdmit: true })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    const memberRef = `alpha/a0000001@${hostA.fp8}`
+    hostB.canvasStore.create('shared')
+    hostB.canvasStore.create('manual')
+    hostB.canvasStore.create('preexisting')
+    hostB.canvasStore.create('promoted')
+
+    // Independent authorizations for the SAME member:
+    // 1) on another canvas (`manual`);
+    // 2) pre-existing on `preexisting` before pairing.
+    expect(hostB.canvasStore.addMember('manual', memberRef, undefined, { ownerKey: hostA.publicKey })).toBe(true)
+    expect(hostB.canvasStore.addMember('preexisting', memberRef, undefined, { ownerKey: hostA.publicKey })).toBe(true)
+
+    const queueAndAccept = async (pid: string, canvas: string, replaceRevoked = false) => {
+      clock += 120_000
+      const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      expect((await hostB.call('/a2a/pair/propose', 'POST', {
+        invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+        fromUrl: hostA.baseUrl,
+        blueprint: signProposal(hostA, hostB, clock, pid),
+      })).status).toBe(200)
+      return await hostB.call('/__dsh_a2a/pair', 'POST', {
+        action: 'accept',
+        pairId: pid,
+        ...(replaceRevoked ? { replaceRevoked: true } : {}),
+        admit: { canvas, member: memberRef },
+      }, { headers: ownerHeaders })
+    }
+
+    // 1. Pair-grant onto `shared`, then REVOKE -> `shared` immediately revoked, `manual` & `preexisting` preserved!
+    const pid1 = 'pair_0000000000000031'
+    const acc1 = await queueAndAccept(pid1, 'shared')
+    expect(acc1).toMatchObject({ status: 200, body: { ok: true, admitted: { canvas: 'shared', member: memberRef, grantedByPair: true } } })
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([memberRef])
+    expect(hostB.canvasStore.pairGrantOf('shared', memberRef)).toBe(pid1)
+    expect(hostB.canvasStore.pairGrantOf('manual', memberRef)).toBeUndefined()
+
+    const rev1 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid1 }, { headers: ownerHeaders })
+    expect(rev1).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'shared', member: memberRef }] } })
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([])
+    expect(hostB.canvasStore.pairGrantOf('shared', memberRef)).toBeUndefined()
+    // Independent authorizations on other canvases survive untouched (including pinned ownerKey).
+    expect(hostB.canvasStore.membersOf('manual')).toEqual([memberRef])
+    expect(hostB.canvasStore.membersOf('preexisting')).toEqual([memberRef])
+    expect(hostB.canvasStore.ownerKeyOf(memberRef)).toBe(hostA.publicKey)
+
+    // 2. Re-pair onto `shared`, then UNPAIR -> `shared` immediately revoked; if no other canvas holds member, memberOwners is cleaned too!
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid2 = 'pair_0000000000000032'
+    expect((await queueAndAccept(pid2, 'shared', true)).status).toBe(200)
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([memberRef])
+    const unp2 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: pid2 }, { headers: ownerHeaders })
+    expect(unp2).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'shared', member: memberRef }] } })
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([])
+    expect(hostB.canvasStore.membersOf('manual')).toEqual([memberRef])
+
+    // 3. Accept targeting a canvas where the member ALREADY has independent authorization (`preexisting`):
+    //    must NOT downgrade to pair-granted (`grantedByPair: false`); revoking the pairing preserves it!
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid3 = 'pair_0000000000000033'
+    const acc3 = await queueAndAccept(pid3, 'preexisting')
+    expect(acc3).toMatchObject({ status: 200, body: { ok: true, admitted: { canvas: 'preexisting', member: memberRef, grantedByPair: false } } })
+    expect(hostB.canvasStore.pairGrantOf('preexisting', memberRef)).toBeUndefined()
+    const rev3 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid3 }, { headers: ownerHeaders })
+    expect(rev3.status).toBe(200)
+    expect(rev3.body.revokedAdmissions).toBeUndefined()
+    expect(hostB.canvasStore.membersOf('preexisting')).toEqual([memberRef])
+
+    // 4. Pair-grant onto `promoted`, then owner independently re-adds (promotes) the member on `promoted`:
+    //    revoking the pairing preserves the promoted independent authorization!
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid4 = 'pair_0000000000000034'
+    expect((await queueAndAccept(pid4, 'promoted', true)).status).toBe(200)
+    expect(hostB.canvasStore.pairGrantOf('promoted', memberRef)).toBe(pid4)
+    expect(hostB.canvasStore.addMember('promoted', memberRef, undefined, { ownerKey: hostA.publicKey })).toBe(true)
+    expect(hostB.canvasStore.pairGrantOf('promoted', memberRef)).toBeUndefined()
+    const rev4 = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid4 }, { headers: ownerHeaders })
+    expect(rev4.status).toBe(200)
+    expect(rev4.body.revokedAdmissions).toBeUndefined()
+    expect(hostB.canvasStore.membersOf('promoted')).toEqual([memberRef])
+
+    // 5. Defense-in-depth fail-closed read check: even if paired-peers.json is revoked externally or corrupted
+    //    without calling revokePairGrants, CanvasStore.membersOf() immediately hides pair-granted slots while keeping independent slots.
+    hostB.network = { ...hostB.network, peers: [] }
+    const pid5 = 'pair_0000000000000035'
+    expect((await queueAndAccept(pid5, 'shared', true)).status).toBe(200)
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([memberRef])
+    // Externally revoke paired-peers.json directly (simulating crash before canvas cleanup or external edit).
+    expect(new PairedPeers(hostB.pairedPath, () => clock).revoke(pid5).ok).toBe(true)
+    expect(hostB.canvasStore.membersOf('shared')).toEqual([])
+    expect(hostB.canvasStore.membersOf('manual')).toEqual([memberRef])
+    // Survives reload from disk too.
+    const reloaded = new CanvasStore(hostB.canvasPath, {
+      ownPublicKey: hostB.publicKey,
+      isPairActive: id => new PairedPeers(hostB.pairedPath, () => clock).isActive(id),
+    })
+    expect(reloaded.membersOf('shared')).toEqual([])
+    expect(reloaded.membersOf('manual')).toEqual([memberRef])
+
+    // Corrupt paired-peers.json also fails closed for pair-granted slots, never blocking independent slots.
+    writeFileSync(hostB.pairedPath, '{corrupt', { mode: 0o600 })
+    expect(reloaded.membersOf('shared')).toEqual([])
+    expect(reloaded.membersOf('manual')).toEqual([memberRef])
+    expect(readFileSync(hostB.pairedPath, 'utf8')).toBe('{corrupt')
+  })
+
+  it('cleans up memberOwners when revoking the sole pair-granted membership and fails closed on corrupt v2 pairGrants', async () => {
+    const clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards, autoAdmit: true })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    hostB.canvasStore.create('sole')
+
+    const memberRef = `alpha/a0000001@${hostA.fp8}`
+    const pid = 'pair_0000000000000041'
+    const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    expect((await hostB.call('/a2a/pair/propose', 'POST', {
+      invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+      fromUrl: hostA.baseUrl,
+      blueprint: signProposal(hostA, hostB, clock, pid),
+    })).status).toBe(200)
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sole', member: memberRef },
+    }, { headers: ownerHeaders })).status).toBe(200)
+    expect(hostB.canvasStore.ownerKeyOf(memberRef)).toBe(hostA.publicKey)
+
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: pid }, { headers: ownerHeaders })).status).toBe(200)
+    expect(hostB.canvasStore.membersOf('sole')).toEqual([])
+    expect(hostB.canvasStore.ownerKeyOf(memberRef)).toBeUndefined()
+
+    // Malformed v2 pairGrants on disk fails closed to read-only.
+    const badPath = join(hostB.canvasPath + '.bad.json')
+    writeFileSync(badPath, JSON.stringify({
+      formatVersion: 2,
+      revision: 1,
+      suspendedMembers: [],
+      teams: [{ name: 'sole', members: [memberRef] }],
+      memberOwners: { [memberRef]: hostA.publicKey },
+      pairGrants: { sole: { [memberRef]: 'not-a-pair-id' } },
+    }))
+    const badStore = new CanvasStore(badPath, { ownPublicKey: hostB.publicKey })
+    expect(badStore.membersOf('sole')).toEqual([])
+    expect(badStore.state().error).toBe('invalid canvas v2 snapshot')
   })
 })
