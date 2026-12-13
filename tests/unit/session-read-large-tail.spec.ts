@@ -178,6 +178,37 @@ describe('#990: avoid full-history memory amplification on large session logs an
     expect(b).toHaveBeenCalledTimes(2)
   })
 
+  it('charges decoded UTF-8 bytes across multibyte logs read through pagination', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-990-utf8-'))
+    const ids = [ID, 'session-990abcdef0123456']
+    const text = userLine('字'.repeat(3 * 1024 * 1024), 1) + '\n'
+    const bytes = Buffer.byteLength(text, 'utf8')
+    expect(bytes).toBeLessThan(16 * 1024 * 1024)
+    expect(bytes * 2).toBeGreaterThan(16 * 1024 * 1024)
+    expect(text.length * 2).toBeLessThan(16 * 1024 * 1024)
+    const compressed = zstdCompressSync(text)
+    for (const id of ids) {
+      const dir = join(root, 'b1', id)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'session.v4.jsonl.zstd'), compressed)
+    }
+    const decodeFull = vi.fn(createSessionLogDecoder())
+    const on = { roots: () => [root], cache: new TranscriptCache(), decodeFull }
+    const read = (id: string) => {
+      const page = readSessionPage(on, id, { before: 1, limit: 1, entryCap: 3 })
+      expect(page).toMatchObject({ ok: true, id, entries: [{ role: 'user', text: '字字字…' }] })
+    }
+
+    read(ids[0]!)
+    read(ids[0]!)
+    expect(decodeFull).toHaveBeenCalledTimes(1)
+    read(ids[1]!)
+    read(ids[1]!)
+    expect(decodeFull).toHaveBeenCalledTimes(2)
+    read(ids[0]!)
+    expect(decodeFull).toHaveBeenCalledTimes(3)
+  })
+
   it('reclaims a superseded version before applying the cache budget', () => {
     const cache = new TranscriptCache()
     const parse = vi.fn(() => ({ entries: [{ role: 'user' as const, text: 'a' }], decodedBytes: 8 * 1024 * 1024 }))

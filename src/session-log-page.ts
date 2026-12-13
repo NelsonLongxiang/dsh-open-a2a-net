@@ -284,7 +284,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       const entries = on.cache.entries(path, stat.size, stat.mtimeMs, () => {
         raw = readFileSync(path)
         const text = decodeFull(raw)
-        return { entries: parseTranscriptEntries(text), decodedBytes: text.length }
+        return { entries: parseTranscriptEntries(text), decodedBytes: Buffer.byteLength(text, 'utf8') }
       })
       return { ok: true, id, ...pageTranscript(entries, page) }
     } catch (error) {
