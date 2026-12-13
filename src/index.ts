@@ -2877,7 +2877,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       repos: () => [...new Set(superagentTeams!.all().flatMap(team => Object.values(team.settings.repos ?? {})).filter((repo): repo is string => typeof repo === 'string' && repo !== ''))],
       personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
-    }).draftOpen
+    }, progressive?.alias).draftOpen
     // superagent-team-mcp M2: each allowed tool of a team's MCP server is a tool of its own; the host holds the token.
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
@@ -4831,6 +4831,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     ctx, config, logger, sessionNodes, joinedSessions,
     exposureStore, reportRing, recordTeamAudit,
     a2aJoinGateRefusal, id8, routeTrunk,
+    ...(progressive !== undefined ? { alias: progressive.alias } : {}),
   })
   actTools.registerExposure()
 
@@ -5030,13 +5031,13 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
 
   actTools.registerRoute()
   // #91 file channel F2 + #922 same-host local ref: a2a_file_send / a2a_file_fetch (src/tools/files.ts).
-  const fileTools = createFileTools({ ctx, config, blobStore, localTicketGrantAdmits: (grant, agent) => superagentTeams?.all().some(host => host.ticketFileHost.admits(String(agent.id), grant)) === true, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }) })
+  const fileTools = createFileTools({ ctx, config, blobStore, localTicketGrantAdmits: (grant, agent) => superagentTeams?.all().some(host => host.ticketFileHost.admits(String(agent.id), grant)) === true, canvasMembersOf: name => canvasStore.membersOf(name).map(member => member.startsWith('session-') ? `${config.team}/${id8(member)}` : member), ownCardUrl: () => ownCardUrl, sessionTeamOf, a2aJoinGateRefusal, routeTrunk, peerFetch, originClaimHeaders, isSameHostTarget: team => isSameHostFileTarget(team, { resolveLocalHandle: localHandleResolver(), ownFingerprint: ownCanvasFingerprint, parseLocalCanvas: parseCanvasTeamName, canvasMembersOf: name => canvasStore.membersOf(name), isRemoteMember: isRemoteMemberRef, isLocalSessionKnown: m => sessionNodes.has(m) || joinedSessions.has(m) }), ...(progressive !== undefined ? { alias: progressive.alias } : {}) })
   fileTools.registerFileSend()
   fileTools.registerFileFetch()
   fileTools.registerFileGrants()
   fileTools.registerFileRevoke()
   // Market request 2026-11-14: the receiving session reads an inbound task's original text (src/tools/task-read.ts).
-  registerTaskRead({ ctx, taskBodies, markConsumed: taskId => taskLedger.markConsumed(taskId, true) })
+  registerTaskRead({ ctx, taskBodies, markConsumed: taskId => taskLedger.markConsumed(taskId, true), ...(progressive !== undefined ? { alias: progressive.alias } : {}) })
 
   /**
    * The routing trunk (0.6.9): the one failover sequence behind both the

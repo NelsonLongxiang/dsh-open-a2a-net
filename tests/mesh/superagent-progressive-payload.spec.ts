@@ -225,6 +225,33 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
       expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
+    const builderIssue = (name: string): boolean => name === 'superagent_issue_propose' || name === 'superagent_issue_file'
+    const beforeIssue = chars(off.builder.filter(t => builderIssue(t.name)))
+    const afterIssue = chars(on.builder.filter(t => builderIssue(t.name)))
+    expect(beforeIssue).toBeGreaterThan(0)
+    expect(afterIssue).toBeLessThanOrEqual(beforeIssue * 0.25)
+    for (const t of on.builder.filter(x => builderIssue(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a builder/'), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+    }
+    const s3CoreNetFile = (name: string): boolean => /^a2a_(task_read|exposure|report|file_fetch|file_grants|file_revoke)$/.test(name)
+    for (const kind of ['member', 'observer', 'plain'] as const) {
+      const beforeCore = chars(off[kind].filter(t => s3CoreNetFile(t.name)))
+      const afterCore = chars(on[kind].filter(t => s3CoreNetFile(t.name)))
+      expect(beforeCore, kind).toBeGreaterThan(0)
+      expect(afterCore, kind).toBeLessThanOrEqual(beforeCore * 0.2)
+      for (const t of on[kind].filter(x => s3CoreNetFile(x.name))) {
+        expect(t.description.startsWith('Legacy alias: a2a '), `${kind}:${t.name}`).toBe(true)
+        expect(t.description.length, `${kind}:${t.name}`).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+      }
+    }
+    // s5-high-risk tools remain untouched (full descriptions) in S3f.
+    for (const untouched of ['a2a_route', 'a2a_file_send']) {
+      const offDesc = off.plain.find(t => t.name === untouched)?.description
+      const onDesc = on.plain.find(t => t.name === untouched)?.description
+      expect(offDesc, untouched).toBeDefined()
+      expect(onDesc, untouched).toBe(offDesc)
+    }
   })
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {
     for (const kind of KINDS) {
