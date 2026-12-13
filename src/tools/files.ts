@@ -106,7 +106,8 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
   function registerFileSend(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_file_send',
-      description:
+      description: alias(
+        'a2a_file_send',
         'Send one or more files to an A2A team WITHOUT putting their bytes in a session message (#91 file channel). '
         + 'When the target is on this same host (#922), returns { local: true, path, sha256 } and "[A2A file] v1 local …" '
         + 'reference lines without copying bytes or staging grants; the receiver verifies the path and sha256 via a2a_file_fetch. '
@@ -115,6 +116,7 @@ export function createFileTools(d: FileToolsDeps): { registerFileSend: () => voi
         + '64 MiB each. Paths are relative to your workspace (or absolute). '
         + 'With grant_only: true nothing is sent: the grants are staged and the "[A2A file] v1 …" reference lines come '
         + 'back in the result, for you to hand over through an admitted channel (a member seat takes no direct delivery).',
+      ),
       parameters: {
         paths: { type: 'array', items: { type: 'string' }, required: true, description: 'Files to send (1–16).' },
         team: { type: 'string', required: true, description: 'Target team, as for a2a_route.' },
