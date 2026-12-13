@@ -6,6 +6,13 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+vi.mock('../../src/superagent/upstream/dsh-superagent/src/core/ids.ts', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/superagent/upstream/dsh-superagent/src/core/ids.ts')>()
+  return { ...actual, key: (...values: string[]) => {
+    const id = actual.key(...values)
+    return values[0] === 'ticket' ? '1330abcd' + id.slice(8) : id
+  } }
+})
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
   return {
@@ -171,29 +178,59 @@ describe('#1330 stop and retry without teamId', () => {
 
   it('another team\'s ticket: team-required naming that team, and the ticket stays open', async () => {
     const id = await node.openTicket(node.R2, M2_ID, node.secondTeamId)
-    for (const action of ['stop', 'retry']) {
+    for (const action of ['retry']) {
       const out = await node.ownerPost('/__dsh_a2a/superagent', { action, ticket_id: id, reason: 'orphan' })
       expect(out, action).toMatchObject({ ok: false, code: 'team-required', teamId: node.secondTeamId, next: expect.stringContaining('teamId') })
       expect(String(out.error)).not.toContain('Unknown ticket')
     }
     expect((await node.ticketOf(id, node.secondTeamId))?.ended).toBeUndefined()
     // With the team it names, the same call ends the ticket.
-    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: node.secondTeamId, ticket_id: id, reason: 'orphan' }))
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: node.secondTeamId, ticket_id: id.slice(0, 8), reason: 'orphan' }))
       .toMatchObject({ ok: true, ticket: { id, ended: { by: 'human', outcome: 'stopped' } } })
   }, 40_000)
 
-  it('a primary-team ticket still stops without a teamId', async () => {
+  it('a primary-team stop requires explicit team selection', async () => {
     const id = await node.openTicket(node.R1, M1_ID)
     expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', ticket_id: id, reason: 'done with it' }))
+      .toMatchObject({ ok: false, code: 'team-required' })
+    expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, reason: 'done with it' }))
       .toMatchObject({ ok: true, ticket: { id, ended: { by: 'human', outcome: 'stopped' } } })
   }, 40_000)
 
   it('an id no team has, and an explicit teamId that lacks the ticket, keep saying Unknown ticket', async () => {
     const id = await node.openTicket(node.R2, M2_ID, node.secondTeamId)
-    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', ticket_id: 'no-such-ticket', reason: 'x' }))
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: 'no-such-ticket', reason: 'x' }))
       .toMatchObject({ ok: false, error: 'Unknown ticket' })
     expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, reason: 'x' }))
       .toMatchObject({ ok: false, error: 'Unknown ticket' })
     expect((await node.ticketOf(id, node.secondTeamId))?.ended).toBeUndefined()
+  }, 40_000)
+
+  it('refuses a missing or blank reason and leaves the ticket open', async () => {
+    const id = await node.openTicket(node.R1, M1_ID)
+    for (const body of [{}, { reason: '' }, { reason: '  \t ' }]) {
+      expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, ...body }))
+        .toMatchObject({ ok: false, code: 'reason' })
+    }
+    expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
+  }, 40_000)
+
+  it('keeps the reason as sent when it equals the outcome', async () => {
+    const id = await node.openTicket(node.R1, M1_ID)
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: id, reason: 'stopped' }))
+      .toMatchObject({ ok: true, ticket: { id, ended: { by: 'human', outcome: 'stopped', reason: 'stopped' } } })
+  }, 40_000)
+
+  it('two tickets sharing a prefix: ambiguous-ticket and neither is stopped', async () => {
+    const first = await node.openTicket(node.R1, M1_ID)
+    const second = await node.openTicket(node.R1, M1_ID)
+    const prefix = '1330abcd'
+    expect(first).not.toBe(second)
+    expect(first.startsWith(prefix)).toBe(true)
+    expect(second.startsWith(prefix)).toBe(true)
+    expect(await node.ownerPost('/__dsh_a2a/superagent', { action: 'stop', teamId: '', ticket_id: prefix, reason: 'x' }))
+      .toMatchObject({ ok: false, code: 'ambiguous-ticket' })
+    for (const id of [first, second]) expect((await node.ticketOf(id, ''))?.ended).toBeUndefined()
   }, 40_000)
 })
