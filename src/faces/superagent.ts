@@ -123,7 +123,9 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'team':
       return 'run GET /__dsh_a2a/superagent/teams to list the teams on this instance and retry with an existing teamId'
     case 'team-required':
-      return 'resend the same request with the teamId this answer names'
+      return 'resend with an explicit teamId (use the teamId in this answer if present, or an empty string for the primary team)'
+    case 'ambiguous-ticket':
+      return 'resend with the full ticket ID'
     case 'query':
       return `fix the state query parameters to the listed sections (${STATE_SECTIONS.join(', ')}) and retry`
     case 'body':
