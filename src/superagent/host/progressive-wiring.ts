@@ -16,6 +16,7 @@ import { resolveActionIdentity } from './action-identity.ts'
 import { BUILDER_READ_PILOT_ACTIONS, builderReadCapabilityId, enrollBuilderReadPilot } from './builder-read-dispatch.ts'
 import { enrollMemberCardPilot, MEMBER_CARD_PILOT_ACTIONS, memberCardCapabilityId } from './member-card-dispatch.ts'
 import { enrollSelfNetworkPilot, SELF_NETWORK_PILOT_ACTIONS, selfNetworkCapabilityId } from './self-network-dispatch.ts'
+import { enrollTeamToolPilot, TEAM_TOOL_PILOT_ACTIONS, teamToolCapabilityId } from './team-tool-dispatch.ts'
 import { enrollTicketPilot, TICKET_PILOT_ACTIONS, ticketCapabilityId, type RegisteredLegacyTool } from './ticket-dispatch.ts'
 import { A2aToolDispatcher, type DispatchCallerContext } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_DEFINITION, A2A_ROOT_TOOL_NAME, legacyAliasDescription, type DescriptionAlias } from './tool-manifest.ts'
@@ -33,6 +34,7 @@ export const PILOT_ALIASES: ReadonlyMap<string, string> = new Map([
   ...SELF_NETWORK_PILOT_ACTIONS.map(([domain, action]) => [selfNetworkCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...BUILDER_READ_PILOT_ACTIONS.map(([domain, action]) => [builderReadCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...MEMBER_CARD_PILOT_ACTIONS.map(([domain, action]) => [memberCardCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
+  ...TEAM_TOOL_PILOT_ACTIONS.map(([domain, action]) => [teamToolCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
 ])
 
 /** Enrolled but keeping their full text: a session that gets no root may still call them (router, assistant: `a2a_whoami`). */
@@ -98,6 +100,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
       enrollSelfNetworkPilot(dispatcher, lookup)
       enrollBuilderReadPilot(dispatcher, lookup)
       enrollMemberCardPilot(dispatcher, lookup)
+      enrollTeamToolPilot(dispatcher, lookup)
       const enrolled = dispatcher.enrolledCapabilityIds()
       if (enrolled.length === 0) return { enrolled, rootRegistered: false }
       registerRootTool(ctx, dispatcher, roleTools)

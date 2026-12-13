@@ -200,7 +200,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_split',
-    description: 'Team router only, and only when a request explicitly asks for separate parts: accept it split into 2–6 parts. The request becomes the parent ticket, which only coordinates; each part is a ticket a member works on (member names one). asked is the request\'s own words that ask for parts, copied exactly — the host refuses a split it cannot find them in. The requester gets one result when every part has ended.',
+    description: alias('superagent_split', 'Team router only, and only when a request explicitly asks for separate parts: accept it split into 2–6 parts. The request becomes the parent ticket, which only coordinates; each part is a ticket a member works on (member names one). asked is the request\'s own words that ask for parts, copied exactly — the host refuses a split it cannot find them in. The requester gets one result when every part has ended.'),
     parameters: {
       trigger_id: { type: 'string', required: true, description: 'The candidate request.' },
       title: { type: 'string', required: true, description: 'The parent ticket\'s title.' },
@@ -223,7 +223,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_route',
-    description: 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop), complete (confirm receipt or completion without opening a ticket, with reason in the request language), or ignore (decline with reason). Items are processed independently.',
+    description: alias('superagent_route', 'Team router only: decide candidates by trigger_id. Each item is one of accept (one ticket for the request: title, scope, reason, acknowledgement in the request language; no implementation plan), attach (ticket_id of an open ticket the message points at or asks for again — a duplicate is attached, never accepted twice), stop (ticket_id a person asked to stop), complete (confirm receipt or completion without opening a ticket, with reason in the request language), or ignore (decline with reason). Items are processed independently.'),
     parameters: {
       items: { type: 'array', required: true, items: { type: 'object', additionalProperties: true }, description: 'Routing items: { trigger_id, kind, title?, scope?, reason?, acknowledgement?, ticket_id?, name?, note?, rules?, repo?, delivery_from?, decision_cards? }. decision_cards (on accept or attach: 1–16 team router/observer decision card IDs) binds those cards to the ticket structurally so stop-hand notices reach the holder even when the ticket prose omits card IDs. delivery_from links an already granted #983 delivery only to its exact named local receiver, without a new grant. repo (owner/name, a repository the team members work in) sends an accepted ticket to a member working in that repository. member names the member the work fits; the ticket then waits for that member. For an inferred candidate, rules names the enabled rules it matches (required to accept; observe mode records it as would-accept); rules: [] records an assessed ignore.' },
     },
@@ -242,7 +242,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_read',
-    description: 'Team router only: read the candidate holding a trigger (kind candidate, trigger_id), one ticket (kind ticket, ticket_id) or the open and recent tickets (kind tickets), one decision card\'s current status (kind card, card_id), or recent decisions and the rules they named (kind decisions).',
+    description: alias('superagent_read', 'Team router only: read the candidate holding a trigger (kind candidate, trigger_id), one ticket (kind ticket, ticket_id) or the open and recent tickets (kind tickets), one decision card\'s current status (kind card, card_id), or recent decisions and the rules they named (kind decisions).'),
     parameters: {
       kind: { type: 'string', required: true, description: 'candidate | ticket | tickets | card | decisions | decision-receipts | outbound_result' },
       trigger_id: { type: 'string', description: 'For kind candidate.' },
@@ -283,7 +283,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_reply',
-    description: 'Team router only: send a short message to the conversation a rule allows — purpose answer (a person\'s question, trigger_id), result (a ticket\'s usable result, ticket_id) or attention (a ticket\'s stored question for a person, ticket_id, question copied exactly — the host puts it in front of your text when the text does not already carry it). Progress stays internal.',
+    description: alias('superagent_reply', 'Team router only: send a short message to the conversation a rule allows — purpose answer (a person\'s question, trigger_id), result (a ticket\'s usable result, ticket_id) or attention (a ticket\'s stored question for a person, ticket_id, question copied exactly — the host puts it in front of your text when the text does not already carry it). Progress stays internal.'),
     parameters: {
       purpose: { type: 'string', required: true, description: 'answer | result | attention' },
       text: { type: 'string', required: true, description: 'The message, in the request\'s language.' },
@@ -319,7 +319,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_note',
-    description: 'Team router only: give an open ticket\'s member a fact it should know (something learned after the ticket was accepted), delivered as "note from the router". It informs and grants nothing: it cannot end, stop or widen the ticket. New work is a new request, not a note.',
+    description: alias('superagent_note', 'Team router only: give an open ticket\'s member a fact it should know (something learned after the ticket was accepted), delivered as "note from the router". It informs and grants nothing: it cannot end, stop or widen the ticket. New work is a new request, not a note.'),
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The open ticket.' },
       text: { type: 'string', required: true, description: 'The fact, in the request\'s language.' },
@@ -337,7 +337,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_status',
-    description: 'Team router only: ask the worker of an idle ticket (ended its turn without a report) for a status report. Wakes no other ticket.',
+    description: alias('superagent_status', 'Team router only: ask the worker of an idle ticket (ended its turn without a report) for a status report. Wakes no other ticket.'),
     parameters: { ticket_id: { type: 'string', required: true } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('superagent status', value) },
     presentCall: args => ({ card: 'generic', title: `superagent status ${String(args.ticket_id)}`, kind: 'other', rawInput: args }),
@@ -460,7 +460,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_request',
-    description: 'Team router only: when a message of the owner in this session asks for work, file it as a request, without first asking whether to open a ticket. It takes no text: the host files their words verbatim, once, and the request comes back to you as a candidate to accept as usual.',
+    description: alias('superagent_request', 'Team router only: when a message of the owner in this session asks for work, file it as a request, without first asking whether to open a ticket. It takes no text: the host files their words verbatim, once, and the request comes back to you as a candidate to accept as usual.'),
     parameters: {},
     output: { ...anyProps, render: (_args, value) => said('superagent request', value) },
     presentCall: () => ({ card: 'generic', title: 'superagent request', kind: 'other', rawInput: {} }),
@@ -474,7 +474,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_assign',
-    description: 'Team router only: give a ticket to another member. A ticket that has not started yet (stage working / queued) can be given to any member at any time, e.g. when it waits for a busy member (superagent_read shows what it waits for under queue). A running ticket moves only when its member left or reported it cannot go on.',
+    description: alias('superagent_assign', 'Team router only: give a ticket to another member. A ticket that has not started yet (stage working / queued) can be given to any member at any time, e.g. when it waits for a busy member (superagent_read shows what it waits for under queue). A running ticket moves only when its member left or reported it cannot go on.'),
     parameters: { ticket_id: { type: 'string', required: true }, member: { type: 'string', required: true, description: 'The member\'s name or id.' }, delivery_from: { type: 'string', description: 'Optional existing #983 delivery id. Dispatch carries the same references only when this local member is the already approved receiver; no new file grant or audience.' } },
     output: { ...anyProps, render: (_args, value) => said('superagent assign', value) },
     presentCall: args => ({ card: 'generic', title: `superagent assign ${String(args.ticket_id)}`, kind: 'other', rawInput: args }),
@@ -488,7 +488,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   const routerScope = (value: unknown): 'team' | 'dispatch' | undefined => value === 'team' || value === 'dispatch' ? value : undefined
   ctx.tools.register(defineTool({
     name: 'superagent_rules_propose',
-    description: 'Team router only: propose the whole new text of the team rules (scope team: rules, a list of { name, text, enabled }) or the dispatch rules (scope dispatch: text). Nothing changes: show the owner the text and wait for their reply.',
+    description: alias('superagent_rules_propose', 'Team router only: propose the whole new text of the team rules (scope team: rules, a list of { name, text, enabled }) or the dispatch rules (scope dispatch: text). Nothing changes: show the owner the text and wait for their reply.'),
     parameters: {
       scope: { type: 'string', required: true, description: 'team | dispatch' },
       rules: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'For scope team: the whole list.' },
@@ -508,7 +508,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'superagent_rules_apply',
-    description: 'Team router only: apply your pending proposal after the owner has agreed to it in this session. Only their own message since the proposal lets it through.',
+    description: alias('superagent_rules_apply', 'Team router only: apply your pending proposal after the owner has agreed to it in this session. Only their own message since the proposal lets it through.'),
     parameters: { scope: { type: 'string', required: true, description: 'team | dispatch' } },
     output: { ...anyProps, render: (_args, value) => said('superagent rules apply', value) },
     presentCall: args => ({ card: 'generic', title: `superagent rules apply ${String(args.scope)}`, kind: 'other', rawInput: args }),
@@ -586,7 +586,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   }
   ctx.tools.register(defineTool({
     name: 'superagent_decision_propose',
-    description: 'Team router only: put a recommendation of yours to the owner as a decision card, with options and the one you recommend. Any recommendation goes this way, not as prose. Once the owner decides, the decision comes back to you as a request to accept.',
+    description: alias('superagent_decision_propose', 'Team router only: put a recommendation of yours to the owner as a decision card, with options and the one you recommend. Any recommendation goes this way, not as prose. Once the owner decides, the decision comes back to you as a request to accept.'),
     parameters: cardParameters,
     output: { ...anyProps, render: (_args, value) => said('decision card', value) },
     presentCall: () => ({ card: 'generic', title: 'decision card', kind: 'other', rawInput: {} }),
@@ -716,7 +716,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Design tool-requests T3: a tool the role's list hides can still be asked for by name; the owner decides on a P0 card.
   ctx.tools.register(defineTool({
     name: 'a2a_tool_request',
-    description: 'Team router only: ask the owner to let this team use a tool that is not on your role\'s list (for example a shell a plugin on this host provides). Name the tool exactly and say why you need it. The owner decides on a P0 decision card; once approved the tool appears in your list. Tools that leave the team (routes, sessions, subagents) are never granted.',
+    description: alias('a2a_tool_request', 'Team router only: ask the owner to let this team use a tool that is not on your role\'s list (for example a shell a plugin on this host provides). Name the tool exactly and say why you need it. The owner decides on a P0 decision card; once approved the tool appears in your list. Tools that leave the team (routes, sessions, subagents) are never granted.'),
     parameters: { name: { type: 'string', required: true, description: 'The exact tool name.' }, why: { type: 'string', required: true, description: 'What you need it for, in a sentence.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => said('a2a_tool_request', value) },
     presentCall: args => ({ card: 'generic', title: `a2a_tool_request ${String(args.name)}`, kind: 'other', rawInput: args }),

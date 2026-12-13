@@ -26,7 +26,7 @@ import { createScope } from '@deepseek-ai/dsh-scope'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
-import { ASSISTANT_TOOLS, ROUTER_TOOLS } from '../../src/superagent/host/role-tools.ts'
+import { ASSISTANT_TOOLS } from '../../src/superagent/host/role-tools.ts'
 import { A2A_BUDGETS, A2A_TOOL_MANIFEST } from '../../src/superagent/host/tool-manifest.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { MockGuiConnection, mockGuiLogin, tmpHome } from './harness.ts'
@@ -172,7 +172,7 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(ours(on[kind]).length, kind).toBeLessThanOrEqual(ours(off[kind]).length + 1)
       expect(others(on[kind]), kind).toEqual(others(off[kind]))
     }
-    expect(Object.fromEntries(KINDS.map(k => [k, hasRoot(on[k])]))).toEqual({ router: false, member: true, observer: true, builder: true, assistant: false, plain: true })
+    expect(Object.fromEntries(KINDS.map(k => [k, hasRoot(on[k])]))).toEqual({ router: true, member: true, observer: true, builder: true, assistant: false, plain: true })
   })
 
   it('keeps the root within its budgets', () => {
@@ -216,8 +216,16 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
         expect(t.description.length, `${kind}:${t.name}`).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
       }
     }
+    const routerTeamTool = (name: string): boolean => /^superagent_(split|route|read|reply|note|status|request|assign|rules_propose|rules_apply|decision_propose)$|^a2a_tool_request$/.test(name)
+    const beforeRouter = chars(off.router.filter(t => routerTeamTool(t.name)))
+    const afterRouter = chars(on.router.filter(t => routerTeamTool(t.name)))
+    expect(beforeRouter).toBeGreaterThan(0)
+    expect(afterRouter).toBeLessThanOrEqual(beforeRouter * 0.2)
+    for (const t of on.router.filter(x => routerTeamTool(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+    }
   })
-
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {
     for (const kind of KINDS) {
       if (hasRoot(on[kind])) expect(bytes(ours(on[kind])), kind).toBeLessThan(bytes(ours(off[kind])))
@@ -226,7 +234,7 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
   })
 
   it('never turns a tool a rootless session may call into a pointer to the root it lacks', () => {
-    const mayCall = { router: ROUTER_TOOLS, assistant: ASSISTANT_TOOLS }
+    const mayCall = { assistant: ASSISTANT_TOOLS }
     expect(KINDS.filter(k => !hasRoot(on[k]))).toEqual(Object.keys(mayCall))
     for (const [kind, allowed] of Object.entries(mayCall) as Array<[Kind, readonly string[]]>) {
       const callable = on[kind].filter(t => OURS.has(t.name) && allowed.includes(t.name))
