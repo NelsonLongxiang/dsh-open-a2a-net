@@ -55,6 +55,14 @@ describe('#929 user ticket stop', () => {
     expect(r.out).toContain('human/stopped')
     expect(r.out + r.err).not.toContain('dshod_')
   })
+  it('accepts the full stopped ID returned for a ticket prefix', async () => {
+    answer.body = { ok: true, ticket: stopped }
+    const prefix = id.slice(0, 8)
+    const result = await run('user', 'ticket', 'stop', '--team', 'ops', prefix, '--reason', 'done')
+    expect(result.code).toBe(0)
+    expect(result.out).toContain(id + '  human/stopped')
+    expect(JSON.parse(seen[0]!.body)).toMatchObject({ teamId: 'ops', ticket_id: prefix })
+  })
   it('returns the actual persisted human stop record as JSON, including an already-stopped ticket', async () => {
     answer.body = { ok: true, ticket: stopped }
     const r = await run('user', 'ticket', 'stop', id, '--team', 'ops', '--reason', 'a later reason', '--json')
