@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CliDepositStore } from '../../src/cli-deposit.ts'
+import { cliRefusal } from '../../src/superagent/host/a2a-source.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
 const SCOUT = 'scout/0123456789abcdef'
@@ -196,5 +197,23 @@ describe('sent journal roll (global review of PR #383, item b)', () => {
     const out = await runCli(['route', 'ops', 'hi'], env)
     expect(out.code).toBe(0)
     expect(out.stderr).toContain('sent journal not written')
+  })
+})
+
+describe('#1338: route --json keeps HTTP 5xx acceptance unknown while preserving structured 200 refusals', () => {
+  it('marks exhausted 5xx JSON as acceptance:unknown so cliRefusal never classifies a crash/proxy 5xx as refused', async () => {
+    let status = 500
+    const h = await host(() => ({ status, body: { error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED' } }))
+    const env = { ...(await scoutEnv(h.url)), A2A_RETRY_BASE_MS: '0' }
+    const crash = await runCli(['route', 'ops/aaaaaaaa', '--json', '--task', 'out-500', '--', 'hello'], env)
+    expect(crash.code).toBe(1)
+    expect(JSON.parse(crash.stdout)).toMatchObject({ acceptance: 'unknown', class: 'retry' })
+    expect(cliRefusal(crash.stdout).refused).toBeUndefined()
+
+    status = 200
+    const refused = await runCli(['route', 'ops/aaaaaaaa', '--json', '--task', 'out-200', '--', 'hello'], env)
+    expect(refused.code).toBe(1)
+    expect(JSON.parse(refused.stdout).acceptance).toBeUndefined()
+    expect(cliRefusal(refused.stdout)).toMatchObject({ refused: true })
   })
 })

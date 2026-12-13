@@ -2317,9 +2317,10 @@ async function sendDirect(verb, body) {
 /** One readable line for a /a2a/direct reply; the raw reply stays one --json away. */
 function printDelivery(verb, res, out) {
   if (has('--json')) {
-    console.log(JSON.stringify({ ...out, class: sendClass(out) }, null, 2))
-    if (exitClass()) { process.exitCode = CLASS_EXIT[sendClass(out)]; return }
-    if (out.delivered !== true) process.exitCode = 1
+    const json = res.status >= 500 && out.acceptance === undefined && out.delivered !== true && out.routed !== true && out.receipt_delivery !== 'not-inserted' ? { ...out, acceptance: 'unknown' } : out
+    console.log(JSON.stringify({ ...json, class: sendClass(json) }, null, 2))
+    if (exitClass()) { process.exitCode = CLASS_EXIT[sendClass(json)]; return }
+    if (json.delivered !== true) process.exitCode = 1
     return
   }
   if (res.status === 401 || res.status === 403) die(`[${verb}] ${keyHint(res.status)}${out.error !== undefined ? ` (${String(out.error)})` : ''}`)

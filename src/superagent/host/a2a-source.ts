@@ -99,14 +99,17 @@ export function runCli(args: string[], env: NodeJS.ProcessEnv, signal?: AbortSig
  * The refusal a `--json` run printed on stdout before exiting non-zero (its `error`, `next` and `task_id`): with `--json`
  * the CLI writes nothing to stderr, so this is the only reason there is.
  */
-export function cliRefusal(stdout: unknown): { summary: string; error?: string; task?: string; delivery?: 'not-sent' } {
+export function cliRefusal(stdout: unknown): { summary: string; error?: string; task?: string; delivery?: 'not-sent'; refused?: true } {
   let out: Record<string, unknown> = {}
   try { const parsed = JSON.parse(typeof stdout === 'string' ? stdout : '') as unknown; if (typeof parsed === 'object' && parsed !== null) out = parsed as Record<string, unknown> } catch { /* not JSON */ }
   const error = typeof out.error === 'string' && out.error !== '' ? out.error : undefined
   const next = typeof out.next === 'string' && out.next !== '' ? out.next : undefined
   const task = typeof out.task_id === 'string' && out.task_id !== '' ? out.task_id : undefined
   const summary = [error ?? (typeof stdout === 'string' && stdout.trim() !== '' ? stdout.trim() : 'no reason given'), ...(next !== undefined ? [`next: ${next}`] : []), ...(task !== undefined ? [`task ${task}`] : [])].join(' · ')
-  return { summary, ...(error !== undefined ? { error } : {}), ...(task !== undefined ? { task } : {}), ...(out.delivery === 'not-sent' && out.acceptance !== 'unknown' && out.delivered !== true && out.routed !== true && out.code !== -32005 && out.task_status !== 'TASK_STATE_DELIVERED' ? { delivery: 'not-sent' as const } : {}) }
+  const cleanFailure = out.acceptance !== 'unknown' && out.acceptance !== 'inserted' && out.delivered !== true && out.routed !== true && out.code !== -32005 && out.code !== -32003 && out.code !== -32011 && out.task_status !== 'TASK_STATE_DELIVERED' && out.task_status !== 'TASK_STATE_COMPLETED' && out.replay !== true && out.received !== true
+  const notSent = out.delivery === 'not-sent' && cleanFailure
+  const refused = !notSent && cleanFailure && error !== undefined && (out.task_status === 'TASK_STATE_FAILED' || out.code === -32001)
+  return { summary, ...(error !== undefined ? { error } : {}), ...(task !== undefined ? { task } : {}), ...(notSent ? { delivery: 'not-sent' as const } : {}), ...(refused ? { refused: true as const } : {}) }
 }
 
 /** The home host refused to forward because the team identity's CLI deposit is not online there (direct-forward.ts). */
@@ -115,7 +118,7 @@ const DEPOSIT_REFUSAL = /not an online local CLI deposit|local CLI deposit expir
 
 /** A route that did not go out: the reason the CLI gave and the task id it used, when it printed one. */
 export class RouteRefused extends Error {
-  constructor(message: string, readonly task?: string, readonly delivery?: 'not-sent') { super(message) }
+  constructor(message: string, readonly task?: string, readonly delivery?: 'not-sent', readonly refused?: true) { super(message) }
 }
 
 export class A2aSource {
@@ -375,7 +378,8 @@ export class A2aSource {
       // A durable approved-outbound task is single-use. Renewal/retry needs a new owner recovery attempt.
       if (task !== undefined) {
         if (error instanceof RouteRefused) throw error
-        throw new RouteRefused(refusal.error !== undefined ? 'a2a-net route refused: ' + refusal.summary : String(error instanceof Error ? error.message : error), task, refusal.task === task ? refusal.delivery : undefined)
+        const taskMatch = refusal.task === undefined || refusal.task === task
+        throw new RouteRefused(refusal.error !== undefined ? 'a2a-net route refused: ' + refusal.summary : String(error instanceof Error ? error.message : error), task, refusal.task === task ? refusal.delivery : undefined, taskMatch ? refusal.refused : undefined)
       }
       if (refusal.error === undefined || !DEPOSIT_REFUSAL.test(refusal.error)) throw this.refused(error, refusal)
       // The home host refused before any dispatch: nothing reached the address. Renew the team identity's deposit there
@@ -391,7 +395,7 @@ export class A2aSource {
 
   private refused(error: unknown, refusal: ReturnType<typeof cliRefusal>, note?: string): Error {
     const base = refusal.error !== undefined ? `a2a-net route refused: ${refusal.summary}` : String(error instanceof Error ? error.message : error)
-    return new RouteRefused(note !== undefined ? `${base} (${note})` : base, refusal.task, refusal.delivery)
+    return new RouteRefused(note !== undefined ? `${base} (${note})` : base, refusal.task, refusal.delivery, refusal.refused)
   }
 
   /**

@@ -617,7 +617,7 @@ export function createSuperagentPane(deps: SuperagentPaneDeps): SuperagentPane {
     for (const outbound of last?.outbound?.filter(row => row.ticketId === ticket.id) ?? []) {
       const detail = el('div', 'wb-sa-hint')
       detail.dataset.outbound = outbound.card
-      const states: Record<string, string> = { waiting: '等待批准', sending: '发送中／待对账', unknown: '接纳未知', failed: '确认未发出或旧失败', sent: '已发送，等回执', answered: '已回执', declined: '未批准' }
+      const states: Record<string, string> = { waiting: '等待批准', sending: '发送中／待对账', unknown: '接纳未知', failed: '确认未发出或旧失败', refused: '对端拒收', sent: '已发送，等回执', answered: '已回执', declined: '未批准' }
       detail.append(el('strong', undefined, '对外请求：' + outbound.address), el('div', undefined, states[outbound.state] ?? outbound.state))
       if (outbound.task !== undefined) detail.append(el('div', undefined, 'task ' + outbound.task))
       if (outbound.error !== undefined) detail.append(el('div', undefined, outbound.error))

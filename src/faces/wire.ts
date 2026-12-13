@@ -1433,7 +1433,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             logger.warn('a2a: direct request callback failed: %s', String(error))
             if (!res.headersSent) {
               res.writeHead(500, { 'Content-Type': 'application/json' })
-              res.end(JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED' }))
+              res.end(JSON.stringify({ error: 'direct request failed before confirmation', code: -32000, task_status: 'TASK_STATE_FAILED', acceptance: 'unknown' }))
             } else if (!res.writableEnded) res.end()
           })
         })
