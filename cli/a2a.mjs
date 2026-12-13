@@ -2281,9 +2281,10 @@ async function sendDirect(verb, body) {
   }
   const out = await replyOf(res)
   if (out.replay !== true) {
-    if (has('--json')) console.log(JSON.stringify({ ...out, class: sendClass(out) }, null, 2))
+    const json = out.code !== -32002 && out.acceptance === undefined ? { ...out, acceptance: 'unknown' } : out
+    if (has('--json')) console.log(JSON.stringify({ ...json, class: sendClass(json) }, null, 2))
     // A task id already used for another message: a receipt says so with 5; a route exits with the class --json printed.
-    if (exitClass()) process.exit(verb === 'receipt' ? RECEIPT_CONFLICT_EXIT : CLASS_EXIT[sendClass(out)])
+    if (exitClass()) process.exit(verb === 'receipt' ? RECEIPT_CONFLICT_EXIT : CLASS_EXIT[sendClass(json)])
     // p1-receipt-cmd: one receipt per task — a follow-up is a new task in the same context, never a second receipt.
     if (verb === 'receipt') die(`[receipt] task ${String(body.task_id)} already carried a different receipt — a task gets one receipt; send any follow-up as a new task in the same context (a2a route <team> … --context <id>)`)
     die(`[${verb}] task ${String(body.task_id)} was already used for a different message (or with${body.wait === true ? 'out' : ''} --sync) — not sent; drop --task to send it as a new task`)

@@ -215,5 +215,11 @@ describe('#1338: route --json keeps HTTP 5xx acceptance unknown while preserving
     expect(refused.code).toBe(1)
     expect(JSON.parse(refused.stdout).acceptance).toBeUndefined()
     expect(cliRefusal(refused.stdout)).toMatchObject({ refused: true })
+
+    status = 409
+    const fenced = await runCli(['route', 'ops/aaaaaaaa', '--json', '--task', 'out-409', '--', 'hello'], env)
+    expect(fenced.code).toBe(1)
+    expect(JSON.parse(fenced.stdout)).toMatchObject({ acceptance: 'unknown', class: 'retry' })
+    expect(cliRefusal(fenced.stdout).refused).toBeUndefined()
   })
 })

@@ -19,7 +19,7 @@
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
-    "src/faces/wire.ts": "9712f53ea3dcc9329bf02f40c7121634214fb197cb553b1e2a5c71f6f54c7ed6",
+    "src/faces/wire.ts": "7ff17feaea39c729c85a4dac33b430774ad1b837175b0997d09e2821724a917a",
     "src/faces/canvas-notify.ts": "a2d48ce350964c56545e23aa9f4a7355b51eca24f15c22c7770e6721dcf4c371",
     "src/task-auth.ts": "4afd49daf225a1f7fcdfe5900544319caea20858badec9c4be84c5dd55bcb726",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
