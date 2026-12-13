@@ -187,6 +187,15 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(before, kind).toBeGreaterThan(0)
       expect(chars(on[kind].filter(t => pilot(t.name))), kind).toBeLessThanOrEqual(before * 0.2)
     }
+    const builderRead = (name: string): boolean => name === 'superagent_org_read' || name === 'superagent_rule_templates' || name === 'superagent_net_doctor'
+    const beforeRead = chars(off.builder.filter(t => builderRead(t.name)))
+    const afterRead = chars(on.builder.filter(t => builderRead(t.name)))
+    expect(beforeRead).toBeGreaterThan(0)
+    expect(afterRead).toBeLessThanOrEqual(beforeRead * 0.2)
+    for (const t of on.builder.filter(x => builderRead(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a builder/'), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+    }
   })
 
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {
