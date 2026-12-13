@@ -1,0 +1,412 @@
+// @vitest-environment node
+/**
+ * #838 S2a-4: unit & security contract tests for `src/faces/pair.ts`
+ * (`GET`/`POST /__dsh_a2a/pair` and `POST /a2a/pair/propose`).
+ */
+import { generateKeyPairSync, type KeyObject } from 'node:crypto'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { afterEach, describe, expect, it } from 'vitest'
+import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
+import { encodePublicKey, signCard } from '../../src/card.ts'
+import { pairRefusalNext, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
+import { PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, type PairBlueprint, type SignedPairBlueprint } from '../../src/pair-blueprint.ts'
+import { hostKeyFingerprint, PAIR_RATE_PER_SOURCE, PENDING_PER_SOURCE_MAX, PENDING_TTL_MS, type PairInvite } from '../../src/pair-intake.ts'
+import { PairedPeers } from '../../src/paired-peers.ts'
+import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import type { NetworkSettings } from '../../src/superagent/host/staffing.ts'
+import type { A2aPeerCard } from '../../src/types.ts'
+
+const OWNER_HDR = 'x-test-owner'
+const API_HDR = 'x-test-api'
+type Handler = (req: unknown, res: unknown) => void | Promise<void>
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+interface FakeHost {
+  readonly key: KeyObject
+  readonly publicKey: string
+  readonly fp8: string
+  readonly fingerprint: string
+  readonly team: string
+  readonly baseUrl: string
+  readonly hostId: string
+  readonly dir: string
+  readonly pairedPath: string
+  network: NetworkSettings
+  writeError?: string
+  readonly card: A2aPeerCard
+  readonly fetchedUrls: string[]
+  readonly logs: string[]
+  call: (path: string, method: string, body?: unknown, options?: { headers?: Record<string, string>; remoteAddress?: string; rawBody?: string }) => Promise<{ status: number; body: Record<string, unknown>; headers: Record<string, unknown> }>
+}
+
+function makeHost(opts: {
+  team: string
+  baseUrl: string
+  now: () => number
+  cards?: Map<string, A2aPeerCard>
+  peerRouter?: (url: string, init?: RequestInit) => Promise<Response>
+  withConnection?: boolean
+}): FakeHost {
+  const dir = mkdtempSync(join(tmpdir(), `pair-face-${opts.team}-`))
+  dirs.push(dir)
+  const { privateKey, publicKey: pubObj } = generateKeyPairSync('ed25519')
+  const publicKey = encodePublicKey(pubObj)
+  const fp8 = canvasOwnerFingerprint(publicKey)
+  const fingerprint = hostKeyFingerprint(publicKey)!
+  const hostId = `${opts.team}@${fp8}`
+  const pairedPath = join(dir, 'paired-peers.json')
+  const card = signCard({
+    name: `Host ${opts.team}`,
+    session: `sess-${opts.team}`,
+    team: opts.team,
+    peers: [],
+  }, privateKey, { now: opts.now() })
+  const routes: Record<string, Handler> = {}
+  const fetchedUrls: string[] = []
+  const logs: string[] = []
+  let nonceSeq = 0
+  let pairSeq = 0
+
+  const host: FakeHost = {
+    key: privateKey,
+    publicKey,
+    fp8,
+    fingerprint,
+    team: opts.team,
+    baseUrl: opts.baseUrl,
+    hostId,
+    dir,
+    pairedPath,
+    network: { peers: [], announce: false, teamScope: true, originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} },
+    card,
+    fetchedUrls,
+    logs,
+    call: async (path, method, body, options = {}) => {
+      const raw = options.rawBody ?? (body === undefined ? '' : JSON.stringify(body))
+      const stream = Readable.from(raw === '' ? [] : [Buffer.from(raw, 'utf8')]) as Readable & Record<string, unknown>
+      stream.method = method
+      stream.url = path
+      stream.headers = options.headers ?? {}
+      stream.socket = { remoteAddress: options.remoteAddress ?? '127.0.0.1' }
+      return await new Promise((resolve) => {
+        let status = 0
+        let sentHeaders: Record<string, unknown> = {}
+        const res = {
+          writeHead: (s: number, h: Record<string, unknown> = {}) => { status = s; sentHeaders = h },
+          end: (text: string) => { resolve({ status, body: JSON.parse(text) as Record<string, unknown>, headers: sentHeaders }) },
+        }
+        void routes[path]!(stream, res)
+      })
+    },
+  }
+
+  const connection = {
+    browserPeer: { id: 'owner' },
+    admit: (req: { headers: Record<string, string> }) => {
+      if (req.headers[OWNER_HDR] === '1') return { peer: { id: 'owner' } }
+      if (req.headers[API_HDR] === '1') return { peer: { id: 'api-operator' } }
+      return { rejection: 401 as const }
+    },
+  }
+
+  const deps: PairFaceDeps = {
+    ctx: {
+      effect: (fn: () => unknown) => fn(),
+      get: (name: string) => (name === 'connection' && opts.withConnection !== false ? connection : undefined),
+    } as never,
+    controlRoute: fn => fn,
+    nodePrivateKey: privateKey,
+    ownTeam: () => host.team,
+    ownCardUrl: () => host.baseUrl,
+    currentNetwork: () => host.network,
+    writeNetwork: patch => {
+      if (host.writeError !== undefined) return { ok: false, error: host.writeError }
+      host.network = { ...host.network, ...patch }
+      return { ok: true }
+    },
+    pairedPeersPath: pairedPath,
+    fetchCard: async url => {
+      fetchedUrls.push(url)
+      return opts.cards?.get(url)
+    },
+    peerFetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (opts.peerRouter !== undefined) return await opts.peerRouter(url, init)
+      throw new Error(`unexpected peerFetch to ${url}`)
+    }) as typeof globalThis.fetch,
+    logger: { info: m => logs.push(`INFO:${m}`), warn: m => logs.push(`WARN:${m}`) },
+    now: opts.now,
+    nonce: () => `nonce-${String(++nonceSeq).padStart(4, '0')}`,
+    pairId: () => `pair_${String(++pairSeq).padStart(16, '0')}`,
+  }
+
+  registerPairFaces({ register: (row: { path: string; handler: Handler }) => { routes[row.path] = row.handler; return () => {} } } as never, deps)
+  return host
+}
+
+const ownerHeaders = { [OWNER_HDR]: '1' }
+
+function signProposal(a: FakeHost, b: FakeHost, now: number, pairId = 'pair_0000000000000099', signer: 0 | 1 = 0): SignedPairBlueprint {
+  const fields: PairBlueprint = {
+    v: PAIR_VERSION,
+    pairId,
+    issuedAt: now,
+    expires: now + PAIR_TTL_MAX_MS,
+    hosts: [{ id: a.hostId, publicKey: a.publicKey }, { id: b.hostId, publicKey: b.publicKey }],
+    ops: [
+      [{ op: 'network.peer.add', params: { url: b.baseUrl } }],
+      [{ op: 'network.peer.add', params: { url: a.baseUrl } }],
+    ],
+    signer,
+  }
+  const signed = signPairBlueprint(fields, signer === 0 ? a.key : b.key)
+  if ('ok' in signed) throw new Error(signed.detail)
+  return signed
+}
+
+describe('#838 S2a-4 pair faces — auth & browser-owner enforcement', () => {
+  it('refuses unauthenticated callers, API peers, owner-delegate tokens, and missing connection service', async () => {
+    const now = 1_700_000_000_000
+    const host = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => now })
+    const noConn = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => now, withConnection: false })
+
+    expect((await host.call('/__dsh_a2a/pair', 'GET')).status).toBe(401)
+    expect((await host.call('/__dsh_a2a/pair', 'GET', undefined, { headers: { [API_HDR]: '1' } })).status).toBe(403)
+    expect((await host.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: { [OWNER_DELEGATE_HEADER]: 'dshod_x' } })).status).toBe(403)
+    expect((await host.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: { ...ownerHeaders, [OWNER_DELEGATE_HEADER]: 'dshod_x' } })).status).toBe(403)
+    expect((await noConn.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).status).toBe(503)
+
+    const ok = await host.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })
+    expect(ok.status).toBe(200)
+    expect(ok.body.own).toMatchObject({ hostId: host.hostId, fingerprint: host.fingerprint })
+  })
+
+  it('every refusal on /__dsh_a2a/pair carries a concrete next step', async () => {
+    const now = 1_700_000_000_000
+    const host = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => now })
+    const m = await host.call('/__dsh_a2a/pair', 'DELETE', undefined, { headers: ownerHeaders })
+    expect(m.status).toBe(405)
+    expect(typeof m.body.next).toBe('string')
+    const act = await host.call('/__dsh_a2a/pair', 'POST', { action: 'bogus' }, { headers: ownerHeaders })
+    expect(act.status).toBe(400)
+    expect(act.body.next).toBe(pairRefusalNext('action'))
+    const big = await host.call('/__dsh_a2a/pair', 'POST', undefined, { headers: ownerHeaders, rawBody: 'x'.repeat(PAIR_WIRE_MAX + 1) })
+    expect(big.status).toBe(413)
+    expect(big.body.next).toBe(pairRefusalNext('too-large'))
+  })
+})
+
+describe('#838 S2a-4 pair faces — bilateral flow, wire gates, and rollback', () => {
+  it('completes invite -> propose -> pending -> accept, applying only each host half and writing paired-peers.json', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    let hostB!: FakeHost
+    const hostA = makeHost({
+      team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards,
+      peerRouter: async (url, init) => {
+        expect(url).toBe('http://beta.test:2/a2a/pair/propose')
+        const res = await hostB.call('/a2a/pair/propose', 'POST', undefined, { rawBody: String(init?.body ?? ''), remoteAddress: '10.0.0.1' })
+        return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    // 1. Host B issues an invite (Cache-Control: no-store)
+    const invRes = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })
+    expect(invRes.status).toBe(200)
+    expect(invRes.headers['Cache-Control']).toBe('no-store')
+    const invite = invRes.body.invite as PairInvite
+    expect(invite.fingerprint).toBe(hostB.fingerprint)
+
+    // 2. Host A proposes using B's invite
+    const propRes = await hostA.call('/__dsh_a2a/pair', 'POST', { action: 'propose', invite, targetUrl: hostB.baseUrl }, { headers: ownerHeaders })
+    expect(propRes.status).toBe(200)
+    expect(propRes.body).toMatchObject({ ok: true, state: 'proposed', takesEffect: 'at once' })
+    const pairId = propRes.body.pairId as string
+    // Host A applied ONLY A's half; Host B has written ZERO config and ZERO paired-peers.json until B's owner accepts!
+    expect(hostA.network.peers).toEqual([hostB.baseUrl])
+    expect(hostB.network.peers).toEqual([])
+    expect(existsSync(hostB.pairedPath)).toBe(false)
+
+    // 3. Host B inspects GET /__dsh_a2a/pair -> sees pending card with ONLY B's half ops
+    const listB = await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })
+    expect(listB.status).toBe(200)
+    expect(listB.body.pending).toEqual([
+      expect.objectContaining({
+        pairId,
+        source: '10.0.0.1',
+        fromUrl: hostA.baseUrl,
+        ops: [{ op: 'network.peer.add', params: { url: hostA.baseUrl } }],
+      }),
+    ])
+
+    // 4. Host B accepts -> applies ONLY B's half and writes B's paired-peers.json
+    const accRes = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId }, { headers: ownerHeaders })
+    expect(accRes.status).toBe(200)
+    expect(accRes.body).toMatchObject({ ok: true, pairId, state: 'accepted', takesEffect: 'at once' })
+    expect(hostB.network.peers).toEqual([hostA.baseUrl])
+    expect(new PairedPeers(hostA.pairedPath, () => clock).lookup(hostB.baseUrl)).toMatchObject({ state: 'active', peer: { id: pairId, publicKey: hostB.publicKey } })
+    expect(new PairedPeers(hostB.pairedPath, () => clock).lookup(hostA.baseUrl)).toMatchObject({ state: 'active', peer: { id: pairId, publicKey: hostA.publicKey } })
+    expect((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending).toEqual([])
+  })
+
+  it('wire intake: rate-limits BEFORE body/card fetch, refuses bad/replayed/expired invites with opaque 404 and zero SSRF', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    const hostC = makeHost({ team: 'gamma', baseUrl: 'http://gamma.test:3', now: () => clock, cards })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    cards.set(hostC.baseUrl, hostC.card)
+
+    // Unknown invite -> opaque 404 AND zero outbound fetchCard calls (no SSRF!)
+    const bp1 = signProposal(hostA, hostB, clock, 'pair_0000000000000001')
+    const unknown = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: 'bogus', fingerprint: hostB.fingerprint }, fromUrl: hostA.baseUrl, blueprint: bp1 }, { remoteAddress: '10.1.0.1' })
+    expect(unknown).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    expect(hostB.fetchedUrls).toEqual([])
+
+    // Spoofed signer (claims B signed it instead of A) -> opaque 404, zero SSRF, invite not spent
+    const invRes = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })
+    const invite = invRes.body.invite as PairInvite
+    const spoofed = signProposal(hostA, hostB, clock, 'pair_0000000000000002', 1)
+    const spoofRes = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invite.nonce, fingerprint: invite.fingerprint }, fromUrl: hostA.baseUrl, blueprint: spoofed }, { remoteAddress: '10.1.0.2' })
+    expect(spoofRes).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    expect(hostB.fetchedUrls).toEqual([])
+
+    // Valid invite spent once, then replayed -> second gets opaque 404 with zero second card fetch
+    const first = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invite.nonce, fingerprint: invite.fingerprint }, fromUrl: hostA.baseUrl, blueprint: bp1 }, { remoteAddress: '10.1.0.3' })
+    expect(first).toMatchObject({ status: 200, body: { ok: true, pairId: bp1.pairId, state: 'pending' } })
+    expect(hostB.fetchedUrls).toEqual([hostA.baseUrl])
+    const replay = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invite.nonce, fingerprint: invite.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000003') }, { remoteAddress: '10.1.0.4' })
+    expect(replay).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    expect(hostB.fetchedUrls).toEqual([hostA.baseUrl])
+
+    // Card key mismatch on first-contact (fromUrl serves hostC's card instead of hostA's) -> opaque 404, not queued
+    const inv2 = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const mismatch = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: inv2.nonce, fingerprint: inv2.fingerprint }, fromUrl: hostC.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000004') }, { remoteAddress: '10.1.0.5' })
+    expect(mismatch).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    expect(((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending as unknown[]).length).toBe(1)
+
+    // Sliding-window rate limit fires on (PAIR_RATE_PER_SOURCE + 1)th hit from same observed source -> 429 BEFORE body/fetch
+    const beforeFetches = hostB.fetchedUrls.length
+    for (let i = 0; i < PAIR_RATE_PER_SOURCE; i += 1) {
+      const r = await hostB.call('/a2a/pair/propose', 'POST', { garbage: true }, { remoteAddress: '10.9.9.9' })
+      expect(r.status).toBe(404)
+    }
+    const limited = await hostB.call('/a2a/pair/propose', 'POST', { garbage: true }, { remoteAddress: '10.9.9.9' })
+    expect(limited).toMatchObject({ status: 429, body: { ok: false, error: 'rate-limited' } })
+    expect(hostB.fetchedUrls.length).toBe(beforeFetches)
+  })
+
+  it('enforces pending per-source cap (3), pending expiry (24h), reject, revoke tombstone, unpair refusal, replaceRevoked, unreadable book, and rollback', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    // Queue PENDING_PER_SOURCE_MAX (3) from same source; 4th from same source is refused with opaque 404 without evicting older entries
+    for (let i = 1; i <= PENDING_PER_SOURCE_MAX; i += 1) {
+      const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      const pid = `pair_${String(i).padStart(16, '0')}`
+      const res = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: inv.nonce, fingerprint: inv.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, pid) }, { remoteAddress: '10.2.0.1' })
+      expect(res.status).toBe(200)
+    }
+    const inv4 = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const fourth = await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: inv4.nonce, fingerprint: inv4.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000004') }, { remoteAddress: '10.2.0.1' })
+    expect(fourth).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+    const list3 = (await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending as Array<{ pairId: string }>
+    expect(list3.map(e => e.pairId)).toEqual(['pair_0000000000000001', 'pair_0000000000000002', 'pair_0000000000000003'])
+
+    // Reject #1 -> zero config change; accept #2 -> writes network + paired-peers.json
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'reject', pairId: 'pair_0000000000000001' }, { headers: ownerHeaders })).status).toBe(200)
+    expect(hostB.network.peers).toEqual([])
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000002' }, { headers: ownerHeaders })).status).toBe(200)
+    expect(hostB.network.peers).toEqual([hostA.baseUrl])
+
+    // Revoke writes tombstone; unpair refuses tombstone (409 revoked); re-accepting without replaceRevoked refuses
+    const rev = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: 'pair_0000000000000002' }, { headers: ownerHeaders })
+    expect(rev.status).toBe(200)
+    expect((rev.body.peer as { revokedAt: string | null }).revokedAt).not.toBeNull()
+    const unp = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: 'pair_0000000000000002' }, { headers: ownerHeaders })
+    expect(unp).toMatchObject({ status: 409, body: { ok: false, code: 'revoked' } })
+
+    // Remove peer from hostB.network so #3's op can apply cleanly, then verify replaceRevoked gate
+    hostB.network = { ...hostB.network, peers: [] }
+    const noReplace = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000003' }, { headers: ownerHeaders })
+    expect(noReplace).toMatchObject({ status: 409, body: { ok: false, code: 'revoked' } })
+    expect(hostB.network.peers).toEqual([])
+    const replaced = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000003', replaceRevoked: true }, { headers: ownerHeaders })
+    expect(replaced.status).toBe(200)
+    expect(hostB.network.peers).toEqual([hostA.baseUrl])
+
+    // Active unpair succeeds
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'unpair', id: 'pair_0000000000000003' }, { headers: ownerHeaders })).status).toBe(200)
+
+    // Corrupt paired-peers.json -> GET reports unreadable, wire intake refuses, control ops refuse without overwriting
+    writeFileSync(hostB.pairedPath, '{corrupt', { mode: 0o600 })
+    const badGet = await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })
+    expect(badGet.body.paired).toEqual({ ok: false, code: 'unreadable' })
+    const badRevoke = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'revoke', id: 'pair_0000000000000003' }, { headers: ownerHeaders })
+    expect(badRevoke).toMatchObject({ status: 503, body: { ok: false, code: 'unreadable' } })
+    expect(readFileSync(hostB.pairedPath, 'utf8')).toBe('{corrupt')
+
+    // Pending entry survives past the 15-minute wire TTL (owner has 24h PENDING_TTL_MS to confirm) and drops at 24h boundary.
+    rmSync(hostB.pairedPath, { force: true })
+    hostB.network = { ...hostB.network, peers: [] }
+    clock += 120_000 // clear rate-limit window
+    const invWait = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    expect((await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invWait.nonce, fingerprint: invWait.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000005') }, { remoteAddress: '10.3.0.1' })).status).toBe(200)
+    const invDrop = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    expect((await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invDrop.nonce, fingerprint: invDrop.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000006') }, { remoteAddress: '10.3.0.1' })).status).toBe(200)
+
+    // After 2 hours (well past 15m PAIR_TTL_MAX_MS, inside 24h PENDING_TTL_MS), Host B's owner can still accept #5.
+    clock += 2 * 60 * 60_000
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000005' }, { headers: ownerHeaders })).status).toBe(200)
+    // At exact 24h PENDING_TTL_MS boundary, remaining pending #6 is gone (404 unknown on accept).
+    clock += PENDING_TTL_MS - 2 * 60 * 60_000
+    expect((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending).toEqual([])
+    expect((await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000006' }, { headers: ownerHeaders }))).toMatchObject({ status: 404, body: { ok: false, code: 'unknown' } })
+
+    // Wire intake still rejects an invite/blueprint once 15m PAIR_TTL_MAX_MS has elapsed.
+    const invExp = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const bpExp = signProposal(hostA, hostB, clock, 'pair_0000000000000007')
+    clock += PAIR_TTL_MAX_MS
+    expect((await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: invExp.nonce, fingerprint: invExp.fingerprint }, fromUrl: hostA.baseUrl, blueprint: bpExp }, { remoteAddress: '10.3.0.2' }))).toMatchObject({ status: 404, body: { ok: false, error: 'not found' } })
+  })
+
+  it('rolls back writeNetwork if paired-peers.json persistence throws', async () => {
+    const clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+
+    const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    expect((await hostB.call('/a2a/pair/propose', 'POST', { invite: { nonce: inv.nonce, fingerprint: inv.fingerprint }, fromUrl: hostA.baseUrl, blueprint: signProposal(hostA, hostB, clock, 'pair_0000000000000009') }, { remoteAddress: '10.4.0.1' })).status).toBe(200)
+
+    // Make hostB's dir read-only so PairedPeers.save() fails on temp file creation
+    chmodSync(hostB.dir, 0o500)
+    try {
+      const failed = await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'accept', pairId: 'pair_0000000000000009' }, { headers: ownerHeaders })
+      expect(failed).toMatchObject({ status: 500, body: { ok: false, code: 'write-failed' } })
+      // Network state was rolled back cleanly AND the pending proposal was kept for inspection/retry.
+      expect(hostB.network.peers).toEqual([])
+      expect(((await hostB.call('/__dsh_a2a/pair', 'GET', undefined, { headers: ownerHeaders })).body.pending as Array<{ pairId: string }>).map(e => e.pairId)).toEqual(['pair_0000000000000009'])
+    } finally {
+      chmodSync(hostB.dir, 0o700)
+    }
+  })
+})
