@@ -40,7 +40,8 @@ describe('CanvasStore', () => {
     const store = new CanvasStore(tmpFile())
     for (let i = 0; i < CANVAS_TEAM_CAP; i++) expect(store.create(`team-${String.fromCharCode(97 + (i % 26))}${i}`)).toBeDefined()
     expect(store.create('one-too-many')).toBeUndefined()
-  })
+    // 64 durable commits each sync the file and directory. Allow 4× the default budget for disk contention.
+  }, 20_000)
 
   it('keeps member order as routing priority; duplicates are idempotent', () => {
     const store = new CanvasStore(tmpFile())

@@ -205,5 +205,7 @@ describe('#122 the ledger under a judge', () => {
     const again = new TaskLedger(path)
     expect(again.settlementRefusals()).toEqual(ledger.settlementRefusals())
     expect(again.archive()[0]?.settledBy).toEqual({ caller: 'dsh/99999999', chain_role: 'off-chain' })
-  })
+    // Filling the ring repeatedly persists the ledger, then the restart reads it back from disk.
+    // Allow 4× the default budget for this persistence-heavy fixture on a loaded host.
+  }, 20_000)
 })

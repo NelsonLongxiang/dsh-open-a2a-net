@@ -32,7 +32,18 @@ async function team(options: { declares?: readonly string[]; profiled?: boolean;
   cleanupBeforeTempDirs(() => host.stop())
   expect(host.saveSettings({ canvas: 'team', router: 'session-r', sources: { a2a: true }, acceptMode: 'auto', bots: { a2a: [bot] }, rules: [{ name: 'deps', text: 'Do what the market dispatches.' }],
     ...(options.profiled === true ? { profiles: { 'session-a': { role: '写作' }, 'session-b': { role: '审校' } } } : {}) }, () => true)).toMatchObject({ ok: true })
-  const settle = async () => { for (let i = 0; i < 20; i++) { host.pass(); await new Promise(r => setTimeout(r, 5)) } }
+  const settle = async () => {
+    // The fixture drives host passes itself. Advance the polling delay without sleeping on the host clock.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      for (let i = 0; i < 20; i++) {
+        host.pass()
+        await vi.advanceTimersByTimeAsync(5)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  }
   const receive = (task: string, text: string, opts: { context?: string; proof?: string } = {}) => {
     const context = opts.context ?? `ctx-${task}`
     const id = key('a2a', bot, task)
