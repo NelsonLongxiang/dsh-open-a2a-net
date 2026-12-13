@@ -274,7 +274,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `GET /__dsh_a2a/user/session` | #951 S1：读一页会话转录，`?id=&before=&limit=&chars=`（条目带序号；`before` 向前翻页，`stale` 表示日志在游标下变过；`chars` 至多 4000）。属主证明与审计同列表。 |
 | `GET /__dsh_a2a/user/session/state` | 属主鉴权并审计的单席状态读取（`?id=`）。只返回可取得的运行状态、排队计数和来源种类计数，缺省字段表示未知。 |
 | `POST /__dsh_a2a/user/session/model` | 核验属主权限及在线、已加入目标后，返回 `501 no-model-api`。实际单席选模延期。 |
-| `POST /__dsh_a2a/user/session/prompt` | #951 S1：`{ id, mode: 'steer'|'queue'|'trigger', text, request_id? }` 把一行话放进在线且已加入的席位，首行 `[来源：属主授权的运维 CLI · <代理名> · mode]`，`source.kind` 为 `a2a-owner-proxy`。被拒的请求不写审计：id/mode/text 400、未知 404、已归档 / 未加入 / 未在线 409、同一 request_id 换了内容 409。受理的在投递前写审计（动作、目标、大小、SHA-256，从不写原文）；请求体上限 100 000 字节，文本 8000 字。 |
+| `POST /__dsh_a2a/user/session/prompt` | #951 S1：`{ id, mode: 'steer'|'queue'|'trigger', text, request_id? }` 把一行话放进在线且已加入的席位，首行按已验证的授权渠道标明来源（属主委托为 `[来源：属主授权的运维 CLI · <代理名> · mode]`，属主浏览器登录为 `[来源：属主浏览器登录 · browser-owner · mode]`），`source.kind` 为 `a2a-owner-proxy`。被拒的请求不写审计：id/mode/text 400、未知 404、已归档 / 未加入 / 未在线 409、同一 request_id 换了内容 409。受理的在投递前写审计（动作、目标、大小、SHA-256，从不写原文）；请求体上限 100 000 字节，文本 8000 字。 |
 | `POST /__dsh_a2a/user/session/release` | 属主鉴权并审计的条件投递。`action: arm` 接收 `id`、`text`、`when`（`idle:` 或 `at:`）、`then` 和可选 `expires_hours`、`request_id`；`action: withdraw` 接收 `release` 以撤回已挂起项。 |
 | `GET /__dsh_a2a/user/session/releases` | 属主鉴权并审计的条件投递列表。支持 `?id=`，只返回元数据。尝试结果未知时不会重投。 |
 | `POST /__dsh_a2a/user/session/stop` | 属主鉴权并审计的单席取消请求（`id`、可选 `request_id`）。保留排队中的消息，空闲时返回 `stopped: false`。 |

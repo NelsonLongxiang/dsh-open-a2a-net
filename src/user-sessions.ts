@@ -152,17 +152,20 @@ export function lastTurnReason(events: readonly unknown[]): string | undefined {
   return undefined
 }
 
+export type OwnerPromptChannel = 'delegate' | 'browser'
+
 const sanitizeMarkerPart = (text: string): string => text.replace(/[\u0000-\u001f\u007f\]\[]/g, ' ').trim().slice(0, 64)
 
 /**
- * The neutral provenance line (#1341): states the authorization channel (owner-authorized ops CLI), the verified identity
- * (delegate and optional onBehalfOf), and the delivery mode. Delegate names are the owner's own words; control characters
- * and brackets are replaced.
+ * The neutral provenance line (#1341): states the verified authorization channel (browser owner login vs owner-authorized
+ * ops CLI delegate), the verified identity (and optional onBehalfOf), and the delivery mode. Delegate names are the
+ * owner's own words; control characters and brackets are replaced.
  */
-export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf): string {
+export function ownerPromptMarker(name: string, mode: OwnerPromptMode, onBehalfOf?: OnBehalfOf, channel: OwnerPromptChannel = 'delegate'): string {
+  const origin = channel === 'browser' ? '属主浏览器登录' : '属主授权的运维 CLI'
   const who = sanitizeMarkerPart(name)
   const behalf = onBehalfOf === undefined ? '' : `${sanitizeMarkerPart(onBehalfOf.name)} · `
-  return `[来源：属主授权的运维 CLI · ${who} · ${behalf}${mode}]`
+  return `[来源：${origin} · ${who} · ${behalf}${mode}]`
 }
 
 export interface OwnerPromptInput {
@@ -254,9 +257,10 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     // A notice that cannot be made never stops the owner's line.
     let notice: string | undefined
     try { notice = deps.ticketNotice?.(id, text) } catch { /* delivered without it */ }
+    const channel: OwnerPromptChannel = input.delegate.id === null ? 'browser' : 'delegate'
     const message: UserMessage = {
       id: MessageId(`a2a-owner-proxy-${randomUUID()}`), role: 'user',
-      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf)}\n${notice === undefined ? '' : `${notice}\n`}${text}` }],
+      content: [{ type: 'text', text: `${ownerPromptMarker(input.delegate.name, mode, input.onBehalfOf, channel)}\n${notice === undefined ? '' : `${notice}\n`}${text}` }],
       source: { kind: 'a2a-owner-proxy', delegateName: input.delegate.name, ...(input.delegate.id !== null ? { delegateId: input.delegate.id } : {}), mode, ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }) },
     }
     // Registered after the audit line and before the delivery, in one synchronous stretch: a concurrent retry sees it, a throw below undoes it.

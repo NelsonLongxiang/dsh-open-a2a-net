@@ -236,6 +236,7 @@ describe('prompt', () => {
     expect((await prompt({}, { cookie: 'login=ok' })).status).toBe(200)
     expect(audit()[0]).toMatchObject({ id: null, name: 'browser-owner', action: 'prompt-steer' })
     expect(agent.steer.mock.calls[0]![0].source).toMatchObject({ delegateName: 'browser-owner' }); expect(agent.steer.mock.calls[0]![0].source).not.toHaveProperty('delegateId')
+    expect(agent.steer.mock.calls[0]![0].content[0].text).toBe('[来源：属主浏览器登录 · browser-owner · steer]\n看一下 #12')
   })
   it.each([
     ['unknown', { id: UNKNOWN }, 404], ['archived', { id: ARCHIVED }, 409], ['live not joined', { id: UNJOINED }, 409], ['cold', { id: COLD }, 409],

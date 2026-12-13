@@ -35,8 +35,8 @@ export interface AssistantPrompt {
   readonly request_id: string
 }
 
-/** How the owner's own delegated line opens (`ownerPromptMarker`, #1341 neutral provenance + legacy marker), after look-alike spellings are folded. */
-const OWNER_MARKER = /[\[【〔]\s*(?:来\s*源\s*[:：]\s*属\s*主\s*授\s*权|属\s*主\s*代\s*输\s*入)/
+/** How the owner's own delegated or browser-login line opens (`ownerPromptMarker`, #1341 neutral provenance + legacy marker), after look-alike spellings are folded. */
+const OWNER_MARKER = /[\[【〔]\s*(?:来\s*源\s*[:：]\s*属\s*主\s*(?:授\s*权|浏\s*览\s*器)|属\s*主\s*代\s*输\s*入)/
 /** Characters that show nothing (Unicode's default-ignorable ones: zero-width, direction controls, variation selectors, tags, …): removed before looking for the owner's marker, so they cannot split it. */
 const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu
 
