@@ -20,6 +20,8 @@ export const METER_SOURCES = 64
 
 const NAME_SHAPE = /^[a-z0-9-]+$/i
 const clip = (text: string): string => text.slice(0, 200)
+// Use the same UTF-16 code-unit order on every host.
+const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
 
 export type ClaimForm = 'bound' | 'unbound' | 'noEnvelope'
 
@@ -93,7 +95,7 @@ export class OriginClaimMeter {
    * @param peers - peers this host holds a card of.
    */
   reading(ownTeam: string, peers: Iterable<{ readonly url: string; readonly team: string }>): OriginClaimReading {
-    const all = [...this.rows.values()].sort((a, b) => a.source.localeCompare(b.source) || a.team.localeCompare(b.team))
+    const all = [...this.rows.values()].sort((a, b) => compare(a.source, b.source) || compare(a.team, b.team))
     const uncountable: UncountableHost[] = []
     if (!NAME_SHAPE.test(ownTeam)) uncountable.push({ source: 'this host', team: clip(ownTeam) })
     for (const peer of peers) if (!NAME_SHAPE.test(peer.team)) uncountable.push({ source: clip(peer.url), team: clip(peer.team) })

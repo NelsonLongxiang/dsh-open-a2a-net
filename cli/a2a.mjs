@@ -436,7 +436,7 @@ function loadSkills(roots) {
       } catch { /* unreadable: skip */ }
     }
   }
-  out.sort((a, b) => a.name.localeCompare(b.name))
+  out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   return out
 }
 
@@ -1272,9 +1272,11 @@ async function cmdUser() {
     if (op === 'stop') {
       if (id === undefined || id.trim() === '' || rest.length !== 0 || team === undefined || reason === undefined || reason.trim() === '') usage('usage: a2a user ticket stop --team ID <ticket id> --reason TEXT')
       const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'stop', teamId: team, ticket_id: id, reason })
-      const confirmed = reply.ok === true && reply.ticket?.id === id && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
+      const stoppedId = reply.ticket?.id
+      const matches = typeof stoppedId === 'string' && (stoppedId === id || (id.length >= 8 && stoppedId.startsWith(id)))
+      const confirmed = reply.ok === true && matches && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
       const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', ticket_id: id }
-      printOut(out, () => console.log(`[user] ${id}  human/stopped`))
+      printOut(out, () => console.log(`[user] ${stoppedId}  human/stopped`))
       return
     }
     if (op === 'priority') {

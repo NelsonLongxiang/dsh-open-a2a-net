@@ -420,7 +420,7 @@ describe('superagent engine in the a2a host', () => {
       }, { timeout: 30_000 })
       expect((await network()).settlement.refusals.filter((row: any) => row.taskId === task)).toEqual([])
 
-      expect(await b.sa({ action: 'stop', ticket_id: accepted.results[0].ticket_id, reason: 'End the remote fixture ticket' })).toMatchObject({ ok: true })
+      expect(await b.sa({ action: 'stop', teamId: '', ticket_id: accepted.results[0].ticket_id, reason: 'End the remote fixture ticket' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => {
         expect((await network()).archived.filter((row: any) => row.taskId === task)).toMatchObject([{ disposition: 'result', outcome: 'abandoned', settledBy: { chain_role: 'host-face' } }])
         expect(await outbound()).toMatchObject({ state: 'answered', task, noted: true })
@@ -904,7 +904,7 @@ describe('superagent engine in the a2a host', () => {
       expect(String(ackMail.text)).toContain(`"onBehalfOf":"${canvasAddress}"`)
       // The owner stops the ticket (no member here). Upstream sends no result for a stopped ticket; the host sends the
       // request its ending receipt, which settles the row (acceptance run 3: it stayed owed).
-      expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '验收：结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '验收：结束' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).some((t: any) => t.taskId === ackRow.taskId)).toBe(false) }, { timeout: 30_000 })
       // The archived row says it was acknowledged first, and how the ticket ended for the requester.
       const st = (await (await globalThis.fetch(`http://127.0.0.1:${m.port}/__dsh_a2a/state`)).json()) as { archived: any[] }
@@ -927,7 +927,7 @@ describe('superagent engine in the a2a host', () => {
       const oAccepted = await m.tool('superagent_route', m.R, { items: [{ trigger_id: oTrigger, kind: 'accept', title: 'bump lib-9', scope: 'one dep', reason: 'matches deps', rules: ['deps'] }] })
       expect(oAccepted.results[0], JSON.stringify(oAccepted)).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).find((t: any) => t.taskId === asked.task_id)).toMatchObject({ team: canvasAddress, status: 'pending', acknowledgedAt: expect.any(Number) }) }, { timeout: 30_000 })
-      expect(await m.sa({ action: 'stop', ticket_id: oAccepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: oAccepted.results[0].ticket_id, reason: '验收：结束' })).toMatchObject({ ok: true })
       await vi.waitFor(async () => { expect((await owed()).some((t: any) => t.taskId === asked.task_id)).toBe(false) }, { timeout: 30_000 })
       const st2 = (await (await globalThis.fetch(`http://127.0.0.1:${m.port}/__dsh_a2a/state`)).json()) as { archived: any[] }
       expect(st2.archived.find((r: any) => r.taskId === asked.task_id)).toMatchObject({ outcome: 'abandoned', settledBy: { chain_role: 'host-face' } })
@@ -1157,7 +1157,7 @@ describe('superagent engine in the a2a host', () => {
         expect(await m.sa({ action: 'retry', ticket_id: ticketId })).toMatchObject({ ok: true })
         await vi.waitFor(async () => { expect((await m.state()).tickets.find((t: any) => t.id === ticketId).assignments.length).toBe(before.assignments.length + 1) }, { timeout: 8000 })
         await vi.waitFor(() => { expect(m.M.steered.filter(t => t.includes('[superagent assignment]') && t.includes(ticketId)).length).toBe(cards + 1) }, { timeout: 8000 })
-        expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
+        expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
       }
     } finally { await m.dispose() }
   }, 40_000)
@@ -1201,7 +1201,7 @@ describe('superagent engine in the a2a host', () => {
       expect(await m.tool('superagent_note', m.R, { ticket_id: ticketId, text: '属主补充：导出 CSV 即可' })).toMatchObject({ ok: true, ticket_id: ticketId })
       await vi.waitFor(() => { expect(m.M.steered.some(t => t.includes('[superagent input]') && t.includes('note from the router') && t.includes('属主补充：导出 CSV 即可'))).toBe(true) }, { timeout: 8000 })
       expect(await m.tool('superagent_note', m.M, { ticket_id: ticketId, text: 'x' })).toMatchObject({ ok: false, code: 'not-router' })
-      expect(await m.sa({ action: 'stop', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
+      expect(await m.sa({ action: 'stop', teamId: '', ticket_id: ticketId, reason: '测试结束' })).toMatchObject({ ok: true })
       expect(await m.tool('superagent_note', m.R, { ticket_id: ticketId, text: '晚了' })).toMatchObject({ ok: false })
     } finally { await m.dispose() }
   }, 30_000)

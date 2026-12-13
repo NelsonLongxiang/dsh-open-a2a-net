@@ -3,7 +3,7 @@
  * one-time 0600 bearer auth, strict node/route allowlist, S3 `X-DSH-Owner-Caller` attribution,
  * redirect refusal, and zero credential leakage across URLs, responses, and logs.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -60,6 +60,34 @@ async function startMockUpstream(
 }
 
 describe('a2a-net user serve (#951 S2)', () => {
+  it.each(['en-US', 'zh-CN'])('GET /nodes keeps the en-US name order with a %s default', async (defaultLocale) => {
+    const tokenFile = join(mkdtempSync(join(tmpdir(), 'a2a-user-serve-order-')), 'user-serve.token')
+    const daemon = await startUserServe({
+      port: 0,
+      tokenFile,
+      readBook: () => ({ homes: {
+        'https://zulu.example.invalid': { name: 'Zulu', token: 'fixture' },
+        'https://alpha.example.invalid': { name: 'alpha', token: 'fixture' },
+        'https://example.invalid': { name: '示例队', token: 'fixture' },
+      } }),
+    })
+    const compare = String.prototype.localeCompare
+    // Windows Node can ignore LANG. Substitute the default collation in this test only.
+    const collation = vi.spyOn(String.prototype, 'localeCompare').mockImplementation(function (this: string, other, locales, options) {
+      return compare.call(this, other, locales ?? defaultLocale, options)
+    })
+    try {
+      const bearer = readFileSync(tokenFile, 'utf8').trim()
+      const res = await fetch(daemon.url + '/nodes', { headers: { Authorization: 'Bearer ' + bearer } })
+      expect(res.status).toBe(200)
+      const body = await res.json() as { nodes: Array<{ name: string }> }
+      expect(body.nodes.map(node => node.name)).toEqual(['alpha', 'Zulu', '示例队'])
+    } finally {
+      collation.mockRestore()
+      await daemon.close()
+    }
+  })
+
   it('enforces one-time 0600 bearer auth, rejects unknown/URL/ambiguous nodes, forwards allowlisted routes with S3 caller attribution, and scrubs secrets', async () => {
     const delegateToken = 'dshod_secret_delegate_token_0123456789abcdef'
     const controlKey = 'ctrl_key_secret_9876543210'

@@ -1,5 +1,8 @@
 // @vitest-environment node
 /** #64: inbound OriginClaim forms by source (src/origin-claim-meter.ts). Measurement only. */
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { METER_SOURCES, OriginClaimMeter } from '../../src/origin-claim-meter.ts'
 
@@ -42,6 +45,35 @@ describe('OriginClaimMeter (#64)', () => {
       { source: '示例队', team: '示例队', noEnvelope: 1 },
     ])
   })
+
+  // Node takes the collation locale once at start-up, and on Windows the LANG variables above do not reach ICU, so
+  // each locale is applied explicitly: the reading must come out the same whichever collation the host would have used.
+  it.each(['en-US', 'zh-CN', 'de-DE-u-co-phonebk', 'sv-SE'])('orders readings the same under the %s collation', (locale) => {
+    const source = readFileSync(new URL('../../src/origin-claim-meter.ts', import.meta.url), 'utf8')
+    const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } })
+    const names = ['under_score', '示例队', 'Zulu', 'alpha', 'aardvark', 'älf', 'zulu', '九号', 'ascii-ok', 'alpha-2']
+    const script = [outputText,
+      'const locale = ' + JSON.stringify(locale) + ', names = ' + JSON.stringify(names),
+      'const hostCompare = String.prototype.localeCompare',
+      // Stand in for a host started under this locale: every localeCompare without a locale of its own uses it.
+      'String.prototype.localeCompare = function (other, locales, options) { return hostCompare.call(this, other, locales ?? locale, options) }',
+      'const meter = new OriginClaimMeter(() => 0)',
+      'for (const team of names) meter.note({}, "noEnvelope", { source: team, team, verified: false })',
+      'const peers = names.slice().reverse().map(team => ({ url: "http://" + team + ".example.invalid", team }))',
+      'const reading = meter.reading("本机队", peers)',
+      'console.log(JSON.stringify([reading.sources.map(row => row.team), reading.uncountable.map(row => row.team)]))',
+    ].join('\n')
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000 })
+    expect(run.error).toBeUndefined()
+    expect(run.status, run.stderr).toBe(0)
+    // Sources sort by code point whatever the collation: under_score before the CJK name, and älf after zulu.
+    // Under zh-CN a default localeCompare puts 示例队 first; under sv-SE it puts älf first.
+    expect(JSON.parse(run.stdout)).toEqual([
+      ['Zulu', 'aardvark', 'alpha', 'alpha-2', 'ascii-ok', 'zulu'],
+      ['本机队', '九号', 'älf', '示例队', 'under_score', 'under_score', 'älf', '九号', '示例队'],
+    ])
+  })
+
 
   it('keeps a bounded number of sources, says what it could not attribute, and claimed names never crowd out verified ones', () => {
     const meter = new OriginClaimMeter(() => T0)

@@ -123,7 +123,9 @@ export function superagentFaceRefusalNext(code: string): string {
     case 'team':
       return 'run GET /__dsh_a2a/superagent/teams to list the teams on this instance and retry with an existing teamId'
     case 'team-required':
-      return 'resend the same request with the teamId this answer names'
+      return 'resend with an explicit teamId (use the teamId in this answer if present, or an empty string for the primary team)'
+    case 'ambiguous-ticket':
+      return 'resend with the full ticket ID'
     case 'query':
       return `fix the state query parameters to the listed sections (${STATE_SECTIONS.join(', ')}) and retry`
     case 'body':
@@ -559,7 +561,25 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               if (out.ok === true && out.unbound === true) sa.pass()
               send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
-              const ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
+              let ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
+              if (fields.action === 'stop' && (typeof fields.reason !== 'string' || fields.reason.trim() === '')) {
+                send(200, { ok: false, code: 'reason', error: 'Send a nonblank reason for the stop.' })
+                return
+              }
+              if (fields.action === 'stop') {
+                if (typeof fields.teamId !== 'string') {
+                  send(200, { ok: false, code: 'team-required', error: 'Send teamId to select the team (empty string selects the primary team).' })
+                  return
+                }
+                if (sa.store.tickets.get(ticketId) === undefined && ticketId.length >= 8) {
+                  const matches = sa.store.tickets.list().filter(ticket => ticket.id.startsWith(ticketId))
+                  if (matches.length > 1) {
+                    send(200, { ok: false, code: 'ambiguous-ticket', error: 'Ticket prefix matches multiple tickets in this team. Send the full ticket ID.' })
+                    return
+                  }
+                  if (matches.length === 1) ticketId = matches[0]!.id
+                }
+              }
               // #1330: with no teamId the primary team was picked above, so another team's ticket read as "Unknown ticket".
               if (typeof fields.teamId !== 'string' && sa.store.tickets.get(ticketId) === undefined) {
                 const holder = superagentTeams!.all().find(team => team.store.tickets.get(ticketId) !== undefined)
@@ -570,7 +590,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 }
               }
               const ticket = fields.action === 'stop'
-                ? sa.engine.stopTicket(ticketId, typeof fields.reason === 'string' ? fields.reason : undefined)
+                ? sa.stopTicket(ticketId, fields.reason as string)
                 : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
