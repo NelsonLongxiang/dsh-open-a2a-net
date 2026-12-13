@@ -102,6 +102,26 @@ describe('#1308 step 4: streamParseStoreFile and JsonRepositories streaming load
     expect(store.tickets.get('t-1')?.title).toBe(doc.tickets[0]!.title)
   })
 
+  it.each([
+    ['non-array earlier section followed by valid array', (ticket: unknown) => `{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":null,"tickets":[${JSON.stringify(ticket)}],"decisions":[],"outbox":[]}`],
+    ['earlier array with null element followed by valid array', (ticket: unknown) => `{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[null],"tickets":[${JSON.stringify(ticket)}],"decisions":[],"outbox":[]}`],
+    ['earlier invalid disposition tuple followed by valid array', (ticket: unknown) => `{"v":1,"triggers":[],"dispositions":[123],"dispositions":[["tr-1",{"kind":"ignored","at":"2026-12-09T00:00:00.000Z"}]],"threads":[],"tickets":[${JSON.stringify(ticket)}],"decisions":[],"outbox":[]}`],
+  ])('matches JSON.parse when an earlier duplicate section value is invalid and the last value is valid (%s)', (_label, buildRaw) => {
+    const doc = sampleDoc()
+    const kept = { ...doc.tickets[0]!, id: 'kept' }
+    const file = join(dir(), 'dup-invalid-earlier.json')
+    writeFileSync(file, buildRaw(kept))
+    const store = new JsonRepositories(file)
+    expect(store.loadError).toBeUndefined()
+    expect(store.tickets.get('kept')).toEqual(kept)
+    const extra = { ...doc.tickets[0]!, id: 'written-after-load' }
+    store.tickets.save(extra)
+    const reopened = new JsonRepositories(file)
+    expect(reopened.loadError).toBeUndefined()
+    expect(reopened.tickets.get('kept')).toEqual(kept)
+    expect(reopened.tickets.get('written-after-load')).toEqual(extra)
+  })
+
   it('loads empty v1 store and persists cleanly through JsonRepositories', () => {
     const file = join(dir(), 'empty-v1.json')
     writeFileSync(file, JSON.stringify({ v: 1, triggers: [], dispositions: [], threads: [], tickets: [], decisions: [], outbox: [] }))
@@ -133,6 +153,9 @@ describe('#1308 step 4: streamParseStoreFile and JsonRepositories streaming load
     ['utf8 BOM prefix', '\uFEFF{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[],"decisions":[],"outbox":[]}'],
     ['malformed outbox row', '{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[],"decisions":[],"outbox":[{}]}'],
     ['malformed disposition tuple', '{"v":1,"triggers":[],"dispositions":[123],"threads":[],"tickets":[],"decisions":[],"outbox":[]}'],
+    ['valid earlier section overwritten by null', '{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[{"id":"kept"}],"tickets":null,"decisions":[],"outbox":[]}'],
+    ['valid earlier section overwritten by invalid element', '{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[{"id":"kept"}],"tickets":[null],"decisions":[],"outbox":[]}'],
+    ['invalid JSON syntax in earlier duplicate section', '{"v":1,"triggers":[],"dispositions":[],"threads":[],"tickets":[bad],"tickets":[{"id":"kept"}],"decisions":[],"outbox":[]}'],
   ])('fails closed on %s: sets loadError, clears all maps, and refuses writes without touching disk', (_label, content) => {
     const file = join(dir(), 'bad.json')
     writeFileSync(file, content)

@@ -199,6 +199,7 @@ export function streamParseStoreFile(path: string, handlers: StoreStreamHandlers
 
     let version: unknown
     const seen = new Set<StoreSection>()
+    const sectionErrors = new Map<StoreSection, unknown>()
     if (reader.peek() !== 0x7d) {
       for (;;) {
         const key = reader.readString()
@@ -209,29 +210,41 @@ export function streamParseStoreFile(path: string, handlers: StoreStreamHandlers
           const section = key as StoreSection
           reader.skipWs()
           if (reader.peek() !== 0x5b) {
-            // Still parse to surface syntax errors before reporting schema mismatch.
+            // Still parse to surface JSON syntax errors immediately, while deferring schema failure so a later
+            // duplicate key with a valid array wins just like JSON.parse.
             JSON.parse(reader.readRawValue())
-            throw Error('not a v1 superagent store')
-          }
-          reader.next() // consume '['
-          handlers.onSection(section)
-          seen.add(section)
-          reader.skipWs()
-          if (reader.peek() === 0x5d) {
-            reader.next() // consume ']'
+            seen.delete(section)
+            sectionErrors.delete(section)
+            handlers.onSection(section)
           } else {
-            for (;;) {
-              const rawEl = reader.readRawValue()
-              handlers.onElement(section, JSON.parse(rawEl) as unknown)
-              reader.skipWs()
-              const sep = reader.next()
-              if (sep === 0x2c) {
+            reader.next() // consume '['
+            sectionErrors.delete(section)
+            handlers.onSection(section)
+            seen.add(section)
+            reader.skipWs()
+            if (reader.peek() === 0x5d) {
+              reader.next() // consume ']'
+            } else {
+              for (;;) {
+                const parsedEl = JSON.parse(reader.readRawValue()) as unknown
+                if (!sectionErrors.has(section)) {
+                  try {
+                    handlers.onElement(section, parsedEl)
+                  } catch (error) {
+                    // Defer row-handling failure until EOF so a later valid duplicate section key still wins.
+                    sectionErrors.set(section, error)
+                  }
+                }
                 reader.skipWs()
-                if (reader.peek() === 0x5d) throw new SyntaxError('trailing comma in JSON array')
-                continue
+                const sep = reader.next()
+                if (sep === 0x2c) {
+                  reader.skipWs()
+                  if (reader.peek() === 0x5d) throw new SyntaxError('trailing comma in JSON array')
+                  continue
+                }
+                if (sep === 0x5d) break
+                throw new SyntaxError("expected ',' or ']' in JSON array")
               }
-              if (sep === 0x5d) break
-              throw new SyntaxError("expected ',' or ']' in JSON array")
             }
           }
         } else {
@@ -254,6 +267,7 @@ export function streamParseStoreFile(path: string, handlers: StoreStreamHandlers
     reader.skipWs()
     if (reader.peek() !== -1) throw new SyntaxError('unexpected trailing JSON content')
     if (version !== 1 || seen.size !== SECTIONS.size) throw Error('not a v1 superagent store')
+    for (const error of sectionErrors.values()) throw error
   } finally {
     closeSync(fd)
   }
