@@ -113,7 +113,7 @@ export function ownerSettingsRefusalNext(code: OwnerSettingsRefusalCode): string
     case 'peer-exists': return 'there is nothing to add: GET lists this URL under network.peers already'
     case 'peer-missing': return 'read network.peers with GET and send the URL to remove exactly as it is listed there'
     case 'peer-in-use': return 'first take that URL out of originClaimByPeer in this host\'s a2a config and have the host load the change, then send the remove again'
-    case 'no-recognized-keys': return 'send at least one of teamJoinAllowlist, teamScope, announce, seatNames or network with the type GET shows; nothing was written'
+    case 'no-recognized-keys': return 'send at least one of teamScope, announce, seatNames or network with the type GET shows; nothing was written'
     case 'credentials': return 'add the a2a config, with the keys the error names, to the home patch layer by hand first, then send the change again; nothing was written'
     case 'audit': return 'nothing was done: restore the host\'s owner audit log so it can be written, then retry; a new token or login will not help'
     case 'write-failed': return 'clear what the error names, read the settings with GET to see what is in effect, then send what is still missing'
@@ -200,8 +200,8 @@ export function applyOwnerSettings(patchYaml: string, changes: OwnerSettings, se
   if (writes.length === 0) return { yaml: patchYaml, restartNeeded }
   // #812: a new config block starts from the lower layers' keys (JSON is YAML flow); the keys written now win.
   const written = new Set(writes.map(w => w.trim().split(':')[0]!))
-  // A stale legacy per-half key in the seed (teamScopeInfo, removed #282 T1) is not carried into a new config block.
-  const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !(key === 'teamScopeInfo' && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
+  // Stale legacy per-half keys in the seed (teamScopeInfo / teamScopeRouting, removed #282 T1) are not carried into a new config block.
+  const seeded = Object.entries(seed).filter(([key]) => !written.has(key) && !((key === 'teamScopeInfo' || key === 'teamScopeRouting') && changes.teamScope !== undefined)).map(([key, value]) => `    ${key}: ${JSON.stringify(value)}`)
 
   if (entryStart === -1) {
     // Append a canonical entry (the home patch is a top-level list).

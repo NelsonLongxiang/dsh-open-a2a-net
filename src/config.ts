@@ -215,7 +215,8 @@ export interface Config {
    * halves — route dispatch checks caller↔target shared team membership
    * (S3), and the information tools disclose only joined teams (S5). Set
    * false for the open plane on both. Hot-applied by the owner panel.
-   * Absent: the deprecated per-half keys below decide (one version only).
+   * The deprecated per-half keys (`teamScopeRouting` / `teamScopeInfo`) were
+   * removed in #282 T1 and are refused on boot.
    */
   readonly teamScope: boolean
   /**

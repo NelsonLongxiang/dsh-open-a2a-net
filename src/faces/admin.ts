@@ -870,7 +870,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           changes.network = { peers: peerOp.nextPeers }
         }
         if (Object.keys(changes).length === 0) {
-          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamJoinAllowlist (string[]), teamScope (bool), announce (bool), network.peers ({ add | remove })', next: ownerSettingsRefusalNext('no-recognized-keys') })
+          sendOwnerJson(res, 200, { ok: false, code: 'no-recognized-keys', error: 'no recognized keys: teamScope (bool), announce (bool), seatNames (Record<string, string>), network.peers ({ add | remove })', next: ownerSettingsRefusalNext('no-recognized-keys') })
           return
         }
         try {
