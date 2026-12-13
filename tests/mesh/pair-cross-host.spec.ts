@@ -6,9 +6,11 @@
  * pass live bilateral `net-doctor?peer=...` (`link-check`), persist `paired-peers.json` (0600),
  * and enforce browser-owner proof, invite single-use, fingerprint pinning, tombstones, and fail-closed corruption handling.
  */
+import { createPrivateKey } from 'node:crypto'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import type { PairInvite } from '../../src/pair-intake.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import { bootNode, mockApiLogin, MockGuiConnection, mockGuiLogin, reservePort } from './harness.ts'
@@ -202,6 +204,273 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       expect(docB.rows.find(r => r.key === 'peers')?.running).toEqual([thirdPeer])
       expect(docB.rows.find(r => r.key === 'originClaimAudiences')?.running).toEqual([thirdAud])
       expect((await getPair(b.baseUrl)).body.pending).toEqual([])
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  })
+
+  it('#838 S2b: receiver auto-admission is off by default and when enabled admits ONLY the paired blueprint named host member', async () => {
+    const portA = await reservePort()
+    const portBOff = await reservePort()
+    const portBOn = await reservePort()
+    const a = await bootNode({ name: 'HostA4', session: 'pair-a4', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
+    const bOff = await bootNode({ name: 'HostB4Off', session: 'pair-b4-off', team: 'beta', port: portBOff, sessionNodes: true, peers: [] })
+    const bOn = await bootNode({ name: 'HostB4On', session: 'pair-b4-on', team: 'beta', port: portBOn, sessionNodes: true, peers: [], pairReceiverAutoAdmit: true } as never)
+    a.ctx.plugin(MockGuiConnection)
+    bOff.ctx.plugin(MockGuiConnection)
+    bOn.ctx.plugin(MockGuiConnection)
+    try {
+      const stateA = await getPair(a.baseUrl)
+      const fpA = (stateA.body.own as { fp8: string }).fp8
+      const memberA = `alpha/a0000001@${fpA}`
+
+      // Create existing canvases on both receiving hosts.
+      expect((await fetch(`${bOff.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'create', name: 'shared' }) })).status).toBe(200)
+      expect((await fetch(`${bOn.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'create', name: 'shared' }) })).status).toBe(200)
+
+      // 1. Default OFF host reports autoAdmit: false and refuses accept with admit.
+      expect((await getPair(bOff.baseUrl)).body.autoAdmit).toBe(false)
+      const invOff = (await postPair(bOff.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propOff = await postPair(a.baseUrl, { action: 'propose', invite: invOff, targetUrl: bOff.baseUrl })
+      expect(propOff.status).toBe(200)
+      const deniedOff = await postPair(bOff.baseUrl, { action: 'accept', pairId: propOff.body.pairId, admit: { canvas: 'shared', member: memberA } })
+      expect(deniedOff).toMatchObject({ status: 403, body: { ok: false, code: 'auto-admit-disabled' } })
+
+      // 2. Opt-in ON host reports autoAdmit: true, refuses third-party member & extra fields, and admits ONLY Host A's member.
+      expect((await getPair(bOn.baseUrl)).body.autoAdmit).toBe(true)
+      const invOn = (await postPair(bOn.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propOn = await postPair(a.baseUrl, { action: 'propose', invite: invOn, targetUrl: bOn.baseUrl })
+      expect(propOn.status).toBe(200)
+      const pairId = propOn.body.pairId as string
+
+      expect(await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: 'alpha/a0000001@deadbeef' },
+      })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+      expect(await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: memberA, home: 'http://spoof.example:9' },
+      })).toMatchObject({ status: 400, body: { ok: false, code: 'admit' } })
+
+      const accepted = await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: memberA },
+      })
+      expect(accepted).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          pairId,
+          state: 'accepted',
+          admitted: { canvas: 'shared', member: memberA, ownerFingerprint: fpA, observedHome: a.baseUrl },
+        },
+      })
+      const canvasBook = JSON.parse(readFileSync(join(bOn.home, 'a2a', 'canvas.json'), 'utf8')) as {
+        teams: Array<{ name: string; members: string[] }>
+        memberOwners: Record<string, string>
+        pairGrants?: Record<string, Record<string, string>>
+      }
+      expect(canvasBook.teams.find(t => t.name === 'shared')?.members).toEqual([memberA])
+      expect(typeof canvasBook.memberOwners[memberA]).toBe('string')
+      expect(canvasBook.memberOwners[memberA]!.length).toBeGreaterThan(20)
+      expect(canvasBook.pairGrants?.shared?.[memberA]).toBe(pairId)
+    } finally {
+      await a.dispose()
+      await bOff.dispose()
+      await bOn.dispose()
+    }
+  })
+
+  it('#838 S2b: revoking or unpairing immediately refuses pair-granted inbound canvas admission', async () => {
+    const portA = await reservePort()
+    const portB = await reservePort()
+    const sessionA = 'session-a000000111112222'
+    const sessionB = 'session-b000000111112222'
+    const a = await bootNode({ name: 'HostA5', session: 'pair-a5', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB5', session: 'pair-b5', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
+    a.ctx.plugin(MockGuiConnection)
+    b.ctx.plugin(MockGuiConnection)
+    try {
+      expect((await fetch(`${a.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionA }) })).status).toBe(200)
+      expect((await fetch(`${b.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionB }) })).status).toBe(200)
+
+      const postCanvas = async (body: Record<string, unknown>) =>
+        await (await fetch(`${b.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify(body) })).json() as Record<string, unknown>
+      expect((await postCanvas({ action: 'create', name: 'shared' })).ok).toBe(true)
+      expect((await postCanvas({ action: 'add-member', name: 'shared', id: sessionB })).ok).toBe(true)
+
+      const fpA = ((await getPair(a.baseUrl)).body.own as { fp8: string }).fp8
+      const memberA = `alpha/a0000001@${fpA}`
+      const keyA = createPrivateKey(readFileSync(join(a.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const deliver = async (canvas: string, taskId: string) => {
+        const target = `${b.baseUrl}/a2a/direct`
+        const body = JSON.stringify({ team: `beta/canvas/${canvas}`, caller_session: 'alpha/a0000001', task_id: taskId, message: `probe ${taskId}`, wait: false })
+        const res = await fetch(target, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...signOriginClaim({ url: target, method: 'POST', body }, { caller: 'alpha', callerUrl: a.baseUrl, privateKey: keyA, unbound: false, now: Date.now() }),
+          },
+          body,
+        })
+        return await res.json() as Record<string, unknown>
+      }
+
+      // 1. Pair A <-> B with auto-admission onto `shared` -> admitted before revoke.
+      const inv1 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop1 = await postPair(a.baseUrl, { action: 'propose', invite: inv1, targetUrl: b.baseUrl })
+      expect(prop1.status).toBe(200)
+      const pairId1 = prop1.body.pairId as string
+      const acc1 = await postPair(b.baseUrl, { action: 'accept', pairId: pairId1, admit: { canvas: 'shared', member: memberA } })
+      expect(acc1).toMatchObject({ status: 200, body: { ok: true, admitted: { canvas: 'shared', member: memberA, grantedByPair: true } } })
+
+      const beforeRevoke = await deliver('shared', 'direct-s2b-before-revoke')
+      expect(beforeRevoke.routed, JSON.stringify(beforeRevoke)).toBe(true)
+      expect(b.steered).toHaveLength(1)
+
+      // 2. REVOKE -> pair-granted canvas admission is IMMEDIATELY refused!
+      const rev1 = await postPair(b.baseUrl, { action: 'revoke', id: pairId1 })
+      expect(rev1).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'shared', member: memberA }] } })
+
+      const afterRevokeDenied = await deliver('shared', 'direct-s2b-after-revoke-denied')
+      expect(afterRevokeDenied.routed).not.toBe(true)
+      expect(afterRevokeDenied.task_status).toBe('TASK_STATE_FAILED')
+      expect(String(afterRevokeDenied.error ?? '')).toContain('no operator-established link')
+      expect(b.steered).toHaveLength(1)
+
+      const canvasAfterRevoke = JSON.parse(readFileSync(join(b.home, 'a2a', 'canvas.json'), 'utf8')) as {
+        teams: Array<{ name: string; members: string[] }>
+        memberOwners?: Record<string, string>
+        pairGrants?: Record<string, Record<string, string>>
+      }
+      expect(canvasAfterRevoke.teams.find(t => t.name === 'shared')?.members).toEqual([sessionB])
+      expect(canvasAfterRevoke.memberOwners?.[memberA]).toBeUndefined()
+      expect(canvasAfterRevoke.pairGrants).toBeUndefined()
+
+      // 3. Re-pair onto `shared` -> admitted, then UNPAIR -> IMMEDIATELY refused!
+      expect((await postPair(a.baseUrl, { action: 'unpair', id: pairId1 })).status).toBe(200)
+      const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop2 = await postPair(a.baseUrl, {
+        action: 'propose', invite: inv2, targetUrl: b.baseUrl,
+        ops: { own: [{ op: 'network.originClaimByPeer.set', params: { peer: b.baseUrl, url: a.baseUrl } }], peer: [{ op: 'network.originClaimByPeer.set', params: { peer: a.baseUrl, url: b.baseUrl } }] },
+      })
+      expect(prop2.status).toBe(200)
+      const pairId2 = prop2.body.pairId as string
+      expect((await postPair(b.baseUrl, { action: 'accept', pairId: pairId2, replaceRevoked: true, admit: { canvas: 'shared', member: memberA } })).status).toBe(200)
+      expect((await deliver('shared', 'direct-s2b-before-unpair')).routed).toBe(true)
+      expect(b.steered).toHaveLength(2)
+
+      const unp2 = await postPair(b.baseUrl, { action: 'unpair', id: pairId2 })
+      expect(unp2).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'shared', member: memberA }] } })
+      const afterUnpairDenied = await deliver('shared', 'direct-s2b-after-unpair-denied')
+      expect(afterUnpairDenied.routed).not.toBe(true)
+      expect(afterUnpairDenied.task_status).toBe('TASK_STATE_FAILED')
+      expect(String(afterUnpairDenied.error ?? '')).toContain('no operator-established link')
+      expect(b.steered).toHaveLength(2)
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  })
+
+  it('#838 S2b: revoking or unpairing preserves independent authorization for the same member (separate canvas, pre-existing, and promoted)', async () => {
+    const portA = await reservePort()
+    const portB = await reservePort()
+    const sessionA = 'session-a000000111112222'
+    const sessionB = 'session-b000000111112222'
+    const a = await bootNode({ name: 'HostA6', session: 'pair-a6', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB6', session: 'pair-b6', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
+    a.ctx.plugin(MockGuiConnection)
+    b.ctx.plugin(MockGuiConnection)
+    try {
+      expect((await fetch(`${a.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionA }) })).status).toBe(200)
+      expect((await fetch(`${b.baseUrl}/__dsh_a2a/join`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: sessionB }) })).status).toBe(200)
+
+      const postCanvas = async (body: Record<string, unknown>) =>
+        await (await fetch(`${b.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify(body) })).json() as Record<string, unknown>
+      for (const name of ['shared', 'manual', 'preexisting', 'promoted']) {
+        expect((await postCanvas({ action: 'create', name })).ok).toBe(true)
+        expect((await postCanvas({ action: 'add-member', name, id: sessionB })).ok).toBe(true)
+      }
+
+      const fpA = ((await getPair(a.baseUrl)).body.own as { fp8: string }).fp8
+      const memberA = `alpha/a0000001@${fpA}`
+      const keyA = createPrivateKey(readFileSync(join(a.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const deliver = async (canvas: string, taskId: string) => {
+        const target = `${b.baseUrl}/a2a/direct`
+        const body = JSON.stringify({ team: `beta/canvas/${canvas}`, caller_session: 'alpha/a0000001', task_id: taskId, message: `probe ${taskId}`, wait: false })
+        const res = await fetch(target, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...signOriginClaim({ url: target, method: 'POST', body }, { caller: 'alpha', callerUrl: a.baseUrl, privateKey: keyA, unbound: false, now: Date.now() }),
+          },
+          body,
+        })
+        return await res.json() as Record<string, unknown>
+      }
+      const taskAuthBasis = async (taskId: string) => {
+        const st = await (await fetch(`${b.baseUrl}/__dsh_a2a/state`)).json() as { tasks: Array<{ taskId: string; auth?: { basis?: string[] } }> }
+        return st.tasks.find(t => t.taskId === taskId)?.auth?.basis
+      }
+
+      // 1. Pair A <-> B with auto-admission onto `shared`, and independently authorize the SAME member on `manual`.
+      const inv1 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop1 = await postPair(a.baseUrl, { action: 'propose', invite: inv1, targetUrl: b.baseUrl })
+      expect(prop1.status).toBe(200)
+      const pairId1 = prop1.body.pairId as string
+      expect((await postPair(b.baseUrl, { action: 'accept', pairId: pairId1, admit: { canvas: 'shared', member: memberA } })).status).toBe(200)
+      expect((await postCanvas({ action: 'add-member', name: 'manual', id: 'alpha/a0000001', peer: a.baseUrl })).ok).toBe(true)
+
+      // Revoke pairId1 -> `shared` is removed from canvas and from admission basis, while independent `manual` still admits!
+      const rev1 = await postPair(b.baseUrl, { action: 'revoke', id: pairId1 })
+      expect(rev1).toMatchObject({ status: 200, body: { ok: true, revokedAdmissions: [{ canvas: 'shared', member: memberA }] } })
+
+      const okManual = await deliver('manual', 'direct-s2b-indep-manual')
+      expect(okManual.routed, JSON.stringify(okManual)).toBe(true)
+      expect(await taskAuthBasis('direct-s2b-indep-manual')).toEqual(['beta/canvas/manual'])
+      expect(b.steered).toHaveLength(1)
+
+      // 2. Pre-existing independent authorization on `preexisting` BEFORE accept -> grantedByPair: false, survives revoke!
+      expect((await postPair(a.baseUrl, { action: 'unpair', id: pairId1 })).status).toBe(200)
+      expect((await postCanvas({ action: 'remove-member', name: 'manual', id: memberA })).ok).toBe(true)
+      expect((await postCanvas({ action: 'add-member', name: 'preexisting', id: 'alpha/a0000001', peer: a.baseUrl })).ok).toBe(true)
+      const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop2 = await postPair(a.baseUrl, {
+        action: 'propose', invite: inv2, targetUrl: b.baseUrl,
+        ops: { own: [{ op: 'network.originClaimByPeer.set', params: { peer: b.baseUrl, url: a.baseUrl } }], peer: [{ op: 'network.originClaimByPeer.set', params: { peer: a.baseUrl, url: b.baseUrl } }] },
+      })
+      expect(prop2.status).toBe(200)
+      const pairId2 = prop2.body.pairId as string
+      const acc2 = await postPair(b.baseUrl, { action: 'accept', pairId: pairId2, replaceRevoked: true, admit: { canvas: 'preexisting', member: memberA } })
+      expect(acc2).toMatchObject({ status: 200, body: { ok: true, admitted: { canvas: 'preexisting', member: memberA, grantedByPair: false } } })
+      const rev2 = await postPair(b.baseUrl, { action: 'revoke', id: pairId2 })
+      expect(rev2.status).toBe(200)
+      expect(rev2.body.revokedAdmissions).toBeUndefined()
+
+      const okPreexisting = await deliver('preexisting', 'direct-s2b-indep-preexisting')
+      expect(okPreexisting.routed, JSON.stringify(okPreexisting)).toBe(true)
+      expect(await taskAuthBasis('direct-s2b-indep-preexisting')).toEqual(['beta/canvas/preexisting'])
+      expect(b.steered).toHaveLength(2)
+
+      // 3. Pair-granted on `promoted`, then independently re-added by owner -> promoted to independent, survives unpair!
+      expect((await postPair(a.baseUrl, { action: 'unpair', id: pairId2 })).status).toBe(200)
+      expect((await postCanvas({ action: 'remove-member', name: 'preexisting', id: memberA })).ok).toBe(true)
+      const inv3 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop3 = await postPair(a.baseUrl, {
+        action: 'propose', invite: inv3, targetUrl: b.baseUrl,
+        ops: { own: [{ op: 'network.originClaimByPeer.set', params: { peer: b.baseUrl, url: '' } }], peer: [{ op: 'network.originClaimByPeer.set', params: { peer: a.baseUrl, url: '' } }] },
+      })
+      expect(prop3.status).toBe(200)
+      const pairId3 = prop3.body.pairId as string
+      expect((await postPair(b.baseUrl, { action: 'accept', pairId: pairId3, replaceRevoked: true, admit: { canvas: 'promoted', member: memberA } })).status).toBe(200)
+      expect((await postCanvas({ action: 'add-member', name: 'promoted', id: 'alpha/a0000001', peer: a.baseUrl })).ok).toBe(true)
+      const unp3 = await postPair(b.baseUrl, { action: 'unpair', id: pairId3 })
+      expect(unp3.status).toBe(200)
+      expect(unp3.body.revokedAdmissions).toBeUndefined()
+
+      const okPromoted = await deliver('promoted', 'direct-s2b-indep-promoted')
+      expect(okPromoted.routed, JSON.stringify(okPromoted)).toBe(true)
+      expect(await taskAuthBasis('direct-s2b-indep-promoted')).toEqual(['beta/canvas/promoted'])
+      expect(b.steered).toHaveLength(3)
     } finally {
       await a.dispose()
       await b.dispose()
