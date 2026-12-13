@@ -2975,9 +2975,19 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (verb === 'receipt') {
       const task = args[1] ?? '', to = flagOf('--to') ?? ''
       const pending = taskLedger.find(task)
-      const row = pending ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && entry.endedBy === 'receipt' && entry.auth?.carrier_key !== undefined)
+      const row = pending ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && (entry.endedBy === 'receipt' || entry.endedBy === 'evicted') && teamMailboxOf(entry.team) !== undefined)
       const teamMailbox = row === undefined ? undefined : teamMailboxOf(row.team)
-      if (row === undefined || teamMailbox === undefined || to === '') return undefined
+      if (to === '') return undefined
+      if (row === undefined || teamMailbox === undefined) {
+        // #125: a bound team's internal mailbox handle (`superagent-team/<hex>`) is never an on-chain settler for a canvas
+        // request; fail closed as gone instead of falling through to the uncorrelated CLI transport and emitting `settler-off-chain`.
+        const boundTeam = mailbox !== undefined && superagentTeams?.all().some(host => host.a2aAddress === mailbox && host.settings.canvas !== undefined) === true
+        if (boundTeam || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)) {
+          return fail(4, 'original canvas receipt return has no inbound ledger record')
+        }
+        return undefined
+      }
+      if (mailbox !== undefined && mailbox !== teamMailbox) return fail(4, 'original canvas receipt return does not belong to this team mailbox')
       const remoteReturn = row.auth?.carrier_key !== undefined || remoteCliTarget(to, handle => cliDeposits.get(handle) !== undefined)
       const auth = row.auth
       let remoteHome: string | undefined
