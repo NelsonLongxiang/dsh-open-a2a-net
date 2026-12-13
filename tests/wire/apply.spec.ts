@@ -2673,6 +2673,7 @@ describe('a2a plugin module surface', () => {
       superagent: true,
       // #967 G2/G3, default on since #967 S1: content-hash-bound structured owner consent gate.
       superagentProgressiveDisclosure: false,
+      pairReceiverAutoAdmit: false,
       superagentStructuredConsent: true,
       cardCacheTtlMs: 60_000,
       cardCacheNegativeTtlMs: 30_000,

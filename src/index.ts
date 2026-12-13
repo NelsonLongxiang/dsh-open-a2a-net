@@ -4420,6 +4420,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       pairedPeersPath: join(home, 'a2a', 'paired-peers.json'),
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
+      autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
+      canvasAdmit: {
+        hasCanvas: name => canvasStore.hasTeam(name),
+        hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
+        admitMember: (name, member, ownerKey) => canvasStore.addMember(name, member, undefined, { ownerKey }),
+        removeMember: (name, member) => canvasStore.removeMember(name, member),
+      },
       logger,
     })
     registerFileFaces(webServer, { ctx, config, blobStore, ownOrigin: () => originOf(ownCardUrl), canvasStore, verifyOriginClaim, peerKeyAdmits, controlRoute, recordActivity })

@@ -36,6 +36,7 @@ import {
   halfFor, PAIR_TTL_MAX_MS, PAIR_VERSION, PAIR_WIRE_MAX, signPairBlueprint, verifyPairBlueprint,
   type PairBlueprint, type PairOpInput, type SignedPairBlueprint,
 } from '../pair-blueprint.ts'
+import { validatePairAutoAdmission, type ValidatedPairAdmission } from '../pair-admission.ts'
 import {
   hostKeyFingerprint, INVITE_ADDRESSES_MAX, INVITE_VERSION, inviteMatchesKey,
   PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
@@ -82,6 +83,15 @@ export interface PairFaceDeps {
   readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
   /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
   readonly peerFetch: typeof globalThis.fetch
+  /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
+  readonly autoAdmitEnabled?: () => boolean
+  /** #838 S2b: receiver-side canvas member admission, called ONLY on `accept` after `validatePairAutoAdmission` passes. */
+  readonly canvasAdmit?: {
+    readonly hasCanvas: (canvas: string) => boolean
+    readonly hasMember: (canvas: string, member: string) => boolean
+    readonly admitMember: (canvas: string, member: string, ownerKey: string) => boolean
+    readonly removeMember: (canvas: string, member: string) => boolean
+  }
   readonly logger?: { readonly info: (msg: string) => void; readonly warn: (msg: string) => void }
   readonly now?: () => number
   readonly nonce?: () => string
@@ -146,6 +156,16 @@ export function pairRefusalNext(code: string): string {
       return 'check home config and <dsh-home>/a2a/ file permissions and disk space, then retry'
     case 'rate-limited':
       return 'wait a minute before sending another pairing proposal from this address'
+    case 'auto-admit-disabled':
+      return 'enable pairReceiverAutoAdmit in host config to allow receiver-side auto-admission on accept, or omit admit'
+    case 'admit':
+      return 'pass admit: { canvas, member } with no extra fields (home and ownerKey are derived strictly by the host)'
+    case 'admit-scope':
+      return 'admit.member must be a qualified remote member <peerTeam>/<8hex>@<peerFp8> belonging strictly to the paired blueprint\'s verified other host'
+    case 'admit-canvas':
+      return 'create the target canvas on this host first (or pass an existing local canvas name in admit.canvas)'
+    case 'admit-failed':
+      return 'check the target canvas capacity and existing member key bindings on this host, then retry'
     default:
       return 'inspect the error in this reply, correct the request, and retry'
   }
@@ -433,6 +453,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           sendJson(res, 200, {
             ok: true,
             own: { hostId, team: d.ownTeam(), fp8: ownFp8, fingerprint: ownFingerprint, addresses: confirmedOwnAddresses() },
+            autoAdmit: d.autoAdmitEnabled?.() === true,
             pending,
             paired: rows === undefined ? { ok: false, code: 'unreadable' } : { ok: true, peers: rows },
           })
@@ -639,6 +660,28 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
           const eligible = checkPairedEligible(pairedPeers.list(), { id: half.pairId, baseUrl: waiting.proposal.fromUrl, publicKey: half.other.publicKey }, replaceRevoked)
           if (!eligible.ok) { refuseControl(res, eligible.status, eligible.code, eligible.error); return }
 
+          let validatedAdmission: ValidatedPairAdmission | undefined
+          if (body.admit !== undefined) {
+            if (d.autoAdmitEnabled?.() !== true || d.canvasAdmit === undefined) {
+              refuseControl(res, 403, 'auto-admit-disabled', 'pairReceiverAutoAdmit is off on this host; receiver auto-admission on accept is disabled')
+              return
+            }
+            const checked = validatePairAutoAdmission(body.admit, {
+              other: half.other,
+              observedFromUrl: waiting.proposal.fromUrl,
+              ownPublicKey,
+            })
+            if (!checked.ok) {
+              refuseControl(res, 400, checked.code, checked.error)
+              return
+            }
+            if (!d.canvasAdmit.hasCanvas(checked.admission.canvas)) {
+              refuseControl(res, 404, 'admit-canvas', `canvas ${checked.admission.canvas} does not exist on this host`)
+              return
+            }
+            validatedAdmission = checked.admission
+          }
+
           const peerInput: PairedInput = {
             id: half.pairId,
             name: cleanText(waiting.proposal.peerName, waiting.proposal.peerTeam),
@@ -647,12 +690,53 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             publicKey: half.other.publicKey,
             audiences: waiting.proposal.peerAudiences.filter(a => blueprintHttpUrl(a)).slice(0, PAIRED_AUDIENCES_MAX),
           }
+
+          let addedCanvasMember = false
+          if (validatedAdmission !== undefined && d.canvasAdmit !== undefined) {
+            const dryHalf = simulateHalfOps(half.ops, d.currentNetwork())
+            if (!dryHalf.ok) { refuseControl(res, 409, 'op-conflict', dryHalf.error); return }
+            const hadBefore = d.canvasAdmit.hasMember(validatedAdmission.canvas, validatedAdmission.member)
+            let admitted = false
+            try {
+              admitted = d.canvasAdmit.admitMember(validatedAdmission.canvas, validatedAdmission.member, validatedAdmission.ownerKey)
+            } catch (error) {
+              refuseControl(res, 500, 'admit-failed', error instanceof Error ? error.message : String(error))
+              return
+            }
+            if (!admitted) {
+              refuseControl(res, 409, 'admit-failed', `could not admit ${validatedAdmission.member} onto canvas ${validatedAdmission.canvas} (capacity or key conflict)`)
+              return
+            }
+            addedCanvasMember = !hadBefore
+          }
+
           const committed = commitHalfAndPair(half.ops, peerInput, replaceRevoked)
-          if (!committed.ok) { refuseControl(res, committed.status, committed.code, committed.error); return }
+          if (!committed.ok) {
+            if (addedCanvasMember && validatedAdmission !== undefined && d.canvasAdmit !== undefined) {
+              try { d.canvasAdmit.removeMember(validatedAdmission.canvas, validatedAdmission.member) } catch { /* best-effort rollback */ }
+            }
+            refuseControl(res, committed.status, committed.code, committed.error)
+            return
+          }
 
           pendingPairs.take(pairId)
-          d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl} and applied local half`)
-          sendJson(res, 200, { ok: true, pairId, state: 'accepted', applied: half.ops, peer: committed.peer, takesEffect: 'at once' })
+          d.logger?.info(`a2a pair: accepted ${pairId} from ${waiting.proposal.fromUrl} and applied local half${validatedAdmission !== undefined ? ` (auto-admitted ${validatedAdmission.member} to ${validatedAdmission.canvas})` : ''}`)
+          sendJson(res, 200, {
+            ok: true,
+            pairId,
+            state: 'accepted',
+            applied: half.ops,
+            peer: committed.peer,
+            ...(validatedAdmission !== undefined ? {
+              admitted: {
+                canvas: validatedAdmission.canvas,
+                member: validatedAdmission.member,
+                ownerFingerprint: validatedAdmission.ownerFingerprint,
+                observedHome: validatedAdmission.observedHome,
+              },
+            } : {}),
+            takesEffect: 'at once',
+          })
           return
         }
 

@@ -207,4 +207,71 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       await b.dispose()
     }
   })
+
+  it('#838 S2b: receiver auto-admission is off by default and when enabled admits ONLY the paired blueprint named host member', async () => {
+    const portA = await reservePort()
+    const portBOff = await reservePort()
+    const portBOn = await reservePort()
+    const a = await bootNode({ name: 'HostA4', session: 'pair-a4', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
+    const bOff = await bootNode({ name: 'HostB4Off', session: 'pair-b4-off', team: 'beta', port: portBOff, sessionNodes: true, peers: [] })
+    const bOn = await bootNode({ name: 'HostB4On', session: 'pair-b4-on', team: 'beta', port: portBOn, sessionNodes: true, peers: [], pairReceiverAutoAdmit: true } as never)
+    a.ctx.plugin(MockGuiConnection)
+    bOff.ctx.plugin(MockGuiConnection)
+    bOn.ctx.plugin(MockGuiConnection)
+    try {
+      const stateA = await getPair(a.baseUrl)
+      const fpA = (stateA.body.own as { fp8: string }).fp8
+      const memberA = `alpha/a0000001@${fpA}`
+
+      // Create existing canvases on both receiving hosts.
+      expect((await fetch(`${bOff.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'create', name: 'shared' }) })).status).toBe(200)
+      expect((await fetch(`${bOn.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: ownerHeaders(), body: JSON.stringify({ action: 'create', name: 'shared' }) })).status).toBe(200)
+
+      // 1. Default OFF host reports autoAdmit: false and refuses accept with admit.
+      expect((await getPair(bOff.baseUrl)).body.autoAdmit).toBe(false)
+      const invOff = (await postPair(bOff.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propOff = await postPair(a.baseUrl, { action: 'propose', invite: invOff, targetUrl: bOff.baseUrl })
+      expect(propOff.status).toBe(200)
+      const deniedOff = await postPair(bOff.baseUrl, { action: 'accept', pairId: propOff.body.pairId, admit: { canvas: 'shared', member: memberA } })
+      expect(deniedOff).toMatchObject({ status: 403, body: { ok: false, code: 'auto-admit-disabled' } })
+
+      // 2. Opt-in ON host reports autoAdmit: true, refuses third-party member & extra fields, and admits ONLY Host A's member.
+      expect((await getPair(bOn.baseUrl)).body.autoAdmit).toBe(true)
+      const invOn = (await postPair(bOn.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propOn = await postPair(a.baseUrl, { action: 'propose', invite: invOn, targetUrl: bOn.baseUrl })
+      expect(propOn.status).toBe(200)
+      const pairId = propOn.body.pairId as string
+
+      expect(await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: 'alpha/a0000001@deadbeef' },
+      })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+      expect(await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: memberA, home: 'http://spoof.example:9' },
+      })).toMatchObject({ status: 400, body: { ok: false, code: 'admit' } })
+
+      const accepted = await postPair(bOn.baseUrl, {
+        action: 'accept', pairId, admit: { canvas: 'shared', member: memberA },
+      })
+      expect(accepted).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          pairId,
+          state: 'accepted',
+          admitted: { canvas: 'shared', member: memberA, ownerFingerprint: fpA, observedHome: a.baseUrl },
+        },
+      })
+      const canvasBook = JSON.parse(readFileSync(join(bOn.home, 'a2a', 'canvas.json'), 'utf8')) as {
+        teams: Array<{ name: string; members: string[] }>
+        memberOwners: Record<string, string>
+      }
+      expect(canvasBook.teams.find(t => t.name === 'shared')?.members).toEqual([memberA])
+      expect(typeof canvasBook.memberOwners[memberA]).toBe('string')
+      expect(canvasBook.memberOwners[memberA]!.length).toBeGreaterThan(20)
+    } finally {
+      await a.dispose()
+      await bOff.dispose()
+      await bOn.dispose()
+    }
+  })
 })
