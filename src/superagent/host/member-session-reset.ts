@@ -15,6 +15,8 @@ export const INPLACE_RESET_SERVICE = 'sessionReset'
 export const INPLACE_RESET_PACKAGE = '@local/dsh-session-inplace-reset'
 /** Default cache TTL (30s) so 3-second `/__dsh_a2a/state` polling does not rescan disks on every tick. */
 export const MEMBER_SESSION_RESET_CACHE_TTL_MS = 30_000
+/** Default periodic sweep cadence (5 min) when execution is explicitly opted in (#990 Slice 2). */
+export const MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS = 5 * 60_000
 
 const STRICT_SEMVER = /^(\d+)\.(\d+)\.(\d+)$/
 const MIB = 1024 * 1024
@@ -84,8 +86,50 @@ export interface MemberSessionResetCandidate {
   readonly blockedReasons: readonly string[]
 }
 
+export type ResetExecutionStage =
+  | 'capability'
+  | 'preflight'
+  | 'goal-snapshot'
+  | 'session-reset'
+  | 'session-rematerialize'
+  | 'goal-recreate'
+  | 'goal-verify'
+  | 'done'
+
+export interface MemberGoalSnapshot {
+  readonly id?: string
+  readonly objective: string
+  readonly maxGoalRounds: number
+  readonly phase: 'active'
+}
+
+export interface MemberSessionResetRecord {
+  readonly sessionId: string | null
+  readonly status: 'succeeded' | 'degraded'
+  readonly stage: ResetExecutionStage
+  readonly reason: string | null
+  readonly operationId: string | null
+  readonly forkId: string | null
+  readonly goalPreserved: boolean
+  readonly goalRecreated: boolean
+  readonly goalId: string | null
+  readonly at: string
+}
+
+export interface MemberSessionResetExecutionStatus {
+  readonly degraded: boolean
+  readonly degradedStage: ResetExecutionStage | null
+  readonly degradedReason: string | null
+  readonly inFlightSessionId: string | null
+  readonly attemptsTotal: number
+  readonly succeededTotal: number
+  readonly failedTotal: number
+  readonly lastAttempt: MemberSessionResetRecord | null
+  readonly degradedSessions: readonly string[]
+}
+
 export interface MemberSessionResetReading {
-  readonly mode: 'read-only'
+  readonly mode: 'read-only' | 'execute'
   readonly enabled: boolean
   readonly thresholds: {
     readonly logMiB: number
@@ -95,6 +139,8 @@ export interface MemberSessionResetReading {
   readonly evaluatedAt: string
   /** Set only when a probe/scan threw; `/__dsh_a2a/state` stays HTTP 200 with degraded empty summary. */
   readonly error?: 'unreadable'
+  /** Present only when Slice 2 execution is explicitly opted in (`superagentMemberSessionResetExecute: true`). */
+  readonly execution?: MemberSessionResetExecutionStatus
   readonly summary: {
     readonly totalMembers: number
     readonly overThreshold: number
@@ -472,14 +518,16 @@ export function collectMemberSessionResetReading(deps: CollectMemberSessionReset
  */
 export function createCachedMemberSessionResetReader(
   read: () => MemberSessionResetReading,
-  options: { readonly ttlMs?: number; readonly nowMs?: () => number } = {},
+  options: { readonly ttlMs?: number; readonly nowMs?: () => number; readonly version?: () => number } = {},
 ): () => MemberSessionResetReading {
   const ttlMs = options.ttlMs ?? MEMBER_SESSION_RESET_CACHE_TTL_MS
   const nowMs = options.nowMs ?? Date.now
-  let cached: { readonly at: number; readonly value: MemberSessionResetReading } | undefined
+  const version = options.version
+  let cached: { readonly at: number; readonly ver: number | undefined; readonly value: MemberSessionResetReading } | undefined
   return () => {
     const now = nowMs()
-    if (cached !== undefined && ttlMs > 0 && now - cached.at < ttlMs) return cached.value
+    const ver = version?.()
+    if (cached !== undefined && cached.ver === ver && ttlMs > 0 && now - cached.at < ttlMs) return cached.value
     let value: MemberSessionResetReading
     try {
       value = read()
@@ -495,7 +543,513 @@ export function createCachedMemberSessionResetReader(
         candidates: [],
       }
     }
-    cached = { at: now, value }
+    cached = { at: now, ver, value }
     return value
+  }
+}
+
+export interface InplaceResetServiceLike {
+  readonly version?: unknown
+  readonly sessionResetDryRun: (sessionId: string) => Promise<{
+    readonly ok?: unknown
+    readonly canReset?: unknown
+    readonly blockedReason?: unknown
+  }> | {
+    readonly ok?: unknown
+    readonly canReset?: unknown
+    readonly blockedReason?: unknown
+  }
+  readonly sessionResetRecoveryStatus: (sessionId: string) => Promise<{
+    readonly operations?: unknown
+    readonly issues?: unknown
+  }> | {
+    readonly operations?: unknown
+    readonly issues?: unknown
+  }
+  readonly sessionResetExecute: (request: { readonly sessionId: string; readonly confirmShortId: string }) => Promise<{
+    readonly ok?: unknown
+    readonly phase?: unknown
+    readonly verified?: unknown
+    readonly sameId?: unknown
+    readonly sessionId?: unknown
+    readonly operationId?: unknown
+    readonly forkId?: unknown
+    readonly releaseWarning?: unknown
+  }> | {
+    readonly ok?: unknown
+    readonly phase?: unknown
+    readonly verified?: unknown
+    readonly sameId?: unknown
+    readonly sessionId?: unknown
+    readonly operationId?: unknown
+    readonly forkId?: unknown
+    readonly releaseWarning?: unknown
+  }
+}
+
+export interface GoalViewLike {
+  readonly id?: unknown
+  readonly revision?: unknown
+  readonly objective?: unknown
+  readonly phase?: unknown
+  readonly maxGoalRounds?: unknown
+}
+
+export interface GoalsServiceLike {
+  readonly get?: (agent: unknown) => GoalViewLike | undefined
+  readonly create?: (agent: unknown, request: { readonly objective: string; readonly maxGoalRounds: number }) => unknown
+  readonly remoteExportCreate?: (agent: unknown, request: { readonly objective: string; readonly maxGoalRounds: number }) => unknown
+}
+
+export interface ExecuteMemberSessionResetDeps {
+  readonly nowMs?: () => number
+  readonly service: unknown
+  readonly packageVersionPaths: readonly string[]
+  readonly sessionOf: (sessionId: string) => unknown
+  readonly resolveAgent?: (sessionId: string) => Promise<{ readonly agent?: unknown; readonly error?: { readonly message?: string } }>
+  readonly goalsService: unknown
+  /** Optional explicit `goals/create` invoker; defaults to `goalsService.remoteExportCreate` then `goalsService.create`. */
+  readonly createGoal?: (agent: unknown, request: { readonly objective: string; readonly maxGoalRounds: number }) => Promise<unknown> | unknown
+}
+
+function makeRecord(input: Omit<MemberSessionResetRecord, 'at'> & { readonly nowMs: number }): MemberSessionResetRecord {
+  return {
+    sessionId: input.sessionId,
+    status: input.status,
+    stage: input.stage,
+    reason: input.reason,
+    operationId: input.operationId,
+    forkId: input.forkId,
+    goalPreserved: input.goalPreserved,
+    goalRecreated: input.goalRecreated,
+    goalId: input.goalId,
+    at: new Date(input.nowMs).toISOString(),
+  }
+}
+
+function extractCreatedGoalId(created: unknown): string | undefined {
+  if (created === null || typeof created !== 'object') return undefined
+  const obj = created as { readonly id?: unknown; readonly ref?: { readonly id?: unknown } }
+  if (typeof obj.ref?.id === 'string' && obj.ref.id !== '') return obj.ref.id
+  if (typeof obj.id === 'string' && obj.id !== '') return obj.id
+  return undefined
+}
+
+function resolveGoalCreator(
+  deps: Pick<ExecuteMemberSessionResetDeps, 'goalsService' | 'createGoal'>,
+): ((agent: unknown, request: { readonly objective: string; readonly maxGoalRounds: number }) => Promise<unknown> | unknown) | undefined {
+  if (typeof deps.createGoal === 'function') return deps.createGoal
+  if (deps.goalsService === null || deps.goalsService === undefined || typeof deps.goalsService !== 'object') return undefined
+  const svc = deps.goalsService as GoalsServiceLike
+  if (typeof svc.remoteExportCreate === 'function') {
+    return (agent, request) => svc.remoteExportCreate!.call(svc, agent, request)
+  }
+  if (typeof svc.create === 'function') {
+    return (agent, request) => svc.create!.call(svc, agent, request)
+  }
+  return undefined
+}
+
+function readGoalViewStrict(goalsService: unknown, agent: unknown): { readonly ok: true; readonly view: GoalViewLike | undefined } | { readonly ok: false } {
+  if (goalsService === null || goalsService === undefined || typeof goalsService !== 'object') return { ok: true, view: undefined }
+  const get = (goalsService as GoalsServiceLike).get
+  if (typeof get !== 'function') return { ok: true, view: undefined }
+  try {
+    const view = get.call(goalsService, agent)
+    return { ok: true, view: view ?? undefined }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/**
+ * #990 Slice 2: execute ONE in-place reset for an already-eligible member session candidate.
+ *
+ * Strict fail-stop contract (ZERO retries):
+ * 1. Probe `@local/dsh-session-inplace-reset >= 0.13.8` (`sessionReset` service + version gate).
+ * 2. Preflight `sessionResetRecoveryStatus` + `sessionResetDryRun`.
+ * 3. Snapshot current active goal before reset (and verify `resolveAgent` + `goals/create` exist before resetting).
+ * 4. Call `sessionResetExecute({ sessionId, confirmShortId })` and require `{ ok: true, phase: 'DONE', verified: true, sameId: true }`.
+ * 5. If an active goal was snapshotted: cold-rematerialize the session (`resolveAgent`), recreate via `goals/create`,
+ *    and read back via `goals.get` to confirm `phase === 'active'`, `objective`, `maxGoalRounds`, and `id`.
+ * Any failure at any step stops in place and returns `status: 'degraded'` (never throws, never retries).
+ */
+export async function executeMemberSessionReset(
+  sessionId: string,
+  deps: ExecuteMemberSessionResetDeps,
+): Promise<MemberSessionResetRecord> {
+  const now = (): number => {
+    try { return (deps.nowMs ?? Date.now)() } catch { return Date.now() }
+  }
+  const degraded = (
+    stage: ResetExecutionStage,
+    reason: string,
+    extra: { readonly operationId?: string | null; readonly forkId?: string | null; readonly goalPreserved?: boolean; readonly goalRecreated?: boolean; readonly goalId?: string | null } = {},
+  ): MemberSessionResetRecord => makeRecord({
+    sessionId,
+    status: 'degraded',
+    stage,
+    reason,
+    operationId: extra.operationId ?? null,
+    forkId: extra.forkId ?? null,
+    goalPreserved: extra.goalPreserved ?? false,
+    goalRecreated: extra.goalRecreated ?? false,
+    goalId: extra.goalId ?? null,
+    nowMs: now(),
+  })
+
+  // 1. Capability & version gate (fail-closed, never bypass plugin).
+  let capability: InplaceResetCapability
+  try {
+    capability = probeInplaceResetCapability({
+      service: deps.service,
+      packageVersion: readInstalledPackageVersion(deps.packageVersionPaths),
+    })
+  } catch {
+    return degraded('capability', 'service-absent')
+  }
+  if (!capability.available) return degraded('capability', capability.reason)
+  const service = deps.service as InplaceResetServiceLike
+
+  // Validate sessionId shape before slicing confirmShortId (`session-<8hex>...`).
+  if (!sessionId.startsWith('session-') || sessionId.length < 16) {
+    return degraded('preflight', 'invalid-session-id')
+  }
+  const confirmShortId = sessionId.slice(8, 16)
+
+  // 2. Plugin preflight: recovery status + dry-run must both be clear.
+  try {
+    const recovery = await service.sessionResetRecoveryStatus(sessionId)
+    const ops = Array.isArray(recovery?.operations) ? recovery.operations.length : 1
+    const issues = Array.isArray(recovery?.issues) ? recovery.issues.length : 1
+    if (ops > 0 || issues > 0) return degraded('preflight', 'pending-recovery')
+  } catch {
+    return degraded('preflight', 'recovery-status-failed')
+  }
+  try {
+    const dryRun = await service.sessionResetDryRun(sessionId)
+    if (dryRun?.ok !== true || dryRun?.canReset !== true) {
+      return degraded('preflight', 'dry-run-blocked')
+    }
+  } catch {
+    return degraded('preflight', 'dry-run-failed')
+  }
+
+  // 3. Snapshot current goal BEFORE touching the session.
+  const preAgent = (() => {
+    try { return deps.sessionOf(sessionId) } catch { return undefined }
+  })()
+  if (preAgent === undefined) return degraded('goal-snapshot', 'session-not-loaded')
+
+  const preGoalRead = readGoalViewStrict(deps.goalsService, preAgent)
+  if (!preGoalRead.ok) return degraded('goal-snapshot', 'goal-read-failed')
+
+  let savedGoal: MemberGoalSnapshot | null = null
+  if (preGoalRead.view !== undefined) {
+    const phase = preGoalRead.view.phase
+    if (phase === 'active') {
+      const objective = typeof preGoalRead.view.objective === 'string' ? preGoalRead.view.objective.trim() : ''
+      const maxGoalRounds = preGoalRead.view.maxGoalRounds
+      if (objective === '' || typeof maxGoalRounds !== 'number' || !Number.isSafeInteger(maxGoalRounds) || maxGoalRounds < 1) {
+        return degraded('goal-snapshot', 'goal-snapshot-invalid')
+      }
+      savedGoal = {
+        ...(typeof preGoalRead.view.id === 'string' && preGoalRead.view.id !== '' ? { id: preGoalRead.view.id } : {}),
+        objective,
+        maxGoalRounds,
+        phase: 'active',
+      }
+    } else if (phase !== 'complete') {
+      return degraded('goal-snapshot', 'goal-phase-ineligible')
+    }
+  }
+
+  const createGoal = savedGoal !== null ? resolveGoalCreator(deps) : undefined
+  if (savedGoal !== null) {
+    if (createGoal === undefined) return degraded('goal-snapshot', 'goals-create-unavailable', { goalPreserved: true })
+    if (typeof deps.resolveAgent !== 'function') return degraded('goal-snapshot', 'session-resolve-unavailable', { goalPreserved: true })
+    if (typeof (deps.goalsService as GoalsServiceLike | undefined)?.get !== 'function') {
+      return degraded('goal-snapshot', 'goals-readback-unavailable', { goalPreserved: true })
+    }
+  }
+
+  // 4. Execute in-place reset via `@local/dsh-session-inplace-reset`.
+  let operationId: string | null = null
+  let forkId: string | null = null
+  try {
+    const res = await service.sessionResetExecute({ sessionId, confirmShortId })
+    operationId = typeof res?.operationId === 'string' && res.operationId !== '' ? res.operationId : null
+    forkId = typeof res?.forkId === 'string' && res.forkId !== '' ? res.forkId : null
+    if (res?.ok !== true || res?.phase !== 'DONE' || res?.verified !== true || res?.sameId !== true || res?.sessionId !== sessionId) {
+      return degraded('session-reset', 'session-reset-unverified', { operationId, forkId, goalPreserved: savedGoal !== null })
+    }
+    if (typeof res.releaseWarning === 'string' && res.releaseWarning !== '') {
+      return degraded('session-reset', 'runtime-not-released', { operationId, forkId, goalPreserved: savedGoal !== null })
+    }
+  } catch {
+    return degraded('session-reset', 'session-reset-failed', { operationId, forkId, goalPreserved: savedGoal !== null })
+  }
+
+  // 5. No active goal to restore -> done.
+  if (savedGoal === null) {
+    return makeRecord({
+      sessionId,
+      status: 'succeeded',
+      stage: 'done',
+      reason: null,
+      operationId,
+      forkId,
+      goalPreserved: false,
+      goalRecreated: false,
+      goalId: null,
+      nowMs: now(),
+    })
+  }
+
+  // 6. Cold-rematerialize the reset session (dsh-session-inplace-reset >= 0.13.8 releases live runtime on commit).
+  let postAgent: unknown
+  try {
+    const resolved = await deps.resolveAgent!(sessionId)
+    if (resolved?.error !== undefined) {
+      return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalPreserved: true })
+    }
+    postAgent = resolved?.agent ?? deps.sessionOf(sessionId)
+  } catch {
+    return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalPreserved: true })
+  }
+  if (postAgent === undefined || postAgent === null) {
+    return degraded('session-rematerialize', 'session-rematerialize-empty', { operationId, forkId, goalPreserved: true })
+  }
+
+  // 7. Recreate goal via `goals/create`.
+  let createdId: string | undefined
+  try {
+    const created = await createGoal!(postAgent, { objective: savedGoal.objective, maxGoalRounds: savedGoal.maxGoalRounds })
+    if (created === null || created === undefined || typeof created !== 'object') {
+      return degraded('goal-recreate', 'goal-recreate-empty', { operationId, forkId, goalPreserved: true })
+    }
+    createdId = extractCreatedGoalId(created)
+  } catch {
+    return degraded('goal-recreate', 'goal-recreate-failed', { operationId, forkId, goalPreserved: true })
+  }
+
+  // 8. Read back goal and verify objective, maxGoalRounds, active phase, and id.
+  const postGoalRead = readGoalViewStrict(deps.goalsService, postAgent)
+  if (!postGoalRead.ok) {
+    return degraded('goal-verify', 'goal-readback-failed', { operationId, forkId, goalPreserved: true, goalId: createdId ?? null })
+  }
+  const verifiedGoal = postGoalRead.view
+  if (
+    verifiedGoal === undefined
+    || verifiedGoal.phase !== 'active'
+    || typeof verifiedGoal.objective !== 'string'
+    || verifiedGoal.objective.trim() !== savedGoal.objective
+    || verifiedGoal.maxGoalRounds !== savedGoal.maxGoalRounds
+    || (createdId !== undefined && verifiedGoal.id !== createdId)
+  ) {
+    return degraded('goal-verify', 'goal-verify-mismatch', { operationId, forkId, goalPreserved: true, goalId: createdId ?? null })
+  }
+
+  const finalGoalId = typeof verifiedGoal.id === 'string' && verifiedGoal.id !== '' ? verifiedGoal.id : (createdId ?? null)
+  return makeRecord({
+    sessionId,
+    status: 'succeeded',
+    stage: 'done',
+    reason: null,
+    operationId,
+    forkId,
+    goalPreserved: true,
+    goalRecreated: true,
+    goalId: finalGoalId,
+    nowMs: now(),
+  })
+}
+
+export interface MemberSessionResetRunnerDeps {
+  readonly enabled: () => boolean
+  readonly execute: () => boolean
+  readonly logMiB: () => number
+  readonly maxAgeHours: () => number
+  readonly nowMs?: () => number
+  readonly service: () => unknown
+  readonly packageVersionPaths: () => readonly string[]
+  readonly workloads: () => readonly MemberSessionResetWorkload[]
+  readonly logSizes: () => ReadonlyMap<string, number>
+  readonly sessionOf: (sessionId: string) => unknown
+  readonly archived: (sessionId: string) => boolean
+  readonly materializing: (sessionId: string) => boolean
+  readonly seatQueues: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
+  readonly jobsService: () => unknown
+  readonly castQueueService: () => unknown
+  readonly goalsService: () => unknown
+  readonly resolveAgent?: (sessionId: string) => Promise<{ readonly agent?: unknown; readonly error?: { readonly message?: string } }>
+  readonly createGoal?: (agent: unknown, request: { readonly objective: string; readonly maxGoalRounds: number }) => Promise<unknown> | unknown
+  readonly logger?: { readonly info?: (msg: string, ...args: unknown[]) => void; readonly warn?: (msg: string, ...args: unknown[]) => void }
+  readonly onAttempt?: (record: MemberSessionResetRecord) => void
+}
+
+export type MemberSessionResetSweepResult =
+  | { readonly ran: false; readonly outcome: 'skipped' | 'idle' | 'degraded-stopped'; readonly reason: string }
+  | { readonly ran: true; readonly outcome: 'succeeded' | 'degraded'; readonly record: MemberSessionResetRecord }
+
+/**
+ * #990 Slice 2 runner: executes at most one eligible member-session reset per sweep with single-flight locking.
+ * On ANY failure (missing/old plugin, preflight, goal snapshot, reset, rematerialize, goal recreate, or readback),
+ * latches degraded state immediately and NEVER retries automatically.
+ */
+export class MemberSessionResetRunner {
+  private inFlightSessionId: string | null = null
+  private degraded = false
+  private degradedStage: ResetExecutionStage | null = null
+  private degradedReason: string | null = null
+  private attemptsTotal = 0
+  private succeededTotal = 0
+  private failedTotal = 0
+  private lastAttempt: MemberSessionResetRecord | null = null
+  private readonly degradedSessions = new Set<string>()
+
+  constructor(private readonly deps: MemberSessionResetRunnerDeps) {}
+
+  status(): MemberSessionResetExecutionStatus {
+    return {
+      degraded: this.degraded,
+      degradedStage: this.degradedStage,
+      degradedReason: this.degradedReason,
+      inFlightSessionId: this.inFlightSessionId,
+      attemptsTotal: this.attemptsTotal,
+      succeededTotal: this.succeededTotal,
+      failedTotal: this.failedTotal,
+      lastAttempt: this.lastAttempt === null ? null : { ...this.lastAttempt },
+      degradedSessions: [...this.degradedSessions].sort(),
+    }
+  }
+
+  private latchDegraded(record: MemberSessionResetRecord): MemberSessionResetSweepResult {
+    this.degraded = true
+    this.degradedStage = record.stage
+    this.degradedReason = record.reason
+    this.attemptsTotal += 1
+    this.failedTotal += 1
+    this.lastAttempt = record
+    if (record.sessionId !== null) this.degradedSessions.add(record.sessionId)
+    try { this.deps.logger?.warn?.('a2a: member session reset degraded at %s (%s) for %s; automatic execution paused (no retry)', record.stage, record.reason ?? 'unknown', record.sessionId ?? 'host') } catch { /* logging must not throw */ }
+    try { this.deps.onAttempt?.(record) } catch { /* callback must not throw */ }
+    return { ran: true, outcome: 'degraded', record }
+  }
+
+  async runOnce(): Promise<MemberSessionResetSweepResult> {
+    const now = (): number => {
+      try { return (this.deps.nowMs ?? Date.now)() } catch { return Date.now() }
+    }
+    try {
+      if (this.deps.enabled() !== true || this.deps.execute() !== true) {
+        return { ran: false, outcome: 'skipped', reason: 'disabled' }
+      }
+      if (this.degraded) {
+        return { ran: false, outcome: 'degraded-stopped', reason: this.degradedReason ?? 'degraded' }
+      }
+      if (this.inFlightSessionId !== null) {
+        return { ran: false, outcome: 'skipped', reason: 'in-flight' }
+      }
+
+      const service = this.deps.service()
+      const packageVersionPaths = this.deps.packageVersionPaths()
+      const capability = probeInplaceResetCapability({
+        service,
+        packageVersion: readInstalledPackageVersion(packageVersionPaths),
+      })
+      if (!capability.available) {
+        return this.latchDegraded(makeRecord({
+          sessionId: null,
+          status: 'degraded',
+          stage: 'capability',
+          reason: capability.reason,
+          operationId: null,
+          forkId: null,
+          goalPreserved: false,
+          goalRecreated: false,
+          goalId: null,
+          nowMs: now(),
+        }))
+      }
+
+      const reading = collectMemberSessionResetReading({
+        enabled: true,
+        logMiB: this.deps.logMiB(),
+        maxAgeHours: this.deps.maxAgeHours(),
+        ...(this.deps.nowMs !== undefined ? { nowMs: this.deps.nowMs } : {}),
+        service,
+        packageVersionPaths,
+        workloads: this.deps.workloads,
+        logSizes: this.deps.logSizes,
+        sessionOf: this.deps.sessionOf,
+        archived: this.deps.archived,
+        materializing: this.deps.materializing,
+        seatQueues: this.deps.seatQueues,
+        jobsService: this.deps.jobsService(),
+        castQueueService: this.deps.castQueueService(),
+        goalsService: this.deps.goalsService(),
+      })
+      if (reading.error !== undefined) {
+        return this.latchDegraded(makeRecord({
+          sessionId: null,
+          status: 'degraded',
+          stage: 'preflight',
+          reason: 'candidate-scan-unreadable',
+          operationId: null,
+          forkId: null,
+          goalPreserved: false,
+          goalRecreated: false,
+          goalId: null,
+          nowMs: now(),
+        }))
+      }
+
+      const target = reading.candidates.find(c => c.eligible && !this.degradedSessions.has(c.sessionId))
+      if (target === undefined) {
+        return { ran: false, outcome: 'idle', reason: 'no-eligible-candidates' }
+      }
+
+      this.inFlightSessionId = target.sessionId
+      let record: MemberSessionResetRecord
+      try {
+        record = await executeMemberSessionReset(target.sessionId, {
+          ...(this.deps.nowMs !== undefined ? { nowMs: this.deps.nowMs } : {}),
+          service,
+          packageVersionPaths,
+          sessionOf: this.deps.sessionOf,
+          ...(this.deps.resolveAgent !== undefined ? { resolveAgent: this.deps.resolveAgent } : {}),
+          goalsService: this.deps.goalsService(),
+          ...(this.deps.createGoal !== undefined ? { createGoal: this.deps.createGoal } : {}),
+        })
+      } finally {
+        this.inFlightSessionId = null
+      }
+
+      if (record.status === 'degraded') {
+        return this.latchDegraded(record)
+      }
+
+      this.attemptsTotal += 1
+      this.succeededTotal += 1
+      this.lastAttempt = record
+      try { this.deps.logger?.info?.('a2a: member session %s reset in place (op=%s, goalRecreated=%s)', target.sessionId, record.operationId ?? '-', String(record.goalRecreated)) } catch { /* logging must not throw */ }
+      try { this.deps.onAttempt?.(record) } catch { /* callback must not throw */ }
+      return { ran: true, outcome: 'succeeded', record }
+    } catch {
+      this.inFlightSessionId = null
+      return this.latchDegraded(makeRecord({
+        sessionId: null,
+        status: 'degraded',
+        stage: 'preflight',
+        reason: 'unexpected-error',
+        operationId: null,
+        forkId: null,
+        goalPreserved: false,
+        goalRecreated: false,
+        goalId: null,
+        nowMs: now(),
+      }))
+    }
   }
 }

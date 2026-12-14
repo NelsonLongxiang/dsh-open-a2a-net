@@ -160,7 +160,7 @@ import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } 
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
-import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE } from './superagent/host/member-session-reset.ts'
+import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -2205,6 +2205,59 @@ export function apply(ctx: Context, bootConfig: Config): void {
           remoteRowsInFlight = undefined
         })
     }
+    // #990 Slice 1/2: opt-in member session reset candidate reader (30s cache) + Slice 2 execution runner (both default off).
+    const memberResetPackagePaths = (): readonly string[] => {
+      const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
+      const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
+      return [join(resolveDshHome(), 'profiles', profileName, 'node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')]
+    }
+    const memberResetLiveSessionOf = (id: string): unknown => sessionNodes.get(id) ?? (() => { try { return ctx.get('agents')?.get(SessionId(id)) } catch { return undefined } })()
+    let memberResetCacheVersion = 0
+    const memberSessionResetRunner = new MemberSessionResetRunner({
+      enabled: () => config.superagentMemberSessionResetEnabled === true,
+      execute: () => config.superagentMemberSessionResetExecute === true,
+      logMiB: () => config.superagentMemberSessionResetLogMiB ?? 0,
+      maxAgeHours: () => config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      service: () => ctx.get(INPLACE_RESET_SERVICE as never),
+      packageVersionPaths: memberResetPackagePaths,
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
+      logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf,
+      archived: id => archivedSessionFilter()?.(id) === true,
+      materializing: id => materializeInFlight.has(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: () => ctx.get('jobs' as never),
+      castQueueService: () => ctx.get('promptTemplates' as never),
+      goalsService: () => ctx.get('goals' as never),
+      resolveAgent: async id => {
+        const face = wakeFace()
+        if (face === undefined) return { error: { message: 'sessionController unavailable' } }
+        return face.resolveAgent(SessionId(id))
+      },
+      logger,
+      onAttempt: () => { memberResetCacheVersion += 1 },
+    })
+    if (config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true) {
+      ctx.effect(() => {
+        const timer = setInterval(() => { void memberSessionResetRunner.runOnce() }, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS)
+        timer.unref()
+        return () => { clearInterval(timer) }
+      }, 'a2a: member session reset runner')
+    }
+    const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
+      enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: memberResetPackagePaths(),
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
+    }), { version: () => memberResetCacheVersion })
+    const readMemberSessionReset = () => {
+      const base = cachedMemberSessionResetRead()
+      return config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true
+        ? { ...base, mode: 'execute' as const, execution: memberSessionResetRunner.status() }
+        : base
+    }
     whenWebServerSettled((webServer) => {
       // gh#77 B1: the admin faces live in src/faces/admin.ts.
       registerAdminFaces(webServer, {
@@ -2247,19 +2300,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         originClaimSources: () => originClaimSources(),
-        memberSessionReset: createCachedMemberSessionResetReader(() => {
-          const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
-          const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
-          const pkgRel = join('node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')
-          return collectMemberSessionResetReading({
-            enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
-            service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: [join(resolveDshHome(), 'profiles', profileName, pkgRel)],
-            workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
-            sessionOf: id => sessionNodes.get(id), archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
-            seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
-            jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
-          })
-        }),
+        memberSessionReset: readMemberSessionReset,
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
