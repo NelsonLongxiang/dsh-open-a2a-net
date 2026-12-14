@@ -674,8 +674,12 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
   const members = delegatedTail !== undefined
     ? [delegatedTail.to]
     : row.deliveredTo !== undefined ? [row.deliveredTo] : row.forwarded === true ? row.receiverMembers ?? [] : facts.membersOf(target) ?? []
-  const local = inbound || row.peer === 'local' || row.peer.startsWith('local:')
-  const peerOrigin = local ? undefined : originOfUrl(row.peer)
+  const localBirth = inbound || row.peer === 'local' || row.peer.startsWith('local:')
+  // #125 P2b: on a creditor row (`!inbound`), a cross-host delegation pinned to `toPeerKey` moves active
+  // settlement authority to that remote host even when the task was originally delivered locally.
+  const remoteDelegated = !inbound && delegatedTail?.toPeerKey !== undefined
+  const local = localBirth && !remoteDelegated
+  const peerOrigin = localBirth ? undefined : originOfUrl(row.peer)
   // #139: the peer is its signing key, not one spelling of its address — a host
   // bound to 0.0.0.0 signs with its LAN URL while it was dialed over Tailscale.
   const fromPeerOrigin = settler.ingress === 'wire' && peerOrigin !== undefined &&
@@ -687,13 +691,15 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
   const offChain = (): SettlementVerdict => ({ ok: false, reason: facts.echo === true ? 'echo-off-chain' : 'settler-off-chain' })
   if (facts.onBehalfOf !== undefined) {
     // A bare zone team (the process face) is answered by one of that zone's session faces.
-    const forTarget = facts.onBehalfOf === target || members.includes(facts.onBehalfOf) ||
-      (row.deliveredTo === undefined && !target.includes('/') && facts.onBehalfOf.startsWith(`${target}/`))
+    const forTarget = remoteDelegated
+      ? members.includes(facts.onBehalfOf)
+      : facts.onBehalfOf === target || members.includes(facts.onBehalfOf) ||
+        (row.deliveredTo === undefined && !target.includes('/') && facts.onBehalfOf.startsWith(`${target}/`))
     // Across hosts the peer signs for ALL its sessions with one zone claim, so the
     // origin alone cannot tell its host from another session on it: the host face
     // is a process label, never a session face (review of PR #140 round 2, N1).
-    const delegatedHost = delegatedTail?.toPeerKey !== undefined
-      ? settler.ingress === 'wire' && settler.claimKey === delegatedTail.toPeerKey && !settler.caller.includes('/') && (delegatedTail.toPeerHost === undefined || settler.caller === delegatedTail.toPeerHost)
+    const delegatedHost = remoteDelegated
+      ? settler.ingress === 'wire' && settler.proof === 'origin-claim' && settler.claimKey === delegatedTail.toPeerKey && !settler.caller.includes('/') && (delegatedTail.toPeerHost === undefined || settler.caller === delegatedTail.toPeerHost)
       : fromPeerOrigin && peerHostLabel(settler.caller)
     const asHost = local ? settler.ingress === 'local' && settler.caller === facts.hostLabel : delegatedHost
     if (forTarget && asHost) return { ok: true, role: 'host-face' }
@@ -705,10 +711,10 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
     // Weak content echoes never settle via a delegated handoff chain (#125 P2a).
     if (!isTarget && delegatedTail !== undefined && facts.echo === true) return offChain()
     const role: ChainRole = isTarget ? 'target' : delegatedTail !== undefined ? 'delegated-member' : 'target-member'
-    if (local) return settler.ingress === 'local' ? { ok: true, role } : offChain()
+    if (isTarget ? localBirth : local) return settler.ingress === 'local' ? { ok: true, role } : offChain()
     if (settler.ingress !== 'wire') return offChain()
     if (settler.proof !== 'origin-claim') return { ok: false, reason: 'settler-unverified' }
-    if (!isTarget && delegatedTail?.toPeerKey !== undefined) {
+    if (!isTarget && remoteDelegated) {
       return settler.claimKey === delegatedTail.toPeerKey ? { ok: true, role } : offChain()
     }
     return fromPeerOrigin ? { ok: true, role } : offChain()

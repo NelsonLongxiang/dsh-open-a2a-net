@@ -330,3 +330,179 @@ export function validateLocalDelegation(
     holder: input.to,
   }
 }
+
+/** Input for an explicit cross-host canvas task handoff (P2b). */
+export interface CrossHostDelegationInput {
+  readonly from: string
+  readonly fromSessionId?: string
+  readonly to: string
+  /** Verified Ed25519 public key from the receiving host's signed peer card. */
+  readonly toPeerKey: string
+  /** Verified host process label (`card.session`) from the receiving host's signed peer card. */
+  readonly toPeerHost?: string
+}
+
+/** Wire payload attached to `/a2a/direct` (body-bound OriginClaim Sig2) during a cross-host handoff (#125 P2b). */
+export interface WireHandoffPayload {
+  readonly task_id: string
+  readonly canvas: string
+  readonly delivered_to: string
+  readonly receipt_target: string
+  /** Origin URL where `receipt_target` lives (must match the authenticated sender's OriginClaim origin in 2-host P2b). */
+  readonly receipt_origin?: string
+  readonly delegations: readonly TaskDelegation[]
+}
+
+/** Host-side facts verified by `/a2a/direct` before accepting a cross-host handoff payload. */
+export interface WireHandoffValidationContext {
+  readonly taskId: string
+  readonly caller: string
+  readonly targetTeam: string
+  readonly callback: string
+  readonly claimOrigin: string
+  readonly ownPublicKey: string
+  readonly ownHostLabel: string
+  /** Returns normalized member handles for `canvas` from local canvasStore or verified sender card `canvasOrg`. */
+  canvasMembersOf(canvas: string): readonly string[] | undefined
+}
+
+export type WireHandoffResult =
+  | {
+    readonly ok: true
+    readonly handoff: WireHandoffPayload
+    readonly tail: TaskDelegation
+  }
+  | {
+    readonly ok: false
+    readonly code: DelegationRefusalCode
+    readonly error: string
+  }
+
+/**
+ * Validate a cross-host explicit handoff from the current active holder on this host to a current
+ * remote member of the same canvas team, pinning the receiving host's verified `toPeerKey` and `toPeerHost`.
+ */
+export function validateCrossHostDelegation(
+  row: {
+    readonly team: string
+    readonly peer: string
+    readonly direction?: 'inbound' | 'outbound'
+    readonly status: 'pending' | 'dead'
+    readonly deliveredTo?: string
+    readonly receiverSessionId?: string
+    readonly answeredAt?: number
+    readonly delegations?: readonly TaskDelegation[]
+  } | undefined,
+  input: CrossHostDelegationInput,
+  canvasMembers: readonly string[],
+  now: number,
+): DelegationResult {
+  if (!boundedText(input.toPeerKey)) {
+    return { ok: false, code: 'invalid-delegation', error: 'cross-host handoff requires a verified non-empty toPeerKey' }
+  }
+  if (input.toPeerHost !== undefined && !boundedText(input.toPeerHost)) {
+    return { ok: false, code: 'invalid-delegation', error: 'cross-host handoff toPeerHost exceeds the field cap' }
+  }
+  const base = validateLocalDelegation(
+    row,
+    { from: input.from, ...(input.fromSessionId !== undefined ? { fromSessionId: input.fromSessionId } : {}), to: input.to },
+    canvasMembers,
+    now,
+  )
+  if (!base.ok) return base
+  const existing = base.delegations.slice(0, -1)
+  const delegation: TaskDelegation = Object.freeze({
+    from: base.delegation.from,
+    to: base.delegation.to,
+    canvas: base.delegation.canvas,
+    toPeerKey: input.toPeerKey,
+    ...(input.toPeerHost !== undefined ? { toPeerHost: input.toPeerHost } : {}),
+    at: now,
+    proof: 'origin-claim',
+    by: 'holder',
+  })
+  return {
+    ok: true,
+    delegation,
+    delegations: Object.freeze([...existing, delegation]),
+    holder: input.to,
+  }
+}
+
+function normalizeOrigin(url: string): string | undefined {
+  try { return new URL(url).origin } catch { return undefined }
+}
+
+/**
+ * Receiver-side fail-closed validation of a body-bound `OriginClaim` cross-host `handoff` payload (#125 P2b).
+ * Rejects any forged, tampered, mismatched, cyclic, over-cap, non-member, or wrong-host handoff before delivery.
+ */
+export function validateWireHandoff(raw: unknown, ctx: WireHandoffValidationContext): WireHandoffResult {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff payload must be a JSON object' }
+  }
+  const obj = raw as Record<string, unknown>
+  if (!boundedText(obj.task_id) || obj.task_id !== ctx.taskId) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff task_id does not match request task_id' }
+  }
+  if (!boundedText(obj.canvas) || !obj.canvas.includes('/canvas/')) {
+    return { ok: false, code: 'not-canvas-task', error: 'wire handoff canvas must be a valid canvas team address' }
+  }
+  if (!boundedText(obj.delivered_to) || !boundedText(obj.receipt_target)) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff delivered_to and receipt_target are required' }
+  }
+  if (ctx.callback !== '' && obj.receipt_target !== ctx.callback) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff receipt_target does not match request callback' }
+  }
+  let receiptOrigin: string | undefined
+  if (obj.receipt_origin !== undefined) {
+    if (!boundedText(obj.receipt_origin)) {
+      return { ok: false, code: 'invalid-delegation', error: 'wire handoff receipt_origin is malformed' }
+    }
+    const parsedOrigin = normalizeOrigin(obj.receipt_origin)
+    if (parsedOrigin === undefined || parsedOrigin !== ctx.claimOrigin) {
+      return { ok: false, code: 'invalid-delegation', error: 'wire handoff receipt_origin does not match authenticated sender origin' }
+    }
+    receiptOrigin = parsedOrigin
+  }
+  if (Array.isArray(obj.delegations) && (obj.delegations.length > HANDOFF_MAX_HOPS || obj.delegations.length > TASK_DELEGATIONS_CAP)) {
+    return {
+      ok: false,
+      code: 'handoff-hop-limit',
+      error: `wire handoff chain exceeds the maximum of ${String(Math.min(HANDOFF_MAX_HOPS, TASK_DELEGATIONS_CAP))} hops`,
+    }
+  }
+  const parsedChain = parseDelegations(obj.delegations, obj.delivered_to, obj.canvas, () => {})
+  if (parsedChain === undefined || parsedChain.length === 0) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff delegation chain is invalid, broken, cyclic, or empty' }
+  }
+  const tail = parsedChain[parsedChain.length - 1]!
+  if (tail.from !== ctx.caller) {
+    return { ok: false, code: 'not-current-holder', error: `wire handoff tail.from ("${tail.from}") does not match authenticated caller ("${ctx.caller}")` }
+  }
+  if (tail.to !== ctx.targetTeam) {
+    return { ok: false, code: 'invalid-delegation', error: `wire handoff tail.to ("${tail.to}") does not match delivery target ("${ctx.targetTeam}")` }
+  }
+  if (tail.proof !== 'origin-claim') {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff tail must carry proof="origin-claim"' }
+  }
+  if (tail.toPeerKey !== ctx.ownPublicKey) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff tail.toPeerKey is not bound to this host' }
+  }
+  if (tail.toPeerHost !== undefined && tail.toPeerHost !== ctx.ownHostLabel) {
+    return { ok: false, code: 'invalid-delegation', error: 'wire handoff tail.toPeerHost does not match this host' }
+  }
+  const members = ctx.canvasMembersOf(obj.canvas)
+  if (members === undefined || !members.includes(tail.from) || !members.includes(tail.to)) {
+    return { ok: false, code: 'target-not-in-canvas', error: `wire handoff members ("${tail.from}" -> "${tail.to}") are not verified in canvas "${obj.canvas}"` }
+  }
+  const handoff: WireHandoffPayload = Object.freeze({
+    task_id: obj.task_id,
+    canvas: obj.canvas,
+    delivered_to: obj.delivered_to,
+    receipt_target: obj.receipt_target,
+    ...(receiptOrigin !== undefined ? { receipt_origin: receiptOrigin } : {}),
+    delegations: parsedChain,
+  })
+  return { ok: true, handoff, tail }
+}
