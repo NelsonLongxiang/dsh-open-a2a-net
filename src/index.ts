@@ -5263,13 +5263,19 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           recordActivity('out', note.team, callerTeam, true)
           return localRoute({ ok: true, receipt: 'router-note', settled: false, team: note.team, reply: 'Receipt handed to the team router. The original task stays owed until its authorized receipt channel answers.' })
         }
+        if (relay?.code === 'router-acceptance-unknown') {
+          return localRoute({
+            ok: false, code: -32000, acceptance: 'unknown', settled: false, team: note.team, error: relay.error, note: text,
+            next: 'Keep this outcome and check with the team router using the original task id. Do not resend until acceptance is resolved.',
+          })
+        }
         const reason = relay?.error ?? 'the sending session has no team router'
         const refusal = superagentRefusalText(undefined, note.team) ?? (note.originalReturn ? undefined : joinedFaceAdmissionRefusal(callerTeam, note.team))
         if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
         try {
           followupRelay(note.target, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
         } catch {
-          return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery was not confirmed', next: 'Keep the outcome as a non-settling note in the original conversation.' })
+          return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery was not confirmed', note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
         }
         recordActivity('out', note.team, callerTeam, true)
         return localRoute({ ok: true, receipt: 'note', settled: false, team: note.team, reply: 'Delivered as a non-settling note because ' + reason + '. The original task stays owed.' })

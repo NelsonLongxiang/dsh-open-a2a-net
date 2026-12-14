@@ -58,6 +58,7 @@ import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
 import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
+import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
@@ -5929,7 +5930,7 @@ export class SuperagentHost {
    * A member session may relay only its own text; a session outside the team gets the same refusal as the route it
    * replaced. Nothing is written when the router cannot be reached — the caller is told why.
    */
-  relaySessionReceipt(session: string, requester: string, text: string): { ok: true; delivered: true } | { ok: false; code: 'router-unavailable' | 'not-team-session'; error: string } {
+  relaySessionReceipt(session: string, requester: string, text: string): { ok: true; delivered: true } | { ok: false; code: 'router-unavailable' | 'router-acceptance-unknown' | 'not-team-session'; error: string } {
     if (this.toolRoleOf(session) !== 'member') {
       this.noteRefusal('superagent-receipt-relay', { caller: session })
       return { ok: false, code: 'not-team-session', error: 'this session belongs to no team on this host, so there is no router to carry its formal receipt' }
@@ -5939,7 +5940,16 @@ export class SuperagentHost {
       this.noteRefusal('superagent-receipt-relay', { caller: session })
       return { ok: false, code: 'router-unavailable', error: 'the team has no router session, so there is no receipt channel to carry this formal receipt' }
     }
-    const out = this.d.deliverToSession(router, `[superagent receipt note] from ${session} for ${requester} · the original task stays owed. Review the quoted outcome and use the team's existing receipt channel if it belongs to your team.\n${clip(text, 4_000)}`)
+    let out: ReturnType<SuperagentHostDeps['deliverToSession']>
+    try {
+      out = this.d.deliverToSession(router, `[superagent receipt note] from ${session} for ${requester} · the original task stays owed. Review the quoted outcome and use the team's existing receipt channel if it belongs to your team.\n${clip(text, 4_000)}`)
+    } catch (error) {
+      const acceptanceUnknown = error instanceof FollowupAcceptanceUnknown
+      this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
+      return acceptanceUnknown
+        ? { ok: false, code: 'router-acceptance-unknown', error: 'the team router acceptance is unknown and the receipt note may already be in its inbox' }
+        : { ok: false, code: 'router-unavailable', error: 'the team router could not accept the receipt note through its session delivery channel' }
+    }
     if (typeof out === 'boolean' ? !out : !out.ok) {
       this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
       return { ok: false, code: 'router-unavailable', error: `the team router ${router} is not reachable, so the formal receipt was not carried` }

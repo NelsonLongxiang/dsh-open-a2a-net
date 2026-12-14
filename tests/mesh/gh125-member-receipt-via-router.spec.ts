@@ -90,22 +90,27 @@ async function mount(extra: Partial<Config> = {}) {
   return { ctx, R: R!, M: M!, P: P!, post, sa, state, tool, dispose: async () => { await ctx.fiber.dispose() } }
 }
 
+async function mountReceiptReturn(node: Awaited<ReturnType<typeof mount>>): Promise<string> {
+  // The ordinary requester and worker are separate from the superagent team.
+  for (const id of [P_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+  // P dispatches to M before M joins a superagent team. The ledger pins this return lane.
+  const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${M_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
+  expect(delivered, JSON.stringify(delivered)).toMatchObject({ ok: true })
+  const taskId = delivered.task_id as string
+  expect(((await node.state()).tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
+  // P stays in the dispatch canvas when M moves to the team with its configured router.
+  expect(await node.post('/__dsh_a2a/canvas', { action: 'remove-member', name: 'team', id: M_ID })).toMatchObject({ ok: true })
+  for (const id of [R_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'member-team', id })).toMatchObject({ ok: true })
+  const configured = await node.sa({ action: 'settings', settings: { canvas: 'member-team', router: R_ID } })
+  expect(configured, JSON.stringify(configured)).toMatchObject({ ok: true })
+  return taskId
+}
+
 describe("#125 S7: a same-host session's formal receipt to another session never settles off-chain", () => {
   it('the requester receives a non-settling note with the reason when no router is available', async () => {
     const node = await mount()
     try {
-      // The ordinary requester and worker are separate from the superagent team.
-      for (const id of [P_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
-      // P dispatches to M before M joins a superagent team. The ledger pins this return lane.
-      const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${M_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
-      expect(delivered, JSON.stringify(delivered)).toMatchObject({ ok: true })
-      const taskId = delivered.task_id as string
-      expect(((await node.state()).tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
-      // P stays in the dispatch canvas while M's configured router goes offline.
-      expect(await node.post('/__dsh_a2a/canvas', { action: 'remove-member', name: 'team', id: M_ID })).toMatchObject({ ok: true })
-      for (const id of [R_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'member-team', id })).toMatchObject({ ok: true })
-      const configured = await node.sa({ action: 'settings', settings: { canvas: 'member-team', router: R_ID } })
-      expect(configured, JSON.stringify(configured)).toMatchObject({ ok: true })
+      const taskId = await mountReceiptReturn(node)
       ;(node.ctx.get('agents') as unknown as ManyAgents).map.delete(R_ID)
       node.ctx.emit('agent/disposed', { agent: node.R } as never)
       // M answers the recorded requester when its router cannot receive the handoff.
@@ -121,6 +126,52 @@ describe("#125 S7: a same-host session's formal receipt to another session never
       expect((state.archived ?? []) as Array<{ taskId: string }>).not.toContainEqual(expect.objectContaining({ taskId }))
       const refusals = (state.settlement?.refusals ?? []) as Array<{ taskId: string }>
       expect(refusals.filter(row => row.taskId === taskId)).toEqual([])
+    } finally {
+      await node.dispose()
+    }
+  })
+
+  it('returns a non-settling note when the resolved router lacks followup delivery', async () => {
+    const node = await mount()
+    try {
+      const taskId = await mountReceiptReturn(node)
+      expect(Reflect.deleteProperty(node.R, 'followup')).toBe(true)
+      const receiptText = `[A2A receipt] task ${taskId} review outcome with an unavailable inbox`
+      const sent = await node.tool('a2a_route', node.M, { team: `dsh/${P_ID.slice(8, 16)}`, message: receiptText })
+      expect(sent).toMatchObject({ ok: true, receipt: 'note', settled: false, peer_content: false })
+      expect(sent.reply).toContain('team router could not accept the receipt note')
+      const notes = node.P.steered.filter(text => text.includes(receiptText))
+      expect(notes).toHaveLength(1)
+      expect(notes[0]).toContain('[A2A note]')
+      expect(notes[0]).toContain('team router could not accept the receipt note')
+      expect(node.R.steered.some(text => text.includes(receiptText))).toBe(false)
+      const state = await node.state()
+      expect(state.tasks).toContainEqual(expect.objectContaining({ taskId, status: 'pending' }))
+      expect(state.archived ?? []).not.toContainEqual(expect.objectContaining({ taskId }))
+    } finally {
+      await node.dispose()
+    }
+  })
+
+  it('preserves the outcome locally when router acceptance is unknown', async () => {
+    const node = await mount()
+    try {
+      const taskId = await mountReceiptReturn(node)
+      const followup = node.R.followup.bind(node.R)
+      node.R.followup = (...args) => {
+        followup(...args)
+        throw new Error('simulated failure after accepting the message')
+      }
+      const receiptText = `[A2A receipt] task ${taskId} review outcome with unconfirmed acceptance`
+      const sent = await node.tool('a2a_route', node.M, { team: `dsh/${P_ID.slice(8, 16)}`, message: receiptText })
+      expect(sent).toMatchObject({ ok: false, acceptance: 'unknown', settled: false, note: '> ' + receiptText, peer_content: false })
+      expect(sent.error).toContain('router acceptance is unknown')
+      expect(sent.next).toContain('Do not resend')
+      expect(node.R.steered.filter(text => text.includes(receiptText))).toHaveLength(1)
+      expect(node.P.steered.some(text => text.includes(receiptText))).toBe(false)
+      const state = await node.state()
+      expect(state.tasks).toContainEqual(expect.objectContaining({ taskId, status: 'pending' }))
+      expect(state.archived ?? []).not.toContainEqual(expect.objectContaining({ taskId }))
     } finally {
       await node.dispose()
     }
