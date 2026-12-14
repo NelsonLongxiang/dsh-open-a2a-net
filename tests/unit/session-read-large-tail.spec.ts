@@ -678,7 +678,7 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     if (boundedDropped.ok) throw Error('expected bounded failure on dropped tool-only tail')
     expect(boundedDropped.error).toContain('no visible transcript entry')
 
-    // M13: readSessionLogTailBounded rejects a >256 MiB sparse zstd file immediately with size cap error.
+    // M13: readSessionLogTailBounded and readSessionPage reject a >256 MiB sparse zstd file immediately with an explicit zstd tail-seek reason.
     const sparseRoot = mkdtempSync(join(tmpdir(), 'sa-990-sparse-'))
     const sparseDir = join(sparseRoot, 'b1', ID)
     mkdirSync(sparseDir, { recursive: true })
@@ -686,7 +686,12 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     writeFileSync(sparsePath, Buffer.alloc(0))
     truncateSync(sparsePath, TRANSCRIPT_MAX_STREAMING_TAIL_BYTES + 1024)
     const sparseOut = readSessionLogTailBounded([sparseRoot], ID, 1)
-    expect(sparseOut).toEqual({ ok: false, error: 'session log exceeds the size cap' })
+    expect(sparseOut).toEqual({ ok: false, error: 'session log exceeds the size cap (256 MiB): zstd 无法从尾部反向定位，所以整份拒读' })
+    const sparsePage = readSessionPage({ roots: () => [sparseRoot], cache: new TranscriptCache() }, ID, { limit: 1 })
+    expect(sparsePage.ok).toBe(false)
+    if (sparsePage.ok) throw Error('expected too-large on >256 MiB zstd file')
+    expect(sparsePage.code).toBe('too-large')
+    expect(sparsePage.error).toContain('zstd 无法从尾部反向定位，所以整份拒读')
   })
 })
 

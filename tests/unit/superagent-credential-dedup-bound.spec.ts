@@ -6,9 +6,66 @@
  * unbounded re-reminders, while preserving all active dedup windows and user-visible audit/decision history.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+
+// Test-only in-memory shim for `decisions.json*` inside this spec's temp dirs:
+// DecisionBook.save() still runs unmodified (including prune() and JSON.stringify()),
+// while avoiding ~5,590 redundant synchronous fsync()+rename() disk barriers across the
+// 512-entry churn loops (which took ~17.6s on macOS APFS and ~51s > 45s on WSL2 Linux ext4).
+const memDecisionFiles = vi.hoisted(() => new Map<string, string | Buffer>())
+const createdTestDirs = vi.hoisted(() => new Set<string>())
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  const isMockedDecisionFile = (p: unknown): p is string =>
+    typeof p === 'string' && p.includes('sa-cred-bound-') && /[/\\]decisions\.json(?:\.tmp-[^/\\]+)?$/.test(p)
+  const isMockedDecisionDir = (p: unknown): p is string =>
+    typeof p === 'string' && p.includes('sa-cred-bound-') && /[/\\]superagent$/.test(p)
+  return {
+    ...actual,
+    mkdirSync: ((p: Parameters<typeof actual.mkdirSync>[0], opts?: Parameters<typeof actual.mkdirSync>[1]) => {
+      if (isMockedDecisionDir(p)) {
+        if (createdTestDirs.has(p)) return undefined
+        createdTestDirs.add(p)
+      }
+      return actual.mkdirSync(p, opts)
+    }) as typeof actual.mkdirSync,
+    existsSync: ((p: Parameters<typeof actual.existsSync>[0]) =>
+      isMockedDecisionFile(p) ? memDecisionFiles.has(p) : actual.existsSync(p)) as typeof actual.existsSync,
+    readFileSync: ((p: Parameters<typeof actual.readFileSync>[0], opts?: Parameters<typeof actual.readFileSync>[1]) => {
+      if (!isMockedDecisionFile(p)) return actual.readFileSync(p, opts as never)
+      const stored = memDecisionFiles.get(p)
+      if (stored === undefined) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, open '${p}'`), { code: 'ENOENT' })
+      }
+      const wantsString = typeof opts === 'string' || (typeof opts === 'object' && opts !== null && 'encoding' in opts && opts.encoding != null)
+      return wantsString
+        ? (typeof stored === 'string' ? stored : stored.toString('utf8'))
+        : (typeof stored === 'string' ? Buffer.from(stored, 'utf8') : stored)
+    }) as typeof actual.readFileSync,
+    writeFileSync: ((p: Parameters<typeof actual.writeFileSync>[0], data: Parameters<typeof actual.writeFileSync>[1], opts?: Parameters<typeof actual.writeFileSync>[2]) => {
+      if (!isMockedDecisionFile(p)) return actual.writeFileSync(p, data, opts as never)
+      memDecisionFiles.set(p, typeof data === 'string' ? data : Buffer.from(data as Uint8Array))
+    }) as typeof actual.writeFileSync,
+    renameSync: ((from: Parameters<typeof actual.renameSync>[0], to: Parameters<typeof actual.renameSync>[1]) => {
+      if (!isMockedDecisionFile(from) || !isMockedDecisionFile(to)) return actual.renameSync(from, to)
+      const stored = memDecisionFiles.get(from)
+      if (stored === undefined) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, rename '${from}' -> '${to}'`), { code: 'ENOENT' })
+      }
+      memDecisionFiles.delete(from)
+      memDecisionFiles.set(to, stored)
+    }) as typeof actual.renameSync,
+    rmSync: ((p: Parameters<typeof actual.rmSync>[0], opts?: Parameters<typeof actual.rmSync>[1]) => {
+      if (isMockedDecisionFile(p)) { memDecisionFiles.delete(p); return }
+      return actual.rmSync(p, opts)
+    }) as typeof actual.rmSync,
+  }
+})
+
+afterEach(() => { memDecisionFiles.clear(); createdTestDirs.clear() })
 import {
   CREDENTIAL_BLOCK,
   CREDENTIAL_CARD_GAP_MS,
@@ -88,7 +145,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
     const latestCardId = [...internals.credentialRepeat.values()].at(-1)!.card
     expect(internals.decisions.get(latestCardId)).toBeDefined()
     await h.stop()
-  }, 15_000)
+  })
 
   it('high-volume burst within 24h clamps credentialPathCard at CREDENTIAL_DEDUP_MAX and sweeps credentialRepeat once cards prune', async () => {
     const { h, internals, advance, credCards } = createHost()
@@ -134,7 +191,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
     expect(internals.credentialStop.size).toBeLessThanOrEqual(CREDENTIAL_DEDUP_MAX)
     expect(internals.credentialRemindCooldown.size).toBeLessThanOrEqual(CREDENTIAL_REMIND_GUARD_MAX)
     await h.stop()
-  }, 30_000)
+  })
 
   it('caps reminders for the same outbound event even after repeated evictions from credentialOutCard', async () => {
     const { h, internals, advance, credCards } = createHost()
@@ -183,7 +240,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
     expect(credCards()).toHaveLength(1)
     expect(internals.credentialRemindCooldown.size).toBe(1)
     await h.stop()
-  }, 45_000)
+  }, 15_000)
 
   it('caps reminders for the same protected-path event across repeated credentialPathCard evictions inside cooldown', async () => {
     const { h, internals, advance, credCards } = createHost()
@@ -219,7 +276,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
     expect(targetReminders).toBe(1)
     expect(internals.credentialRemindCooldown.size).toBeLessThanOrEqual(CREDENTIAL_REMIND_GUARD_MAX)
     await h.stop()
-  }, 30_000)
+  })
 
   it('sweeps expired credentialCardAt entries across sessions past the 10-minute gap', async () => {
     const sessions = Array.from({ length: 40 }, (_, i) => `session-${i}`)

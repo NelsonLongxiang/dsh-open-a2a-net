@@ -206,6 +206,7 @@ export interface ReadSessionPageOptions {
 }
 
 const STATE_FALLBACK_HINT = 'use /__dsh_a2a/state for live status and description'
+const ZSTD_TOO_LARGE_ERROR = 'session log exceeds the size cap (256 MiB): zstd 无法从尾部反向定位，所以整份拒读'
 
 class PlainWindowEmptyError extends Error {
   constructor(readonly capWindow: number) { super('plain window empty') }
@@ -305,7 +306,7 @@ export function readSessionPage(on: ReadSessionPageOptions, id: string, page: { 
       if (!isZstd) return readPlainWindowPage()
       if (stat.size > TRANSCRIPT_MAX_STREAMING_TAIL_BYTES) {
         on.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, mode: 'rejected' })
-        return { ok: false, code: 'too-large', error: `session log exceeds the size cap (${STATE_FALLBACK_HINT})` }
+        return { ok: false, code: 'too-large', error: `${ZSTD_TOO_LARGE_ERROR} (${STATE_FALLBACK_HINT})` }
       }
       if (page.before === undefined && on.readZstdFileTail !== undefined) {
         let tail: ZstdFileTailResult
@@ -496,7 +497,7 @@ export function readSessionLogTailBounded(
   if (isZstd) {
     if (stat.size > TRANSCRIPT_MAX_STREAMING_TAIL_BYTES) {
       options.onLargeLog?.({ id, sizeBytes: stat.size, thresholdBytes: TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, mode: 'rejected' })
-      return { ok: false, error: 'session log exceeds the size cap' }
+      return { ok: false, error: ZSTD_TOO_LARGE_ERROR }
     }
     const readZstdTail = options.readZstdFileTail ?? readTranscriptZstdTailFromFile
     let tail: ZstdFileTailResult
