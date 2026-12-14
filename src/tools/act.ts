@@ -47,7 +47,7 @@ export interface ActToolsDeps {
   readonly recordTeamAudit: (action: 'join' | 'leave' | 'archive-prune' | 'agent-less', team: string, id: string, ok: boolean, reason?: string) => void
   readonly a2aJoinGateRefusal: (exec: { agent?: { id: unknown } } | undefined) => void
   readonly id8: (id: string) => string
-  readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string) => Promise<Record<string, JsonValue>>
+  readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string) => Promise<Record<string, JsonValue>>
   readonly alias?: DescriptionAlias
   readonly now?: () => number
 }
@@ -274,6 +274,7 @@ export function createActTools(deps: ActToolsDeps) {
         message: { type: 'string', required: true, description: 'The request text to send. For long verdict-style payloads, split into parts and label each "1/N", "2/N"… so the receiver can reassemble.' },
         context_id: { type: 'string', description: 'Context id from a previous a2a_route reply, to continue that conversation.' },
         async: { type: 'boolean', description: 'Fire-and-forget: deliver and return immediately (delivered:true + task_id) without waiting for the target\'s reply. The target answers by routing a receipt — a message starting "[A2A receipt] task <task_id> <outcome summary>" — back to your team (visible in a2a_status activity), or follow up with the context_id. Prefer async for long-running tasks (minutes to hours).' },
+        handoff_task_id: { type: 'string', description: 'Explicit same-host canvas handoff (#125 P2a): transfer an active pending canvas task you currently hold to another current member of the same canvas team on this host. Always delivers asynchronously with the original caller\'s receipt hint and auto-receipt armed so the delegated member becomes the sole authorized settler (up to 4 hops, acyclic).' },
       },
       output: {
         // gh#198: the host's own verdict on whether this result came from outside this host, persisted on tool/result.
@@ -286,7 +287,7 @@ export function createActTools(deps: ActToolsDeps) {
       },
       timeoutMs: config.routeTimeoutMs,
       presentCall: args => ({ card: 'generic', title: `A2A route → ${args.team}`, kind: 'other', rawInput: args }),
-      execute: async (args: { team: string; message: string; context_id?: string; async?: boolean }, exec): Promise<Record<string, JsonValue>> => {
+      execute: async (args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, exec): Promise<Record<string, JsonValue>> => {
         // Owner ruling (tool-layer interception): the PROCESS face (bare
         // zone === config.team) keeps its host-level EXEMPTION on the network
         // admission layer — receipts, quick dispatch and host-side routing

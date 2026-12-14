@@ -1,5 +1,6 @@
 /** Stateless ledger row types, classifiers and restore projections; moved verbatim for #258. */
 import { parseAuthorization, type AuthProof, type ChainRole, type SettlementReason, type SettlementVerdict, type TaskAuthorization } from './task-auth.ts'
+import { parseDelegations, type TaskDelegation } from './task-delegation.ts'
 import type { ReceiptDisposition, ReceiptOutcomeV2 } from './receipt.ts'
 import type { ConservationSnapshot } from './ledger-conservation.ts'
 
@@ -155,7 +156,7 @@ export function withAuth(raw: unknown, entry: { direction?: unknown; team?: unkn
 }
 
 /** Routing and answer facts copied unchanged between a row and its archive entry. */
-export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows'>): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows'> {
+export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'>): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'> {
   return {
     ...(row.receiptFollows === true ? { receiptFollows: true as const } : {}),
     ...(row.acknowledgedAt !== undefined ? { acknowledgedAt: row.acknowledgedAt } : {}),
@@ -165,6 +166,7 @@ export function routingOf(row: Pick<TaskRecord, 'peerKey' | 'peerHost' | 'delive
     ...(row.peerKey !== undefined ? { peerKey: row.peerKey } : {}),
     ...(row.peerHost !== undefined ? { peerHost: row.peerHost } : {}),
     ...(row.deliveredTo !== undefined ? { deliveredTo: row.deliveredTo } : {}),
+    ...(row.delegations !== undefined && row.delegations.length > 0 ? { delegations: row.delegations.map(d => ({ ...d })) } : {}),
   }
 }
 
@@ -181,6 +183,8 @@ export interface OutboundBirth {
   readonly peerKey?: string
   readonly peerHost?: string
   readonly deliveredTo?: string
+  /** #125 P2a: carried over from the live row unchanged for audit and late-receipt judgement. */
+  readonly delegations?: readonly TaskDelegation[]
   /** Verified selected peer canvas membership at dispatch; actual deliveredTo remains stricter when available. */
   readonly receiverMembers?: readonly string[]
 }
@@ -224,10 +228,13 @@ export function parseReceiverMembers(value: unknown, warn: (message: string) => 
  * a remote outbound row; anything else is dropped (the row survives as one
  * born before the fields, judged by current membership and origin).
  */
-export function withRouting(entry: Record<string, unknown>, warn: (message: string) => void = console.warn): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'receiptDelivery' | 'acknowledgedAt' | 'receiptFollows'> {
+export function withRouting(entry: Record<string, unknown>, warn: (message: string) => void = console.warn): Pick<TaskRecord, 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'answeredAt' | 'receiverMembers' | 'receiptDelivery' | 'acknowledgedAt' | 'receiptFollows' | 'delegations'> {
   const fact = (v: unknown): v is string => typeof v === 'string' && v !== '' && v.length <= ROUTING_FACT_CAP
   const remoteOutbound = entry.direction === 'outbound' && typeof entry.peer === 'string' && entry.peer !== 'local' && !entry.peer.startsWith('local:')
   const receiverMembers = remoteOutbound && entry.forwarded === true && fact(entry.peerKey) ? parseReceiverMembers(entry.receiverMembers, warn) : undefined
+  const deliveredTo = fact(entry.deliveredTo) ? entry.deliveredTo : undefined
+  const team = typeof entry.team === 'string' ? entry.team : ''
+  const delegations = parseDelegations(entry.delegations, deliveredTo, team, warn)
   return {
     ...(typeof entry.answeredAt === 'number' && Number.isFinite(entry.answeredAt) && entry.answeredAt >= 0 ? { answeredAt: entry.answeredAt } : {}),
     ...(typeof entry.acknowledgedAt === 'number' && Number.isFinite(entry.acknowledgedAt) && entry.acknowledgedAt >= 0 ? { acknowledgedAt: entry.acknowledgedAt } : {}),
@@ -236,8 +243,9 @@ export function withRouting(entry: Record<string, unknown>, warn: (message: stri
     ...(remoteOutbound && entry.forwarded === true ? { forwarded: true as const } : {}),
     ...(remoteOutbound && fact(entry.peerKey) ? { peerKey: entry.peerKey } : {}),
     ...(remoteOutbound && fact(entry.peerHost) ? { peerHost: entry.peerHost } : {}),
-    ...(fact(entry.deliveredTo) ? { deliveredTo: entry.deliveredTo } : {}),
-    ...(remoteOutbound && entry.forwarded === true && entry.receiptFollows === true && fact(entry.deliveredTo) ? { receiptFollows: true as const } : {}),
+    ...(deliveredTo !== undefined ? { deliveredTo } : {}),
+    ...(delegations !== undefined ? { delegations } : {}),
+    ...(remoteOutbound && entry.forwarded === true && entry.receiptFollows === true && deliveredTo !== undefined ? { receiptFollows: true as const } : {}),
   }
 }
 
@@ -291,6 +299,8 @@ export interface TaskRecord {
   readonly peerHost?: string
   /** #139: the member that actually received the task (canvas / bare-zone deliveries). */
   readonly deliveredTo?: string
+  /** #125 P2a: bounded explicit canvas handoff chain rooted at `deliveredTo`. */
+  delegations?: readonly TaskDelegation[]
   /** Verified selected peer canvas membership at dispatch; actual deliveredTo remains stricter when available. */
   readonly receiverMembers?: readonly string[]
   /** Local target has produced an answer; still owed until receipt delivery/settlement, but no longer queued. */
@@ -366,6 +376,8 @@ export interface ArchivedRecord {
   readonly peerKey?: string
   readonly peerHost?: string
   readonly deliveredTo?: string
+  /** #125 P2a: carried over from the live row unchanged for audit and late-receipt judgement. */
+  readonly delegations?: readonly TaskDelegation[]
   /** Verified selected peer canvas membership at dispatch; actual deliveredTo remains stricter when available. */
   readonly receiverMembers?: readonly string[]
   /** Local answer time retained as audit metadata, independent of resolution time. */
@@ -521,11 +533,11 @@ export const SETTLEMENT_REFUSAL_CAP = 64
 export interface SettlementJudge {
   readonly enforce: boolean
   readonly settler: SettlementRefusalRecord['settler']
-  check(row: Pick<TaskRecord, 'team' | 'peer' | 'direction' | 'auth' | 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'receiverMembers'>, echo: boolean): SettlementVerdict
+  check(row: Pick<TaskRecord, 'team' | 'peer' | 'direction' | 'auth' | 'peerKey' | 'peerHost' | 'deliveredTo' | 'forwarded' | 'receiverMembers' | 'delegations'>, echo: boolean): SettlementVerdict
 }
 
 const SETTLEMENT_REASONS: readonly string[] = ['settler-off-chain', 'settler-unverified', 'on-behalf-mismatch', 'echo-off-chain']
-const CHAIN_ROLES: readonly string[] = ['target', 'target-member', 'host-face', 'compat', 'legacy', 'off-chain']
+const CHAIN_ROLES: readonly string[] = ['target', 'target-member', 'delegated-member', 'host-face', 'compat', 'legacy', 'off-chain']
 const PROOF_VALUES: readonly string[] = ['origin-claim', 'claim-mismatch', 'legacy-window', 'unbound', 'cli-identity', 'in-process', 'none']
 
 /** Restore-side allowlist for settledBy: whole or nothing. */

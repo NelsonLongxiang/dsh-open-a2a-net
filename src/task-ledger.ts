@@ -20,6 +20,7 @@
  */
 
 import type { TaskAuthorization, SettlementReason } from './task-auth.ts'
+import { activeDelegationHolder, validateLocalDelegation, type DelegationResult, type LocalDelegationInput } from './task-delegation.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import { safeObservationCode } from './nudge-observability.ts'
@@ -148,7 +149,8 @@ export class TaskLedger {
     const record=parseReceiptOutbox(input),row=this.tasks.find(r=>r.taskId===input.taskId)
     if(!record||!row||row.status!=='pending'||row.receiptExpected===false||!(row.direction==='inbound'||row.peer==='local')||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==record.birth||record.sourceKey!==this.deliveryFor(row.taskId)?.callerKey)throw Error('receipt does not match pending task birth')
     if(!receiptLaneMatchesBirth(record,row))throw Error('receipt lane differs from original authenticated birth')
-    if((row.deliveredTo??row.team)!==record.authorTeam||(row.receiverSessionId!==undefined&&row.receiverSessionId!==record.authorId))throw Error('receipt author is not the original receiver')
+    const active=activeDelegationHolder(row)
+    if(active.holder!==record.authorTeam||(active.sessionId!==undefined&&active.sessionId!==record.authorId))throw Error('receipt author is not the current task holder')
     const target=row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined)
     if(!target||target!==record.target||(record.contextId??'')!==(row.contextId??''))throw Error('receipt return target or conversation differs from original task')
     const old=this.receiptFor(record.taskId)
@@ -467,7 +469,7 @@ export class TaskLedger {
     if (taskId === ''||this.receiptRecords.some(r=>r.taskId===taskId)) return false
     this.sweep(this.now())
     const row = this.tasks.find(entry => entry.taskId === taskId)
-    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || row.status !== 'pending' || (row.deliveredTo ?? row.team) !== team) return false
+    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || row.status !== 'pending' || activeDelegationHolder(row).holder !== team) return false
     this.tasks = this.tasks.filter(entry => entry !== row)
     this.archiveSettled({
       taskId: row.taskId,
@@ -488,12 +490,44 @@ export class TaskLedger {
     return true
   }
 
-  /** Record an answer only from the local member that actually received this row; never settle or change counters. */
+  /** Record an answer only from the current local holder of this row; never settle or change counters. */
   markAnswered(taskId: string, target: string): boolean {
     const row = this.tasks.find(entry => entry.taskId === taskId)
-    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || (row.deliveredTo ?? row.team) !== target || row.answeredAt !== undefined) return false
+    if (row === undefined || !(row.direction === 'inbound' || row.peer === 'local') || activeDelegationHolder(row).holder !== target || row.answeredAt !== undefined) return false
     row.answeredAt = this.now()
     row.receiptDelivery='receipt-undelivered'
+    this.persist()
+    return true
+  }
+
+  /**
+   * #125 P2a: Explicitly hand off a pending local/inbound canvas task from its current active holder
+   * to a current member of the same canvas team. Appends one immutable hop to `row.delegations` and
+   * persists atomically; refuses with an explicit code without mutating on any violation.
+   */
+  delegateTask(taskId: string, input: LocalDelegationInput, canvasMembers: readonly string[]): DelegationResult {
+    this.sweep(this.now())
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row !== undefined && this.receiptRecords.some(r => r.taskId === taskId)) {
+      return { ok: false, code: 'already-answered', error: 'task already has a reserved terminal receipt and cannot be handed off' }
+    }
+    const verdict = validateLocalDelegation(row, input, canvasMembers, this.now())
+    if (!verdict.ok || row === undefined) return verdict
+    row.delegations = verdict.delegations
+    this.persist()
+    return verdict
+  }
+
+  /**
+   * Revert the most recent delegation hop when the subsequent local delivery fails synchronously
+   * (never called when delivery acceptance is unknown).
+   */
+  rollbackDelegation(taskId: string, expectedLength: number): boolean {
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row === undefined || row.delegations === undefined || row.delegations.length !== expectedLength || expectedLength <= 0) return false
+    const next = row.delegations.slice(0, expectedLength - 1)
+    if (next.length === 0) delete row.delegations
+    else row.delegations = Object.freeze(next)
     this.persist()
     return true
   }
@@ -1136,7 +1170,8 @@ export class TaskLedger {
           const seen=new Set<string>()
           for(const raw of snapshot.receiptOutbox) {
             const parsed=parseReceiptOutbox(raw),row=parsed?this.tasks.find(r=>r.taskId===parsed.taskId):undefined
-            if(!parsed||seen.has(parsed.taskId)||!row||!receiptLaneMatchesBirth(parsed,row)||row.answeredAt===undefined||row.receiptDelivery!=='receipt-undelivered'||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==parsed.birth||parsed.sourceKey!==this.deliveryFor(row.taskId)?.callerKey||(row.deliveredTo??row.team)!==parsed.authorTeam||(row.receiverSessionId!==undefined&&row.receiverSessionId!==parsed.authorId)||(row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined))!==parsed.target) {this.receiptRestoreError=true;break}
+            const active=row?activeDelegationHolder(row):undefined
+            if(!parsed||seen.has(parsed.taskId)||!row||!active||!receiptLaneMatchesBirth(parsed,row)||row.answeredAt===undefined||row.receiptDelivery!=='receipt-undelivered'||receiptBirth(row,this.deliveryFor(row.taskId)?.callerKey)!==parsed.birth||parsed.sourceKey!==this.deliveryFor(row.taskId)?.callerKey||active.holder!==parsed.authorTeam||(active.sessionId!==undefined&&active.sessionId!==parsed.authorId)||(row.auth?.receipt_target??row.sender?.id??(row.peer.startsWith('local:')?row.peer.slice(6):undefined))!==parsed.target) {this.receiptRestoreError=true;break}
             seen.add(parsed.taskId);this.receiptRecords.push(parsed)
           }
         }
