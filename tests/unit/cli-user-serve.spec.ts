@@ -246,9 +246,13 @@ describe('a2a-net user serve (#951 S2)', () => {
       expect(hit0.headers['authorization']).toBeUndefined()
 
       // Session read, state (W13: encoded id keeps raw value as single query param), prompt, stop
-      const sessRead = await call('GET', '/nodes/coach/sessions/session-1?before=20&limit=5&chars=1000', auth)
+      const sessRead = await call('GET', '/nodes/coach/sessions/session-1?before=20&limit=5&chars=1000&request_id=req-s3-q', {
+        ...auth,
+        'X-DSH-Request-Id': 'req-s3-hdr',
+      })
       expect(sessRead.status).toBe(200)
-      expect(sessRead.json.echoedUrl).toBe('/__dsh_a2a/user/session?id=session-1&before=20&limit=5&chars=1000')
+      expect(sessRead.json.echoedUrl).toBe('/__dsh_a2a/user/session?id=session-1&before=20&limit=5&chars=1000&request_id=req-s3-q')
+      expect(upstream.hits.at(-1)!.headers['x-dsh-request-id']).toBe('req-s3-hdr')
 
       const sessState = await call('GET', '/nodes/coach/sessions/session-1/state', auth)
       expect(sessState.status).toBe(200)

@@ -11,7 +11,7 @@
  * It is not a person's message either (personMessageFrom looks at kind user), so the latest-person-message read ends at it.
  * @module @nelsonlongxiang/dsh-open-a2a-net/user-sessions
  */
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
 import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
@@ -32,6 +32,12 @@ export const OWNER_PROMPT_IDEM_TTL_MS = 10 * 60_000
 export const OWNER_PROMPT_IDEM_MAX = 256
 
 export const OWNER_REQUEST_ID = /^[A-Za-z0-9._:-]{1,64}$/
+/** Optional request-correlation header (#951 S3) for user-session read/prompt/stop routes. */
+export const OWNER_REQUEST_ID_HEADER = 'x-dsh-request-id'
+/** Generate a host-side audit correlation id when a caller omits request_id (#951 S3). */
+export function newOwnerAuditRequestId(): string {
+  return `req_${randomBytes(8).toString('hex')}`
+}
 
 export type OwnerPromptMode = 'steer' | 'queue' | 'trigger'
 
@@ -246,11 +252,13 @@ export function prepareOwnerPrompt(deps: UserSessionsDeps, input: OwnerPromptInp
     if (seat.status === 'running') return refuse(409, 'busy', 'trigger requires an idle session')
     if (seat.status !== 'idle') return refuse(409, 'no-idle-signal', 'this host cannot confirm that the session is idle')
   }
+  const delivered = mode === 'queue' ? 'queued' : 'steered'
+  const auditRequestId = typeof requestId === 'string' ? requestId : newOwnerAuditRequestId()
   const response: Record<string, unknown> = {
-    ok: true, id, mode, delivered: mode === 'queue' ? 'queued' : 'steered', role: deps.role(id),
+    ok: true, id, mode, delivered, role: deps.role(id),
     ...seat, ...(typeof requestId === 'string' ? { request_id: requestId } : {}),
   }
-  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) }
+  const audit = { action: `prompt-${mode}`, target: id, phase: 'accepted', outcome: delivered, chars, bytes: Buffer.byteLength(text, 'utf8'), sha256: digest, request_id: auditRequestId }
   const deliver = (): { ok: true; response: Record<string, unknown> } | UserRefusal => {
     const agent = deps.agent(id)
     if (agent === undefined) return refuse(409, 'not-live', 'the session stopped before the line was delivered')
