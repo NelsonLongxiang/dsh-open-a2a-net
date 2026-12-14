@@ -246,13 +246,23 @@ export type PairedHostsSummary =
   | { readonly ok: false; readonly code: 'unreadable' }
   | { readonly ok: true; readonly activeCount: number; readonly revokedCount: number; readonly peers: readonly PairedHostDoctorRow[] }
 
+function originOnly(raw: string): string {
+  try {
+    const u = new URL(raw)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username !== '' || u.password !== '') return ''
+    return u.origin
+  } catch {
+    return ''
+  }
+}
+
 export function pairedHostsSummary(rows: readonly PairedPeer[] | undefined): PairedHostsSummary {
   if (rows === undefined) return { ok: false, code: 'unreadable' }
   const peers = rows.map(row => ({
     id: row.id,
     name: row.name,
     team: row.team,
-    baseUrl: row.baseUrl,
+    baseUrl: originOnly(row.baseUrl),
     fingerprint: row.fingerprint,
     pairedAt: row.pairedAt,
     revokedAt: row.revokedAt,

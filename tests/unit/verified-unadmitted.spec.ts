@@ -68,6 +68,30 @@ describe('#838 S2f VerifiedUnadmittedRing & net-doctor facts', () => {
     expect(JSON.stringify(summary)).not.toContain(key2)
   })
 
+  it('pairedHostsSummary projects baseUrl to origin only (strips path, query, fragment, and refuses credentials/non-http)', () => {
+    const key = genKey()
+    const rows: PairedPeer[] = [
+      { id: 'pair_1111111111111111', name: 'peer-q', baseUrl: 'https://10.0.0.2:3080/internal/path?api_key=SECRET123&sig=xyz#frag', team: 'beta', publicKey: key, fingerprint: '11112222', audiences: [], pairedAt: '2026-12-14T00:00:00.000Z', revokedAt: null },
+      { id: 'pair_2222222222222222', name: 'peer-r', baseUrl: 'http://10.0.0.3:3080/?token=TOPSECRET', team: 'gamma', publicKey: key, fingerprint: '33334444', audiences: [], pairedAt: '2026-12-14T00:00:00.000Z', revokedAt: null },
+      { id: 'pair_3333333333333333', name: 'peer-u', baseUrl: 'http://user:PASS@10.0.0.4:3080/x', team: 'delta', publicKey: key, fingerprint: '55556666', audiences: [], pairedAt: '2026-12-14T00:00:00.000Z', revokedAt: null },
+      { id: 'pair_4444444444444444', name: 'peer-f', baseUrl: 'ftp://10.0.0.5/x', team: 'eps', publicKey: key, fingerprint: '77778888', audiences: [], pairedAt: '2026-12-14T00:00:00.000Z', revokedAt: null },
+    ]
+    const summary = pairedHostsSummary(rows)
+    expect(summary.ok).toBe(true)
+    if (summary.ok) {
+      expect(summary.peers.map(p => p.baseUrl)).toEqual([
+        'https://10.0.0.2:3080',
+        'http://10.0.0.3:3080',
+        '',
+        '',
+      ])
+    }
+    const serialized = JSON.stringify(summary)
+    for (const leaked of ['/internal/path', 'SECRET123', 'sig=xyz', '#frag', 'TOPSECRET', 'PASS', 'ftp://']) {
+      expect(serialized, leaked).not.toContain(leaked)
+    }
+  })
+
   it('localFindings surfaces verified-caller-unadmitted as this-host info, keeping claimRejects unverified and suggestFixes untouched', () => {
     const running = { peers: [], originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} }
     const findings = localFindings({
