@@ -46,6 +46,67 @@ const safeOrigin = value => {
   }
 }
 
+const SECRET_KEYS = new Set(['publicKey', 'privateKey', 'signerKey', 'apiKey', 'linkKey', 'linkKeys', 'secret', 'token', 'password'])
+const PAIRED_PEER_KEYS = ['id', 'name', 'team', 'baseUrl', 'fingerprint', 'pairedAt', 'revokedAt']
+const VERIFIED_UNADMITTED_KEYS = ['caller', 'callerOrigin', 'signerFp8', 'targetTeam', 'isCli', 'count', 'lastAt']
+
+function sanitizePairedPeer(peer) {
+  const out = {}
+  for (const key of PAIRED_PEER_KEYS) {
+    if (!(key in peer)) continue
+    out[key] = key === 'baseUrl' ? safeOrigin(peer.baseUrl) : peer[key]
+  }
+  return out
+}
+
+function sanitizeVerifiedUnadmittedRow(row) {
+  const out = {}
+  for (const key of VERIFIED_UNADMITTED_KEYS) {
+    if (!(key in row)) continue
+    out[key] = key === 'callerOrigin' ? safeOrigin(row.callerOrigin) : row[key]
+  }
+  return out
+}
+
+/**
+ * #838 S2f: sanitize a doctor report for `--json` output with the same boundary as text mode:
+ * - projects `pairedHosts.peers[].baseUrl` and `verifiedUnadmitted[].callerOrigin` strictly to origin (or `(invalid origin)`)
+ * - allowlists safe fields on `pairedHosts` and `verifiedUnadmitted` (dropping raw `publicKey`, `signerKey`, `apiKey`, `secret`, etc.)
+ * - strips known top-level secret/key fields if a server ever emits them
+ * - leaves clean `#1385` `/__dsh_a2a/net-doctor` responses structurally identical for valid origins.
+ * @param {unknown} report
+ * @returns {unknown}
+ */
+export function sanitizeDoctorReport(report) {
+  if (!isObject(report)) return report
+  const out = {}
+  for (const [k, v] of Object.entries(report)) {
+    if (SECRET_KEYS.has(k)) continue
+    out[k] = v
+  }
+  if ('pairedHosts' in out && isObject(out.pairedHosts)) {
+    const paired = out.pairedHosts
+    if (paired.ok === false) {
+      out.pairedHosts = { ok: false, code: typeof paired.code === 'string' ? paired.code : 'unreadable' }
+    } else if (paired.ok === true) {
+      const peers = list(paired.peers).filter(isObject).map(sanitizePairedPeer)
+      const activeCount = Number.isInteger(paired.activeCount) && paired.activeCount >= 0
+        ? paired.activeCount
+        : peers.filter(peer => peer.revokedAt === null || peer.revokedAt === undefined).length
+      const revokedCount = Number.isInteger(paired.revokedCount) && paired.revokedCount >= 0
+        ? paired.revokedCount
+        : peers.filter(peer => typeof peer.revokedAt === 'string' && peer.revokedAt !== '').length
+      out.pairedHosts = { ok: true, activeCount, revokedCount, peers }
+    } else {
+      out.pairedHosts = { ok: false, code: 'unreadable' }
+    }
+  }
+  if ('verifiedUnadmitted' in out && Array.isArray(out.verifiedUnadmitted)) {
+    out.verifiedUnadmitted = out.verifiedUnadmitted.filter(isObject).map(sanitizeVerifiedUnadmittedRow)
+  }
+  return out
+}
+
 /**
  * The report as terminal lines.
  * @param {Record<string, any>} report the face's answer (`ok: true` plus the host's report, plus `peerCheck` when asked)

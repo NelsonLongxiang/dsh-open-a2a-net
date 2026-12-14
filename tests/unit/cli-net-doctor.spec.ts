@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** #838 (optional step): the read-only `a2a-net doctor` prints the host's own net-doctor answer and nothing else. */
 import { describe, expect, it } from 'vitest'
-import { doctorLines, show } from '../../cli/net-doctor.mjs'
+import { doctorLines, sanitizeDoctorReport, show } from '../../cli/net-doctor.mjs'
 
 const report = {
   ok: true,
@@ -263,5 +263,119 @@ describe('doctorLines', () => {
       pairedHosts: { ok: 'odd' },
       verifiedUnadmitted: 'not-an-array',
     } as never, 'http://h')).not.toThrow()
+  })
+
+  it('#838 S2f: sanitizeDoctorReport projects origins with fixed placeholder and strips raw key/secret fields for --json', () => {
+    const clean = {
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: {
+        ok: true,
+        activeCount: 1,
+        revokedCount: 0,
+        peers: [{ id: 'p1', name: 'peer-b', team: 'beta', baseUrl: 'https://b.example:3082', fingerprint: 'aa11bb22', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null }],
+      },
+      verifiedUnadmitted: [
+        { caller: 'cli-peer/11223344', callerOrigin: 'https://c.example:3083', signerFp8: 'cc33dd44', targetTeam: 'alpha', isCli: true, count: 2, lastAt: 1_700_000_000_000 },
+      ],
+    }
+    expect(sanitizeDoctorReport(clean)).toEqual(clean)
+
+    const dirty = sanitizeDoctorReport({
+      ok: true,
+      rows: [],
+      findings: [],
+      apiKey: 'TOP_SECRET_API_KEY',
+      publicKey: 'TOP_LEVEL_PUBKEY',
+      pairedHosts: {
+        ok: true,
+        activeCount: 2,
+        revokedCount: 0,
+        secret: 'PAIRED_SECRET',
+        peers: [
+          {
+            id: 'p1',
+            name: 'peer-path',
+            team: 'beta',
+            baseUrl: 'https://b.example:3082/secret-path?q=1#frag',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            publicKey: 'MCowBQYDK2VwAyEA_RAW_PUB_1',
+            apiKey: 'PEER_API_KEY',
+          },
+          {
+            id: 'p2',
+            name: 'peer-userinfo',
+            team: 'gamma',
+            baseUrl: 'https://user:pw@u.example:3082/internal?token=SECRET#frag',
+            fingerprint: 'cc33dd44',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            privateKey: 'PEER_PRIV_KEY',
+          },
+          {
+            id: 'p3',
+            name: 'peer-ftp',
+            team: 'delta',
+            baseUrl: 'ftp://f.example:21/x',
+            fingerprint: 'ee55ff66',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+        ],
+      },
+      verifiedUnadmitted: [
+        {
+          caller: 'cli-a/11223344',
+          callerOrigin: 'https://c.example:3083/private?sig=LEAK#h',
+          signerFp8: '11223344',
+          targetTeam: 'alpha',
+          isCli: true,
+          count: 1,
+          lastAt: 1_700_000_000_000,
+          signerKey: 'MCowBQYDK2VwAyEA_SIGNER_KEY',
+          secret: 'ROW_SECRET',
+        },
+        {
+          caller: 'cli-b/55667788',
+          callerOrigin: 'https://alice:hunter2@d.example:3084/p',
+          signerFp8: '55667788',
+          targetTeam: 'alpha',
+          isCli: false,
+          count: 2,
+          lastAt: 1_700_000_001_000,
+        },
+      ],
+    }) as Record<string, unknown>
+
+    expect(dirty.pairedHosts).toEqual({
+      ok: true,
+      activeCount: 2,
+      revokedCount: 0,
+      peers: [
+        { id: 'p1', name: 'peer-path', team: 'beta', baseUrl: 'https://b.example:3082', fingerprint: 'aa11bb22', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+        { id: 'p2', name: 'peer-userinfo', team: 'gamma', baseUrl: '(invalid origin)', fingerprint: 'cc33dd44', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+        { id: 'p3', name: 'peer-ftp', team: 'delta', baseUrl: '(invalid origin)', fingerprint: 'ee55ff66', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+      ],
+    })
+    expect(dirty.verifiedUnadmitted).toEqual([
+      { caller: 'cli-a/11223344', callerOrigin: 'https://c.example:3083', signerFp8: '11223344', targetTeam: 'alpha', isCli: true, count: 1, lastAt: 1_700_000_000_000 },
+      { caller: 'cli-b/55667788', callerOrigin: '(invalid origin)', signerFp8: '55667788', targetTeam: 'alpha', isCli: false, count: 2, lastAt: 1_700_000_001_000 },
+    ])
+    const serialized = JSON.stringify(dirty)
+    for (const leaked of ['TOP_SECRET_API_KEY', 'TOP_LEVEL_PUBKEY', 'PAIRED_SECRET', 'MCowBQYDK2VwAyEA', 'PEER_API_KEY', 'PEER_PRIV_KEY', 'ROW_SECRET', 'user:pw', 'alice:hunter2', 'token=SECRET', 'secret-path', 'sig=LEAK', 'ftp://', 'publicKey', 'privateKey', 'signerKey', 'apiKey', 'secret']) {
+      expect(serialized, leaked).not.toContain(leaked)
+    }
+
+    expect(sanitizeDoctorReport({ ok: true, pairedHosts: { ok: false, code: 'unreadable', publicKey: 'LEAK', raw: 'bad' } })).toEqual({
+      ok: true,
+      pairedHosts: { ok: false, code: 'unreadable' },
+    })
+    expect(sanitizeDoctorReport({ ok: true, pairedHosts: { ok: 'weird', secret: 'LEAK' } })).toEqual({
+      ok: true,
+      pairedHosts: { ok: false, code: 'unreadable' },
+    })
   })
 })

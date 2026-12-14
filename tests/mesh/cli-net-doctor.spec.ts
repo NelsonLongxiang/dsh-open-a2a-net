@@ -70,37 +70,64 @@ describe('a2a-net doctor on a real host', () => {
     } finally { await keyed.dispose() }
   })
 
-  it('#838 S2f: doctor --json and text modes surface pairedHosts and verifiedUnadmitted with origin-only addresses and no raw keys/secrets', async () => {
+  it('#838 S2f: doctor --json and text modes project dirty URLs to origin/placeholder and strip raw keys/secrets', async () => {
     const payload = {
       ok: true,
       rows: [],
       notes: [],
       findings: [],
+      apiKey: 'TOP_LEVEL_API_KEY_LEAK',
+      publicKey: 'TOP_LEVEL_PUBLIC_KEY_LEAK',
       pairedHosts: {
         ok: true,
-        activeCount: 1,
+        activeCount: 2,
         revokedCount: 0,
+        secret: 'PAIRED_HOSTS_SECRET_LEAK',
         peers: [
           {
             id: 'pair_0123456789abcdef',
             name: 'peer-b',
             team: 'beta',
-            baseUrl: 'https://peer-b.example:3082',
+            baseUrl: 'https://peer-b.example:3082/secret-path?q=1#frag',
             fingerprint: 'aa11bb22',
             pairedAt: '2026-12-14T10:00:00.000Z',
             revokedAt: null,
+            publicKey: 'MCowBQYDK2VwAyEA_FULL_PEER_PUBLIC_KEY',
+            apiKey: 'PEER_ROW_API_KEY_LEAK',
+          },
+          {
+            id: 'pair_fedcba9876543210',
+            name: 'peer-dirty',
+            team: 'gamma',
+            baseUrl: 'https://user:pw@dirty.example:3084/internal?token=SECRET#frag',
+            fingerprint: 'bb22cc33',
+            pairedAt: '2026-12-14T10:05:00.000Z',
+            revokedAt: null,
+            privateKey: 'PEER_ROW_PRIVATE_KEY_LEAK',
           },
         ],
       },
       verifiedUnadmitted: [
         {
           caller: 'cli-peer/11223344',
-          callerOrigin: 'https://peer-c.example:3083',
+          callerOrigin: 'https://peer-c.example:3083/private/ep?sig=QUERYLEAK#frag',
           signerFp8: 'cc33dd44',
           targetTeam: 'alpha',
           isCli: true,
           count: 2,
           lastAt: 1_700_000_000_000,
+          signerKey: 'MCowBQYDK2VwAyEA_FULL_SIGNER_KEY',
+          secret: 'UNADMITTED_ROW_SECRET_LEAK',
+        },
+        {
+          caller: 'cli-bad/55667788',
+          callerOrigin: 'https://alice:hunter2@bad.example:3085/p?k=v',
+          signerFp8: 'ee55ff66',
+          targetTeam: 'alpha',
+          isCli: false,
+          count: 1,
+          lastAt: 1_700_000_001_000,
+          publicKey: 'MCowBQYDK2VwAyEA_UNADMITTED_PUBKEY',
         },
       ],
     }
@@ -119,20 +146,69 @@ describe('a2a-net doctor on a real host', () => {
       const json = await cli(['doctor', '--home', baseUrl, '--json'])
       expect(json.code, json.stderr).toBe(0)
       const parsed = JSON.parse(json.stdout) as Record<string, unknown>
-      expect(parsed.pairedHosts).toEqual(payload.pairedHosts)
-      expect(parsed.verifiedUnadmitted).toEqual(payload.verifiedUnadmitted)
-      // Origin-only projection and absence of raw keys/secrets in the serialized CLI --json output.
-      expect((parsed.pairedHosts as { peers: Array<Record<string, unknown>> }).peers[0]?.baseUrl).toBe('https://peer-b.example:3082')
-      expect((parsed.verifiedUnadmitted as Array<Record<string, unknown>>)[0]?.callerOrigin).toBe('https://peer-c.example:3083')
-      for (const forbidden of ['publicKey', 'privateKey', 'apiKey', 'secret']) {
+      expect(parsed.pairedHosts).toEqual({
+        ok: true,
+        activeCount: 2,
+        revokedCount: 0,
+        peers: [
+          {
+            id: 'pair_0123456789abcdef',
+            name: 'peer-b',
+            team: 'beta',
+            baseUrl: 'https://peer-b.example:3082',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00.000Z',
+            revokedAt: null,
+          },
+          {
+            id: 'pair_fedcba9876543210',
+            name: 'peer-dirty',
+            team: 'gamma',
+            baseUrl: '(invalid origin)',
+            fingerprint: 'bb22cc33',
+            pairedAt: '2026-12-14T10:05:00.000Z',
+            revokedAt: null,
+          },
+        ],
+      })
+      expect(parsed.verifiedUnadmitted).toEqual([
+        {
+          caller: 'cli-peer/11223344',
+          callerOrigin: 'https://peer-c.example:3083',
+          signerFp8: 'cc33dd44',
+          targetTeam: 'alpha',
+          isCli: true,
+          count: 2,
+          lastAt: 1_700_000_000_000,
+        },
+        {
+          caller: 'cli-bad/55667788',
+          callerOrigin: '(invalid origin)',
+          signerFp8: 'ee55ff66',
+          targetTeam: 'alpha',
+          isCli: false,
+          count: 1,
+          lastAt: 1_700_000_001_000,
+        },
+      ])
+      for (const forbidden of [
+        'publicKey', 'privateKey', 'signerKey', 'apiKey', 'secret',
+        'MCowBQYDK2VwAyEA', 'TOP_LEVEL_API_KEY_LEAK', 'PEER_ROW_API_KEY_LEAK', 'PEER_ROW_PRIVATE_KEY_LEAK',
+        'user:pw', 'alice:hunter2', 'token=SECRET', 'secret-path', 'QUERYLEAK', '/internal', '/private/ep', '#frag',
+      ]) {
         expect(json.stdout, forbidden).not.toContain(forbidden)
       }
 
       const text = await cli(['doctor', '--home', baseUrl])
       expect(text.code, text.stderr).toBe(0)
-      expect(text.stdout).toContain('paired hosts (1 active, 0 revoked):')
+      expect(text.stdout).toContain('paired hosts (2 active, 0 revoked):')
       expect(text.stdout).toContain('https://peer-b.example:3082  name=peer-b  team=beta  key=aa11bb22  status=active')
+      expect(text.stdout).toContain('(invalid origin)  name=peer-dirty  team=gamma  key=bb22cc33  status=active')
       expect(text.stdout).toContain('[verified CLI] cli-peer/11223344@cc33dd44  origin=https://peer-c.example:3083  target=alpha  count=2x')
+      expect(text.stdout).toContain('[verified] cli-bad/55667788@ee55ff66  origin=(invalid origin)  target=alpha  count=1x')
+      for (const forbidden of ['user:pw', 'alice:hunter2', 'token=SECRET', 'secret-path', 'QUERYLEAK', 'MCowBQYDK2VwAyEA']) {
+        expect(text.stdout, forbidden).not.toContain(forbidden)
+      }
     } finally {
       await new Promise<void>(r => server.close(() => r()))
     }

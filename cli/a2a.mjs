@@ -2558,11 +2558,11 @@ async function main() {
     // #838: the read-only network doctor. This host's own control-gated face, the credential 'status' already uses, GET only.
     const peer = flag('--peer')
     if (positionals().length !== 0 || (has('--peer') && (peer === undefined || peer === ''))) usage('usage: a2a doctor [--peer <one of this host peers>] [--json]')
-    const { doctorLines } = await import('./net-doctor.mjs')
+    const { doctorLines, sanitizeDoctorReport } = await import('./net-doctor.mjs')
     const res = await homeFetch(`${home()}/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`, { headers: keyHeaders() })
     const report = await replyOf(res)
     if (has('--json')) {
-      console.log(JSON.stringify(report))
+      console.log(JSON.stringify(sanitizeDoctorReport(report)))
       if (res.status !== 200 || report?.ok !== true) process.exitCode = 1
       return
     }
