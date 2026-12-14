@@ -15,6 +15,7 @@
 import { createHash } from 'node:crypto'
 import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { cliHomeOrigin } from './cli-home.ts'
+import { activeDelegationHolder, type TaskDelegation } from './task-delegation.ts'
 
 /** The admission basis (closed set, design §2.2). */
 export type Via = 'host-face' | 'joined-session' | 'canvas-member' | 'peer-org' | 'cli-deposit' | 'open'
@@ -574,7 +575,7 @@ export function parseAuthorization(raw: unknown, now: number = Date.now()): Task
 export type SettlementMode = 'off' | 'observe' | 'enforce'
 
 /** How a settler stands on the task's authorization chain. */
-export type ChainRole = 'target' | 'target-member' | 'host-face' | 'compat' | 'legacy'
+export type ChainRole = 'target' | 'target-member' | 'delegated-member' | 'host-face' | 'compat' | 'legacy'
 
 /** Why a settlement is (or would be) refused — closed set (design §4.4). */
 export type SettlementReason = 'settler-off-chain' | 'settler-unverified' | 'on-behalf-mismatch' | 'echo-off-chain'
@@ -605,6 +606,8 @@ export interface SettlementRow {
   readonly deliveredTo?: string
   readonly forwarded?: true
   readonly receiverMembers?: readonly string[]
+  /** #125 P2a: bounded explicit canvas handoff chain rooted at `deliveredTo`. */
+  readonly delegations?: readonly TaskDelegation[]
 }
 
 /** Facts from outside the row. */
@@ -664,8 +667,13 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
   const inbound = row.direction === 'inbound'
   if (inbound && row.auth === undefined) return { ok: true, role: 'legacy' }
   const target = inbound ? row.auth!.target : row.team
-  // #139: once the member that received the task is known, it alone answers for the team.
-  const members = row.deliveredTo !== undefined ? [row.deliveredTo] : row.forwarded === true ? row.receiverMembers ?? [] : facts.membersOf(target) ?? []
+  // #125 P2a: when a valid explicit handoff chain exists, its tail alone is the active delegated holder
+  // (single-active-holder enforcement); un-delegated rows keep #139's strict `[deliveredTo]` boundary.
+  const delegation = activeDelegationHolder({ team: target, deliveredTo: row.deliveredTo, delegations: row.delegations })
+  const delegatedTail = delegation.delegated ? delegation.last : undefined
+  const members = delegatedTail !== undefined
+    ? [delegatedTail.to]
+    : row.deliveredTo !== undefined ? [row.deliveredTo] : row.forwarded === true ? row.receiverMembers ?? [] : facts.membersOf(target) ?? []
   const local = inbound || row.peer === 'local' || row.peer.startsWith('local:')
   const peerOrigin = local ? undefined : originOfUrl(row.peer)
   // #139: the peer is its signing key, not one spelling of its address — a host
@@ -684,17 +692,25 @@ export function judgeSettlement(row: SettlementRow, settler: Settler, facts: Set
     // Across hosts the peer signs for ALL its sessions with one zone claim, so the
     // origin alone cannot tell its host from another session on it: the host face
     // is a process label, never a session face (review of PR #140 round 2, N1).
-    const asHost = local ? settler.ingress === 'local' && settler.caller === facts.hostLabel : fromPeerOrigin && peerHostLabel(settler.caller)
+    const delegatedHost = delegatedTail?.toPeerKey !== undefined
+      ? settler.ingress === 'wire' && settler.claimKey === delegatedTail.toPeerKey && !settler.caller.includes('/') && (delegatedTail.toPeerHost === undefined || settler.caller === delegatedTail.toPeerHost)
+      : fromPeerOrigin && peerHostLabel(settler.caller)
+    const asHost = local ? settler.ingress === 'local' && settler.caller === facts.hostLabel : delegatedHost
     if (forTarget && asHost) return { ok: true, role: 'host-face' }
     if (!forTarget && asHost) return { ok: false, reason: 'on-behalf-mismatch' }
   }
   const isTarget = settler.caller === target
   const isMember = !isTarget && members.includes(settler.caller)
   if (isTarget || isMember) {
-    const role: ChainRole = isTarget ? 'target' : 'target-member'
+    // Weak content echoes never settle via a delegated handoff chain (#125 P2a).
+    if (!isTarget && delegatedTail !== undefined && facts.echo === true) return offChain()
+    const role: ChainRole = isTarget ? 'target' : delegatedTail !== undefined ? 'delegated-member' : 'target-member'
     if (local) return settler.ingress === 'local' ? { ok: true, role } : offChain()
     if (settler.ingress !== 'wire') return offChain()
     if (settler.proof !== 'origin-claim') return { ok: false, reason: 'settler-unverified' }
+    if (!isTarget && delegatedTail?.toPeerKey !== undefined) {
+      return settler.claimKey === delegatedTail.toPeerKey ? { ok: true, role } : offChain()
+    }
     return fromPeerOrigin ? { ok: true, role } : offChain()
   }
   // compat is an older HOST's own auto-receipt: its process label, never a
