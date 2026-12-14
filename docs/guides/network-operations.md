@@ -114,6 +114,12 @@
   3. 重启宿主（按本页「禁重启宿主铁律」用分离拉起）。
   4. 按上一条核验 `host.*` 与 `peers` 的 `link`；两端 `peers` 的 `link` 都是 `linked`、`claimRejectsRecent` 不再出现新行、`boundMissRecent` 不再增长，才算恢复（`boundMissInbound` 是进程内计数，重启后本来就是 0，不能说明恢复）。
 
+### 工具名调用量（#909）
+
+受保护的 GET `/__dsh_a2a/state` 返回 `toolCallCounts`。`days` 按 UTC 日期倒序，最多保留 14 个日期（含当天），每行 `counts` 按调用入口原名累计，旧名和统一工具 `a2a` 各计一次。计数在工具进入宿主执行前的策略阶段发生，覆盖常规和程序内调用，包含进入该阶段后被拒的调用。存储只有日期、工具名、次数和覆盖标记。
+
+部署后开始取数。缺日或 `complete=false` 的日期覆盖不完整，`persisted=false` 时有尚未落盘的更改。`progressiveDisclosureEnabled` 是本进程的开关值。跨日观察需要定期采样，因为当天占一个保留位置。
+
 ### 热加载与体检（#838 第一批）
 
 - **热加载**：`peers`、`originClaimUrl`、`originClaimAudiences`、`originClaimByPeer` 经 home 层写入器（属主面板或团队顾问的网络蓝图）写成功后**不重启立即生效**：`/__dsh_a2a/state` 与之后的每个请求读到新值，进行中的请求用它开始时的快照。写入值形状不对时与启动一样被忽略并告警，原值继续运行。删掉一个 peer 时，该 peer 的名片缓存与签名发现缓存同步清掉（收紧立即生效）；新增则等下次读取自然生效。`teamScope` 本就即时生效；`announce` 控制发现通告的启停，仍按「重启后生效」。

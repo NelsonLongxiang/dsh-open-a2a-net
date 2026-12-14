@@ -148,6 +148,7 @@ import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtim
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
 import { originClaimUnboundWindowReading, WindowMeasure } from './window-measure.ts'
+import { ToolCallCounts } from './tool-call-counts.ts'
 import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
@@ -719,6 +720,16 @@ export function apply(ctx: Context, bootConfig: Config): void {
   configureOwnerDelegates(ownerDelegates)
   // #1213: the owner surface's 401/403 refusals, kept apart from the accepted-use audit above.
   configureOwnerRefusalAudit(new OwnerRefusalAudit(join(home, 'a2a', 'owner-refusals-audit.jsonl')))
+  const toolCallCounts = new ToolCallCounts(join(home, 'a2a', 'tool-call-counts.json'), Date.now, message => logger.warn(message))
+  ctx.on('tools/pre-execute', (exec, next) => {
+    toolCallCounts.note(exec.name)
+    return next()
+  })
+  ctx.effect(() => {
+    const timer = setInterval(() => toolCallCounts.touch(), 3_600_000)
+    timer.unref?.()
+    return () => { clearInterval(timer); toolCallCounts.touch() }
+  }, 'a2a: daily tool call counts')
   const peerStore = new PeerStore(config.peers, join(home, 'a2a', 'peers.json'))
   // Node identity (docs/design/node-identity.md, N1): human-named nodes and their prompt versions.
   const nodeStore = new NodeStore(join(home, 'a2a'))
@@ -2229,6 +2240,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         originClaimSources: () => originClaimSources(),
         get unboundInboundCount() { return unboundInboundCount },
