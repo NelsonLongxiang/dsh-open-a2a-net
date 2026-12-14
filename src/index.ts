@@ -83,7 +83,7 @@ import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimFor
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
-import { activeDelegationHolder, validateLocalDelegation } from './task-delegation.ts'
+import { activeDelegationHolder, validateLocalDelegation, type WireHandoffPayload } from './task-delegation.ts'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: the vendored timer plugin's declaration merging is what puts
 // `ctx.timer` on Context; the runtime service is mounted by app compositions.
@@ -2284,7 +2284,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // read its absence as a legacy node (0.5.43 and older).
         // superagent named dispatch: a host running superagent teams reads a request's [A2A dispatch] line (for, rework), so a
         // requester (the workbench market) writes one only to a host that declares it — the same names a requester declares.
-        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
+        capabilities: { route: true, async: true, roster: true, canvasMemberProvenance: true, sourcedFollowup: true, queuedTaskCancellation: true, taskHandoff: true, ...NET_CAPABILITY_BITS, ...(config.superagent === true ? { directedSeats: true, reworkReturns: true } : {}) },
         expiresAt: Date.now() + config.cardTtlMs,
         ...(records.length > 0 ? { records: [...records] } : {}),
       })
@@ -4263,6 +4263,27 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       superagentIntakeBasis,
       teamReceiptBasis: (taskId, caller, target, onBehalfOf, claim) => teamReceiptBasis(taskLedger.find(taskId), caller, target, onBehalfOf, claim),
       forwardDirect: request => forwardDirect(request), ownCanvasFingerprint,
+      ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
+      peerCanvasMembersOf: async (signerKey, originUrl, canvas) => {
+        const readFromCard = (card: A2aPeerCard | undefined): readonly string[] | undefined => {
+          if (card === undefined || card.publicKey !== signerKey || !Array.isArray(card.canvasOrg)) return undefined
+          const hit = card.canvasOrg.find(entry => entry.team === canvas && Array.isArray(entry.members))
+          if (hit === undefined) return undefined
+          return (hit.members as unknown[])
+            .filter((m): m is string => typeof m === 'string')
+            .map((ref: string) => splitQualifiedMember(ref)?.handle ?? ref)
+        }
+        const now = Date.now()
+        for (const cached of cardCache.values()) {
+          if (now - cached.at >= config.cardCacheTtlMs) continue
+          const found = readFromCard(cached.card)
+          if (found !== undefined) return found
+        }
+        const fresh = await fetchPeerCard(originUrl)
+        if (fresh !== undefined) cardCache.set(originUrl, { at: Date.now(), card: fresh })
+        return readFromCard(fresh)
+      },
+      id8,
       diagnoseCanvas: (team, reason, caller) => diagnoseCanvas(team, reason, caller),
       callerLinkedToThisHost, get ownCardUrl() { return ownCardUrl },
       recordActivity,
@@ -4284,7 +4305,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         const parsed = parseReceipt(message)
         if (!parsed || !claim.bound || claim.bodyBound !== true || !isRootOriginUrl(claim.callerUrl)) return false
         const row = taskLedger.archive().find(entry => entry.taskId === parsed.taskId)
-        if (!row || row.endedBy !== 'receipt' || row.peerKey !== claim.card.publicKey) return false
+        const expectedKey = row ? (activeDelegationHolder(row).last?.toPeerKey ?? row.peerKey) : undefined
+        if (!row || row.endedBy !== 'receipt' || expectedKey !== claim.card.publicKey) return false
         const creditor = row.auth?.receipt_target ?? row.sender?.id
         if (creditor !== team) return false
         const onBehalfOf = parsed.envelope?.onBehalfOf
@@ -5244,9 +5266,106 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           ...(targetSessionId !== undefined ? { toSessionId: targetSessionId } : {}),
         }
         if (isRemoteTarget) {
-          const precheck = validateLocalDelegation(handoffRow, delegationInput, [...new Set([...localCanvasMembers, ...remoteCanvasMembers])], Date.now())
+          const allCanvasMembers = [...new Set([...localCanvasMembers, ...remoteCanvasMembers])]
+          const precheck = validateLocalDelegation(handoffRow, delegationInput, allCanvasMembers, Date.now())
           if (!precheck.ok) return localRoute({ ok: false, code: precheck.code, error: precheck.error })
-          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `cross-host handoff to "${handoffTarget}" is not supported in P2a (same-host canvas members only)` })
+          if (handoffRow?.direction === 'inbound') {
+            return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: 'cross-host handoff from an inbound remote task is not supported in 2-host P2b' })
+          }
+          const targetHandle = delegationInput.to
+          const targetForWalk = isForeignQualifiedMember ? requestedReceiptTarget : targetHandle
+          const fetchCard = memoizedCardFetch()
+          const failures: string[] = []
+          const candidateUrls = await directoryPeerCandidates(fetchCard, targetForWalk, failures, { id: fromSessionId, handle: fromHandle })
+          const matchingCanvasRef = handoffCanvas !== undefined && canvasStore.hasTeam(handoffCanvas)
+            ? canvasStore.membersOf(handoffCanvas).find(ref => (splitQualifiedMember(ref)?.handle ?? ref) === targetHandle)
+            : undefined
+          const pinnedOwnerKey = matchingCanvasRef !== undefined ? canvasStore.ownerKeyOf(matchingCanvasRef) : undefined
+          let selected: { url: string; card: A2aPeerCard } | undefined
+          for (const candidateUrl of candidateUrls) {
+            const card = await fetchCard(candidateUrl)
+            if (card === undefined || typeof card.publicKey !== 'string' || card.publicKey === '' || typeof card.session !== 'string' || card.session === '') continue
+            if (pinnedOwnerKey !== undefined && card.publicKey !== pinnedOwnerKey) continue
+            const caps = card.capabilities as { taskHandoff?: unknown } | undefined
+            if (caps?.taskHandoff !== true) continue
+            selected = { url: candidateUrl, card }
+            break
+          }
+          if (selected === undefined) {
+            return localRoute({
+              ok: false,
+              code: 'cross-host-handoff-unsupported',
+              error: `cross-host handoff to "${handoffTarget}" refused: no verified peer advertising taskHandoff capability matches this target${failures.length > 0 ? ` (${failures.join('; ')})` : ''}`,
+            })
+          }
+          const previousHops = handoffRow?.delegations?.length ?? 0
+          const delegated = taskLedger.delegateTaskCrossHost(
+            handoffTaskId,
+            {
+              from: fromHandle,
+              fromSessionId,
+              to: targetHandle,
+              toPeerKey: selected.card.publicKey,
+              toPeerHost: selected.card.session,
+            },
+            allCanvasMembers,
+          )
+          if (!delegated.ok) {
+            return localRoute({ ok: false, code: delegated.code, error: delegated.error })
+          }
+          if (signal?.aborted) {
+            taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            return localRoute({ ok: false, error: 'route aborted before cross-host handoff delivery', code: -32000 })
+          }
+          const handoffCallback = handoffRow?.auth?.receipt_target
+            ?? handoffRow?.sender?.id
+            ?? fromHandle
+          const wireHandoff: WireHandoffPayload = {
+            task_id: handoffTaskId,
+            canvas: handoffRow!.team,
+            delivered_to: handoffRow!.deliveredTo!,
+            receipt_target: handoffCallback,
+            ...(ownCardUrl !== '' ? { receipt_origin: originOf(ownCardUrl) } : {}),
+            delegations: delegated.delegations,
+          }
+          const result = await dispatchPeerCandidate(
+            selected.url,
+            targetHandle,
+            args.message,
+            args.context_id ?? handoffRow?.contextId,
+            signal,
+            fromHandle,
+            true,
+            handoffTaskId,
+            handoffCallback,
+            undefined,
+            wireHandoff,
+          )
+          if (!result.ok) {
+            if (result.acceptance !== 'unknown' && result.code !== -32005) {
+              taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            }
+            return {
+              ...result,
+              ...(result.handoffCode !== undefined ? { code: result.handoffCode } : {}),
+            } as unknown as Record<string, JsonValue>
+          }
+          if (result.handoffAccepted !== true) {
+            taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+            return localRoute({
+              ok: false,
+              code: 'cross-host-handoff-unsupported',
+              error: `cross-host handoff to "${targetHandle}" was not confirmed with handoff_accepted by peer`,
+            })
+          }
+          return {
+            ...result,
+            task_id: handoffTaskId,
+            delegated: true,
+            cross_host: true,
+            delegation: delegated.delegation,
+            delegations: delegated.delegations,
+          } as unknown as Record<string, JsonValue>
         }
         const previousHops = handoffRow?.delegations?.length ?? 0
         const delegated = taskLedger.delegateTask(handoffTaskId, delegationInput, localCanvasMembers)
@@ -5703,9 +5822,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * exactly like same-host ones; older peers that ignore the flag simply
    * keep the blocking wait (graceful degradation).
    */
-  async function dispatchPeerCandidate(url: string, team: string, message: string, contextId: string | undefined, signal: AbortSignal, callerSession: string | undefined, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, guard?: string): Promise<A2aRouteResult> {
+  async function dispatchPeerCandidate(url: string, team: string, message: string, contextId: string | undefined, signal: AbortSignal, callerSession: string | undefined, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, guard?: string, handoff?: WireHandoffPayload): Promise<A2aRouteResult> {
     const flight = beginRoute(team, url)
-    const result = await client.routeDirect(url, team, message, contextId, signal, callerSession, asyncMode, taskIdFromCaller, callbackAddress, guard)
+    const result = await client.routeDirect(url, team, message, contextId, signal, callerSession, asyncMode, taskIdFromCaller, callbackAddress, guard, undefined, handoff)
     endRoute(flight)
     recordActivity('out', team, url, result.ok)
     // F1 half-transaction compensation (t-mth5gmxy): the client's 15s budget

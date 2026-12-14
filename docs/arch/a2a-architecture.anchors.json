@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "994a37d1a0b01649b3966659ff0a390423802855422bb43decdeb8d59dfb08f2",
+    "src/index.ts": "81da4c2594f049fb734ccdcb2cc5a7b3833b6a457ed0c34bdb473389e409ca02",
     "src/faces/admin.ts": "3dbbaf92c82f9291f56c315c62131f6697285e8cd6a20ba024d084640eb28109",
     "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -14,17 +14,17 @@
     "nexus-stage/src/planning-search.ts": "d6f8b1a54ec36a047454163e6d32b43a124a1965fbbdda7d58fae34f37c2a7eb",
     "nexus-stage/src/planning-card-text.ts": "f54fd2e6238c27e9f4470fd37b5b2f6964da87e6e27a2eba152e9636d48c7690",
     "nexus-stage/src/planning-fit.ts": "cbda0255062632bd412deb2131c7a01e1e16ab9c72d2a70a32c362e108f8c07a",
-    "src/task-ledger.ts": "601d6c33f75542a0ba4690be72ae66fe2c09e43b87ba8e350054bc54170a7984",
+    "src/task-ledger.ts": "e516ec2a004690e70736711216b4ae80a306d6491264e3fa4afcae7313d4a46f",
     "nexus-stage/src/world.ts": "429b26ef1b3578f2d8f2158dbc96f9144da2d050c9db026946f1dcefd1815152",
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
-    "src/faces/wire.ts": "7ff17feaea39c729c85a4dac33b430774ad1b837175b0997d09e2821724a917a",
+    "src/faces/wire.ts": "3503fad73b0f5fefa1ce1c3142c9d7e200ea426f61f5a77857aac5aa97ce3501",
     "src/faces/canvas-notify.ts": "a2d48ce350964c56545e23aa9f4a7355b51eca24f15c22c7770e6721dcf4c371",
-    "src/task-auth.ts": "6fb897f73d5b02eb9276c80ccd126467ddf46d787fac00b249413d2001a4b6df",
+    "src/task-auth.ts": "2bd07f2f96b82e3ff16dc1f10c6233ef85c460547fdc24a8a7c1b714a88f6c7e",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
     "src/tools/info.ts": "f18d639c6c0ce1905bc003c6853530408b5003d37e0fd03d2e9b07320352c689",
-    "src/tools/act.ts": "b46a42ea3dbcfd14fe6af3641123e3e06376aed0f3335b10800eb242ce6a3ac9",
+    "src/tools/act.ts": "ec69971e7153751630e9fe9b2f86eb836e65112e6eee958304d991f3ad7f75e8",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
     "src/outbound-scope.ts": "e33efedcc0c4611d2b6645ba37b7b9073ba4863f890199e0b894b65dddef54c8"
@@ -117,19 +117,19 @@
     {
       "page": "p1-arch",
       "cell": "c2",
-      "ref": "src/faces/wire.ts:691",
+      "ref": "src/faces/wire.ts:700",
       "expect": "path: '/a2a/direct',"
     },
     {
       "page": "p1-arch",
       "cell": "c3",
-      "ref": "src/faces/wire.ts:479",
+      "ref": "src/faces/wire.ts:488",
       "expect": "path: '/a2a/log',"
     },
     {
       "page": "p1-arch",
       "cell": "c4",
-      "ref": "src/faces/wire.ts:589",
+      "ref": "src/faces/wire.ts:598",
       "expect": "path: '/a2a/query',"
     },
     {
@@ -147,7 +147,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:4405",
+      "ref": "src/index.ts:4427",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5510",
+      "ref": "src/index.ts:5629",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:4805",
+      "ref": "src/index.ts:4827",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
@@ -309,7 +309,7 @@
     {
       "page": "p1-arch",
       "cell": "d10",
-      "ref": "src/task-ledger.ts:969",
+      "ref": "src/task-ledger.ts:990",
       "expect": "private trimOwed(): void {"
     },
     {
@@ -333,7 +333,7 @@
     {
       "page": "p1-arch",
       "cell": "f6",
-      "ref": "src/faces/wire.ts:978",
+      "ref": "src/faces/wire.ts:1066",
       "expect": "if (refuseIfFlooded(caller, message, team, taskId, res)) return"
     },
     {
@@ -345,7 +345,7 @@
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/wire.ts:283",
+      "ref": "src/faces/wire.ts:292",
       "expect": "export function registerWireFaces(webServer: WebServer, d: WireDeps): void {"
     },
     {

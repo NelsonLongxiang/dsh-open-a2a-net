@@ -136,6 +136,8 @@ export interface A2aRouteOk {
    * #139) — the delivery landed, the debt it named stays owed there.
    */
   readonly settlementRefused?: true
+  /** #125 P2b: peer explicitly verified and persisted the cross-host handoff chain. */
+  readonly handoffAccepted?: true
   readonly [RECEIPT_CONFIRMED]?: true
 }
 
@@ -161,6 +163,8 @@ export interface A2aRouteError {
   readonly ownBudgetExhausted?: boolean
   /** A2A JSON-RPC-style code when the peer supplied one. */
   readonly code?: number
+  /** #125 P2b: explicit delegation refusal code when the peer rejected a cross-host handoff payload. */
+  readonly handoffCode?: string
   readonly task_id?: string
   /** One actionable next step for the caller (#282 S1); absent when nothing the caller can do helps. */
   readonly next?: string

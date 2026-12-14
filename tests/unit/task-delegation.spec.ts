@@ -16,6 +16,7 @@ import {
   TASK_DELEGATIONS_CAP,
   activeDelegationHolder,
   parseDelegations,
+  validateWireHandoff,
   type TaskDelegation,
 } from '../../src/task-delegation.ts'
 import { judgeSettlement, type Settler, type SettlementFacts, type SettlementRow } from '../../src/task-auth.ts'
@@ -293,5 +294,209 @@ describe('#125 P2a: TaskLedger.delegateTask, persistence, receipt auth, and caps
     writeFileSync(file, JSON.stringify(disk, null, 2))
     const tampered = new TaskLedger(file, { now: () => now })
     expect(tampered.receiptObservation('direct-r1').receiptRecovery?.state).toBe('corrupt')
+  })
+})
+
+describe('#125 P2b: cross-host delegation settlement, ledger persistence, and wire handoff validation', () => {
+  const REMOTE_B = 'beta/bbbb2222'
+  const KEY_B = 'pub-key-host-b'
+  const KEY_ROGUE = 'pub-key-rogue-c'
+  const HOST_B = 'host-beta'
+
+  it('judgeSettlement enforces toPeerKey + origin-claim on creditor side and local ingress on receiver inbound side', () => {
+    const hop: TaskDelegation = {
+      from: A,
+      to: REMOTE_B,
+      canvas: CANVAS,
+      toPeerKey: KEY_B,
+      toPeerHost: HOST_B,
+      at: 5000,
+      proof: 'origin-claim',
+      by: 'holder',
+    }
+    const creditorRow: SettlementRow = {
+      team: CANVAS,
+      peer: 'local',
+      deliveredTo: A,
+      delegations: [hop],
+    }
+
+    // Valid wire receipt from Host B with matching claimKey settles as delegated-member
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: REMOTE_B, proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts(),
+    )).toEqual({ ok: true, role: 'delegated-member' })
+
+    // Valid wire auto-receipt from Host B's host face settles as host-face
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: HOST_B, proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts({ onBehalfOf: REMOTE_B }),
+    )).toEqual({ ok: true, role: 'host-face' })
+
+    // A2: delegated host-face MUST carry proof='origin-claim' (unbound wire rejected even with matching claimKey)
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: HOST_B, proof: 'unbound', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts({ onBehalfOf: REMOTE_B }),
+    )).toEqual({ ok: false, reason: 'settler-off-chain' })
+
+    // A6: delegated host-face MUST match pinned toPeerHost label
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: 'wrong-host-label', proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts({ onBehalfOf: REMOTE_B }),
+    )).toEqual({ ok: false, reason: 'settler-off-chain' })
+
+    // A3: remote-delegated host-face onBehalfOf MUST name active delegated tail only (never bare canvas or former holder A)
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: HOST_B, proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts({ onBehalfOf: CANVAS }),
+    )).toEqual({ ok: false, reason: 'on-behalf-mismatch' })
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: HOST_B, proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4002', claimKey: KEY_B, ingress: 'wire' },
+      facts({ onBehalfOf: A }),
+    )).toEqual({ ok: false, reason: 'on-behalf-mismatch' })
+
+    // Rogue Host C with wrong claimKey refused
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: REMOTE_B, proof: 'origin-claim', claimOrigin: 'http://127.0.0.1:4003', claimKey: KEY_ROGUE, ingress: 'wire' },
+      facts(),
+    )).toEqual({ ok: false, reason: 'settler-off-chain' })
+
+    // Wire receipt without origin-claim proof refused as settler-unverified
+    expect(judgeSettlement(
+      creditorRow,
+      { caller: REMOTE_B, proof: 'unbound', ingress: 'wire' },
+      facts(),
+    )).toEqual({ ok: false, reason: 'settler-unverified' })
+
+    // Local forgery pretending to be REMOTE_B or former holder A refused
+    expect(judgeSettlement(creditorRow, localSettler(REMOTE_B), facts())).toEqual({ ok: false, reason: 'settler-off-chain' })
+    expect(judgeSettlement(creditorRow, localSettler(A), facts())).toEqual({ ok: false, reason: 'settler-off-chain' })
+
+    // Receiver Host B's own inbound row (`direction: 'inbound'`) settles locally in-process
+    const receiverInboundRow: SettlementRow = {
+      team: CANVAS,
+      peer: `local:${CALLER}`,
+      direction: 'inbound',
+      auth: {
+        version: 1,
+        caller: A,
+        proof: 'origin-claim',
+        via: 'peer-org',
+        rule: 'peer-org',
+        basis: [CANVAS],
+        allowlist_version: 'v1',
+        target: CANVAS,
+        receipt_target: CALLER,
+        ingress: 'wire',
+        received_at: 5000,
+      },
+      deliveredTo: A,
+      delegations: [hop],
+    }
+    expect(judgeSettlement(receiverInboundRow, localSettler(REMOTE_B), facts({ hostLabel: HOST_B }))).toEqual({
+      ok: true,
+      role: 'delegated-member',
+    })
+    expect(judgeSettlement(receiverInboundRow, localSettler(HOST_B), facts({ hostLabel: HOST_B, onBehalfOf: REMOTE_B }))).toEqual({
+      ok: true,
+      role: 'host-face',
+    })
+  })
+
+  it('TaskLedger.delegateTaskCrossHost persists toPeerKey/toPeerHost and trackInbound persists verified inbound delegations', () => {
+    const fileA = tmpLedgerPath()
+    const fileB = tmpLedgerPath()
+    let now = 30_000
+    const ledgerA = new TaskLedger(fileA, { now: () => now })
+    ledgerA.track('direct-xh1', CANVAS, 'local', undefined, 'cross work', { kind: 'session', id: CALLER }, {
+      deliveredTo: A,
+      receiverSessionId: 'session-aaaa111100000000',
+    })
+
+    // Missing toPeerKey refused
+    expect(ledgerA.delegateTaskCrossHost('direct-xh1', { from: A, to: REMOTE_B, toPeerKey: '' }, [A, REMOTE_B])).toMatchObject({
+      ok: false,
+      code: 'invalid-delegation',
+    })
+
+    const res = ledgerA.delegateTaskCrossHost(
+      'direct-xh1',
+      { from: A, fromSessionId: 'session-aaaa111100000000', to: REMOTE_B, toPeerKey: KEY_B, toPeerHost: HOST_B },
+      [A, REMOTE_B],
+    )
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+
+    const reloadedA = new TaskLedger(fileA, { now: () => now })
+    expect(reloadedA.find('direct-xh1')?.delegations).toEqual([
+      expect.objectContaining({ from: A, to: REMOTE_B, toPeerKey: KEY_B, toPeerHost: HOST_B, proof: 'origin-claim', by: 'holder' }),
+    ])
+
+    const ledgerB = new TaskLedger(fileB, { now: () => now })
+    ledgerB.trackInbound('direct-xh1', CANVAS, CALLER, 'ctx-1', true, 'cross work', undefined, A, undefined, true, res.delegations)
+    const reloadedB = new TaskLedger(fileB, { now: () => now })
+    expect(reloadedB.find('direct-xh1')?.delegations).toHaveLength(1)
+    expect(reloadedB.find('direct-xh1')?.delegations?.[0]).toMatchObject({ from: A, to: REMOTE_B, toPeerKey: KEY_B })
+  })
+
+  it('validateWireHandoff accepts valid chains and rejects forged, mismatched, over-cap, cyclic, or wrong-host payloads', () => {
+    const hop: TaskDelegation = {
+      from: A,
+      to: REMOTE_B,
+      canvas: CANVAS,
+      toPeerKey: KEY_B,
+      toPeerHost: HOST_B,
+      at: 6000,
+      proof: 'origin-claim',
+      by: 'holder',
+    }
+    const validPayload = {
+      task_id: 'direct-w1',
+      canvas: CANVAS,
+      delivered_to: A,
+      receipt_target: CALLER,
+      receipt_origin: 'http://127.0.0.1:4001',
+      delegations: [hop],
+    }
+    const ctx = {
+      taskId: 'direct-w1',
+      caller: A,
+      targetTeam: REMOTE_B,
+      callback: CALLER,
+      claimOrigin: 'http://127.0.0.1:4001',
+      ownPublicKey: KEY_B,
+      ownHostLabel: HOST_B,
+      canvasMembersOf: (canvas: string) => (canvas === CANVAS ? [CALLER, A, REMOTE_B] : undefined),
+    }
+
+    expect(validateWireHandoff(validPayload, ctx).ok).toBe(true)
+    expect(validateWireHandoff({ ...validPayload, task_id: 'other' }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff({ ...validPayload, receipt_origin: 'http://127.0.0.1:9999' }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff({ ...validPayload, receipt_target: 'dsh/other000' }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff({ ...validPayload, delegations: [{ ...hop, toPeerKey: KEY_ROGUE }] }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff({ ...validPayload, delegations: [{ ...hop, toPeerHost: 'other-host' }] }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff({ ...validPayload, delegations: [{ ...hop, proof: 'in-process', toPeerKey: undefined, toPeerHost: undefined }] }, ctx)).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff(validPayload, { ...ctx, caller: B })).toMatchObject({ ok: false, code: 'not-current-holder' })
+    expect(validateWireHandoff(validPayload, { ...ctx, targetTeam: C })).toMatchObject({ ok: false, code: 'invalid-delegation' })
+    expect(validateWireHandoff(validPayload, { ...ctx, canvasMembersOf: () => [A] })).toMatchObject({ ok: false, code: 'target-not-in-canvas' })
+    // W5: tail.from MUST also be a verified member of the canvas (not just tail.to)
+    expect(validateWireHandoff(validPayload, { ...ctx, canvasMembersOf: () => [REMOTE_B] })).toMatchObject({ ok: false, code: 'target-not-in-canvas' })
+    expect(validateWireHandoff({
+      ...validPayload,
+      delegations: [
+        { from: A, to: B, canvas: CANVAS, at: 1, proof: 'in-process', by: 'holder' },
+        { from: B, to: C, canvas: CANVAS, at: 2, proof: 'in-process', by: 'holder' },
+        { from: C, to: D, canvas: CANVAS, at: 3, proof: 'in-process', by: 'holder' },
+        { from: D, to: E, canvas: CANVAS, at: 4, proof: 'in-process', by: 'holder' },
+        { from: E, to: REMOTE_B, canvas: CANVAS, toPeerKey: KEY_B, at: 5, proof: 'origin-claim', by: 'holder' },
+      ],
+    }, { ...ctx, caller: E })).toMatchObject({ ok: false, code: 'handoff-hop-limit' })
   })
 })
