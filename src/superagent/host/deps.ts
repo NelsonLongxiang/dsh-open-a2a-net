@@ -95,6 +95,8 @@ export interface SuperagentHostDeps {
   readonly yglReady?: () => boolean
   /** #64: inbound OriginClaim forms by source on this host; returned by `state()` only when `originClaim` is named. */
   readonly originClaimSources?: () => import('../../origin-claim-meter.ts').OriginClaimReading
+  /** #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter & health reading written into state and health(). */
+  readonly originClaimUnboundWindow?: () => import('../../window-measure.ts').OriginClaimUnboundWindowReading
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */
