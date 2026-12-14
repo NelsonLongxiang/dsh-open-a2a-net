@@ -364,6 +364,18 @@ describe('user session read', () => {
     expect(r.code).toBe(0)
     expect(seen[0]!.url).toBe('/__dsh_a2a/user/session?id=session-0123456789abcdef&before=45&limit=20&chars=900')
     expect(r.out).toContain('entries 25–44 of 45'); expect(r.out).toContain('older: --before 25'); expect(r.out).toContain('[25] user: 问 25')
+    expect(r.out).not.toContain('已截断：只能读尾窗')
+  })
+  it('prints a truncation notice line in text mode when tailOnly is true, while preserving raw JSON under --json', async () => {
+    answer.body = { ok: true, id: 'session-0123456789abcdef', total: 12, from: 9, to: 12, stale: false, tailOnly: true, entries: [{ i: 9, role: 'user', text: '尾窗 9' }] }
+    const text = await run('user', 'session', 'read', 'session-0123456789abcdef')
+    expect(text.code).toBe(0)
+    expect(text.out.split('\n')).toContain('已截断：只能读尾窗')
+    expect(text.out).toContain('[9] user: 尾窗 9')
+
+    const json = await run('user', 'session', 'read', 'session-0123456789abcdef', '--json')
+    expect(json.code).toBe(0)
+    expect(JSON.parse(json.out)).toMatchObject({ ok: true, tailOnly: true, from: 9, to: 12, total: 12 })
   })
   it('a refusal is printed and exits non-zero; without an id it is a usage error (exit 2) and sends nothing', async () => {
     answer = { status: 404, body: { ok: false, code: 'no-log', error: 'no log artifact for this session' } }
