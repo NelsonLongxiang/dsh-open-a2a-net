@@ -24,7 +24,7 @@
     "src/task-auth.ts": "4afd49daf225a1f7fcdfe5900544319caea20858badec9c4be84c5dd55bcb726",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
     "src/tools/info.ts": "f18d639c6c0ce1905bc003c6853530408b5003d37e0fd03d2e9b07320352c689",
-    "src/tools/act.ts": "e0b09354f8e95a0fff7b9c19b2915a222d45a3238c9b8b4187d8af316cabbcce",
+    "src/tools/act.ts": "ff51ba4d3353fe10901a64cf6033c650f0c320846b806777e64b2d6f9fd3c69d",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
     "src/outbound-scope.ts": "e33efedcc0c4611d2b6645ba37b7b9073ba4863f890199e0b894b65dddef54c8"
@@ -45,7 +45,7 @@
     {
       "page": "p1-arch",
       "cell": "a2",
-      "ref": "src/tools/act.ts:236",
+      "ref": "src/tools/act.ts:303",
       "expect": "error: `the process face \"${config.team}\" is the host's own mailbox — model tools must target a member face. Route to a session team handle (\"${config.team}/<id8>\" from a2a_teams) or a canvas team; receipts and quick dispatch reach the host face on their own paths.`,"
     },
     {
@@ -75,7 +75,7 @@
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/tools/act.ts:73",
+      "ref": "src/tools/act.ts:122",
       "expect": "name: 'a2a_exposure',"
     },
     {
