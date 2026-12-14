@@ -4,7 +4,7 @@
   "scope": "Committed source only; no deployment inference",
   "sources": {
     "src/index.ts": "cf08914e72bd8902da9951a9c49db06630cfaeb0ea5ea5e7c3d11a49924fed77",
-    "src/faces/admin.ts": "3dbbaf92c82f9291f56c315c62131f6697285e8cd6a20ba024d084640eb28109",
+    "src/faces/admin.ts": "28fc5a39360fff4f65902da89479b70728171619cefe815ed012def75a8d1f5e",
     "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "4a24e0723803383abf249ec19222a823beec208905b5acba29417e2e9bf905a3",
@@ -135,7 +135,7 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:631",
+      "ref": "src/faces/admin.ts:657",
       "expect": "path: '/__dsh_a2a/join',"
     },
     {
@@ -189,7 +189,7 @@
     {
       "page": "p1-arch",
       "cell": "d7",
-      "ref": "src/faces/admin.ts:383",
+      "ref": "src/faces/admin.ts:407",
       "expect": "activity: recentActivity.slice(),"
     },
     {
