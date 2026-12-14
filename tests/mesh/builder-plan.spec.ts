@@ -69,7 +69,6 @@ function makeAgent(id: string, name: string): Agent & { events: unknown[] } {
   } as unknown as Agent & { events: unknown[] }
 }
 
-const CONTROL_KEY = 'builder-plan-control-key'
 const BUILDER_ID = 'session-b0000000bbbb0099'
 const ROUTER_ID = 'session-a0000000aaaa0099'
 
@@ -78,6 +77,7 @@ async function boot(node = 'solo') {
   // the listener and home when several nodes run in this test process.
   vi.resetModules()
   const { apply } = await import('../../src/index.ts')
+  const controlKey = `fixture-builder-plan-${node}`
   const home = tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
   const storePath = join(home, 'a2a', 'owner-delegates.json')
@@ -111,7 +111,7 @@ async function boot(node = 'solo') {
   presets.presets.set(router.ctx, ROUTER_PRESET)
 
   apply(ctx, {
-    apiKey: CONTROL_KEY,
+    apiKey: controlKey,
     session: `plan-test-host-${node}`,
     team: `plan-test-${node}`,
     routeTimeoutMs: 5_000,
@@ -135,14 +135,14 @@ async function boot(node = 'solo') {
   const api = (method: string, path: string, token: string, body?: unknown) =>
     fetch(`${baseUrl}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': CONTROL_KEY, [OWNER_DELEGATE_HEADER]: token },
+      headers: { 'Content-Type': 'application/json', Connection: 'close', 'x-api-key': controlKey, [OWNER_DELEGATE_HEADER]: token },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
   const tool = (name: string, args: Record<string, unknown>) =>
     ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: builder } as never) as Promise<Record<string, any>>
 
   return {
-    baseUrl, legacyToken, readScopedToken, wrongScopedToken, api, tool,
+    baseUrl, controlKey, legacyToken, readScopedToken, wrongScopedToken, api, tool,
     dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) },
   }
 }
@@ -179,10 +179,10 @@ describe('#903 CLI aggregation across three isolated hosts', () => {
       blueprintIds.push(blueprint.id)
     }
 
-    const setDelegates = (refuseMiddle: boolean) => {
-      const homes = Object.fromEntries(hosts.map((host, index) => [host.baseUrl, {
-        key: CONTROL_KEY, token: refuseMiddle && index === 1 ? host.wrongScopedToken : host.readScopedToken,
-      }]))
+    const setDelegates = (middle?: { key: string; token: string }) => {
+      const homes = Object.fromEntries(hosts.map((host, index) => [host.baseUrl,
+        index === 1 && middle ? middle : { key: host.controlKey, token: host.readScopedToken },
+      ]))
       writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes }))
     }
     const run = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve, reject) => {
@@ -194,7 +194,7 @@ describe('#903 CLI aggregation across three isolated hosts', () => {
       })
     })
 
-    setDelegates(false)
+    setDelegates()
     const inventory = await run(['inventory'])
     expect(inventory.code).toBe(0)
     expect(JSON.parse(inventory.stdout)).toMatchObject({ ok: true, nodes: 3, failed: 0, results: [
@@ -214,8 +214,25 @@ describe('#903 CLI aggregation across three isolated hosts', () => {
     expect(all.stdout).not.toContain('private-fixture-')
     expect(all.stdout).not.toContain('proposed-seat-')
 
-    setDelegates(true)
-    const refusal = { home: hosts[1]!.baseUrl, ok: false, code: 'owner-delegate-scope' }
+    const [alpha, beta, gamma] = hosts
+    // A scoped builder.read delegate can open this route on its own. Use the same legacy
+    // delegate in both reads to exercise the control key gate and vary only the key.
+    setDelegates({ key: beta!.controlKey, token: beta!.legacyToken })
+    const correctKey = await run(['inventory'])
+    expect(correctKey.code).toBe(0)
+    expect(JSON.parse(correctKey.stdout)).toMatchObject({ ok: true, nodes: 3, failed: 0 })
+
+    setDelegates({ key: alpha!.controlKey, token: beta!.legacyToken })
+    const wrongKey = await run(['inventory'])
+    expect(wrongKey.code).toBe(1)
+    expect(JSON.parse(wrongKey.stdout)).toMatchObject({ ok: false, nodes: 3, failed: 1, results: [
+      { home: alpha!.baseUrl, ok: true },
+      { home: beta!.baseUrl, ok: false, status: 401, code: 'unauthorized' },
+      { home: gamma!.baseUrl, ok: true },
+    ] })
+
+    setDelegates({ key: beta!.controlKey, token: beta!.wrongScopedToken })
+    const refusal = { home: beta!.baseUrl, ok: false, code: 'owner-delegate-scope' }
     const failedInventory = await run(['inventory'])
     expect(failedInventory.code).toBe(1)
     expect(JSON.parse(failedInventory.stdout)).toMatchObject({ ok: false, nodes: 3, failed: 1, results: [
@@ -304,7 +321,7 @@ describe('#903 Slice 5: real-host GET ?view=plan&id=<planId>', () => {
         path: '/__dsh_a2a/superagent/builder',
         read: async (path, base) => {
           fetches += 1
-          const r = await fetch(`${base}${path}`, { headers: { 'x-api-key': CONTROL_KEY, [OWNER_DELEGATE_HEADER]: f.readScopedToken } })
+          const r = await fetch(`${base}${path}`, { headers: { 'x-api-key': f.controlKey, [OWNER_DELEGATE_HEADER]: f.readScopedToken } })
           const out = await r.json() as Record<string, any>
           return r.status >= 400 || out.ok !== true ? { ok: false, home: base, code: String(out.code ?? `http-${String(r.status)}`), error: String(out.error ?? '') } : { home: base, ...out, ok: true }
         },
