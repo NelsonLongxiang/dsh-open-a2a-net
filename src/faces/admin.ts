@@ -141,6 +141,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  readonly toolCallCounts?: () => import('../tool-call-counts.ts').ToolCallCountsView & { readonly progressiveDisclosureEnabled: boolean }
   /** #64 step 2 pre-close: unified hit counter & health reading for `originClaimUnboundWindow`. */
   readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
   /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
@@ -380,6 +381,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             return canvasTeams.length > 0 ? { ...row, canvasTeams: [...canvasTeams] } : row
           })),
           activity: recentActivity.slice(),
+          toolCallCounts: d.toolCallCounts?.(),
           inFlight: [...inFlightRoutes.values()].map(route => ({
             team: route.team,
             peer: route.peer,
