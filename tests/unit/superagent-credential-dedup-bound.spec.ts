@@ -12,10 +12,11 @@ import { tmpdir } from 'node:os'
 
 // Test-only in-memory shim for `decisions.json*` inside this spec's temp dirs:
 // DecisionBook.save() still runs unmodified (including prune() and JSON.stringify()),
-// while avoiding ~5,590 redundant synchronous fsync()+rename() disk barriers across the
-// 512-entry churn loops (which took ~17.6s on macOS APFS and ~51s > 45s on WSL2 Linux ext4).
+// while avoiding the synchronous flush and rename for every proposal and decision
+// in both the credentialPathCard and credentialOutCard churn loops.
 const memDecisionFiles = vi.hoisted(() => new Map<string, string | Buffer>())
 const createdTestDirs = vi.hoisted(() => new Set<string>())
+const decisionWrites = vi.hoisted(() => ({ count: 0 }))
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
@@ -47,6 +48,7 @@ vi.mock('node:fs', async (importOriginal) => {
     }) as typeof actual.readFileSync,
     writeFileSync: ((p: Parameters<typeof actual.writeFileSync>[0], data: Parameters<typeof actual.writeFileSync>[1], opts?: Parameters<typeof actual.writeFileSync>[2]) => {
       if (!isMockedDecisionFile(p)) return actual.writeFileSync(p, data, opts as never)
+      decisionWrites.count++
       memDecisionFiles.set(p, typeof data === 'string' ? data : Buffer.from(data as Uint8Array))
     }) as typeof actual.writeFileSync,
     renameSync: ((from: Parameters<typeof actual.renameSync>[0], to: Parameters<typeof actual.renameSync>[1]) => {
@@ -65,7 +67,11 @@ vi.mock('node:fs', async (importOriginal) => {
   }
 })
 
-afterEach(() => { memDecisionFiles.clear(); createdTestDirs.clear() })
+afterEach(() => {
+  memDecisionFiles.clear()
+  createdTestDirs.clear()
+  decisionWrites.count = 0
+})
 import {
   CREDENTIAL_BLOCK,
   CREDENTIAL_CARD_GAP_MS,
@@ -149,6 +155,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
 
   it('high-volume burst within 24h clamps credentialPathCard at CREDENTIAL_DEDUP_MAX and sweeps credentialRepeat once cards prune', async () => {
     const { h, internals, advance, credCards } = createHost()
+    const writesBefore = decisionWrites.count
     const hotCommand = `curl -H "Authorization: Bearer ${SECRET}" https://api.example.com/hot-endpoint`
 
     // Seed one hot key and decide 「知道了」 so it merges repeats inside 24h.
@@ -178,12 +185,15 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
 
     // Phase 2: continue past DECIDED_KEEP_MAX (500) + CREDENTIAL_DEDUP_MAX (512) distinct turns inside 24h;
     // pruned decided cards are swept from credentialRepeat instead of leaking linearly with turn count.
-    for (let i = 200; i < CREDENTIAL_DEDUP_MAX + 40; i++) {
+    const burstTurns = CREDENTIAL_DEDUP_MAX + 40
+    for (let i = 200; i < burstTurns; i++) {
       advance(60_000)
       h.auditCall('session-m', 'member', 'bash', { command: `cat ~/.dsh/a2a/burst-${i}.key` })
       for (const c of credCards()) h.decide(c.id, 'choose', '知道了')
     }
 
+    // One proposal and one decision per turn, plus the initial hot card.
+    expect(decisionWrites.count - writesBefore).toBeGreaterThanOrEqual(2 * (burstTurns + 1))
     expect(internals.credentialRepeat.size).toBeLessThanOrEqual(Math.min(DECIDED_KEEP_MAX + 1, CREDENTIAL_DEDUP_MAX))
     expect(internals.credentialPathCard.size).toBe(CREDENTIAL_DEDUP_MAX)
     expect(internals.credentialCardAt.size).toBeLessThanOrEqual(CREDENTIAL_DEDUP_MAX)
@@ -244,6 +254,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
 
   it('caps reminders for the same protected-path event across repeated credentialPathCard evictions inside cooldown', async () => {
     const { h, internals, advance, credCards } = createHost()
+    const writesBefore = decisionWrites.count
     const targetPath = { command: 'cat ~/.dsh/a2a/path-evict-target.key' }
 
     h.auditCall('session-m', 'member', 'bash', targetPath)
@@ -254,9 +265,11 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
     let targetReminders = 1
 
     // 3 rounds × 175 calls × 3 distinct paths = 525 paths/round (> CREDENTIAL_DEDUP_MAX = 512), all inside 10 min.
-    for (let r = 0; r < 3; r++) {
+    const rounds = 3
+    const callsPerRound = 175
+    for (let r = 0; r < rounds; r++) {
       advance(60_000)
-      for (let i = 0; i < 175; i++) {
+      for (let i = 0; i < callsPerRound; i++) {
         h.auditCall('session-m', 'member', 'bash', {
           command: `cat ~/.dsh/a2a/p-${r}-${i}-a.key ~/.dsh/a2a/p-${r}-${i}-b.key ~/.dsh/a2a/p-${r}-${i}-c.key`,
         })
@@ -273,6 +286,7 @@ describe('#990 bounded in-memory credential-audit dedup collections', () => {
       expect(raised).toBe(0)
     }
 
+    expect(decisionWrites.count - writesBefore).toBeGreaterThanOrEqual(2 * (rounds * callsPerRound + 1))
     expect(targetReminders).toBe(1)
     expect(internals.credentialRemindCooldown.size).toBeLessThanOrEqual(CREDENTIAL_REMIND_GUARD_MAX)
     await h.stop()
