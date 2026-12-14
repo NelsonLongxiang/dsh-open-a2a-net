@@ -5209,14 +5209,12 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     if (target === undefined || target.id === agent.id || row.sender.id !== sessionTeamOf(target)) return undefined
     const callerId = String(agent.id)
     const host = superagentTeams?.ofSession(callerId)
-    const role = host?.toolRoleOf(callerId)
-    if (role !== undefined && role !== 'member') return undefined
+    if (host?.toolRoleOf(callerId) !== 'member') return undefined
     const holder = activeDelegationHolder(row)
     const isHolder = holder.holder === sessionTeamOf(agent) && (holder.sessionId === undefined || holder.sessionId === callerId)
-    if (role === undefined && (row.peer !== 'local' || isHolder)) return undefined
     // The task that the requester sent to this holder or team already establishes the reply direction.
     // This proof is only for a note. It never grants settlement authority or opens a new route.
-    const canvas = host?.settings.canvas
+    const canvas = host.settings.canvas
     const originalReturn = row.peer === 'local' && (isHolder || (canvas !== undefined && row.team === canvasTeamOf(canvas)))
     return { team: sessionTeamOf(target), target, originalReturn }
   }
