@@ -82,32 +82,37 @@ async function mount(extra: Partial<Config> = {}) {
   const sa = (body: unknown) => post('/__dsh_a2a/superagent', body)
   const state = async (): Promise<Record<string, any>> =>
     await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`, { headers: { Connection: 'close' } })).json() as Record<string, any>
-  const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> =>
-    await ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: from } as never) as Record<string, any>
-  for (const a of [R!, M!, P!, X!]) expect(await post('/__dsh_a2a/join', { id: String(a.id) })).toMatchObject({ id: String(a.id) })
-  const team = async (router: string, members: string[]) => {
-    for (const id of [router, ...members]) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
-    return await sa({ action: 'settings', settings: { canvas: 'team', router } })
+  const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> => {
+    const result = await ctx.tools.execute({ callId: name as never, name, arguments: args, agent: from, signal: new AbortController().signal }) as unknown as { isError?: boolean; value?: Record<string, any>; content?: unknown }
+    return result.value ?? { ok: false, isError: result.isError, content: result.content }
   }
-  return { ctx, port, R: R!, M: M!, P: P!, X: X!, post, sa, state, tool, team, dispose: async () => { await ctx.fiber.dispose() } }
+  for (const a of [R!, M!, P!, X!]) expect(await post('/__dsh_a2a/join', { id: String(a.id) })).toMatchObject({ id: String(a.id) })
+  return { ctx, R: R!, M: M!, P: P!, post, sa, state, tool, dispose: async () => { await ctx.fiber.dispose() } }
 }
 
 describe("#125 S7: a same-host session's formal receipt to another session never settles off-chain", () => {
   it('the requester receives a non-settling note with the reason when no router is available', async () => {
     const node = await mount()
     try {
-      // P, X and M are canvas locals so same-host routing is admitted; no superagent team is bound: no router exists.
-      for (const id of [M_ID, P_ID, X_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
-      // P dispatches to X (the worker). M is another session on this host, not the row's holder.
-      const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${X_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
+      // The ordinary requester and worker are separate from the superagent team.
+      for (const id of [P_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+      // P dispatches to M before M joins a superagent team. The ledger pins this return lane.
+      const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${M_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
       expect(delivered, JSON.stringify(delivered)).toMatchObject({ ok: true })
       const taskId = delivered.task_id as string
       expect(((await node.state()).tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
-      // M answers P with a formal receipt (the field sample: a session that does not hold the row).
+      // P stays in the dispatch canvas while M's configured router goes offline.
+      expect(await node.post('/__dsh_a2a/canvas', { action: 'remove-member', name: 'team', id: M_ID })).toMatchObject({ ok: true })
+      for (const id of [R_ID, M_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'member-team', id })).toMatchObject({ ok: true })
+      const configured = await node.sa({ action: 'settings', settings: { canvas: 'member-team', router: R_ID } })
+      expect(configured, JSON.stringify(configured)).toMatchObject({ ok: true })
+      ;(node.ctx.get('agents') as unknown as ManyAgents).map.delete(R_ID)
+      node.ctx.emit('agent/disposed', { agent: node.R } as never)
+      // M answers the recorded requester when its router cannot receive the handoff.
       const receiptText = `[A2A receipt] task ${taskId} review complete: PASS at the pinned head`
       const sent = await node.tool('a2a_route', node.M, { team: `dsh/${P_ID.slice(8, 16)}`, message: receiptText }) as Record<string, any>
       expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, receipt: 'note', settled: false, peer_content: false })
-      expect(sent.reply).toContain('no team router')
+      expect(sent.reply).toContain('is not reachable')
       expect(node.P.steered.find(text => text.includes(receiptText))).toContain('[A2A note]')
 
       // Nothing settled, nothing archived, no would-be refusal written for it.

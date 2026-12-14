@@ -5197,7 +5197,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),
   }
 
-  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; target: Agent } | undefined {
+  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; target: Agent; originalReturn: boolean } | undefined {
     if (agent === undefined || args === null || typeof args !== 'object') return undefined
     const { team, message, handoff_task_id } = args as { team?: unknown; message?: unknown; handoff_task_id?: unknown }
     if (typeof team !== 'string' || typeof message !== 'string' || (typeof handoff_task_id === 'string' && handoff_task_id.trim() !== '')) return undefined
@@ -5208,10 +5208,17 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const target = targetId === undefined ? undefined : deliverableNode(targetId)
     if (target === undefined || target.id === agent.id || row.sender.id !== sessionTeamOf(target)) return undefined
     const callerId = String(agent.id)
-    const role = superagentTeams?.ofSession(callerId)?.toolRoleOf(callerId)
+    const host = superagentTeams?.ofSession(callerId)
+    const role = host?.toolRoleOf(callerId)
     if (role !== undefined && role !== 'member') return undefined
-    if (role === undefined && (row.peer !== 'local' || activeDelegationHolder(row).holder === sessionTeamOf(agent))) return undefined
-    return { team: sessionTeamOf(target), target }
+    const holder = activeDelegationHolder(row)
+    const isHolder = holder.holder === sessionTeamOf(agent) && (holder.sessionId === undefined || holder.sessionId === callerId)
+    if (role === undefined && (row.peer !== 'local' || isHolder)) return undefined
+    // The task that the requester sent to this holder or team already establishes the reply direction.
+    // This proof is only for a note. It never grants settlement authority or opens a new route.
+    const canvas = host?.settings.canvas
+    const originalReturn = row.peer === 'local' && (isHolder || (canvas !== undefined && row.team === canvasTeamOf(canvas)))
+    return { team: sessionTeamOf(target), target, originalReturn }
   }
 
   async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
@@ -5259,8 +5266,8 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           return localRoute({ ok: true, receipt: 'router-note', settled: false, team: note.team, reply: 'Receipt handed to the team router. The original task stays owed until its authorized receipt channel answers.' })
         }
         const reason = relay?.error ?? 'the sending session has no team router'
-        const refusal = joinedFaceAdmissionRefusal(callerTeam, note.team) ?? superagentRefusalText(undefined, note.team)
-        if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        const refusal = superagentRefusalText(undefined, note.team) ?? (note.originalReturn ? undefined : joinedFaceAdmissionRefusal(callerTeam, note.team))
+        if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, note: text, next: 'Keep the outcome as a non-settling note in the original conversation.' })
         try {
           followupRelay(note.target, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
         } catch {
