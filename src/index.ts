@@ -146,7 +146,7 @@ import { MAX_LAYOUT_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap
 import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
-import { WindowMeasure } from './window-measure.ts'
+import { originClaimUnboundWindowReading, WindowMeasure } from './window-measure.ts'
 import { OriginClaimMeter } from './origin-claim-meter.ts'
 import { registerNodeFaces } from './faces/nodes.ts'
 import { NodeStore } from './node-store.ts'
@@ -2227,6 +2227,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get remoteRowsCache() { return remoteRowsCache },
         get legacyInboundCount() { return legacyInboundCount },
         originClaimWindowMeasure: () => windowMeasure.view(),
+        originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         originClaimSources: () => originClaimSources(),
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
@@ -2541,6 +2542,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     ensureYglProject: name => { void ensureTeamYglProject(name, { logger }) },
     yglCapabilities,
     originClaimSources: () => originClaimSources(),
+    originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -3714,6 +3716,13 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   /** #64: the same traffic by source, since this process started; and the hosts no count can see. Measurement only. */
   const originClaimMeter = new OriginClaimMeter()
   const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
+  const originClaimUnboundWindowStatus = () => originClaimUnboundWindowReading({
+    open: config.originClaimUnboundWindow !== false,
+    hits: unboundInboundCount,
+    boundMissHits: boundMissInboundCount,
+    window: windowMeasure.view(),
+    lastHitAt: windowMeasure.lastUnboundHitAt(),
+  })
   /** Which verified callers missed, and the origin they dialled: what to add to originClaimAudiences (#64). */
   const boundMissRecent: Array<{ caller: string; audience: string; count: number; lastAt: number }> = []
   const noteBoundMiss = (miss: { caller: string; audience: string }): void => {

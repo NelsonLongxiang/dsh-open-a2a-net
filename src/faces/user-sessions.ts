@@ -11,7 +11,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
-import { readSessionPage, SESSION_ID_SHAPE, TranscriptCache } from '../session-log-page.ts'
+import { readSessionPage, SESSION_ID_SHAPE, TranscriptCache, WINDOW_EXCEEDED_NEXT } from '../session-log-page.ts'
 import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-release.ts'
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
@@ -75,6 +75,8 @@ export function userSessionRefusalNext(code: string): string {
       return 'verify the session id with GET /__dsh_a2a/user/sessions or check live state via GET /__dsh_a2a/user/session/state?id=<id>'
     case 'too-large':
       return 'use GET /__dsh_a2a/user/session/state?id=<id> (or narrow limit/chars) instead of pulling the oversized log'
+    case 'window-exceeded':
+      return WINDOW_EXCEEDED_NEXT
     case 'unreadable':
       return 'check session state via GET /__dsh_a2a/user/session/state?id=<id> and inspect host log readability before retrying'
     case 'unknown-session':
@@ -294,8 +296,12 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       }
       const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
       if (!page.ok) {
+        const status = page.code === 'no-log' ? 404
+          : page.code === 'too-large' ? 413
+          : page.code === 'window-exceeded' ? 416
+          : 500
         auditRefusal(proof, 'read', id, auditRequestId, page.code)
-        sendJson(res, page.code === 'no-log' ? 404 : page.code === 'too-large' ? 413 : 500, page, { 'X-DSH-Request-Id': auditRequestId })
+        sendJson(res, status, page, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
       if (!proof.commit({ action: 'read', target: id, request_id: auditRequestId, outcome: 'ok', entries: page.entries.length, from: page.from, to: page.to, total: page.total, stale: page.stale })) { auditRefused(res); return }
