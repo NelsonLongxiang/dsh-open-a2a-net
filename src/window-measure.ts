@@ -65,9 +65,9 @@ export interface OriginClaimUnboundWindowReading {
   readonly hits: number
   /** Subset of in-process hits whose audience-bound form missed and fell back to unbound v1. */
   readonly boundMissHits: number
-  /** Sum of unbound hits across valid buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS). */
+  /** Lower-bound sum of recorded unbound hits across buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS), including hits recorded on invalid (restart/unclean) days. */
   readonly windowHits: number
-  /** Sum of boundMiss hits across valid buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS). */
+  /** Lower-bound sum of recorded boundMiss hits across buckets in the visible persisted UTC window (up to WINDOW_VIEW_DAYS), including hits recorded on invalid (restart/unclean) days. */
   readonly windowBoundMissHits: number
   /** Consecutive whole UTC days before today with valid persisted zero counts across legacy/unbound/boundMiss. */
   readonly zeroStreakDays: number
@@ -151,7 +151,11 @@ export const WINDOW_VIEW_DAYS = 14
 
 type Bucket = { legacy: number; unbound: number; boundMiss: number; invalid?: true }
 const DAY = /^\d{4}-\d{2}-\d{2}$/
+/** Maximum epoch milliseconds representable by JavaScript `Date` (`±8.64e15`). */
+const MAX_DATE_MS = 8_640_000_000_000_000
 const valid = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0
+const validTimestamp = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= MAX_DATE_MS && Number.isFinite(new Date(v).getTime())
 const dayOf = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
 
 export class WindowMeasure {
@@ -173,10 +177,14 @@ export class WindowMeasure {
     try {
       if (existsSync(path)) {
         const raw = JSON.parse(readFileSync(path, 'utf8')) as { days?: unknown; run?: unknown; lastUnboundHitAt?: unknown }
-        if (typeof raw.lastUnboundHitAt === 'number' && Number.isFinite(raw.lastUnboundHitAt) && raw.lastUnboundHitAt > 0) {
-          this.lastUnboundAt = raw.lastUnboundHitAt
-        }
         let damaged = 0
+        if (raw.lastUnboundHitAt !== undefined) {
+          if (validTimestamp(raw.lastUnboundHitAt)) {
+            this.lastUnboundAt = raw.lastUnboundHitAt
+          } else {
+            damaged++
+          }
+        }
         for (const row of Array.isArray(raw.days) ? raw.days as Array<Record<string, unknown>> : []) {
           if (row === null || typeof row !== 'object' || typeof row.day !== 'string' || !DAY.test(row.day)) { damaged++; continue }
           if (row.invalid === true || !valid(row.legacy) || !valid(row.unbound) || !valid(row.boundMiss)) {
@@ -226,14 +234,14 @@ export class WindowMeasure {
     const today = dayOf(nowMs)
     const bucket = this.days.get(today) ?? { legacy: 0, unbound: 0, boundMiss: 0 }
     bucket[counter] += 1
-    if (counter === 'unbound') this.lastUnboundAt = nowMs
+    if (counter === 'unbound' && validTimestamp(nowMs)) this.lastUnboundAt = nowMs
     this.days.set(today, bucket)
     this.save()
   }
 
   /** ISO timestamp of the latest recorded `unbound` hit (persisted across restarts), or null when none has been recorded. */
   lastUnboundHitAt(): string | null {
-    return this.lastUnboundAt !== undefined ? new Date(this.lastUnboundAt).toISOString() : null
+    return validTimestamp(this.lastUnboundAt) ? new Date(this.lastUnboundAt).toISOString() : null
   }
 
   /** End of run: write anything left, then mark the run clean only if nothing is unwritten. */

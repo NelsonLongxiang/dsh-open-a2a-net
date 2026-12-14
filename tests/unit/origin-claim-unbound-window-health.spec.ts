@@ -5,6 +5,7 @@
  * (aligned with #1279 `decision-push-refused` style; default `originClaimUnboundWindow: true` unchanged).
  */
 import { describe, expect, it } from 'vitest'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -136,6 +137,67 @@ describe('#64 originClaimUnboundWindow hit counter and health reading', () => {
       ok: true,
       count: 0,
     })
+  })
+
+  it.each([
+    ['out-of-Date-range finite positive (1e20)', 1e20],
+    ['one ms past Date max (8.64e15 + 1)', 8_640_000_000_000_001],
+    ['negative number', -1000],
+    ['non-number string', 'not-a-timestamp'],
+  ])('drops damaged persisted lastUnboundHitAt (%s) on restart, warns, and never throws from state/health', (_label, badTimestamp) => {
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-unbound-window-damaged-'))
+    const file = join(dir, 'origin-claim-window.json')
+    const now = at('2026-12-14T06:00:00Z')
+    writeFileSync(file, JSON.stringify({
+      run: { since: '2026-12-13', clean: true, lastSeenAt: at('2026-12-13T23:59:00Z') },
+      lastUnboundHitAt: badTimestamp,
+      days: [{ day: '2026-12-13', legacy: 0, unbound: 1, boundMiss: 0 }],
+    }))
+
+    const warnings: string[] = []
+    const restarted = new WindowMeasure(file, () => now, msg => warnings.push(msg))
+    expect(warnings.some(w => w.includes('1 damaged'))).toBe(true)
+    expect(restarted.lastUnboundHitAt()).toBeNull()
+
+    const reading = originClaimUnboundWindowReading({
+      open: true,
+      hits: 0,
+      boundMissHits: 0,
+      window: restarted.view(),
+      lastHitAt: restarted.lastUnboundHitAt(),
+    })
+    expect(reading).toMatchObject({
+      open: true,
+      hits: 0,
+      windowHits: 1,
+      lastHitAt: null,
+      health: {
+        code: 'origin-claim-unbound-window-hit',
+        ok: false,
+        count: 1,
+      },
+    })
+    expect(reading.health.detail).not.toContain('lastHitAt=')
+
+    // Verify SuperagentHost state() and health() never throw when reading a restarted measure with damaged lastUnboundHitAt.
+    const host = new SuperagentHost({
+      canvasTeam: (name: string) => name === 'team' ? { local: ['session-r'], remote: [] } : undefined,
+      home: mkdtempSync(join(tmpdir(), 'sa-unbound-damaged-')),
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: () => true,
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      sessionLoaded: () => true,
+      now: () => '2026-12-14T06:00:00.000Z',
+      originClaimUnboundWindow: () => reading,
+    } as never)
+    expect(host.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
+    host.start()
+    expect(host.state({ only: ['originClaimUnboundWindow'] })).toEqual({ originClaimUnboundWindow: reading })
+    expect(host.health().filter(p => p.code === 'origin-claim-unbound-window-hit')).toEqual([
+      { code: 'origin-claim-unbound-window-hit', count: 1, detail: reading.health.detail },
+    ])
   })
 
   it('wires originClaimUnboundWindow into SuperagentHost state(), ?only= filtering, health(), problemKey, and problemText', () => {
