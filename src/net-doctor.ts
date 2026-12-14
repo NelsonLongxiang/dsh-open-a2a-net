@@ -12,7 +12,9 @@
 
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
+import type { PairedPeer } from './paired-peers.ts'
 import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
+import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
 
 export type NetLayer = 'default' | 'profile' | 'home'
 
@@ -134,6 +136,8 @@ export function localFindings(args: {
   readonly boundHost?: '127.0.0.1' | '0.0.0.0' | undefined
   readonly claimRejects: readonly DoctorRejectRow[]
   readonly boundMisses: readonly DoctorMissRow[]
+  /** #838 S2f: cryptographically verified callers refused for missing canvas/team admission on this host. */
+  readonly verifiedUnadmitted?: readonly VerifiedUnadmittedRow[]
 }): DoctorFinding[] {
   const out: DoctorFinding[] = []
   const peers = Array.isArray(args.running.peers) ? args.running.peers as string[] : []
@@ -157,6 +161,9 @@ export function localFindings(args: {
   }
   for (const row of args.boundMisses) {
     out.push({ code: 'audience-miss', severity: 'warn', about: 'this-host', message: `A verified caller (${row.caller}) signed for ${row.audience}, which this host does not list as an audience (${String(row.count)}x). If that is the address it should dial, add it to originClaimAudiences on THIS host.` })
+  }
+  for (const row of args.verifiedUnadmitted ?? []) {
+    out.push({ code: 'verified-caller-unadmitted', severity: 'info', about: 'this-host', message: `A verified ${row.isCli ? 'CLI ' : ''}caller (${row.caller}@${row.signerFp8} from ${row.callerOrigin}) reached ${row.targetTeam} but lacks canvas/team admission on THIS host (${String(row.count)}x). Draft an owner-confirmed admission blueprint if this caller should be admitted.` })
   }
   for (const row of args.claimRejects) {
     out.push({ code: `peer-rejected:${row.reason}`, severity: 'info', about: 'peer-declared-unverified', message: `A request that declared itself ${row.caller === '' ? 'anonymous' : row.caller} (${row.callerUrl === '' ? 'no URL' : row.callerUrl}) was refused ${String(row.count)}x as ${row.reason}. UNVERIFIED: the caller is self-reported. Hint for the host that sent it: ${REJECT_HINTS[row.reason] ?? 'see docs/protocol/delivery-origin-auth.md'}` })
@@ -222,4 +229,34 @@ export function suggestFixes(args: {
     basis.push(`peer-duplicate-spelling:${peer}`)
   }
   return ops.length === 0 ? undefined : { targetHost: args.hostId, ops, basis }
+}
+
+/** #838 S2f: read-only summary of persisted `paired-peers.json` for `net-doctor` and `superagent_net_doctor` (no raw keys). */
+export interface PairedHostDoctorRow {
+  readonly id: string
+  readonly name: string
+  readonly team: string
+  readonly baseUrl: string
+  readonly fingerprint: string
+  readonly pairedAt: string
+  readonly revokedAt: string | null
+}
+
+export type PairedHostsSummary =
+  | { readonly ok: false; readonly code: 'unreadable' }
+  | { readonly ok: true; readonly activeCount: number; readonly revokedCount: number; readonly peers: readonly PairedHostDoctorRow[] }
+
+export function pairedHostsSummary(rows: readonly PairedPeer[] | undefined): PairedHostsSummary {
+  if (rows === undefined) return { ok: false, code: 'unreadable' }
+  const peers = rows.map(row => ({
+    id: row.id,
+    name: row.name,
+    team: row.team,
+    baseUrl: row.baseUrl,
+    fingerprint: row.fingerprint,
+    pairedAt: row.pairedAt,
+    revokedAt: row.revokedAt,
+  }))
+  const activeCount = peers.filter(row => row.revokedAt === null).length
+  return { ok: true, activeCount, revokedCount: peers.length - activeCount, peers }
 }

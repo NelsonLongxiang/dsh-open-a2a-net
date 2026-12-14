@@ -37,6 +37,7 @@ import { AdmittedBookkeepingError, ADMITTED_BOOKKEEPING_NOTE } from '../admitted
 import { capacityRefusalOf, capacityRefusalNote, type CapacityRefusal } from '../task-delivery-capacity.ts'
 import { isRootOriginUrl, type OriginClaimVerdict } from '../origin-claim.ts'
 import { hasOriginClaimFields, completeInboundVerification, verifiedInboundAdmission, WIRE_ERROR_INBOUND_VERIFICATION } from '../inbound-verification.ts'
+import type { VerifiedUnadmittedInput } from '../verified-unadmitted.ts'
 import type { Config } from '../index.ts'
 import { withResponseFields } from '../response-fields.ts'
 import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
@@ -186,6 +187,8 @@ export interface WireDeps {
   readonly a2aCallerRefusal: (caller: string, targetTeam?: string) => string | undefined
   /** #114 S2: the same decision with the rule and basis that admitted the caller. */
   readonly a2aCallerAdmission: (caller: string, targetTeam?: string, cliProof?: RemoteCliProof, signerKey?: string) => Admission
+  /** #838 S2f: record a cryptographically verified caller that lacked admission for a target team (read-only fact for net-doctor). */
+  readonly recordVerifiedUnadmitted?: (event: VerifiedUnadmittedInput) => void
   /** #114 S2: this host's allowlist version right now (design §2.3). */
   readonly allowlistVersionNow: () => string
   /** #114 S6: record the version if it moved and re-judge affected tasks (observe only). */
@@ -878,6 +881,15 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const callerRefusal = refusalOf(admission)
           if (callerRefusal !== undefined || !admission.ok) {
             recordActivity('in', team, caller === '' ? 'anonymous' : caller, false)
+            if (earlyClaim.ok && typeof earlyClaim.card.publicKey === 'string' && earlyClaim.card.publicKey !== '') {
+              d.recordVerifiedUnadmitted?.({
+                caller,
+                callerOrigin: originOf(earlyClaim.callerUrl),
+                signerKey: earlyClaim.card.publicKey,
+                targetTeam: team,
+                isCli: earlyClaim.cli === true,
+              })
+            }
             const next = nextOf(admission)
             const payload = JSON.stringify({ error: callerRefusal, code: -32000, team, task_status: 'TASK_STATE_FAILED', next: next ?? wireFaceRefusalNext('caller') })
             res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
