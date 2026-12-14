@@ -116,6 +116,24 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
       if (!claim.ok || claim.cli === true || claim.bound !== true || claim.bodyBound !== true) { notFound(res); return }
       if (!await d.peerKeyAdmits(req, rawBody)) { notFound(res); return }
       const mine = (name: string): boolean => name === claim.caller || name.startsWith(claim.caller + '/')
+      // #838 S2d: when an already-verified, configured peer explicitly requests `{"bilateral":true}` inside its
+      // body-bound signed payload, run ONE non-bilateral reverse link-check back to `claim.callerUrl` (no recursion,
+      // no arbitrary URL) so the caller gets both directions' verdicts in a single round-trip.
+      let bilateral = false
+      if (rawBody.length > 0) {
+        try {
+          const parsedBody = JSON.parse(Buffer.from(rawBody).toString('utf8')) as { bilateral?: unknown } | null
+          bilateral = parsedBody !== null && typeof parsedBody === 'object' && parsedBody.bilateral === true
+        } catch { /* non-JSON body stays single-direction */ }
+      }
+      let reverse: Record<string, unknown> | undefined
+      if (bilateral && d.linkCheck !== undefined) {
+        try {
+          reverse = await d.linkCheck(claim.callerUrl)
+        } catch (error) {
+          reverse = { status: 'error', peer: claim.callerUrl, error: error instanceof Error ? error.message : String(error) }
+        }
+      }
       json(res, 200, {
         ok: true,
         you: {
@@ -127,6 +145,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
           audienceMisses: d.boundMisses().filter(row => row.caller === claim.caller).map(row => ({ audience: row.audience, count: row.count, lastAt: row.lastAt })),
           pinnedCliHomes: d.pinnedCliHomes().filter(([handle]) => mine(handle)).map(([handle, home]) => ({ handle, home })),
         },
+        ...(reverse !== undefined ? { reverse } : {}),
       })
     },
   }), 'a2a: link-check face')
