@@ -198,7 +198,8 @@ import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
-import { effectiveNetView, localFindings, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { effectiveNetView, localFindings, pairedHostsSummary, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
 import { locateTeam } from './team-locator.ts'
@@ -432,7 +433,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const patchPath = join(home, 'cordis.patch.yml')
     const running = { peers: config.peers, originClaimUrl: config.originClaimUrl ?? '', originClaimAudiences: config.originClaimAudiences ?? [], originClaimByPeer: config.originClaimByPeer ?? {} }
     const view = effectiveNetView({ running, defaults: NET_KEY_DEFAULTS, home: readHomeBlock(existsSync(patchPath) ? readFileSync(patchPath, 'utf8') : '') })
-    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent }),
+    const unadmitted = verifiedUnadmitted.list()
+    return { ...view, pairing: pairingInventory({ peers: config.peers, originClaimByPeer: config.originClaimByPeer ?? {}, originClaimAudiences: config.originClaimAudiences ?? [], cards: [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card, ...(entry.missAt !== undefined ? { miss: true } : {}) })), ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)) }), pairedHosts: pairedHostsSummary(pairedPeersBook.list()), verifiedUnadmitted: unadmitted, findings: localFindings({ running, announce: config.announce === true, boundHost: webBoundHost, claimRejects: claimRejectsRecent, boundMisses: boundMissRecent, verifiedUnadmitted: unadmitted }),
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
@@ -964,6 +966,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // first live member or wakes the first cold one (member order = priority).
   const pairedPeersPath = join(home, 'a2a', 'paired-peers.json')
   const pairedPeersBook = new PairedPeers(pairedPeersPath)
+  const verifiedUnadmitted = new VerifiedUnadmittedRing()
   const canvasStore = new CanvasStore(join(home, 'a2a', 'canvas.json'), {
     legacyBareMembers: config.canvasLegacyBareMembers !== false,
     ownPublicKey: encodePublicKey(createPublicKey(nodePrivateKey)),
@@ -4294,6 +4297,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       },
       a2aCallerRefusal,
       a2aCallerAdmission,
+      recordVerifiedUnadmitted: event => { verifiedUnadmitted.record(event) },
       allowlistVersionNow,
       observeAuthorization,
       scanSessionLogList,
