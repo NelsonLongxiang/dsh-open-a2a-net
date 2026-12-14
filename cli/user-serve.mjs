@@ -17,6 +17,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname } from 'node:path'
+import { createUserServeEventPool } from './user-serve-events.mjs'
 
 export const USER_SERVE_USAGE = 'usage: a2a-net user serve [--port 0..65535] [--token-file PATH]'
 export const USER_SERVE_BODY_LIMIT = 65_536
@@ -163,6 +164,12 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     return { kind: 'nodes-list' }
   }
 
+  // /events (#951 S5): multi-node aggregated seat status stream (SSE or long-poll)
+  if (segments.length === 1 && segments[0] === 'events') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /events is not allowed` }
+    return { kind: 'events', nodeName: null, pathname, searchParams }
+  }
+
   if (segments[0] !== 'nodes' || segments.length < 3) {
     return { kind: 'error', status: 404, code: 'not-found', error: 'unknown user-serve route' }
   }
@@ -307,6 +314,12 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
     }
   }
 
+  // /nodes/<name>/events (#951 S5): single-node seat status stream (SSE or long-poll)
+  if (rest.length === 1 && rest[0] === 'events') {
+    if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /events is not allowed` }
+    return { kind: 'events', nodeName, pathname, searchParams }
+  }
+
   return { kind: 'error', status: 404, code: 'not-found', error: 'unknown user-serve route' }
 }
 
@@ -384,6 +397,22 @@ export async function startUserServe(options) {
   const expectedDigest = sha256Buf(bearer)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const log = typeof options.log === 'function' ? options.log : () => {}
+  const eventPool = createUserServeEventPool({
+    instance,
+    bearer,
+    readBook: options.readBook,
+    resolveRegisteredNode,
+    listRegisteredNodes,
+    redactSecrets,
+    fetchImpl,
+    log,
+    timeoutMs: USER_SERVE_TIMEOUT_MS,
+    ...(typeof options.now === 'function' ? { now: options.now } : {}),
+    ...(typeof options.eventsMinIntervalMs === 'number' ? { minIntervalMs: options.eventsMinIntervalMs } : {}),
+    ...(typeof options.eventsMinHeartbeatMs === 'number' ? { minHeartbeatMs: options.eventsMinHeartbeatMs } : {}),
+    ...(typeof options.eventsHubIdleTtlMs === 'number' ? { hubIdleTtlMs: options.eventsHubIdleTtlMs } : {}),
+    ...(typeof options.eventsMaxSubscribers === 'number' ? { maxSubscribers: options.eventsMaxSubscribers } : {}),
+  })
 
   writeTokenFileAtomic(options.tokenFile, bearer)
 
@@ -424,6 +453,11 @@ export async function startUserServe(options) {
     if (mapped.kind === 'nodes-list') {
       log(`[user-serve:${instance}] 200 GET /nodes`)
       writeJson(res, 200, { ok: true, instance, nodes: listRegisteredNodes(book) })
+      return
+    }
+
+    if (mapped.kind === 'events') {
+      await eventPool.handle(req, res, mapped)
       return
     }
 
@@ -510,7 +544,10 @@ export async function startUserServe(options) {
   const url = `http://${boundHost}:${String(boundPort)}`
 
   const close = async () => {
-    await new Promise((resolve) => server.close(() => resolve()))
+    eventPool.close()
+    const closing = new Promise((resolve) => server.close(() => resolve()))
+    server.closeIdleConnections?.()
+    await closing
     try {
       if (readFileSync(options.tokenFile, 'utf8').trim() === bearer) rmSync(options.tokenFile, { force: true })
     } catch { /* already gone */ }
