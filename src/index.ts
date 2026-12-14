@@ -4427,6 +4427,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       pairedPeersPath,
       fetchCard: async url => { const out = await client.fetchCardDetail(url); return out.ok ? out.card : undefined },
       peerFetch,
+      linkCheck: linkCheckPeer,
       autoAdmitEnabled: () => config.pairReceiverAutoAdmit === true,
       canvasAdmit: {
         hasCanvas: name => canvasStore.hasTeam(name),

@@ -600,4 +600,77 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       await c.dispose()
     }
   }, 30_000)
+
+  it('#838 S2d: opt-in verifyLink on accept + bidirectional action: "link-check" pass live between two hosts without restart, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
+    const portA = await reservePort()
+    const portB = await reservePort()
+    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', port: portA, sessionNodes: false, peers: ['https://preexisting-peer.example'] })
+    const b = await bootNode({ name: 'HostB8', session: 'pair-b8', team: 'beta', agentId: 'session-b8', port: portB, sessionNodes: false, peers: [] })
+    a.ctx.plugin(MockGuiConnection)
+    b.ctx.plugin(MockGuiConnection)
+    try {
+      expect((await getPair(a.baseUrl)).body.canLinkCheck).toBe(true)
+      expect((await getPair(b.baseUrl)).body.canLinkCheck).toBe(true)
+
+      // 1. Unilateral rejection + one-click rollbackNetwork restores Host A's live peers while keeping preexisting peer.
+      const invReject = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propReject = await postPair(a.baseUrl, { action: 'propose', invite: invReject, targetUrl: b.baseUrl })
+      expect(propReject.status).toBe(200)
+      const rejectedPairId = propReject.body.pairId as string
+
+      const docBeforeRollback = await (await fetch(`${a.baseUrl}/__dsh_a2a/net-doctor`)).json() as { rows: Array<{ key: string; running: unknown }> }
+      expect(docBeforeRollback.rows.find(r => r.key === 'peers')?.running).toEqual(['https://preexisting-peer.example', b.baseUrl])
+
+      expect((await postPair(b.baseUrl, { action: 'reject', pairId: rejectedPairId })).status).toBe(200)
+
+      const unpairRolled = await postPair(a.baseUrl, { action: 'unpair', id: rejectedPairId, rollbackNetwork: true })
+      expect(unpairRolled).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          takesEffect: 'at once',
+          networkRolledBack: {
+            removedPeers: [b.baseUrl],
+            removedAudiences: [],
+            restoredClaimByPeer: [],
+            skipped: [],
+          },
+        },
+      })
+      const docAfterRollback = await (await fetch(`${a.baseUrl}/__dsh_a2a/net-doctor`)).json() as { rows: Array<{ key: string; running: unknown }> }
+      expect(docAfterRollback.rows.find(r => r.key === 'peers')?.running).toEqual(['https://preexisting-peer.example'])
+
+      // 2. Fresh pair with opt-in verifyLink: true on accept -> live signed POST /a2a/link-check succeeds B -> A,
+      //    then action: "link-check" on Host A succeeds A -> B (bidirectional, zero restart).
+      const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop2 = await postPair(a.baseUrl, { action: 'propose', invite: inv2, targetUrl: b.baseUrl })
+      expect(prop2.status).toBe(200)
+      const pairId2 = prop2.body.pairId as string
+
+      const acc2 = await postPair(b.baseUrl, { action: 'accept', pairId: pairId2, verifyLink: true })
+      expect(acc2).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          pairId: pairId2,
+          state: 'accepted',
+          linkCheck: { status: 'ok', peer: a.baseUrl },
+        },
+      })
+
+      const checkAtoB = await postPair(a.baseUrl, { action: 'link-check', id: pairId2 })
+      expect(checkAtoB).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          id: pairId2,
+          peer: b.baseUrl,
+          linkCheck: { status: 'ok', peer: b.baseUrl },
+        },
+      })
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 30_000)
 })

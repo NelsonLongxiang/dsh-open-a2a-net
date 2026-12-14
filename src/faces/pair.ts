@@ -42,8 +42,8 @@ import {
   PairInviteBook, PairRateLimit, PendingPairs, type PairInvite,
 } from '../pair-intake.ts'
 import {
-  PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_TEXT_MAX, PairedPeers,
-  type PairedInput, type PairedPeer, type PairedRefusal,
+  computePairedNetworkDelta, PAIRED_AUDIENCES_MAX, PAIRED_PEERS_MAX, PAIRED_TEXT_MAX, PairedPeers,
+  planPairedNetworkRollback, type PairedInput, type PairedNetworkRollbackPlan, type PairedPeer, type PairedRefusal,
 } from '../paired-peers.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
@@ -83,6 +83,8 @@ export interface PairFaceDeps {
   readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
   /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
   readonly peerFetch: typeof globalThis.fetch
+  /** #838 S2d: optional read-only double-sided link-check client (`linkCheckPeer` in src/index.ts), invoked only when opted in (`verifyLink: true` or `action: "link-check"`). */
+  readonly linkCheck?: (peerUrl: string) => Promise<Record<string, unknown>>
   /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
   readonly autoAdmitEnabled?: () => boolean
   /** #838 S2b / S2c: receiver-side canvas member & superagent requester admission and pair-grant revocation. */
@@ -111,7 +113,7 @@ export interface PairFaceDeps {
 export function pairRefusalNext(code: string): string {
   switch (code) {
     case 'method':
-      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|revoke|unpair'
+      return 'use GET /__dsh_a2a/pair to read state, or POST with action invite|propose|accept|reject|revoke|unpair|link-check'
     case 'owner-auth-unavailable':
       return 'restore or upgrade the host DSH browser owner auth service, then retry'
     case 'owner-delegate':
@@ -122,7 +124,7 @@ export function pairRefusalNext(code: string): string {
     case 'too-large':
       return 'send a JSON object within 32 KiB with a valid action and parameters'
     case 'action':
-      return 'pass action: "invite", "propose", "accept", "reject", "revoke", or "unpair"'
+      return 'pass action: "invite", "propose", "accept", "reject", "revoke", "unpair", or "link-check"'
     case 'address':
       return 'pass valid plain http(s) host URLs without credentials; for propose, ownAddress must match one of this host\'s confirmed pairing addresses'
     case 'invite':
@@ -174,6 +176,8 @@ export function pairRefusalNext(code: string): string {
       return 'admit.requester targets only an existing superagent team canvas on this host'
     case 'admit-failed':
       return 'check the target canvas capacity, existing member key bindings, or conflicting CLI home pin on this host, then retry'
+    case 'link-check-unavailable':
+      return 'link-check is not wired on this host; run GET /__dsh_a2a/net-doctor instead'
     default:
       return 'inspect the error in this reply, correct the request, and retry'
   }
@@ -411,9 +415,11 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     const wrote = Object.keys(patch).length > 0 ? d.writeNetwork(patch) : { ok: true as const }
     if (!wrote.ok) return { ok: false, status: 500, code: 'write-failed', error: wrote.error }
 
+    const appliedNetwork = computePairedNetworkDelta(before, simulated.next)
+    const enrichedInput: PairedInput = appliedNetwork !== undefined ? { ...input, appliedNetwork } : input
     let added: ReturnType<PairedPeers['add']>
     try {
-      added = pairedPeers.add(input, { replaceRevoked })
+      added = pairedPeers.add(enrichedInput, { replaceRevoked })
     } catch (error) {
       if (Object.keys(rollback).length > 0) d.writeNetwork(rollback)
       return { ok: false, status: 500, code: 'write-failed', error: error instanceof Error ? error.message : String(error) }
@@ -462,6 +468,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             ok: true,
             own: { hostId, team: d.ownTeam(), fp8: ownFp8, fingerprint: ownFingerprint, addresses: confirmedOwnAddresses() },
             autoAdmit: d.autoAdmitEnabled?.() === true,
+            canLinkCheck: d.linkCheck !== undefined,
             pending,
             paired: rows === undefined ? { ok: false, code: 'unreadable' } : { ok: true, peers: rows },
           })
@@ -640,6 +647,11 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         if (action === 'accept') {
           const pairId = typeof body.pairId === 'string' ? body.pairId : ''
           if (!PAIR_ID_RE.test(pairId)) { refuseControl(res, 400, 'id', 'pairId must be pair_<16 hex>'); return }
+          if (body.verifyLink !== undefined && typeof body.verifyLink !== 'boolean') {
+            refuseControl(res, 400, 'body', 'verifyLink must be a boolean')
+            return
+          }
+          const verifyLink = body.verifyLink === true
           const waiting = pendingPairs.list().find(entry => entry.pairId === pairId)
           if (waiting === undefined) { refuseControl(res, 404, 'unknown', `no pending pairing proposal ${pairId}`); return }
 
@@ -801,6 +813,18 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
           pendingPairs.take(pairId)
           if (validatedAdmission !== undefined) d.canvasAdmit?.onPairChanged?.()
+          let linkCheck: Record<string, unknown> | undefined
+          if (verifyLink) {
+            if (d.linkCheck === undefined) {
+              linkCheck = { status: 'unavailable', peer: waiting.proposal.fromUrl }
+            } else {
+              try {
+                linkCheck = await d.linkCheck(waiting.proposal.fromUrl)
+              } catch (error) {
+                linkCheck = { status: 'error', peer: waiting.proposal.fromUrl, error: error instanceof Error ? error.message : String(error) }
+              }
+            }
+          }
           const admittedTarget = validatedAdmission === undefined
             ? ''
             : validatedAdmission.kind === 'member'
@@ -830,6 +854,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
                   grantedByPair,
                 },
             } : {}),
+            ...(linkCheck !== undefined ? { linkCheck } : {}),
             takesEffect: 'at once',
           })
           return
@@ -848,8 +873,56 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
         if (action === 'revoke' || action === 'unpair') {
           const id = typeof body.id === 'string' ? body.id : ''
           if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
-          const result = action === 'revoke' ? pairedPeers.revoke(id) : pairedPeers.unpair(id)
+          if (body.rollbackNetwork !== undefined && typeof body.rollbackNetwork !== 'boolean') {
+            refuseControl(res, 400, 'body', 'rollbackNetwork must be a boolean')
+            return
+          }
+          const rollbackNetwork = body.rollbackNetwork === true
+          let rollbackPlan: PairedNetworkRollbackPlan | undefined
+          if (rollbackNetwork) {
+            const rows = pairedPeers.list()
+            if (rows === undefined) {
+              refuseControl(res, 503, 'unreadable', `${action} refused: unreadable`)
+              return
+            }
+            const target = rows.find(row => row.id === id)
+            if (target === undefined) {
+              refuseControl(res, 404, 'unknown', `${action} refused: unknown`)
+              return
+            }
+            if (action === 'unpair' && target.revokedAt !== null) {
+              refuseControl(res, 409, 'revoked', `${action} refused: revoked`)
+              return
+            }
+            rollbackPlan = planPairedNetworkRollback(
+              target.appliedNetwork,
+              d.currentNetwork(),
+              rows.filter(row => row.id !== id && row.revokedAt === null),
+            )
+            if (Object.keys(rollbackPlan.patch).length > 0) {
+              const wrote = d.writeNetwork(rollbackPlan.patch)
+              if (!wrote.ok) {
+                refuseControl(res, 500, 'write-failed', wrote.error)
+                return
+              }
+            }
+          }
+          let result: ReturnType<PairedPeers['revoke']>
+          try {
+            result = action === 'revoke'
+              ? pairedPeers.revoke(id, { clearAppliedNetwork: rollbackNetwork })
+              : pairedPeers.unpair(id)
+          } catch (error) {
+            if (rollbackPlan !== undefined && Object.keys(rollbackPlan.restorePatch).length > 0) {
+              d.writeNetwork(rollbackPlan.restorePatch)
+            }
+            refuseControl(res, 500, 'write-failed', error instanceof Error ? error.message : String(error))
+            return
+          }
           if (!result.ok) {
+            if (rollbackPlan !== undefined && Object.keys(rollbackPlan.restorePatch).length > 0) {
+              d.writeNetwork(rollbackPlan.restorePatch)
+            }
             refuseControl(res, statusForPairedRefusal(result.reason), result.reason, `${action} refused: ${result.reason}`)
             return
           }
@@ -862,12 +935,56 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             }
             d.canvasAdmit.onPairChanged?.()
           }
-          d.logger?.info(`a2a pair: ${action} ${id}${revokedAdmissions.length > 0 ? ` (revoked ${String(revokedAdmissions.length)} pair-granted canvas admission(s))` : ''}`)
-          sendJson(res, 200, { ok: true, peer: result.peer, ...(revokedAdmissions.length > 0 ? { revokedAdmissions } : {}) })
+          d.logger?.info(`a2a pair: ${action} ${id}${revokedAdmissions.length > 0 ? ` (revoked ${String(revokedAdmissions.length)} pair-granted canvas admission(s))` : ''}${rollbackPlan !== undefined ? ` (rolled back network: ${String(rollbackPlan.removedPeers.length)} peer(s), ${String(rollbackPlan.removedAudiences.length)} audience(s), ${String(rollbackPlan.restoredClaimByPeer.length)} claim-map entry/entries)` : ''}`)
+          sendJson(res, 200, {
+            ok: true,
+            peer: result.peer,
+            ...(revokedAdmissions.length > 0 ? { revokedAdmissions } : {}),
+            ...(rollbackPlan !== undefined ? {
+              networkRolledBack: {
+                removedPeers: rollbackPlan.removedPeers,
+                removedAudiences: rollbackPlan.removedAudiences,
+                restoredClaimByPeer: rollbackPlan.restoredClaimByPeer,
+                skipped: rollbackPlan.skipped,
+              },
+              takesEffect: 'at once',
+            } : {}),
+          })
           return
         }
 
-        refuseControl(res, 400, 'action', 'action must be invite, propose, accept, reject, revoke, or unpair')
+        if (action === 'link-check') {
+          const id = typeof body.id === 'string' ? body.id : ''
+          if (!PAIR_ID_RE.test(id)) { refuseControl(res, 400, 'id', 'id must be pair_<16 hex>'); return }
+          if (d.linkCheck === undefined) {
+            refuseControl(res, 501, 'link-check-unavailable', 'link-check is not wired on this host')
+            return
+          }
+          const rows = pairedPeers.list()
+          if (rows === undefined) {
+            refuseControl(res, 503, 'unreadable', 'link-check refused: unreadable')
+            return
+          }
+          const found = rows.find(row => row.id === id)
+          if (found === undefined) {
+            refuseControl(res, 404, 'unknown', `no paired peer ${id}`)
+            return
+          }
+          if (found.revokedAt !== null) {
+            refuseControl(res, 409, 'revoked', `paired peer ${id} is revoked`)
+            return
+          }
+          let linkCheck: Record<string, unknown>
+          try {
+            linkCheck = await d.linkCheck(found.baseUrl)
+          } catch (error) {
+            linkCheck = { status: 'error', peer: found.baseUrl, error: error instanceof Error ? error.message : String(error) }
+          }
+          sendJson(res, 200, { ok: true, id, peer: found.baseUrl, linkCheck })
+          return
+        }
+
+        refuseControl(res, 400, 'action', 'action must be invite, propose, accept, reject, revoke, unpair, or link-check')
       })()
     }),
   }), 'a2a: host pairing control face')
