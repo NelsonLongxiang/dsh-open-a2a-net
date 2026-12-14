@@ -411,6 +411,7 @@ export async function startUserServe(options) {
     ...(typeof options.eventsMinIntervalMs === 'number' ? { minIntervalMs: options.eventsMinIntervalMs } : {}),
     ...(typeof options.eventsMinHeartbeatMs === 'number' ? { minHeartbeatMs: options.eventsMinHeartbeatMs } : {}),
     ...(typeof options.eventsHubIdleTtlMs === 'number' ? { hubIdleTtlMs: options.eventsHubIdleTtlMs } : {}),
+    ...(typeof options.eventsMaxSubscribers === 'number' ? { maxSubscribers: options.eventsMaxSubscribers } : {}),
   })
 
   writeTokenFileAtomic(options.tokenFile, bearer)

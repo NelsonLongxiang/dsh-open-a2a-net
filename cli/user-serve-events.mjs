@@ -16,6 +16,8 @@
  * - Reads only session status/queue metadata (never transcript text or prompt bodies).
  */
 
+import { createHash } from 'node:crypto'
+
 export const DEFAULT_EVENTS_INTERVAL_MS = 5_000
 export const MIN_EVENTS_INTERVAL_MS = 200
 export const MAX_EVENTS_INTERVAL_MS = 60_000
@@ -37,6 +39,55 @@ export const UPSTREAM_CONCURRENCY = 8
 const OWNER_DELEGATE_HEADER = 'X-DSH-Owner-Delegate'
 const OWNER_DELEGATE_CALLER_HEADER = 'X-DSH-Owner-Caller'
 const ON_BEHALF_OF_HEADER = 'x-dsh-on-behalf-of'
+
+function nodeAuthFingerprint(node) {
+  return createHash('sha256')
+    .update(JSON.stringify([node.name, node.baseUrl, node.token, node.key ?? '', node.expiresAt ?? null]), 'utf8')
+    .digest('hex')
+}
+
+function isNodeExpired(node, nowMs) {
+  if (typeof node.expiresAt !== 'string' || node.expiresAt.trim() === '') return false
+  const parsed = Date.parse(node.expiresAt)
+  return Number.isFinite(parsed) && parsed <= nowMs
+}
+
+/**
+ * Fixed local error descriptions for `node.error`, snapshots, and logs (#1367 review #2).
+ * Never forwards upstream HTTP response bodies, non-JSON snippets, upstream `error` strings,
+ * or raw transport exception text.
+ */
+function formatLocalNodeError(nodeName, code, status) {
+  switch (code) {
+    case 'upstream-timeout':
+      return `upstream node "${nodeName}" request timed out`
+    case 'upstream-unreachable':
+      return `upstream node "${nodeName}" is unreachable`
+    case 'upstream-redirect':
+      return `upstream node "${nodeName}" returned a redirect; redirects are refused`
+    case 'upstream-read-failed':
+      return `failed to read response from upstream node "${nodeName}"`
+    case 'upstream-bad-reply':
+      return `upstream node "${nodeName}" returned a malformed response (HTTP ${String(status ?? 0)})`
+    case 'upstream-unauthorized':
+      return `upstream node "${nodeName}" refused authentication (HTTP 401)`
+    case 'upstream-forbidden':
+      return `upstream node "${nodeName}" refused authorization (HTTP 403)`
+    case 'upstream-bad-shape':
+      return `upstream node "${nodeName}" returned an unexpected sessions payload`
+    case 'unknown-node':
+      return `node "${nodeName}" is not registered in user nodes`
+    case 'ambiguous-node':
+      return `multiple saved nodes share the name "${nodeName}"`
+    case 'node-expired':
+      return `delegate registration for node "${nodeName}" has expired`
+    default:
+      if (typeof status === 'number' && Number.isFinite(status)) {
+        return `upstream node "${nodeName}" returned HTTP ${String(status)}`
+      }
+      return `upstream node "${nodeName}" poll failed`
+  }
+}
 
 function parseBoundedInt(raw, name, min, max, fallback) {
   if (raw === null || raw === undefined || raw === '') return { ok: true, value: fallback }
@@ -508,20 +559,22 @@ export function createUserServeEventPool(options) {
     minIntervalMs = MIN_EVENTS_INTERVAL_MS,
     minHeartbeatMs = MIN_HEARTBEAT_MS,
     hubIdleTtlMs = HUB_IDLE_TTL_MS,
+    maxSubscribers = HUB_SUBSCRIBERS_MAX,
   } = options
 
+  const subscriberCap = Math.max(1, Math.floor(maxSubscribers))
   const hubs = new Map()
   let closed = false
 
   function totalSubscribers() {
     let count = 0
-    for (const hub of hubs.values()) count += hub.subscribers.size + hub.waiters.size
+    for (const hub of hubs.values()) count += hub.pending.size + hub.subscribers.size + hub.waiters.size
     return count
   }
 
   function evictOneIdleHub() {
     for (const [key, hub] of hubs) {
-      if (hub.subscribers.size === 0 && hub.waiters.size === 0) {
+      if (!hub.isBusy()) {
         hub.dispose()
         hubs.delete(key)
         return true
@@ -543,8 +596,13 @@ export function createUserServeEventPool(options) {
       onBehalfOf,
       abort,
       seq: 0,
+      purgedSeq: 0,
       ring: [],
       nodes: new Map(),
+      nodeFingerprints: new Map(),
+      lastEmittedError: new Map(),
+      inFlightFingerprints: null,
+      pending: new Set(),
       subscribers: new Set(),
       waiters: new Set(),
       hasPolled: false,
@@ -553,8 +611,140 @@ export function createUserServeEventPool(options) {
       idleTimer: null,
       disposed: false,
 
+      isBusy() {
+        return this.pending.size > 0 || this.subscribers.size > 0 || this.waiters.size > 0
+      },
+
       oldestSeq() {
         return this.ring.length === 0 ? this.seq + 1 : this.ring[0].seq
+      },
+
+      purgeNodeRing(nodeName, forceReset = false) {
+        let removed = false
+        if (this.ring.length > 0) {
+          const kept = this.ring.filter(ev => ev.node !== nodeName)
+          if (kept.length !== this.ring.length) {
+            this.ring = kept
+            removed = true
+          }
+        }
+        if (removed || forceReset) {
+          this.purgedSeq = Math.max(this.purgedSeq, this.seq)
+        }
+        return removed
+      },
+
+      clearNodeTracker(nodeName, { remove = false, status = 'error', error = null, updatedAt = null } = {}) {
+        if (remove) {
+          this.nodes.delete(nodeName)
+          this.nodeFingerprints.delete(nodeName)
+          this.lastEmittedError.delete(nodeName)
+          return
+        }
+        this.nodes.set(nodeName, {
+          initialized: false,
+          status,
+          error,
+          updatedAt,
+          seats: new Map(),
+          teams: new Map(),
+        })
+      },
+
+      resolveBookTargets(book, nowMs) {
+        const active = new Map()
+        const missing = new Map()
+        if (this.query.requestedNodes === null) {
+          for (const item of listRegisteredNodes(book)) {
+            const resolved = resolveRegisteredNode(book, item.name)
+            if (!resolved.ok) continue
+            if (isNodeExpired(resolved.node, nowMs)) continue
+            active.set(resolved.node.name, {
+              node: resolved.node,
+              fingerprint: nodeAuthFingerprint(resolved.node),
+            })
+          }
+        } else {
+          for (const name of this.query.requestedNodes) {
+            const resolved = resolveRegisteredNode(book, name)
+            if (!resolved.ok) {
+              missing.set(name, {
+                code: resolved.code,
+                status: resolved.status,
+                error: formatLocalNodeError(name, resolved.code),
+              })
+            } else if (isNodeExpired(resolved.node, nowMs)) {
+              missing.set(name, {
+                code: 'node-expired',
+                status: 403,
+                error: formatLocalNodeError(name, 'node-expired'),
+              })
+            } else {
+              active.set(resolved.node.name, {
+                node: resolved.node,
+                fingerprint: nodeAuthFingerprint(resolved.node),
+              })
+            }
+          }
+        }
+        return { active, missing }
+      },
+
+      /**
+       * Reconcile cached trackers and replay ring against the current `owner-delegates.json` registration
+       * and credentials (#1367 review #1). Any removed, expired, or re-registered node has its cached
+       * seats/teams and buffered replay events purged immediately.
+       */
+      reconcileBook(book, nowMs) {
+        const { active, missing } = this.resolveBookTargets(book, nowMs)
+        let invalidated = false
+        let needsFreshPoll = false
+        let credentialsChanged = false
+        const knownNames = new Set([...this.nodeFingerprints.keys(), ...this.nodes.keys()])
+        for (const name of knownNames) {
+          const entry = active.get(name)
+          if (entry === undefined) {
+            const hadState = this.nodes.has(name) || this.nodeFingerprints.has(name)
+            this.purgeNodeRing(name, hadState)
+            if (this.query.requestedNodes === null) {
+              this.clearNodeTracker(name, { remove: true })
+            } else {
+              const miss = missing.get(name)
+              this.nodeFingerprints.delete(name)
+              const prev = this.nodes.get(name)
+              if (prev === undefined || prev.seats.size > 0 || prev.teams.size > 0 || prev.status !== 'error' || (miss !== undefined && prev.error !== miss.error)) {
+                this.clearNodeTracker(name, {
+                  remove: false,
+                  status: 'error',
+                  error: miss?.error ?? formatLocalNodeError(name, 'unknown-node'),
+                  updatedAt: new Date(nowMs).toISOString(),
+                })
+              }
+            }
+            if (hadState) invalidated = true
+            continue
+          }
+          const prevFp = this.nodeFingerprints.get(name)
+          if (prevFp !== undefined && prevFp !== entry.fingerprint) {
+            this.purgeNodeRing(name, true)
+            this.nodes.set(name, createNodeTracker())
+            this.nodeFingerprints.set(name, entry.fingerprint)
+            this.lastEmittedError.delete(name)
+            invalidated = true
+            needsFreshPoll = true
+            credentialsChanged = true
+          }
+        }
+        for (const [name, entry] of active.entries()) {
+          if (!this.nodeFingerprints.has(name)) {
+            const inFlightFp = this.inFlightFingerprints?.get(name)
+            if (inFlightFp !== entry.fingerprint) {
+              needsFreshPoll = true
+              if (this.inFlight !== null) credentialsChanged = true
+            }
+          }
+        }
+        return { active, missing, invalidated, needsFreshPoll, credentialsChanged }
       },
 
       pushEvent(rawEvent, secrets) {
@@ -604,11 +794,11 @@ export function createUserServeEventPool(options) {
       },
 
       scheduleIdleIfEmpty() {
-        if (this.disposed || this.subscribers.size > 0 || this.waiters.size > 0) return
+        if (this.disposed || this.isBusy()) return
         this.cancelIdleTimer()
         this.idleTimer = setTimeout(() => {
           this.idleTimer = null
-          if (this.subscribers.size === 0 && this.waiters.size === 0) {
+          if (!this.isBusy()) {
             this.dispose()
             hubs.delete(this.key)
           }
@@ -626,7 +816,7 @@ export function createUserServeEventPool(options) {
         }, this.query.intervalMs)
       },
 
-      async pollNode(node, secrets) {
+      async pollNode(node) {
         const teamQuery = this.query.team !== null ? `?team=${encodeURIComponent(this.query.team)}` : ''
         const url = `${node.baseUrl}/__dsh_a2a/user/sessions${teamQuery}`
         const headers = {
@@ -645,96 +835,111 @@ export function createUserServeEventPool(options) {
           })
         } catch (error) {
           if (this.abort.signal.aborted) return { aborted: true }
-          const msg = redactSecrets(error instanceof Error ? error.message : String(error), secrets)
-          return { ok: false, code: 'upstream-unreachable', error: `upstream node "${node.name}" unreachable: ${msg}` }
+          const code = error?.name === 'TimeoutError' ? 'upstream-timeout' : 'upstream-unreachable'
+          return { ok: false, authDenied: false, code, error: formatLocalNodeError(node.name, code) }
         }
         if (res.status >= 300 && res.status < 400) {
           void res.body?.cancel?.().catch(() => {})
-          return { ok: false, code: 'upstream-redirect', error: `upstream node "${node.name}" returned a redirect; redirects are refused` }
+          return { ok: false, authDenied: false, code: 'upstream-redirect', error: formatLocalNodeError(node.name, 'upstream-redirect') }
+        }
+        if (res.status < 200 || res.status >= 300) {
+          void res.body?.cancel?.().catch(() => {})
+          if (res.status === 401) {
+            return { ok: false, authDenied: true, code: 'upstream-unauthorized', status: 401, error: formatLocalNodeError(node.name, 'upstream-unauthorized', 401) }
+          }
+          if (res.status === 403) {
+            return { ok: false, authDenied: true, code: 'upstream-forbidden', status: 403, error: formatLocalNodeError(node.name, 'upstream-forbidden', 403) }
+          }
+          const code = `upstream-http-${String(res.status)}`
+          return { ok: false, authDenied: false, code, status: res.status, error: formatLocalNodeError(node.name, code, res.status) }
         }
         let rawText
         try {
           rawText = await res.text()
         } catch {
           if (this.abort.signal.aborted) return { aborted: true }
-          return { ok: false, code: 'upstream-read-failed', error: `failed to read reply from upstream node "${node.name}"` }
+          return { ok: false, authDenied: false, code: 'upstream-read-failed', error: formatLocalNodeError(node.name, 'upstream-read-failed') }
         }
         let payload
         try {
           payload = JSON.parse(rawText)
         } catch {
-          const snippet = redactSecrets(rawText.slice(0, 120), secrets)
-          return { ok: false, code: 'upstream-bad-reply', error: `upstream node "${node.name}" returned non-JSON (${String(res.status)}): ${snippet}` }
-        }
-        if (res.status < 200 || res.status >= 300) {
-          const errText = typeof payload?.error === 'string' ? redactSecrets(payload.error, secrets) : `HTTP ${String(res.status)}`
-          return { ok: false, code: `upstream-http-${String(res.status)}`, error: errText }
+          return { ok: false, authDenied: false, code: 'upstream-bad-reply', status: res.status, error: formatLocalNodeError(node.name, 'upstream-bad-reply', res.status) }
         }
         if (!Array.isArray(payload?.sessions)) {
-          return { ok: false, code: 'upstream-bad-shape', error: `upstream node "${node.name}" answered without a sessions array` }
+          return { ok: false, authDenied: false, code: 'upstream-bad-shape', error: formatLocalNodeError(node.name, 'upstream-bad-shape') }
         }
         return { ok: true, sessions: payload.sessions }
       },
 
-      pollOnce() {
-        if (this.inFlight !== null) return this.inFlight
+      pollOnce(pollOpts = {}) {
+        if (this.inFlight !== null) {
+          if (pollOpts.forceFresh === true) {
+            return this.inFlight.then(() => (this.disposed ? undefined : this.pollOnce()))
+          }
+          return this.inFlight
+        }
         const run = (async () => {
           if (this.disposed) return
-          const book = readBook()
-          const secrets = collectBookSecrets(book, bearer)
-          const targets = []
-          const missingNames = []
+          const startNow = now()
+          const startBook = readBook()
+          const startSync = this.reconcileBook(startBook, startNow)
+          const targets = [...startSync.active.values()]
+          this.inFlightFingerprints = new Map(targets.map(t => [t.node.name, t.fingerprint]))
 
-          if (this.query.requestedNodes === null) {
-            for (const item of listRegisteredNodes(book)) {
-              const resolved = resolveRegisteredNode(book, item.name)
-              if (resolved.ok) targets.push(resolved.node)
-            }
-            const activeNames = new Set(targets.map(n => n.name))
-            for (const existing of [...this.nodes.keys()]) {
-              if (!activeNames.has(existing)) this.nodes.delete(existing)
-            }
-          } else {
-            for (const name of this.query.requestedNodes) {
-              const resolved = resolveRegisteredNode(book, name)
-              if (resolved.ok) targets.push(resolved.node)
-              else missingNames.push({ name, code: resolved.code, error: resolved.error })
-            }
-          }
-
-          const pollResults = await runWithConcurrency(targets, UPSTREAM_CONCURRENCY, async (node) => ({
+          const pollResults = await runWithConcurrency(targets, UPSTREAM_CONCURRENCY, async ({ node, fingerprint }) => ({
             node,
-            result: await this.pollNode(node, secrets),
+            fingerprint,
+            result: await this.pollNode(node),
           }))
           if (this.disposed) return
 
+          // Post-await authorization & registration check (#1367 review #1): discard results whose
+          // registration was removed, expired, or rotated while the upstream request was in flight.
           const pollAt = now()
           const isoAt = new Date(pollAt).toISOString()
+          const latestBook = readBook()
+          const secrets = collectBookSecrets(latestBook, bearer)
+          const latestSync = this.reconcileBook(latestBook, pollAt)
           const emitted = []
 
-          for (const missing of missingNames) {
-            const prev = this.nodes.get(missing.name) ?? createNodeTracker()
-            const safeErr = redactSecrets(missing.error, secrets)
-            const changed = prev.status !== 'error' || prev.error !== safeErr
-            this.nodes.set(missing.name, { ...prev, status: 'error', error: safeErr, updatedAt: isoAt })
+          for (const [missingName, info] of latestSync.missing.entries()) {
+            const errKey = `${info.code}:${info.error}`
+            const changed = this.lastEmittedError.get(missingName) !== errKey
+            this.purgeNodeRing(missingName, true)
+            this.nodeFingerprints.delete(missingName)
+            this.clearNodeTracker(missingName, { remove: false, status: 'error', error: info.error, updatedAt: isoAt })
             if (changed) {
-              emitted.push(this.pushEvent({ type: 'node.error', node: missing.name, code: missing.code, error: safeErr, at: isoAt }, secrets))
+              this.lastEmittedError.set(missingName, errKey)
+              emitted.push(this.pushEvent({ type: 'node.error', node: missingName, code: info.code, error: info.error, at: isoAt }, secrets))
             }
           }
 
-          for (const { node, result } of pollResults) {
+          for (const { node, fingerprint, result } of pollResults) {
             if (result.aborted) continue
+            const currentEntry = latestSync.active.get(node.name)
+            if (currentEntry === undefined || currentEntry.fingerprint !== fingerprint) {
+              // Registration vanished or credentials changed mid-flight; never publish stale data.
+              continue
+            }
             const prev = this.nodes.get(node.name) ?? createNodeTracker()
             if (!result.ok) {
-              const safeErr = redactSecrets(result.error, secrets)
-              const changed = prev.status !== 'error' || prev.error !== safeErr
-              this.nodes.set(node.name, { ...prev, status: 'error', error: safeErr, updatedAt: isoAt })
+              const safeErr = formatLocalNodeError(node.name, result.code, result.status)
+              const errKey = `${result.code}:${safeErr}`
+              const changed = this.lastEmittedError.get(node.name) !== errKey
+              if (result.authDenied === true) {
+                this.purgeNodeRing(node.name, true)
+              }
+              this.clearNodeTracker(node.name, { remove: false, status: 'error', error: safeErr, updatedAt: isoAt })
+              this.nodeFingerprints.set(node.name, fingerprint)
               if (changed) {
-                log(`[user-serve:${instance}] events node.error ${node.name}: ${safeErr}`)
+                this.lastEmittedError.set(node.name, errKey)
+                log(`[user-serve:${instance}] events node.error ${node.name} (${result.code})`)
                 emitted.push(this.pushEvent({ type: 'node.error', node: node.name, code: result.code, error: safeErr, at: isoAt }, secrets))
               }
               continue
             }
+            this.lastEmittedError.delete(node.name)
             const diffed = diffNodeSessions(prev, result.sessions, {
               node: node.name,
               now: pollAt,
@@ -742,6 +947,7 @@ export function createUserServeEventPool(options) {
               stallMs: this.query.stallMs,
             })
             this.nodes.set(node.name, diffed.tracker)
+            this.nodeFingerprints.set(node.name, fingerprint)
             for (const rawEv of diffed.events) {
               emitted.push(this.pushEvent(rawEv, secrets))
             }
@@ -749,9 +955,11 @@ export function createUserServeEventPool(options) {
 
           this.hasPolled = true
 
-          if (emitted.length > 0) {
-            for (const sub of [...this.subscribers]) {
-              sub.push(emitted)
+          if (emitted.length > 0 || latestSync.invalidated) {
+            if (emitted.length > 0) {
+              for (const sub of [...this.subscribers]) {
+                sub.push(emitted)
+              }
             }
             for (const waiter of [...this.waiters]) {
               waiter.notify()
@@ -759,6 +967,7 @@ export function createUserServeEventPool(options) {
           }
         })().finally(() => {
           this.inFlight = null
+          this.inFlightFingerprints = null
         })
         this.inFlight = run
         return run
@@ -770,6 +979,8 @@ export function createUserServeEventPool(options) {
         this.abort.abort()
         if (this.pollTimer !== null) { clearTimeout(this.pollTimer); this.pollTimer = null }
         this.cancelIdleTimer()
+        for (const p of [...this.pending]) p.abort()
+        this.pending.clear()
         for (const sub of [...this.subscribers]) sub.close()
         this.subscribers.clear()
         for (const waiter of [...this.waiters]) waiter.close()
@@ -777,6 +988,20 @@ export function createUserServeEventPool(options) {
       },
     }
     return hub
+  }
+
+  function validateRequestedNodes(book, requestedNodes, nowMs) {
+    if (requestedNodes === null) return { ok: true }
+    for (const name of requestedNodes) {
+      const resolved = resolveRegisteredNode(book, name)
+      if (!resolved.ok) {
+        return { ok: false, status: resolved.status, code: resolved.code, error: formatLocalNodeError(name, resolved.code) }
+      }
+      if (isNodeExpired(resolved.node, nowMs)) {
+        return { ok: false, status: 403, code: 'node-expired', error: formatLocalNodeError(name, 'node-expired') }
+      }
+    }
+    return { ok: true }
   }
 
   async function handle(req, res, mapped) {
@@ -795,19 +1020,18 @@ export function createUserServeEventPool(options) {
       return
     }
     const { query } = parsed
-    const book = readBook()
-    if (query.requestedNodes !== null) {
-      for (const name of query.requestedNodes) {
-        const resolved = resolveRegisteredNode(book, name)
-        if (!resolved.ok) {
-          log(`[user-serve:${instance}] ${String(resolved.status)} GET ${mapped.pathname} (${resolved.code})`)
-          writeJson(res, resolved.status, { ok: false, code: resolved.code, error: resolved.error })
-          return
-        }
-      }
+    const initialBook = readBook()
+    const initialCheck = validateRequestedNodes(initialBook, query.requestedNodes, now())
+    if (!initialCheck.ok) {
+      log(`[user-serve:${instance}] ${String(initialCheck.status)} GET ${mapped.pathname} (${initialCheck.code})`)
+      writeJson(res, initialCheck.status, { ok: false, code: initialCheck.code, error: initialCheck.error })
+      return
     }
 
-    if (totalSubscribers() >= HUB_SUBSCRIBERS_MAX) {
+    // Reserve subscriber slot synchronously BEFORE any `await` (#1367 review #3) so concurrent
+    // connections during initial upstream polling cannot bypass `subscriberCap` and disconnects
+    // release the slot immediately.
+    if (totalSubscribers() >= subscriberCap) {
       writeJson(res, 429, { ok: false, code: 'too-many-streams', error: 'maximum concurrent event subscribers reached' })
       return
     }
@@ -825,129 +1049,258 @@ export function createUserServeEventPool(options) {
     }
     hub.cancelIdleTimer()
 
-    if (!hub.hasPolled) {
-      await hub.pollOnce()
-      if (closed || hub.disposed || res.writableEnded) return
+    let pendingReleased = false
+    let resolveAborted
+    const abortedPromise = new Promise((r) => { resolveAborted = r })
+    const pendingSlot = {
+      aborted: false,
+      abort: () => {
+        if (pendingSlot.aborted) return
+        pendingSlot.aborted = true
+        releasePending()
+        resolveAborted('aborted')
+      },
     }
-    hub.scheduleNextPoll()
+    const onPendingResClose = () => {
+      if (!res.writableFinished) pendingSlot.abort()
+    }
+    const onPendingError = () => pendingSlot.abort()
+    const detachPendingListeners = () => {
+      req.off('aborted', onPendingError)
+      req.off('error', onPendingError)
+      res.off('close', onPendingResClose)
+      res.off('error', onPendingError)
+    }
+    const releasePending = () => {
+      if (pendingReleased) return
+      pendingReleased = true
+      detachPendingListeners()
+      hub.pending.delete(pendingSlot)
+      hub.scheduleIdleIfEmpty()
+    }
 
-    const secrets = collectBookSecrets(readBook(), bearer)
+    hub.pending.add(pendingSlot)
+    req.on('aborted', onPendingError)
+    req.on('error', onPendingError)
+    res.on('close', onPendingResClose)
+    res.on('error', onPendingError)
 
-    if (query.mode === 'poll') {
+    try {
+      const preSync = hub.reconcileBook(initialBook, now())
+      if (!hub.hasPolled || preSync.needsFreshPoll) {
+        const pollPromise = hub.pollOnce({ forceFresh: preSync.credentialsChanged })
+          .then(() => ({ kind: 'polled' }), () => ({ kind: 'poll-failed' }))
+        let initialTimer = null
+        const races = [pollPromise, abortedPromise.then(() => ({ kind: 'aborted' }))]
+        if (query.mode === 'poll' && query.timeoutMs > 0) {
+          races.push(new Promise((r) => {
+            initialTimer = setTimeout(() => r({ kind: 'timeout' }), query.timeoutMs)
+          }))
+        }
+        let outcome
+        try {
+          outcome = await Promise.race(races)
+        } finally {
+          if (initialTimer !== null) { clearTimeout(initialTimer); initialTimer = null }
+        }
+        if (pendingSlot.aborted || outcome.kind === 'aborted' || closed || hub.disposed || res.destroyed || res.writableEnded) {
+          return
+        }
+        if (outcome.kind === 'timeout') {
+          writeJson(res, 504, { ok: false, code: 'poll-timeout', error: 'initial upstream poll timed out' })
+          return
+        }
+        if (outcome.kind === 'poll-failed') {
+          writeJson(res, 502, { ok: false, code: 'poll-failed', error: 'event stream poll failed' })
+          return
+        }
+      }
+
+      // Pre-publish authorization check (#1367 review #1): verify registration & credentials
+      // are still valid right before sending snapshot or replay.
+      const sendBook = readBook()
+      const sendNow = now()
+      const postCheck = validateRequestedNodes(sendBook, query.requestedNodes, sendNow)
+      if (!postCheck.ok) {
+        hub.reconcileBook(sendBook, sendNow)
+        log(`[user-serve:${instance}] ${String(postCheck.status)} GET ${mapped.pathname} (${postCheck.code})`)
+        writeJson(res, postCheck.status, { ok: false, code: postCheck.code, error: postCheck.error })
+        return
+      }
+      const postSync = hub.reconcileBook(sendBook, sendNow)
+      if (postSync.needsFreshPoll) {
+        const freshOutcome = await Promise.race([
+          hub.pollOnce({ forceFresh: true }).then(() => ({ kind: 'polled' }), () => ({ kind: 'poll-failed' })),
+          abortedPromise.then(() => ({ kind: 'aborted' })),
+        ])
+        if (pendingSlot.aborted || freshOutcome.kind === 'aborted' || closed || hub.disposed || res.destroyed || res.writableEnded) {
+          return
+        }
+        if (freshOutcome.kind === 'poll-failed') {
+          writeJson(res, 502, { ok: false, code: 'poll-failed', error: 'event stream poll failed' })
+          return
+        }
+        const recheckBook = readBook()
+        const recheck = validateRequestedNodes(recheckBook, query.requestedNodes, now())
+        if (!recheck.ok) {
+          hub.reconcileBook(recheckBook, now())
+          writeJson(res, recheck.status, { ok: false, code: recheck.code, error: recheck.error })
+          return
+        }
+        hub.reconcileBook(recheckBook, now())
+      }
+
+      hub.scheduleNextPoll()
+      const secrets = collectBookSecrets(readBook(), bearer)
+
       const oldest = hub.oldestSeq()
       const needsSnapshot = query.cursor === null
         || query.cursor > hub.seq
+        || query.cursor < hub.purgedSeq
         || (hub.ring.length > 0 && query.cursor < oldest - 1)
+
+      if (query.mode === 'poll') {
+        if (needsSnapshot) {
+          const snapshot = hub.buildSnapshot(secrets)
+          log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (poll snapshot seq=${String(hub.seq)})`)
+          writeJson(res, 200, { ok: true, mode: 'poll', cursor: hub.seq, reset: true, snapshot, events: [] })
+          return
+        }
+
+        const immediate = hub.ring.filter(ev => ev.seq > query.cursor)
+        if (immediate.length > 0 || query.timeoutMs === 0) {
+          const cursor = immediate.length > 0 ? immediate[immediate.length - 1].seq : hub.seq
+          log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (poll events=${String(immediate.length)})`)
+          writeJson(res, 200, { ok: true, mode: 'poll', cursor, reset: false, events: immediate })
+          return
+        }
+
+        await new Promise((resolveWait) => {
+          let done = false
+          let timer = null
+          const finish = (send) => {
+            if (done) return
+            done = true
+            if (timer !== null) { clearTimeout(timer); timer = null }
+            hub.waiters.delete(waiter)
+            req.off('aborted', onDisconnect)
+            req.off('error', onDisconnect)
+            res.off('close', onResClose)
+            res.off('error', onDisconnect)
+            if (send && !res.destroyed && !res.writableEnded) {
+              const latestBook = readBook()
+              const checkNow = now()
+              const stillValid = validateRequestedNodes(latestBook, query.requestedNodes, checkNow)
+              if (!stillValid.ok) {
+                hub.reconcileBook(latestBook, checkNow)
+                writeJson(res, stillValid.status, { ok: false, code: stillValid.code, error: stillValid.error })
+              } else {
+                hub.reconcileBook(latestBook, checkNow)
+                const latestSecrets = collectBookSecrets(latestBook, bearer)
+                if (query.cursor < hub.purgedSeq) {
+                  const snapshot = hub.buildSnapshot(latestSecrets)
+                  writeJson(res, 200, { ok: true, mode: 'poll', cursor: hub.seq, reset: true, snapshot, events: [] })
+                } else {
+                  const batch = hub.ring.filter(ev => ev.seq > query.cursor)
+                  const cursor = batch.length > 0 ? batch[batch.length - 1].seq : hub.seq
+                  writeJson(res, 200, { ok: true, mode: 'poll', cursor, reset: false, events: batch })
+                }
+              }
+            }
+            hub.scheduleIdleIfEmpty()
+            resolveWait()
+          }
+          const onDisconnect = () => finish(false)
+          const onResClose = () => { if (!res.writableFinished) finish(false) }
+          const waiter = {
+            notify: () => {
+              if (query.cursor < hub.purgedSeq || hub.ring.some(ev => ev.seq > query.cursor)) finish(true)
+            },
+            close: () => finish(true),
+          }
+          // Atomic handoff from `hub.pending` to `hub.waiters` inside the same synchronous turn.
+          hub.waiters.add(waiter)
+          pendingReleased = true
+          detachPendingListeners()
+          hub.pending.delete(pendingSlot)
+          req.on('aborted', onDisconnect)
+          req.on('error', onDisconnect)
+          res.on('close', onResClose)
+          res.on('error', onDisconnect)
+          timer = setTimeout(() => finish(true), query.timeoutMs)
+        })
+        return
+      }
+
+      // SSE mode: atomic handoff from `hub.pending` to `hub.subscribers` before writing headers.
+      let cleaned = false
+      let heartbeatTimer = null
+      let lastSentSeq = 0
+      const cleanup = (endResponse) => {
+        if (cleaned) return
+        cleaned = true
+        if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+        hub.subscribers.delete(subscriber)
+        req.off('aborted', onClose)
+        req.off('error', onClose)
+        res.off('close', onClose)
+        res.off('error', onClose)
+        if (endResponse && !res.destroyed && !res.writableEnded) res.end()
+        hub.scheduleIdleIfEmpty()
+      }
+      const onClose = () => cleanup(false)
+
+      const subscriber = {
+        push: (events) => {
+          if (cleaned || res.destroyed || res.writableEnded) return
+          for (const ev of events) {
+            if (ev.seq <= lastSentSeq) continue
+            res.write(formatSseEvent(ev))
+            lastSentSeq = ev.seq
+          }
+        },
+        close: () => cleanup(true),
+      }
+
+      hub.subscribers.add(subscriber)
+      pendingReleased = true
+      detachPendingListeners()
+      hub.pending.delete(pendingSlot)
+      req.on('aborted', onClose)
+      req.on('error', onClose)
+      res.on('close', onClose)
+      res.on('error', onClose)
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      })
+      res.flushHeaders?.()
+      log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (sse connected seq=${String(hub.seq)})`)
+
       if (needsSnapshot) {
         const snapshot = hub.buildSnapshot(secrets)
-        log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (poll snapshot seq=${String(hub.seq)})`)
-        writeJson(res, 200, { ok: true, mode: 'poll', cursor: hub.seq, reset: true, snapshot, events: [] })
-        hub.scheduleIdleIfEmpty()
-        return
-      }
-
-      const immediate = hub.ring.filter(ev => ev.seq > query.cursor)
-      if (immediate.length > 0 || query.timeoutMs === 0) {
-        const cursor = immediate.length > 0 ? immediate[immediate.length - 1].seq : hub.seq
-        log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (poll events=${String(immediate.length)})`)
-        writeJson(res, 200, { ok: true, mode: 'poll', cursor, reset: false, events: immediate })
-        hub.scheduleIdleIfEmpty()
-        return
-      }
-
-      await new Promise((resolveWait) => {
-        let done = false
-        let timer = null
-        const finish = (send) => {
-          if (done) return
-          done = true
-          if (timer !== null) { clearTimeout(timer); timer = null }
-          hub.waiters.delete(waiter)
-          req.off('close', onDisconnect)
-          if (send && !res.writableEnded) {
-            const batch = hub.ring.filter(ev => ev.seq > query.cursor)
-            const cursor = batch.length > 0 ? batch[batch.length - 1].seq : hub.seq
-            writeJson(res, 200, { ok: true, mode: 'poll', cursor, reset: false, events: batch })
-          }
-          hub.scheduleIdleIfEmpty()
-          resolveWait()
-        }
-        const onDisconnect = () => finish(false)
-        const waiter = {
-          notify: () => {
-            if (hub.ring.some(ev => ev.seq > query.cursor)) finish(true)
-          },
-          close: () => finish(true),
-        }
-        hub.waiters.add(waiter)
-        req.on('close', onDisconnect)
-        timer = setTimeout(() => finish(true), query.timeoutMs)
-      })
-      return
-    }
-
-    // SSE mode
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    })
-    res.flushHeaders?.()
-    log(`[user-serve:${instance}] 200 GET ${mapped.pathname} (sse connected seq=${String(hub.seq)})`)
-
-    let lastSentSeq = 0
-    const oldest = hub.oldestSeq()
-    const needsSnapshot = query.cursor === null
-      || query.cursor > hub.seq
-      || (hub.ring.length > 0 && query.cursor < oldest - 1)
-    if (needsSnapshot) {
-      const snapshot = hub.buildSnapshot(secrets)
-      if (query.cursor !== null && query.cursor < oldest - 1) snapshot.reset = true
-      res.write(formatSseEvent(snapshot))
-      lastSentSeq = hub.seq
-    } else {
-      const replay = hub.ring.filter(ev => ev.seq > query.cursor)
-      for (const ev of replay) {
-        res.write(formatSseEvent(ev))
-        lastSentSeq = ev.seq
-      }
-      if (lastSentSeq === 0) lastSentSeq = query.cursor
-    }
-
-    let cleaned = false
-    let heartbeatTimer = null
-    const cleanup = (endResponse) => {
-      if (cleaned) return
-      cleaned = true
-      if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null }
-      hub.subscribers.delete(subscriber)
-      req.off('close', onClose)
-      res.off('close', onClose)
-      if (endResponse && !res.writableEnded) res.end()
-      hub.scheduleIdleIfEmpty()
-    }
-    const onClose = () => cleanup(false)
-
-    const subscriber = {
-      push: (events) => {
-        if (cleaned || res.writableEnded) return
-        for (const ev of events) {
-          if (ev.seq <= lastSentSeq) continue
+        if (query.cursor !== null && (query.cursor < oldest - 1 || query.cursor < hub.purgedSeq)) snapshot.reset = true
+        res.write(formatSseEvent(snapshot))
+        lastSentSeq = hub.seq
+      } else {
+        const replay = hub.ring.filter(ev => ev.seq > query.cursor)
+        for (const ev of replay) {
           res.write(formatSseEvent(ev))
           lastSentSeq = ev.seq
         }
-      },
-      close: () => cleanup(true),
-    }
+        if (lastSentSeq === 0) lastSentSeq = query.cursor
+      }
 
-    hub.subscribers.add(subscriber)
-    req.on('close', onClose)
-    res.on('close', onClose)
-    heartbeatTimer = setInterval(() => {
-      if (cleaned || res.writableEnded) { cleanup(false); return }
-      res.write(': heartbeat\n\n')
-    }, query.heartbeatMs)
+      heartbeatTimer = setInterval(() => {
+        if (cleaned || res.destroyed || res.writableEnded) { cleanup(false); return }
+        res.write(': heartbeat\n\n')
+      }, query.heartbeatMs)
+    } finally {
+      releasePending()
+    }
   }
 
   function close() {

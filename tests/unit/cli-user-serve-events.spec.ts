@@ -110,6 +110,7 @@ async function collectSse(
       buffer = parsed.rest
       collected.push(...parsed.frames)
       if (until(collected)) {
+        void reader.cancel().catch(() => {})
         controller.abort()
         break
       }
@@ -461,15 +462,32 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       expect(sse.frames.some(f => f.event === 'node.error' && f.data?.code === 'unknown-node')).toBe(true)
       await new Promise(r => setTimeout(r, 70))
       expect(nodeAlpha.hits.length).toBe(hitsAtRevoke)
+
+      // #1367 review #1: after revocation, neither snapshot nor replay can read stale session metadata.
+      const postSnap = await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+      })
+      expect(postSnap.status).toBe(404)
+      const postSnapText = await postSnap.text()
+      expect(postSnapText).not.toContain('session-a1')
+      expect(postSnapText).not.toContain('team-a')
+
+      const postReplay = await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=0`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+      })
+      expect(postReplay.status).toBe(404)
+      expect(await postReplay.text()).not.toContain('session-a1')
     } finally {
       await daemon.close()
       await nodeAlpha.close()
     }
   })
 
-  it('isolates per-node redirects/errors, redacts leaked secrets, recovers, and closes cleanly with active subscribers', async () => {
+  it('isolates per-node redirects/errors with fixed local descriptions (never forwarding upstream bodies), recovers, and closes cleanly with active subscribers', async () => {
     const secretAlpha = 'dshod_super_secret_alpha_leak_test'
-    let alphaMode: 'ok' | 'redirect' | 'error' = 'ok'
+    const upstreamErrorBody = 'PRIVATE_UPSTREAM_ERROR_BODY_951S5'
+    const upstreamHtmlBody = '<html>UNREGISTERED_UPSTREAM_HTML_LEAK_951S5</html>'
+    let alphaMode: 'ok' | 'redirect' | 'error' | 'nonjson' = 'ok'
     let betaStatus = 'idle'
 
     const nodeAlpha = await startMockNode((_hit, res) => {
@@ -480,7 +498,12 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       }
       if (alphaMode === 'error') {
         res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: `boom leaked ${secretAlpha}` }))
+        res.end(JSON.stringify({ ok: false, error: `boom leaked ${secretAlpha} ${upstreamErrorBody}` }))
+        return
+      }
+      if (alphaMode === 'nonjson') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(upstreamHtmlBody)
         return
       }
       res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -537,21 +560,31 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
             alphaMode = 'error'
           } else if (step === 2 && frames.some(f => f.event === 'node.error' && f.data?.code === 'upstream-http-500')) {
             step = 3
+            alphaMode = 'nonjson'
+          } else if (step === 3 && frames.some(f => f.event === 'node.error' && f.data?.code === 'upstream-bad-reply')) {
+            step = 4
             alphaMode = 'ok'
           }
           return frames.some(f => f.event === 'seat.running' && f.data?.node === 'beta')
             && frames.some(f => f.event === 'node.error' && f.data?.code === 'upstream-redirect')
             && frames.some(f => f.event === 'node.error' && f.data?.code === 'upstream-http-500')
+            && frames.some(f => f.event === 'node.error' && f.data?.code === 'upstream-bad-reply')
             && frames.some(f => f.event === 'node.recovered' && f.data?.node === 'alpha')
         },
       )
 
-      // Healthy beta kept streaming while alpha errored; leaked token was redacted in both stream and logs.
+      // Healthy beta kept streaming while alpha errored; upstream error/non-JSON bodies NEVER enter events, snapshots, or logs (#1367 review #2).
       expect(sse.frames.some(f => f.event === 'seat.running' && f.data?.node === 'beta')).toBe(true)
       const err500 = sse.frames.find(f => f.event === 'node.error' && f.data?.code === 'upstream-http-500')
-      expect(String(err500?.data?.error ?? '')).toContain('[REDACTED]')
-      expect(`${sse.raw}\n${logs.join('\n')}`).not.toContain(secretAlpha)
-      expect(`${sse.raw}\n${logs.join('\n')}`).not.toContain(bearer)
+      expect(err500?.data?.error).toBe('upstream node "alpha" returned HTTP 500')
+      const errBadReply = sse.frames.find(f => f.event === 'node.error' && f.data?.code === 'upstream-bad-reply')
+      expect(errBadReply?.data?.error).toBe('upstream node "alpha" returned a malformed response (HTTP 200)')
+      const combined = `${sse.raw}\n${logs.join('\n')}`
+      expect(combined).not.toContain(secretAlpha)
+      expect(combined).not.toContain(bearer)
+      expect(combined).not.toContain(upstreamErrorBody)
+      expect(combined).not.toContain(upstreamHtmlBody)
+      expect(combined).not.toContain('boom leaked')
 
       // Open an active SSE stream AND an active long-poll waiter, then verify daemon.close() finishes cleanly without hanging.
       const sseController = new AbortController()
@@ -579,6 +612,307 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
     } finally {
       await daemon.close().catch(() => {})
       await Promise.all([nodeAlpha.close(), nodeBeta.close()])
+    }
+  })
+
+  it('invalidates cached snapshots and replay ring on upstream 403/401 denial, aggregate node removal, credential rotation, and in-flight revocation (#1367 review #1)', async () => {
+    let alphaStatus: 'idle' | 'running' = 'idle'
+    let alphaAuthStatus: 200 | 401 | 403 = 200
+    let betaStatus: 'idle' | 'running' = 'idle'
+
+    const nodeAlpha = await startMockNode((_hit, res) => {
+      if (alphaAuthStatus !== 200) {
+        res.writeHead(alphaAuthStatus, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, code: 'owner-delegate', error: 'SECRET_UPSTREAM_DENIAL_TEXT' }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        ok: true,
+        count: 1,
+        truncated: false,
+        sessions: [
+          { id: 'session-alpha-secret', name: 'SecretAlphaSeat', team: 'team-alpha-secret', role: 'router', joined: true, live: true, archived: false, status: alphaStatus, queued: 0 },
+        ],
+      }))
+    })
+
+    // Separate delayed node to test in-flight revocation TOCTOU cleanly without racing other subcases.
+    let releaseSlowAlpha: (() => void) | null = null
+    let slowAlphaHitResolve: (() => void) | null = null
+    const slowAlpha = await startMockNode((_hit, res) => {
+      slowAlphaHitResolve?.()
+      slowAlphaHitResolve = null
+      releaseSlowAlpha = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          count: 1,
+          truncated: false,
+          sessions: [
+            { id: 'session-inflight-revoked', name: 'InflightSecret', team: 'team-inflight', role: 'member', joined: true, live: true, archived: false, status: 'running', queued: 0 },
+          ],
+        }))
+      }
+    })
+
+    const nodeBeta = await startMockNode((_hit, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        ok: true,
+        count: 1,
+        truncated: false,
+        sessions: [
+          { id: 'session-beta-ok', name: 'BetaOk', team: 'team-beta', role: 'member', joined: true, live: true, archived: false, status: betaStatus, queued: 0 },
+        ],
+      }))
+    })
+
+    let bookHomes: Record<string, { name: string; token: string }> = {
+      [nodeAlpha.url]: { name: 'alpha', token: 'tok-alpha-v1' },
+      [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
+    }
+
+    const tokenFile = join(mkdtempSync(join(tmpdir(), 'a2a-user-serve-s5-authinv-')), 'user-serve.token')
+    const daemon = await startUserServe({
+      port: 0,
+      tokenFile,
+      eventsMinIntervalMs: 20,
+      eventsHubIdleTtlMs: 10_000,
+      readBook: () => ({ homes: bookHomes }),
+    })
+
+    try {
+      const bearer = readFileSync(tokenFile, 'utf8').trim()
+      const auth = { Authorization: `Bearer ${bearer}` }
+
+      // A. Seed single-node hub on `alpha`, generate a buffered `seat.running` event in its replay ring.
+      const s0 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+        cursor: number; snapshot: { nodes: Array<{ node: string; seats: Array<{ id: string }> }> }
+      }
+      expect(s0.snapshot.nodes[0]?.seats.map(s => s.id)).toEqual(['session-alpha-secret'])
+
+      alphaStatus = 'running'
+      const s1 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s0.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+        cursor: number; events: Array<{ type: string; session?: string }>
+      }
+      expect(s1.events.some(e => e.type === 'seat.running' && e.session === 'session-alpha-secret')).toBe(true)
+
+      // Upstream revokes delegate (HTTP 403): snapshot must drop stale seats/teams and replay must NOT return old alpha events.
+      alphaAuthStatus = 403
+      const s2 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s1.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+        cursor: number; reset: boolean; events: Array<{ type: string; code?: string; error?: string }>; snapshot?: { nodes: Array<{ status: string; seats: unknown[]; teams: unknown[] }> }
+      }
+      expect(JSON.stringify(s2)).not.toContain('session-alpha-secret')
+      expect(JSON.stringify(s2)).not.toContain('SecretAlphaSeat')
+      expect(JSON.stringify(s2)).not.toContain('SECRET_UPSTREAM_DENIAL_TEXT')
+
+      // Fresh snapshot AND pre-revocation replay cursor=0 / Last-Event-ID:0 must contain ZERO stale alpha metadata.
+      const snapAfter403 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+        snapshot: { nodes: Array<{ node: string; status: string; error?: string; seats: unknown[]; teams: unknown[] }> }
+      }
+      expect(snapAfter403.snapshot.nodes).toEqual([
+        expect.objectContaining({
+          node: 'alpha',
+          status: 'error',
+          error: 'upstream node "alpha" refused authorization (HTTP 403)',
+          seats: [],
+          teams: [],
+        }),
+      ])
+      expect(JSON.stringify(snapAfter403)).not.toContain('session-alpha-secret')
+      expect(JSON.stringify(snapAfter403)).not.toContain('team-alpha-secret')
+
+      const replayAfter403 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=0&timeoutMs=50`, { headers: auth })).json() as {
+        reset: boolean; events: unknown[]; snapshot?: { nodes: Array<{ seats: unknown[]; teams: unknown[] }> }
+      }
+      expect(replayAfter403.reset).toBe(true)
+      expect(replayAfter403.events).toEqual([])
+      expect(replayAfter403.snapshot?.nodes[0]?.seats).toEqual([])
+      expect(JSON.stringify(replayAfter403)).not.toContain('session-alpha-secret')
+
+      const sseAfter403 = await collectSse(
+        `${daemon.url}/nodes/alpha/events?intervalMs=25&heartbeatMs=5000`,
+        { ...auth, 'Last-Event-ID': '0' },
+        frames => frames.some(f => f.event === 'snapshot'),
+      )
+      expect(sseAfter403.raw).not.toContain('session-alpha-secret')
+      expect(sseAfter403.raw).not.toContain('SecretAlphaSeat')
+
+      // B. Credential rotation in owner-delegates.json invalidates prior cached metadata immediately and re-polls with the new token.
+      alphaAuthStatus = 200
+      alphaStatus = 'idle'
+      await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })
+      // Wait for healthy poll to populate `alpha` again, then rotate token while upstream refuses with 401.
+      const healed = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+        snapshot: { nodes: Array<{ status: string; seats: Array<{ id: string }> }> }
+      }
+      if (healed.snapshot.nodes[0]?.status !== 'ok') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      alphaAuthStatus = 401
+      bookHomes = {
+        [nodeAlpha.url]: { name: 'alpha', token: 'tok-alpha-v2-rotated' },
+        [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
+      }
+      const afterRotate = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=0&timeoutMs=2000`, { headers: auth })).json() as {
+        reset: boolean; snapshot: { nodes: Array<{ status: string; error?: string; seats: unknown[]; teams: unknown[] }> }
+      }
+      expect(afterRotate.reset).toBe(true)
+      expect(afterRotate.snapshot.nodes[0]).toMatchObject({
+        status: 'error',
+        error: 'upstream node "alpha" refused authentication (HTTP 401)',
+        seats: [],
+        teams: [],
+      })
+      expect(JSON.stringify(afterRotate)).not.toContain('session-alpha-secret')
+
+      // C. Aggregate `/events` stream removing `alpha` from owner-delegates.json purges BOTH tracker AND replay ring immediately.
+      alphaAuthStatus = 200
+      alphaStatus = 'idle'
+      betaStatus = 'idle'
+      const agg0 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+        cursor: number; snapshot: { nodes: Array<{ node: string }> }
+      }
+      expect(agg0.snapshot.nodes.map(n => n.node)).toEqual(['alpha', 'beta'])
+      alphaStatus = 'running'
+      betaStatus = 'running'
+      const agg1 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=25&cursor=${String(agg0.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+        events: Array<{ node: string; type: string }>
+      }
+      expect(agg1.events.some(e => e.node === 'alpha' && e.type === 'seat.running')).toBe(true)
+
+      // Remove `alpha` from registration book and immediately query aggregate `/events` (both snapshot and pre-removal cursor=0).
+      bookHomes = {
+        [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
+      }
+      const aggAfterRemove = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=25&cursor=0&timeoutMs=100`, { headers: auth })).json() as {
+        reset: boolean; events: unknown[]; snapshot: { nodes: Array<{ node: string }> }
+      }
+      expect(aggAfterRemove.reset).toBe(true)
+      expect(aggAfterRemove.events).toEqual([])
+      expect(aggAfterRemove.snapshot.nodes.map(n => n.node)).toEqual(['beta'])
+      expect(JSON.stringify(aggAfterRemove)).not.toContain('session-alpha-secret')
+      expect(JSON.stringify(aggAfterRemove)).not.toContain('SecretAlphaSeat')
+
+      const aggSseAfterRemove = await collectSse(
+        `${daemon.url}/events?intervalMs=25&heartbeatMs=5000`,
+        { ...auth, 'Last-Event-ID': '0' },
+        frames => frames.some(f => f.event === 'snapshot'),
+      )
+      expect(aggSseAfterRemove.raw).not.toContain('session-alpha-secret')
+      expect(aggSseAfterRemove.raw).not.toContain('SecretAlphaSeat')
+
+      // D. In-flight revocation TOCTOU: remove `slow` while its upstream HTTP poll is in flight; its result must be discarded.
+      const slowHitPromise = new Promise<void>(r => { slowAlphaHitResolve = r })
+      bookHomes = {
+        [slowAlpha.url]: { name: 'slow', token: 'tok-slow' },
+        [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
+      }
+      const inflightReq = fetch(`${daemon.url}/events?mode=poll&intervalMs=30&team=inflight-check`, { headers: auth })
+      await slowHitPromise
+      // Revoke `slow` while its HTTP response is still pending, then let upstream reply arrive.
+      bookHomes = {
+        [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
+      }
+      releaseSlowAlpha?.()
+      const inflightRes = await inflightReq
+      expect(inflightRes.status).toBe(200)
+      const inflightJson = await inflightRes.json() as { snapshot: { nodes: Array<{ node: string }> } }
+      expect(inflightJson.snapshot.nodes.map(n => n.node)).toEqual(['beta'])
+      expect(JSON.stringify(inflightJson)).not.toContain('session-inflight-revoked')
+    } finally {
+      await daemon.close()
+      await Promise.all([nodeAlpha.close(), slowAlpha.close(), nodeBeta.close()])
+    }
+  })
+
+  it('enforces subscriber cap during initial upstream poll and releases slots immediately on disconnect and timeout (#1367 review #3)', async () => {
+    const releaseGates: Array<() => void> = []
+    let hitCount = 0
+    let firstHitResolve: (() => void) | null = null
+    const firstHitPromise = new Promise<void>(r => { firstHitResolve = r })
+
+    const slowNode = await startMockNode((_hit, res) => {
+      hitCount += 1
+      firstHitResolve?.()
+      firstHitResolve = null
+      releaseGates.push(() => {
+        if (res.writableEnded) return
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          count: 1,
+          truncated: false,
+          sessions: [
+            { id: 'session-slow-1', name: 'Slow1', team: 'team-s', role: 'router', joined: true, live: true, archived: false, status: 'idle', queued: 0 },
+          ],
+        }))
+      })
+    })
+
+    const tokenFile = join(mkdtempSync(join(tmpdir(), 'a2a-user-serve-s5-cap-')), 'user-serve.token')
+    const daemon = await startUserServe({
+      port: 0,
+      tokenFile,
+      eventsMinIntervalMs: 25,
+      eventsHubIdleTtlMs: 10_000,
+      eventsMaxSubscribers: 2,
+      readBook: () => ({
+        homes: { [slowNode.url]: { name: 'slow', token: 'tok-slow' } },
+      }),
+    })
+
+    try {
+      const bearer = readFileSync(tokenFile, 'utf8').trim()
+      const auth = { Authorization: `Bearer ${bearer}` }
+
+      // 1. Start 2 concurrent connections while initial poll is held open -> both occupy pending slots.
+      const c1Abort = new AbortController()
+      const c2Abort = new AbortController()
+      const p1 = fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=5000`, { headers: auth, signal: c1Abort.signal })
+      await firstHitPromise
+      const p2 = fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=5000`, { headers: auth, signal: c2Abort.signal })
+      // Give p2 a tick to enter handle() and occupy the 2nd slot.
+      await new Promise(r => setTimeout(r, 25))
+
+      // 2. 3rd concurrent request MUST be refused immediately with 429 BEFORE initial poll finishes!
+      const p3Res = await fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=5000`, { headers: auth })
+      expect(p3Res.status).toBe(429)
+      expect(await p3Res.json()).toMatchObject({ ok: false, code: 'too-many-streams' })
+
+      // 3. Disconnect Client 1 mid-initial-poll -> slot is freed immediately (without releasing upstream gate!).
+      c1Abort.abort()
+      await expect(p1).rejects.toThrow()
+      await new Promise(r => setTimeout(r, 30))
+
+      // 4. Client 4 using short timeoutMs takes the freed slot and times out with 504, freeing its slot again!
+      const p4Res = await fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=40`, { headers: auth })
+      expect(p4Res.status).toBe(504)
+      expect(await p4Res.json()).toMatchObject({ ok: false, code: 'poll-timeout' })
+
+      // 5. Client 5 now succeeds in taking the freed slot (2 active: p2 + p5), while Client 6 gets 429.
+      const p5 = fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=5000`, { headers: auth })
+      await new Promise(r => setTimeout(r, 25))
+      const p6Res = await fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50&timeoutMs=5000`, { headers: auth })
+      expect(p6Res.status).toBe(429)
+
+      // 6. Release the initial upstream poll -> both surviving clients (p2 and p5) receive 200 snapshots!
+      expect(hitCount).toBe(1)
+      for (const release of releaseGates.splice(0)) release()
+      const [r2, r5] = await Promise.all([p2, p5])
+      expect(r2.status).toBe(200)
+      expect(r5.status).toBe(200)
+      expect((await r2.json() as { snapshot: { nodes: Array<{ seats: Array<{ id: string }> }> } }).snapshot.nodes[0]?.seats[0]?.id).toBe('session-slow-1')
+      expect((await r5.json() as { snapshot: { nodes: Array<{ seats: Array<{ id: string }> }> } }).snapshot.nodes[0]?.seats[0]?.id).toBe('session-slow-1')
+
+      // 7. After poll responses complete, slots are released and subsequent requests succeed.
+      const afterRes = await fetch(`${daemon.url}/nodes/slow/events?mode=poll&intervalMs=50`, { headers: auth })
+      expect(afterRes.status).toBe(200)
+    } finally {
+      for (const release of releaseGates.splice(0)) release()
+      await daemon.close()
+      await slowNode.close()
     }
   })
 })
