@@ -1,0 +1,152 @@
+// @vitest-environment node
+/**
+ * #125 S7 caller fix (owner ruling 2026-12-14, issuecomment-7712693258): a member session's formal receipt to the
+ * dispatching session must not settle off-chain. In-process (`local` + `in-process`) it goes to the team router as
+ * a non-settling note; without a router the requester receives a note explaining why.
+ */
+import { cleanupBeforeTempDirs, mkdtempSync } from '../temp-dirs.ts'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context, Service } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import TimerService from '@deepseek-ai/cordis-plugin-timer'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { describe, expect, it } from 'vitest'
+import { apply, type Config } from '../../src/index.ts'
+import { MockGuiConnection, mockGuiLogin } from './harness.ts'
+
+class ManyAgents extends Service {
+  map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): never { throw new Error('no initiator in this fiber') }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+
+interface TestAgent extends Agent { steered: string[]; host?: Context }
+function makeAgent(id: string, name: string): TestAgent {
+  const agent = {
+    id: SessionId(id),
+    session: { id: SessionId(id), events: [] as unknown[], title: name },
+    steered: [] as string[],
+    followup(message: unknown): void {
+      queueMicrotask(() => {
+        agent.host?.emit('agent/inbox/claimed', { agent, message, turn: 1 })
+        agent.steer(message)
+      })
+    },
+    steer(payload: unknown): void {
+      const text = typeof payload === 'object' && payload !== null && 'content' in (payload as Record<string, unknown>)
+? ((payload as { content: Array<{ text?: string }> }).content.map(b => b.text ?? '').join(''))
+        : String(payload)
+      agent.steered.push(text)
+      const events = (agent as unknown as { session: { events: unknown[] } }).session.events
+      events.push({ type: 'user/message', data: { content: [{ type: 'text', text }] } })
+      events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: `noted by ${name}` }] } } })
+      agent.host?.emit('agent/status', { agent: agent as unknown as Agent, status: 'idle' })
+    },
+  } as unknown as TestAgent
+  return agent
+}
+
+const R_ID = 'session-a0000000aaaa1111'
+const M_ID = 'session-b1111111bbbb2222'
+const P_ID = 'session-c2222222cccc3333'
+const X_ID = 'session-d4444444eeee5555'
+
+
+async function mount(extra: Partial<Config> = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'sa-125-member-receipt-'))
+  const ctx = new Context()
+  cleanupBeforeTempDirs(async () => { await ctx.fiber.dispose() })
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(TimerService)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(ManyAgents)
+  await ctx.plugin(MockGuiConnection)
+  const agents = ctx.get('agents') as unknown as ManyAgents
+  const [R, M, P, X] = [[R_ID, 'router'], [M_ID, 'member'], [P_ID, 'dispatcher'], [X_ID, 'worker']].map(([id, name]) => makeAgent(id!, name!))
+  for (const a of [R!, M!, P!, X!]) { agents.map.set(String(a.id), a); a.host = ctx }
+  apply(ctx, { apiKey: '', session: 'host-sess', team: 'dsh', routeTimeoutMs: 5_000, flushTimeoutMs: 300_000, announce: true, cardTtlMs: 172_800_000, agentName: 'sa-host', peers: [], delegates: [], sessionNodes: true, wakeJoinedOnBoot: false, dshHome: home, superagent: true, ...extra } as unknown as Config)
+  for (const a of [R!, M!, P!, X!]) ctx.emit('agent/created', { agent: a as unknown as Agent })
+  const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
+  const login = mockGuiLogin()
+  const post = async (path: string, body: unknown): Promise<Record<string, any>> =>
+    await (await globalThis.fetch(`http://127.0.0.1:${String(port)}${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Connection: 'close', ...login }, body: JSON.stringify(body),
+    })).json() as Record<string, any>
+  const sa = (body: unknown) => post('/__dsh_a2a/superagent', body)
+  const state = async (): Promise<Record<string, any>> =>
+    await (await globalThis.fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`, { headers: { Connection: 'close' } })).json() as Record<string, any>
+  const tool = async (name: string, from: Agent, args: Record<string, unknown>): Promise<Record<string, any>> =>
+    await ctx.tools.get(name)!.execute(args, { signal: new AbortController().signal, agent: from } as never) as Record<string, any>
+  for (const a of [R!, M!, P!, X!]) expect(await post('/__dsh_a2a/join', { id: String(a.id) })).toMatchObject({ id: String(a.id) })
+  const team = async (router: string, members: string[]) => {
+    for (const id of [router, ...members]) expect(await post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+    return await sa({ action: 'settings', settings: { canvas: 'team', router } })
+  }
+  return { ctx, port, R: R!, M: M!, P: P!, X: X!, post, sa, state, tool, team, dispose: async () => { await ctx.fiber.dispose() } }
+}
+
+describe("#125 S7: a same-host session's formal receipt to another session never settles off-chain", () => {
+  it('the requester receives a non-settling note with the reason when no router is available', async () => {
+    const node = await mount()
+    try {
+      // P, X and M are canvas locals so same-host routing is admitted; no superagent team is bound: no router exists.
+      for (const id of [M_ID, P_ID, X_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+      // P dispatches to X (the worker). M is another session on this host, not the row's holder.
+      const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${X_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
+      expect(delivered, JSON.stringify(delivered)).toMatchObject({ ok: true })
+      const taskId = delivered.task_id as string
+      expect(((await node.state()).tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
+      // M answers P with a formal receipt (the field sample: a session that does not hold the row).
+      const receiptText = `[A2A receipt] task ${taskId} review complete: PASS at the pinned head`
+      const sent = await node.tool('a2a_route', node.M, { team: `dsh/${P_ID.slice(8, 16)}`, message: receiptText }) as Record<string, any>
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, receipt: 'note', settled: false, peer_content: false })
+      expect(sent.reply).toContain('no team router')
+      expect(node.P.steered.find(text => text.includes(receiptText))).toContain('[A2A note]')
+
+      // Nothing settled, nothing archived, no would-be refusal written for it.
+      const state = await node.state()
+      expect((state.tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
+      expect((state.archived ?? []) as Array<{ taskId: string }>).not.toContainEqual(expect.objectContaining({ taskId }))
+      const refusals = (state.settlement?.refusals ?? []) as Array<{ taskId: string }>
+      expect(refusals.filter(row => row.taskId === taskId)).toEqual([])
+    } finally {
+      await node.dispose()
+    }
+  })
+
+  it('with a bound team router the formal receipt is relayed to the router as a non-settling note', async () => {
+    const node = await mount()
+    try {
+      // P dispatches to X (the worker) while no team is bound; M is another local session.
+      for (const id of [M_ID, P_ID, X_ID]) expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id })).toMatchObject({ ok: true })
+      const delivered = await node.tool('a2a_route', node.P, { team: `dsh/${X_ID.slice(8, 16)}`, message: 'review the pinned candidate', async: true }) as Record<string, any>
+      expect(delivered, JSON.stringify(delivered)).toMatchObject({ ok: true })
+      const taskId = delivered.task_id as string
+      // The team is bound afterwards with R as router; M is one of its canvas locals.
+      expect(await node.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'team', id: R_ID })).toMatchObject({ ok: true })
+      expect(await node.sa({ action: 'settings', settings: { canvas: 'team', router: R_ID } }), 'settings').toMatchObject({ ok: true })
+      const receiptText = `[A2A receipt] task ${taskId} review complete: PASS at the pinned head`
+      const before = node.R.steered.length
+      const sent = await node.tool('a2a_route', node.M, { team: `dsh/${P_ID.slice(8, 16)}`, message: receiptText }) as Record<string, any>
+      expect(sent, JSON.stringify(sent)).toMatchObject({ ok: true, receipt: 'router-note', settled: false })
+      const relayed = node.R.steered.slice(before).find(text => text.includes(receiptText))
+      expect(relayed).toBeDefined()
+      expect(relayed).toContain(M_ID)
+      expect(relayed).toContain('original task stays owed')
+      expect(node.P.steered.some(text => text.includes(receiptText))).toBe(false)
+      const wrongRecipient = await node.tool('a2a_route', node.M, { team: `dsh/${X_ID.slice(8, 16)}`, message: receiptText })
+      expect(wrongRecipient).toMatchObject({ ok: false })
+      const state = await node.state()
+      expect((state.tasks as Array<{ taskId: string }>).some(row => row.taskId === taskId)).toBe(true)
+    } finally {
+      await node.dispose()
+    }
+  })
+})

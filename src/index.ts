@@ -2816,6 +2816,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     roleOf: id => superagentTeams?.ofSession(id)?.toolRoleOf(id) ?? (superagentTeams !== undefined ? (sessionPresetOf(id) === BUILDER_PRESET ? 'builder' : sessionPresetOf(id) === ASSISTANT_PRESET ? 'assistant' : undefined) : undefined), grantedOf: id => superagentTeams?.ofSession(id)?.grantedTools(id) ?? [], blockedOf: id => superagentTeams?.ofSession(id)?.settings.blockedTools ?? [], assistantMcpServersOf: id => assistantMcpServersOf(superagentTeams, id), onRefused: (id, role, name) => superagentTeams?.ofSession(id)?.requestTool(id, role, name),
     agentOf: id => ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined,
     haltedOf: id => superagentTeams?.ofSession(id)?.haltedOf(id),
+    isLocalReceiptNote: (agent, args) => localSessionReceiptNote(args, agent as unknown as Agent) !== undefined,
     cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     assistantUserOf: id => superagentTeams?.ofSession(id)?.assistantUserOffered(id) === true,
@@ -5196,6 +5197,23 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),
   }
 
+  function localSessionReceiptNote(args: unknown, agent: Agent | undefined): { team: string; target: Agent } | undefined {
+    if (agent === undefined || args === null || typeof args !== 'object') return undefined
+    const { team, message, handoff_task_id } = args as { team?: unknown; message?: unknown; handoff_task_id?: unknown }
+    if (typeof team !== 'string' || typeof message !== 'string' || (typeof handoff_task_id === 'string' && handoff_task_id.trim() !== '')) return undefined
+    const receipt = parseReceipt(message)
+    const row = receipt === null ? undefined : taskLedger.find(receipt.taskId)
+    if (row?.direction !== 'outbound' || row.sender?.kind !== 'session') return undefined
+    const targetId = localHandleResolver(false, false, true)(team.trim())
+    const target = targetId === undefined ? undefined : deliverableNode(targetId)
+    if (target === undefined || target.id === agent.id || row.sender.id !== sessionTeamOf(target)) return undefined
+    const callerId = String(agent.id)
+    const role = superagentTeams?.ofSession(callerId)?.toolRoleOf(callerId)
+    if (role !== undefined && role !== 'member') return undefined
+    if (role === undefined && (row.peer !== 'local' || activeDelegationHolder(row).holder === sessionTeamOf(agent))) return undefined
+    return { team: sessionTeamOf(target), target }
+  }
+
   async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
       // Fix ③ (S4 audit): host-side calls carry no agent identity — every one
       // lands in the team audit ring, and the owner can flip the gate from
@@ -5226,12 +5244,35 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       const diagnosticTeam = ownerQualified.owner !== undefined ? `${ownerQualified.team}@${ownerQualified.owner}` : String(args.team ?? '').trim()
       const foreignOwner = ownerQualified.owner !== undefined && ownerQualified.owner !== ownCanvasFingerprint ? ownerQualified.owner : undefined
       if (ownerQualified.owner !== undefined) args = { ...args, team: ownerQualified.team }
+      // A receipt may use only its own frozen return lane; local answer state is not delivery proof.
+      const answer = parseReceipt(args.message)
+      // #125 S7: carry an off-chain local receipt as a note without touching the settlement ledger.
+      const note = localSessionReceiptNote(args, agent)
+      if (note !== undefined && agent !== undefined) {
+        const callerId = String(agent.id)
+        const callerTeam = sessionTeamOf(agent)
+        if (signal.aborted) return localRoute({ ok: false, code: -32000, error: 'receipt note delivery aborted' })
+        const text = args.message.split(/\r?\n/).map(line => '> ' + line).join('\n')
+        const relay = superagentTeams?.ofSession(callerId)?.relaySessionReceipt(callerId, note.team, text)
+        if (relay?.ok === true) {
+          recordActivity('out', note.team, callerTeam, true)
+          return localRoute({ ok: true, receipt: 'router-note', settled: false, team: note.team, reply: 'Receipt handed to the team router. The original task stays owed until its authorized receipt channel answers.' })
+        }
+        const reason = relay?.error ?? 'the sending session has no team router'
+        const refusal = joinedFaceAdmissionRefusal(callerTeam, note.team) ?? superagentRefusalText(undefined, note.team)
+        if (refusal !== undefined) return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery refused: ' + refusal, next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        try {
+          followupRelay(note.target, '[A2A note] From ' + callerTeam + '. Formal receipt not settled because ' + reason + '.\n' + text, callerTeam, callerId, undefined, undefined, false)
+        } catch {
+          return localRoute({ ok: false, code: -32000, settled: false, error: reason + '; note delivery was not confirmed', next: 'Keep the outcome as a non-settling note in the original conversation.' })
+        }
+        recordActivity('out', note.team, callerTeam, true)
+        return localRoute({ ok: true, receipt: 'note', settled: false, team: note.team, reply: 'Delivered as a non-settling note because ' + reason + '. The original task stays owed.' })
+      }
       {
         const refusal = superagentRouterRefusal(agent === undefined ? undefined : String(agent.id), String(args.team ?? '').trim())
         if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000 } }
       }
-      // A receipt may use only its own frozen return lane; local answer state is not delivery proof.
-      const answer = parseReceipt(args.message)
       if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false}
       const receiptRow=answer===null?undefined:taskLedger.find(answer.taskId)
       const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
