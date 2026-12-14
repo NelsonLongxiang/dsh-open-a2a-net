@@ -24,6 +24,20 @@ export function show(value) {
 const line = (...parts) => parts.filter(part => part !== '').join('  ')
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const list = value => (Array.isArray(value) ? value : [])
+const safeText = value => {
+  try { return clip(hideUserinfo(String(value).replace(/[\r\n]+/g, ' '))) } catch { return '(unprintable)' }
+}
+/** Project an http(s) URL to its origin while preserving `***@` redaction if userinfo was present, stripping path/query/fragment so access parameters never reach the terminal. */
+const safeOrigin = value => {
+  const cleaned = safeText(value)
+  try {
+    const u = new URL(cleaned)
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `${u.protocol}//${u.username !== '' ? `${u.username}@` : ''}${u.host}`
+    }
+  } catch { /* fall through to clipped redacted text */ }
+  return cleaned
+}
 
 /**
  * The report as terminal lines.
@@ -51,6 +65,53 @@ export function doctorLines(report, host) {
       const live = isObject(edge.netConfig) ? `live=${String(edge.netConfig.liveNetConfig)} target-host=${String(edge.netConfig.blueprintTargetHost)}` : ''
       out.push(line(`  ${hideUserinfo(String(edge.baseUrl ?? '?'))}`, `card=${String(edge.cardState ?? '?')}`, `key=${String(edge.fingerprint ?? 'unknown')}`, edge.team === undefined ? '' : `team=${String(edge.team)}`, live))
       for (const note of list(edge.notes)) out.push(`      - ${clip(hideUserinfo(String(note)))}`)
+    }
+  }
+
+  // #838 S2f: read-only summary of persisted host pairings when the host reports it (omitted on older hosts).
+  if (isObject(report.pairedHosts)) {
+    const paired = report.pairedHosts
+    if (paired.ok === false) {
+      out.push(`paired hosts  unreadable (${safeText(paired.code ?? 'unknown')})`)
+    } else if (paired.ok === true) {
+      const peers = list(paired.peers).filter(isObject)
+      const active = Number.isInteger(paired.activeCount) && paired.activeCount >= 0
+        ? paired.activeCount
+        : peers.filter(peer => peer.revokedAt === null || peer.revokedAt === undefined).length
+      const revoked = Number.isInteger(paired.revokedCount) && paired.revokedCount >= 0
+        ? paired.revokedCount
+        : peers.filter(peer => typeof peer.revokedAt === 'string' && peer.revokedAt !== '').length
+      if (peers.length === 0 && active === 0 && revoked === 0) {
+        out.push('paired hosts  none')
+      } else {
+        out.push(`paired hosts (${String(active)} active, ${String(revoked)} revoked):`)
+        for (const peer of peers) {
+          const status = typeof peer.revokedAt === 'string' && peer.revokedAt !== '' ? `revoked(${safeText(peer.revokedAt)})` : 'active'
+          out.push(line(
+            `  ${safeOrigin(peer.baseUrl ?? '?')}`,
+            peer.name === undefined || peer.name === '' ? '' : `name=${safeText(peer.name)}`,
+            peer.team === undefined || peer.team === '' ? '' : `team=${safeText(peer.team)}`,
+            `key=${safeText(peer.fingerprint ?? 'unknown')}`,
+            `status=${status}`,
+          ))
+        }
+      }
+    }
+  }
+
+  // #838 S2f: cryptographically verified callers refused for missing canvas/team admission (never auto-admitted).
+  const unadmitted = list(report.verifiedUnadmitted).filter(isObject)
+  if (unadmitted.length > 0) {
+    out.push(`verified unadmitted callers (${String(unadmitted.length)}) — signature verified, missing canvas/team admission on this host (read-only; draft an owner-confirmed admission blueprint if intended):`)
+    for (const row of unadmitted) {
+      const tag = row.isCli === true ? '[verified CLI]' : '[verified]'
+      const count = Number.isInteger(row.count) && row.count >= 0 ? `${String(row.count)}x` : '?x'
+      out.push(line(
+        `  ${tag} ${safeText(row.caller ?? '?')}@${safeText(row.signerFp8 ?? 'unknown')}`,
+        row.callerOrigin === undefined || row.callerOrigin === '' ? '' : `origin=${safeOrigin(row.callerOrigin)}`,
+        row.targetTeam === undefined || row.targetTeam === '' ? '' : `target=${safeText(row.targetTeam)}`,
+        `count=${count}`,
+      ))
     }
   }
 

@@ -86,4 +86,130 @@ describe('doctorLines', () => {
   it('cuts a very long value instead of flooding the terminal', () => {
     expect(show('x'.repeat(5000)).length).toBeLessThanOrEqual(240)
   })
+
+  it('#838 S2f: omits pairedHosts and verifiedUnadmitted sections when absent or empty', () => {
+    const clean = doctorLines({ ok: true, rows: [], notes: [], findings: [], verifiedUnadmitted: [] }, 'http://h').join('\n')
+    expect(clean).not.toContain('paired hosts')
+    expect(clean).not.toContain('verified unadmitted callers')
+  })
+
+  it('#838 S2f: prints pairedHosts (none, active+revoked, and unreadable) without leaking userinfo or raw keys', () => {
+    const none = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: true, activeCount: 0, revokedCount: 0, peers: [] },
+    }, 'http://h').join('\n')
+    expect(none).toContain('paired hosts  none')
+
+    const populated = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: {
+        ok: true,
+        activeCount: 1,
+        revokedCount: 1,
+        peers: [
+          {
+            id: 'p1',
+            name: 'peer-b',
+            team: 'beta',
+            baseUrl: 'https://ops:p@TOPSECRET@b.example:3082/internal?token=QUERYSECRET#frag',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            publicKey: 'RAW_PUBLIC_KEY_SHOULD_NOT_APPEAR',
+          },
+          {
+            id: 'p2',
+            name: 'peer-old',
+            team: 'gamma',
+            baseUrl: 'http://old.example:3083',
+            fingerprint: 'cc33dd44',
+            pairedAt: '2026-12-10T10:00:00Z',
+            revokedAt: '2026-12-12T12:00:00Z',
+          },
+        ],
+      },
+    }, 'http://h').join('\n')
+    expect(populated).toContain('paired hosts (1 active, 1 revoked):')
+    expect(populated).toContain('***@b.example:3082')
+    expect(populated).toContain('name=peer-b')
+    expect(populated).toContain('team=beta')
+    expect(populated).toContain('key=aa11bb22')
+    expect(populated).toContain('status=active')
+    expect(populated).toContain('status=revoked(2026-12-12T12:00:00Z)')
+    expect(populated).not.toContain('TOPSECRET')
+    expect(populated).not.toContain('QUERYSECRET')
+    expect(populated).not.toContain('/internal')
+    expect(populated).not.toContain('#frag')
+    expect(populated).not.toContain('RAW_PUBLIC_KEY_SHOULD_NOT_APPEAR')
+
+    const unreadable = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: false, code: 'unreadable' },
+    }, 'http://h').join('\n')
+    expect(unreadable).toContain('paired hosts  unreadable (unreadable)')
+  })
+
+  it('#838 S2f: prints verifiedUnadmitted callers with verified/CLI tags, redacts userinfo, and collapses newlines', () => {
+    const out = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      verifiedUnadmitted: [
+        {
+          caller: 'alpha\nFAKE-LINE',
+          callerOrigin: 'https://u:pw@a.example:3081/secret-path?sig=ORIGSECRET#h',
+          signerFp8: 'deadbeef',
+          targetTeam: 'beta',
+          isCli: false,
+          count: 3,
+          lastAt: 1_700_000_000_000,
+        },
+        {
+          caller: 'ops-cli',
+          callerOrigin: 'http://cli.example:3089',
+          signerFp8: '1234abcd',
+          targetTeam: 'beta',
+          isCli: true,
+          count: 1,
+          lastAt: 1_700_000_001_000,
+        },
+      ],
+    }, 'http://h')
+    const joined = out.join('\n')
+    expect(joined).toContain('verified unadmitted callers (2) — signature verified, missing canvas/team admission on this host (read-only; draft an owner-confirmed admission blueprint if intended):')
+    expect(joined).toContain('[verified] alpha FAKE-LINE@deadbeef')
+    expect(joined).toContain('origin=https://***@a.example:3081')
+    expect(joined).toContain('target=beta')
+    expect(joined).toContain('count=3x')
+    expect(joined).toContain('[verified CLI] ops-cli@1234abcd')
+    expect(joined).toContain('count=1x')
+    expect(joined).not.toContain('u:pw@')
+    expect(joined).not.toContain('ORIGSECRET')
+    expect(joined).not.toContain('/secret-path')
+    expect(out.some(l => l === 'FAKE-LINE')).toBe(false)
+  })
+
+  it('#838 S2f: survives malformed pairedHosts and verifiedUnadmitted shapes without throwing', () => {
+    const unprintable = Object.create(null)
+    expect(() => doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: true, activeCount: -1, revokedCount: 'x', peers: [null, 42, { baseUrl: unprintable, name: unprintable }] },
+      verifiedUnadmitted: [null, 'bad', { caller: unprintable, signerFp8: unprintable, count: -5 }],
+    } as never, 'http://h')).not.toThrow()
+    expect(() => doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: 'odd' },
+      verifiedUnadmitted: 'not-an-array',
+    } as never, 'http://h')).not.toThrow()
+  })
 })
