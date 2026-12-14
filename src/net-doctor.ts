@@ -10,6 +10,9 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/net-doctor
  */
 
+import { splitCanvasOwner } from './canvas-id.ts'
+import { splitQualifiedMember } from './canvas-member.ts'
+import { CLI_HANDLE_RE } from './cli-deposit.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
 import type { PairedPeer } from './paired-peers.ts'
@@ -269,4 +272,122 @@ export function pairedHostsSummary(rows: readonly PairedPeer[] | undefined): Pai
   }))
   const activeCount = peers.filter(row => row.revokedAt === null).length
   return { ok: true, activeCount, revokedCount: peers.length - activeCount, peers }
+}
+
+/** #838 S2g: one read-only admission step derived strictly from cryptographically verified unadmitted attempts. */
+export type SuggestedAdmissionOp =
+  | { readonly op: 'canvas.requester.add'; readonly params: { readonly canvas: string; readonly handle: string; readonly home: string } }
+  | { readonly op: 'canvas.member.add'; readonly params: { readonly canvas: string; readonly member: string; readonly home?: string } }
+
+export interface AdmissionSuggestion {
+  readonly targetHost: string
+  readonly ops: readonly SuggestedAdmissionOp[]
+  readonly basis: readonly string[]
+}
+
+const CANVAS_NAME_RE = /^[^\s/]{1,64}$/
+const FP8_RE = /^[0-9a-f]{8}$/
+const REMOTE_SESSION_BARE_RE = /^[A-Za-z0-9._-]{1,64}\/[0-9a-f]{8}$/
+const REMOTE_MEMBER_RE = /^[A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._@-]{1,96}$/
+
+function parseHostId(hostId: string | undefined): { readonly ownTeam: string; readonly ownFp8: string } | undefined {
+  if (typeof hostId !== 'string' || hostId === '' || hostId.length > 120) return undefined
+  const sep = hostId.lastIndexOf('@')
+  if (sep <= 0) return undefined
+  const ownTeam = hostId.slice(0, sep)
+  const ownFp8 = hostId.slice(sep + 1)
+  if (ownTeam.includes('/') || ownTeam.includes('@') || /\s/.test(ownTeam) || !FP8_RE.test(ownFp8)) return undefined
+  return { ownTeam, ownFp8 }
+}
+
+/**
+ * #838 S2g (§2.4): derive a read-only admission blueprint fragment for the team builder from cryptographically
+ * VERIFIED inbound callers that lacked canvas admission (`verifiedUnadmitted`).
+ *
+ * Security boundary:
+ * - Takes ONLY `verifiedUnadmitted` (already Ed25519-verified on wire). No parameter accepts `claimRejectsRecent`.
+ * - Returned as a read-only fragment bound to `targetHost` (`<team>@<fp8>`); NEVER executed here.
+ * - Superagent team canvases receive `canvas.requester.add` only for verified remote CLI handles (`CLI_HANDLE_RE`)
+ *   with a credential-free http(s) `home` origin. Plain canvases receive `canvas.member.add` for verified remote CLI
+ *   handles (with `home`) or verified remote sessions owner-qualified with `@<signerFp8>` (without `home`).
+ */
+export function suggestAdmissionFixes(args: {
+  readonly verifiedUnadmitted: readonly VerifiedUnadmittedRow[]
+  /** This host's id as a blueprint's `targetHost` names it (`<team>@<fp8>`). */
+  readonly hostId: string | undefined
+  /** Superagent team canvas names currently on this host. */
+  readonly teamCanvases: ReadonlySet<string>
+  /** Plain (non-team) canvas names currently on this host. */
+  readonly plainCanvases: ReadonlySet<string>
+  /** Already-admitted external CLI requesters per superagent team canvas, to suppress stale suggestions. */
+  readonly existingRequesters?: ReadonlyMap<string, ReadonlySet<string>>
+  /** Already-admitted members per plain canvas, to suppress stale suggestions. */
+  readonly existingMembers?: ReadonlyMap<string, ReadonlySet<string>>
+}): AdmissionSuggestion | undefined {
+  const host = parseHostId(args.hostId)
+  if (host === undefined) return undefined
+  const prefix = `${host.ownTeam}/canvas/`
+  const ops: SuggestedAdmissionOp[] = []
+  const basis: string[] = []
+  const seen = new Set<string>()
+
+  for (const row of args.verifiedUnadmitted) {
+    if (ops.length >= BLUEPRINT_OPS_MAX) break
+    if (!FP8_RE.test(row.signerFp8)) continue
+    const origin = originOnly(row.callerOrigin)
+    if (origin === '' || !blueprintHttpUrl(origin)) continue
+    const qualifiedTarget = splitCanvasOwner(row.targetTeam)
+    if (qualifiedTarget.owner !== undefined && qualifiedTarget.owner !== host.ownFp8) continue
+    if (!qualifiedTarget.team.startsWith(prefix)) continue
+    const canvas = qualifiedTarget.team.slice(prefix.length)
+    if (!CANVAS_NAME_RE.test(canvas)) continue
+    const isTeamCanvas = args.teamCanvases.has(canvas)
+    const isPlainCanvas = !isTeamCanvas && args.plainCanvases.has(canvas)
+    if (!isTeamCanvas && !isPlainCanvas) continue
+
+    if (isTeamCanvas) {
+      if (row.isCli !== true || !CLI_HANDLE_RE.test(row.caller)) continue
+      if (args.existingRequesters?.get(canvas)?.has(row.caller) === true) continue
+      const key = `canvas.requester.add:${canvas}:${row.caller}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      ops.push({ op: 'canvas.requester.add', params: { canvas, handle: row.caller, home: origin } })
+      basis.push(`verified-unadmitted:${canvas}:${row.caller}`)
+      continue
+    }
+
+    if (row.isCli === true) {
+      if (!CLI_HANDLE_RE.test(row.caller)) continue
+      if (args.existingMembers?.get(canvas)?.has(row.caller) === true) continue
+      const key = `canvas.member.add:${canvas}:${row.caller}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      ops.push({ op: 'canvas.member.add', params: { canvas, member: row.caller, home: origin } })
+      basis.push(`verified-unadmitted:${canvas}:${row.caller}`)
+      continue
+    }
+
+    let member: string | undefined
+    const alreadyQualified = splitQualifiedMember(row.caller)
+    if (alreadyQualified !== undefined) {
+      if (alreadyQualified.fingerprint !== row.signerFp8 || !REMOTE_MEMBER_RE.test(row.caller)) continue
+      member = row.caller
+    } else if (REMOTE_SESSION_BARE_RE.test(row.caller)) {
+      const candidate = `${row.caller}@${row.signerFp8}`
+      if (!REMOTE_MEMBER_RE.test(candidate)) continue
+      member = candidate
+    } else {
+      continue
+    }
+    const admitted = args.existingMembers?.get(canvas)
+    const bareHandle = alreadyQualified?.handle ?? row.caller
+    if (admitted?.has(member) === true || admitted?.has(bareHandle) === true) continue
+    const key = `canvas.member.add:${canvas}:${member}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    ops.push({ op: 'canvas.member.add', params: { canvas, member } })
+    basis.push(`verified-unadmitted:${canvas}:${member}`)
+  }
+
+  return ops.length === 0 ? undefined : { targetHost: args.hostId!, ops, basis }
 }
