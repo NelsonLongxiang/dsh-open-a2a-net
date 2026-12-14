@@ -61,6 +61,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { ActionJournal } from './superagent/host/action-identity.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
@@ -1249,10 +1250,41 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const named = effectiveToolName(exec.name, exec.arguments); const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(named) ? `${named}:error` : '') : toolTaint(named, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  const actionJournal = new ActionJournal({ dir: join(home, 'a2a', 'action-journal') })
+  const sessionJournalChainOf = (agent: unknown, fallbackSession?: string): readonly string[] => {
+    const chain: string[] = []
+    const seen = new Set<string>()
+    let cur = agent as { id?: unknown; session?: { header?: { parentSession?: unknown; forkedFrom?: unknown } } } | undefined
+    for (let depth = 0; cur !== undefined && depth < 8; depth++) {
+      const id = typeof cur.id === 'string' && cur.id !== '' ? cur.id : undefined
+      if (id !== undefined && !seen.has(id)) { seen.add(id); chain.push(id) }
+      const header = cur.session?.header
+      const parent = typeof header?.parentSession === 'string' && header.parentSession !== ''
+        ? header.parentSession
+        : typeof header?.forkedFrom === 'string' && header.forkedFrom !== ''
+          ? header.forkedFrom
+          : undefined
+      if (parent === undefined || seen.has(parent)) break
+      seen.add(parent)
+      chain.push(parent)
+      cur = ctx.get('agents')?.get(parent as never) as typeof cur
+    }
+    if (chain.length === 0 && fallbackSession !== undefined && fallbackSession !== '') chain.push(fallbackSession)
+    return chain
+  }
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    const named = effectiveToolName(exec.name, exec.arguments)
+    const errCode = !result.isError && result.value !== null && typeof result.value === 'object' ? (result.value as { code?: unknown }).code : undefined
+    const barrierUncertain = exec.name === 'a2a' && (errCode === 'journal-outcome-failed' || errCode === 'handler-error')
+    const via = result.isError || barrierUncertain
+      ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch|task_read)$/.test(named) ? `${named}:error` : barrierUncertain ? 'a2a:error' : '')
+      : toolTaint(named, result.value)
+    if (via !== '') markLineage(exec.agent, via)
+    return next()
+  })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -2853,7 +2885,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
   // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
-  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure() : undefined
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure({ journal: actionJournal }) : undefined
   const superagentRoleTools = new RoleTools({
     ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
