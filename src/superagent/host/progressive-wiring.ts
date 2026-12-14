@@ -164,7 +164,10 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
         granted: held.granted, blocked: held.blocked, allowedMcpServers: held.allowedMcpServers, peerMessage: held.peerMessage,
         agent: exec.agent, ...(exec.signal !== undefined ? { signal: exec.signal } : {}), transportName: A2A_ROOT_TOOL_NAME, ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
       }, args)
-      if (!outcome.ok) return { ok: false, code: outcome.code, error: outcome.error }
+      if (!outcome.ok) {
+        if (outcome.kind === 'error' && outcome.value !== undefined) return { ...json(outcome.value), ok: false }
+        return { ok: false, code: outcome.code, error: outcome.error }
+      }
       return outcome.kind === 'help' ? { ok: true, ...json(outcome.value) } : json(outcome.value)
     },
   } as never))

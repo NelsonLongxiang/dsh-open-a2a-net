@@ -500,4 +500,137 @@ describe('#909 S3h network/route & file/send — real tool equivalence, taint, r
     expect(routeHits).toBe(0)
     expect(fileSendHits).toBe(0)
   })
+
+  it('wired root `a2a` preserves exact structured failure payloads (grants/revoke/next on file/send, acceptance/task_id/code on network/route) and peer_content taint', async () => {
+    const dir = makeTempDir()
+    const sampleFile = join(dir, 'artifact.bin')
+    writeFileSync(sampleFile, 'structured failure payload check\n', 'utf8')
+
+    const ctx = new Context()
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    const blobStore = new BlobStore(join(dir, 'blobs-root-fail'))
+    const progressive = createProgressiveDisclosure()
+
+    let nextRouteFail: Record<string, unknown> & { [LOCAL_ROUTE]?: true } = {
+      ok: false,
+      acceptance: 'unknown',
+      task_id: 'task-uncertain-42',
+      error: 'connection reset after send',
+    }
+    let nextFileTrunkFail: Record<string, unknown> & { [LOCAL_ROUTE]?: true } = {
+      ok: false,
+      acceptance: 'unknown',
+      task_id: 'task-file-uncertain-9',
+      error: 'peer timed out after ingress',
+    }
+
+    createActTools({
+      ctx,
+      config: { team: 'host-a', routeTimeoutMs: 60_000 } as never,
+      logger: { info: () => {}, warn: () => {}, error: () => {} } as never,
+      sessionNodes: new Map(),
+      joinedSessions: new JoinedSessions(join(dir, 'joined-fail.json')),
+      exposureStore: new ExposureStore(join(dir, 'exposure-fail.json')),
+      reportRing: [],
+      recordTeamAudit: () => {},
+      a2aJoinGateRefusal: () => {},
+      id8: id => id.slice(0, 8),
+      routeTrunk: async () => nextRouteFail as never,
+      alias: progressive.alias,
+    }).registerRoute()
+
+    createFileTools({
+      ctx,
+      config: { apiKey: '', team: 'host-a', linkKeys: [] } as never,
+      blobStore,
+      canvasMembersOf: () => [],
+      ownCardUrl: () => 'http://host-a.example:3080/.well-known/agent-card.json',
+      sessionTeamOf: () => 'host-a/11111111',
+      a2aJoinGateRefusal: () => {},
+      routeTrunk: async () => nextFileTrunkFail as never,
+      peerFetch: globalThis.fetch,
+      originClaimHeaders: () => ({}),
+      alias: progressive.alias,
+    }).registerFileSend()
+
+    const roles = new RoleTools({
+      progressive: progressive.roleHooks,
+      roleOf: () => undefined,
+      agentOf: () => undefined,
+      logger: { warn: () => {} },
+    })
+    expect(progressive.finish(ctx, roles, () => {}).rootRegistered).toBe(true)
+
+    const legacyRoute = ctx.tools.get('a2a_route') as unknown as RegisteredLegacyTool
+    const legacyFileSend = ctx.tools.get('a2a_file_send') as unknown as RegisteredLegacyTool
+    const rootTool = ctx.tools.get('a2a') as unknown as {
+      execute: (args: unknown, exec: unknown) => Promise<Record<string, unknown>>
+      output: { presentationMeta: (args: unknown, value: unknown) => Record<string, unknown> }
+    }
+    const plainExec = { agent: { id: 'session-plain', workspace: dir } }
+
+    // 1. file/send failure with live grants (unknown delivery status): root preserves grants, revoke, acceptance, task_id, next, peer_content verbatim.
+    const liveArgs = { paths: [sampleFile], team: 'peer-live/canvas/ops' }
+    const directLive = await legacyFileSend.execute(liveArgs, plainExec) as Record<string, unknown>
+    const rootLiveCall = { domain: 'file', action: 'send', params: liveArgs }
+    const rootLive = await rootTool.execute(rootLiveCall, plainExec)
+    const stripExpiry = (r: Record<string, unknown>) => ({
+      ...r,
+      files: Array.isArray(r.files) ? (r.files as Array<Record<string, unknown>>).map(({ expiresAt: _e, ...rest }) => rest) : r.files,
+    })
+    expect(stripExpiry(rootLive)).toEqual(stripExpiry(directLive))
+    expect(rootLive).toMatchObject({
+      ok: false,
+      grants: 'live',
+      acceptance: 'unknown',
+      task_id: 'task-file-uncertain-9',
+      peer_content: true,
+    })
+    expect(Array.isArray(rootLive.revoke) && (rootLive.revoke as unknown[]).length === 1).toBe(true)
+    expect(typeof rootLive.next === 'string' && rootLive.next.includes('a2a_file_revoke')).toBe(true)
+    expect(rootTool.output.presentationMeta(rootLiveCall, rootLive)).toEqual({ a2aPeerContent: true, a2aOutboundBody: false })
+
+    // 2. file/send local refusal with rolled-back grants: root preserves grants='rolled-back', rolled_back, next, peer_content=false verbatim.
+    nextFileTrunkFail = { [LOCAL_ROUTE]: true, ok: false, error: 'local target missing' }
+    const rbArgs = { paths: [sampleFile], team: 'peer-rb/canvas/ops' }
+    const directRb = await legacyFileSend.execute(rbArgs, plainExec) as Record<string, unknown>
+    const rootRbCall = { domain: 'file', action: 'send', params: rbArgs }
+    const rootRb = await rootTool.execute(rootRbCall, plainExec)
+    expect(stripExpiry(rootRb)).toEqual(stripExpiry(directRb))
+    expect(rootRb).toMatchObject({
+      ok: false,
+      grants: 'rolled-back',
+      rolled_back: 1,
+      kept_pre_existing: 0,
+      kept_concurrent: 0,
+      peer_content: false,
+    })
+    expect(typeof rootRb.next === 'string').toBe(true)
+    expect(rootTool.output.presentationMeta(rootRbCall, rootRb)).toEqual({ a2aPeerContent: false, a2aOutboundBody: false })
+
+    // 3. network/route failure with unknown delivery status: root preserves acceptance, task_id, error, peer_content=true verbatim.
+    const unknownRouteArgs = { team: 'peer-z/11111111', message: 'check' }
+    const directUnknownRoute = await legacyRoute.execute(unknownRouteArgs, plainExec)
+    const rootUnknownCall = { domain: 'network', action: 'route', params: unknownRouteArgs }
+    const rootUnknownRoute = await rootTool.execute(rootUnknownCall, plainExec)
+    expect(rootUnknownRoute).toEqual(directUnknownRoute)
+    expect(rootUnknownRoute).toMatchObject({
+      ok: false,
+      acceptance: 'unknown',
+      task_id: 'task-uncertain-42',
+      error: 'connection reset after send',
+      peer_content: true,
+    })
+    expect(rootTool.output.presentationMeta(rootUnknownCall, rootUnknownRoute)).toEqual({ a2aPeerContent: true, a2aOutboundBody: false })
+
+    // 4. network/route bare process-face local refusal: root preserves numeric code -32000, error, peer_content=false verbatim.
+    const procArgs = { team: 'host-a', message: 'bad target' }
+    const directProc = await legacyRoute.execute(procArgs, plainExec)
+    const rootProcCall = { domain: 'network', action: 'route', params: procArgs }
+    const rootProc = await rootTool.execute(rootProcCall, plainExec)
+    expect(rootProc).toEqual(directProc)
+    expect(rootProc).toMatchObject({ ok: false, code: -32000, peer_content: false })
+    expect(rootTool.output.presentationMeta(rootProcCall, rootProc)).toEqual({ a2aPeerContent: false, a2aOutboundBody: false })
+  })
 })
