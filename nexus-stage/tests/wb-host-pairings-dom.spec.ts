@@ -1,0 +1,187 @@
+// @vitest-environment jsdom
+/**
+ * #838 S2e: browser-owner host-pairing panel DOM & strict parser tests.
+ * Verifies XSS-safe text rendering, malformed-row fail-closed filtering, invite generation,
+ * pending accept/reject, bilateral link-check, unpair/revoke with opt-in rollback, and refusal display.
+ */
+import { describe, expect, it, vi } from 'vitest'
+import {
+  createHostPairingsPanel,
+  hostPairStateOf,
+  pairedHostOf,
+  pendingHostPairOf,
+} from '../src/wb-host-pairings.ts'
+
+const XSS = '<img src=x onerror="window.__pwned=1">'
+const FP64_OWN = 'a'.repeat(64)
+const FP64_PEER = 'b'.repeat(64)
+const flush = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve() }
+const button = (root: Element, text: string): HTMLButtonElement =>
+  Array.from(root.querySelectorAll('button')).find(b => (b.textContent ?? '') === text)!
+
+function pendingRow(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    pairId: 'pair_0123456789abcdef',
+    source: '10.0.0.2',
+    fromUrl: 'http://10.0.0.2:3080',
+    peer: {
+      id: 'peer@bbbbbbbb',
+      name: `peer-host${XSS}`,
+      team: 'peer',
+      fp8: 'bbbbbbbb',
+      fingerprint: FP64_PEER,
+    },
+    ops: [{ op: 'network.peer.add', params: { url: 'http://10.0.0.2:3080' } }],
+    receivedAt: Date.parse('2026-12-14T10:00:00.000Z'),
+    expires: Date.parse('2026-12-15T10:00:00.000Z'),
+    ...over,
+  }
+}
+
+function pairedRow(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'pair_fedcba9876543210',
+    name: `paired-host${XSS}`,
+    team: 'ops',
+    baseUrl: 'http://10.0.0.3:3080',
+    fingerprint: 'cccccccc',
+    pairedAt: '2026-12-14T08:00:00.000Z',
+    revokedAt: null,
+    appliedNetwork: { addedPeers: ['http://10.0.0.3:3080'] },
+    ...over,
+  }
+}
+
+function snapshot(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ok: true,
+    own: {
+      hostId: 'dsh@aaaaaaaa',
+      team: 'dsh',
+      fp8: 'aaaaaaaa',
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080'],
+    },
+    autoAdmit: false,
+    canLinkCheck: true,
+    pending: [],
+    paired: { ok: true, peers: [] },
+    ...over,
+  }
+}
+
+describe('#838 S2e host pairings panel', () => {
+  it('strict parsers reject malformed rows, unsafe URLs, and invalid fingerprints', () => {
+    expect(pendingHostPairOf(pendingRow())).toMatchObject({ pairId: 'pair_0123456789abcdef' })
+    expect(pendingHostPairOf(pendingRow({ pairId: 'bad-id' }))).toBeUndefined()
+    expect(pendingHostPairOf(pendingRow({ fromUrl: 'javascript:alert(1)' }))).toBeUndefined()
+    expect(pendingHostPairOf(pendingRow({ fromUrl: 'http://user:pass@10.0.0.2:3080' }))).toBeUndefined()
+    expect(pendingHostPairOf(pendingRow({ peer: { name: 'p', team: 't', fp8: 'bbbbbbbb', fingerprint: 'short' } }))).toBeUndefined()
+    expect(pendingHostPairOf(pendingRow({ ops: 'not-an-array' }))).toBeUndefined()
+
+    expect(pairedHostOf(pairedRow())).toMatchObject({ id: 'pair_fedcba9876543210', hasAppliedNetwork: true })
+    expect(pairedHostOf(pairedRow({ id: 'bad' }))).toBeUndefined()
+    expect(pairedHostOf(pairedRow({ baseUrl: 'ftp://10.0.0.3' }))).toBeUndefined()
+    expect(pairedHostOf(pairedRow({ fingerprint: 'zzzzzzzz' }))).toBeUndefined()
+    expect(pairedHostOf(pairedRow({ appliedNetwork: {} }))).toMatchObject({ hasAppliedNetwork: false })
+
+    const unreadable = hostPairStateOf(snapshot({ paired: { ok: false, code: 'unreadable' } }))
+    expect(unreadable?.paired).toEqual({ ok: false, code: 'unreadable' })
+    expect(hostPairStateOf({ ok: false })).toBeUndefined()
+  })
+
+  it('renders host identity, full fingerprints, ops, and paired hosts as safe text (zero HTML injection)', async () => {
+    const panel = createHostPairingsPanel({
+      read: async () => ({ status: 200, body: snapshot({ pending: [pendingRow()], paired: { ok: true, peers: [pairedRow()] } }) }),
+      act: async () => ({ status: 200, body: { ok: true } }),
+    })
+    document.body.replaceChildren(panel.root)
+    await panel.refresh(); await flush()
+
+    expect(panel.waiting()).toBe(1)
+    expect(panel.root.querySelector('img')).toBeNull()
+    expect(panel.root.textContent).toContain(XSS)
+    expect(panel.root.textContent).toContain(FP64_OWN)
+    expect(panel.root.textContent).toContain(FP64_PEER)
+    expect(panel.root.textContent).toContain('network.peer.add(url=http://10.0.0.2:3080)')
+    expect(panel.root.textContent).toContain('http://10.0.0.3:3080')
+  })
+
+  it('surfaces unreadable paired-peers.json explicitly instead of rendering an empty list', async () => {
+    const panel = createHostPairingsPanel({
+      read: async () => ({ status: 200, body: snapshot({ paired: { ok: false, code: 'unreadable' } }) }),
+      act: async () => ({ status: 200, body: { ok: true } }),
+    })
+    document.body.replaceChildren(panel.root)
+    await panel.refresh(); await flush()
+    expect(panel.root.textContent).toContain('配对记录文件不可读（unreadable）')
+  })
+
+  it('dispatches invite, accept (with verifyLink), reject, link-check, unpair, and revoke with opt-in rollback', async () => {
+    let state = snapshot({ pending: [pendingRow()], paired: { ok: true, peers: [pairedRow()] } })
+    const act = vi.fn(async (body: Record<string, unknown>) => {
+      if (body.action === 'invite') {
+        return { status: 200, body: { ok: true, invite: { v: 1, code: 'ABCD1234', fingerprint: FP64_OWN, addresses: ['http://10.0.0.1:3080'], expires: Date.parse('2026-12-14T12:15:00.000Z') } } }
+      }
+      if (body.action === 'accept') {
+        state = snapshot({ pending: [], paired: { ok: true, peers: [pairedRow()] } })
+        return { status: 200, body: { ok: true, linkCheck: { ok: true, outbound: { status: 'ok' }, inbound: { status: 'ok' } } } }
+      }
+      if (body.action === 'link-check') {
+        return { status: 200, body: { ok: true, linkCheck: { ok: false, outbound: { status: 'ok' }, inbound: { status: 'degraded', reason: 'audience-miss' } } } }
+      }
+      return { status: 200, body: { ok: true } }
+    })
+    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act })
+    document.body.replaceChildren(panel.root)
+    await panel.refresh(); await flush()
+
+    button(panel.root, '生成一次性邀请码').click(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'invite' })
+    expect(panel.root.textContent).toContain('ABCD1234')
+
+    button(panel.root, '同意配对').click(); await flush(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'accept', pairId: 'pair_0123456789abcdef', verifyLink: true })
+    expect(panel.root.textContent).toContain('双向通过')
+    expect(panel.waiting()).toBe(0)
+
+    button(panel.root, '双向体检').click(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'link-check', id: 'pair_fedcba9876543210' })
+    expect(panel.root.textContent).toContain('degraded(audience-miss)')
+
+    const checkbox = panel.root.querySelector('input[type="checkbox"]') as HTMLInputElement
+    checkbox.checked = true
+    button(panel.root, '解除配对').click(); await flush(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'unpair', id: 'pair_fedcba9876543210', rollbackNetwork: true })
+
+    button(panel.root, '吊销').click(); await flush(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'revoke', id: 'pair_fedcba9876543210' })
+
+    // Verify reject path on a fresh pending proposal.
+    state = snapshot({ pending: [pendingRow({ pairId: 'pair_1111222233334444' })] })
+    await panel.refresh(); await flush()
+    button(panel.root, '拒绝').click(); await flush(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'reject', pairId: 'pair_1111222233334444' })
+  })
+
+  it('displays browser-owner 401/403 and host refusal error + next step honestly', async () => {
+    const read403 = createHostPairingsPanel({
+      read: async () => ({ status: 403, body: { ok: false, code: 'owner-proof', error: 'browser owner login required', next: 'sign in as the host owner in the browser' } }),
+      act: async () => ({ status: 403, body: { ok: false } }),
+    })
+    document.body.replaceChildren(read403.root)
+    await read403.refresh(); await flush()
+    expect(read403.root.textContent).toContain('需要你在这台节点的浏览器里以属主身份登录')
+    expect(read403.root.textContent).toContain('sign in as the host owner in the browser')
+
+    const act409 = createHostPairingsPanel({
+      read: async () => ({ status: 200, body: snapshot({ pending: [pendingRow()] }) }),
+      act: async () => ({ status: 409, body: { ok: false, code: 'exists', error: 'host already paired', next: 'unpair the existing record first' } }),
+    })
+    document.body.replaceChildren(act409.root)
+    await act409.refresh(); await flush()
+    button(act409.root, '同意配对').click(); await flush()
+    expect(act409.root.textContent).toContain('host already paired')
+    expect(act409.root.textContent).toContain('unpair the existing record first')
+  })
+})
