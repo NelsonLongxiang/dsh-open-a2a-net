@@ -83,8 +83,8 @@ export interface PairFaceDeps {
   readonly fetchCard: (url: string) => Promise<A2aPeerCard | undefined>
   /** Outbound HTTP fetch honoring `config.isolated` and `redirect: 'manual'`. */
   readonly peerFetch: typeof globalThis.fetch
-  /** #838 S2d: optional read-only double-sided link-check client (`linkCheckPeer` in src/index.ts), invoked only when opted in (`verifyLink: true` or `action: "link-check"`). */
-  readonly linkCheck?: (peerUrl: string) => Promise<Record<string, unknown>>
+  /** #838 S2d: optional read-only link-check client (`linkCheckPeer` in src/index.ts), invoked with `{ bilateral: true }` only when opted in (`verifyLink: true` or `action: "link-check"`). */
+  readonly linkCheck?: (peerUrl: string, options?: { readonly bilateral?: boolean }) => Promise<Record<string, unknown>>
   /** #838 S2b: opt-in switch (default false); when false, `accept` refuses any `admit` request and never writes to canvases. */
   readonly autoAdmitEnabled?: () => boolean
   /** #838 S2b / S2c: receiver-side canvas member & superagent requester admission and pair-grant revocation. */
@@ -184,6 +184,105 @@ export function pairRefusalNext(code: string): string {
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export interface LinkCheckDirectionResult {
+  readonly ok: boolean
+  readonly status: string
+  readonly peer: string
+  readonly reason?: string
+  readonly audienceMisses?: readonly unknown[]
+  readonly httpStatus?: number
+  readonly error?: string
+  readonly answer?: Record<string, unknown>
+}
+
+export interface BilateralLinkCheckResult {
+  readonly ok: boolean
+  readonly status: string
+  readonly bilateral: true
+  readonly peer: string
+  readonly outbound: LinkCheckDirectionResult
+  readonly inbound: LinkCheckDirectionResult
+  readonly reasons: readonly string[]
+}
+
+function evaluateLinkCheckDirection(raw: Record<string, unknown>, peer: string): LinkCheckDirectionResult {
+  const status = typeof raw.status === 'string' ? raw.status : 'error'
+  const answer = isRecord(raw.answer) ? raw.answer : undefined
+  const you = answer !== undefined && isRecord(answer.you) ? answer.you : undefined
+  const misses = Array.isArray(you?.audienceMisses)
+    ? you.audienceMisses
+    : Array.isArray(raw.audienceMisses)
+      ? raw.audienceMisses
+      : []
+  const httpStatus = typeof raw.httpStatus === 'number' ? raw.httpStatus : undefined
+  const error = typeof raw.error === 'string' ? raw.error : undefined
+  const rawReason = typeof raw.reason === 'string' ? raw.reason : undefined
+
+  if (status === 'ok' && misses.length > 0) {
+    return {
+      ok: false,
+      status: 'degraded',
+      peer,
+      reason: 'audience-miss',
+      audienceMisses: misses,
+      ...(answer !== undefined ? { answer } : {}),
+    }
+  }
+  if (status === 'degraded') {
+    return {
+      ok: false,
+      status: 'degraded',
+      peer,
+      reason: rawReason ?? (misses.length > 0 ? 'audience-miss' : 'degraded'),
+      ...(misses.length > 0 ? { audienceMisses: misses } : {}),
+      ...(answer !== undefined ? { answer } : {}),
+    }
+  }
+  if (status === 'ok') {
+    if (answer !== undefined && (answer.ok === false || (you !== undefined && you.inPeers === false))) {
+      return { ok: false, status: 'degraded', peer, reason: 'peer-not-admitted', answer }
+    }
+    return { ok: true, status: 'ok', peer, ...(answer !== undefined ? { answer } : {}) }
+  }
+  return {
+    ok: false,
+    status,
+    peer,
+    ...(rawReason !== undefined ? { reason: rawReason } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(error !== undefined ? { error } : {}),
+    ...(answer !== undefined ? { answer } : {}),
+  }
+}
+
+/**
+ * #838 S2d: combine both directions of a bilateral link-check (local -> peer `outbound` AND peer -> local `inbound`
+ * carried in `answer.reverse`). Reports `ok: true, status: 'ok'` ONLY when BOTH directions succeed with empty
+ * `you.audienceMisses`; degrades with explicit `reasons` otherwise.
+ */
+export function evaluateBilateralLinkCheck(peer: string, rawOutbound: Record<string, unknown>): BilateralLinkCheckResult {
+  const outbound = evaluateLinkCheckDirection(rawOutbound, peer)
+  const rawAnswer = isRecord(rawOutbound.answer) ? rawOutbound.answer : undefined
+  let inbound: LinkCheckDirectionResult
+  if (rawAnswer === undefined) {
+    inbound = { ok: false, status: 'skipped', peer, reason: 'outbound-failed' }
+  } else if (!isRecord(rawAnswer.reverse)) {
+    inbound = { ok: false, status: 'unsupported', peer, reason: 'peer-did-not-return-reverse' }
+  } else {
+    const revPeer = typeof rawAnswer.reverse.peer === 'string' ? rawAnswer.reverse.peer : peer
+    inbound = evaluateLinkCheckDirection(rawAnswer.reverse, revPeer)
+  }
+
+  const reasons: string[] = []
+  if (!outbound.ok) reasons.push(`outbound:${outbound.reason ?? outbound.status}`)
+  if (!inbound.ok) reasons.push(`inbound:${inbound.reason ?? inbound.status}`)
+  const ok = outbound.ok && inbound.ok
+  const status = ok
+    ? 'ok'
+    : (outbound.status === 'ok' || outbound.status === 'degraded' ? 'degraded' : outbound.status)
+  return { ok, status, bilateral: true, peer, outbound, inbound, reasons }
+}
 
 const cleanText = (value: unknown, fallback: string): string => {
   const s = typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback.trim()
@@ -813,15 +912,20 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
 
           pendingPairs.take(pairId)
           if (validatedAdmission !== undefined) d.canvasAdmit?.onPairChanged?.()
-          let linkCheck: Record<string, unknown> | undefined
+          let linkCheck: BilateralLinkCheckResult | Record<string, unknown> | undefined
           if (verifyLink) {
             if (d.linkCheck === undefined) {
-              linkCheck = { status: 'unavailable', peer: waiting.proposal.fromUrl }
+              linkCheck = { ok: false, status: 'unavailable', bilateral: true, peer: waiting.proposal.fromUrl, reasons: ['link-check-unavailable'] }
             } else {
               try {
-                linkCheck = await d.linkCheck(waiting.proposal.fromUrl)
+                const raw = await d.linkCheck(waiting.proposal.fromUrl, { bilateral: true })
+                linkCheck = evaluateBilateralLinkCheck(waiting.proposal.fromUrl, raw)
               } catch (error) {
-                linkCheck = { status: 'error', peer: waiting.proposal.fromUrl, error: error instanceof Error ? error.message : String(error) }
+                linkCheck = evaluateBilateralLinkCheck(waiting.proposal.fromUrl, {
+                  status: 'error',
+                  peer: waiting.proposal.fromUrl,
+                  error: error instanceof Error ? error.message : String(error),
+                })
               }
             }
           }
@@ -907,6 +1011,8 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
               }
             }
           }
+          // INVARIANT: keep the stretch from `d.writeNetwork(rollbackPlan.patch)` above to `pairedPeers.revoke`/`unpair`
+          // below strictly synchronous (NO `await`), so no concurrent config edit can interleave before `restorePatch`.
           let result: ReturnType<PairedPeers['revoke']>
           try {
             result = action === 'revoke'
@@ -974,11 +1080,16 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
             refuseControl(res, 409, 'revoked', `paired peer ${id} is revoked`)
             return
           }
-          let linkCheck: Record<string, unknown>
+          let linkCheck: BilateralLinkCheckResult
           try {
-            linkCheck = await d.linkCheck(found.baseUrl)
+            const raw = await d.linkCheck(found.baseUrl, { bilateral: true })
+            linkCheck = evaluateBilateralLinkCheck(found.baseUrl, raw)
           } catch (error) {
-            linkCheck = { status: 'error', peer: found.baseUrl, error: error instanceof Error ? error.message : String(error) }
+            linkCheck = evaluateBilateralLinkCheck(found.baseUrl, {
+              status: 'error',
+              peer: found.baseUrl,
+              error: error instanceof Error ? error.message : String(error),
+            })
           }
           sendJson(res, 200, { ok: true, id, peer: found.baseUrl, linkCheck })
           return

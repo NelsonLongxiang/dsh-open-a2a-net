@@ -9,10 +9,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { encodePublicKey } from '../../src/card.ts'
-import { registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
+import { evaluateBilateralLinkCheck, registerPairFaces, type PairFaceDeps } from '../../src/faces/pair.ts'
 import { hostKeyFingerprint, type PairInvite } from '../../src/pair-intake.ts'
 import {
   computePairedNetworkDelta,
@@ -218,8 +218,9 @@ describe('#838 S2d PairedPeers appliedNetwork persistence & validation', () => {
 })
 
 async function mountPairFace(options: {
-  readonly linkCheck?: (peerUrl: string) => Promise<Record<string, unknown>>
+  readonly linkCheck?: (peerUrl: string, opts?: { readonly bilateral?: boolean }) => Promise<Record<string, unknown>>
   readonly failWriteNetwork?: () => string | undefined
+  readonly onWriteNetwork?: (patch: Record<string, unknown>) => void
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pair-face-s2d-'))
   const ownKey = genKey()
@@ -252,6 +253,7 @@ async function mountPairFace(options: {
       const fail = options.failWriteNetwork?.()
       if (fail !== undefined) return { ok: false, error: fail }
       network = { ...network, ...patch }
+      options.onWriteNetwork?.(patch)
       return { ok: true }
     },
     pairedPeersPath,
@@ -365,13 +367,56 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
         },
       })
       expect(m.getNetwork().peers).toEqual(['https://existing.example'])
+      expect(m.getNetwork().originClaimAudiences).toEqual(['https://existing-aud.example'])
       expect(((await m.get()).body.paired as { peers: unknown[] }).peers).toHaveLength(0)
     } finally {
       await m.close()
     }
   })
 
-  it('atomically restores network config if paired-peers.json persist fails during rollbackNetwork', async () => {
+  it('restores network config when paired-peers.json persist throws (catch) or returns !ok during rollbackNetwork, and allows clean retry', async () => {
+    let corruptOnNextWrite = false
+    const m = await mountPairFace({
+      onWriteNetwork: () => {
+        if (corruptOnNextWrite) {
+          corruptOnNextWrite = false
+          writeFileSync(m.pairedPeersPath, '{corrupt-midflight')
+        }
+      },
+    })
+    try {
+      const prop = await m.post({ action: 'propose', invite: m.fakeInvite(), targetUrl: 'https://peer-b.example' })
+      expect(prop.status).toBe(200)
+      const pairId = prop.body.pairId as string
+      expect(m.getNetwork().peers).toEqual(['https://existing.example', 'https://peer-b.example'])
+      const saved = readFileSync(m.pairedPeersPath, 'utf8')
+
+      // Path A: pairedPeers.unpair throws mid-flight (EACCES) -> 500 write-failed, network restored, row & appliedNetwork preserved, retry succeeds!
+      const spy = vi.spyOn(PairedPeers.prototype, 'unpair').mockImplementationOnce(() => { throw new Error('EACCES: permission denied') })
+      const threw = await m.post({ action: 'unpair', id: pairId, rollbackNetwork: true })
+      spy.mockRestore()
+      expect(threw).toMatchObject({ status: 500, body: { ok: false, code: 'write-failed' } })
+      expect(m.getNetwork().peers).toEqual(['https://existing.example', 'https://peer-b.example'])
+      expect(((await m.get()).body.paired as { peers: Array<{ appliedNetwork?: unknown }> }).peers[0]?.appliedNetwork).toBeDefined()
+
+      // Path B: pairedPeers.unpair returns !ok (unreadable after writeNetwork) -> 503, network restored!
+      corruptOnNextWrite = true
+      const notOk = await m.post({ action: 'unpair', id: pairId, rollbackNetwork: true })
+      expect(notOk).toMatchObject({ status: 503, body: { ok: false, code: 'unreadable' } })
+      expect(m.getNetwork().peers).toEqual(['https://existing.example', 'https://peer-b.example'])
+
+      // Restore valid file and retry -> succeeds 200, removes peer-b, preserves pre-existing peer & audience.
+      writeFileSync(m.pairedPeersPath, saved)
+      const retried = await m.post({ action: 'unpair', id: pairId, rollbackNetwork: true })
+      expect(retried).toMatchObject({ status: 200, body: { ok: true, networkRolledBack: { removedPeers: ['https://peer-b.example'] } } })
+      expect(m.getNetwork().peers).toEqual(['https://existing.example'])
+      expect(m.getNetwork().originClaimAudiences).toEqual(['https://existing-aud.example'])
+    } finally {
+      await m.close()
+    }
+  })
+
+  it('refuses unreadable file (503) and unpair on tombstone (409) without touching network, while follow-up revoke(rollbackNetwork) is idempotent', async () => {
     const m = await mountPairFace()
     try {
       const prop = await m.post({ action: 'propose', invite: m.fakeInvite(), targetUrl: 'https://peer-b.example' })
@@ -385,8 +430,7 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
       expect((await m.post({ action: 'unpair', id: pairId, rollbackNetwork: true })).status).toBe(503)
       expect(m.getNetwork().peers).toEqual(['https://existing.example', 'https://peer-b.example'])
 
-      // Restore valid file, then force revoke() fail-safe via non-empty directory at pairedPeersPath? No, list() reads it first.
-      // Verify revoke without rollbackNetwork -> unpair on tombstone refuses 409 WITHOUT touching network -> follow-up revoke with rollbackNetwork rolls back once!
+      // Restore valid file, revoke without rollbackNetwork -> unpair on tombstone refuses 409 WITHOUT touching network -> follow-up revoke with rollbackNetwork rolls back once!
       writeFileSync(m.pairedPeersPath, saved)
       expect((await m.post({ action: 'revoke', id: pairId })).status).toBe(200)
       expect(m.getNetwork().peers).toEqual(['https://existing.example', 'https://peer-b.example'])
@@ -408,10 +452,19 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
     }
   })
 
-  it('action: "link-check" enforces browser-owner-only, active-peer-only, and delegates to linkCheck dep', async () => {
-    const calls: string[] = []
+  it('action: "link-check" enforces browser-owner-only, active-peer-only, requests bilateral check, and degrades on non-empty audienceMisses or failed reverse', async () => {
+    const calls: Array<{ peerUrl: string; bilateral?: boolean }> = []
+    let nextReply: Record<string, unknown> = {
+      status: 'ok',
+      peer: 'https://peer-b.example',
+      answer: {
+        ok: true,
+        you: { caller: 'alpha', inPeers: true, audienceMisses: [] },
+        reverse: { status: 'ok', peer: 'http://127.0.0.1:1', answer: { ok: true, you: { caller: 'beta', inPeers: true, audienceMisses: [] } } },
+      },
+    }
     const m = await mountPairFace({
-      linkCheck: async peerUrl => { calls.push(peerUrl); return { status: 'ok', peer: peerUrl } },
+      linkCheck: async (peerUrl, opts) => { calls.push({ peerUrl, bilateral: opts?.bilateral }); return nextReply },
     })
     try {
       expect((await m.get()).body.canLinkCheck).toBe(true)
@@ -424,21 +477,111 @@ describe('#838 S2d control face rollbackNetwork & link-check gates', () => {
       expect((await m.post({ action: 'link-check', id: 'pair_0000000000000000' })).status).toBe(404)
       expect(calls).toEqual([])
 
-      // Active paired peer succeeds and calls linkCheck with pinned baseUrl.
+      // Both directions clean -> ok: true, status: 'ok', bilateral: true.
       const ok = await m.post({ action: 'link-check', id: pairId })
-      expect(ok).toMatchObject({ status: 200, body: { ok: true, id: pairId, peer: 'https://peer-b.example', linkCheck: { status: 'ok', peer: 'https://peer-b.example' } } })
-      expect(calls).toEqual(['https://peer-b.example'])
+      expect(ok).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          id: pairId,
+          peer: 'https://peer-b.example',
+          linkCheck: { ok: true, status: 'ok', bilateral: true, outbound: { ok: true, status: 'ok' }, inbound: { ok: true, status: 'ok' }, reasons: [] },
+        },
+      })
+      expect(calls).toEqual([{ peerUrl: 'https://peer-b.example', bilateral: true }])
+
+      // HTTP 200 with non-empty outbound audienceMisses MUST NOT be judged ok!
+      const miss = [{ audience: 'https://peer-b.example', count: 3, lastAt: '2026-12-10T00:00:00.000Z' }]
+      nextReply = {
+        status: 'ok',
+        peer: 'https://peer-b.example',
+        answer: {
+          ok: true,
+          you: { caller: 'alpha', inPeers: true, audienceMisses: miss },
+          reverse: { status: 'ok', peer: 'http://127.0.0.1:1', answer: { ok: true, you: { caller: 'beta', inPeers: true, audienceMisses: [] } } },
+        },
+      }
+      const degradedOut = await m.post({ action: 'link-check', id: pairId })
+      expect(degradedOut).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          linkCheck: {
+            ok: false,
+            status: 'degraded',
+            outbound: { ok: false, status: 'degraded', reason: 'audience-miss', audienceMisses: miss },
+            inbound: { ok: true, status: 'ok' },
+            reasons: ['outbound:audience-miss'],
+          },
+        },
+      })
+
+      // Outbound clean, inbound has non-empty audienceMisses -> degraded with inbound:audience-miss.
+      nextReply = {
+        status: 'ok',
+        peer: 'https://peer-b.example',
+        answer: {
+          ok: true,
+          you: { caller: 'alpha', inPeers: true, audienceMisses: [] },
+          reverse: { status: 'ok', peer: 'http://127.0.0.1:1', answer: { ok: true, you: { caller: 'beta', inPeers: true, audienceMisses: miss } } },
+        },
+      }
+      const degradedIn = await m.post({ action: 'link-check', id: pairId })
+      expect(degradedIn).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          linkCheck: {
+            ok: false,
+            status: 'degraded',
+            outbound: { ok: true, status: 'ok' },
+            inbound: { ok: false, status: 'degraded', reason: 'audience-miss', audienceMisses: miss },
+            reasons: ['inbound:audience-miss'],
+          },
+        },
+      })
+
+      // Outbound clean, peer omitted reverse (legacy host) -> NOT ok; inbound unsupported.
+      expect(evaluateBilateralLinkCheck('https://peer-b.example', {
+        status: 'ok',
+        peer: 'https://peer-b.example',
+        answer: { ok: true, you: { caller: 'alpha', inPeers: true, audienceMisses: [] } },
+      })).toMatchObject({
+        ok: false,
+        status: 'degraded',
+        outbound: { ok: true, status: 'ok' },
+        inbound: { ok: false, status: 'unsupported', reason: 'peer-did-not-return-reverse' },
+        reasons: ['inbound:peer-did-not-return-reverse'],
+      })
+
+      // Outbound clean, inbound refused -> NOT ok; reasons include inbound:refused.
+      expect(evaluateBilateralLinkCheck('https://peer-b.example', {
+        status: 'ok',
+        peer: 'https://peer-b.example',
+        answer: {
+          ok: true,
+          you: { caller: 'alpha', inPeers: true, audienceMisses: [] },
+          reverse: { status: 'refused', peer: 'http://127.0.0.1:1', httpStatus: 404 },
+        },
+      })).toMatchObject({
+        ok: false,
+        status: 'degraded',
+        outbound: { ok: true, status: 'ok' },
+        inbound: { ok: false, status: 'refused', httpStatus: 404 },
+        reasons: ['inbound:refused'],
+      })
 
       // Revoked peer refused 409 without making any network call.
+      const beforeRevokeCalls = calls.length
       expect((await m.post({ action: 'revoke', id: pairId })).status).toBe(200)
       expect((await m.post({ action: 'link-check', id: pairId })).status).toBe(409)
-      expect(calls).toEqual(['https://peer-b.example'])
+      expect(calls).toHaveLength(beforeRevokeCalls)
 
       // Corrupt paired-peers.json refused 503.
       rmSync(m.pairedPeersPath)
       mkdirSync(m.pairedPeersPath)
       expect((await m.post({ action: 'link-check', id: pairId })).status).toBe(503)
-      expect(calls).toEqual(['https://peer-b.example'])
+      expect(calls).toHaveLength(beforeRevokeCalls)
     } finally {
       await m.close()
     }

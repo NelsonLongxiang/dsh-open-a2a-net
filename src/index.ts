@@ -433,18 +433,28 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
-  /** #838 A: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose. */
-  async function linkCheckPeer(peer: string): Promise<Record<string, unknown>> {
+  /** #838 A / S2d: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
+  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean }): Promise<Record<string, unknown>> {
     // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
     // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
     // door reads fresh every time (the signer's separate staleness rule still applies).
     await readOwnCardNow()
     const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
-    const body = '{}'
+    const body = options?.bilateral === true ? '{"bilateral":true}' : '{}'
     const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
     try {
       const response = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(5_000) })
-      if (response.status === 200) return { status: 'ok', peer, answer: JSON.parse(await response.text()) as unknown }
+      if (response.status === 200) {
+        const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown } } | null
+        if (answer === null || typeof answer !== 'object' || answer.ok !== true) {
+          return { status: 'error', peer, error: 'unexpected link-check answer', answer }
+        }
+        const misses = Array.isArray(answer.you?.audienceMisses) ? answer.you.audienceMisses : []
+        if (misses.length > 0) {
+          return { status: 'degraded', peer, reason: 'audience-miss', audienceMisses: misses, answer }
+        }
+        return { status: 'ok', peer, answer }
+      }
       if (response.status === 429) return { status: 'rate-limited', peer }
       return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
     } catch (error) { return { status: 'unreachable', peer, error: error instanceof Error ? error.message : String(error) } }
@@ -4415,7 +4425,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
       boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
-      report: netDoctorReport, linkCheck: linkCheckPeer,
+      report: netDoctorReport, linkCheck: peer => linkCheckPeer(peer),
     })
     const pairNet = networkDeps(home, config as unknown as Record<string, unknown>)
     registerPairFaces(webServer, {

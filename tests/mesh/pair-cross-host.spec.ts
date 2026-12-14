@@ -601,7 +601,7 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
     }
   }, 30_000)
 
-  it('#838 S2d: opt-in verifyLink on accept + bidirectional action: "link-check" pass live between two hosts without restart, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
+  it('#838 S2d: single accept({ verifyLink: true }) verifies both directions live without restart, degrades on real audienceMisses, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
     const portA = await reservePort()
     const portB = await reservePort()
     const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', port: portA, sessionNodes: false, peers: ['https://preexisting-peer.example'] })
@@ -640,8 +640,8 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       const docAfterRollback = await (await fetch(`${a.baseUrl}/__dsh_a2a/net-doctor`)).json() as { rows: Array<{ key: string; running: unknown }> }
       expect(docAfterRollback.rows.find(r => r.key === 'peers')?.running).toEqual(['https://preexisting-peer.example'])
 
-      // 2. Fresh pair with opt-in verifyLink: true on accept -> live signed POST /a2a/link-check succeeds B -> A,
-      //    then action: "link-check" on Host A succeeds A -> B (bidirectional, zero restart).
+      // 2. Fresh pair with ONE single switch `accept({ pairId, verifyLink: true })`:
+      //    returns true bilateral verdict verifying BOTH outbound (B -> A) AND inbound (A -> B) in one call, zero restart!
       const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
       const prop2 = await postPair(a.baseUrl, { action: 'propose', invite: inv2, targetUrl: b.baseUrl })
       expect(prop2.status).toBe(200)
@@ -654,18 +654,52 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
           ok: true,
           pairId: pairId2,
           state: 'accepted',
-          linkCheck: { status: 'ok', peer: a.baseUrl },
+          linkCheck: {
+            ok: true,
+            status: 'ok',
+            bilateral: true,
+            peer: a.baseUrl,
+            outbound: { ok: true, status: 'ok', peer: a.baseUrl, answer: { ok: true, you: { caller: 'beta', inPeers: true, audienceMisses: [] } } },
+            inbound: { ok: true, status: 'ok', peer: b.baseUrl, answer: { ok: true, you: { caller: 'alpha', inPeers: true, audienceMisses: [] } } },
+            reasons: [],
+          },
         },
       })
 
-      const checkAtoB = await postPair(a.baseUrl, { action: 'link-check', id: pairId2 })
-      expect(checkAtoB).toMatchObject({
+      // 3. Real audience-miss degradation: sign a request from Host B to Host A with a wrong audience so Host A records a real
+      //    boundMiss for `beta`; bilateral link-check MUST degrade (`ok: false, status: 'degraded'`) and surface `audienceMisses`.
+      const keyB = createPrivateKey(readFileSync(join(b.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const missTarget = `${a.baseUrl}/a2a/direct`
+      const missBody = JSON.stringify({ team: 'alpha/canvas/missing', caller_session: 'beta/b0000001', task_id: 'aud-miss-probe', message: 'probe', wait: false })
+      await fetch(missTarget, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...signOriginClaim({ url: 'https://wrong-audience.example/a2a/direct', method: 'POST' }, { caller: 'beta', callerUrl: b.baseUrl, privateKey: keyB, unbound: true, now: Date.now() }),
+        },
+        body: missBody,
+      })
+
+      const degraded = await postPair(b.baseUrl, { action: 'link-check', id: pairId2 })
+      expect(degraded).toMatchObject({
         status: 200,
         body: {
           ok: true,
           id: pairId2,
-          peer: b.baseUrl,
-          linkCheck: { status: 'ok', peer: b.baseUrl },
+          peer: a.baseUrl,
+          linkCheck: {
+            ok: false,
+            status: 'degraded',
+            bilateral: true,
+            outbound: {
+              ok: false,
+              status: 'degraded',
+              reason: 'audience-miss',
+              audienceMisses: [expect.objectContaining({ audience: 'https://wrong-audience.example' })],
+            },
+            inbound: { ok: true, status: 'ok' },
+            reasons: ['outbound:audience-miss'],
+          },
         },
       })
     } finally {
