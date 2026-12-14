@@ -19,6 +19,8 @@ import type { A2aPeerCard, A2aRouteResult } from '../types.ts'
 import type { ForwardRequest } from '../direct-forward.ts'
 import { CanvasStore, isRemoteMemberRef, validRemoteMemberRef } from '../canvas-store.ts'
 import { homeCanvasTeam } from '../canvas-id.ts'
+import { splitQualifiedMember } from '../canvas-member.ts'
+import { validateWireHandoff, type TaskDelegation, type WireHandoffPayload } from '../task-delegation.ts'
 import { CLI_HANDLE_RE, type CliDepositStore } from '../cli-deposit.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
@@ -53,7 +55,7 @@ export type WireRefusalKey =
   | 'superagent-team' | 'canvas-create' | 'canvas-reserved' | 'canvas-member' | 'home-pin' | 'member-refused'
   | 'canvas-name' | 'canvas-op' | 'internal' | 'log-method' | 'unauthorized' | 'caller' | 'log-id'
   | 'session-unavailable' | 'team-message' | 'task-id' | 'recovery-consent' | 'recovery-fence' | 'router'
-  | 'acceptance-unknown' | 'cancel'
+  | 'acceptance-unknown' | 'cancel' | 'handoff'
 
 export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string {
   switch (key) {
@@ -84,6 +86,7 @@ export function wireFaceRefusalNext(key: WireRefusalKey | (string & {})): string
     case 'router': return 'send to the address named in error, or ask that team\'s owner, then retry'
     case 'acceptance-unknown': return 'do not resend yet; POST /a2a/query with task_id and fingerprint to learn whether it was accepted'
     case 'cancel': return 'send the cancellation from the original caller with a body-bound signed envelope'
+    case 'handoff': return 'send the cross-host handoff from the current active holder with a body-bound OriginClaim (wait: false) to a verified member of the same canvas'
     default: return 'read error, fix the request it names, then retry'
   }
 }
@@ -159,6 +162,12 @@ export interface WireDeps {
   readonly forwardDirect: (request: ForwardRequest) => Promise<A2aRouteResult>
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
+  /** #125 P2b: this host's Ed25519 public key (base64/PEM), used to verify inbound cross-host handoff tail bindings. */
+  readonly ownPublicKey?: string
+  /** #125 P2b: verify remote canvas membership from the authenticated sender host's signed full peer card. */
+  readonly peerCanvasMembersOf?: (signerKey: string, originUrl: string, canvas: string) => Promise<readonly string[] | undefined>
+  /** Short 8-char session handle suffix helper. */
+  readonly id8?: (id: string) => string
   readonly diagnoseCanvas: (team: string, reason: string, caller?: string) => Promise<string>
   readonly remoteCliProof: (handle: string, claim: Extract<OriginClaimResult, { ok: true }>) => Promise<RemoteCliProof | undefined>
   /** #282 S3: the basis for a receipt to a local CLI from a member frozen on this host's own forward, else undefined. */
@@ -741,6 +750,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             readonly task_id?: unknown
             readonly cancel_task_id?: unknown
             readonly request_recovery?:unknown
+            readonly handoff?: unknown
           }
           try {
             body = JSON.parse(rawBody.toString('utf8')) as typeof body; if (body === null || typeof body !== 'object' || Array.isArray(body)) throw new TypeError('direct body must be a JSON object') // #168: `null` read body.team in this async 'end' callback → unhandled rejection → host exit
@@ -916,6 +926,84 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
           const proofClause = callerProof === 'origin-claim' && claim.ok ? `已验证来源 ${originOf(claim.callerUrl)}`
             : callerProof === 'cli-identity' ? '未验证（cli-identity）' : `未验证（${callerProof}）`
           const directHeader = (from: string): string => `[A2A direct] (task ${taskId}) ${proofClause} ${sanitizeFromClause(from)} (routed to ${team}) sent:`
+          // #125 P2b: receiver-side fail-closed validation of a cross-host explicit handoff payload BEFORE
+          // idempotency claim, steer, or ledger mutation (prevents forged/tampered handoffs from poisoning taskId).
+          let verifiedHandoff: { readonly handoff: WireHandoffPayload; readonly tail: TaskDelegation } | undefined
+          if (body.handoff !== undefined) {
+            const refuseHandoff = (handoffCode: string, error: string): void => {
+              recordActivity('in', team, caller === '' ? 'anonymous' : caller, false)
+              const payload = JSON.stringify({
+                error,
+                code: -32000,
+                handoff_code: handoffCode,
+                team,
+                task_id: taskId,
+                task_status: 'TASK_STATE_FAILED',
+                delivered: false,
+                next: wireFaceRefusalNext('handoff'),
+              })
+              res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+              res.end(payload)
+            }
+            if (!noWait || parseReceipt(message) !== null || body.cancel_task_id !== undefined || body.request_recovery !== undefined) {
+              refuseHandoff('invalid-delegation', 'cross-host handoff requires async wait:false non-receipt delivery')
+              return
+            }
+            if (cliDeposits.get(mailTeam) !== undefined) {
+              refuseHandoff('cross-host-handoff-unsupported', 'CLI mailbox targets do not accept cross-host task handoff')
+              return
+            }
+            if (!d.ownPublicKey || !claim.ok || !claim.bound || claim.bodyBound !== true || callerProof !== 'origin-claim' || claim.cli === true || !isRootOriginUrl(claim.callerUrl)) {
+              refuseHandoff('invalid-delegation', 'cross-host handoff requires a body-bound verified OriginClaim from a host card')
+              return
+            }
+            const senderCardOrg = claim.card.canvasOrg
+            const shortId = d.id8 ?? ((id: string) => id.replace(/^session-/, '').slice(0, 8))
+            let verifiedRemoteMembers: readonly string[] | undefined
+            const rawHandoffCanvas = typeof (body.handoff as { canvas?: unknown })?.canvas === 'string'
+              ? (body.handoff as { canvas: string }).canvas
+              : ''
+            if (rawHandoffCanvas !== '' && d.peerCanvasMembersOf !== undefined) {
+              const localCanvas = parseCanvasTeamName(rawHandoffCanvas)
+              if (localCanvas === undefined || !canvasStore.hasTeam(localCanvas)) {
+                verifiedRemoteMembers = await d.peerCanvasMembersOf(claim.card.publicKey, originOf(claim.callerUrl), rawHandoffCanvas).catch(() => undefined)
+              }
+            }
+            const canvasMembersOf = (canvas: string): readonly string[] | undefined => {
+              const localCanvas = parseCanvasTeamName(canvas)
+              if (localCanvas !== undefined && canvasStore.hasTeam(localCanvas)) {
+                return canvasStore.membersOf(localCanvas).map(ref => splitQualifiedMember(ref)?.handle ?? (ref.includes('/') ? ref : `${config.team}/${shortId(ref)}`))
+              }
+              if (canvas === rawHandoffCanvas && verifiedRemoteMembers !== undefined) {
+                return verifiedRemoteMembers
+              }
+              if (Array.isArray(senderCardOrg)) {
+                for (const entry of senderCardOrg) {
+                  if (entry.team === canvas && Array.isArray(entry.members)) {
+                    return (entry.members as unknown[])
+                      .filter((m): m is string => typeof m === 'string')
+                      .map((ref: string) => splitQualifiedMember(ref)?.handle ?? ref)
+                  }
+                }
+              }
+              return undefined
+            }
+            const handoffVerdict = validateWireHandoff(body.handoff, {
+              taskId,
+              caller,
+              targetTeam: team,
+              callback,
+              claimOrigin: originOf(claim.callerUrl),
+              ownPublicKey: d.ownPublicKey,
+              ownHostLabel: session,
+              canvasMembersOf,
+            })
+            if (!handoffVerdict.ok) {
+              refuseHandoff(handoffVerdict.code, handoffVerdict.error)
+              return
+            }
+            verifiedHandoff = handoffVerdict
+          }
           if (refuseIfBudgetExhausted(req, res, team, caller, taskId, taskLedger)) return
           // Server-side idempotency (P3/B3): one key, one execution inside
           // the window. Same key + same payload ⇒ replay; different payload
@@ -1208,10 +1296,16 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             }
             const deliverInto = async (target: Agent): Promise<void> => {
               const from = caller === '' ? 'an unknown node' : caller
+              if (verifiedHandoff !== undefined && sessionTeamOf(target) !== verifiedHandoff.tail.to) {
+                refuseNoWait(`cross-host handoff target "${verifiedHandoff.tail.to}" resolved to unexpected session "${sessionTeamOf(target)}"`)
+                return
+              }
               // The receipt target: the caller's callback address when it
               // supplied one (a session node team — wake-on-route covers a
               // cold one), else the caller label as before.
-              const receiptTarget = callback !== '' ? callback : from
+              const receiptTarget = verifiedHandoff !== undefined
+                ? verifiedHandoff.handoff.receipt_target
+                : callback !== '' ? callback : from
               // gh#112 review: only a failed steer is a refusal. Once the
               // message is in the session, a failure in the bookkeeping that
               // follows must not record `failed` (a resend would read
@@ -1278,14 +1372,17 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 // nudge still apply to the TARGET side.
                 const receiptExpectation = receiptExpectationOf(receiptTarget)
                 // #114 S2: the row is born with its immutable authorization record.
+                const handoffOrigin = verifiedHandoff !== undefined && claim.ok
+                  ? verifiedHandoff.handoff.receipt_origin ?? originOf(claim.callerUrl)
+                  : undefined
                 const auth = buildAuthorization(admission, {
                   caller,
                   proof: callerProof,
-                  ...(claim.ok ? { claim: { caller: claim.caller, origin: originOf(claim.callerUrl) } } : {}),
-                  ...((admission.rule === 'remote-ref-cli'||admission.rule==='request-recovery') && claim.ok ? { carrierUrl: originOf(claim.callerUrl) } : {}), ...(narrow&&narrow.binding.caller===caller?{callerKey:narrow.binding.cliKey}:CLI_HANDLE_RE.test(caller)&&(cliProof?.key||claim.ok&&claim.cli===true)?{callerKey:cliProof?.key??(claim.ok?claim.card.publicKey:'')}:{}),
+                  ...(claim.ok ? { claim: { caller: claim.caller, origin: handoffOrigin ?? originOf(claim.callerUrl) } } : {}),
+                  ...(handoffOrigin !== undefined ? { carrierUrl: handoffOrigin } : (admission.rule === 'remote-ref-cli'||admission.rule==='request-recovery') && claim.ok ? { carrierUrl: originOf(claim.callerUrl) } : {}), ...(narrow&&narrow.binding.caller===caller?{callerKey:narrow.binding.cliKey}:CLI_HANDLE_RE.test(caller)&&(cliProof?.key||claim.ok&&claim.cli===true)?{callerKey:cliProof?.key??(claim.ok?claim.card.publicKey:'')}:{}),
                   ingress: 'wire',
                   allowlistVersion: admittedAt.version,
-                  target: team,
+                  target: verifiedHandoff !== undefined ? verifiedHandoff.handoff.canvas : team,
                   receiptTarget,
                   receivedAt: admittedAt.at,
                   // Audit only: a cold session's activation window also reads as running.
@@ -1297,7 +1394,28 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 // recorded on the row it settled. Booking it would leave a debt
                 // nothing can pay, and a nudge chasing an answer nobody owes.
                 if (!deliveredReceipt) {
-                  taskLedger.trackInbound(taskId, team, receiptTarget, contextId === '' ? undefined : contextId, receiptExpectation !== 'process-label', briefOf(message), auth, deliveredTo === team ? undefined : deliveredTo, String(target.id), consumedProbe)
+                  if (verifiedHandoff !== undefined) {
+                    const hostBDelegations = Object.freeze(
+                      verifiedHandoff.handoff.delegations.map((hop, idx, arr) =>
+                        idx === arr.length - 1 ? Object.freeze({ ...hop, toSessionId: String(target.id) }) : hop,
+                      ),
+                    )
+                    taskLedger.trackInbound(
+                      taskId,
+                      verifiedHandoff.handoff.canvas,
+                      receiptTarget,
+                      contextId === '' ? undefined : contextId,
+                      receiptExpectation !== 'process-label',
+                      briefOf(message),
+                      auth,
+                      verifiedHandoff.handoff.delivered_to,
+                      undefined,
+                      consumedProbe,
+                      hostBDelegations,
+                    )
+                  } else {
+                    taskLedger.trackInbound(taskId, team, receiptTarget, contextId === '' ? undefined : contextId, receiptExpectation !== 'process-label', briefOf(message), auth, deliveredTo === team ? undefined : deliveredTo, String(target.id), consumedProbe)
+                  }
                   if(acceptance!=='inserted')armReceiptAutosend(target, taskId, receiptTarget, message, steerFloor)
                   if(acceptance!=='inserted')armAsyncNudge(target, team, taskId, config.asyncNudgeDelayMs)
                 }
@@ -1308,6 +1426,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                 }
                 const payload = JSON.stringify({
                   ...(narrow?{recovery_delivery:'accepted'}:{}),
+                  ...(verifiedHandoff !== undefined ? { handoff_accepted: true } : {}),
                   routed: true,
                   delivered: true,
                   team,
@@ -1367,7 +1486,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                     deliver(live); return
                   }
                 }
-                if (wake?.kind === 'no-match') { await forwardMiss(noColdMatchText(team)); return }
+                if (wake?.kind === 'no-match' && verifiedHandoff === undefined) { await forwardMiss(noColdMatchText(team)); return }
                 refuseNoWait(wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), false)
               }
               await standardMiss()

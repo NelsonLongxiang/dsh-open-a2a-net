@@ -20,7 +20,7 @@
  */
 
 import type { TaskAuthorization, SettlementReason } from './task-auth.ts'
-import { activeDelegationHolder, validateLocalDelegation, type DelegationResult, type LocalDelegationInput } from './task-delegation.ts'
+import { activeDelegationHolder, parseDelegations, validateCrossHostDelegation, validateLocalDelegation, type CrossHostDelegationInput, type DelegationResult, type LocalDelegationInput, type TaskDelegation } from './task-delegation.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { writeTaskLedger } from './task-ledger-persistence.ts'
 import { safeObservationCode } from './nudge-observability.ts'
@@ -430,7 +430,7 @@ export class TaskLedger {
    * @param from - the caller's receipt target (label or callback address).
    * @param contextId - the delivery's conversation id, kept for follow-up routes (empty omits it).
    */
-  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean): void {
+  trackInbound(taskId: string, team: string, from: string, contextId?: string, receiptExpected?: boolean, brief?: string, auth?: TaskAuthorization, deliveredTo?: string, receiverSessionId?: string, consumed?: boolean, delegations?: readonly TaskDelegation[]): void {
     if (taskId === '') return
     this.sweep(this.now())
     if (this.tasks.some(entry => entry.taskId === taskId)) return
@@ -438,6 +438,8 @@ export class TaskLedger {
     if (this.deliveries.some(row => row.taskId === taskId && row.terminalRecorded === true)) return
     this.protectReceiptCapacity(taskId)
     this.counters.trackedTotal += 1
+    const boundedDeliveredTo = deliveredTo !== undefined && deliveredTo !== '' ? deliveredTo.slice(0, ROUTING_FACT_CAP) : undefined
+    const parsedDelegations = delegations !== undefined ? parseDelegations(delegations, boundedDeliveredTo, team, this.warn) : undefined
     this.tasks = [{
       taskId,
       team,
@@ -451,7 +453,8 @@ export class TaskLedger {
       ...(brief !== undefined && brief !== '' ? { brief } : {}),
       // #114 S2: frozen at birth; a replayed id never reaches here (first record wins above).
       ...(auth !== undefined ? { auth } : {}),
-      ...(deliveredTo !== undefined && deliveredTo !== '' ? { deliveredTo: deliveredTo.slice(0, ROUTING_FACT_CAP) } : {}),
+      ...(boundedDeliveredTo !== undefined ? { deliveredTo: boundedDeliveredTo } : {}),
+      ...(parsedDelegations !== undefined ? { delegations: parsedDelegations } : {}),
       status: 'pending' as const,
     }, ...this.tasks]
     this.trimOwed()
@@ -519,8 +522,26 @@ export class TaskLedger {
   }
 
   /**
-   * Revert the most recent delegation hop when the subsequent local delivery fails synchronously
-   * (never called when delivery acceptance is unknown).
+   * #125 P2b: Explicitly hand off a pending local/inbound canvas task from its current active holder
+   * on this host to a current remote member of the same canvas team, pinning the verified receiving
+   * host's public key (`toPeerKey`) and process label (`toPeerHost`).
+   */
+  delegateTaskCrossHost(taskId: string, input: CrossHostDelegationInput, canvasMembers: readonly string[]): DelegationResult {
+    this.sweep(this.now())
+    const row = this.tasks.find(entry => entry.taskId === taskId)
+    if (row !== undefined && this.receiptRecords.some(r => r.taskId === taskId)) {
+      return { ok: false, code: 'already-answered', error: 'task already has a reserved terminal receipt and cannot be handed off' }
+    }
+    const verdict = validateCrossHostDelegation(row, input, canvasMembers, this.now())
+    if (!verdict.ok || row === undefined) return verdict
+    row.delegations = verdict.delegations
+    this.persist()
+    return verdict
+  }
+
+  /**
+   * Revert the most recent delegation hop when the subsequent local or cross-host delivery fails
+   * synchronously (never called when delivery acceptance is unknown).
    */
   rollbackDelegation(taskId: string, expectedLength: number): boolean {
     const row = this.tasks.find(entry => entry.taskId === taskId)
