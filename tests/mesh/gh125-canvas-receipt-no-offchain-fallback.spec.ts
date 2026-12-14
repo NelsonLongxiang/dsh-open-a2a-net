@@ -110,7 +110,7 @@ beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw n
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('#125: bound superagent team never falls back to off-chain CLI receipts', () => {
-  it.each(['observe', 'enforce'] as const)('evicted inbound canvas row still returns rejected receipt via host-face with zero settler-off-chain in %s mode', async settlementAuth => {
+  it.each(['observe', 'enforce'] as const)('canvas receipt returns via host-face after the inbound row leaves the archive in %s mode', async settlementAuth => {
     const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => `http://127.0.0.1:${String(port)}`
     const aHome = mkdtempSync(join(tmpdir(), 'sa-125-origin-'))
@@ -162,13 +162,17 @@ describe('#125: bound superagent team never falls back to off-chain CLI receipts
         ...(inbound!.sender !== undefined ? { sender: inbound!.sender } : {}),
         ...(inbound!.auth !== undefined ? { auth: inbound!.auth } : {}),
       }]
+      ledger.archived.unshift(...Array.from({ length: 64 }, (_, i) => ({
+        taskId: 'archive-filler-' + i, team: 'alpha', peer: url(aPort), startedAt: Date.now(),
+        resolvedAt: Date.now(), summary: 'completed', endedBy: 'receipt', direction: 'outbound',
+      })))
       writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2))
 
       b = await mount(bHome, { ...options, team: 'beta', session: 'sa-125-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
       await vi.waitFor(async () => {
         const st = await b.a2aState()
         expect(st.tasks.some((row: any) => row.taskId === task)).toBe(false)
-        expect(st.archived.some((row: any) => row.taskId === task && row.endedBy === 'evicted')).toBe(true)
+        expect(st.archived.some((row: any) => row.taskId === task)).toBe(false)
         expect((await b.state()).a2a.address).toMatch(/^superagent-team\//)
       }, { timeout: 15_000 })
 

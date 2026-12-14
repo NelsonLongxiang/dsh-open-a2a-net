@@ -2996,7 +2996,8 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (verb === 'receipt') {
       const task = args[1] ?? '', to = flagOf('--to') ?? ''
       const pending = taskLedger.find(task)
-      const row = pending ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && (entry.endedBy === 'receipt' || entry.endedBy === 'evicted') && teamMailboxOf(entry.team) !== undefined)
+      const findReturn = () => taskLedger.find(task) ?? taskLedger.archive().find(entry => entry.taskId === task && entry.direction === 'inbound' && (entry.endedBy === 'receipt' || entry.endedBy === 'evicted') && teamMailboxOf(entry.team) !== undefined) ?? taskLedger.receiptReturn(task)
+      const row = pending ?? findReturn()
       const teamMailbox = row === undefined ? undefined : teamMailboxOf(row.team)
       if (to === '') return undefined
       if (row === undefined || teamMailbox === undefined) {
@@ -3004,7 +3005,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         // request; fail closed as gone instead of falling through to the uncorrelated CLI transport and emitting `settler-off-chain`.
         const boundTeam = mailbox !== undefined && superagentTeams?.all().some(host => host.a2aAddress === mailbox && host.settings.canvas !== undefined) === true
         if (boundTeam) {
-          return fail(4, 'original canvas receipt return has no inbound ledger record')
+          const error = Object.assign(new Error('original canvas receipt return has no inbound ledger record'), {
+            exitCode: 4, code: 'receipt-return-record-missing',
+          })
+          throw error
         }
         return undefined
       }
@@ -3026,7 +3030,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         if (!allowed() || home === undefined) return fail(1, 'original canvas receipt return is not authorized')
         const [card, recipient] = await Promise.all([fetchPeerCard(home), client.fetchCard(home + '/a2a/cli/' + encodeURIComponent(to))])
         if (card === undefined || card.publicKey !== auth?.carrier_key || recipient?.team !== to || recipient.publicKey !== auth.caller_key ||
-          !allowed() || taskLedger.find(task) !== pending) return fail(1, 'original canvas receipt return could not be verified')
+          !allowed() || findReturn() !== row) return fail(1, 'original canvas receipt return could not be verified')
         cardCache.set(home, { at: Date.now(), card })
         if (peerAdmissionLinkState(home).link !== 'linked') return fail(1, 'original canvas receipt return is no longer linked')
         remoteHome = home

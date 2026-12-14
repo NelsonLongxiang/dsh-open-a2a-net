@@ -461,7 +461,10 @@ export type VoidActor={by:'owner-browser'}|{by:'owner-delegate';delegateId:strin
 /** One owner void, as kept for audit. Rows written before #1210 read `owner-browser` whichever way was taken. */
 export type DeliveryVoid={taskId:string;sessionId:string;at:number;reason:string}&VoidActor
 /** The persisted ledger document: the owed book plus its settled archive. */
+export type ReceiptReturnRow = Pick<ArchivedRecord, 'taskId' | 'team' | 'peer' | 'contextId' | 'direction' | 'receiptExpected' | 'auth' | 'resolvedAt' | 'endedBy'>
+
 export interface TaskLedgerSnapshot {
+  readonly receiptReturns?: readonly ReceiptReturnRow[]
   readonly dispatchReservations?:readonly {taskId:string;fingerprint:string;createdAt:number}[]
   /** #eb6d20df: orphan task deliveries the owner voided from the browser (audit, newest last, bounded). */
   readonly deliveryVoids?:readonly DeliveryVoid[]
