@@ -564,7 +564,57 @@ export function createUserServeEventPool(options) {
 
   const subscriberCap = Math.max(1, Math.floor(maxSubscribers))
   const hubs = new Map()
+  const revokedEpochByCredential = new Map()
+  let revocationEpoch = 0
   let closed = false
+
+  function credentialKey(nodeName, fingerprint) {
+    return `${nodeName}\0${fingerprint}`
+  }
+
+  function recordCredentialRevocation(nodeName, fingerprint) {
+    revocationEpoch += 1
+    const key = credentialKey(nodeName, fingerprint)
+    revokedEpochByCredential.delete(key)
+    revokedEpochByCredential.set(key, revocationEpoch)
+    while (revokedEpochByCredential.size > 256) {
+      revokedEpochByCredential.delete(revokedEpochByCredential.keys().next().value)
+    }
+    return revocationEpoch
+  }
+
+  /**
+   * Propagate an upstream HTTP 401/403 authorization denial for `(nodeName, fingerprint)` across all
+   * active hubs sharing that credential (#1367 round-2 review) so no other query hub can serve stale
+   * cached seats, teams, or replay events after revocation.
+   */
+  function propagateAuthDenial(sourceHub, nodeName, fingerprint, code, safeErr, isoAt, latestBook, pollAt, secrets) {
+    const errKey = `${code}:${safeErr}`
+    for (const otherHub of hubs.values()) {
+      if (otherHub === sourceHub || otherHub.disposed) continue
+      const trackedFp = otherHub.nodeFingerprints.get(nodeName) ?? otherHub.polledFingerprints.get(nodeName)
+      let matches = trackedFp === fingerprint
+      if (!matches && otherHub.nodes.has(nodeName)) {
+        const entry = otherHub.resolveBookTargets(latestBook, pollAt).active.get(nodeName)
+        matches = entry !== undefined && entry.fingerprint === fingerprint
+      }
+      if (!matches) continue
+      const changed = otherHub.lastEmittedError.get(nodeName) !== errKey
+      otherHub.purgeNodeRing(nodeName, true)
+      otherHub.clearNodeTracker(nodeName, { remove: false, status: 'error', error: safeErr, updatedAt: isoAt })
+      otherHub.nodeFingerprints.set(nodeName, fingerprint)
+      otherHub.polledFingerprints.set(nodeName, fingerprint)
+      const propagated = []
+      if (changed) {
+        otherHub.lastEmittedError.set(nodeName, errKey)
+        propagated.push(otherHub.pushEvent({ type: 'node.error', node: nodeName, code, error: safeErr, at: isoAt }, secrets))
+      }
+      if (propagated.length > 0) {
+        for (const sub of [...otherHub.subscribers]) sub.push(propagated)
+      }
+      for (const waiter of [...otherHub.waiters]) waiter.notify()
+    }
+  }
 
   function totalSubscribers() {
     let count = 0
@@ -600,6 +650,7 @@ export function createUserServeEventPool(options) {
       ring: [],
       nodes: new Map(),
       nodeFingerprints: new Map(),
+      polledFingerprints: new Map(),
       lastEmittedError: new Map(),
       inFlightFingerprints: null,
       pending: new Set(),
@@ -629,7 +680,8 @@ export function createUserServeEventPool(options) {
           }
         }
         if (removed || forceReset) {
-          this.purgedSeq = Math.max(this.purgedSeq, this.seq)
+          this.seq += 1
+          this.purgedSeq = this.seq
         }
         return removed
       },
@@ -638,6 +690,7 @@ export function createUserServeEventPool(options) {
         if (remove) {
           this.nodes.delete(nodeName)
           this.nodeFingerprints.delete(nodeName)
+          this.polledFingerprints.delete(nodeName)
           this.lastEmittedError.delete(nodeName)
           return
         }
@@ -711,6 +764,7 @@ export function createUserServeEventPool(options) {
             } else {
               const miss = missing.get(name)
               this.nodeFingerprints.delete(name)
+              this.polledFingerprints.delete(name)
               const prev = this.nodes.get(name)
               if (prev === undefined || prev.seats.size > 0 || prev.teams.size > 0 || prev.status !== 'error' || (miss !== undefined && prev.error !== miss.error)) {
                 this.clearNodeTracker(name, {
@@ -729,6 +783,7 @@ export function createUserServeEventPool(options) {
             this.purgeNodeRing(name, true)
             this.nodes.set(name, createNodeTracker())
             this.nodeFingerprints.set(name, entry.fingerprint)
+            this.polledFingerprints.delete(name)
             this.lastEmittedError.delete(name)
             invalidated = true
             needsFreshPoll = true
@@ -736,11 +791,10 @@ export function createUserServeEventPool(options) {
           }
         }
         for (const [name, entry] of active.entries()) {
-          if (!this.nodeFingerprints.has(name)) {
-            const inFlightFp = this.inFlightFingerprints?.get(name)
-            if (inFlightFp !== entry.fingerprint) {
-              needsFreshPoll = true
-              if (this.inFlight !== null) credentialsChanged = true
+          if (this.polledFingerprints.get(name) !== entry.fingerprint) {
+            needsFreshPoll = true
+            if (this.inFlight !== null && this.inFlightFingerprints?.get(name) !== entry.fingerprint) {
+              credentialsChanged = true
             }
           }
         }
@@ -882,6 +936,7 @@ export function createUserServeEventPool(options) {
         const run = (async () => {
           if (this.disposed) return
           const startNow = now()
+          const pollStartEpoch = revocationEpoch
           const startBook = readBook()
           const startSync = this.reconcileBook(startBook, startNow)
           const targets = [...startSync.active.values()]
@@ -908,6 +963,7 @@ export function createUserServeEventPool(options) {
             const changed = this.lastEmittedError.get(missingName) !== errKey
             this.purgeNodeRing(missingName, true)
             this.nodeFingerprints.delete(missingName)
+            this.polledFingerprints.delete(missingName)
             this.clearNodeTracker(missingName, { remove: false, status: 'error', error: info.error, updatedAt: isoAt })
             if (changed) {
               this.lastEmittedError.set(missingName, errKey)
@@ -928,16 +984,30 @@ export function createUserServeEventPool(options) {
               const errKey = `${result.code}:${safeErr}`
               const changed = this.lastEmittedError.get(node.name) !== errKey
               if (result.authDenied === true) {
+                recordCredentialRevocation(node.name, fingerprint)
                 this.purgeNodeRing(node.name, true)
               }
               this.clearNodeTracker(node.name, { remove: false, status: 'error', error: safeErr, updatedAt: isoAt })
               this.nodeFingerprints.set(node.name, fingerprint)
+              this.polledFingerprints.set(node.name, fingerprint)
               if (changed) {
                 this.lastEmittedError.set(node.name, errKey)
                 log(`[user-serve:${instance}] events node.error ${node.name} (${result.code})`)
                 emitted.push(this.pushEvent({ type: 'node.error', node: node.name, code: result.code, error: safeErr, at: isoAt }, secrets))
               }
+              if (result.authDenied === true) {
+                propagateAuthDenial(this, node.name, fingerprint, result.code, safeErr, isoAt, latestBook, pollAt, secrets)
+              }
               continue
+            }
+            const credKey = credentialKey(node.name, fingerprint)
+            const revokedEpoch = revokedEpochByCredential.get(credKey)
+            if (revokedEpoch !== undefined) {
+              if (revokedEpoch > pollStartEpoch) {
+                // Another hub observed HTTP 401/403 for this credential after our poll began; discard stale 200.
+                continue
+              }
+              revokedEpochByCredential.delete(credKey)
             }
             this.lastEmittedError.delete(node.name)
             const diffed = diffNodeSessions(prev, result.sessions, {
@@ -948,6 +1018,7 @@ export function createUserServeEventPool(options) {
             })
             this.nodes.set(node.name, diffed.tracker)
             this.nodeFingerprints.set(node.name, fingerprint)
+            this.polledFingerprints.set(node.name, fingerprint)
             for (const rawEv of diffed.events) {
               emitted.push(this.pushEvent(rawEv, secrets))
             }
@@ -1130,7 +1201,7 @@ export function createUserServeEventPool(options) {
       const postSync = hub.reconcileBook(sendBook, sendNow)
       if (postSync.needsFreshPoll) {
         const freshOutcome = await Promise.race([
-          hub.pollOnce({ forceFresh: true }).then(() => ({ kind: 'polled' }), () => ({ kind: 'poll-failed' })),
+          hub.pollOnce({ forceFresh: postSync.credentialsChanged }).then(() => ({ kind: 'polled' }), () => ({ kind: 'poll-failed' })),
           abortedPromise.then(() => ({ kind: 'aborted' })),
         ])
         if (pendingSlot.aborted || freshOutcome.kind === 'aborted' || closed || hub.disposed || res.destroyed || res.writableEnded) {

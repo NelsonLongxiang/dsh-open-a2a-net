@@ -1,7 +1,7 @@
 /**
  * #951 S5: Multi-node seat status event stream (SSE & long-poll) on `a2a-net user serve`.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -739,7 +739,77 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       expect(sseAfter403.raw).not.toContain('session-alpha-secret')
       expect(sseAfter403.raw).not.toContain('SecretAlphaSeat')
 
-      // B. Credential rotation in owner-delegates.json invalidates prior cached metadata immediately and re-polls with the new token.
+      // A2. Cross-hub revocation propagation (#1367 round-2 review): a SEPARATE query hub sharing the same
+      // node credential (with a long 60s poll interval so it does NOT poll on its own) must also purge cached
+      // seats/teams and buffered replay events immediately when another hub observes HTTP 403.
+      alphaAuthStatus = 200
+      alphaStatus = 'idle'
+      // Populate Hub 2 (aggregate `/events` with 60s interval) and record a real alpha transition into Hub 2's ring.
+      const crossAgg0 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=60000`, { headers: auth })).json() as {
+        cursor: number; snapshot: { nodes: Array<{ node: string; status: string; seats: Array<{ id: string }> }> }
+      }
+      expect(crossAgg0.snapshot.nodes.find(n => n.node === 'alpha')?.status).toBe('ok')
+      expect(JSON.stringify(crossAgg0)).toContain('session-alpha-secret')
+      // Also populate Hub 2b (different intervalMs=60001 -> distinct hub) with a buffered ring event via short poll,
+      // OR wait for Hub 1 (25ms) to populate and observe 403, verifying Hub 2 purges immediately without polling.
+      await vi.waitFor(async () => {
+        const h1 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+          snapshot: { nodes: Array<{ status: string }> }
+        }
+        expect(h1.snapshot.nodes[0]?.status).toBe('ok')
+      }, { timeout: 2000, interval: 25 })
+      // Use a second distinct hub (`team=team-alpha-secret&intervalMs=60000`) to verify both aggregate and filtered hubs purge.
+      const crossTeam0 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=60000&team=team-alpha-secret`, { headers: auth })).json() as {
+        cursor: number; snapshot: { nodes: Array<{ node: string; status: string; seats: Array<{ id: string }> }> }
+      }
+      expect(crossTeam0.snapshot.nodes.find(n => n.node === 'alpha')?.seats[0]?.id).toBe('session-alpha-secret')
+
+      // Revoke upstream and let ONLY Hub 1 observe 403; Hub 2 & Hub 2b have 60s intervals and must purge via cross-hub propagation.
+      alphaAuthStatus = 403
+      await vi.waitFor(async () => {
+        const h1Denied = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+          snapshot: { nodes: Array<{ status: string }> }
+        }
+        expect(h1Denied.snapshot.nodes[0]?.status).toBe('error')
+      }, { timeout: 2000, interval: 25 })
+
+      // Immediately read Hub 2 & Hub 2b (snapshot, old cursor=0 replay, and SSE Last-Event-ID: 0): ZERO stale alpha metadata!
+      for (const qs of ['intervalMs=60000', 'intervalMs=60000&team=team-alpha-secret']) {
+        const crossSnap = await (await fetch(`${daemon.url}/events?mode=poll&${qs}`, { headers: auth })).json() as {
+          snapshot: { nodes: Array<{ node: string; status: string; error?: string; seats: unknown[]; teams: unknown[] }> }
+        }
+        expect(crossSnap.snapshot.nodes.find(n => n.node === 'alpha')).toMatchObject({
+          node: 'alpha',
+          status: 'error',
+          error: 'upstream node "alpha" refused authorization (HTTP 403)',
+          seats: [],
+          teams: [],
+        })
+        expect(JSON.stringify(crossSnap)).not.toContain('session-alpha-secret')
+        expect(JSON.stringify(crossSnap)).not.toContain('SecretAlphaSeat')
+        expect(JSON.stringify(crossSnap)).not.toContain('team-alpha-secret')
+
+        const crossReplay = await (await fetch(`${daemon.url}/events?mode=poll&${qs}&cursor=0&timeoutMs=50`, { headers: auth })).json() as {
+          reset: boolean; events: Array<{ type: string; node?: string }>; snapshot?: { nodes: Array<{ node: string; seats: unknown[]; teams: unknown[] }> }
+        }
+        expect(crossReplay.reset).toBe(true)
+        expect(crossReplay.events).toEqual([])
+        expect(crossReplay.snapshot?.nodes.find(n => n.node === 'alpha')?.seats).toEqual([])
+        expect(JSON.stringify(crossReplay)).not.toContain('session-alpha-secret')
+        expect(JSON.stringify(crossReplay)).not.toContain('SecretAlphaSeat')
+        expect(JSON.stringify(crossReplay)).not.toContain('team-alpha-secret')
+      }
+
+      const crossAggSse = await collectSse(
+        `${daemon.url}/events?intervalMs=60000&heartbeatMs=5000`,
+        { ...auth, 'Last-Event-ID': '0' },
+        frames => frames.some(f => f.event === 'snapshot' || f.event === 'node.error'),
+      )
+      expect(crossAggSse.raw).not.toContain('session-alpha-secret')
+      expect(crossAggSse.raw).not.toContain('SecretAlphaSeat')
+
+      // B. Credential rotation in owner-delegates.json invalidates prior cached metadata immediately and waits for
+      // a poll with the rotated token (never returning a transient `pending` snapshot).
       alphaAuthStatus = 200
       alphaStatus = 'idle'
       await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })
@@ -913,6 +983,89 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       for (const release of releaseGates.splice(0)) release()
       await daemon.close()
       await slowNode.close()
+    }
+  })
+
+  it('waits for an already in-flight poll with rotated credentials instead of returning a transient pending snapshot (#1367 round-2 review)', async () => {
+    let releaseRotatedPoll: (() => void) | null = null
+    let rotatedPollHitResolve: (() => void) | null = null
+    const rotatedPollHit = new Promise<void>(r => { rotatedPollHitResolve = r })
+
+    const node = await startMockNode((hit, res) => {
+      const token = hit.headers['x-dsh-owner-delegate']
+      if (token === 'tok-v1') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          ok: true,
+          count: 1,
+          truncated: false,
+          sessions: [{ id: 'session-rot-1', name: 'RotSeat', team: 'team-rot', role: 'router', joined: true, live: true, archived: false, status: 'idle', queued: 0 }],
+        }))
+        return
+      }
+      // Hold the rotated-token poll open until the client snapshot request has arrived, deterministically
+      // reproducing the timer-triggered in-flight rotation window.
+      rotatedPollHitResolve?.()
+      void new Promise<void>(r => { releaseRotatedPoll = r }).then(() => {
+        if (res.writableEnded || res.destroyed) return
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'rotated token rejected' }))
+      })
+    })
+
+    const home = mkdtempSync(join(tmpdir(), 'a2a-user-serve-events-'))
+    const tokenFile = join(home, 'user-serve.token')
+    let currentToken = 'tok-v1'
+    const daemon = await startUserServe({
+      port: 0,
+      tokenFile,
+      stateFile: join(home, 'user-serve.json'),
+      log: () => {},
+      eventsMinIntervalMs: 20,
+      eventsMinHeartbeatMs: 50,
+      eventsHubIdleTtlMs: 10_000,
+      readBook: () => ({
+        homes: { [node.url]: { name: 'rot', token: currentToken } },
+      }),
+    })
+
+    try {
+      const bearer = readFileSync(tokenFile, 'utf8').trim()
+      const auth = { Authorization: `Bearer ${bearer}` }
+
+      // Initial poll establishes cached state under tok-v1 and arms the 20ms periodic poll timer.
+      const s0 = await (await fetch(`${daemon.url}/nodes/rot/events?mode=poll&intervalMs=20`, { headers: auth })).json() as {
+        snapshot: { nodes: Array<{ status: string; seats: Array<{ id: string }> }> }
+      }
+      expect(s0.snapshot.nodes[0]?.status).toBe('ok')
+      expect(s0.snapshot.nodes[0]?.seats[0]?.id).toBe('session-rot-1')
+
+      // Rotate token and wait until the periodic timer has STARTED the upstream poll with tok-v2 (mid-flight!).
+      currentToken = 'tok-v2-rejected'
+      await rotatedPollHit
+
+      // Issue snapshot request WHILE the tok-v2 poll is in flight; it must wait and return `error` (HTTP 401), never `pending`.
+      const reqPromise = fetch(`${daemon.url}/nodes/rot/events?mode=poll&intervalMs=20&cursor=0&timeoutMs=2000`, { headers: auth })
+      await new Promise(r => setTimeout(r, 25))
+      releaseRotatedPoll?.()
+      const res = await reqPromise
+      expect(res.status).toBe(200)
+      const body = await res.json() as {
+        reset: boolean
+        snapshot: { nodes: Array<{ status: string; error?: string; seats: unknown[]; teams: unknown[] }> }
+      }
+      expect(body.reset).toBe(true)
+      expect(body.snapshot.nodes[0]).toMatchObject({
+        status: 'error',
+        error: 'upstream node "rot" refused authentication (HTTP 401)',
+        seats: [],
+        teams: [],
+      })
+      expect(JSON.stringify(body)).not.toContain('session-rot-1')
+    } finally {
+      releaseRotatedPoll?.()
+      await daemon.close()
+      await node.close()
     }
   })
 })
