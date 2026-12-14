@@ -39,6 +39,11 @@ describe('TaskLedger registration and listing', () => {
       peer: 'local:cli/aabbccddeeff0011', contextId: 'ctx', direction: 'inbound', endedBy: 'receipt', resolvedAt: 100 })
     now += 8 * 24 * 60 * 60 * 1000
     expect(restored.receiptReturn('original')).toBeUndefined()
+    const restarted = new TaskLedger(path, options)
+    expect(restarted.receiptReturn('original')).toBeUndefined()
+    // Rewind the clock to distinguish restore-time pruning from lookup-time filtering.
+    now = 101
+    expect(restarted.receiptReturn('original')).toBeUndefined()
   })
   it('answeredAt is target-bound, persisted, idempotent, and neither settlement nor a conservation event', () => {
     let now = 100
