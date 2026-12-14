@@ -134,6 +134,11 @@ const die = (msg) => {
   console.error(String(msg))
   process.exit(1)
 }
+/** #282 S1: print the host's one actionable next step on its own line when present. */
+const nextLine = (verb, out) =>
+  out !== null && typeof out === 'object' && typeof out.next === 'string' && out.next.trim() !== ''
+    ? `\n[${verb}] next: ${out.next.trim()}`
+    : ''
 /** A usage error: exit 2, so scripts can tell "you called it wrong" from "the host said no". */
 const usage = (msg) => { console.error(String(msg)); process.exit(2) }
 
@@ -810,7 +815,7 @@ async function cmdTicket() {
   const res = await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimFor(home())(url, 'POST', body), ...keyHeaders() }, body })
   const out = await replyOf(res)
   if (has('--json')) { console.log(JSON.stringify(out)); if (out.ok !== true) process.exitCode = 1; return }
-  if (out.ok !== true) die(`[ticket] ${op} refused${out.code !== undefined ? ` (${String(out.code)})` : ''}: ${String(out.error ?? 'no reason given')}`)
+  if (out.ok !== true) die(`[ticket] ${op} refused${out.code !== undefined ? ` (${String(out.code)})` : ''}: ${String(out.error ?? 'no reason given')}${nextLine('ticket', out)}`)
   console.log(`[ticket] ${op} taken${out.ticket_id !== undefined ? ` · ticket ${String(out.ticket_id)}` : ''}`)
 }
 
@@ -870,7 +875,7 @@ const printOut = (out, line) => {
       : typeof out.questionVersion === 'string' && out.questionVersion.trim() !== ''
         ? ` (questionVersion: ${out.questionVersion.trim()})`
         : ''
-    die(`[user] ${String(out.error ?? out.code ?? 'refused')}${hint}`)
+    die(`[user] ${String(out.error ?? out.code ?? 'refused')}${hint}${nextLine('user', out)}`)
   }
   line(out)
 }
@@ -895,7 +900,7 @@ async function cmdUserNode(words) {
   const finish = async (out, before) => {
     if (out.restart === undefined && op !== 'restart') { printOut(out, o => console.log(`[node] ${homeKey()}: ${String(o.from)} → ${String(o.to)}${o.backup ? ` (backup ${String(o.backup)})` : ''}${installSummary(o)}; restart to load it`)); return }
     const answer = op === 'restart' ? out : out.restart
-    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}`) }
+    if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}${nextLine('node', answer)}`) }
     const after = await waitRestarted(before.pid)
     if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
     console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
@@ -908,7 +913,7 @@ async function cmdUserNode(words) {
     return
   }
   const before = await userCall('GET', PATH)
-  if (before.ok !== true) die(`[node] ${homeKey()} has no node operations: ${String(before.error ?? 'older plugin')}`)
+  if (before.ok !== true) die(`[node] ${homeKey()} has no node operations: ${String(before.error ?? 'older plugin')}${nextLine('node', before)}`)
   if (op === 'install') {
     if (arg === undefined) usage('usage: a2a user node install <package.tgz> [--restart] [--force-deps]')
     const tgz = readFileSync(arg)
@@ -1168,7 +1173,7 @@ async function cmdUser() {
     const url = `${homeKey()}/__dsh_a2a/owner-delegates/pair`
     const post = async (body) => replyOf(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))
     const started = await post({ action: 'start', name, days })
-    if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}`)
+    if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${nextLine('user', started)}`)
     console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
     console.error('[user] open that node\'s team page, check the code matches, and allow it there. Waiting…')
     const until = Date.parse(String(started.expiresAt)) + 5000
@@ -1412,7 +1417,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       })
       if (res.status === 401) die(keyHint(res.status))
       const out = await replyOf(res)
-      if (out.ok !== true) die(`[user] staging ${p} failed: ${String(out.error ?? out.code ?? 'refused')}`)
+      if (out.ok !== true) die(`[user] staging ${p} failed: ${String(out.error ?? out.code ?? 'refused')}${nextLine('user', out)}`)
       refs.push(typeof out.ref === 'string' && out.ref !== '' ? out.ref : fileRef({ sha256: out.sha256, size: out.size, name: out.name, from: origin }))
     }
   }
@@ -1560,7 +1565,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     // #929: a question whose option needs input is refused with its card and options; show them numbered so the owner can
     // answer with --option o<n> without first listing the decision cards.
     if (!has('--json') && answer.ok === false && answer.code === 'needs-input' && Array.isArray(answer.options) && answer.options.length > 0) {
-      die([`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n'))
+      die(`${[`[user] ${String(answer.error ?? 'needs-input')}`, ...(typeof answer.card === 'string' ? [`card     ${answer.card}`] : []), 'options:', ...answer.options.map((o, i) => `  o${i + 1}  ${String(o)}`)].join('\n')}${nextLine('user', answer)}`)
     }
     printOut(answer, out => console.log(out.noted === true ? `[user] left a note on ${ticket}${out.note?.delivery?.state !== undefined ? ` · ${String(out.note.delivery.state)}${out.note.triggerId !== undefined ? ` · check later: a2a user request status --team ${team} ${String(out.note.triggerId)}` : out.note.inputId !== undefined ? ` · check later: a2a user request status --team ${team} --ticket ${ticket} ${String(out.note.inputId)}` : ''}` : ''}` : out.card !== undefined && out.ok === true ? `[user] answered ${ticket} by deciding ${out.card}` : `[user] answered ${ticket}`))
     return
@@ -1700,7 +1705,7 @@ async function cmdSuperagent() {
     const out = await answer(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...keyHeaders() },
       body: JSON.stringify({ action: 'request', text, via: 'cli', ...(thread !== undefined ? { thread } : {}) }) }))
     if (has('--json')) { console.log(JSON.stringify(out)); if (out.ok !== true) process.exitCode = 1; return }
-    if (out.ok !== true) die(`[superagent] request refused: ${String(out.error)}`)
+    if (out.ok !== true) die(`[superagent] request refused: ${String(out.error)}${nextLine('superagent', out)}`)
     console.log(`[superagent] ${String(out.result)} · trigger ${String(out.triggerId)} · thread ${String(out.thread)}${out.result === 'filtered' ? ' (the workbench Source is off)' : ''}`)
     return
   }
@@ -1711,14 +1716,14 @@ async function cmdSuperagent() {
     const out = await answer(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...keyHeaders() },
       body: JSON.stringify({ action: 'reevaluate', trigger_id: triggerId }) }))
     if (has('--json')) { console.log(JSON.stringify(out)); if (out.ok !== true) process.exitCode = 1; return }
-    if (out.ok !== true) die(`[superagent] reevaluate refused: ${String(out.error)}`)
+    if (out.ok !== true) die(`[superagent] reevaluate refused: ${String(out.error)}${nextLine('superagent', out)}`)
     console.log(out.queued === true ? `[superagent] ${triggerId} queued for a fresh judgement` : `[superagent] ${triggerId} is being judged right now; nothing queued`)
     return
   }
   if (sub === 'state') {
     const out = await answer(await homeFetch(url, { headers: keyHeaders() }))
     if (has('--json')) { console.log(JSON.stringify(out)); return }
-    if (out.error !== undefined && !Array.isArray(out.tickets)) die(`[superagent] ${String(out.error)}`)
+    if (out.error !== undefined && !Array.isArray(out.tickets)) die(`[superagent] ${String(out.error)}${nextLine('superagent', out)}`)
     const settings = out.settings ?? {}
     console.log(`[superagent] router ${settings.router ?? '(none)'} · accept mode ${String(settings.acceptMode)} · policy ${String(out.policyVersion)}`)
     for (const t of out.tickets ?? []) {
@@ -1741,7 +1746,7 @@ async function fetchMail(handle, { transientOk = false } = {}) {
     // (a proxy 502 may carry its own JSON error). A one-shot listing still fails loudly: a broken host is never
     // reported as an empty mailbox. Auth refusals already exited in control().
     if (transientOk && TRANSIENT_STATUS(out[HTTP_STATUS])) throw new TransientHostState(out[HTTP_STATUS])
-    die(`[inbox] ${String(out.error ?? 'no mail list in the reply')}`)
+    die(`[inbox] ${String(out.error ?? 'no mail list in the reply')}${nextLine('inbox', out)}`)
   }
   return out
 }
@@ -2160,7 +2165,7 @@ async function cmdFileSend() {
     }
     if (res.status === 401 || res.status === 403) die(keyHint(res.status))
     const out = await replyOf(res)
-    if (out.ok !== true) die(`[file send] ${path}: ${String(out.error ?? 'refused')} — a host without the file channel answers 404/405: upgrade it`)
+    if (out.ok !== true) die(`[file send] ${path}: ${String(out.error ?? 'refused')} — a host without the file channel answers 404/405: upgrade it${nextLine('file send', out)}`)
     files.push({ sha256: out.sha256, size: out.size, name: out.name, from })
   }
   const note = flag('--note')
@@ -2183,7 +2188,7 @@ async function grantsOp(body) {
 async function cmdFileGrants() {
   const out = await grantsOp({ op: 'list' })
   if (has('--json')) { console.log(JSON.stringify(out)); if (out.ok !== true) process.exitCode = 1; return }
-  if (out.ok !== true) die(`[file grants] refused (${String(out.code ?? '')}): ${String(out.error ?? '')}`)
+  if (out.ok !== true) die(`[file grants] refused (${String(out.code ?? '')}): ${String(out.error ?? '')}${nextLine('file grants', out)}`)
   for (const g of out.grants) console.log(`${g.sha256.slice(0, 12)}… ${String(g.size).padStart(10)} ${g.fetched ? `fetched×${String(g.fetches)}` : 'not fetched'} → ${g.to} · ${g.name} · expires ${g.expiresAt}${g.taskId ? ` · task ${g.taskId}` : ''}`)
   const u = out.usage
   console.log(`[file grants] ${String(out.grants.length)} of yours · store ${String(u.files)}/${String(u.maxFiles)} files, ${String(u.bytes)}/${String(u.maxBytes)} bytes`)
@@ -2195,7 +2200,7 @@ async function cmdFileRevoke() {
   if (!/^[0-9a-f]{64}$/.test(sha256 ?? '') || to === undefined || to === '') usage('usage: a2a file revoke <sha256> <to>')
   const out = await grantsOp({ op: 'revoke', sha256, to })
   if (has('--json')) { console.log(JSON.stringify(out)); if (out.ok !== true) process.exitCode = 1; return }
-  if (out.ok !== true) die(`[file revoke] refused (${String(out.code ?? '')}): ${String(out.error ?? '')}`)
+  if (out.ok !== true) die(`[file revoke] refused (${String(out.code ?? '')}): ${String(out.error ?? '')}${nextLine('file revoke', out)}`)
   console.log(`[file revoke] ${sha256.slice(0, 12)}… for ${to} revoked${out.reclaimed ? ` · ${String(out.bytes)} bytes freed` : ''}`)
 }
 
@@ -2232,7 +2237,7 @@ async function cmdFileFetch() {
   })
   if (res.status !== 200) {
     const out = await replyOf(res)
-    die(`[file fetch] ${ref.from} refused (${String(out.code ?? res.status)}): ${String(out.error ?? '')}`)
+    die(`[file fetch] ${ref.from} refused (${String(out.code ?? res.status)}): ${String(out.error ?? '')}${nextLine('file fetch', out)}`)
   }
   const bytes = Buffer.from(await res.arrayBuffer())
   if (bytes.byteLength !== ref.size) die(`[file fetch] expected ${String(ref.size)} bytes, got ${String(bytes.byteLength)} — nothing saved`)
@@ -2340,7 +2345,7 @@ function printDelivery(verb, res, out) {
     return
   }
   // #282 S1: one actionable next step under the reason, when the host knows one.
-  if (out.delivered !== true) die(`[${verb}] not delivered (HTTP ${String(res.status)}): ${String(out.error ?? out.task_status ?? 'no reason given')}${typeof out.next === 'string' && out.next !== '' ? `\n[${verb}] next: ${out.next}` : ''}`)
+  if (out.delivered !== true) die(`[${verb}] not delivered (HTTP ${String(res.status)}): ${String(out.error ?? out.task_status ?? 'no reason given')}${nextLine(verb, out)}`)
   const receipt = out.receipt === 'none' ? 'no receipt will come' : 'receipt arrives in: a2a inbox'
   console.log(`[${verb}] delivered → ${String(out.team)} · task ${String(out.task_id)} · ${receipt}`)
 }
@@ -2394,7 +2399,7 @@ async function main() {
   if (cmd === 'publish') {
     // --renew: sign what the last explicit publish declared (the Pi seat extension renews this way; #688 F4).
     const out = await publishDeposit({ renew: has('--renew') })
-    if (out.ok !== true) die(`[publish] refused: ${String(out.error)}`)
+    if (out.ok !== true) die(`[publish] refused: ${String(out.error)}${nextLine('publish', out)}`)
     console.log(`[publish] ${String(out.handle)} online — ${hoursLeft(out.expiresAt)}h left (auto-deregister then; re-publish returns)`)
     console.log(`[publish] card url: ${cardDocUrl(String(out.cardUrl))}`)
     return
@@ -2537,7 +2542,7 @@ async function main() {
     const res = await homeFetch(`${home()}/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`, { headers: keyHeaders() })
     if (res.status === 401 || res.status === 403) die(keyHint(res.status))
     const report = await replyOf(res)
-    if (res.status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(res.status)}: ${String(report?.error ?? 'no report')}${res.status === 404 ? ' (a host before the network doctor, #838)' : ''}`)
+    if (res.status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(res.status)}: ${String(report?.error ?? 'no report')}${res.status === 404 ? ' (a host before the network doctor, #838)' : ''}${nextLine('doctor', report)}`)
     if (has('--json')) { console.log(JSON.stringify(report)); return }
     for (const text of doctorLines(report, home())) console.log(text)
     return
