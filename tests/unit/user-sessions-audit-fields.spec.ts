@@ -5,7 +5,7 @@
  * across BOTH success and failure/refusal paths (generating a server-side `request_id` when the caller
  * sends a malformed one), and never log session content, prompt text, or credentials.
  */
-import { mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, truncateSync, writeFileSync, writeSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -292,11 +292,20 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
   it('audits malformed request_id with a server-generated request_id and audits every 4xx/5xx refusal on read/prompt/stop without leaking content', async () => {
     const UNKNOWN = 'session-dddddddddddddddd'
     const HUGE = 'session-eeeeeeeeeeeeeeee'
+    const WINDOWED = 'session-cccccccccccccccc'
     const UNREADABLE = 'session-ffffffffffffffff'
     mkdirSync(join(dir, 'sessions', 'b1', HUGE), { recursive: true })
     const hugePath = join(dir, 'sessions', 'b1', HUGE, 'session.jsonl')
     writeFileSync(hugePath, '')
     truncateSync(hugePath, TRANSCRIPT_MAX_FILE_BYTES + 1)
+    mkdirSync(join(dir, 'sessions', 'b1', WINDOWED), { recursive: true })
+    const windowedPath = join(dir, 'sessions', 'b1', WINDOWED, 'session.jsonl')
+    const windowedTail = Buffer.from(
+      '\n' + JSON.stringify({ type: 'user/message', time: 1, data: { content: [{ type: 'text', text: SESSION_SECRET_LINE }] } }) + '\n',
+      'utf8',
+    )
+    const winFd = openSync(windowedPath, 'w')
+    try { writeSync(winFd, windowedTail, 0, windowedTail.length, TRANSCRIPT_MAX_FILE_BYTES + 1024) } finally { closeSync(winFd) }
     mkdirSync(join(dir, 'sessions', 'b1', UNREADABLE, 'session.jsonl'), { recursive: true })
 
     // 1. Malformed request_id on read (query & header), prompt, and stop -> 400 + server-generated req_<16hex> echoed and audited.
@@ -316,11 +325,15 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect(badStopReqId.status).toBe(400)
     expect(badStopReqId.headers.get('x-dsh-request-id')).toMatch(/^req_[0-9a-f]{16}$/)
 
-    // 2. Read failures: pagination out-of-range (400), bad id (400), no-log (404), too-large (413), unreadable (500).
+    // 2. Read failures: pagination out-of-range (400), bad id (400), no-log (404), too-large (413), window-exceeded (416), unreadable (500).
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&limit=0&request_id=req-bad-limit`, delegateHeaders())).status).toBe(400)
     expect((await call('GET', '/__dsh_a2a/user/session?id=not-a-session&request_id=req-bad-id', delegateHeaders())).status).toBe(400)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${UNKNOWN}&request_id=req-no-log`, delegateHeaders())).status).toBe(404)
     expect((await call('GET', `/__dsh_a2a/user/session?id=${HUGE}&request_id=req-too-large`, delegateHeaders())).status).toBe(413)
+    const winExceeded = await call('GET', `/__dsh_a2a/user/session?id=${WINDOWED}&before=0&request_id=req-window-exceeded`, delegateHeaders())
+    expect(winExceeded.status).toBe(416)
+    expect(winExceeded.headers.get('x-dsh-request-id')).toBe('req-window-exceeded')
+    expect(winExceeded.json.code).toBe('window-exceeded')
     expect((await call('GET', `/__dsh_a2a/user/session?id=${UNREADABLE}&request_id=req-unreadable`, delegateHeaders())).status).toBe(500)
 
     // 3. Prompt failures: malformed JSON body (400), oversized body (413), unknown session (404), overlong text (400).
@@ -349,7 +362,7 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect((await call('POST', '/__dsh_a2a/user/session/stop', delegateHeaders(), { id: UNKNOWN, request_id: 'req-stop-missing' })).status).toBe(404)
 
     const rows = auditRows()
-    expect(rows).toHaveLength(15)
+    expect(rows).toHaveLength(16)
     expect(rows[0]).toMatchObject({ id: 'del-coach-1', action: 'read', target: LIVE, request_id: badReadQuery.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
     expect(rows[1]).toMatchObject({ id: 'del-coach-1', action: 'read', target: LIVE, request_id: badReadHdr.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
     expect(rows[2]).toMatchObject({ id: 'del-coach-1', action: 'prompt-steer', target: LIVE, request_id: badPromptReqId.headers.get('x-dsh-request-id'), outcome: 'refused', code: 'request-id' })
@@ -358,18 +371,20 @@ describe('#951 S3 user-scope coaching audit fields (read / steer / queue / stop)
     expect(rows[5]).toMatchObject({ action: 'read', request_id: 'req-bad-id', outcome: 'refused', code: 'id' })
     expect(rows[6]).toMatchObject({ action: 'read', target: UNKNOWN, request_id: 'req-no-log', outcome: 'refused', code: 'no-log' })
     expect(rows[7]).toMatchObject({ action: 'read', target: HUGE, request_id: 'req-too-large', outcome: 'refused', code: 'too-large' })
-    expect(rows[8]).toMatchObject({ action: 'read', target: UNREADABLE, request_id: 'req-unreadable', outcome: 'refused', code: 'unreadable' })
-    expect(rows[9]).toMatchObject({ action: 'prompt', request_id: 'req-prompt-bad-json', outcome: 'refused', code: 'bad-body' })
-    expect(rows[10]).toMatchObject({ action: 'prompt', request_id: 'req-prompt-huge', outcome: 'refused', code: 'body-too-large' })
-    expect(rows[11]).toMatchObject({ action: 'prompt-queue', target: UNKNOWN, request_id: 'req-prompt-missing', outcome: 'refused', code: 'unknown-session' })
-    expect(rows[12]).toMatchObject({ action: 'prompt-steer', target: LIVE, request_id: 'req-prompt-long', outcome: 'refused', code: 'text-too-long' })
-    expect(rows[13]).toMatchObject({ action: 'stop', request_id: 'req-stop-bad-json', outcome: 'refused', code: 'bad-body' })
-    expect(rows[14]).toMatchObject({ action: 'stop', target: UNKNOWN, request_id: 'req-stop-missing', outcome: 'refused', code: 'unknown-session' })
+    expect(rows[8]).toMatchObject({ action: 'read', target: WINDOWED, request_id: 'req-window-exceeded', outcome: 'refused', code: 'window-exceeded' })
+    expect(rows[9]).toMatchObject({ action: 'read', target: UNREADABLE, request_id: 'req-unreadable', outcome: 'refused', code: 'unreadable' })
+    expect(rows[10]).toMatchObject({ action: 'prompt', request_id: 'req-prompt-bad-json', outcome: 'refused', code: 'bad-body' })
+    expect(rows[11]).toMatchObject({ action: 'prompt', request_id: 'req-prompt-huge', outcome: 'refused', code: 'body-too-large' })
+    expect(rows[12]).toMatchObject({ action: 'prompt-queue', target: UNKNOWN, request_id: 'req-prompt-missing', outcome: 'refused', code: 'unknown-session' })
+    expect(rows[13]).toMatchObject({ action: 'prompt-steer', target: LIVE, request_id: 'req-prompt-long', outcome: 'refused', code: 'text-too-long' })
+    expect(rows[14]).toMatchObject({ action: 'stop', request_id: 'req-stop-bad-json', outcome: 'refused', code: 'bad-body' })
+    expect(rows[15]).toMatchObject({ action: 'stop', target: UNKNOWN, request_id: 'req-stop-missing', outcome: 'refused', code: 'unknown-session' })
 
-    // Strict privacy: malformed caller request_id values, prompt bodies, and credentials must NEVER appear in the audit log.
+    // Strict privacy: malformed caller request_id values, session lines, prompt bodies, and credentials must NEVER appear in the audit log.
     const raw = rawAuditText()
     expect(raw).not.toContain('bad id!')
     expect(raw).not.toContain('bad/id')
+    expect(raw).not.toContain(SESSION_SECRET_LINE)
     expect(raw).not.toContain(PROMPT_SECRET_TEXT)
     expect(raw).not.toContain(DELEGATE_TOKEN)
     expect(raw).not.toContain(API_KEY_SECRET)

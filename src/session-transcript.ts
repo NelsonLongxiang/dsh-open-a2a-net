@@ -64,6 +64,10 @@ export const TRANSCRIPT_MAX_FILE_BYTES = 64 * 1024 * 1024
 export const TRANSCRIPT_MAX_STREAMING_TAIL_BYTES = 256 * 1024 * 1024
 /** Maximum newest zstd frame ranges retained in memory during fd-based tail scanning (#990). */
 export const TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES = 4096
+/** Initial decompressed trailing window budget for paginated reads of >64 MiB `.jsonl.zstd` logs (#1369). */
+export const TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
+/** Hard decompressed trailing window ceiling when the initial zstd window holds no visible entries (#1369). */
+export const TRANSCRIPT_ZSTD_TAIL_MAX_WINDOW_BYTES = 16 * 1024 * 1024
 export const TRANSCRIPT_MAX_DECOMPRESSED_BYTES = 160 * 1024 * 1024
 export const TRANSCRIPT_ENTRY_TEXT_CAP = 500
 export const TRANSCRIPT_DEFAULT_LIMIT = 20
@@ -93,6 +97,11 @@ export interface ZstdFileTailResult {
   readonly headerBytesRead: number
   readonly payloadBytesRead: number
   readonly truncated: boolean
+}
+
+/** Bounded trailing-window result for paginated reads of large `.jsonl.zstd` logs (#1369). */
+export interface ZstdFileWindowResult extends ZstdFileTailResult {
+  readonly decompressedBytes: number
 }
 
 function readExactFromFd(fd: number, target: Buffer, length: number, position: number): number {
@@ -562,6 +571,123 @@ export function createSessionLogZstdFileTailReader(
 }
 
 export const readTranscriptZstdTailFromFile = createSessionLogZstdFileTailReader()
+
+/**
+ * Bounded fd-based trailing-window reader for paginated reads of large `.jsonl.zstd` logs (#1369):
+ * walks frame headers on disk without `readFileSync`, then decompresses newest frames backwards
+ * up to `windowBytes` (expanding to `maxWindowBytes` only if the initial window has zero visible
+ * entries) so both latest-page and `--before` paging operate on a deterministic memory-bounded tail.
+ */
+export function createSessionLogZstdFileWindowReader(
+  decoder: BoundedZstdDecoder | undefined = zstdDecompressSync,
+  outputCap = TRANSCRIPT_MAX_DECOMPRESSED_BYTES,
+  limits: {
+    readonly maxFileBytes?: number
+    readonly maxRetainedFrames?: number
+    readonly maxScanFrames?: number
+    readonly maxSingleFrameBytes?: number
+  } = {},
+): (path: string, fileSize: number, options?: { windowBytes?: number; maxWindowBytes?: number }) => ZstdFileWindowResult {
+  if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > TRANSCRIPT_MAX_DECOMPRESSED_BYTES) throw Error('invalid decompressed-size cap')
+  const maxFileBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_STREAMING_TAIL_BYTES, Math.floor(limits.maxFileBytes ?? TRANSCRIPT_MAX_STREAMING_TAIL_BYTES)))
+  const maxRetainedFrames = Math.max(1, Math.min(TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES, Math.floor(limits.maxRetainedFrames ?? TRANSCRIPT_ZSTD_TAIL_MAX_FRAMES)))
+  const maxScanFrames = limits.maxScanFrames !== undefined && Number.isFinite(limits.maxScanFrames) ? Math.max(1, Math.floor(limits.maxScanFrames)) : Number.POSITIVE_INFINITY
+  const maxSingleFrameBytes = Math.max(1, Math.min(TRANSCRIPT_MAX_FILE_BYTES, Math.floor(limits.maxSingleFrameBytes ?? TRANSCRIPT_MAX_FILE_BYTES)))
+  let limitSupported: boolean | undefined
+  function requireOutputLimit(): void {
+    if (limitSupported === undefined) {
+      limitSupported = false
+      if (typeof decoder === 'function') {
+        try { decoder(OUTPUT_LIMIT_PROBE, { maxOutputLength: 1 }) }
+        catch (error) { limitSupported = (error as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE' }
+      }
+    }
+    if (!limitSupported) throw Error('zstd decoder does not enforce maxOutputLength; refusing compressed log')
+  }
+  return (path, fileSize, options = {}) => {
+    if (fileSize > maxFileBytes) throw Error('session log exceeds the streaming file-size cap')
+    const winBudget = Math.max(1, Math.min(outputCap, Math.floor(options.windowBytes ?? TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES)))
+    const maxBudget = Math.max(winBudget, Math.min(outputCap, Math.floor(options.maxWindowBytes ?? TRANSCRIPT_ZSTD_TAIL_MAX_WINDOW_BYTES)))
+    const shape = (text: string): string => clampEntry(text, TRANSCRIPT_PAGE_CHARS_MAX)
+    const fd = openSync(path, 'r')
+    try {
+      const scan = scanZstdFramesFromFd(fd, fileSize, maxRetainedFrames, maxScanFrames)
+      if (scan.hitScanLimit) throw Error('session log exceeds the frame-scan cap')
+      if (scan.frames.length === 0) {
+        return {
+          isZstd: false,
+          entries: [],
+          framesScanned: 0,
+          framesDecoded: 0,
+          droppedFrames: 0,
+          headerBytesRead: scan.headerBytesRead,
+          payloadBytesRead: 0,
+          decompressedBytes: 0,
+          truncated: false,
+        }
+      }
+      requireOutputLimit()
+      const collectedNewestFirst: TranscriptEntry[] = []
+      let totalDecompressed = 0
+      let framesDecoded = 0
+      let payloadBytesRead = 0
+      let reachedStart = true
+      for (let idx = scan.frames.length - 1; idx >= 0; idx--) {
+        if (collectedNewestFirst.length > 0 && totalDecompressed >= winBudget) {
+          reachedStart = false
+          break
+        }
+        const budget = collectedNewestFirst.length > 0 ? winBudget : maxBudget
+        const remaining = budget - totalDecompressed
+        if (remaining <= 0) {
+          reachedStart = false
+          break
+        }
+        const frame = scan.frames[idx]!
+        const frameLen = frame.end - frame.start
+        if (frameLen <= 0 || frameLen > maxSingleFrameBytes) {
+          if (collectedNewestFirst.length > 0) { reachedStart = false; break }
+          throw Error('single session log frame exceeds the compressed-size cap')
+        }
+        const frameBuf = Buffer.allocUnsafe(frameLen)
+        const got = readExactFromFd(fd, frameBuf, frameLen, frame.start)
+        payloadBytesRead += got
+        if (got < frameLen) break
+        let chunk: Buffer
+        try {
+          chunk = decoder!(frameBuf, { maxOutputLength: remaining })
+        } catch (error) {
+          if (isTranscriptBufferCapError(error)) {
+            if (collectedNewestFirst.length > 0) { reachedStart = false; break }
+            throw Error(`single session log frame exceeds the decompressed-size cap (${error instanceof Error ? error.message : String(error)})`)
+          }
+          throw error
+        }
+        framesDecoded += 1
+        totalDecompressed += chunk.length
+        const frameEntries = collectEntries(chunk.toString('utf8'), shape)
+        for (let k = frameEntries.length - 1; k >= 0; k--) {
+          collectedNewestFirst.push(frameEntries[k]!)
+        }
+      }
+      return {
+        isZstd: true,
+        entries: collectedNewestFirst.reverse(),
+        framesScanned: scan.framesScanned,
+        framesDecoded,
+        droppedFrames: scan.droppedFrames,
+        headerBytesRead: scan.headerBytesRead,
+        payloadBytesRead,
+        decompressedBytes: totalDecompressed,
+        truncated: scan.droppedFrames > 0 || !reachedStart,
+      }
+    } finally {
+      closeSync(fd)
+    }
+  }
+}
+
+export const readTranscriptZstdWindowFromFile = createSessionLogZstdFileWindowReader()
 
 const flatten = (text: string): string => text.replace(/\s+/g, ' ').trim()
 
