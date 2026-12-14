@@ -10,9 +10,10 @@
  *   4. `collectPlan()` against this live host uses `plan-view` in 1 request with `ok: true, truncated: false`, and carries
  *      no ops, diff, or request text.
  */
+import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
@@ -32,11 +33,11 @@ import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { apply, type Config } from '../../src/index.ts'
+import type { Config } from '../../src/index.ts'
 import { issueOwnerDelegate, OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import { BUILDER_PRESET, ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
 import { collectPlan, INVENTORY_VIEW_LIMIT } from '../../cli/user-plan.mjs'
-import { MockGuiConnection, tmpHome } from './harness.ts'
+import { cliEnv, MockGuiConnection, tmpHome } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -72,7 +73,11 @@ const CONTROL_KEY = 'builder-plan-control-key'
 const BUILDER_ID = 'session-b0000000bbbb0099'
 const ROUTER_ID = 'session-a0000000aaaa0099'
 
-async function boot() {
+async function boot(node = 'solo') {
+  // Each deployed node loads its own delegate verifier. Isolate the module graph as well as
+  // the listener and home when several nodes run in this test process.
+  vi.resetModules()
+  const { apply } = await import('../../src/index.ts')
   const home = tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
   const storePath = join(home, 'a2a', 'owner-delegates.json')
@@ -80,7 +85,7 @@ async function boot() {
   const io = {
     read: (p: string) => { try { return readFileSync(p, 'utf8') } catch { return undefined } },
     write: (p: string, v: string) => writeFileSync(p, v),
-    random: () => { const id = `del-plan-${++seq}`; return { token: `dshod_pl_${'p'.repeat(36)}_${seq}`, id } },
+    random: () => { const id = `del-plan-${++seq}`; return { token: `dshod_pl_${'p'.repeat(36)}_${node}_${seq}`, id } },
     now: () => new Date(),
   }
   const legacyToken = issueOwnerDelegate(storePath, 'coord-legacy', 7, io).token
@@ -107,13 +112,13 @@ async function boot() {
 
   apply(ctx, {
     apiKey: CONTROL_KEY,
-    session: 'plan-test-host',
-    team: 'plan-test-node',
+    session: `plan-test-host-${node}`,
+    team: `plan-test-${node}`,
     routeTimeoutMs: 5_000,
     flushTimeoutMs: 300_000,
     announce: true,
     cardTtlMs: 172_800_000,
-    agentName: 'plan-test-host',
+    agentName: `plan-test-host-${node}`,
     peers: [],
     delegates: [],
     sessionNodes: true,
@@ -141,6 +146,92 @@ async function boot() {
     dispose: async () => { await ctx.fiber.dispose(); rmSync(home, { recursive: true, force: true }) },
   }
 }
+
+describe('#903 CLI aggregation across three isolated hosts', () => {
+  it('rolls up inventory and a shared plan, then reports a scope refusal without dropping healthy nodes', async () => {
+    const cliHome = tmpHome()
+    onTestFinished(() => rmSync(cliHome, { recursive: true, force: true }))
+
+    const hosts = []
+    for (const label of ['alpha', 'beta', 'gamma']) {
+      const host = await boot(label)
+      onTestFinished(host.dispose)
+      hosts.push(host)
+    }
+    expect(new Set(hosts.map(host => host.baseUrl)).size, JSON.stringify(hosts.map(host => host.baseUrl))).toBe(3)
+    const plan = 'three-node-rollout'
+    const threads = []
+    const blueprintIds = []
+    for (const [index, host] of hosts.entries()) {
+      const response = await host.api('POST', '/__dsh_a2a/superagent/builder', host.legacyToken, {
+        action: 'request', builder: BUILDER_ID, scene: `phase-${index}`, plan, text: `private-fixture-${index}`,
+      })
+      const thread = await response.json() as { ok: boolean; id: string }
+      expect(response.status, `node ${index}: ${JSON.stringify(thread)}`).toBe(200)
+      expect(thread).toMatchObject({ ok: true, id: expect.any(String) })
+      threads.push(thread.id)
+      if (index === 1) continue
+      const blueprint = await host.tool('superagent_blueprint_propose', {
+        summary: `blueprint-${index}`,
+        ops: [{ op: 'session.seatName.set', params: { session: ROUTER_ID, name: `proposed-seat-${index}` } }],
+      })
+      expect(blueprint.ok).toBe(true)
+      blueprintIds.push(blueprint.id)
+    }
+
+    const setDelegates = (refuseMiddle: boolean) => {
+      const homes = Object.fromEntries(hosts.map((host, index) => [host.baseUrl, {
+        key: CONTROL_KEY, token: refuseMiddle && index === 1 ? host.wrongScopedToken : host.readScopedToken,
+      }]))
+      writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes }))
+    }
+    const run = (args: string[]) => new Promise<{ code: number; stdout: string }>((resolve, reject) => {
+      execFile(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), 'user', 'builder', ...args, '--all', '--json'], {
+        env: cliEnv(cliHome), encoding: 'utf8', timeout: 15_000,
+      }, (error, stdout) => {
+        if (error && typeof error.code !== 'number') { reject(error); return }
+        resolve({ code: error?.code ?? 0, stdout })
+      })
+    })
+
+    setDelegates(false)
+    const inventory = await run(['inventory'])
+    expect(inventory.code).toBe(0)
+    expect(JSON.parse(inventory.stdout)).toMatchObject({ ok: true, nodes: 3, failed: 0, results: [
+      { home: hosts[0]!.baseUrl, ok: true, staffing: [{ id: blueprintIds[0] }] },
+      { home: hosts[1]!.baseUrl, ok: true, staffing: [] },
+      { home: hosts[2]!.baseUrl, ok: true, staffing: [{ id: blueprintIds[1] }] },
+    ] })
+    const all = await run(['plan', plan])
+    expect(all.code).toBe(0)
+    expect(JSON.parse(all.stdout)).toMatchObject({ ok: true, plan, summary: {
+      nodes: 3, answered: 3, failed: 0, blueprints: 2, threads: 3, awaitingDraft: 1, byState: { awaiting: 2 },
+    }, nodes: [
+      { home: hosts[0]!.baseUrl, source: 'plan-view', blueprints: [{ id: blueprintIds[0] }], threads: [{ id: threads[0], awaitingDraft: false }] },
+      { home: hosts[1]!.baseUrl, source: 'plan-view', blueprints: [], threads: [{ id: threads[1], awaitingDraft: true }] },
+      { home: hosts[2]!.baseUrl, source: 'plan-view', blueprints: [{ id: blueprintIds[1] }], threads: [{ id: threads[2], awaitingDraft: false }] },
+    ] })
+    expect(all.stdout).not.toContain('private-fixture-')
+    expect(all.stdout).not.toContain('proposed-seat-')
+
+    setDelegates(true)
+    const refusal = { home: hosts[1]!.baseUrl, ok: false, code: 'owner-delegate-scope' }
+    const failedInventory = await run(['inventory'])
+    expect(failedInventory.code).toBe(1)
+    expect(JSON.parse(failedInventory.stdout)).toMatchObject({ ok: false, nodes: 3, failed: 1, results: [
+      { home: hosts[0]!.baseUrl, ok: true }, { ...refusal, status: 403 }, { home: hosts[2]!.baseUrl, ok: true },
+    ] })
+    const failedPlan = await run(['plan', plan])
+    expect(failedPlan.code).toBe(1)
+    expect(JSON.parse(failedPlan.stdout)).toMatchObject({ ok: false, plan, summary: {
+      nodes: 3, answered: 2, failed: 1, blueprints: 2, threads: 2, awaitingDraft: 0, byState: { awaiting: 2 },
+    }, nodes: [
+      { home: hosts[0]!.baseUrl, ok: true, blueprints: [{ id: blueprintIds[0] }] },
+      refusal,
+      { home: hosts[2]!.baseUrl, ok: true, blueprints: [{ id: blueprintIds[1] }] },
+    ] })
+  }, 60_000)
+})
 
 describe('#903 Slice 5: real-host GET ?view=plan&id=<planId>', () => {
   it('eliminates 20-item truncation, shows awaiting-draft threads, and honors builder.read scope', async () => {
