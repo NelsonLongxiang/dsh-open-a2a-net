@@ -600,4 +600,111 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
       await c.dispose()
     }
   }, 30_000)
+
+  it('#838 S2d: single accept({ verifyLink: true }) verifies both directions live without restart, degrades on real audienceMisses, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
+    const portA = await reservePort()
+    const portB = await reservePort()
+    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', port: portA, sessionNodes: false, peers: ['https://preexisting-peer.example'] })
+    const b = await bootNode({ name: 'HostB8', session: 'pair-b8', team: 'beta', agentId: 'session-b8', port: portB, sessionNodes: false, peers: [] })
+    a.ctx.plugin(MockGuiConnection)
+    b.ctx.plugin(MockGuiConnection)
+    try {
+      expect((await getPair(a.baseUrl)).body.canLinkCheck).toBe(true)
+      expect((await getPair(b.baseUrl)).body.canLinkCheck).toBe(true)
+
+      // 1. Unilateral rejection + one-click rollbackNetwork restores Host A's live peers while keeping preexisting peer.
+      const invReject = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const propReject = await postPair(a.baseUrl, { action: 'propose', invite: invReject, targetUrl: b.baseUrl })
+      expect(propReject.status).toBe(200)
+      const rejectedPairId = propReject.body.pairId as string
+
+      const docBeforeRollback = await (await fetch(`${a.baseUrl}/__dsh_a2a/net-doctor`)).json() as { rows: Array<{ key: string; running: unknown }> }
+      expect(docBeforeRollback.rows.find(r => r.key === 'peers')?.running).toEqual(['https://preexisting-peer.example', b.baseUrl])
+
+      expect((await postPair(b.baseUrl, { action: 'reject', pairId: rejectedPairId })).status).toBe(200)
+
+      const unpairRolled = await postPair(a.baseUrl, { action: 'unpair', id: rejectedPairId, rollbackNetwork: true })
+      expect(unpairRolled).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          takesEffect: 'at once',
+          networkRolledBack: {
+            removedPeers: [b.baseUrl],
+            removedAudiences: [],
+            restoredClaimByPeer: [],
+            skipped: [],
+          },
+        },
+      })
+      const docAfterRollback = await (await fetch(`${a.baseUrl}/__dsh_a2a/net-doctor`)).json() as { rows: Array<{ key: string; running: unknown }> }
+      expect(docAfterRollback.rows.find(r => r.key === 'peers')?.running).toEqual(['https://preexisting-peer.example'])
+
+      // 2. Fresh pair with ONE single switch `accept({ pairId, verifyLink: true })`:
+      //    returns true bilateral verdict verifying BOTH outbound (B -> A) AND inbound (A -> B) in one call, zero restart!
+      const inv2 = (await postPair(b.baseUrl, { action: 'invite' })).body.invite as PairInvite
+      const prop2 = await postPair(a.baseUrl, { action: 'propose', invite: inv2, targetUrl: b.baseUrl })
+      expect(prop2.status).toBe(200)
+      const pairId2 = prop2.body.pairId as string
+
+      const acc2 = await postPair(b.baseUrl, { action: 'accept', pairId: pairId2, verifyLink: true })
+      expect(acc2).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          pairId: pairId2,
+          state: 'accepted',
+          linkCheck: {
+            ok: true,
+            status: 'ok',
+            bilateral: true,
+            peer: a.baseUrl,
+            outbound: { ok: true, status: 'ok', peer: a.baseUrl, answer: { ok: true, you: { caller: 'beta', inPeers: true, audienceMisses: [] } } },
+            inbound: { ok: true, status: 'ok', peer: b.baseUrl, answer: { ok: true, you: { caller: 'alpha', inPeers: true, audienceMisses: [] } } },
+            reasons: [],
+          },
+        },
+      })
+
+      // 3. Real audience-miss degradation: sign a request from Host B to Host A with a wrong audience so Host A records a real
+      //    boundMiss for `beta`; bilateral link-check MUST degrade (`ok: false, status: 'degraded'`) and surface `audienceMisses`.
+      const keyB = createPrivateKey(readFileSync(join(b.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const missTarget = `${a.baseUrl}/a2a/direct`
+      const missBody = JSON.stringify({ team: 'alpha/canvas/missing', caller_session: 'beta/b0000001', task_id: 'aud-miss-probe', message: 'probe', wait: false })
+      await fetch(missTarget, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...signOriginClaim({ url: 'https://wrong-audience.example/a2a/direct', method: 'POST' }, { caller: 'beta', callerUrl: b.baseUrl, privateKey: keyB, unbound: true, now: Date.now() }),
+        },
+        body: missBody,
+      })
+
+      const degraded = await postPair(b.baseUrl, { action: 'link-check', id: pairId2 })
+      expect(degraded).toMatchObject({
+        status: 200,
+        body: {
+          ok: true,
+          id: pairId2,
+          peer: a.baseUrl,
+          linkCheck: {
+            ok: false,
+            status: 'degraded',
+            bilateral: true,
+            outbound: {
+              ok: false,
+              status: 'degraded',
+              reason: 'audience-miss',
+              audienceMisses: [expect.objectContaining({ audience: 'https://wrong-audience.example' })],
+            },
+            inbound: { ok: true, status: 'ok' },
+            reasons: ['outbound:audience-miss'],
+          },
+        },
+      })
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 30_000)
 })
