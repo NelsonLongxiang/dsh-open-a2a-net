@@ -148,7 +148,7 @@ describe('#909 S3d member & card pilot — manifest alignment & description alia
     expect(totalAfter).toBeLessThanOrEqual(totalBefore * 0.2)
 
     // Unenrolled tools in registerSuperagentTools keep their exact full descriptions.
-    for (const untouched of ['a2a_decision_propose', 'a2a_decision_decide', 'a2a_outbound_request']) {
+    for (const untouched of ['a2a_user']) {
       expect(s3dNames).not.toContain(untouched)
       expect(onReg.map.get(untouched)!.description).toBe(offReg.map.get(untouched)!.description)
     }

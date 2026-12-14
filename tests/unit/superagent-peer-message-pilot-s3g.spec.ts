@@ -135,7 +135,7 @@ describe('#909 S3g team/peer-message — manifest accounting, budgets, and switc
     expect(onDesc.length).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     expect(onDesc.length).toBeLessThan(offDesc.length * 0.4)
 
-    for (const untouched of ['a2a_decision_propose', 'a2a_decision_decide', 'a2a_outbound_request']) {
+    for (const untouched of ['a2a_user']) {
       expect(onReg.map.get(untouched)!.description).toBe(offReg.map.get(untouched)!.description)
     }
   })

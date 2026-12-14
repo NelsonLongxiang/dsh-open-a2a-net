@@ -255,12 +255,15 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
       expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
       expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
-    // Remaining superagent s5-high-risk tools keep their exact full descriptions in S3h.
-    for (const untouched of ['a2a_decision_propose', 'a2a_decision_decide', 'a2a_outbound_request']) {
-      const offDesc = off.observer.find(t => t.name === untouched)?.description
-      const onDesc = on.observer.find(t => t.name === untouched)?.description
-      expect(offDesc, untouched).toBeDefined()
-      expect(onDesc, untouched).toBe(offDesc)
+    // S3i (#1361, already merged into next/0.8): superagent s5-high-risk tools carry their compact aliases on observer sessions (48/48 complete).
+    const s3iDecisionOutbound = (name: string): boolean => name === 'a2a_decision_propose' || name === 'a2a_decision_decide' || name === 'a2a_outbound_request'
+    const beforeDecisionOutbound = chars(off.observer.filter(t => s3iDecisionOutbound(t.name)))
+    const afterDecisionOutbound = chars(on.observer.filter(t => s3iDecisionOutbound(t.name)))
+    expect(beforeDecisionOutbound).toBeGreaterThan(0)
+    expect(afterDecisionOutbound).toBeLessThanOrEqual(beforeDecisionOutbound * 0.2)
+    for (const t of on.observer.filter(x => s3iDecisionOutbound(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
   })
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {
