@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path'
 import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
+import type { MemberSessionResetWorkload } from './member-session-reset.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
 import { extendReplyRetry, failedReplyRetry, monotonicRetryTime, validReplyRetry, REPLY_RETRY_MAX_AGE_MS } from './reply-backoff.ts'
@@ -7132,6 +7133,35 @@ export class SuperagentHost {
   }
 
   /** The workbench's read: threads with their triggers, decisions and replies; tickets with their stage. */
+  /** #990 Slice 1: read-only per-member workload summary for local `member` seats (excludes router, observers, assistants, and remote members). */
+  localMemberResetWorkloads(teamId: string): MemberSessionResetWorkload[] {
+    if (!this.teamBound()) return []
+    const { canvas, router, members } = this.settings
+    const teamCanvas = canvas ?? ''
+    const localMembers = members.filter(id => !id.includes('/') && id !== router && !this.isObserver(id) && !this.isAssistant(id))
+    if (localMembers.length === 0) return []
+    const openTickets = this.store.tickets.where(ticket => ticket.ended === undefined)
+    const pendingOutbox = this.store.messages.pending()
+    const waitingCards = this.decisionCards()
+    return localMembers.map(sessionId => {
+      const ticketIds = new Set(this.executor.ticketsOf(sessionId))
+      for (const ticket of openTickets) {
+        if (this.executor.memberOfTicket(ticket.id)?.member === sessionId) ticketIds.add(ticket.id)
+      }
+      const outboxCount = pendingOutbox.filter(row => row.message.ticketId !== undefined && ticketIds.has(row.message.ticketId)).length
+      const decisionCount = waitingCards.filter(card => card.by === sessionId || (card.ticketId !== undefined && ticketIds.has(card.ticketId)) || (card.relatedTicketId !== undefined && ticketIds.has(card.relatedTicketId))).length
+      return {
+        sessionId,
+        teamId,
+        teamCanvas,
+        openTickets: ticketIds.size,
+        pendingOutbox: outboxCount,
+        pendingDecisions: decisionCount,
+        executorBackgroundJobs: this.executor.hasBackgroundJobs(sessionId),
+      }
+    })
+  }
+
   /**
    * Design reliability R6: what keeps this team from working, beyond what its settings already show. Codes, not words: each
    * page says them in its own language.
