@@ -49,6 +49,52 @@ export interface ActToolsDeps {
   readonly id8: (id: string) => string
   readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string) => Promise<Record<string, JsonValue>>
   readonly alias?: DescriptionAlias
+  readonly now?: () => number
+}
+
+/** #990: a2a_report rate-limit window (30s), loop-breaker window (10m), dedup cap (512), and separate loop-cooldown cap (2048, 按最近写入淘汰 / write-order eviction). */
+export const REPORT_RATE_WINDOW_MS = 30_000
+export const REPORT_LOOP_WINDOW_MS = 600_000
+export const REPORT_DEDUP_MAX = 512
+export const REPORT_LOOP_COOLDOWN_MAX = 2048
+
+/** Refresh insertion order on write so eviction drops the least-recently-written entry first (按最近写入淘汰). */
+function setBoundedReportMap<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > max) map.delete(map.keys().next().value!)
+}
+
+function pruneReportDedup(
+  reportLoopRing: Map<string, number[]>,
+  reportLastAt: Map<string, number>,
+  reportLoopCooldown: Map<string, number>,
+  now: number,
+): void {
+  for (const [key, stamps] of reportLoopRing) {
+    if (stamps.length === 0 || stamps.every(at => now - at >= REPORT_LOOP_WINDOW_MS)) {
+      reportLoopRing.delete(key)
+    }
+  }
+  while (reportLoopRing.size > REPORT_DEDUP_MAX) {
+    reportLoopRing.delete(reportLoopRing.keys().next().value!)
+  }
+  for (const [key, at] of reportLastAt) {
+    if (now - at >= REPORT_RATE_WINDOW_MS) {
+      reportLastAt.delete(key)
+    }
+  }
+  while (reportLastAt.size > REPORT_DEDUP_MAX) {
+    reportLastAt.delete(reportLastAt.keys().next().value!)
+  }
+  for (const [key, since] of reportLoopCooldown) {
+    if (now - since >= REPORT_LOOP_WINDOW_MS) {
+      reportLoopCooldown.delete(key)
+    }
+  }
+  while (reportLoopCooldown.size > REPORT_LOOP_COOLDOWN_MAX) {
+    reportLoopCooldown.delete(reportLoopCooldown.keys().next().value!)
+  }
 }
 
 /**
@@ -62,9 +108,12 @@ export function createActTools(deps: ActToolsDeps) {
     a2aJoinGateRefusal, id8, routeTrunk,
   } = deps
   const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
+  const clock: () => number = deps.now ?? Date.now
   const reportLastAt = new Map<string, number>()
   /** Fix ④ loop circuit-breaker: session+text-hash → accepted-report timestamps (10min window). */
   const reportLoopRing = new Map<string, number[]>()
+  /** #990: separate tripped-breaker cooldown table (capacity 2048, original window start timestamp) so evicting reportLoopRing/reportLastAt cannot bypass the 3-in-10m cap. */
+  const reportLoopCooldown = new Map<string, number>()
 
   // A team is a canvas team, composed by the owner on the board or by the team builder's blueprints (roster teams are removed).
 
@@ -158,22 +207,40 @@ export function createActTools(deps: ActToolsDeps) {
         if (message === '') return { ok: false, error: 'message is required' }
         if (message.length > 4000) return { ok: false, error: 'message exceeds the 4000-char cap' }
         const session = exec?.agent !== undefined ? String(exec.agent.id) : 'host'
-        const now = Date.now()
-        const last = reportLastAt.get(session) ?? 0
-        if (now - last < 30_000) return { ok: false, error: 'rate limited: one report per 30s per session' }
+        const now = clock()
+        const last = reportLastAt.get(session)
+        if (last !== undefined && now - last < REPORT_RATE_WINDOW_MS) return { ok: false, error: 'rate limited: one report per 30s per session' }
         // Fix ④ (loop circuit-breaker, d44efa9f pattern): the SAME session
         // reporting the SAME text ≥3 times inside a 10-minute window is a
         // loop, not a situation — refuse with a named reason and audit the
         // ring (the first copies go through; the bounded ring self-expires).
         const loopKey = `${session}:${createHash('sha256').update(message).digest('hex').slice(0, 16)}`
-        const loopWindow = (reportLoopRing.get(loopKey) ?? []).filter(at => now - at < 600_000)
+        const cooldownSince = reportLoopCooldown.get(loopKey)
+        if (cooldownSince !== undefined && now - cooldownSince < REPORT_LOOP_WINDOW_MS) {
+          // Keep the original window-start timestamp (never slide forward on refusal) while refreshing position so burst churn cannot evict an active cooldown.
+          setBoundedReportMap(reportLoopCooldown, loopKey, cooldownSince, REPORT_LOOP_COOLDOWN_MAX)
+          recordTeamAudit('agent-less', 'a2a_report', session, false, 'loop detected: 3 identical reports in 10min')
+          return { ok: false, error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出' }
+        }
+        if (cooldownSince !== undefined) reportLoopCooldown.delete(loopKey)
+        const loopWindow = (reportLoopRing.get(loopKey) ?? []).filter(at => now - at < REPORT_LOOP_WINDOW_MS)
         if (loopWindow.length >= 3) {
+          const originalStart = loopWindow[0]!
+          // Keep the original timestamps (do not extend the 10m window) while refreshing position in both ring and separate cooldown table.
+          setBoundedReportMap(reportLoopRing, loopKey, loopWindow, REPORT_DEDUP_MAX)
+          setBoundedReportMap(reportLoopCooldown, loopKey, originalStart, REPORT_LOOP_COOLDOWN_MAX)
           recordTeamAudit('agent-less', 'a2a_report', session, false, 'loop detected: 3 identical reports in 10min')
           return { ok: false, error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出' }
         }
         loopWindow.push(now)
-        reportLoopRing.set(loopKey, loopWindow)
-        reportLastAt.set(session, now)
+        // #990: sweep expired entries before inserting so active windows are never evicted ahead of stale keys.
+        pruneReportDedup(reportLoopRing, reportLastAt, reportLoopCooldown, now)
+        setBoundedReportMap(reportLoopRing, loopKey, loopWindow, REPORT_DEDUP_MAX)
+        if (loopWindow.length >= 3) {
+          // Arm the separate cooldown table immediately on the 3rd accepted copy using the 1st copy's original start timestamp.
+          setBoundedReportMap(reportLoopCooldown, loopKey, loopWindow[0]!, REPORT_LOOP_COOLDOWN_MAX)
+        }
+        setBoundedReportMap(reportLastAt, session, now, REPORT_DEDUP_MAX)
         const level = args.level === 'error' || args.level === 'warning' ? args.level : 'info'
         const reportId = `report-${Math.random().toString(16).slice(2, 10)}`
         reportRing.push({
@@ -245,5 +312,22 @@ export function createActTools(deps: ActToolsDeps) {
     }))
   }
 
-  return { registerExposure, registerReport, registerRoute }
+  return {
+    registerExposure,
+    registerReport,
+    registerRoute,
+    reportDedupStats: (): { readonly loopEntries: number; readonly lastAtEntries: number; readonly cooldownEntries: number } => ({
+      loopEntries: reportLoopRing.size,
+      lastAtEntries: reportLastAt.size,
+      cooldownEntries: reportLoopCooldown.size,
+    }),
+    hasReportDedupEntry: (session: string, message: string): { readonly inLoopRing: boolean; readonly inLastAt: boolean; readonly inCooldown: boolean } => {
+      const loopKey = `${session}:${createHash('sha256').update(message.trim()).digest('hex').slice(0, 16)}`
+      return {
+        inLoopRing: reportLoopRing.has(loopKey),
+        inLastAt: reportLastAt.has(session),
+        inCooldown: reportLoopCooldown.has(loopKey),
+      }
+    },
+  }
 }

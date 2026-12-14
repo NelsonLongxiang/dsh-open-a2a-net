@@ -1,9 +1,10 @@
 /**
- * The user scope's session routes (#951 S1).
+ * The user scope's session routes (#951 S1/S3).
  * Each route needs the control key AND the owner: an owner delegate (X-DSH-Owner-Delegate) or the browser login. A caller with
- * only the control key is refused 401, a bad, revoked or expired delegate 403. Nothing is written to the audit file for a
- * request that was refused for its content; an accepted one writes one line (action, target, sizes, digest, never the text)
- * before it is served or delivered, and an audit that cannot be written refuses it 503.
+ * only the control key is refused 401, a bad, revoked or expired delegate 403. For read, prompt, and stop (#951 S3), both
+ * accepted calls and content/runtime refusals (4xx/5xx) write a structured audit line (who, target when valid, server-generated
+ * or validated request_id, outcome/code, never transcript text or prompt body or credentials); an accepted call commits its
+ * audit line before serving or delivering and refuses 503 if the audit cannot be written.
  * @module @nelsonlongxiang/dsh-open-a2a-net/faces/user-sessions
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -15,7 +16,7 @@ import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-rel
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { listUserSessions, OWNER_PROMPT_BODY_MAX_BYTES, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 
 export interface UserSessionFaceDeps {
   readonly ctx: Context
@@ -140,10 +141,48 @@ function withRefusalNext(value: unknown): unknown {
   return { ...record, next: userSessionRefusalNext(code) }
 }
 
-const sendJson = (res: ServerResponse, status: number, value: unknown): void => {
+const sendJson = (res: ServerResponse, status: number, value: unknown, extraHeaders?: Record<string, string>): void => {
   const payload = JSON.stringify(withRefusalNext(value))
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...extraHeaders })
   res.end(payload)
+}
+
+/** Resolve an optional caller-provided request_id from explicit field or X-DSH-Request-Id header (#951 S3). */
+function resolveHeaderRequestId(rawHeader: string | string[] | undefined): { readonly ok: true; readonly value: string | undefined } | { readonly ok: false } {
+  if (rawHeader === undefined) return { ok: true, value: undefined }
+  if (typeof rawHeader !== 'string' || !OWNER_REQUEST_ID.test(rawHeader)) return { ok: false }
+  return { ok: true, value: rawHeader }
+}
+
+function resolveRequestIdForAction(
+  explicitRaw: unknown,
+  headerRaw: string | string[] | undefined,
+): { readonly ok: true; readonly auditRequestId: string; readonly clientRequestId?: string } | { readonly ok: false; readonly auditRequestId: string } {
+  if (explicitRaw !== undefined && explicitRaw !== null) {
+    if (typeof explicitRaw === 'string' && OWNER_REQUEST_ID.test(explicitRaw)) {
+      return { ok: true, auditRequestId: explicitRaw, clientRequestId: explicitRaw }
+    }
+    return { ok: false, auditRequestId: newOwnerAuditRequestId() }
+  }
+  const hdr = resolveHeaderRequestId(headerRaw)
+  if (!hdr.ok) return { ok: false, auditRequestId: newOwnerAuditRequestId() }
+  return { ok: true, auditRequestId: hdr.value ?? newOwnerAuditRequestId(), ...(hdr.value !== undefined ? { clientRequestId: hdr.value } : {}) }
+}
+
+function auditRefusal(
+  proof: DeferredOwnerProof,
+  action: string,
+  target: unknown,
+  requestId: string,
+  code: string,
+): void {
+  proof.commit({
+    action,
+    ...(typeof target === 'string' && SESSION_ID_SHAPE.test(target) ? { target } : {}),
+    request_id: requestId,
+    outcome: 'refused',
+    code,
+  })
 }
 
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
@@ -234,23 +273,39 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       const params = new URL(req.url ?? '/', 'http://x').searchParams
       const id = params.get('id') ?? ''
-      if (!SESSION_ID_SHAPE.test(id)) { sendJson(res, 400, { ok: false, code: 'id', error: 'id must be a session id (session-…)' }); return }
+      const reqId = resolveRequestIdForAction(params.get('request_id'), req.headers[OWNER_REQUEST_ID_HEADER])
+      if (!reqId.ok) {
+        auditRefusal(proof, 'read', id, reqId.auditRequestId, 'request-id')
+        sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
+        return
+      }
+      const auditRequestId = reqId.auditRequestId
+      if (!SESSION_ID_SHAPE.test(id)) {
+        auditRefusal(proof, 'read', undefined, auditRequestId, 'id')
+        sendJson(res, 400, { ok: false, code: 'id', error: 'id must be a session id (session-…)' }, { 'X-DSH-Request-Id': auditRequestId })
+        return
+      }
       const before = intParam(params.get('before'), 0, 999_999_999)
       const limit = intParam(params.get('limit'), 1, TRANSCRIPT_MAX_LIMIT)
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
       const wrong = before === null ? 'before' : limit === null ? 'limit' : chars === null ? 'chars' : undefined
-      if (wrong !== undefined) { sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }); return }
+      if (wrong !== undefined) {
+        auditRefusal(proof, 'read', id, auditRequestId, wrong)
+        sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }, { 'X-DSH-Request-Id': auditRequestId })
+        return
+      }
       const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
       if (!page.ok) {
         const status = page.code === 'no-log' ? 404
           : page.code === 'too-large' ? 413
           : page.code === 'window-exceeded' ? 416
           : 500
-        sendJson(res, status, page)
+        auditRefusal(proof, 'read', id, auditRequestId, page.code)
+        sendJson(res, status, page, { 'X-DSH-Request-Id': auditRequestId })
         return
       }
-      if (!proof.commit({ action: 'read', target: id })) { auditRefused(res); return }
-      sendJson(res, 200, page)
+      if (!proof.commit({ action: 'read', target: id, request_id: auditRequestId, outcome: 'ok', entries: page.entries.length, from: page.from, to: page.to, total: page.total, stale: page.stale })) { auditRefused(res); return }
+      sendJson(res, 200, page, { 'X-DSH-Request-Id': auditRequestId })
     }),
   }), 'a2a: user session read route')
 
@@ -325,12 +380,37 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     handler: d.controlRoute((req, res) => {
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       const proof = prove(req, res); if (proof === undefined) return
+      const preBodyHdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
+      const preBodyReqId = preBodyHdr.ok && preBodyHdr.value !== undefined ? preBodyHdr.value : newOwnerAuditRequestId()
+      let bodyReached = false
+      res.once('finish', () => {
+        if (bodyReached) return
+        auditRefusal(proof, 'stop', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : 'bad-body')
+      })
       d.readJsonBody(req, res, body => {
+        bodyReached = true
         const fields = body as Record<string, unknown>
+        const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!reqId.ok) {
+          auditRefusal(proof, 'stop', fields.id, reqId.auditRequestId, 'request-id')
+          sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
+          return
+        }
         let cancel: ReturnType<typeof bindOwnerCancel>
         try { cancel = bindOwnerCancel(d.ctx.get('sessionController' as never)) } catch { /* Unavailable on some hosts. */ }
-        const result = stopOwnerSession(stopDeps, { id: fields.id, requestId: fields.request_id, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, cancel, proof.commit)
-        sendJson(res, result.status, result.response)
+        let auditedRequestId: string | undefined
+        let stopCommitted = false
+        const commitStop = (auditFields: Readonly<Record<string, unknown>>): boolean => {
+          if (typeof auditFields.request_id === 'string') auditedRequestId = auditFields.request_id
+          stopCommitted = true
+          return proof.commit(auditFields)
+        }
+        const result = stopOwnerSession(stopDeps, { id: fields.id, requestId: reqId.clientRequestId, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, cancel, commitStop)
+        if (result.status >= 400 && !stopCommitted && result.response.code !== 'audit') {
+          auditRefusal(proof, 'stop', fields.id, reqId.auditRequestId, String(result.response.code ?? 'error'))
+          auditedRequestId = reqId.auditRequestId
+        }
+        sendJson(res, result.status, result.response, { 'X-DSH-Request-Id': auditedRequestId ?? reqId.auditRequestId })
       })
     }),
   }), 'a2a: user session stop route')
@@ -342,18 +422,41 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
       // The owner is proved before the body is read: nothing is buffered for a caller that is not the owner.
       const proof = prove(req, res); if (proof === undefined) return
+      const preBodyHdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
+      const preBodyReqId = preBodyHdr.ok && preBodyHdr.value !== undefined ? preBodyHdr.value : newOwnerAuditRequestId()
+      let bodyReached = false
+      res.once('finish', () => {
+        if (bodyReached) return
+        auditRefusal(proof, 'prompt', undefined, preBodyReqId, res.statusCode === 413 ? 'body-too-large' : 'bad-body')
+      })
       d.readJsonBody(req, res, (body) => {
+        bodyReached = true
         const fields = body as Record<string, unknown>
+        const action = fields.mode === 'queue' ? 'prompt-queue' : fields.mode === 'steer' ? 'prompt-steer' : fields.mode === 'trigger' ? 'prompt-trigger' : 'prompt'
+        const reqId = resolveRequestIdForAction(fields.request_id, req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!reqId.ok) {
+          auditRefusal(proof, action, fields.id, reqId.auditRequestId, 'request-id')
+          sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }, { 'X-DSH-Request-Id': reqId.auditRequestId })
+          return
+        }
         const prepared = prepareOwnerPrompt(hostDeps, {
-          id: fields.id, mode: fields.mode, text: fields.text, requestId: fields.request_id,
+          id: fields.id, mode: fields.mode, text: fields.text, requestId: reqId.clientRequestId,
           callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, onBehalfOf: proof.onBehalfOf,
         })
-        if (!prepared.ok) { sendJson(res, prepared.status, prepared); return }
-        if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay); return }
+        if (!prepared.ok) {
+          auditRefusal(proof, action, fields.id, reqId.auditRequestId, prepared.code)
+          sendJson(res, prepared.status, prepared, { 'X-DSH-Request-Id': reqId.auditRequestId })
+          return
+        }
+        if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay, { 'X-DSH-Request-Id': reqId.auditRequestId }); return }
         if (!proof.commit(prepared.audit)) { auditRefused(res); return }
         const done = prepared.deliver()
-        if (!done.ok) { proof.commit({ ...prepared.audit, phase: 'delivery-failed', code: done.code }); sendJson(res, done.status, done); return }
-        sendJson(res, 200, done.response)
+        if (!done.ok) {
+          proof.commit({ ...prepared.audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: done.code })
+          sendJson(res, done.status, done, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
+          return
+        }
+        sendJson(res, 200, done.response, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session prompt route')

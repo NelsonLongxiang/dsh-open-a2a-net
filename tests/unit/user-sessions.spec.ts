@@ -124,7 +124,7 @@ describe('prepareOwnerPrompt: what is delivered and what is audited', () => {
     const { deps } = host()
     const prepared = prepareOwnerPrompt(deps, ask({ mode: 'queue', text: '中文😀', requestId: 'r-1' }))
     if (!prepared.ok || prepared.replay !== undefined) throw new Error('prepared')
-    expect(prepared.audit).toEqual({ action: 'prompt-queue', target: LIVE, phase: 'accepted', chars: 3, bytes: 10, sha256: expect.stringMatching(/^[0-9a-f]{64}$/), request_id: 'r-1' })
+    expect(prepared.audit).toEqual({ action: 'prompt-queue', target: LIVE, phase: 'accepted', outcome: 'queued', chars: 3, bytes: 10, sha256: expect.stringMatching(/^[0-9a-f]{64}$/), request_id: 'r-1' })
     expect(JSON.stringify(prepared.audit)).not.toContain('中文')
   })
   it('callerTaint: a clean caller leaves the target unmarked; a tainted one, or a value that is not a string, marks it relay; it is required by the type', () => {
