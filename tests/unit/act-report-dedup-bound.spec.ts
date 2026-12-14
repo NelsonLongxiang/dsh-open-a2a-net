@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 import {
   createActTools,
   REPORT_DEDUP_MAX,
+  REPORT_LOOP_COOLDOWN_MAX,
   REPORT_LOOP_WINDOW_MS,
   REPORT_RATE_WINDOW_MS,
 } from '../../src/tools/act.ts'
@@ -89,6 +90,7 @@ describe('#990 bounded a2a_report in-memory dedup maps', () => {
     expect(actTools.reportDedupStats()).toEqual({
       loopEntries: REPORT_DEDUP_MAX,
       lastAtEntries: REPORT_DEDUP_MAX,
+      cooldownEntries: 0,
     })
 
     // Advancing past 30s rate-limit window sweeps all stale reportLastAt entries while active 10m loop entries remain capped.
@@ -97,6 +99,7 @@ describe('#990 bounded a2a_report in-memory dedup maps', () => {
     expect(actTools.reportDedupStats()).toEqual({
       loopEntries: REPORT_DEDUP_MAX,
       lastAtEntries: 1,
+      cooldownEntries: 0,
     })
 
     // Advancing past 10m loop window sweeps all stale reportLoopRing entries down to the single fresh entry.
@@ -105,6 +108,7 @@ describe('#990 bounded a2a_report in-memory dedup maps', () => {
     expect(actTools.reportDedupStats()).toEqual({
       loopEntries: 1,
       lastAtEntries: 1,
+      cooldownEntries: 0,
     })
   })
 
@@ -152,5 +156,117 @@ describe('#990 bounded a2a_report in-memory dedup maps', () => {
     // Once the 10-minute window slides past the 1st copy, the session may report the same text again.
     advance(REPORT_LOOP_WINDOW_MS)
     expect((await call(targetSession, repeatedText)).ok).toBe(true)
+  })
+
+  it('caps repeated identical reports at 3/10m even when 513+ other sessions repeatedly evict reportLoopRing and reportLastAt', async () => {
+    const { actTools, call, advance } = mountReportHarness()
+    const victim = 'session-victim'
+    const text = 'same stalled status message'
+    let accepted = 0
+
+    // 3 accepted copies at t=0, 31s, 62s.
+    for (let i = 0; i < 3; i++) {
+      if (i > 0) advance(REPORT_RATE_WINDOW_MS + 1_000)
+      const res = await call(victim, text)
+      expect(res.ok).toBe(true)
+      accepted += 1
+    }
+    expect(accepted).toBe(3)
+
+    // Scenario B: even BEFORE the 4th call, evicting victim from both 512-entry maps cannot bypass the 3-in-10m cap.
+    advance(REPORT_RATE_WINDOW_MS + 1_000) // t=93s
+    for (let i = 0; i < REPORT_DEDUP_MAX + 1; i++) {
+      expect((await call(`pre-churn-${i}`, `pre-churn-msg-${i}`)).ok).toBe(true)
+    }
+    expect(actTools.hasReportDedupEntry(victim, text)).toEqual({
+      inLoopRing: false,
+      inLastAt: false,
+      inCooldown: true,
+    })
+    const fourth = await call(victim, text)
+    expect(fourth.ok).toBe(false)
+    expect(fourth.error).toContain('循环检测')
+
+    // 5 rounds × 513 other sessions (2 rounds at same timestamp + 3 rounds advancing 31s each, still within t=600s).
+    for (let round = 0; round < 5; round++) {
+      if (round >= 2) advance(REPORT_RATE_WINDOW_MS + 1_000)
+      for (let i = 0; i < REPORT_DEDUP_MAX + 1; i++) {
+        expect((await call(`churn-r${round}-s${i}`, `churn-r${round}-msg-${i}`)).ok).toBe(true)
+      }
+      // Explicitly prove victim's key was evicted from BOTH reportLoopRing and reportLastAt.
+      expect(actTools.hasReportDedupEntry(victim, text)).toEqual({
+        inLoopRing: false,
+        inLastAt: false,
+        inCooldown: true,
+      })
+      const retry = await call(victim, text)
+      expect(retry.ok).toBe(false)
+      expect(retry.error).toContain('循环检测')
+      if (retry.ok) accepted += 1
+    }
+    expect(accepted).toBe(3)
+
+    // Pin original window-start timing (no sliding on refusal): currently at t = 93s + 3*31s = 186s.
+    // Advancing to t = 599s (413s later) must STILL reject; advancing 1s more to t = 600s (exactly 10m from t=0) MUST accept.
+    advance(REPORT_LOOP_WINDOW_MS - 186_000 - 1_000) // t = 599_000
+    const at599s = await call(victim, text)
+    expect(at599s.ok).toBe(false)
+    expect(at599s.error).toContain('循环检测')
+
+    advance(1_000) // t = 600_000 (exact 10m from original 1st copy at t=0, only 1s after the last refusal)
+    const at600s = await call(victim, text)
+    expect(at600s.ok).toBe(true)
+  })
+
+  it('bounds the separate cooldown table at REPORT_LOOP_COOLDOWN_MAX (2048), refreshes position on hit, and sweeps after 10m', async () => {
+    const { actTools, call, advance } = mountReportHarness()
+    const hotVictim = 'session-cooldown-hot'
+    const hotText = 'hot looping payload'
+
+    // Helper: trip cooldown for `count` distinct loopers in sub-512 chunks so every looper stays in reportLoopRing across its 3 copies.
+    const tripBatch = async (prefix: string, count: number): Promise<void> => {
+      const CHUNK = 400
+      for (let start = 0; start < count; start += CHUNK) {
+        const end = Math.min(start + CHUNK, count)
+        for (let copy = 0; copy < 3; copy++) {
+          if (copy > 0) advance(REPORT_RATE_WINDOW_MS)
+          for (let i = start; i < end; i++) {
+            expect((await call(`${prefix}-${i}`, `${prefix}-msg-${i}`)).ok).toBe(true)
+          }
+        }
+      }
+    }
+
+    // Arm hotVictim first (at t=0, 30s, 60s -> cooldownSince = 0).
+    for (let copy = 0; copy < 3; copy++) {
+      if (copy > 0) advance(REPORT_RATE_WINDOW_MS)
+      expect((await call(hotVictim, hotText)).ok).toBe(true)
+    }
+    expect(actTools.hasReportDedupEntry(hotVictim, hotText).inCooldown).toBe(true)
+
+    // Arm 1200 other distinct tripped loopers (3 × 400 chunks, +180s -> t=240s), keeping hotVictim in the older half of the 2048 cooldown map.
+    await tripBatch('looper-a', 1_200)
+    expect(actTools.reportDedupStats().cooldownEntries).toBe(1_201)
+
+    // Hit hotVictim's cooldown -> refreshes its write-order slot to the tail while keeping original cooldownSince = 0.
+    advance(REPORT_RATE_WINDOW_MS) // t=270s
+    expect((await call(hotVictim, hotText)).ok).toBe(false)
+
+    // Arm 1200 more distinct tripped loopers (+180s -> t=450s < 600s; total 2401 > 2048) -> evicts the oldest 353 entries (looper-a-0..352), NOT hotVictim!
+    await tripBatch('looper-b', 1_200)
+    expect(actTools.reportDedupStats().cooldownEntries).toBe(REPORT_LOOP_COOLDOWN_MAX)
+    expect(actTools.hasReportDedupEntry(hotVictim, hotText)).toEqual({
+      inLoopRing: false,
+      inLastAt: false,
+      inCooldown: true,
+    })
+    const stillBlocked = await call(hotVictim, hotText)
+    expect(stillBlocked.ok).toBe(false)
+    expect(stillBlocked.error).toContain('循环检测')
+
+    // Advancing past 10m sweeps all expired cooldown entries cleanly.
+    advance(REPORT_LOOP_WINDOW_MS + 1_000)
+    expect((await call('session-post-sweep', 'fresh single report')).ok).toBe(true)
+    expect(actTools.reportDedupStats().cooldownEntries).toBe(0)
   })
 })
