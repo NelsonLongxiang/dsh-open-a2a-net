@@ -56,6 +56,8 @@ export interface DispatchCallerContext {
   readonly granted?: readonly string[]
   readonly blocked?: readonly string[]
   readonly allowedMcpServers?: readonly string[]
+  /** #909 S3g: whether this exact session holds an active peer-channel grant (`peerMessageOf`; default false). */
+  readonly peerMessage?: boolean
   /** Real agent object forwarded untouched to the canonical handler (never replaced by parent session). */
   readonly agent?: unknown
   /** Optional abort signal from the tool runtime, forwarded untouched to handlers that honor cancellation (e.g. `builder/issue-file`, `file/fetch`). */
@@ -135,6 +137,8 @@ export class A2aToolDispatcher {
       blocked: ctx.blocked,
       allowedMcpServers: ctx.allowedMcpServers,
       authenticatedSession: ctx.authenticated,
+      peerMessage: ctx.peerMessage === true,
+      ownSession: ctx.executorSession === undefined || ctx.authoritySession === undefined || ctx.executorSession === ctx.authoritySession,
     }))
   }
 

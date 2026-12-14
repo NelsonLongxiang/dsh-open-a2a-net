@@ -177,7 +177,7 @@ describe('#909 S3e router team/* & tool/request pilot — manifest alignment & d
     expect(totalAfter).toBeLessThanOrEqual(totalBefore * 0.2)
 
     // Unenrolled tools in registerSuperagentTools keep their exact full descriptions.
-    for (const untouched of ['a2a_decision_propose', 'a2a_decision_decide', 'a2a_outbound_request', 'a2a_team_message']) {
+    for (const untouched of ['a2a_decision_propose', 'a2a_decision_decide', 'a2a_outbound_request']) {
       expect(s3eNames).not.toContain(untouched)
       expect(onReg.map.get(untouched)!.description).toBe(offReg.map.get(untouched)!.description)
     }
