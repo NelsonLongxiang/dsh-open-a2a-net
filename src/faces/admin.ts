@@ -16,7 +16,7 @@
  * @module src/faces/admin
  */
 import type { ScopeHint } from '../scope-hints.ts'
-import type { WindowMeasureView } from '../window-measure.ts'
+import type { OriginClaimUnboundWindowReading, WindowMeasureView } from '../window-measure.ts'
 import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
@@ -141,6 +141,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly legacyInboundCount: number
   /** #64 step 2: the window counters by UTC day, kept across restarts (window-measure.ts). */
   readonly originClaimWindowMeasure?: () => WindowMeasureView
+  /** #64 step 2 pre-close: unified hit counter & health reading for `originClaimUnboundWindow`. */
+  readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
   /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
   readonly originClaimSources?: () => OriginClaimReading
   readonly unboundInboundCount: number
@@ -547,6 +549,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           legacyInbound: d.legacyInboundCount,
           // #64 step 2: the same counts by UTC day across restarts, and the streak of whole days at zero.
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
+          // #64 step 2 pre-close: unified hit counter and health reading for closing originClaimUnboundWindow.
+          ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
           // #64: who sends which form, and the hosts whose names keep them out of every count.
           ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the

@@ -99,7 +99,16 @@ describe('OriginClaim audience binding (mesh)', () => {
       const card = await call(`${b.baseUrl}/.well-known/agent-card.json`, { headers: forM })
       expect(card.sessionTeams).toBeUndefined()
       expect(card.canvasOrg).toBeUndefined()
-      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({ unboundInbound: 0, boundMissInbound: 0 })
+      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({
+        unboundInbound: 0,
+        boundMissInbound: 0,
+        originClaimUnboundWindow: {
+          open: false,
+          hits: 0,
+          boundMissHits: 0,
+          health: { code: 'origin-claim-unbound-window-closed', ok: true, count: 0 },
+        },
+      })
     } finally {
       await a.dispose()
       await b.dispose()
@@ -130,15 +139,50 @@ describe('OriginClaim audience binding (mesh)', () => {
     try {
       await call(`${a.baseUrl}/__dsh_a2a/fleet-canvas-op`, { body: { peer: m.baseUrl, op: 'create', name: 'for-m' } })
       const forM = capturedEnvelope(m.seen)
+      // Before any unbound hit, the open window reports zero hits and healthy status on /__dsh_a2a/state.
+      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({
+        originClaimUnboundWindow: {
+          open: true,
+          hits: 0,
+          boundMissHits: 0,
+          windowHits: 0,
+          lastHitAt: null,
+          health: { code: 'origin-claim-unbound-window-ok', ok: true, count: 0 },
+        },
+      })
       // The open window is the legacy contract: the bound form misses at B,
       // the unbound one it also carries decides — as if Sig2 were stripped.
       expect((await call(`${b.baseUrl}/a2a/canvas-op`, { body: { op: 'create', name: 'other' }, headers: forM })).ok).toBe(true)
-      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({ unboundInbound: 1, boundMissInbound: 1 })
+      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({
+        unboundInbound: 1,
+        boundMissInbound: 1,
+        originClaimUnboundWindow: {
+          open: true,
+          hits: 1,
+          boundMissHits: 1,
+          windowHits: 1,
+          windowBoundMissHits: 1,
+          health: { code: 'origin-claim-unbound-window-hit', ok: false, count: 1 },
+        },
+      })
       // #64: the state face names who missed and the origin it dialled — the entry to add to originClaimAudiences.
       expect((await call(`${b.baseUrl}/__dsh_a2a/state`) as { boundMissRecent: unknown[] }).boundMissRecent).toEqual([expect.objectContaining({ caller: 'dsh', audience: new URL(m.baseUrl).origin, count: 1 })])
       const unboundAtB = await call(`${b.baseUrl}/a2a/canvas-op`, { body: { op: 'create', name: 'other2' }, headers: without(forM, 'x-a2a-caller-aud', 'x-a2a-caller-sig2') })
       expect(unboundAtB.ok).toBe(true)
-      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({ unboundInbound: 2, boundMissInbound: 1 })
+      const stateAfterTwo = await call(`${b.baseUrl}/__dsh_a2a/state`) as { originClaimUnboundWindow: { lastHitAt: string | null } }
+      expect(stateAfterTwo).toMatchObject({
+        unboundInbound: 2,
+        boundMissInbound: 1,
+        originClaimUnboundWindow: {
+          open: true,
+          hits: 2,
+          boundMissHits: 1,
+          windowHits: 2,
+          windowBoundMissHits: 1,
+          health: { code: 'origin-claim-unbound-window-hit', ok: false, count: 2 },
+        },
+      })
+      expect(typeof stateAfterTwo.originClaimUnboundWindow.lastHitAt).toBe('string')
       // #64: by source — both replays count as the old form under A's verified origin.
       const bySource = (await call(`${b.baseUrl}/__dsh_a2a/state`) as { originClaimSources: { sources: Array<Record<string, unknown>> } }).originClaimSources.sources
       expect(bySource.filter(row => row.unbound !== 0)).toEqual([expect.objectContaining({ source: new URL(a.baseUrl).origin, team: 'dsh', verified: true, unbound: 2, noEnvelope: 0 })])

@@ -7205,6 +7205,10 @@ export class SuperagentHost {
       })
     }
     for (const refused of this.decisionPush.problems()) out.push({ code: 'decision-push-refused', title: `${this.settings.canvas ?? ''}/${refused.cardId}`, detail: refused.why })
+    const unboundWindow = this.d.originClaimUnboundWindow?.()
+    if (unboundWindow !== undefined && !unboundWindow.health.ok) {
+      out.push({ code: 'origin-claim-unbound-window-hit', count: unboundWindow.health.count, detail: unboundWindow.health.detail })
+    }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.
@@ -7376,6 +7380,8 @@ export class SuperagentHost {
     if (wanted?.has('storeMeter') === true) put('storeMeter', () => this.store.meter.reading())
     // #64: the host's inbound OriginClaim forms by source. Only when named, for the same reason, and not part of `health` either.
     if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
+    // #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter, persisted zero-streak, and health reading.
+    if (this.d.originClaimUnboundWindow !== undefined) put('originClaimUnboundWindow', () => this.d.originClaimUnboundWindow!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
