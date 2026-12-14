@@ -1590,6 +1590,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       const query = ['--before', '--limit', '--chars'].flatMap(name => flag(name) === undefined ? [] : [`${name.slice(2)}=${encodeURIComponent(flag(name))}`])
       printOut(await userCall('GET', `/__dsh_a2a/user/session?id=${encodeURIComponent(id)}${query.length > 0 ? `&${query.join('&')}` : ''}`), out => {
         console.log(`[user] ${String(out.id)} · entries ${String(out.from)}–${String(Number(out.to) - 1)} of ${String(out.total)}${out.stale === true ? ' (the log changed: this is the newest page)' : ''}${Number(out.from) > 0 ? ` · older: --before ${String(out.from)}` : ''}`)
+        if (out.tailOnly === true) console.log('已截断：只能读尾窗')
         for (const e of out.entries ?? []) console.log(`  [${String(e.i)}] ${String(e.role)}: ${String(e.text)}`)
       })
       return
