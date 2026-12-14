@@ -139,6 +139,13 @@ const nextLine = (verb, out) =>
   out !== null && typeof out === 'object' && typeof out.next === 'string' && out.next.trim() !== ''
     ? `\n[${verb}] next: ${out.next.trim()}`
     : ''
+/**
+ * #282 S1: distinguishes a host's structured refusal (a JSON object carrying an actionable `next` step)
+ * from a legacy bare 401/403 auth failure so text-mode CLI callers preserve structured `error` + `next`
+ * while still falling back to `keyHint(status)` against older or proxy-gated hosts.
+ */
+const hasStructuredRefusal = out =>
+  out !== null && typeof out === 'object' && typeof out.next === 'string' && out.next.trim() !== ''
 /** A usage error: exit 2, so scripts can tell "you called it wrong" from "the host said no". */
 const usage = (msg) => { console.error(String(msg)); process.exit(2) }
 
@@ -1694,9 +1701,18 @@ async function cmdSuperagent() {
   const [sub, ...words] = positionals()
   const url = `${home()}/__dsh_a2a/superagent`
   const answer = async (res) => {
-    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
-    if (res.status === 404) die(`[superagent] ${home()} runs no superagent team (plugin config superagent: false), or predates it`)
-    return await replyOf(res)
+    const out = await replyOf(res)
+    // In --json mode, always return the parsed host payload intact so callers get structured JSON on stdout.
+    if (has('--json')) return out
+    if (res.status === 401 || res.status === 403) {
+      if (hasStructuredRefusal(out)) die(`[superagent] ${home()} answered ${String(res.status)}: ${String(out.error ?? 'refused')}${nextLine('superagent', out)}`)
+      die(keyHint(res.status))
+    }
+    if (res.status === 404) {
+      if (hasStructuredRefusal(out)) die(`[superagent] ${home()} answered 404: ${String(out.error ?? 'not found')}${nextLine('superagent', out)}`)
+      die(`[superagent] ${home()} runs no superagent team (plugin config superagent: false), or predates it`)
+    }
+    return out
   }
   if (sub === 'request') {
     const text = words.join(' ')
@@ -1722,7 +1738,11 @@ async function cmdSuperagent() {
   }
   if (sub === 'state') {
     const out = await answer(await homeFetch(url, { headers: keyHeaders() }))
-    if (has('--json')) { console.log(JSON.stringify(out)); return }
+    if (has('--json')) {
+      console.log(JSON.stringify(out))
+      if (out.ok === false || (out[HTTP_STATUS] >= 400 && !Array.isArray(out.tickets))) process.exitCode = 1
+      return
+    }
     if (out.error !== undefined && !Array.isArray(out.tickets)) die(`[superagent] ${String(out.error)}${nextLine('superagent', out)}`)
     const settings = out.settings ?? {}
     console.log(`[superagent] router ${settings.router ?? '(none)'} · accept mode ${String(settings.acceptMode)} · policy ${String(out.policyVersion)}`)
@@ -2540,10 +2560,14 @@ async function main() {
     if (positionals().length !== 0 || (has('--peer') && (peer === undefined || peer === ''))) usage('usage: a2a doctor [--peer <one of this host peers>] [--json]')
     const { doctorLines } = await import('./net-doctor.mjs')
     const res = await homeFetch(`${home()}/__dsh_a2a/net-doctor${peer === undefined ? '' : `?peer=${encodeURIComponent(peer)}`}`, { headers: keyHeaders() })
-    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
     const report = await replyOf(res)
+    if (has('--json')) {
+      console.log(JSON.stringify(report))
+      if (res.status !== 200 || report?.ok !== true) process.exitCode = 1
+      return
+    }
+    if ((res.status === 401 || res.status === 403) && !hasStructuredRefusal(report)) die(keyHint(res.status))
     if (res.status !== 200 || report?.ok !== true) die(`[doctor] ${home()} answered ${String(res.status)}: ${String(report?.error ?? 'no report')}${res.status === 404 ? ' (a host before the network doctor, #838)' : ''}${nextLine('doctor', report)}`)
-    if (has('--json')) { console.log(JSON.stringify(report)); return }
     for (const text of doctorLines(report, home())) console.log(text)
     return
   }
