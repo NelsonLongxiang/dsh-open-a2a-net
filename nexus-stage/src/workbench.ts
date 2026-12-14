@@ -25,6 +25,7 @@ import { createCliHomePicker, type CliHomeOptions } from './cli-home-picker'
 import { createMemberProvenancePicker, type ProvenanceChoice } from './member-provenance-picker'
 import { createRailTabs } from './wb-rail'
 import { createSuperagentPane, type SaState, type SuperagentPaneDeps } from './wb-superagent'
+import { createHostPairingsPanel, type HostPairingsDeps, type HostPairingsPanel } from './wb-host-pairings'
 import { createReceiverRecovery, type RecoveryJson } from './request-recovery-panel'
 import { DIRECTORY_FILTERS, learnLogTitle, loadLogTitles, renderDirectory, type DirFilter } from './wb-directory'
 import { ledgerFacts, renderLedger as paintLedger } from './wb-ledger'
@@ -268,6 +269,8 @@ export interface WorkbenchDeps {
   }
   /** superagent v4 PR-E: the 团队 tab's writes (POST /__dsh_a2a/superagent). Optional — without it the tab never shows. */
   superagent?: SuperagentPaneDeps
+  /** #838 S2e: browser-owner host-pairing panel (GET/POST /__dsh_a2a/pair). Optional — omitted when absent. */
+  hostPairings?: HostPairingsDeps
 }
 
 /** Display name for one node: session title, then team, then label. */
@@ -320,6 +323,8 @@ export interface Workbench {
   update(state: StateBody | null): void
   /** Feed one GET /__dsh_a2a/superagent poll: null when the host runs no superagent team (the 团队 tab hides). */
   updateSuperagent(state: SaState | null): void
+  /** #838 S2e: refresh the browser-owner host-pairing panel (GET /__dsh_a2a/pair) and sync the 主机 tab badge. */
+  refreshHostPairings(): Promise<void>
   /** Current stage mode: the board while the canvas face is up, else data. */
   readonly mode: () => WorkbenchMode
   /** Focus a target: 'board' converges on canvas mode (no-op while the
@@ -429,7 +434,12 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   // Rail tabs (2026-10-23, wb-rail): one panel per pane, each with its own
   // scroll. Panes are created once and re-parented between tab panels
   // (canvas mode) and the stage stack (data mode).
-  const railTabs = createRailTabs(SECTION_DEFS, { onChange: () => syncRecoveryView() })
+  const railTabs = createRailTabs(SECTION_DEFS, {
+    onChange: key => {
+      syncRecoveryView()
+      if (key === 'hosts') void refreshHostPairings()
+    },
+  })
   const rail = railTabs.root
 
   const directoryBody = el('div', 'wb-directory')
@@ -475,8 +485,23 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
   const ledgerPane = el('section', 'wb-pane')
   const activityPane = el('section', 'wb-pane')
   const planPane = el('section', 'wb-pane')
-  // gh#20 W-C: the host rail pane (one row per tracked peer).
+  // gh#20 W-C: the host rail pane (one row per tracked peer), plus #838 S2e browser-owner host-pairings panel below it.
   const hostsPane = el('section', 'wb-pane')
+  const hostsList = el('div', 'wb-hosts-list')
+  hostsPane.appendChild(hostsList)
+  let hostPairingsPanel: HostPairingsPanel | undefined
+  if (deps.hostPairings !== undefined) {
+    const rawHostPairings = deps.hostPairings
+    hostPairingsPanel = createHostPairingsPanel({
+      ...rawHostPairings,
+      now: rawHostPairings.now ?? deps.now,
+      onChange: () => {
+        rawHostPairings.onChange?.()
+        updateHostsBadge()
+      },
+    })
+    hostsPane.appendChild(hostPairingsPanel.root)
+  }
   // superagent v4 PR-E: the 团队 pane, shown only while the host answers a superagent state.
   const superagentPane = deps.superagent === undefined ? undefined : createSuperagentPane(deps.superagent)
   let teamOn = false
@@ -632,10 +657,37 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
    * peer's published version chip. Clicking drills down: the peer chat
    * drawer (remote log entry) rides the existing face.
    */
-  function renderHosts(): void {
-    const pane = clear(hostsPane)
+  function updateHostsBadge(): void {
+    const waiting = hostPairingsPanel?.waiting() ?? 0
     if (last === null) {
-      railTabs.setBadge('hosts', '')
+      railTabs.setBadge('hosts', waiting > 0 ? `待确认 ${String(waiting)}` : '', waiting > 0 ? 'warn' : undefined)
+      return
+    }
+    const peers = last.peers ?? []
+    const peerPart = peers.length > 0 ? `${String(peers.filter(row => row.link === 'linked').length)}/${String(peers.length)}` : ''
+    if (waiting > 0) {
+      railTabs.setBadge('hosts', peerPart !== '' ? `${peerPart} · 待确认 ${String(waiting)}` : `待确认 ${String(waiting)}`, 'warn')
+    } else {
+      railTabs.setBadge('hosts', peerPart)
+    }
+  }
+
+  let hostPairingsBusy = false
+  async function refreshHostPairings(): Promise<void> {
+    if (hostPairingsPanel === undefined || hostPairingsBusy) return
+    hostPairingsBusy = true
+    try {
+      await hostPairingsPanel.refresh()
+    } finally {
+      hostPairingsBusy = false
+      updateHostsBadge()
+    }
+  }
+
+  function renderHosts(): void {
+    const pane = clear(hostsList)
+    if (last === null) {
+      updateHostsBadge()
       return
     }
     const now = deps.now()
@@ -643,7 +695,7 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       const rank = (row: { link?: string }): number => row.link === 'linked' ? 0 : 1
       return rank(a) - rank(b) || (b.score ?? 0) - (a.score ?? 0)
     })
-    railTabs.setBadge('hosts', peers.length > 0 ? `${peers.filter(row => row.link === 'linked').length}/${peers.length}` : '')
+    updateHostsBadge()
     if (peers.length === 0) {
       pane.appendChild(el('div', 'wb-nodelist-empty')).textContent = '暂无 tracked peer——配 peers 种子或等 referral 到达'
       return
@@ -1407,7 +1459,9 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
       syncMode()
       return
     }
+    const wasSelected = railTabs.selected() === key
     railTabs.select(key)
+    if (key === 'hosts' && wasSelected) void refreshHostPairings()
   }
 
   function updateSuperagent(state: SaState | null): void {
@@ -1426,5 +1480,6 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
     recoveryOwner?.invalidate()
   }
   update(null)
-  return { root, update, updateSuperagent, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) } }
+  if (railTabs.selected() === 'hosts') void refreshHostPairings()
+  return { root, update, updateSuperagent, refreshHostPairings, mode: () => mode, selectTab, openNodeChat, dispose, openDecision: (cardId: string) => { if (superagentPane === undefined) return; selectTab('team'); superagentPane.focusDecision(cardId) } }
 }
