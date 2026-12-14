@@ -17,6 +17,7 @@ import { BUILDER_READ_PILOT_ACTIONS, builderReadCapabilityId, enrollBuilderReadP
 import { CORE_WRITE_PILOT_ACTIONS, coreWriteCapabilityId, enrollCoreWritePilot } from './core-write-dispatch.ts'
 import { DECISION_OUTBOUND_PILOT_ACTIONS, decisionOutboundCapabilityId, enrollDecisionOutboundPilot } from './decision-outbound-dispatch.ts'
 import { enrollFilePilot, FILE_PILOT_ACTIONS, fileCapabilityId } from './file-dispatch.ts'
+import { enrollHighRiskSendPilot, HIGH_RISK_SEND_PILOT_ACTIONS, highRiskSendCapabilityId } from './high-risk-send-dispatch.ts'
 import { enrollMemberCardPilot, MEMBER_CARD_PILOT_ACTIONS, memberCardCapabilityId } from './member-card-dispatch.ts'
 import { enrollPeerMessagePilot, PEER_MESSAGE_PILOT_ACTIONS, peerMessageCapabilityId } from './peer-message-dispatch.ts'
 import { enrollSelfNetworkPilot, SELF_NETWORK_PILOT_ACTIONS, selfNetworkCapabilityId } from './self-network-dispatch.ts'
@@ -43,6 +44,7 @@ export const PILOT_ALIASES: ReadonlyMap<string, string> = new Map([
   ...TEAM_TOOL_PILOT_ACTIONS.map(([domain, action]) => [teamToolCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...PEER_MESSAGE_PILOT_ACTIONS.map(([domain, action]) => [peerMessageCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...DECISION_OUTBOUND_PILOT_ACTIONS.map(([domain, action]) => [decisionOutboundCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
+  ...HIGH_RISK_SEND_PILOT_ACTIONS.map(([domain, action]) => [highRiskSendCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
 ])
 
 /** Enrolled but keeping their full text: a session that gets no root may still call them (router, assistant: `a2a_whoami`). */
@@ -113,9 +115,12 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
       enrollTeamToolPilot(dispatcher, lookup)
       enrollPeerMessagePilot(dispatcher, lookup)
       enrollDecisionOutboundPilot(dispatcher, lookup)
+      enrollHighRiskSendPilot(dispatcher, lookup)
       const enrolled = dispatcher.enrolledCapabilityIds()
       if (enrolled.length === 0) return { enrolled, rootRegistered: false }
-      registerRootTool(ctx, dispatcher, roleTools)
+      const routeDef = lookup('a2a_route') as (RegisteredLegacyTool & { readonly timeoutMs?: unknown }) | undefined
+      const routeTimeoutMs = typeof routeDef?.timeoutMs === 'number' && Number.isFinite(routeDef.timeoutMs) && routeDef.timeoutMs > 0 ? routeDef.timeoutMs : undefined
+      registerRootTool(ctx, dispatcher, roleTools, routeTimeoutMs)
       registered = true
       resync()
       return { enrolled, rootRegistered: true }
@@ -139,7 +144,7 @@ const json = (value: unknown): Record<string, JsonValue> => {
   return out !== null && typeof out === 'object' && !Array.isArray(out) ? out : { ok: true, value: out }
 }
 
-function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools: RoleTools): void {
+function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools: RoleTools, timeoutMs?: number): void {
   const props = A2A_ROOT_TOOL_DEFINITION.parameters.properties
   ctx.tools.register(defineTool({
     name: A2A_ROOT_TOOL_NAME,
@@ -150,6 +155,7 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
       params: { type: 'object', additionalProperties: true, description: props.params.description },
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => [{ type: 'text' as const, text: `a2a: ${JSON.stringify(value)}` }], presentationMeta: rootMeta },
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     presentCall: (args: Record<string, unknown>) => ({ card: 'generic', title: `a2a ${String(args.domain ?? '')}/${String(args.action ?? '')}`, kind: 'other', rawInput: args }),
     execute: async (args: unknown, exec: { agent?: { id: unknown }; callId?: string; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       if (exec.agent === undefined) return { ok: false, code: 'unauthenticated', error: 'missing authenticated session identity' }
@@ -161,7 +167,10 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
         granted: held.granted, blocked: held.blocked, allowedMcpServers: held.allowedMcpServers, peerMessage: held.peerMessage,
         agent: exec.agent, ...(exec.signal !== undefined ? { signal: exec.signal } : {}), transportName: A2A_ROOT_TOOL_NAME, ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
       }, args)
-      if (!outcome.ok) return { ok: false, code: outcome.code, error: outcome.error }
+      if (!outcome.ok) {
+        if (outcome.kind === 'error' && outcome.value !== undefined) return { ...json(outcome.value), ok: false }
+        return { ok: false, code: outcome.code, error: outcome.error }
+      }
       return outcome.kind === 'help' ? { ok: true, ...json(outcome.value) } : json(outcome.value)
     },
   } as never))

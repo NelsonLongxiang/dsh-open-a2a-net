@@ -193,13 +193,15 @@ export function createActTools(deps: ActToolsDeps) {
   function registerRoute(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_route',
-      description:
+      description: alias(
+        'a2a_route',
         'Route a message to a remote A2A team on the peer network and await its reply. '
         + 'Pick the team with a2a_teams first. Team names also resolve through peers\' signed zone '
         + 'delegation records (zone-relative, at most 5 hops). Reuse context_id from a previous reply '
         + 'to continue that conversation. The call blocks until the remote team responds, which may take minutes — '
         + 'pass async for long-running tasks: delivery returns immediately and the target routes a receipt '
         + '(message starting "[A2A receipt] task <task_id> <outcome summary>") back to your team.',
+      ),
       parameters: {
         team: { type: 'string', required: true, description: 'Target team name, from a2a_teams.' },
         message: { type: 'string', required: true, description: 'The request text to send. For long verdict-style payloads, split into parts and label each "1/N", "2/N"… so the receiver can reassemble.' },

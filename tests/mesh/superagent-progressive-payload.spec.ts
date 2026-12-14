@@ -245,12 +245,25 @@ describe('#909 S4w: what each kind of session is offered, switch off and on', ()
         expect(t.description.length, `${kind}:${t.name}`).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
       }
     }
-    // s5-high-risk tools remain untouched (full descriptions) in S3f.
-    for (const untouched of ['a2a_route', 'a2a_file_send']) {
-      const offDesc = off.plain.find(t => t.name === untouched)?.description
-      const onDesc = on.plain.find(t => t.name === untouched)?.description
-      expect(offDesc, untouched).toBeDefined()
-      expect(onDesc, untouched).toBe(offDesc)
+    // S3h: non-superagent s5-high-risk send tools (`a2a_route`, `a2a_file_send`) carry their compact aliases on plain sessions.
+    const s3hSend = (name: string): boolean => name === 'a2a_route' || name === 'a2a_file_send'
+    const beforeSend = chars(off.plain.filter(t => s3hSend(t.name)))
+    const afterSend = chars(on.plain.filter(t => s3hSend(t.name)))
+    expect(beforeSend).toBeGreaterThan(0)
+    expect(afterSend).toBeLessThanOrEqual(beforeSend * 0.2)
+    for (const t of on.plain.filter(x => s3hSend(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
+    }
+    // S3i (#1361, already merged into next/0.8): superagent s5-high-risk tools carry their compact aliases on observer sessions (48/48 complete).
+    const s3iDecisionOutbound = (name: string): boolean => name === 'a2a_decision_propose' || name === 'a2a_decision_decide' || name === 'a2a_outbound_request'
+    const beforeDecisionOutbound = chars(off.observer.filter(t => s3iDecisionOutbound(t.name)))
+    const afterDecisionOutbound = chars(on.observer.filter(t => s3iDecisionOutbound(t.name)))
+    expect(beforeDecisionOutbound).toBeGreaterThan(0)
+    expect(afterDecisionOutbound).toBeLessThanOrEqual(beforeDecisionOutbound * 0.2)
+    for (const t of on.observer.filter(x => s3iDecisionOutbound(x.name))) {
+      expect(t.description.startsWith('Legacy alias: a2a '), t.name).toBe(true)
+      expect(t.description.length, t.name).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
   })
   it('a session that gets the root pays less in total, definitions included; one that does not pays no more', () => {

@@ -106,6 +106,9 @@ export type DispatchOutcome =
     readonly kind: 'denied' | 'error'
     readonly code: string
     readonly error: string
+    /** Structured failure payload returned by an executed legacy action (preserved verbatim by the root tool). */
+    readonly value?: Record<string, unknown>
+    readonly presentationMeta?: Record<string, unknown>
     readonly identity: ActionIdentity
   }
 
@@ -407,11 +410,16 @@ export class A2aToolDispatcher {
     }
 
     if (!result.ok) {
+      const value = result.value !== null && typeof result.value === 'object' && !Array.isArray(result.value)
+        ? result.value as Record<string, unknown>
+        : undefined
       return {
         ok: false,
         kind: 'error',
         code: result.errorCode ?? 'action-failed',
         error: typeof result.value === 'string' ? result.value : JSON.stringify(result.value),
+        ...(value !== undefined ? { value } : {}),
+        presentationMeta,
         identity,
       }
     }
