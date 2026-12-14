@@ -23,3 +23,38 @@ export function controlRefusalNext(code: ControlRefusalCode, maxBytes?: number):
     case 'internal-error': return 'read the host log line "control route failed" for the cause and check what the request already changed before sending it again'
   }
 }
+
+/**
+ * #282 S1: refusal codes for the inline host control routes registered in src/index.ts
+ * (`/__dsh_a2a/dispatch`, `/__dsh_a2a/tasks/cancel`) and agent-less host routing (`gateAgentLessCalls=refuse`).
+ */
+export type HostControlRouteRefusalCode =
+  | 'dispatch-input'
+  | 'dispatch-message-too-long'
+  | 'dispatch-rate-limited'
+  | 'dispatch-failed'
+  | 'agent-less-refused'
+  | 'cancel-failed'
+
+/**
+ * The one next step of an inline host control-route refusal.
+ * Names no key value, file path, or host address.
+ * @param code - which refusal.
+ * @returns the step to take.
+ */
+export function hostControlRouteRefusalNext(code: HostControlRouteRefusalCode): string {
+  switch (code) {
+    case 'dispatch-input':
+      return 'pass both a non-empty team and a non-empty message in the POST /__dsh_a2a/dispatch JSON body'
+    case 'dispatch-message-too-long':
+      return 'shorten message to at most 4000 characters and resend POST /__dsh_a2a/dispatch'
+    case 'dispatch-rate-limited':
+      return 'wait 5 seconds before sending the next quick dispatch from this client'
+    case 'dispatch-failed':
+      return 'inspect the error above and check GET /__dsh_a2a/state to verify whether anything was queued before retrying'
+    case 'agent-less-refused':
+      return 'send from a joined session via a2a_route, or change gateAgentLessCalls away from "refuse" to allow host-side dispatch'
+    case 'cancel-failed':
+      return 'check GET /__dsh_a2a/state to see whether the task is still owed, then retry POST /__dsh_a2a/tasks/cancel'
+  }
+}
