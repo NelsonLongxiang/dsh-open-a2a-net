@@ -15,7 +15,7 @@ import { OwnerReleases, releaseFile, RELEASE_POLL_MS } from '../user-session-rel
 import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
-import { listUserSessions, OWNER_PROMPT_BODY_MAX_BYTES, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
 
 export interface UserSessionFaceDeps {
   readonly ctx: Context
@@ -138,10 +138,17 @@ function withRefusalNext(value: unknown): unknown {
   return { ...record, next: userSessionRefusalNext(code) }
 }
 
-const sendJson = (res: ServerResponse, status: number, value: unknown): void => {
+const sendJson = (res: ServerResponse, status: number, value: unknown, extraHeaders?: Record<string, string>): void => {
   const payload = JSON.stringify(withRefusalNext(value))
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...extraHeaders })
   res.end(payload)
+}
+
+/** Resolve an optional caller-provided request_id from explicit field or X-DSH-Request-Id header (#951 S3). */
+function resolveHeaderRequestId(rawHeader: string | string[] | undefined): { readonly ok: true; readonly value: string | undefined } | { readonly ok: false } {
+  if (rawHeader === undefined) return { ok: true, value: undefined }
+  if (typeof rawHeader !== 'string' || !OWNER_REQUEST_ID.test(rawHeader)) return { ok: false }
+  return { ok: true, value: rawHeader }
 }
 
 /** A whole number in range from a query value; undefined when absent, null when present but wrong. */
@@ -233,6 +240,17 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const params = new URL(req.url ?? '/', 'http://x').searchParams
       const id = params.get('id') ?? ''
       if (!SESSION_ID_SHAPE.test(id)) { sendJson(res, 400, { ok: false, code: 'id', error: 'id must be a session id (session-…)' }); return }
+      const queryRequestId = params.get('request_id')
+      let requestId: string | undefined
+      if (queryRequestId !== null) {
+        if (!OWNER_REQUEST_ID.test(queryRequestId)) { sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }); return }
+        requestId = queryRequestId
+      } else {
+        const hdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
+        if (!hdr.ok) { sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }); return }
+        requestId = hdr.value
+      }
+      const auditRequestId = requestId ?? newOwnerAuditRequestId()
       const before = intParam(params.get('before'), 0, 999_999_999)
       const limit = intParam(params.get('limit'), 1, TRANSCRIPT_MAX_LIMIT)
       const chars = intParam(params.get('chars'), 1, TRANSCRIPT_PAGE_CHARS_MAX)
@@ -240,8 +258,8 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       if (wrong !== undefined) { sendJson(res, 400, { ok: false, code: wrong, error: `${wrong} is out of range` }); return }
       const page = readSessionPage({ roots: d.sessionLogRoots, cache, onLargeLog }, id, { ...(before !== undefined && before !== null ? { before } : {}), limit: limit ?? TRANSCRIPT_DEFAULT_LIMIT, entryCap: chars ?? TRANSCRIPT_ENTRY_TEXT_CAP })
       if (!page.ok) { sendJson(res, page.code === 'no-log' ? 404 : page.code === 'too-large' ? 413 : 500, page); return }
-      if (!proof.commit({ action: 'read', target: id })) { auditRefused(res); return }
-      sendJson(res, 200, page)
+      if (!proof.commit({ action: 'read', target: id, request_id: auditRequestId, outcome: 'ok', entries: page.entries.length, from: page.from, to: page.to, total: page.total, stale: page.stale })) { auditRefused(res); return }
+      sendJson(res, 200, page, { 'X-DSH-Request-Id': auditRequestId })
     }),
   }), 'a2a: user session read route')
 
@@ -318,10 +336,21 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       d.readJsonBody(req, res, body => {
         const fields = body as Record<string, unknown>
+        let effectiveRequestId: unknown = fields.request_id
+        if (effectiveRequestId === undefined) {
+          const hdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
+          if (!hdr.ok) { sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }); return }
+          effectiveRequestId = hdr.value
+        }
         let cancel: ReturnType<typeof bindOwnerCancel>
         try { cancel = bindOwnerCancel(d.ctx.get('sessionController' as never)) } catch { /* Unavailable on some hosts. */ }
-        const result = stopOwnerSession(stopDeps, { id: fields.id, requestId: fields.request_id, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, cancel, proof.commit)
-        sendJson(res, result.status, result.response)
+        let auditedRequestId: string | undefined
+        const commitStop = (auditFields: Readonly<Record<string, unknown>>): boolean => {
+          if (typeof auditFields.request_id === 'string') auditedRequestId = auditFields.request_id
+          return proof.commit(auditFields)
+        }
+        const result = stopOwnerSession(stopDeps, { id: fields.id, requestId: effectiveRequestId, delegateId: proof.delegate?.id ?? null, onBehalfOf: proof.onBehalfOf }, cancel, commitStop)
+        sendJson(res, result.status, result.response, auditedRequestId !== undefined ? { 'X-DSH-Request-Id': auditedRequestId } : undefined)
       })
     }),
   }), 'a2a: user session stop route')
@@ -335,16 +364,22 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const proof = prove(req, res); if (proof === undefined) return
       d.readJsonBody(req, res, (body) => {
         const fields = body as Record<string, unknown>
+        let effectiveRequestId: unknown = fields.request_id
+        if (effectiveRequestId === undefined) {
+          const hdr = resolveHeaderRequestId(req.headers[OWNER_REQUEST_ID_HEADER])
+          if (!hdr.ok) { sendJson(res, 400, { ok: false, code: 'request-id', error: 'request_id must be 1 to 64 of letters, digits, . _ : -' }); return }
+          effectiveRequestId = hdr.value
+        }
         const prepared = prepareOwnerPrompt(hostDeps, {
-          id: fields.id, mode: fields.mode, text: fields.text, requestId: fields.request_id,
+          id: fields.id, mode: fields.mode, text: fields.text, requestId: effectiveRequestId,
           callerTaint: '', delegate: proof.delegate ?? { id: null, name: 'browser-owner' }, onBehalfOf: proof.onBehalfOf,
         })
         if (!prepared.ok) { sendJson(res, prepared.status, prepared); return }
         if (prepared.replay !== undefined) { sendJson(res, 200, prepared.replay); return }
         if (!proof.commit(prepared.audit)) { auditRefused(res); return }
         const done = prepared.deliver()
-        if (!done.ok) { proof.commit({ ...prepared.audit, phase: 'delivery-failed', code: done.code }); sendJson(res, done.status, done); return }
-        sendJson(res, 200, done.response)
+        if (!done.ok) { proof.commit({ ...prepared.audit, phase: 'delivery-failed', outcome: 'delivery-failed', code: done.code }); sendJson(res, done.status, done); return }
+        sendJson(res, 200, done.response, { 'X-DSH-Request-Id': String(prepared.audit.request_id) })
       }, OWNER_PROMPT_BODY_MAX_BYTES)
     }),
   }), 'a2a: user session prompt route')

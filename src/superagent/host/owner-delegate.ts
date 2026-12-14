@@ -45,6 +45,8 @@ export interface OwnerDelegateAuditEntry {
   readonly action?: string
   readonly target?: string
   readonly caller?: string
+  readonly request_id?: string
+  readonly outcome?: string
   readonly [key: string]: unknown
 }
 
