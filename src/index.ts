@@ -169,6 +169,7 @@ import { defaultGh } from './superagent/host/pr-follow.ts'
 import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiring.ts'
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
+import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
 import { registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
@@ -3005,10 +3006,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         // request; fail closed as gone instead of falling through to the uncorrelated CLI transport and emitting `settler-off-chain`.
         const boundTeam = mailbox !== undefined && superagentTeams?.all().some(host => host.a2aAddress === mailbox && host.settings.canvas !== undefined) === true
         if (boundTeam) {
-          const error = Object.assign(new Error('original canvas receipt return has no inbound ledger record'), {
-            exitCode: 4, code: 'receipt-return-record-missing',
-          })
-          throw error
+          throw missingReceiptReturn()
         }
         return undefined
       }
@@ -3030,7 +3028,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         if (!allowed() || home === undefined) return fail(1, 'original canvas receipt return is not authorized')
         const [card, recipient] = await Promise.all([fetchPeerCard(home), client.fetchCard(home + '/a2a/cli/' + encodeURIComponent(to))])
         if (card === undefined || card.publicKey !== auth?.carrier_key || recipient?.team !== to || recipient.publicKey !== auth.caller_key ||
-          !allowed() || findReturn() !== row) return fail(1, 'original canvas receipt return could not be verified')
+          !allowed() || !sameReceiptReturn(row, findReturn())) return fail(1, 'original canvas receipt return could not be verified')
         cardCache.set(home, { at: Date.now(), card })
         if (peerAdmissionLinkState(home).link !== 'linked') return fail(1, 'original canvas receipt return is no longer linked')
         remoteHome = home
