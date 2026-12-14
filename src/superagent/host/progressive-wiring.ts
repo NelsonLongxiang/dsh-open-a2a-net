@@ -12,7 +12,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { peerContentOf } from '../../node-self.ts'
-import { resolveActionIdentity } from './action-identity.ts'
+import { ActionJournal, resolveActionIdentity } from './action-identity.ts'
 import { BUILDER_READ_PILOT_ACTIONS, builderReadCapabilityId, enrollBuilderReadPilot } from './builder-read-dispatch.ts'
 import { CORE_WRITE_PILOT_ACTIONS, coreWriteCapabilityId, enrollCoreWritePilot } from './core-write-dispatch.ts'
 import { DECISION_OUTBOUND_PILOT_ACTIONS, decisionOutboundCapabilityId, enrollDecisionOutboundPilot } from './decision-outbound-dispatch.ts'
@@ -68,8 +68,17 @@ export function effectiveToolName(name: string, args: unknown): string {
   return typeof target === 'object' ? target.legacy : name
 }
 
+export interface ProgressiveDisclosureOptions {
+  /** #909 S4a (B1): durable session-segmented ActionJournal shared with log backstop (`sessionSource`). */
+  readonly journal?: ActionJournal
+  /** Convenience path when caller does not construct an `ActionJournal` externally. */
+  readonly journalDir?: string
+}
+
 export interface ProgressiveDisclosure {
   readonly dispatcher: A2aToolDispatcher
+  /** #909 S4a (B1): durable ActionJournal attached to the dispatcher when configured. */
+  readonly journal?: ActionJournal
   /** For `registerSuperagentTools` and `createInfoTools`. */
   readonly alias: DescriptionAlias
   /** For `registerBuilderTools`: enrolls `blueprint/*` and shortens its legacy descriptions. */
@@ -84,8 +93,19 @@ export interface ProgressiveDisclosure {
   finish(ctx: Context, roleTools: RoleTools, resync: () => void): { readonly enrolled: readonly string[]; readonly rootRegistered: boolean }
 }
 
-export function createProgressiveDisclosure(): ProgressiveDisclosure {
-  const dispatcher = new A2aToolDispatcher()
+const REMOTE_READ_LEGACY: ReadonlySet<string> = new Set([
+  'a2a_route', 'a2a_tasks', 'a2a_teams', 'a2a_status', 'a2a_probe', 'a2a_file_send', 'a2a_file_fetch', 'a2a_task_read',
+])
+
+export function createProgressiveDisclosure(options: ProgressiveDisclosureOptions = {}): ProgressiveDisclosure {
+  const journal = options.journal ?? (options.journalDir !== undefined && options.journalDir !== '' ? new ActionJournal({ dir: options.journalDir }) : undefined)
+  const dispatcher = new A2aToolDispatcher({
+    ...(journal !== undefined ? { journal } : {}),
+    resolveProvenance: (legacy, params, value, ok) => ({
+      peerContent: ok ? peerContentOf(legacy, value) : REMOTE_READ_LEGACY.has(legacy),
+      outboundBody: (legacy === 'a2a_ticket_read' || legacy === 'superagent_read') ? outboundBodyMeta(params, value).a2aOutboundBody : false,
+    }),
+  })
   let registered = false
   const caller = (c: { readonly role: Parameters<RoleToolsProgressive['rootVisible']>[0]['role']; readonly session: string; readonly granted: readonly string[]; readonly blocked: readonly string[]; readonly allowedMcpServers: readonly string[]; readonly peerMessage?: boolean }): DispatchCallerContext => ({
     authenticated: true, role: c.role, executorSession: c.session, authoritySession: c.session, granted: c.granted, blocked: c.blocked, allowedMcpServers: c.allowedMcpServers, peerMessage: c.peerMessage === true,
@@ -97,6 +117,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
   }
   return {
     dispatcher,
+    ...(journal !== undefined ? { journal } : {}),
     alias: (id, full) => (KEEPS_FULL_TEXT.has(id) ? full : PILOT_ALIASES.get(id) ?? full),
     builderOptions: { progressiveDisclosure: true, dispatcher },
     roleHooks,
@@ -120,7 +141,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
       if (enrolled.length === 0) return { enrolled, rootRegistered: false }
       const routeDef = lookup('a2a_route') as (RegisteredLegacyTool & { readonly timeoutMs?: unknown }) | undefined
       const routeTimeoutMs = typeof routeDef?.timeoutMs === 'number' && Number.isFinite(routeDef.timeoutMs) && routeDef.timeoutMs > 0 ? routeDef.timeoutMs : undefined
-      registerRootTool(ctx, dispatcher, roleTools, routeTimeoutMs)
+      registerRootTool(ctx, dispatcher, roleTools, routeTimeoutMs, journal !== undefined)
       registered = true
       resync()
       return { enrolled, rootRegistered: true }
@@ -144,8 +165,17 @@ const json = (value: unknown): Record<string, JsonValue> => {
   return out !== null && typeof out === 'object' && !Array.isArray(out) ? out : { ok: true, value: out }
 }
 
-function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools: RoleTools, timeoutMs?: number): void {
+function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools: RoleTools, timeoutMs?: number, attachActionRef = false): void {
   const props = A2A_ROOT_TOOL_DEFINITION.parameters.properties
+  // Host-owned side-channel attaching `a2aActionRef` + provenance meta to exact execute() return objects without mutating model-visible JSON.
+  const metaByResult = new WeakMap<object, Record<string, unknown>>()
+  const presentationMeta = (args: unknown, value: unknown): Record<string, unknown> => {
+    if (value !== null && typeof value === 'object') {
+      const bound = metaByResult.get(value)
+      if (bound !== undefined) return bound
+    }
+    return rootMeta(args, value)
+  }
   ctx.tools.register(defineTool({
     name: A2A_ROOT_TOOL_NAME,
     description: A2A_ROOT_TOOL_DEFINITION.description,
@@ -154,10 +184,13 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
       action: { type: 'string', required: true, description: props.action.description },
       params: { type: 'object', additionalProperties: true, description: props.params.description },
     },
-    output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => [{ type: 'text' as const, text: `a2a: ${JSON.stringify(value)}` }], presentationMeta: rootMeta },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => [{ type: 'text' as const, text: `a2a: ${JSON.stringify(value)}` }], presentationMeta },
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     presentCall: (args: Record<string, unknown>) => ({ card: 'generic', title: `a2a ${String(args.domain ?? '')}/${String(args.action ?? '')}`, kind: 'other', rawInput: args }),
-    execute: async (args: unknown, exec: { agent?: { id: unknown }; callId?: string; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
+    execute: async (
+      args: unknown,
+      exec: { agent?: { id: unknown }; callId?: string; rootCallId?: string; parentCallId?: string; subCallId?: string; signal?: AbortSignal },
+    ): Promise<Record<string, JsonValue>> => {
       if (exec.agent === undefined) return { ok: false, code: 'unauthenticated', error: 'missing authenticated session identity' }
       const session = String(exec.agent.id)
       const held = roleTools.dispatchContextOf(exec.agent as never)
@@ -165,13 +198,54 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
         authenticated: true, executorSession: session, authoritySession: held.authoritySession ?? session,
         ...(held.role !== undefined ? { role: held.role } : {}),
         granted: held.granted, blocked: held.blocked, allowedMcpServers: held.allowedMcpServers, peerMessage: held.peerMessage,
-        agent: exec.agent, ...(exec.signal !== undefined ? { signal: exec.signal } : {}), transportName: A2A_ROOT_TOOL_NAME, ...(typeof exec.callId === 'string' ? { callId: exec.callId } : {}),
+        agent: exec.agent, ...(exec.signal !== undefined ? { signal: exec.signal } : {}), transportName: A2A_ROOT_TOOL_NAME,
+        ...(typeof exec.callId === 'string' && exec.callId !== '' ? { callId: exec.callId } : {}),
+        ...(typeof exec.rootCallId === 'string' && exec.rootCallId !== '' ? { rootCallId: exec.rootCallId } : {}),
+        ...(typeof exec.parentCallId === 'string' && exec.parentCallId !== '' ? { parentCallId: exec.parentCallId } : {}),
+        ...(typeof exec.subCallId === 'string' && exec.subCallId !== '' ? { subCallId: exec.subCallId } : {}),
       }, args)
       if (!outcome.ok) {
-        if (outcome.kind === 'error' && outcome.value !== undefined) return { ...json(outcome.value), ok: false }
-        return { ok: false, code: outcome.code, error: outcome.error }
+        const out: Record<string, JsonValue> = outcome.kind === 'error' && outcome.value !== undefined
+          ? { ...json(outcome.value), ok: false }
+          : { ok: false, code: outcome.code, error: outcome.error }
+        if (attachActionRef) {
+          if (outcome.presentationMeta !== undefined) {
+            const actionRef = outcome.presentationMeta.a2aActionRef
+            metaByResult.set(out, {
+              a2aPeerContent: outcome.presentationMeta.a2aPeerContent === true,
+              a2aOutboundBody: outcome.presentationMeta.a2aOutboundBody === true,
+              ...(actionRef !== undefined ? { a2aActionRef: actionRef } : {}),
+            })
+          } else if (outcome.kind === 'error' && (outcome.code === 'journal-outcome-failed' || outcome.code === 'handler-error')) {
+            const target = rootTargetOf(args)
+            const remoteCapable = typeof target === 'object' && REMOTE_READ_LEGACY.has(target.legacy)
+            metaByResult.set(out, {
+              a2aPeerContent: remoteCapable,
+              a2aOutboundBody: false,
+              ...(outcome.identity.executionId !== '' ? {
+                a2aActionRef: {
+                  formatVersion: outcome.identity.formatVersion,
+                  dispatchContract: outcome.identity.dispatchContract,
+                  executionId: outcome.identity.executionId,
+                  ...(outcome.identity.capabilityId !== undefined ? { capabilityId: outcome.identity.capabilityId } : {}),
+                },
+              } : {}),
+            })
+          }
+        }
+        return out
       }
-      return outcome.kind === 'help' ? { ok: true, ...json(outcome.value) } : json(outcome.value)
+      const out = outcome.kind === 'help' ? { ok: true, ...json(outcome.value) } : json(outcome.value)
+      if (attachActionRef && outcome.presentationMeta !== undefined) {
+        const fallback = rootMeta(args, out)
+        const actionRef = outcome.presentationMeta.a2aActionRef
+        metaByResult.set(out, {
+          a2aPeerContent: outcome.kind === 'help' ? false : fallback.a2aPeerContent,
+          a2aOutboundBody: outcome.kind === 'help' ? false : (outcome.presentationMeta.a2aOutboundBody === true || fallback.a2aOutboundBody),
+          ...(actionRef !== undefined ? { a2aActionRef: actionRef } : {}),
+        })
+      }
+      return out
     },
   } as never))
 }

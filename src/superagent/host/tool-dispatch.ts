@@ -93,6 +93,7 @@ export type DispatchOutcome =
     readonly kind: 'help'
     readonly identity: ActionIdentity
     readonly value: Record<string, unknown>
+    readonly presentationMeta?: Record<string, unknown>
   }
   | {
     readonly ok: true
@@ -117,6 +118,8 @@ export interface A2aToolDispatcherDeps {
   readonly identityRegistry?: ActionIdentityRegistry
   /** Optional custom authorization override; defaults to `canonicalCapabilityRefusal`. */
   readonly authorize?: (ctx: DispatchCallerContext, entry: CanonicalActionEntry, params?: unknown) => string | undefined
+  /** Optional host provenance resolver (`peerContentOf` / `outboundBodyMeta`) so journal & meta match legacy tools exactly. */
+  readonly resolveProvenance?: (legacyName: string, params: unknown, value: unknown, ok: boolean) => { readonly peerContent: boolean; readonly outboundBody: boolean }
 }
 
 /**
@@ -128,10 +131,12 @@ export class A2aToolDispatcher {
   readonly identityRegistry: ActionIdentityRegistry
   private readonly journal?: ActionJournal
   private readonly authorizeFn: (ctx: DispatchCallerContext, entry: CanonicalActionEntry, params?: unknown) => string | undefined
+  private readonly resolveProvenance?: A2aToolDispatcherDeps['resolveProvenance']
 
   constructor(deps: A2aToolDispatcherDeps = {}) {
     this.identityRegistry = deps.identityRegistry ?? new ActionIdentityRegistry()
     this.journal = deps.journal
+    this.resolveProvenance = deps.resolveProvenance
     this.authorizeFn = deps.authorize ?? ((ctx, entry, params) => canonicalCapabilityRefusal({
       role: ctx.role,
       entry,
@@ -326,7 +331,31 @@ export class A2aToolDispatcher {
       if (!help.ok) {
         return { ok: false, kind: 'denied', code: help.code, error: help.error, identity }
       }
-      return { ok: true, kind: 'help', identity, value: help.value }
+      const journalSession = ctx.executorSession ?? ctx.authoritySession
+      if (this.journal !== undefined && journalSession !== undefined && journalSession !== '') {
+        try {
+          this.journal.recordStart(journalSession, identity)
+          this.journal.recordOutcome(journalSession, identity, { phase: 'settled', ok: true, peerContent: false })
+        } catch (error) {
+          return { ok: false, kind: 'error', code: 'journal-start-failed', error: `ActionJournal help barrier failed: ${String(error)}`, identity }
+        }
+      }
+      return {
+        ok: true,
+        kind: 'help',
+        identity,
+        value: help.value,
+        presentationMeta: {
+          a2aActionRef: {
+            formatVersion: ACTION_IDENTITY_FORMAT_VERSION,
+            dispatchContract: identity.dispatchContract,
+            executionId: identity.executionId,
+            kind: 'help',
+          },
+          a2aPeerContent: false,
+          a2aOutboundBody: false,
+        },
+      }
     }
 
     if (identity.kind !== 'action' || entry === undefined || parsed === undefined || !parsed.ok || parsed.kind !== 'action') {
@@ -370,8 +399,11 @@ export class A2aToolDispatcher {
       return { ok: false, kind: 'error', code: 'handler-error', error: error instanceof Error ? error.message : String(error), identity }
     }
 
-    const peerContent = result.peerContent ?? (entry.peerContent === 'remote-capable' ? true : entry.peerContent === 'outbound-body' ? true : false)
-    const outboundBody = result.outboundBody ?? (entry.peerContent === 'outbound-body' && result.presentationMeta?.a2aOutboundBody === true)
+    const resolvedProv = this.resolveProvenance !== undefined
+      ? this.resolveProvenance(entry.legacyName, parsed.params, result.value, result.ok)
+      : undefined
+    const peerContent = result.peerContent ?? resolvedProv?.peerContent ?? (entry.peerContent === 'remote-capable' ? true : entry.peerContent === 'outbound-body' ? true : false)
+    const outboundBody = result.outboundBody ?? (result.presentationMeta?.a2aOutboundBody === true || resolvedProv?.outboundBody === true)
 
     if (this.journal !== undefined && journalSession !== undefined) {
       const outcomeFacts: ActionOutcomeFacts = {
