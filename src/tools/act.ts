@@ -17,6 +17,7 @@ import type { A2aRouteResult } from '../types.ts'
 import { LOCAL_ROUTE, peerContentMeta } from '../node-self.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { JoinedSessions } from '../joined-store.ts'
+import type { DescriptionAlias } from '../superagent/host/tool-manifest.ts'
 
 // JsonValue is declared locally instead of imported (same reason as
 // src/index.ts / src/tools/info.ts: the d.ts re-export chain noted there).
@@ -47,6 +48,7 @@ export interface ActToolsDeps {
   readonly a2aJoinGateRefusal: (exec: { agent?: { id: unknown } } | undefined) => void
   readonly id8: (id: string) => string
   readonly routeTrunk: (args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string) => Promise<Record<string, JsonValue>>
+  readonly alias?: DescriptionAlias
 }
 
 /**
@@ -59,6 +61,7 @@ export function createActTools(deps: ActToolsDeps) {
     exposureStore, reportRing, recordTeamAudit,
     a2aJoinGateRefusal, id8, routeTrunk,
   } = deps
+  const alias: DescriptionAlias = deps.alias ?? ((_id, full) => full)
   const reportLastAt = new Map<string, number>()
   /** Fix ④ loop circuit-breaker: session+text-hash → accepted-report timestamps (10min window). */
   const reportLoopRing = new Map<string, number[]>()
@@ -68,13 +71,15 @@ export function createActTools(deps: ActToolsDeps) {
   function registerExposure(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_exposure',
-      description:
+      description: alias(
+        'a2a_exposure',
         '#19 exposure tiers: set THIS session\'s network visibility. \'linked\' (the default '
         + 'floor) — visible to linked callers per the card-face link gate; \'fleet\' — a voluntary '
         + 'opt-UP making the session\'s team visible to any fleet peer. Members may raise and lower '
         + 'their own tier freely; nothing exists below linked (no private tier in v1), and group '
         + 'visibility always derives from the strictest member (no group knobs). Requires the '
         + 'session to be joined to the network.',
+      ),
       parameters: {
         tier: { type: 'string', enum: ['linked', 'fleet'], required: true, description: 'The exposure tier to set for this session.' },
       },
@@ -117,12 +122,14 @@ export function createActTools(deps: ActToolsDeps) {
   function registerReport(): void {
     ctx.tools.register(defineTool({
       name: 'a2a_report',
-      description:
+      description: alias(
+        'a2a_report',
         'Report a task or status to this host\'s A2A network — the ONE ingress a session WITHOUT network '
         + 'membership may use (deliberately exempt from the join gate: one-way reporting grants no presence, '
         + 'no discovery, no routing rights; the report lands in the state face\'s reports ring for '
         + 'supervision to read and act on, e.g. adopt or re-join the reporter). Use when you are off the '
         + 'mesh and need to say so. Rate limited to one report per 30s per session; messages cap at 4000 chars.',
+      ),
       parameters: {
         message: { type: 'string', required: true, description: 'The report text (≤4000 chars).' },
         level: { type: 'string', enum: ['info', 'warning', 'error'], description: 'Severity; error also warns the host log.' },

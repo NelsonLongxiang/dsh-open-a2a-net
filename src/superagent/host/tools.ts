@@ -759,7 +759,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
 
   ctx.tools.register(defineTool({
     name: 'a2a_team_message',
-    description: 'Send context to an approved teammate. Use a stable message_id. With status=true only look up the existing attempt. Queued says nothing about reading or accepting work.',
+    description: alias('a2a_team_message', 'Send context to an approved teammate. Use a stable message_id. With status=true only look up the existing attempt. Queued says nothing about reading or accepting work.'),
     parameters: {
       to: { type: 'string', required: true, description: 'The approved teammate’s unique name or session identity.' },
       ticket_id: { type: 'string', description: 'Required if more than one held ticket grants this destination.' },

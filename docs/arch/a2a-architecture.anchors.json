@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "4d8a87c170ec4a6777090df8e4cc2b2c9edb99502d2df53b3d1697a92dca8e40",
+    "src/index.ts": "b2d62db4e98a117e470231521fd87e6d71e1dd75bceb1c70b92c01fafb7dfa3c",
     "src/faces/admin.ts": "776a6514d04f8bcbbf86da029508f7a5a861d757a06340a47527e64ca5592865",
     "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -24,7 +24,7 @@
     "src/task-auth.ts": "4afd49daf225a1f7fcdfe5900544319caea20858badec9c4be84c5dd55bcb726",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
     "src/tools/info.ts": "f18d639c6c0ce1905bc003c6853530408b5003d37e0fd03d2e9b07320352c689",
-    "src/tools/act.ts": "de93d8ed686ace900715042c1b2cbd04b23541083876f9fb3619da31300fbb42",
+    "src/tools/act.ts": "83e4de9525bad15261e691b47e9b99caa828c5804594c81ebebb4e1fc2b6e548",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
     "src/outbound-scope.ts": "e33efedcc0c4611d2b6645ba37b7b9073ba4863f890199e0b894b65dddef54c8"
@@ -45,7 +45,7 @@
     {
       "page": "p1-arch",
       "cell": "a2",
-      "ref": "src/tools/act.ts:227",
+      "ref": "src/tools/act.ts:234",
       "expect": "error: `the process face \"${config.team}\" is the host's own mailbox — model tools must target a member face. Route to a session team handle (\"${config.team}/<id8>\" from a2a_teams) or a canvas team; receipts and quick dispatch reach the host face on their own paths.`,"
     },
     {
@@ -75,7 +75,7 @@
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/tools/act.ts:70",
+      "ref": "src/tools/act.ts:73",
       "expect": "name: 'a2a_exposure',"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5379",
+      "ref": "src/index.ts:5380",
       "expect": "const callerNodeId = originAgentId"
     },
     {
