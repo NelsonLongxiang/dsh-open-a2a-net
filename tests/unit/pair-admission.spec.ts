@@ -4,7 +4,7 @@
  * and opt-in receiver auto-admission in `src/faces/pair.ts` (default OFF).
  */
 import { generateKeyPairSync, type KeyObject } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -50,6 +50,7 @@ interface FakeHost {
   readonly superagentCanvases: Set<string>
   readonly localClis: Set<string>
   network: NetworkSettings
+  autoAdmit: boolean
   writeError?: string
   readonly card: A2aPeerCard
   call: (path: string, method: string, body?: unknown, options?: { headers?: Record<string, string>; remoteAddress?: string }) => Promise<{ status: number; body: Record<string, unknown> }>
@@ -97,6 +98,7 @@ function makeHost(opts: {
     superagentCanvases,
     localClis,
     network: { peers: [], announce: false, teamScope: true, originClaimUrl: '', originClaimAudiences: [], originClaimByPeer: {} },
+    autoAdmit: opts.autoAdmit === true,
     card,
     call: async (path, method, body, options = {}) => {
       const raw = body === undefined ? '' : JSON.stringify(body)
@@ -135,7 +137,7 @@ function makeHost(opts: {
     pairedPeersPath: pairedPath,
     fetchCard: async url => opts.cards.get(url),
     peerFetch: (async () => { throw new Error('unused') }) as typeof globalThis.fetch,
-    ...(opts.autoAdmit !== undefined ? { autoAdmitEnabled: () => opts.autoAdmit === true } : {}),
+    ...(opts.autoAdmit !== undefined ? { autoAdmitEnabled: () => host.autoAdmit } : {}),
     canvasAdmit: {
       hasCanvas: name => canvasStore.hasTeam(name),
       hasMember: (name, member) => canvasStore.membersOf(name).includes(member),
@@ -733,5 +735,205 @@ describe('#838 S2b — Face wiring, default-off enforcement, named-party scoping
     expect(outcomes.find(o => o.status === 404)?.body).toMatchObject({ ok: false, code: 'unknown' })
     expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([cliHandle])
     expect(hostB.canvasStore.requesterPairGrantOf('sa-team', cliHandle)).toBe(pidRace)
+  })
+
+  it('#838 S2c live dual-card verification at accept: refuses rotated host key (F5), mismatched host team (F6), unreachable host card (F7), and mismatched CLI card team (F8) with 400 admit-scope and zero disk writes', async () => {
+    const clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const cliCards = new Map<string, A2aPeerCard>()
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards, cliCards })
+    const hostB = makeHost({ team: 'beta', baseUrl: 'http://beta.test:2', now: () => clock, cards, cliCards, autoAdmit: true })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    hostB.canvasStore.create('sa-team')
+    hostB.superagentCanvases.add('sa-team')
+
+    const cliHandle = 'cli-dual/0123456789abcdef'
+    const cliKey = makeKeypair()
+    const validCliCard = signCard({ name: 'cli-dual', session: 'cli-dual', team: cliHandle, capabilities: {}, expiresAt: clock + 3_600_000 }, cliKey.privateKey)
+    cliCards.set(`${hostA.baseUrl}|${cliHandle}`, validCliCard)
+
+    const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+    const pid = 'pair_0000000000000071'
+    expect((await hostB.call('/a2a/pair/propose', 'POST', {
+      invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+      fromUrl: hostA.baseUrl,
+      blueprint: signProposal(hostA, hostB, clock, pid),
+    })).status).toBe(200)
+
+    const assertZeroWrites = () => {
+      expect(hostB.network.peers).toEqual([])
+      expect(existsSync(hostB.pairedPath)).toBe(false)
+      expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+      expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+    }
+
+    // F5: paired host rotated/replaced its public key at accept time (same team, different key) -> 400 admit-scope, zero writes.
+    const rogueKey = makeKeypair()
+    cards.set(hostA.baseUrl, signCard({ name: 'Host alpha', session: 'sess-alpha', team: 'alpha', peers: [] }, rogueKey.privateKey, { now: clock }))
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    assertZeroWrites()
+
+    // F6: paired host live card carries a different team name (same publicKey, wrong team) -> 400 admit-scope, zero writes.
+    cards.set(hostA.baseUrl, signCard({ name: 'Host gamma', session: 'sess-gamma', team: 'gamma', peers: [] }, hostA.key, { now: clock }))
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    assertZeroWrites()
+
+    // F7: paired host card is unreachable (undefined) at accept time -> 400 admit-scope, zero writes.
+    cards.delete(hostA.baseUrl)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    assertZeroWrites()
+
+    // F8: paired host card matches, but /a2a/cli/<handle> returns a valid signed CLI card whose `team` is a DIFFERENT handle -> 400 admit-scope, zero writes.
+    cards.set(hostA.baseUrl, hostA.card)
+    const wrongTeamCliCard = signCard({ name: 'other-cli', session: 'other-cli', team: 'other-bot/fedcba9876543210', capabilities: {}, expiresAt: clock + 3_600_000 }, cliKey.privateKey)
+    cliCards.set(`${hostA.baseUrl}|${cliHandle}`, wrongTeamCliCard)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })).toMatchObject({ status: 400, body: { ok: false, code: 'admit-scope' } })
+    assertZeroWrites()
+
+    // Control: restoring matching host + CLI cards succeeds and admits the verified requester.
+    cliCards.set(`${hostA.baseUrl}|${cliHandle}`, validCliCard)
+    expect(await hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pid, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })).toMatchObject({ status: 200, body: { ok: true, state: 'accepted', admitted: { canvas: 'sa-team', requester: cliHandle, grantedByPair: true } } })
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([cliHandle])
+  })
+
+  it('#838 S2c TOCTOU post-await preconditions: toggling autoAdmit off or revoking peer eligibility during async verification aborts with zero writes', async () => {
+    let clock = 1_700_000_000_000
+    const cards = new Map<string, A2aPeerCard>()
+    const cliHandle = 'cli-toctou/0123456789abcdef'
+    const cliKey = makeKeypair()
+    const cliCard = signCard({ name: 'cli-toctou', session: 'cli-toctou', team: cliHandle, capabilities: {}, expiresAt: clock + 3_600_000 }, cliKey.privateKey)
+
+    let releaseFetch!: () => void
+    let fetchStarted!: () => void
+    let fetchGate = new Promise<void>(resolve => { releaseFetch = resolve })
+    let waitForFetchStart = new Promise<void>(resolve => { fetchStarted = resolve })
+    const resetGate = () => {
+      fetchGate = new Promise<void>(resolve => { releaseFetch = resolve })
+      waitForFetchStart = new Promise<void>(resolve => { fetchStarted = resolve })
+    }
+
+    const hostA = makeHost({ team: 'alpha', baseUrl: 'http://alpha.test:1', now: () => clock, cards })
+    const hostB = makeHost({
+      team: 'beta',
+      baseUrl: 'http://beta.test:2',
+      now: () => clock,
+      cards,
+      autoAdmit: true,
+      fetchCliCard: async () => {
+        fetchStarted()
+        await fetchGate
+        return cliCard
+      },
+    })
+    cards.set(hostA.baseUrl, hostA.card)
+    cards.set(hostB.baseUrl, hostB.card)
+    hostB.canvasStore.create('sa-team')
+    hostB.superagentCanvases.add('sa-team')
+
+    const queue = async (pid: string) => {
+      clock += 120_000
+      const inv = (await hostB.call('/__dsh_a2a/pair', 'POST', { action: 'invite' }, { headers: ownerHeaders })).body.invite as PairInvite
+      expect((await hostB.call('/a2a/pair/propose', 'POST', {
+        invite: { nonce: inv.nonce, fingerprint: inv.fingerprint },
+        fromUrl: hostA.baseUrl,
+        blueprint: signProposal(hostA, hostB, clock, pid),
+      })).status).toBe(200)
+    }
+
+    // 1. autoAdmitEnabled flips false while accept awaits remote card fetch -> 403 auto-admit-disabled, zero writes.
+    const pidToggle = 'pair_0000000000000081'
+    await queue(pidToggle)
+    const acceptWhileToggle = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidToggle, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    await waitForFetchStart
+    hostB.autoAdmit = false
+    releaseFetch()
+    expect(await acceptWhileToggle).toMatchObject({ status: 403, body: { ok: false, code: 'auto-admit-disabled' } })
+    expect(hostB.network.peers).toEqual([])
+    expect(existsSync(hostB.pairedPath)).toBe(false)
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+
+    // 2. Peer becomes revoked in paired-peers.json while accept awaits remote card fetch -> 409 revoked, zero network/canvas writes.
+    hostB.autoAdmit = true
+    resetGate()
+    const pidRevoked = 'pair_0000000000000082'
+    await queue(pidRevoked)
+    const revBeforeRevoked = hostB.canvasStore.state().revision
+    const acceptWhileRevoked = hostB.call('/__dsh_a2a/pair', 'POST', {
+      action: 'accept', pairId: pidRevoked, admit: { canvas: 'sa-team', requester: cliHandle },
+    }, { headers: ownerHeaders })
+    await waitForFetchStart
+    const book = new PairedPeers(hostB.pairedPath, () => clock)
+    const added = book.add({ id: 'pair_0000000000000080', name: 'Host alpha', baseUrl: hostA.baseUrl, team: 'alpha', publicKey: hostA.publicKey, audiences: [hostA.baseUrl] })
+    expect(added.ok).toBe(true)
+    expect(book.revoke('pair_0000000000000080').ok).toBe(true)
+    releaseFetch()
+    expect(await acceptWhileRevoked).toMatchObject({ status: 409, body: { ok: false, code: 'revoked' } })
+    expect(hostB.network.peers).toEqual([])
+    expect(hostB.canvasStore.requestersOf('sa-team')).toEqual([])
+    expect(hostB.canvasStore.cliHomeOf(cliHandle)).toBeUndefined()
+    expect(hostB.canvasStore.state().revision).toBe(revBeforeRevoked)
+  })
+
+  it('#838 S2c CanvasStore requesterPairGrants invariants: re-bind inactive grant (C4), removeRequester cleanup (C6), bad pairId rejection (C9), team remove cleanup (C10), and persist-failure rollback (C12)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'canvas-req-grants-'))
+    dirs.push(dir)
+    const canvasPath = join(dir, 'canvas.json')
+    const activePairs = new Set<string>(['pair_0000000000000091', 'pair_0000000000000092', 'pair_0000000000000093', 'pair_0000000000000094'])
+    const store = new CanvasStore(canvasPath, { isPairActive: id => activePairs.has(id) })
+    store.create('sa')
+    const cliHandle = 'cli-store/0123456789abcdef'
+    const home = 'http://alpha.test:3080'
+
+    // C9: malformed pairId is rejected.
+    expect(store.addRequester('sa', cliHandle, home, { pairId: 'bad-pair-id' })).toBe(false)
+    expect(store.requestersOf('sa')).toEqual([])
+
+    // C4: stale inactive pair grant is re-bound on re-pair under a new active pairId.
+    expect(store.addRequester('sa', cliHandle, home, { pairId: 'pair_0000000000000091' })).toBe(true)
+    expect(store.requestersOf('sa')).toEqual([cliHandle])
+    activePairs.delete('pair_0000000000000091')
+    expect(store.requestersOf('sa')).toEqual([])
+    expect(store.addRequester('sa', cliHandle, home, { pairId: 'pair_0000000000000092' })).toBe(true)
+    expect(store.requesterPairGrantOf('sa', cliHandle)).toBe('pair_0000000000000092')
+    expect(store.requestersOf('sa')).toEqual([cliHandle])
+
+    // C6: removeRequester clears requesterPairGrants so a later independent addRequester survives old revokePairGrants.
+    expect(store.removeRequester('sa', cliHandle)).toBe(true)
+    expect(store.requesterPairGrantOf('sa', cliHandle)).toBeUndefined()
+    expect(store.addRequester('sa', cliHandle, home)).toBe(true)
+    expect(store.revokePairGrants('pair_0000000000000092')).toEqual([])
+    expect(store.requestersOf('sa')).toEqual([cliHandle])
+    expect(store.removeRequester('sa', cliHandle)).toBe(true)
+
+    // C10: removing the team clears requesterPairGrants so recreating and independently re-adding survives old revokePairGrants.
+    expect(store.addRequester('sa', cliHandle, home, { pairId: 'pair_0000000000000093' })).toBe(true)
+    expect(store.remove('sa')).toBe(true)
+    expect(store.requesterPairGrantOf('sa', cliHandle)).toBeUndefined()
+    store.create('sa')
+    expect(store.addRequester('sa', cliHandle, home)).toBe(true)
+    expect(store.revokePairGrants('pair_0000000000000093')).toEqual([])
+    expect(store.requestersOf('sa')).toEqual([cliHandle])
+    expect(store.removeRequester('sa', cliHandle)).toBe(true)
+
+    // C12: disk persist failure rolls back requesterPairGrants in memory (non-empty dir at target path fails rename even as root).
+    rmSync(canvasPath, { force: true })
+    mkdirSync(canvasPath)
+    writeFileSync(join(canvasPath, 'blocker'), 'x')
+    expect(() => store.addRequester('sa', cliHandle, home, { pairId: 'pair_0000000000000094' })).toThrow()
+    expect(store.requestersOf('sa')).toEqual([])
+    expect(store.requesterPairGrantOf('sa', cliHandle)).toBeUndefined()
   })
 })
