@@ -1,6 +1,7 @@
 // @vitest-environment node
 /** #838 (optional step): `a2a-net doctor` against real hosts — it reads the host's own face, adds no way in, and writes nothing. */
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { bootNode, cliEnv, reservePort, tmpHome } from './harness.ts'
@@ -67,5 +68,73 @@ describe('a2a-net doctor on a real host', () => {
       expect((await cli(['doctor', 'extra', '--home', keyed.baseUrl, '--key', 'doctor-test-key'])).code).not.toBe(0)
       expect((await cli(['doctor', '--home', keyed.baseUrl, '--key', 'doctor-test-key', '--peer'])).code).not.toBe(0)
     } finally { await keyed.dispose() }
+  })
+
+  it('#838 S2f: doctor --json and text modes surface pairedHosts and verifiedUnadmitted with origin-only addresses and no raw keys/secrets', async () => {
+    const payload = {
+      ok: true,
+      rows: [],
+      notes: [],
+      findings: [],
+      pairedHosts: {
+        ok: true,
+        activeCount: 1,
+        revokedCount: 0,
+        peers: [
+          {
+            id: 'pair_0123456789abcdef',
+            name: 'peer-b',
+            team: 'beta',
+            baseUrl: 'https://peer-b.example:3082',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00.000Z',
+            revokedAt: null,
+          },
+        ],
+      },
+      verifiedUnadmitted: [
+        {
+          caller: 'cli-peer/11223344',
+          callerOrigin: 'https://peer-c.example:3083',
+          signerFp8: 'cc33dd44',
+          targetTeam: 'alpha',
+          isCli: true,
+          count: 2,
+          lastAt: 1_700_000_000_000,
+        },
+      ],
+    }
+    const server = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url !== '/__dsh_a2a/net-doctor') { res.writeHead(404); res.end(); return }
+        const body = JSON.stringify(payload)
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+        res.end(body)
+      })
+    })
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()))
+    const baseUrl = `http://127.0.0.1:${String((server.address() as { port: number }).port)}`
+    try {
+      const json = await cli(['doctor', '--home', baseUrl, '--json'])
+      expect(json.code, json.stderr).toBe(0)
+      const parsed = JSON.parse(json.stdout) as Record<string, unknown>
+      expect(parsed.pairedHosts).toEqual(payload.pairedHosts)
+      expect(parsed.verifiedUnadmitted).toEqual(payload.verifiedUnadmitted)
+      // Origin-only projection and absence of raw keys/secrets in the serialized CLI --json output.
+      expect((parsed.pairedHosts as { peers: Array<Record<string, unknown>> }).peers[0]?.baseUrl).toBe('https://peer-b.example:3082')
+      expect((parsed.verifiedUnadmitted as Array<Record<string, unknown>>)[0]?.callerOrigin).toBe('https://peer-c.example:3083')
+      for (const forbidden of ['publicKey', 'privateKey', 'apiKey', 'secret']) {
+        expect(json.stdout, forbidden).not.toContain(forbidden)
+      }
+
+      const text = await cli(['doctor', '--home', baseUrl])
+      expect(text.code, text.stderr).toBe(0)
+      expect(text.stdout).toContain('paired hosts (1 active, 0 revoked):')
+      expect(text.stdout).toContain('https://peer-b.example:3082  name=peer-b  team=beta  key=aa11bb22  status=active')
+      expect(text.stdout).toContain('[verified CLI] cli-peer/11223344@cc33dd44  origin=https://peer-c.example:3083  target=alpha  count=2x')
+    } finally {
+      await new Promise<void>(r => server.close(() => r()))
+    }
   })
 })

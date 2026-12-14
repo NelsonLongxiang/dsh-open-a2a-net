@@ -27,16 +27,23 @@ const list = value => (Array.isArray(value) ? value : [])
 const safeText = value => {
   try { return clip(hideUserinfo(String(value).replace(/[\r\n]+/g, ' '))) } catch { return '(unprintable)' }
 }
-/** Project an http(s) URL to its origin while preserving `***@` redaction if userinfo was present, stripping path/query/fragment so access parameters never reach the terminal. */
+const INVALID_ORIGIN = '(invalid origin)'
+/**
+ * Project a credential-free http(s) URL strictly to its origin, matching #1385 `originOnly`.
+ * Any missing/empty/non-http(s)/unparseable/credential-bearing value renders a fixed placeholder
+ * so path, query, fragment, or userinfo never reaches the terminal.
+ */
 const safeOrigin = value => {
-  const cleaned = safeText(value)
+  if (typeof value !== 'string') return INVALID_ORIGIN
+  const trimmed = value.trim()
+  if (trimmed === '' || /[\r\n]/.test(trimmed)) return INVALID_ORIGIN
   try {
-    const u = new URL(cleaned)
-    if (u.protocol === 'http:' || u.protocol === 'https:') {
-      return `${u.protocol}//${u.username !== '' ? `${u.username}@` : ''}${u.host}`
-    }
-  } catch { /* fall through to clipped redacted text */ }
-  return cleaned
+    const u = new URL(trimmed)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username !== '' || u.password !== '') return INVALID_ORIGIN
+    return clip(u.origin)
+  } catch {
+    return INVALID_ORIGIN
+  }
 }
 
 /**
@@ -88,7 +95,7 @@ export function doctorLines(report, host) {
         for (const peer of peers) {
           const status = typeof peer.revokedAt === 'string' && peer.revokedAt !== '' ? `revoked(${safeText(peer.revokedAt)})` : 'active'
           out.push(line(
-            `  ${safeOrigin(peer.baseUrl ?? '?')}`,
+            `  ${safeOrigin(peer.baseUrl)}`,
             peer.name === undefined || peer.name === '' ? '' : `name=${safeText(peer.name)}`,
             peer.team === undefined || peer.team === '' ? '' : `team=${safeText(peer.team)}`,
             `key=${safeText(peer.fingerprint ?? 'unknown')}`,
@@ -108,7 +115,7 @@ export function doctorLines(report, host) {
       const count = Number.isInteger(row.count) && row.count >= 0 ? `${String(row.count)}x` : '?x'
       out.push(line(
         `  ${tag} ${safeText(row.caller ?? '?')}@${safeText(row.signerFp8 ?? 'unknown')}`,
-        row.callerOrigin === undefined || row.callerOrigin === '' ? '' : `origin=${safeOrigin(row.callerOrigin)}`,
+        row.callerOrigin === undefined ? '' : `origin=${safeOrigin(row.callerOrigin)}`,
         row.targetTeam === undefined || row.targetTeam === '' ? '' : `target=${safeText(row.targetTeam)}`,
         `count=${count}`,
       ))
