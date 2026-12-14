@@ -3,9 +3,9 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "af2a87f24e8363f6c31a745301f1c950481c5f70a0c1e15ea02c3cad33cb57b9",
+    "src/index.ts": "b2d62db4e98a117e470231521fd87e6d71e1dd75bceb1c70b92c01fafb7dfa3c",
     "src/faces/admin.ts": "776a6514d04f8bcbbf86da029508f7a5a861d757a06340a47527e64ca5592865",
-    "src/canvas-store.ts": "360aa1a7d5bf244b79bf282663f13ec1acf5b7412592b1505df641575486241b",
+    "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "4a24e0723803383abf249ec19222a823beec208905b5acba29417e2e9bf905a3",
     "nexus-stage/src/workbench.ts": "73a9c8f3b57ed40bb2e74e9786090f286a85b47c8e3b0a372a84a609abb32799",
@@ -165,7 +165,7 @@
     {
       "page": "p1-arch",
       "cell": "d3",
-      "ref": "src/canvas-store.ts:123",
+      "ref": "src/canvas-store.ts:125",
       "expect": "export class CanvasStore {"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5372",
+      "ref": "src/index.ts:5380",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:4762",
+      "ref": "src/index.ts:4770",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
