@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto'
 import { USER_COMMAND_SPECS } from '../../user-commands-manifest.ts'
 import type { AssistantScopeRule } from './assistant-scope.ts'
+import { assistantApiAuditTarget, runAssistantApi, type AssistantApiWriteHandler } from './assistant-api.ts'
 import { parseAssistantPrompt, type AssistantPrompt } from './assistant-session.ts'
 
 /** Why a command is, or is not, open to the assistant. */
@@ -64,7 +65,7 @@ const CALLER_SESSION = /^[A-Za-z0-9._-]{1,100}$/
 /** A command name: words with one space between them (`state`, `request status`, `session prompt`), at most 32 characters. */
 const COMMAND = /^(?=.{1,32}$)[a-z][a-z_]*(?: [a-z][a-z_]*)*$/
 const DIGEST = /^[0-9a-f]{32}$/
-const AUDIT_TARGET = /^[A-Za-z0-9_.:-]{0,120}$/
+const AUDIT_TARGET = /^[A-Za-z0-9_.:/-]{0,120}$/
 
 /** The audit rows of one team's assistant: written as the assistant, on the tool's path, and by a caller of that team (`a2a_user:<team>:<session>`). */
 export function assistantAuditMatch(team: string): (row: { readonly name: string; readonly method: string; readonly path: string; readonly caller?: unknown }) => boolean {
@@ -121,6 +122,14 @@ export interface AssistantUserDeps {
   readonly sessionRead: (actor: string, args: { session_id?: unknown; turns?: unknown }) => Record<string, unknown>
   /** Put a line into a teammate's session, marked as the assistant's. */
   readonly sessionPrompt: (actor: string, prompt: AssistantPrompt) => Record<string, unknown>
+  /** Canonical identifiers for this team (`teamId`, `canvas`, audit team), used by `api` to refuse cross-team queries/bodies. */
+  readonly teamIds?: () => readonly string[]
+  /** This team's own projected `a2a_user` audit rows (`GET /__dsh_a2a/superagent/assistant-calls`). */
+  readonly assistantCalls?: (limit?: number) => Record<string, unknown>
+  /** Closed list of registered write routes for `a2a_user api`; defaults to `ASSISTANT_API_WRITE_ROUTES` (`[]`). Only tests override. */
+  readonly apiWriteRoutes?: readonly string[]
+  /** Handlers for registered write routes; absent in production while `ASSISTANT_API_WRITE_ROUTES` is empty. */
+  readonly apiWriteHandlers?: Readonly<Record<string, AssistantApiWriteHandler>>
 }
 
 /** The `state` sections an assistant may ask for: what the team is doing, not how the host is set up or what it has seen. */
@@ -183,32 +192,36 @@ function boundedRows(sections: Record<string, unknown[]>, extra: Record<string, 
   return out
 }
 
-type Impl = (deps: AssistantUserDeps, actor: string, args: Record<string, unknown>) => Record<string, unknown>
+function formatStateCommand(deps: AssistantUserDeps, args: { readonly only?: unknown; readonly summaryMax?: unknown }): Record<string, unknown> {
+  const only = args.only === undefined ? ['health', 'tickets'] : args.only
+  if (!Array.isArray(only) || only.length === 0 || only.some(name => typeof name !== 'string' || !(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(name))) return bad('state', `only: name some of ${ASSISTANT_STATE_SECTIONS.join(', ')}`)
+  const max = args.summaryMax
+  if (max !== undefined && !(typeof max === 'number' && Number.isInteger(max) && max >= ASSISTANT_SUMMARY.min && max <= ASSISTANT_SUMMARY.max)) return bad('state', `summaryMax: a whole number from ${ASSISTANT_SUMMARY.min} to ${ASSISTANT_SUMMARY.max}`)
+  const summaryMax = typeof max === 'number' ? max : ASSISTANT_SUMMARY.default
+  const view = deps.stateView({ only: [...new Set(only as string[])], summaryMax })
+  const rows: Record<string, unknown[]> = {}, rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(view)) {
+    if (!(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(key)) continue
+    if (Array.isArray(value)) rows[key] = key === 'threads' ? value.map(compactThread) : value
+    else rest[key] = value
+  }
+  return boundedRows(rows, { ok: true, command: 'state', openOnly: true, ...rest }, summaryMax)
+}
+
+function formatDecisionsCommand(deps: AssistantUserDeps): Record<string, unknown> {
+  const all = deps.decisionView()
+  const cards = all.map(card => ({ ...card, ...(Array.isArray(card.options) ? { options: card.options.slice(0, 12) } : {}) }))
+  const bounded = boundedRows({ decisions: cards }, { ok: true, command: 'decisions' }, ASSISTANT_TEXT_MAX)
+  return { ...bounded, count: all.length, truncated: (bounded.truncated as string[]).length > 0 }
+}
+
+type Impl = (deps: AssistantUserDeps, actor: string, args: Record<string, unknown>, team: string) => Record<string, unknown>
 const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
   ['help', (deps) => helpOf(deps.scope())],
   ['context', (deps, actor, args) => deps.context(actor, { session_id: args.session_id, view: args.view, turns: args.turns })],
   ['teams', deps => ({ ok: true, command: 'teams', teams: [deps.teamView()] })],
-  ['state', (deps, _actor, args) => {
-    const only = args.only === undefined ? ['health', 'tickets'] : args.only
-    if (!Array.isArray(only) || only.length === 0 || only.some(name => typeof name !== 'string' || !(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(name))) return bad('state', `only: name some of ${ASSISTANT_STATE_SECTIONS.join(', ')}`)
-    const max = args.summaryMax
-    if (max !== undefined && !(typeof max === 'number' && Number.isInteger(max) && max >= ASSISTANT_SUMMARY.min && max <= ASSISTANT_SUMMARY.max)) return bad('state', `summaryMax: a whole number from ${ASSISTANT_SUMMARY.min} to ${ASSISTANT_SUMMARY.max}`)
-    const summaryMax = typeof max === 'number' ? max : ASSISTANT_SUMMARY.default
-    const view = deps.stateView({ only: [...new Set(only as string[])], summaryMax })
-    const rows: Record<string, unknown[]> = {}, rest: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(view)) {
-      if (!(ASSISTANT_STATE_SECTIONS as readonly string[]).includes(key)) continue
-      if (Array.isArray(value)) rows[key] = key === 'threads' ? value.map(compactThread) : value
-      else rest[key] = value
-    }
-    return boundedRows(rows, { ok: true, command: 'state', openOnly: true, ...rest }, summaryMax)
-  }],
-  ['decisions', deps => {
-    const all = deps.decisionView()
-    const cards = all.map(card => ({ ...card, ...(Array.isArray(card.options) ? { options: card.options.slice(0, 12) } : {}) }))
-    const bounded = boundedRows({ decisions: cards }, { ok: true, command: 'decisions' }, ASSISTANT_TEXT_MAX)
-    return { ...bounded, count: all.length, truncated: (bounded.truncated as string[]).length > 0 }
-  }],
+  ['state', (deps, _actor, args) => formatStateCommand(deps, { only: args.only, summaryMax: args.summaryMax })],
+  ['decisions', deps => formatDecisionsCommand(deps)],
   ['sessions', deps => ({ ok: true, command: 'sessions', ...deps.membersView() })],
   ['session read', (deps, actor, args) => ({ ...deps.sessionRead(actor, { session_id: args.session_id, turns: args.turns }), command: 'session read' })],
   ['session prompt', (deps, actor, args) => {
@@ -239,6 +252,23 @@ const IMPLEMENTED: ReadonlyMap<string, Impl> = new Map<string, Impl>([
   }],
   ['request', (deps, actor, args) => typeof args.text === 'string' && args.text.trim() !== '' ? { command: 'request', ...deps.request(actor, args.text) } : bad('request', 'text: what needs doing and why')],
   ['request status', (deps, _actor, args) => typeof args.trigger_id === 'string' ? { command: 'request status', ...deps.requestStatus(args.trigger_id) } : bad('request status', 'trigger_id: the id a request returned (wb-…)')],
+  ['api', (deps, actor, args, team) => {
+    const scope = deps.scope()
+    return runAssistantApi({
+      team,
+      teamIds: deps.teamIds?.() ?? [team],
+      scope,
+      sessionReadAllowed: userCommandStatus(scope, 'session read') === 'allowed',
+      teamView: deps.teamView,
+      formatState: query => formatStateCommand(deps, query),
+      formatDecisions: () => formatDecisionsCommand(deps),
+      membersView: deps.membersView,
+      assistantCalls: deps.assistantCalls,
+      sessionRead: deps.sessionRead,
+      writeRoutes: deps.apiWriteRoutes,
+      writeHandlers: deps.apiWriteHandlers,
+    }, actor, args)
+  }],
 ])
 
 /** The commands an owner can turn on one by one: those `a2a_user` has, other than `help` (always open) and the forbidden. */
@@ -264,7 +294,8 @@ function helpOf(scope: AssistantScopeRule | undefined): Record<string, unknown> 
 
 const ID = /^[A-Za-z0-9_.:-]{1,120}$/
 /** The one thing a call is about, for the audit row. */
-function targetOf(args: Record<string, unknown>): string {
+function targetOf(command: string, args: Record<string, unknown>): string {
+  if (command === 'api') return assistantApiAuditTarget(args)
   for (const key of ['session_id', 'ticket_id', 'card_id', 'trigger_id']) { const value = args[key]; if (typeof value === 'string' && ID.test(value)) return value }
   return ''
 }
@@ -318,9 +349,9 @@ export function runAssistantUser(deps: AssistantUserDeps, actor: string, raw: un
   }
   const impl = IMPLEMENTED.get(command)
   if (impl === undefined) return refuse('not-available', command, 'this command is not built into a2a_user yet')
-  const row: AssistantUserAudit = { caller: `a2a_user:${team}:${actor}`, action: `a2a_user.${command}`, target: targetOf(args as Record<string, unknown>), argsDigest: digestOf(args) }
+  const row: AssistantUserAudit = { caller: `a2a_user:${team}:${actor}`, action: `a2a_user.${command}`, target: targetOf(command, args as Record<string, unknown>), argsDigest: digestOf(args) }
   let written = false
   try { written = deps.audit(row) === true } catch { written = false }
   if (!written) return refuse('audit-unavailable', command, 'the call could not be audited, so it did not run')
-  try { return sweep(impl(deps, actor, args as Record<string, unknown>)) as Record<string, unknown> } catch { return refuse('failed', command, 'the command failed; nothing was changed') }
+  try { return sweep(impl(deps, actor, args as Record<string, unknown>, team)) as Record<string, unknown> } catch { return refuse('failed', command, 'the command failed; nothing was changed') }
 }

@@ -867,8 +867,8 @@ export class SuperagentHost {
     const rows = [answer.ticket, ...(Array.isArray(answer.tickets) ? answer.tickets : [])]
     const said = (text: unknown): boolean => typeof text === 'string' && text.trim() !== ''
     const tickets = rows.flatMap(value => {
-      const row = value as { id?: unknown; report?: { summary?: unknown } | null; question?: unknown; cardNotices?: unknown } | null | undefined
-      const words = said(row?.report?.summary) || said(row?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
+      const row = value as { id?: unknown; report?: { summary?: unknown } | null; latestAssignment?: { report?: { summary?: unknown } | null } | null; question?: unknown; attention?: { question?: unknown } | null; cardNotices?: unknown } | null | undefined
+      const words = said(row?.report?.summary) || said(row?.latestAssignment?.report?.summary) || said(row?.question) || said(row?.attention?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
       return typeof row?.id === 'string' && words ? [row.id] : []
     })
     const seats = [
@@ -1027,6 +1027,8 @@ export class SuperagentHost {
       },
       note: (who, ticketId, text) => this.observerNote(who, ticketId, text),
       request: (who, text) => this.requestForMember(who, text),
+      teamIds: () => [this.assistantAuditTeam(), this.d.decisionTeamId, this.settingsValue.canvas].filter((id): id is string => typeof id === 'string' && id !== ''),
+      assistantCalls: limit => this.assistantCalls(limit),
     }, actor, args)
   }
 

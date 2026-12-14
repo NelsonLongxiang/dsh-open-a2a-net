@@ -34,6 +34,9 @@ export const ASSISTANT_SCOPE_GROUPS: readonly ScopeGroup[] = [
   { title: '往会话发话', items: [
     { command: 'session prompt', label: '给队友发话', says: '往总工或成员的会话里插一句话。对方看得到是助理说的，不是你；它不能停止会话。', confirm: '打开后，团队助理可以直接往总工或成员的会话里发话：插进正在进行的回合，或排到下一回合，对方会照着继续干。话里写明是助理说的，不算你的指示；它不能停止会话。' },
   ] },
+  { title: '调用本队接口', items: [
+    { command: 'api', label: '本队只读接口', says: '通过白名单接口读本队概况、工单、待决卡、席位和助理调用记录；读队友会话仍需同时打开「读队友会话」。写接口须代码登记并列入 apiWriteAllow，当前为空。', confirm: '打开后，团队助理可以通过窄白名单接口读取本队的概况、工单、待决卡、席位和助理调用记录（不可触及属主委托、节点运维、画布、交付物、建队器或跨队数据）。' },
+  ] },
 ]
 
 /** A command the host offers that this page has no words for: shown under its own name, and ticking it asks first. */
