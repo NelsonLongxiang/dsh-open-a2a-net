@@ -42,7 +42,7 @@ import type { JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
 import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
-import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
+import { OWNER_DELEGATE_AUDIT_LIMIT_MAX, OWNER_DELEGATE_HEADER, readOwnerDelegateAudit, type OwnerDelegateAuditEntry } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof, type DeferredOwnerProof } from '../superagent/host/owner-proof.ts'
 import type { CliHomeDecision } from '../cli-home.ts'
 import { addCanvasMember } from '../canvas-member-write.ts'
@@ -215,7 +215,31 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   ctx.effect(() => webServer.register({
     kind: 'exact',
     path: '/__dsh_a2a/state',
-    handler: controlRoute((_req: IncomingMessage, res: ServerResponse) => {
+    handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+      let delegateAudit: OwnerDelegateAuditEntry[] | undefined
+      if (req.method === 'GET') {
+        const params = new URL(req.url ?? '/', 'http://local').searchParams
+        if (params.get('audit') === '1') {
+          const delegateId = params.get('delegate')?.trim()
+          const rawLimit = params.get('limit')
+          const error = delegateId === undefined || delegateId === ''
+            ? { code: 'delegate', error: 'delegate must be a non-empty ID' }
+            : rawLimit !== null && (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > OWNER_DELEGATE_AUDIT_LIMIT_MAX)
+              ? { code: 'limit', error: 'limit must be an integer 1..' + String(OWNER_DELEGATE_AUDIT_LIMIT_MAX) }
+              : undefined
+          if (error !== undefined) {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+            res.end(JSON.stringify({ ok: false, ...error }))
+            return
+          }
+          // Whitelist the audit metadata exposed by this projection.
+          delegateAudit = readOwnerDelegateAudit(join(d.home, 'a2a', 'owner-delegates-audit.jsonl'), {
+            delegateId: delegateId!,
+            ...(rawLimit === null ? {} : { limit: Number(rawLimit) }),
+          }).map(({ at, id, name, method, path, action, target, caller, request_id, outcome }) =>
+            ({ at, id, name, method, path, action, target, caller, request_id, outcome }))
+        }
+      }
       void (async () => {
         const t0 = Date.now()
         // The panel polls this route: pruning here makes a mid-session
@@ -381,6 +405,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             return canvasTeams.length > 0 ? { ...row, canvasTeams: [...canvasTeams] } : row
           })),
           activity: recentActivity.slice(),
+          ...(delegateAudit !== undefined ? { ownerDelegateAudit: delegateAudit } : {}),
           toolCallCounts: d.toolCallCounts?.(),
           inFlight: [...inFlightRoutes.values()].map(route => ({
             team: route.team,
@@ -618,6 +643,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(body),
+          ...(delegateAudit !== undefined ? { 'Cache-Control': 'no-store' } : {}),
           // Phase timing (ms since request start): prune / live-row facts /
           // cold-rows enumeration. Diagnostic for the poll-latency question.
           'X-A2A-Timing': `prune=${tPrune - t0};facts=${tFacts1 - tFacts0};cold=${tCold - tFacts1};total=${Date.now() - t0}`,
