@@ -13,23 +13,28 @@ import {
   createSessionLogDecoder,
   createSessionLogTailReader,
   createSessionLogZstdFileTailReader,
+  createSessionLogZstdFileWindowReader,
   pageTranscript,
   parseTranscriptEntries,
   readTranscriptTail,
   readTranscriptZstdTailFromFile,
+  readTranscriptZstdWindowFromFile,
   scanZstdFrames,
   scanZstdFramesFromFd,
   TRANSCRIPT_MAX_FILE_BYTES,
   TRANSCRIPT_MAX_STREAMING_TAIL_BYTES,
   TRANSCRIPT_PAGE_CHARS_MAX,
+  TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES,
 } from '../../src/session-transcript.ts'
 import {
   readPlainJsonlTailSlice,
   readPlainJsonlTailWindow,
   readSessionLogTailBounded,
   readSessionPage,
+  TRANSCRIPT_PLAIN_TAIL_MAX_WINDOW_BYTES,
   TRANSCRIPT_PLAIN_TAIL_WINDOW_BYTES,
   TranscriptCache,
+  WINDOW_EXCEEDED_NEXT,
   type LargeSessionLogNotice,
 } from '../../src/session-log-page.ts'
 import { memberTurnFrom, personMessageFrom } from '../../src/superagent/session-reads.ts'
@@ -466,9 +471,21 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     expect(decodeFull).not.toHaveBeenCalled()
     expect(notices).toEqual([{ id: ID, sizeBytes, thresholdBytes: 4 * 1024 * 1024, mode: 'zstd-tail' }])
 
-    // Explicit --before cursor paging into >64 MiB history still fails closed with too-large.
-    const paged = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: 10, limit: 2 })
-    expect(paged).toMatchObject({ ok: false, code: 'too-large' })
+    // #1369: explicit --before cursor inside the trailing window succeeds without full-file decode;
+    // requesting history outside the trailing window returns `window-exceeded` with an actionable next step.
+    expect(page.from).toBeGreaterThan(0)
+    const pagedInWindow = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: page.from, limit: 2 })
+    expect(pagedInWindow.ok).toBe(true)
+    if (!pagedInWindow.ok) throw Error('expected ok paging within >64 MiB zstd trailing window')
+    expect(pagedInWindow.tailOnly).toBe(true)
+    expect(pagedInWindow.to).toBe(page.from)
+    expect(pagedInWindow.entries).toHaveLength(2)
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    const beyondStart = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: 0, limit: 2 })
+    expect(beyondStart).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
+    const beyondEnd = readSessionPage({ roots: () => [root], cache: new TranscriptCache(), decodeFull }, ID, { before: page.total + 10, limit: 2 })
+    expect(beyondEnd).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
     expect(decodeFull).not.toHaveBeenCalled()
 
     // /__dsh_a2a/session-log & /a2a/log bounded tail path also serves the >64 MiB session.v4.jsonl.zstd without readFileSync.
@@ -671,4 +688,174 @@ describe('#990: fd-based streaming zstd tail reads avoid full-file Buffer alloca
     const sparseOut = readSessionLogTailBounded([sparseRoot], ID, 1)
     expect(sparseOut).toEqual({ ok: false, error: 'session log exceeds the size cap' })
   })
+})
+
+describe('#1369: trailing-window pagination on >64 MiB plain and zstd session logs', () => {
+  it('reads latest page and pages backward within the bounded trailing window on a >64 MiB plain .jsonl log, refusing beyond-window cursors with window-exceeded', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-1369-plain-'))
+    const dir = join(root, 'b1', ID)
+    mkdirSync(dir, { recursive: true })
+    const logPath = join(dir, 'session.jsonl')
+
+    // Write >66 MiB of real valid JSONL lines followed by numbered tail entries so the file exceeds TRANSCRIPT_MAX_FILE_BYTES.
+    const fillerLine = assistantLine('ancient-plain-' + 'a'.repeat(4000), 1) + '\n'
+    const fillerChunk = Buffer.from(fillerLine.repeat(256), 'utf8') // ~1 MiB per chunk
+    const chunksNeeded = Math.ceil((TRANSCRIPT_MAX_FILE_BYTES + 2 * 1024 * 1024) / fillerChunk.length)
+    const tailLines = Array.from({ length: 12 }, (_, i) =>
+      (i % 2 === 0 ? userLine(`PLAIN_TAIL_MSG_${String(i).padStart(2, '0')}`, 1000 + i) : assistantLine(`PLAIN_TAIL_MSG_${String(i).padStart(2, '0')}`, 1000 + i)),
+    ).join('\n') + '\n'
+
+    const fd = openSync(logPath, 'w')
+    try {
+      for (let i = 0; i < chunksNeeded; i++) writeSync(fd, fillerChunk)
+      writeSync(fd, Buffer.from(tailLines, 'utf8'))
+    } finally {
+      closeSync(fd)
+    }
+
+    const sizeBytes = statSync(logPath).size
+    expect(sizeBytes).toBeGreaterThan(TRANSCRIPT_MAX_FILE_BYTES)
+
+    const cache = new TranscriptCache()
+    const decodeFull = vi.fn()
+    const notices: LargeSessionLogNotice[] = []
+
+    // 1. Latest page (no before): returns newest 3 entries via bounded trailing window without decodeFull.
+    const latest = readSessionPage(
+      { roots: () => [root], cache, decodeFull, onLargeLog: n => notices.push(n) },
+      ID,
+      { limit: 3, entryCap: 200 },
+    )
+    expect(latest.ok).toBe(true)
+    if (!latest.ok) throw Error('expected ok on >64 MiB plain latest page')
+    expect(latest.tailOnly).toBe(true)
+    expect(latest.entries.map(e => e.text)).toEqual(['PLAIN_TAIL_MSG_09', 'PLAIN_TAIL_MSG_10', 'PLAIN_TAIL_MSG_11'])
+    expect(latest.from).toBeGreaterThan(0)
+    expect(latest.to).toBe(latest.total)
+    expect(decodeFull).not.toHaveBeenCalled()
+    expect(notices[0]).toEqual({ id: ID, sizeBytes, thresholdBytes: 4 * 1024 * 1024, mode: 'plain-window' })
+
+    // 2. Page backward within trailing window using `before: latest.from`.
+    const prev = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: latest.from, limit: 3, entryCap: 200 })
+    expect(prev.ok).toBe(true)
+    if (!prev.ok) throw Error('expected ok paging backward inside >64 MiB plain trailing window')
+    expect(prev.tailOnly).toBe(true)
+    expect(prev.total).toBe(latest.total)
+    expect(prev.to).toBe(latest.from)
+    expect(prev.entries.map(e => e.text)).toEqual(['PLAIN_TAIL_MSG_06', 'PLAIN_TAIL_MSG_07', 'PLAIN_TAIL_MSG_08'])
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // 3. Partial page at window start returns all entries locatable inside the window (0..1).
+    const partial = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: 2, limit: 5, entryCap: 200 })
+    expect(partial.ok).toBe(true)
+    if (!partial.ok) throw Error('expected ok on partial boundary page inside plain trailing window')
+    expect(partial.tailOnly).toBe(true)
+    expect(partial.from).toBe(0)
+    expect(partial.to).toBe(2)
+    expect(partial.entries).toHaveLength(2)
+
+    // 4. Paging beyond the trailing window (before=0 or before>total) returns explicit `window-exceeded` + next hint.
+    const pastStart = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: 0, limit: 3 })
+    expect(pastStart).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
+    if (pastStart.ok) throw Error('expected window-exceeded on before=0')
+    expect(pastStart.error).toContain('before=0')
+    expect(pastStart.error).toContain('omit before')
+
+    const pastEnd = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: latest.total + 5, limit: 3 })
+    expect(pastEnd).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // 5. Cache memory stays strictly bounded by the trailing window ceiling.
+    expect(cache.parsedBytesEstimate()).toBeLessThanOrEqual(TRANSCRIPT_PLAIN_TAIL_MAX_WINDOW_BYTES)
+
+    // 6. readSessionLogTailBounded (/session-log & /a2a/log) also reads >64 MiB plain .jsonl via trailing window.
+    const boundedTail = readSessionLogTailBounded([root], ID, 2)
+    expect(boundedTail.ok).toBe(true)
+    if (!boundedTail.ok) throw Error('expected ok on readSessionLogTailBounded for >64 MiB plain .jsonl')
+    expect(boundedTail.messages.map(m => m.text)).toEqual(['PLAIN_TAIL_MSG_10', 'PLAIN_TAIL_MSG_11'])
+  }, 20_000)
+
+  it('reads latest page and pages backward within the bounded trailing window on a >64 MiB .jsonl.zstd log, enforcing window memory bounds and refusing beyond-window cursors with window-exceeded', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-1369-zstd-'))
+    const dir = join(root, 'b1', ID)
+    mkdirSync(dir, { recursive: true })
+    const logPath = join(dir, 'session.v4.jsonl.zstd')
+
+    // Build >66 MiB concatenated zstd frames followed by 10 numbered trailing frames.
+    const fillerFrame = zstdCompressSync(assistantLine('ancient-zstd-' + deterministicIncompressibleText(48 * 1024), 1) + '\n')
+    const repeatCount = Math.ceil((TRANSCRIPT_MAX_FILE_BYTES + 2 * 1024 * 1024) / fillerFrame.length)
+    const numberedTailFrames = Array.from({ length: 10 }, (_, i) =>
+      zstdCompressSync((i % 2 === 0 ? userLine(`ZSTD_TAIL_MSG_${String(i).padStart(2, '0')}`, 2000 + i) : assistantLine(`ZSTD_TAIL_MSG_${String(i).padStart(2, '0')}`, 2000 + i)) + '\n'),
+    )
+
+    const fd = openSync(logPath, 'w')
+    try {
+      for (let i = 0; i < repeatCount; i++) writeSync(fd, fillerFrame)
+      for (const frame of numberedTailFrames) writeSync(fd, frame)
+    } finally {
+      closeSync(fd)
+    }
+
+    const sizeBytes = statSync(logPath).size
+    expect(sizeBytes).toBeGreaterThan(TRANSCRIPT_MAX_FILE_BYTES)
+
+    // Direct window reader respects the 4 MiB decompressed window budget.
+    const directWin = readTranscriptZstdWindowFromFile(logPath, sizeBytes)
+    expect(directWin.isZstd).toBe(true)
+    expect(directWin.truncated).toBe(true)
+    expect(directWin.decompressedBytes).toBeLessThanOrEqual(TRANSCRIPT_ZSTD_TAIL_WINDOW_BYTES)
+    expect(directWin.entries.length).toBeGreaterThanOrEqual(10)
+    expect(directWin.entries.slice(-3).map(e => e.text)).toEqual(['ZSTD_TAIL_MSG_07', 'ZSTD_TAIL_MSG_08', 'ZSTD_TAIL_MSG_09'])
+
+    const cache = new TranscriptCache()
+    const decodeFull = vi.fn()
+
+    // 1. Latest page (no before): returns newest 3 entries via bounded zstd trailing window.
+    const latest = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { limit: 3, entryCap: 200 })
+    expect(latest.ok).toBe(true)
+    if (!latest.ok) throw Error('expected ok on >64 MiB zstd latest page')
+    expect(latest.tailOnly).toBe(true)
+    expect(latest.entries.map(e => e.text)).toEqual(['ZSTD_TAIL_MSG_07', 'ZSTD_TAIL_MSG_08', 'ZSTD_TAIL_MSG_09'])
+    expect(latest.from).toBeGreaterThan(0)
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // 2. Page backward within trailing window using `before: latest.from`.
+    const prev = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: latest.from, limit: 3, entryCap: 200 })
+    expect(prev.ok).toBe(true)
+    if (!prev.ok) throw Error('expected ok paging backward inside >64 MiB zstd trailing window')
+    expect(prev.tailOnly).toBe(true)
+    expect(prev.total).toBe(latest.total)
+    expect(prev.to).toBe(latest.from)
+    expect(prev.entries.map(e => e.text)).toEqual(['ZSTD_TAIL_MSG_04', 'ZSTD_TAIL_MSG_05', 'ZSTD_TAIL_MSG_06'])
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // 3. Partial page at window start returns entries locatable inside the window.
+    const partial = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: 2, limit: 5, entryCap: 200 })
+    expect(partial.ok).toBe(true)
+    if (!partial.ok) throw Error('expected ok on partial boundary page inside zstd trailing window')
+    expect(partial.from).toBe(0)
+    expect(partial.to).toBe(2)
+    expect(partial.entries).toHaveLength(2)
+
+    // 4. Paging beyond the trailing window returns explicit `window-exceeded` + next hint.
+    const pastStart = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: 0, limit: 3 })
+    expect(pastStart).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
+    const pastEnd = readSessionPage({ roots: () => [root], cache, decodeFull }, ID, { before: latest.total + 5, limit: 3 })
+    expect(pastEnd).toMatchObject({ ok: false, code: 'window-exceeded', next: WINDOW_EXCEEDED_NEXT })
+    expect(decodeFull).not.toHaveBeenCalled()
+
+    // 5. Window reader fails closed when tight window ceiling cannot find any visible entry.
+    const tightWin = createSessionLogZstdFileWindowReader(zstdDecompressSync, 1024 * 1024, { maxRetainedFrames: 2 })
+    const toolTail = Buffer.concat([
+      zstdCompressSync(assistantLine('DROPPED', 1) + '\n'),
+      zstdCompressSync(toolOnlyLine(2) + '\n'),
+      zstdCompressSync(toolOnlyLine(3) + '\n'),
+    ])
+    const toolPath = join(dir, 'tool-only.zstd')
+    writeFileSync(toolPath, toolTail)
+    const emptyWin = tightWin(toolPath, toolTail.length)
+    expect(emptyWin.isZstd).toBe(true)
+    expect(emptyWin.entries).toHaveLength(0)
+    expect(emptyWin.truncated).toBe(true)
+  }, 20_000)
 })

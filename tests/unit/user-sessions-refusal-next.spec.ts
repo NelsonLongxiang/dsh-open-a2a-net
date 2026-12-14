@@ -6,11 +6,12 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerUserSessionFaces, userSessionRefusalNext } from '../../src/faces/user-sessions.ts'
+import { TRANSCRIPT_MAX_FILE_BYTES } from '../../src/session-transcript.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 
@@ -37,7 +38,7 @@ describe('userSessionRefusalNext (#282 S1)', () => {
   it('returns distinct actionable next steps for every known refusal code and a safe fallback for unknown codes', () => {
     const knownCodes = [
       'method', 'owner-auth-unavailable', 'owner-delegate', 'owner-delegate-scope', 'on-behalf-of', 'owner-proof', 'audit',
-      'id', 'before', 'limit', 'chars', 'no-log', 'too-large', 'unreadable',
+      'id', 'before', 'limit', 'chars', 'no-log', 'too-large', 'window-exceeded', 'unreadable',
       'unknown-session', 'archived', 'not-joined', 'not-live', 'no-model-api',
       'not-saved', 'action', 'then', 'expires', 'when', 'full', 'no-release', 'not-armed',
       'mode', 'text', 'text-too-long', 'request-id', 'request-id-conflict', 'busy',
@@ -194,6 +195,22 @@ describe('/__dsh_a2a/user/session* refusal next coverage (#282 S1)', () => {
     expectRefusal(await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`), 404, 'no-log')
     logRoots = [join(dir, 'missing-sessions-root')]
     expectRefusal(await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`), 500, 'unreadable')
+
+    // #1369: GET /session with --before outside the bounded trailing window on a >64 MiB log -> 416 window-exceeded + next
+    const overCapRoot = join(dir, 'overcap-sessions')
+    const overCapDir = join(overCapRoot, 'b1', LIVE)
+    mkdirSync(overCapDir, { recursive: true })
+    const overCapPath = join(overCapDir, 'session.jsonl')
+    const tailPayload = Buffer.from(
+      '\n'
+      + JSON.stringify({ type: 'user/message', time: 1, data: { content: [{ type: 'text', text: 'tail-a' }] } }) + '\n'
+      + JSON.stringify({ type: 'assistant/message', time: 2, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'tail-b' }] } } }) + '\n',
+      'utf8',
+    )
+    const fd = openSync(overCapPath, 'w')
+    try { writeSync(fd, tailPayload, 0, tailPayload.length, TRANSCRIPT_MAX_FILE_BYTES + 1024) } finally { closeSync(fd) }
+    logRoots = [overCapRoot]
+    expectRefusal(await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&before=0`), 416, 'window-exceeded')
     logRoots = [join(dir, 'empty-sessions')]
 
     // GET /session/state refusals
