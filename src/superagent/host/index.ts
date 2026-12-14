@@ -238,6 +238,11 @@ export const CREDENTIAL_CARD_GAP_MS = 10 * 60_000
 /** #1296: how long a「知道了」on a credential card keeps the same key from raising a new one. */
 export const CREDENTIAL_DEDUP_WINDOW_MS = 24 * 60 * 60_000
 export const CREDENTIAL_PATH_CARD_GAP_MS = 24 * 60 * 60_000
+/** #990: hard entry cap on each in-memory credential-audit dedup map/set after expired entries are swept (eviction by least-recently-written / 按最近写入淘汰). */
+export const CREDENTIAL_DEDUP_MAX = 512
+/** #990: independent reminder cooldown (separate from the dedup maps) so a repeatedly evicted key reminds at most once per window. */
+export const CREDENTIAL_REMIND_COOLDOWN_MS = CREDENTIAL_CARD_GAP_MS
+export const CREDENTIAL_REMIND_GUARD_MAX = 2048
 /** The credential-access card's two options that act (ticket 4351d67f), only on the owner's own choice. */
 export const CREDENTIAL_STOP = '停掉这个会话的工单', CREDENTIAL_BLOCK = '在团队设置里禁用这个工具'
 /** How long a credential card the host closed on a timeout stays on the panel, open to the owner's decision. */
@@ -379,6 +384,8 @@ export class SuperagentHost {
   private readonly credentialStop = new Set<string>()
   /** A call that sends outward raises a card of its own whatever a window holds: only the same call again within 10 minutes shares one. In memory only. */
   private readonly credentialOutCard = new Map<string, { at: number; card: string }>()
+  /** #990: separate per-key reminder cooldown so repeated eviction from the dedup maps cannot cause unbounded re-reminders inside {@link CREDENTIAL_REMIND_COOLDOWN_MS}. */
+  private readonly credentialRemindCooldown = new Map<string, { at: number; card: string }>()
   /** docs/design/superagent-team-mcp.md M1–M3: the team's MCP servers, their tokens in this process's memory only. */
   readonly mcp: TeamMcp
 
@@ -6377,6 +6384,7 @@ export class SuperagentHost {
     // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
     const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(tool, args)
     const outKey = outbound ? `${session}|out|${credentialCallDigest(args)}` : undefined
+    const cooldownKey = outKey ?? repeatKey
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)
       if (prev === undefined || nowMs - prev.at >= CREDENTIAL_CARD_GAP_MS) raiseKinds.push(...cardKinds)
@@ -6409,18 +6417,34 @@ export class SuperagentHost {
     const priorChoice = prior?.decided !== undefined && prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
     if (priorChoice === CREDENTIAL_STOP) {
       this.credentialRepeat.delete(repeatKey)
+      this.credentialRemindCooldown.delete(cooldownKey)
+      this.credentialStop.delete(repeatKey)
       this.credentialStop.add(repeatKey)
+      while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
       // A stopped session is not suppressed: the same key raises a new card at once, gaps notwithstanding.
       for (const k of cardKinds) if (!raiseKinds.includes(k)) raiseKinds.push(k)
     } else if (priorChoice === '知道了' && nowMs - Date.parse(prior!.decided!.at) < CREDENTIAL_DEDUP_WINDOW_MS) {
       const count = this.decisions.noteRepeat(repeat!.card, { at, tool, kinds: [...cardKinds], preview }, c =>
         `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
       if (count > 0) {
-        this.credentialRepeat.set(repeatKey, { card: repeat!.card, at: nowMs })
+        this.pruneCredentialDedup(nowMs)
+        this.setBoundedMap(this.credentialRepeat, repeatKey, { card: repeat!.card, at: nowMs }, CREDENTIAL_DEDUP_MAX)
         dedupedCard = repeat!.card
         repeatCount = count
         repeatLastAt = at
         // The key is covered by the decided card: nothing here raises, whatever the 10-minute gaps said.
+        raiseKinds.length = 0
+      }
+    }
+    // #990: independent reminder cooldown — even when the key has been evicted from credentialOutCard / credentialPathCard /
+    // credentialRepeat / credentialCardAt, the same event reminds at most once per CREDENTIAL_REMIND_COOLDOWN_MS
+    // (unless explicitly bypassed by a 「停掉」 decision above).
+    if (raiseKinds.length > 0 && priorChoice !== CREDENTIAL_STOP) {
+      const cooled = this.credentialRemindCooldown.get(cooldownKey)
+      if (cooled !== undefined && nowMs - cooled.at < CREDENTIAL_REMIND_COOLDOWN_MS) {
+        // Keep original window start `cooled.at` so the cooldown never slides forever; refresh position so churn cannot evict it.
+        this.setBoundedMap(this.credentialRemindCooldown, cooldownKey, cooled, CREDENTIAL_REMIND_GUARD_MAX)
+        if (dedupedCard === undefined) dedupedCard = cooled.card
         raiseKinds.length = 0
       }
     }
@@ -6432,25 +6456,23 @@ export class SuperagentHost {
       const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
+      // #990: sweep expired/dead dedup entries before inserting new keys so active entries are never evicted ahead of stale ones.
+      this.pruneCredentialDedup(nowMs)
       if (out.ok) {
         card = out.id
+        this.setBoundedMap(this.credentialRemindCooldown, cooldownKey, { at: nowMs, card }, CREDENTIAL_REMIND_GUARD_MAX)
         if (outKey !== undefined) {
-          this.credentialOutCard.set(outKey, { at: nowMs, card })
-          for (const [k, entry] of this.credentialOutCard) if (nowMs - entry.at >= CREDENTIAL_CARD_GAP_MS) this.credentialOutCard.delete(k)
+          this.setBoundedMap(this.credentialOutCard, outKey, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
         }
         if (this.credentialStop.has(repeatKey)) this.credentialStop.delete(repeatKey)
-        this.credentialRepeat.set(repeatKey, { card, at: nowMs })
+        this.setBoundedMap(this.credentialRepeat, repeatKey, { card, at: nowMs }, CREDENTIAL_DEDUP_MAX)
         if (pathlessKinds.length > 0 && pathlessKinds.some(k => raiseKinds.includes(k))) {
-          this.credentialCardAt.set(`${session}|${pathlessKinds.join(',')}`, nowMs)
-        }
-        // Prune expired 24h dedup entries on write so the map stays bounded over long host uptimes.
-        for (const [k, entry] of this.credentialPathCard) {
-          if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialPathCard.delete(k)
+          this.setBoundedMap(this.credentialCardAt, `${session}|${pathlessKinds.join(',')}`, nowMs, CREDENTIAL_DEDUP_MAX)
         }
         for (const kind of raiseKinds) {
           const kindPaths = paths?.[kind]
           if (kindPaths === undefined) continue
-          for (const path of kindPaths) this.credentialPathCard.set(`${session}|${kind}|${path}`, { at: nowMs, card })
+          for (const path of kindPaths) this.setBoundedMap(this.credentialPathCard, `${session}|${kind}|${path}`, { at: nowMs, card }, CREDENTIAL_DEDUP_MAX)
         }
       } else if (out.code === 'too-many-open') {
         // No dedup key is set: once there is room again, the same access gets a card of its own.
@@ -6467,6 +6489,64 @@ export class SuperagentHost {
     else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
     else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
     return kinds
+  }
+
+  /** Refresh insertion order on write so eviction drops the least-recently-written entry first (按最近写入淘汰). */
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+    map.delete(key)
+    map.set(key, value)
+    while (map.size > max) map.delete(map.keys().next().value!)
+  }
+
+  /**
+   * #990: sweep provably-dead entries from the in-memory credential-audit dedup collections and enforce
+   * {@link CREDENTIAL_DEDUP_MAX} (and {@link CREDENTIAL_REMIND_GUARD_MAX} on the separate cooldown map) by
+   * least-recently-written order (按最近写入淘汰) so long-running member sessions stay bounded without losing active
+   * dedup windows or user-visible history.
+   */
+  private pruneCredentialDedup(nowMs: number): void {
+    for (const [k, entry] of this.credentialOutCard) {
+      if (nowMs - entry.at >= CREDENTIAL_CARD_GAP_MS) this.credentialOutCard.delete(k)
+    }
+    while (this.credentialOutCard.size > CREDENTIAL_DEDUP_MAX) this.credentialOutCard.delete(this.credentialOutCard.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRemindCooldown) {
+      if (nowMs - entry.at >= CREDENTIAL_REMIND_COOLDOWN_MS) this.credentialRemindCooldown.delete(k)
+    }
+    while (this.credentialRemindCooldown.size > CREDENTIAL_REMIND_GUARD_MAX) this.credentialRemindCooldown.delete(this.credentialRemindCooldown.keys().next().value!)
+
+    for (const [k, t] of this.credentialCardAt) {
+      if (nowMs - t >= CREDENTIAL_CARD_GAP_MS) this.credentialCardAt.delete(k)
+    }
+    while (this.credentialCardAt.size > CREDENTIAL_DEDUP_MAX) this.credentialCardAt.delete(this.credentialCardAt.keys().next().value!)
+
+    for (const [k, entry] of this.credentialPathCard) {
+      if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialPathCard.delete(k)
+    }
+    while (this.credentialPathCard.size > CREDENTIAL_DEDUP_MAX) this.credentialPathCard.delete(this.credentialPathCard.keys().next().value!)
+
+    for (const [k, entry] of this.credentialRepeat) {
+      const prior = this.decisions.get(entry.card)
+      if (prior === undefined) {
+        this.credentialRepeat.delete(k)
+        continue
+      }
+      if (prior.decided === undefined) {
+        if (prior.withdrawn !== undefined || prior.supersededBy !== undefined) this.credentialRepeat.delete(k)
+        continue
+      }
+      const choice = prior.decided.option !== undefined ? prior.options[prior.decided.option] : undefined
+      if (choice === '知道了') {
+        const decidedAt = Date.parse(prior.decided.at)
+        if (!Number.isFinite(decidedAt) || nowMs - decidedAt >= CREDENTIAL_DEDUP_WINDOW_MS) this.credentialRepeat.delete(k)
+      } else if (choice === CREDENTIAL_STOP) {
+        if (nowMs - entry.at >= CREDENTIAL_PATH_CARD_GAP_MS) this.credentialRepeat.delete(k)
+      } else {
+        this.credentialRepeat.delete(k)
+      }
+    }
+    while (this.credentialRepeat.size > CREDENTIAL_DEDUP_MAX) this.credentialRepeat.delete(this.credentialRepeat.keys().next().value!)
+    while (this.credentialStop.size > CREDENTIAL_DEDUP_MAX) this.credentialStop.delete(this.credentialStop.keys().next().value!)
   }
 
   /**
