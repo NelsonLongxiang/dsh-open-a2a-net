@@ -66,7 +66,8 @@ import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
-import type { SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
+import type { BalanceSeatSnapshot, SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
+import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
 import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { promptSeat } from './assistant-session.ts'
@@ -795,7 +796,52 @@ export class SuperagentHost {
     // A card that was superseded, decided or withdrawn is no longer open, so it is not here: the cards below are all current.
     const cards = this.decisions.open().filter(card => card.observerBinding !== undefined).map(card => ({ id: card.id, atMs: Date.parse(card.at), stale: false }))
       .filter(card => Number.isFinite(card.atMs))
-    return { nowMs, seats, lastActivityMs, cards }
+    const balance: BalanceSeatSnapshot[] = this.teamBalance().seats.map(row => ({
+      session: row.session,
+      lessonsStatus: row.lessons.status,
+      lessonsImbalanced: row.lessons.status === 'ok' && row.lessons.imbalanced,
+      ...(row.lessons.status === 'ok' ? { right: row.lessons.right, wrong: row.lessons.wrong } : {}),
+      negationSufficient: row.negationPer100.sufficient,
+      negationExceeded: row.negationPer100.exceeded,
+      negationPer100: row.negationPer100.density,
+      sampleChars: row.negationPer100.sampleChars,
+    }))
+    return { nowMs, seats, lastActivityMs, cards, balance }
+  }
+
+  /**
+   * #931 R3d (G8): per-seat feedback balance across all local seats of this team (router, members, and observer itself;
+   * excludes remote seats and `personal-assistant`). When `dsh-prompt-templates` is absent or exposes no lesson summary,
+   * each seat explicitly reports `lessons: { status: 'unavailable', reason }` without fabricating `0/0`.
+   */
+  teamBalance(options?: BalanceOptions): TeamBalanceView {
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const reportsBySeat = new Map<string, Array<{ at: string; summary: string }>>()
+    this.store.tickets.forEach(ticket => {
+      const report = ticket.assignments.at(-1)?.report
+      if (report === undefined || typeof report.summary !== 'string' || report.summary.trim() === '') return
+      const member = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      if (member === undefined) return
+      let list = reportsBySeat.get(member)
+      if (list === undefined) { list = []; reportsBySeat.set(member, list) }
+      list.push({ at: report.at, summary: report.summary })
+    })
+    const inputs: SeatBalanceInput[] = this.membersView().members
+      .filter(row => row.remote !== true && !this.isAssistant(row.sessionId))
+      .map(row => {
+        const recent = [...(reportsBySeat.get(row.sessionId) ?? [])]
+          .sort((a, b) => b.at.localeCompare(a.at))
+          .map(entry => entry.summary)
+        const notes = part(() => this.d.seatNotes?.(row.sessionId))
+        return {
+          session: row.sessionId,
+          ...(row.name !== undefined ? { name: row.name } : {}),
+          role: row.role === 'router' ? 'router' as const : row.role === 'observer' ? 'observer' as const : 'member' as const,
+          ...(notes?.lessons !== undefined ? { lessons: notes.lessons } : {}),
+          recentReports: recent,
+        }
+      })
+    return evaluateTeamBalance(inputs, options)
   }
 
   stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.eventsTimer?.(); this.eventsTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }

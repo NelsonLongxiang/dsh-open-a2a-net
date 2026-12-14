@@ -46,7 +46,7 @@ describe('the thresholds', () => {
 
   it('keep the events in their own order whatever order they are listed in', () => {
     expect(parseEventConfig({ on: ['CARD', 'IDLE', 'IDLE'] })).toMatchObject({ on: ['IDLE', 'CARD'] })
-    expect(ASSISTANT_EVENT_CODES).toEqual(['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD'])
+    expect(ASSISTANT_EVENT_CODES).toEqual(['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'BALANCE'])
   })
 })
 

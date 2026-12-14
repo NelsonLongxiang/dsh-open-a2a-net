@@ -55,6 +55,12 @@ const LINE: Record<string, (event: AssistantEvent) => string> = {
     : e.detail.reason === 'stale' ? 'a card is no longer current'
       : e.detail.reason === 'carried-over' ? `a card has been waiting ${String(e.detail.minutes)} minutes (it was already waiting when the host started)`
         : `a card has been waiting ${String(e.detail.minutes)} minutes`,
+  BALANCE: e => {
+    const parts: string[] = []
+    if (e.detail.lessonsImbalanced === true) parts.push(`lessons imbalanced (right=${String(e.detail.right)}, wrong=${String(e.detail.wrong)})`)
+    if (e.detail.negationExceeded === true) parts.push(`negation density ${String(e.detail.negationPer100)}/100 chars (${String(e.detail.sampleChars)} chars)`)
+    return parts.length > 0 ? parts.join('; ') : 'seat feedback balance needs attention'
+  },
   BACK: e => `${e.of ?? 'a seat'} is over: the seat is moving again`,
   MOVE: e => `${e.of ?? 'the team'} is over: the team is moving again`,
 }

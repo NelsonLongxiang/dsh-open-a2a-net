@@ -15,14 +15,14 @@
  */
 
 /** What can be told, in the order a message lists them. */
-export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD'] as const
+export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'BALANCE'] as const
 export type AssistantEventCode = typeof ASSISTANT_EVENT_CODES[number]
 /** BACK: a seat that was stuck is moving again; MOVE: the team that was still is moving again. */
 export type RecoveryCode = 'BACK' | 'MOVE'
 
 const MINUTE = 60_000
 /** Which recovery each event has; CARD has none. */
-const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined }
+const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, BALANCE: 'BACK' }
 
 export interface EventConfig {
   readonly on: readonly AssistantEventCode[]
@@ -129,12 +129,27 @@ export interface CardSnapshot {
   readonly stale: boolean
 }
 
+/** #931 R3d: one local seat's G8 balance inputs (router, member, or observer itself; never remote or personal-assistant). */
+export interface BalanceSeatSnapshot {
+  readonly session: string
+  readonly lessonsStatus: 'ok' | 'unavailable'
+  readonly lessonsImbalanced: boolean
+  readonly right?: number
+  readonly wrong?: number
+  readonly negationSufficient: boolean
+  readonly negationExceeded: boolean
+  readonly negationPer100: number
+  readonly sampleChars: number
+}
+
 export interface TeamSnapshot {
   readonly nowMs: number
   readonly seats: readonly SeatSnapshot[]
   /** The latest time anything changed on a ticket of the team, in ms; undefined when the host does not know. */
   readonly lastActivityMs: number | undefined
   readonly cards: readonly CardSnapshot[]
+  /** Optional G8 balance snapshot per local seat (including observer); absent means BALANCE is not evaluated. */
+  readonly balance?: readonly BalanceSeatSnapshot[]
 }
 
 /** What the host keeps between beats. */
@@ -207,6 +222,20 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const loaded = snap.seats.filter(seat => seat.loaded)
   if (loaded.length > 0 && loaded.every(seat => seat.idle === true) && snap.seats.every(seat => seat.queued === 0)) add('HALT', cfg.haltMin * MINUTE, { seats: loaded.length })
   if (snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs >= cfg.quietMin * MINUTE) add('QUIET', 0, { quietMinutes: Math.floor((snap.nowMs - snap.lastActivityMs) / MINUTE) })
+  for (const row of snap.balance ?? []) {
+    const lessonsBad = row.lessonsStatus === 'ok' && row.lessonsImbalanced
+    const negationBad = row.negationSufficient && row.negationExceeded
+    if (lessonsBad || negationBad) {
+      add('BALANCE', 0, {
+        lessonsStatus: row.lessonsStatus,
+        lessonsImbalanced: lessonsBad,
+        negationExceeded: negationBad,
+        negationPer100: row.negationPer100,
+        sampleChars: row.sampleChars,
+        ...(row.lessonsStatus === 'ok' && row.right !== undefined && row.wrong !== undefined ? { right: row.right, wrong: row.wrong } : {}),
+      }, row.session)
+    }
+  }
   return out
 }
 
@@ -231,6 +260,13 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
     case 'HALT': return snap.seats.some(item => item.loaded && item.idle === false)
     case 'QUIET': return snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs < cfg.quietMin * MINUTE
     case 'CARD': return true
+    case 'BALANCE': {
+      const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
+      if (row === undefined) return false
+      if ((row.lessonsStatus === 'ok' && row.lessonsImbalanced) || (row.negationSufficient && row.negationExceeded)) return false
+      // Recovery needs positive evidence from at least one observed dimension; plugin absence + insufficient sample is not recovery.
+      return row.lessonsStatus === 'ok' || row.negationSufficient
+    }
   }
 }
 

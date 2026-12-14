@@ -838,9 +838,9 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   }
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_read',
-    description: alias('a2a_ticket_read', 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.'),
+    description: alias('a2a_ticket_read', 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), kind balance (G8 per-seat lesson balance and recent report negation density across local team seats), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.'),
     parameters: {
-      kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
+      kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | balance | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session; for kind context (observer): the router or member of this team whose recent work to read.' },
       view: { type: 'string', description: 'For kind context: summary (default: state, tickets, last report, queues, self-checks, lesson counts, cards), turns or errors.' },
       turns: { type: 'number', description: 'For kind context, views turns and errors: how many of the newest turns, 1..20 (default 5).' },
@@ -889,7 +889,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id); kind outbound is for that list' }
         return { ok: true, cards: json(h.decisionCards().filter(card => card.source === 'outbound').map(card => ({ id: card.id, question: card.question, ...(card.reason !== undefined ? { reason: card.reason } : {}), by: card.by, at: card.at, options: card.options }))) }
       }
-      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, library, templates and interventions are for observers; a member reads kind mine or ticket' }
+      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, balance, library, templates and interventions are for observers; a member reads kind mine or ticket' }
       // The observer has no assignment card to name the team's ygl-trees project: kind team carries it (#762 review).
       // The ygl block comes before the tickets: the host prunes long tool results keeping the head, and the 3084 pilot's
       // observer lost ygl.project behind 50 tickets.
@@ -899,11 +899,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.kind === 'context') return json(h.observerContext(me, { session_id: args.session_id, view: args.view, turns: args.turns })) as Record<string, JsonValue>
       // R7a (workbench-market 18 §七 3): the host's health list, which the observer sees first.
       if (args.kind === 'health') return { ok: true, health: json(h.health()) }
+      // #931 R3d (G8): per-seat lesson balance and recent report negation density across local team seats.
+      if (args.kind === 'balance') return { ok: true, ...(json(h.teamBalance()) as Record<string, JsonValue>) }
       // Observer phase 1 (#883): the same host's prompt-template library, a session's own templates, and the intervention log.
       if (args.kind === 'library' || args.kind === 'templates' || args.kind === 'interventions') {
         return json(await h.promptTemplates(args.kind, { ...(args.session_id !== undefined ? { session_id: String(args.session_id) } : {}), ...(args.since !== undefined ? { since: String(args.since) } : {}), ...(args.source !== undefined ? { source: String(args.source) } : {}), ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}) })) as Record<string, JsonValue>
       }
-      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, library, templates or interventions' }
+      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, balance, library, templates or interventions' }
     }),
   }))
 
