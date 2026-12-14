@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createHostPairingsPanel,
   hostPairStateOf,
+  issuedInviteOf,
   pairedHostOf,
   pendingHostPairOf,
   safeInviteSummaryOf,
@@ -106,6 +107,23 @@ describe('#838 S2e host pairings panel', () => {
       expiresAt: '2026-12-14T12:15:00.000Z',
     })
     expect(safeInviteSummaryOf('bad')).toBeUndefined()
+
+    expect(issuedInviteOf({
+      v: 1,
+      nonce: 'nonce-abc',
+      code: 'DROP-ME',
+      apiKey: 'DROP-ME',
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080', 'http://u:p@10.0.0.1:3080'],
+      expires: Date.parse('2026-12-14T12:15:00.000Z'),
+    })).toEqual({
+      v: 1,
+      nonce: 'nonce-abc',
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080'],
+      expires: Date.parse('2026-12-14T12:15:00.000Z'),
+    })
+    expect(issuedInviteOf({ v: 1, fingerprint: FP64_OWN, addresses: [], expires: Date.parse('2026-12-14T12:15:00.000Z') })).toBeUndefined()
   })
 
   it('renders both empty-state messages when pending and paired lists are both empty', async () => {
@@ -152,8 +170,11 @@ describe('#838 S2e host pairings panel', () => {
     expect(panel.root.textContent).toContain('配对记录文件不可读（unreadable）')
   })
 
-  it('dispatches invite, accept (with verifyLink), reject, link-check, unpair, and revoke with opt-in rollback', async () => {
+  it('dispatches invite (clipboard handoff without DOM nonce + anti-duplicate guard), accept, reject, link-check, unpair, and revoke', async () => {
+    let clock = Date.parse('2026-12-14T12:00:00.000Z')
+    const inviteExp = Date.parse('2026-12-14T12:15:00.000Z')
     let state = snapshot({ pending: [pendingRow()], paired: { ok: true, peers: [pairedRow()] } })
+    const copy = vi.fn(async (_text: string) => {})
     const act = vi.fn(async (body: Record<string, unknown>) => {
       if (body.action === 'invite') {
         return {
@@ -162,6 +183,7 @@ describe('#838 S2e host pairings panel', () => {
             ok: true,
             invite: {
               v: 1,
+              nonce: 'NONCE-LIVE-123456',
               code: 'PAIR-CODE-SECRET-9999',
               apiKey: 'API-KEY-SECRET-8888',
               secret: 'RAW-SECRET-7777',
@@ -169,7 +191,7 @@ describe('#838 S2e host pairings panel', () => {
               token: 'BEARER-TOKEN-5555',
               fingerprint: FP64_OWN,
               addresses: ['http://10.0.0.1:3080', 'http://u:LEAKPASS@10.0.0.1:3080'],
-              expires: Date.parse('2026-12-14T12:15:00.000Z'),
+              expires: inviteExp,
             },
           },
         }
@@ -183,19 +205,55 @@ describe('#838 S2e host pairings panel', () => {
       }
       return { status: 200, body: { ok: true } }
     })
-    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act })
+    const panel = createHostPairingsPanel({ read: async () => ({ status: 200, body: state }), act, copy, now: () => clock })
     document.body.replaceChildren(panel.root)
     await panel.refresh(); await flush()
 
-    button(panel.root, '生成一次性邀请码').click(); await flush()
+    const issueBtn = button(panel.root, '生成一次性邀请码')
+    const copyBtn = button(panel.root, '复制完整邀请给对端')
+    expect(copyBtn.hidden).toBe(true)
+
+    issueBtn.click(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'invite' })
-    // Allowlisted metadata renders safely; one-time pairing code, apiKey, and secret fields never enter the DOM.
+    expect(issueBtn.disabled).toBe(true)
+    expect(copyBtn.hidden).toBe(false)
+
+    // Allowlisted metadata renders safely; nonce, pairing code, apiKey, and secret fields NEVER enter the DOM.
     expect(panel.root.textContent).toContain('2026-12-14T12:15:00.000Z')
     expect(panel.root.textContent).toContain('http://10.0.0.1:3080')
-    for (const secret of ['PAIR-CODE-SECRET-9999', 'API-KEY-SECRET-8888', 'RAW-SECRET-7777', 'PRIV-KEY-6666', 'BEARER-TOKEN-5555', 'LEAKPASS']) {
+    for (const secret of ['NONCE-LIVE-123456', 'PAIR-CODE-SECRET-9999', 'API-KEY-SECRET-8888', 'RAW-SECRET-7777', 'PRIV-KEY-6666', 'BEARER-TOKEN-5555', 'LEAKPASS']) {
       expect(panel.root.textContent, secret).not.toContain(secret)
       expect(panel.root.innerHTML, secret).not.toContain(secret)
     }
+
+    // Clipboard handoff delivers the exact parseInviteInput-compatible payload (with nonce) and strips extra secrets.
+    copyBtn.click(); await flush()
+    expect(copy).toHaveBeenCalledTimes(1)
+    const copiedText = copy.mock.calls[0]![0]!
+    expect(JSON.parse(copiedText)).toEqual({
+      v: 1,
+      nonce: 'NONCE-LIVE-123456',
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080'],
+      expires: inviteExp,
+    })
+    for (const extra of ['PAIR-CODE-SECRET-9999', 'API-KEY-SECRET-8888', 'RAW-SECRET-7777', 'PRIV-KEY-6666', 'BEARER-TOKEN-5555', 'LEAKPASS']) {
+      expect(copiedText, extra).not.toContain(extra)
+    }
+    // DOM still never holds the nonce even after copying.
+    expect(panel.root.textContent).not.toContain('NONCE-LIVE-123456')
+
+    // Anti-duplicate guard: re-clicking while the active invite is unexpired does NOT mint another live invite on the host.
+    issueBtn.disabled = false
+    issueBtn.click(); await flush()
+    expect(act.mock.calls.filter(c => c[0]?.action === 'invite')).toHaveLength(1)
+    expect(issueBtn.disabled).toBe(true)
+
+    // Once the invite expires, refresh clears the stale handoff and re-enables issuing a fresh invite.
+    clock = inviteExp + 1_000
+    await panel.refresh(); await flush()
+    expect(issueBtn.disabled).toBe(false)
+    expect(copyBtn.hidden).toBe(true)
 
     button(panel.root, '同意配对').click(); await flush(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'accept', pairId: 'pair_0123456789abcdef', verifyLink: true })

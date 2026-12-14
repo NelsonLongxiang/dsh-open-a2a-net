@@ -67,6 +67,10 @@ export interface HostPairingsDeps {
   read(): Promise<{ readonly status: number; readonly body: Json }>
   /** POST /__dsh_a2a/pair */
   act(body: Json): Promise<{ readonly status: number; readonly body: Json }>
+  /** Optional clipboard writer for copying the full one-time invite without rendering `nonce` in the DOM. */
+  copy?(text: string): Promise<void>
+  /** Optional clock for invite-expiry checks (defaults to `Date.now`). */
+  now?(): number
 }
 
 export interface HostPairingsPanel {
@@ -189,9 +193,18 @@ export interface SafeInviteSummary {
   readonly expiresAt?: string
 }
 
+/** Full `parseInviteInput`-compatible payload held strictly in memory for clipboard handoff (never rendered in DOM). */
+export interface IssuedHostInvite {
+  readonly v: number
+  readonly nonce: string
+  readonly fingerprint: string
+  readonly addresses: readonly string[]
+  readonly expires: number
+}
+
 /**
  * Strict field allowlist for invite metadata rendered in the DOM: never copies or renders
- * one-time pairing `code`, `apiKey`, `secret`, `token`, `privateKey`, or arbitrary extra fields.
+ * one-time pairing `nonce`, `code`, `apiKey`, `secret`, `token`, `privateKey`, or arbitrary extra fields.
  */
 export function safeInviteSummaryOf(raw: unknown): SafeInviteSummary | undefined {
   if (!isRecord(raw)) return undefined
@@ -204,6 +217,27 @@ export function safeInviteSummaryOf(raw: unknown): SafeInviteSummary | undefined
     ...(fingerprint !== undefined ? { fingerprint } : {}),
     addresses,
     ...(expiresAt !== undefined ? { expiresAt } : {}),
+  }
+}
+
+/**
+ * Strict allowlist parser for the full one-time invite handed off via clipboard (`src/faces/pair.ts` `parseInviteInput`).
+ * Drops all extraneous/secret keys (`apiKey`, `code`, `secret`, `token`, `privateKey`, etc.) and fails closed if `nonce`,
+ * 64-hex `fingerprint`, or `expires` is missing or malformed.
+ */
+export function issuedInviteOf(raw: unknown): IssuedHostInvite | undefined {
+  if (!isRecord(raw)) return undefined
+  if (typeof raw.v !== 'number' || !Number.isInteger(raw.v) || raw.v <= 0) return undefined
+  if (typeof raw.nonce !== 'string' || raw.nonce.trim() === '' || raw.nonce.length > 128) return undefined
+  if (typeof raw.fingerprint !== 'string' || !FP64_RE.test(raw.fingerprint)) return undefined
+  if (typeof raw.expires !== 'number' || !Number.isSafeInteger(raw.expires) || raw.expires <= 0) return undefined
+  const addresses = Array.isArray(raw.addresses) ? raw.addresses.filter(safeHttpUrl) : []
+  return {
+    v: raw.v,
+    nonce: raw.nonce,
+    fingerprint: raw.fingerprint,
+    addresses,
+    expires: raw.expires,
   }
 }
 
@@ -253,16 +287,43 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   const inviteBar = el('div', 'wb-host-pair-invite-bar')
   const inviteBtn = el('button', 'wb-sa-btn', '生成一次性邀请码')
   inviteBtn.type = 'button'
+  const copyInviteBtn = el('button', 'wb-sa-btn', '复制完整邀请给对端')
+  copyInviteBtn.type = 'button'
+  copyInviteBtn.hidden = true
   const inviteOut = el('pre', 'wb-host-pair-invite-out')
   inviteOut.hidden = true
-  inviteBar.append(inviteBtn)
+  inviteBar.append(inviteBtn, copyInviteBtn)
   const pendingSection = el('div', 'wb-host-pair-pending')
   const pairedSection = el('div', 'wb-host-pair-paired')
   const statusLine = el('div', 'wb-sa-status')
   root.append(head, hint, ownBox, inviteBar, inviteOut, pendingSection, pairedSection, statusLine)
 
+  const now = deps.now ?? (() => Date.now())
+  const copyText = deps.copy ?? (async (text: string) => {
+    const clip = globalThis.navigator?.clipboard
+    if (clip === undefined || typeof clip.writeText !== 'function') {
+      throw new Error('当前浏览器环境不支持剪贴板写入')
+    }
+    await clip.writeText(text)
+  })
+
   let waitingCount = 0
   let busy = false
+  // Held strictly in closure memory (never written to DOM) so the initiator can copy the full invite
+  // (including `nonce` for peer `propose`) without leaking credentials into DOM text/HTML, and so duplicate
+  // live invites cannot be minted while one is still active.
+  let activeInvite: IssuedHostInvite | undefined
+
+  function syncInviteControls(): void {
+    const alive = activeInvite !== undefined && activeInvite.expires > now()
+    if (!alive && activeInvite !== undefined) {
+      activeInvite = undefined
+      inviteOut.hidden = true
+      inviteOut.textContent = ''
+    }
+    inviteBtn.disabled = alive
+    copyInviteBtn.hidden = !alive
+  }
 
   async function runAction(payload: Json, onOk: (body: Json) => void, refreshAfter = true): Promise<void> {
     if (busy) return
@@ -284,10 +345,17 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
   }
 
   inviteBtn.addEventListener('click', () => {
+    syncInviteControls()
+    if (activeInvite !== undefined && activeInvite.expires > now()) {
+      statusLine.textContent = `当前已有有效一次性邀请（有效期至 ${new Date(activeInvite.expires).toISOString()}），请点击「复制完整邀请给对端」交付或待其过期后再签发。`
+      return
+    }
     void runAction({ action: 'invite' }, body => {
+      const issued = issuedInviteOf(body.invite)
       const summary = safeInviteSummaryOf(body.invite)
-      if (summary !== undefined) {
-        const lines: string[] = ['一次性邀请已创建（配对码与凭据不在页面明文渲染）。']
+      if (issued !== undefined && summary !== undefined && issued.expires > now()) {
+        activeInvite = issued
+        const lines: string[] = ['一次性邀请已签发（nonce 与凭据不在页面 DOM 渲染，请点击「复制完整邀请给对端」后通过受控渠道发给对端发起 propose）。']
         if (summary.v !== undefined) lines.push(`版本：v${String(summary.v)}`)
         if (summary.fingerprint !== undefined) lines.push(`本机指纹：${summary.fingerprint}`)
         if (summary.addresses.length > 0) lines.push(`可连接地址：${summary.addresses.join(', ')}`)
@@ -295,14 +363,29 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
         inviteOut.hidden = false
         inviteOut.textContent = lines.join('\n')
         statusLine.textContent = summary.expiresAt !== undefined
-          ? `已生成一次性邀请（有效期至 ${summary.expiresAt}）`
-          : '已生成一次性邀请'
+          ? `已签发一次性邀请（有效期至 ${summary.expiresAt}），请点击复制交给对端`
+          : '已签发一次性邀请，请点击复制交给对端'
       } else {
+        activeInvite = undefined
         inviteOut.hidden = true
         inviteOut.textContent = ''
-        statusLine.textContent = '已生成一次性邀请'
+        statusLine.textContent = '宿主返回的邀请缺少必要字段（如 nonce 或有效过期时间），未启用复制'
       }
+      syncInviteControls()
     }, false)
+  })
+
+  copyInviteBtn.addEventListener('click', () => {
+    syncInviteControls()
+    if (activeInvite === undefined) {
+      statusLine.textContent = '当前一次性邀请已过期或不可用，请重新生成。'
+      return
+    }
+    const payload = JSON.stringify(activeInvite)
+    void copyText(payload).then(
+      () => { statusLine.textContent = '已复制完整一次性邀请到剪贴板（含 nonce 与指纹，未写入页面 DOM），请发给对端用于 propose。' },
+      (error: unknown) => { statusLine.textContent = `复制失败：${error instanceof Error ? error.message : String(error)}` },
+    )
   })
 
   function renderPending(state: HostPairState): void {
@@ -440,6 +523,7 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
       )
       renderPending(state)
       renderPaired(state)
+      syncInviteControls()
     } catch (error) {
       waitingCount = 0
       statusLine.textContent = `读取配对状态失败：${error instanceof Error ? error.message : String(error)}`
