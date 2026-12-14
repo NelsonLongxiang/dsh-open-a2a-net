@@ -30,7 +30,7 @@ import { parseReceiptOutbox, receiptBirth, receiptPayloadHash, receiptLaneMatche
 import { holdsRow, parseReceipt, RECEIPT_DISPOSITIONS, RECEIPT_OUTCOMES, type ReceiptDisposition, type ReceiptOutcomeV2 } from './receipt.ts'
 import { classifyConservationBlock, ConservationCounters, type ConservationVerdict } from './ledger-conservation.ts'
 import { CALLER_ENDED_PREFIX, TASK_CAP, ARCHIVE_CAP, SUMMARY_CAP, TASK_STALE_TTL_MS, TASK_ACKNOWLEDGED_TTL_MS, ARCHIVE_ENDS, ECHO_SUMMARY, ROUTING_FACT_CAP, SETTLEMENT_ID_CAP, SETTLEMENT_REFUSAL_CAP, withSender, withAuth, routingOf, birthFacts, withRouting, withSettledBy, parseRefusal, archivedEndedBy, WITHDRAWAL_RESULTS, isWithdrawalResult } from './task-ledger-rows.ts'
-import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd, DeliveryVoid, VoidActor } from './task-ledger-rows.ts'
+import type { TaskRecord, ArchivedRecord, Sender, OutboundBirth, TaskLedgerOptions, ReceiptResolvedInfo, TaskLedgerSnapshot, SettlementRefusalRecord, SettlementJudge, AbandonResult, CancelledResult, ArchiveEnd, DeliveryVoid, VoidActor, ReceiptReturnRow } from './task-ledger-rows.ts'
 export * from './task-ledger-rows.ts'
 
 
@@ -55,6 +55,7 @@ export class TaskLedger {
   private readonly counters = new ConservationCounters()
   private readonly staleTtlMs: number
   private readonly acknowledgedTtlMs: number
+  private receiptReturns: ReceiptReturnRow[] = []
   private readonly archiveCap: number
   /** Injectable clock (option `now`). */
   private readonly now: () => number
@@ -872,6 +873,31 @@ export class TaskLedger {
     if (delivery) delivery.terminalRecorded = true
   }
 
+  /** Retain return routing facts beyond the audit archive's count limit. */
+  private keepReceiptReturns(rows: readonly ReceiptReturnRow[]): void {
+    const now = this.now()
+    const byId = new Map<string, ReceiptReturnRow>()
+    for (const row of rows) {
+      if (row.direction !== 'inbound' || row.receiptExpected === false ||
+          (row.endedBy !== 'receipt' && row.endedBy !== 'evicted') ||
+          typeof row.taskId !== 'string' || row.taskId.length === 0 || row.taskId.length > 80 ||
+          typeof row.team !== 'string' || typeof row.peer !== 'string' ||
+          !Number.isFinite(row.resolvedAt) || row.resolvedAt > now || now - row.resolvedAt >= TASK_ACKNOWLEDGED_TTL_MS) continue
+      const { taskId, team, peer, resolvedAt, endedBy, contextId } = row
+      if ((byId.get(taskId)?.resolvedAt ?? -Infinity) >= resolvedAt) continue
+      byId.set(taskId, { taskId, team, peer, resolvedAt, endedBy, direction: 'inbound',
+        ...(typeof contextId === 'string' ? { contextId } : {}),
+        ...withAuth(row.auth, row, now),
+      })
+    }
+    this.receiptReturns = [...byId.values()].sort((a, b) => b.resolvedAt - a.resolvedAt).slice(0, 512)
+  }
+
+  receiptReturn(taskId: string): ReceiptReturnRow | undefined {
+    const now = this.now()
+    return this.receiptReturns.find(row => row.taskId === taskId && now - row.resolvedAt < TASK_ACKNOWLEDGED_TTL_MS)
+  }
+
   private archiveSettled(record: ArchivedRecord): void {
     this.recordTerminalDelivery(record)
     this.forwardCounts = countForwarded(this.forwardCounts, record)
@@ -880,6 +906,7 @@ export class TaskLedger {
     this.counters.archiveTrimmed += next.length - kept.length
     this.releaseSettledDeliveries(new Set(next.slice(this.archiveCap).map(row=>row.taskId)))
     if (record.endedBy !== undefined) this.counters.archivedByEnd[record.endedBy] += 1
+    this.keepReceiptReturns([...next.slice(this.archiveCap), ...this.receiptReturns])
     this.archived = kept
   }
 
@@ -1127,6 +1154,7 @@ export class TaskLedger {
       // release below, which drops taskExpected from rows past the cap (recordTerminalDelivery needs it).
       for (const row of this.archived) this.recordTerminalDelivery(row)
       this.releaseSettledDeliveries(new Set(this.archived.slice(this.archiveCap).map(row=>row.taskId)))
+      this.keepReceiptReturns([...this.archived.slice(this.archiveCap), ...(Array.isArray(snapshot.receiptReturns) ? snapshot.receiptReturns.filter(row => row != null && typeof row === 'object') : [])])
       this.archived = this.archived.slice(0, this.archiveCap)
       // gh#154: restore the lifetime counters through the conservation
       // module's classifier - absent block = pre-#154 legacy bootstrap
@@ -1178,6 +1206,7 @@ export class TaskLedger {
       this.deliveries = previous.taskDeliveries ? previous.taskDeliveries.map(r=>({...r})) : []
       this.tasks = [...previous.tasks]
       this.archived = [...previous.archived ?? []]
+      this.receiptReturns = [...previous.receiptReturns ?? []]
       this.refusals = [...previous.settlementRefusals ?? []]
       this.refusalsTotal = previous.settlementRefusalsTotal ?? 0
       this.forwardCounts = parseForwardCounts(previous.forwardCounts)
@@ -1190,6 +1219,7 @@ export class TaskLedger {
   private snapshot(): TaskLedgerSnapshot {
     return {
         tasks: this.tasks.map(task => ({ ...task })),
+        ...(this.receiptReturns.length ? { receiptReturns: this.receiptReturns } : {}),
         ...(this.receiptRestoreError?{receiptOutboxRestoreError:true as const}:{}),
         ...(this.receiptRecords.length?{receiptOutbox:this.receiptRecords.filter(r=>this.tasks.some(t=>t.taskId===r.taskId)).map(r=>structuredClone(r))}:{}),
         ...(this.deliveryRestoreError?{taskDeliveryRestoreError:true as const}:{}),

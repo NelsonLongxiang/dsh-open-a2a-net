@@ -23,6 +23,23 @@ async function tickPastTtl(ms: number): Promise<void> {
 }
 
 describe('TaskLedger registration and listing', () => {
+  it('preserves inbound receipt routing after an archive cut and restart, then expires it', () => {
+    let now = 100
+    const path = ledgerPath()
+    const options = { now: () => now, archiveCap: 1 }
+    const ledger = new TaskLedger(path, options)
+    ledger.trackInbound('original', 'dsh/canvas/ops', 'cli/aabbccddeeff0011', 'ctx', true)
+    ledger.resolveFromMessage('[A2A receipt] task original completed private-summary')
+    now++
+    ledger.track('other', 'peer/01234567', 'https://peer')
+    ledger.resolveFromMessage('[A2A receipt] task other completed ok')
+    expect(ledger.archive().map(row => row.taskId)).toEqual(['other'])
+    const restored = new TaskLedger(path, options)
+    expect(restored.receiptReturn('original')).toEqual({ taskId: 'original', team: 'dsh/canvas/ops',
+      peer: 'local:cli/aabbccddeeff0011', contextId: 'ctx', direction: 'inbound', endedBy: 'receipt', resolvedAt: 100 })
+    now += 8 * 24 * 60 * 60 * 1000
+    expect(restored.receiptReturn('original')).toBeUndefined()
+  })
   it('answeredAt is target-bound, persisted, idempotent, and neither settlement nor a conservation event', () => {
     let now = 100
     const path = ledgerPath()
