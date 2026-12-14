@@ -7132,7 +7132,6 @@ export class SuperagentHost {
     }
   }
 
-  /** The workbench's read: threads with their triggers, decisions and replies; tickets with their stage. */
   /** #990 Slice 1: read-only per-member workload summary for local `member` seats (excludes router, observers, assistants, and remote members). */
   localMemberResetWorkloads(teamId: string): MemberSessionResetWorkload[] {
     if (!this.teamBound()) return []
@@ -7161,6 +7160,8 @@ export class SuperagentHost {
       }
     })
   }
+
+  /** The workbench's read: threads with their triggers, decisions and replies; tickets with their stage. */
 
   /**
    * Design reliability R6: what keeps this team from working, beyond what its settings already show. Codes, not words: each

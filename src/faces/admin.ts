@@ -583,8 +583,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
           // #64: who sends which form, and the hosts whose names keep them out of every count.
           ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
-          // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset.
-          ...(d.memberSessionReset !== undefined ? { memberSessionReset: d.memberSessionReset() } : {}),
+          // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset (never breaks /state).
+          ...(d.memberSessionReset !== undefined ? { memberSessionReset: (() => { try { return d.memberSessionReset!() } catch { return { mode: 'read-only' as const, error: 'unreadable' as const } } })() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,

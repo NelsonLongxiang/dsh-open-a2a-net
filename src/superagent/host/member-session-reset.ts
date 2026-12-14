@@ -13,6 +13,8 @@ import { readFileSync } from 'node:fs'
 export const MIN_INPLACE_RESET_VERSION = '0.13.8'
 export const INPLACE_RESET_SERVICE = 'sessionReset'
 export const INPLACE_RESET_PACKAGE = '@local/dsh-session-inplace-reset'
+/** Default cache TTL (30s) so 3-second `/__dsh_a2a/state` polling does not rescan disks on every tick. */
+export const MEMBER_SESSION_RESET_CACHE_TTL_MS = 30_000
 
 const STRICT_SEMVER = /^(\d+)\.(\d+)\.(\d+)$/
 const MIB = 1024 * 1024
@@ -91,6 +93,8 @@ export interface MemberSessionResetReading {
   }
   readonly capability: InplaceResetCapability
   readonly evaluatedAt: string
+  /** Set only when a probe/scan threw; `/__dsh_a2a/state` stays HTTP 200 with degraded empty summary. */
+  readonly error?: 'unreadable'
   readonly summary: {
     readonly totalMembers: number
     readonly overThreshold: number
@@ -389,37 +393,109 @@ function readAgentCreatedAtMs(agent: unknown): number | null {
   }
 }
 
-/** Collect live read-only probes from host services and evaluate reset candidates (zero side effects). */
+/** Collect live read-only probes from host services and evaluate reset candidates (zero side effects, never throws). */
 export function collectMemberSessionResetReading(deps: CollectMemberSessionResetDeps): MemberSessionResetReading {
-  const capability = probeInplaceResetCapability({
-    service: deps.service,
-    packageVersion: readInstalledPackageVersion(deps.packageVersionPaths),
-  })
-  const workloads = deps.workloads()
-  const logSizes = workloads.length > 0 ? deps.logSizes() : new Map<string, number>()
-  const members: MemberSessionResetProbe[] = workloads.map(row => {
-    const agent = deps.sessionOf(row.sessionId)
-    const loaded = agent !== undefined
+  const nowMs = (() => {
+    try { return (deps.nowMs ?? Date.now)() } catch { return Date.now() }
+  })()
+  const logMiB = Number.isFinite(deps.logMiB) && deps.logMiB > 0 ? deps.logMiB : 0
+  const maxAgeHours = Number.isFinite(deps.maxAgeHours) && deps.maxAgeHours > 0 ? deps.maxAgeHours : 0
+  const evaluatedAt = new Date(nowMs).toISOString()
+  let capability: InplaceResetCapability
+  try {
+    capability = probeInplaceResetCapability({
+      service: deps.service,
+      packageVersion: readInstalledPackageVersion(deps.packageVersionPaths),
+    })
+  } catch {
+    capability = { available: false, service: INPLACE_RESET_SERVICE, version: null, minVersion: MIN_INPLACE_RESET_VERSION, reason: 'service-absent' }
+  }
+
+  // Default-off fast path: never call workloads(), logSizes(), or per-session probes when disabled.
+  if (deps.enabled !== true) {
     return {
-      ...row,
-      loaded,
-      archived: deps.archived(row.sessionId),
-      sizeBytes: logSizes.get(row.sessionId) ?? null,
-      createdAtMs: readAgentCreatedAtMs(agent),
-      busy: loaded ? readAgentBusy(agent) : undefined,
-      shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
-      queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
-      castQueued: readCastQueued(deps.castQueueService, row.sessionId),
-      materializing: deps.materializing(row.sessionId),
-      goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
+      mode: 'read-only',
+      enabled: false,
+      thresholds: { logMiB, maxAgeHours },
+      capability,
+      evaluatedAt,
+      summary: { totalMembers: 0, overThreshold: 0, idleAndEmpty: 0, eligible: 0 },
+      candidates: [],
     }
-  })
-  return evaluateMemberSessionResetCandidates({
-    enabled: deps.enabled,
-    logMiB: deps.logMiB,
-    maxAgeHours: deps.maxAgeHours,
-    capability,
-    nowMs: (deps.nowMs ?? Date.now)(),
-    members,
-  })
+  }
+
+  try {
+    const workloads = deps.workloads()
+    const logSizes = workloads.length > 0 ? deps.logSizes() : new Map<string, number>()
+    const members: MemberSessionResetProbe[] = workloads.map(row => {
+      const agent = deps.sessionOf(row.sessionId)
+      const loaded = agent !== undefined
+      return {
+        ...row,
+        loaded,
+        archived: deps.archived(row.sessionId),
+        sizeBytes: logSizes.get(row.sessionId) ?? null,
+        createdAtMs: readAgentCreatedAtMs(agent),
+        busy: loaded ? readAgentBusy(agent) : undefined,
+        shellJobsQuiet: loaded ? readShellJobsQuiet(deps.jobsService, row.sessionId) : undefined,
+        queues: loaded ? deps.seatQueues(row.sessionId) : undefined,
+        castQueued: readCastQueued(deps.castQueueService, row.sessionId),
+        materializing: deps.materializing(row.sessionId),
+        goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
+      }
+    })
+    return evaluateMemberSessionResetCandidates({
+      enabled: true,
+      logMiB,
+      maxAgeHours,
+      capability,
+      nowMs,
+      members,
+    })
+  } catch {
+    return {
+      mode: 'read-only',
+      enabled: true,
+      thresholds: { logMiB, maxAgeHours },
+      capability,
+      evaluatedAt,
+      error: 'unreadable',
+      summary: { totalMembers: 0, overThreshold: 0, idleAndEmpty: 0, eligible: 0 },
+      candidates: [],
+    }
+  }
+}
+
+/**
+ * Memoizes member-session reset readings for `ttlMs` (default 30s) so frequent `/__dsh_a2a/state` polling
+ * does not repeat synchronous directory/stat scans on every tick. Never throws.
+ */
+export function createCachedMemberSessionResetReader(
+  read: () => MemberSessionResetReading,
+  options: { readonly ttlMs?: number; readonly nowMs?: () => number } = {},
+): () => MemberSessionResetReading {
+  const ttlMs = options.ttlMs ?? MEMBER_SESSION_RESET_CACHE_TTL_MS
+  const nowMs = options.nowMs ?? Date.now
+  let cached: { readonly at: number; readonly value: MemberSessionResetReading } | undefined
+  return () => {
+    const now = nowMs()
+    if (cached !== undefined && ttlMs > 0 && now - cached.at < ttlMs) return cached.value
+    let value: MemberSessionResetReading
+    try {
+      value = read()
+    } catch {
+      value = {
+        mode: 'read-only',
+        enabled: false,
+        thresholds: { logMiB: 0, maxAgeHours: 0 },
+        capability: { available: false, service: INPLACE_RESET_SERVICE, version: null, minVersion: MIN_INPLACE_RESET_VERSION, reason: 'service-absent' },
+        evaluatedAt: new Date(now).toISOString(),
+        error: 'unreadable',
+        summary: { totalMembers: 0, overThreshold: 0, idleAndEmpty: 0, eligible: 0 },
+        candidates: [],
+      }
+    }
+    cached = { at: now, value }
+    return value
+  }
 }

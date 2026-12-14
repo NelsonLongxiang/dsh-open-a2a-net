@@ -160,7 +160,7 @@ import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } 
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
-import { collectMemberSessionResetReading, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE } from './superagent/host/member-session-reset.ts'
+import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE } from './superagent/host/member-session-reset.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -2247,8 +2247,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         originClaimSources: () => originClaimSources(),
-        memberSessionReset: () => {
-          const rawProfile = (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name
+        memberSessionReset: createCachedMemberSessionResetReader(() => {
+          const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
           const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
           const pkgRel = join('node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')
           return collectMemberSessionResetReading({
@@ -2259,7 +2259,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
             seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
             jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
           })
-        },
+        }),
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
