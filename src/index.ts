@@ -83,6 +83,7 @@ import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimFor
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
+import { activeDelegationHolder, validateLocalDelegation } from './task-delegation.ts'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: the vendored timer plugin's declaration merging is what puts
 // `ctx.timer` on Context; the runtime service is mounted by app compositions.
@@ -3531,7 +3532,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // route the caller tracks on ITS node) has no local row — the final
       // waiter itself fires at most once per armed task, which is the dedup.
       const row = taskLedger.list().find(entry => entry.taskId === taskId)
-      if (row !== undefined && row.status !== 'pending') return
+      if (row !== undefined && (row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target))) return
       const summary = `${finalText.trim().replace(/\s+/g, ' ').slice(0, SUMMARY_CAP) || 'done'} (auto)`
       // v2 envelope projection: header stays byte-compatible for every
       // legacy correlator; the machine JSON rides exactly one following line.
@@ -5137,7 +5138,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     warmPeers: () => mapBounded(resolutionPeers(), SWEEP_CONCURRENCY, cachedCardFetch),
   }
 
-  async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
+  async function routeTrunk(args: { team: string; message: string; context_id?: string; async?: boolean; handoff_task_id?: string }, agent: Agent | undefined, signal: AbortSignal, hostCaller?: string): Promise<Record<string, JsonValue>> {
       // Fix ③ (S4 audit): host-side calls carry no agent identity — every one
       // lands in the team audit ring, and the owner can flip the gate from
       // 'audit' to 'refuse' (config gateAgentLessCalls) when the operator
@@ -5173,12 +5174,13 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       const answer = parseReceipt(args.message)
       if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false}
       const receiptRow=answer===null?undefined:taskLedger.find(answer.taskId)
+      const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
       const retainedTarget=receiptRow?.auth?.receipt_target??receiptRow?.sender?.id??(receiptRow?.peer.startsWith('local:')?receiptRow.peer.slice(6):undefined)
-      const originalReceiver=agent!==undefined&&receiptRow?.status==='pending'&&(receiptRow.direction==='inbound'||receiptRow.peer==='local')&&(receiptRow.deliveredTo??receiptRow.team)===sessionTeamOf(agent)&&(receiptRow.receiverSessionId===undefined||receiptRow.receiverSessionId===String(agent.id))
+      const originalReceiver=agent!==undefined&&receiptRow?.status==='pending'&&(receiptRow.direction==='inbound'||receiptRow.peer==='local')&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
       if(originalReceiver&&answer!==null&&!holdsRow(answer.envelope)&&retainedTarget===requestedReceiptTarget) {
         return sendAuthoredReceipt(agent!,receiptRow!,requestedReceiptTarget,args.message)
       }
-      const ownReceipt=agent!==undefined&&receiptRow?.status==='pending'&&receiptRow.direction==='inbound'&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&(receiptRow.deliveredTo??receiptRow.team)===sessionTeamOf(agent)&&(receiptRow.receiverSessionId===undefined||receiptRow.receiverSessionId===String(agent.id))
+      const ownReceipt=agent!==undefined&&receiptRow?.status==='pending'&&receiptRow.direction==='inbound'&&receiptRow.receiptExpected!==false&&receiptRow.auth?.receipt_target===args.team&&receiptActive!==undefined&&receiptActive.holder===sessionTeamOf(agent)&&(receiptActive.sessionId===undefined||receiptActive.sessionId===String(agent.id))
       if(ownReceipt&&receiptRow.auth?.proof==='origin-claim'&&receiptRow.auth.claim!==undefined) {
         const birthHome=receiptRow.auth.carrier_url??receiptRow.auth.claim.origin
         const home=CLI_HANDLE_RE.test(args.team)?canvasStore.cliHomeOf(args.team)??birthHome:birthHome
@@ -5186,6 +5188,100 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const result=await dispatchPeerCandidate(home,args.team,args.message,args.context_id,signal,sessionTeamOf(agent!),true)
         if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none'}
         return result as unknown as Record<string,JsonValue>
+      }
+      // #125 P2a: explicit same-host canvas task handoff from the current active holder to a current member of the same canvas.
+      const handoffTaskId = typeof args.handoff_task_id === 'string' ? args.handoff_task_id.trim() : ''
+      if (handoffTaskId !== '') {
+        if (agent === undefined) {
+          return localRoute({ ok: false, code: 'not-current-holder', error: 'explicit task handoff requires a joined session context' })
+        }
+        if (answer !== null) {
+          return localRoute({ ok: false, code: 'invalid-delegation', error: 'handoff_task_id cannot be combined with a [A2A receipt] message' })
+        }
+        const handoffRow = taskLedger.find(handoffTaskId)
+        const handoffTarget = String(args.team ?? '').trim()
+        const handoffCanvas = handoffRow === undefined ? undefined : parseCanvasTeamName(handoffRow.team)
+        const resolveLocal = localHandleResolver()
+        const isArchived = archivedSessionFilter()
+        const localCanvasMembers: string[] = []
+        const remoteCanvasMembers: string[] = []
+        if (handoffCanvas !== undefined && canvasStore.hasTeam(handoffCanvas)) {
+          for (const ref of canvasStore.membersOf(handoffCanvas)) {
+            if (!ref.includes('/')) {
+              if (isArchived?.(ref) !== true) localCanvasMembers.push(`${config.team}/${id8(ref)}`)
+            } else {
+              const localId = resolveLocal(ref)
+              if (localId !== undefined) {
+                localCanvasMembers.push(splitQualifiedMember(ref)?.handle ?? ref)
+              } else if (cliDeposits.get(ref) !== undefined) {
+                localCanvasMembers.push(ref)
+              } else {
+                remoteCanvasMembers.push(splitQualifiedMember(ref)?.handle ?? ref)
+              }
+            }
+          }
+        }
+        const fromHandle = sessionTeamOf(agent)
+        const fromSessionId = String(agent.id)
+        const targetAgent = resolveAgentForTeam(handoffTarget)
+        const targetSessionId = targetAgent !== undefined ? String(targetAgent.id) : resolveLocal(handoffTarget)
+        const isForeignQualifiedMember = requestedMember !== undefined && resolveLocal(requestedReceiptTarget) === undefined
+        const isRemoteTarget = foreignOwner !== undefined || isForeignQualifiedMember || (remoteCanvasMembers.includes(handoffTarget) && !localCanvasMembers.includes(handoffTarget))
+        const delegationInput = {
+          from: fromHandle,
+          fromSessionId,
+          to: isForeignQualifiedMember ? requestedMember.handle : handoffTarget,
+          ...(targetSessionId !== undefined ? { toSessionId: targetSessionId } : {}),
+        }
+        if (isRemoteTarget) {
+          const precheck = validateLocalDelegation(handoffRow, delegationInput, [...new Set([...localCanvasMembers, ...remoteCanvasMembers])], Date.now())
+          if (!precheck.ok) return localRoute({ ok: false, code: precheck.code, error: precheck.error })
+          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `cross-host handoff to "${handoffTarget}" is not supported in P2a (same-host canvas members only)` })
+        }
+        const previousHops = handoffRow?.delegations?.length ?? 0
+        const delegated = taskLedger.delegateTask(handoffTaskId, delegationInput, localCanvasMembers)
+        if (!delegated.ok) {
+          return localRoute({ ok: false, code: delegated.code, error: delegated.error })
+        }
+        if (signal?.aborted) {
+          taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute({ ok: false, error: 'route aborted before handoff delivery', code: -32000 })
+        }
+        const handoffCallback = handoffRow?.auth?.receipt_target
+          ?? handoffRow?.sender?.id
+          ?? (handoffRow?.peer.startsWith('local:') ? handoffRow.peer.slice(6) : undefined)
+          ?? fromHandle
+        const handoffDeliveryId = `handoff-${handoffTaskId}-${String(delegated.delegations.length)}-${Math.random().toString(16).slice(2, 8)}`
+        // #1374 review: explicit handoff ALWAYS delivers via the async path so the delegated receiver
+        // gets the original caller's receiptHint + armReceiptAutosend and settles directly back to the caller.
+        const outcome = await dispatchLocalCandidate(
+          handoffTarget,
+          args.message,
+          fromHandle,
+          args.context_id ?? handoffRow?.contextId,
+          signal,
+          true,
+          handoffTaskId,
+          handoffCallback,
+          fromSessionId,
+          handoffDeliveryId,
+        )
+        localBirths.delete(handoffTaskId)
+        if (outcome === undefined) {
+          taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `handoff target "${handoffTarget}" is not reachable locally on this host` })
+        }
+        if (!outcome.ok) {
+          if (outcome.acceptance !== 'unknown') taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
+          return localRoute(outcome) as unknown as Record<string, JsonValue>
+        }
+        return localRoute({
+          ...outcome,
+          task_id: handoffTaskId,
+          delegated: true,
+          delegation: delegated.delegation,
+          delegations: delegated.delegations,
+        }) as unknown as Record<string, JsonValue>
       }
       // S3 (team-scoped routing, phase-2 default ON per the 2026-09-01 owner
       // ruling; set false to restore the open outbound seam): a session
@@ -5359,7 +5455,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * and the caller gets the delivered shape with the receipt contract.
    * @returns the canonical result, or undefined when the team is not local.
    */
-  async function dispatchLocalCandidate(team: string, message: string, callerSession: string | undefined, contextId: string | undefined, signal: AbortSignal, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, originAgentId?: string): Promise<A2aRouteResult | undefined> {
+  async function dispatchLocalCandidate(team: string, message: string, callerSession: string | undefined, contextId: string | undefined, signal: AbortSignal, asyncMode = false, taskIdFromCaller?: string, callbackAddress?: string, originAgentId?: string, handoffDeliveryId?: string): Promise<A2aRouteResult | undefined> {
     const webServer = ctx.get('webServer')
     // W1 (boundary hardening): the local in-process candidate is an
     // admission seam like any other — a JOINED session (zone/id8 caller
@@ -5389,7 +5485,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
     // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.
     // superagent v4: a request to the team's A2A address is a Trigger; the engine's worker slots govern it, not this cap.
-    const queueRefusal = parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
+    const queueRefusal = handoffDeliveryId===undefined&&parseReceipt(message)===null&&!taskLedger.receiptCapacityAvailable(taskIdFromCaller)?taskLedger.receiptCapacityRefusal('nothing delivered'):queueFullRefusal(taskLedger.list(), team, message, config.targetQueueCap, (cliDeposits.get(mailTeam) !== undefined && !cliDeposits.owes(mailTeam)) || superagentHost?.a2aAddress === mailTeam, ownTask)
     if (queueRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
       return { ok: false, error: queueRefusal, code: WIRE_ERROR_QUEUE_FULL, next: QUEUE_FULL_NEXT }
@@ -5501,10 +5597,11 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         // #114 S5: the consumption search starts at the pre-steer log length.
         const steerFloor = sessionEventsOf(target).length
         keepTaskBody(taskId, target, callerSession ?? session, message)
-        const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, taskId, undefined, parseReceipt(message)===null)
+        const deliveryKey = handoffDeliveryId ?? taskId
+        const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, deliveryKey, undefined, handoffDeliveryId === undefined && parseReceipt(message)===null)
         if(acceptance!=='inserted')armReceiptAutosend(target, taskId, callerTeam, message, steerFloor)
         // #139: the caller's outbound row is born with this admission and the member that received it.
-        if (taskIdFromCaller !== undefined) localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
+        if (taskIdFromCaller !== undefined && handoffDeliveryId === undefined) localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
         endRoute(flight)
         recordActivity('out', team, 'local', true)
         return {
@@ -5515,7 +5612,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           task_id: taskId,
           context_id: contextId ?? `ctx-${Math.random().toString(16).slice(2, 10)}`,
           task_status: 'TASK_STATE_DELIVERED',
-          consumed:acceptance==='inserted'?false:taskLedger.deliveryFor(taskId)?.state==='claimed',
+          consumed:acceptance==='inserted'?false:taskLedger.deliveryFor(deliveryKey)?.state==='claimed',
         }
       } catch (error) {
         endRoute(flight)
