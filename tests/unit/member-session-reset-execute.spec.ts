@@ -9,9 +9,16 @@
  * 3. Plugin absent / incomplete / version-too-old -> fail-closed degraded, zero session touches, NEVER retry.
  * 4. Default-off gate, ineligible candidate skipping, preflight/reset failures, and single-flight lock.
  */
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
 import {
+  createCachedMemberSessionResetReader,
+  evaluateMemberSessionResetCandidates,
   executeMemberSessionReset,
+  MEMBER_SESSION_RESET_MIN_COOLDOWN_MS,
   MemberSessionResetRunner,
   type GoalsServiceLike,
   type InplaceResetServiceLike,
@@ -19,7 +26,15 @@ import {
   type MemberSessionResetWorkload,
 } from '../../src/superagent/host/member-session-reset.ts'
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+function makeTempDir(): string {
+  const base = join(REPO_ROOT, 'tmp')
+  mkdirSync(base, { recursive: true })
+  return mkdtempSync(join(base, 'gh990-reset-exec-'))
+}
+
 const NOW = Date.parse('2026-12-14T20:00:00.000Z')
+const HOUR_MS = 3_600_000
 const SESSION_ID = 'session-12345678-aaaa-bbbb-cccc-000000000001'
 const SHORT_ID = '12345678'
 const MIB = 1024 * 1024
@@ -51,18 +66,24 @@ function makeWorkload(over: Partial<MemberSessionResetWorkload> = {}): MemberSes
 function makeHarness(opts: {
   readonly enabled?: boolean
   readonly execute?: boolean
+  readonly logMiB?: number
+  readonly maxAgeHours?: number
+  readonly logBytes?: number
+  readonly nowMs?: () => number
+  readonly statePath?: string
   readonly service?: unknown
   readonly initialGoal?: { readonly id?: string; readonly objective: string; readonly maxGoalRounds: number; readonly phase: string } | undefined
   readonly goalCreateMode?: 'remoteExportCreate' | 'create' | 'throw' | 'empty' | 'missing'
   readonly readbackOverride?: ((agent: FakeAgent) => unknown) | 'throw' | 'mismatch-objective' | 'mismatch-rounds' | 'mismatch-phase' | 'mismatch-id' | 'empty'
   readonly resolveOverride?: 'ok' | 'error' | 'empty' | 'throw' | 'missing'
-  readonly resetOverride?: 'ok' | 'throw' | 'unverified' | 'release-warning'
-  readonly dryRunOverride?: 'ok' | 'blocked' | 'throw'
-  readonly recoveryOverride?: 'clear' | 'pending' | 'throw'
+  readonly resetOverride?: 'ok' | 'throw' | 'unverified' | 'release-warning' | 'same-id-false' | 'wrong-session-id'
+  readonly dryRunOverride?: 'ok' | 'blocked' | 'throw' | 'turn-busy' | 'enqueue-message'
+  readonly recoveryOverride?: 'clear' | 'pending' | 'throw' | 'missing-operations' | 'missing-issues'
   readonly workloads?: readonly MemberSessionResetWorkload[]
   readonly busy?: boolean
 } = {}) {
   let liveAgent: FakeAgent | undefined = makeAgent(1, opts.busy ? 'running' : 'idle')
+  let queuedCount = 0
   const goalByAgent = new WeakMap<FakeAgent, Record<string, unknown>>()
   if (opts.initialGoal !== undefined && liveAgent !== undefined) {
     goalByAgent.set(liveAgent, { id: 'goal-old-1', revision: 1, ...opts.initialGoal })
@@ -73,18 +94,32 @@ function makeHarness(opts: {
     events.push(`dryRun:${id}`)
     if (opts.dryRunOverride === 'throw') throw new Error('dry run crash')
     if (opts.dryRunOverride === 'blocked') return { ok: true, canReset: false, blockedReason: 'busy' }
+    if (opts.dryRunOverride === 'turn-busy' && liveAgent !== undefined) {
+      liveAgent = { ...liveAgent, status: 'running' }
+    }
+    if (opts.dryRunOverride === 'enqueue-message') {
+      queuedCount = 1
+    }
     return { ok: true, canReset: true }
   })
   const sessionResetRecoveryStatus = vi.fn(async (id: string) => {
     events.push(`recovery:${id}`)
     if (opts.recoveryOverride === 'throw') throw new Error('recovery crash')
     if (opts.recoveryOverride === 'pending') return { operations: [{ id: 'op-pending' }], issues: [] }
+    if (opts.recoveryOverride === 'missing-operations') return { issues: [] }
+    if (opts.recoveryOverride === 'missing-issues') return { operations: [] }
     return { operations: [], issues: [] }
   })
   const sessionResetExecute = vi.fn(async (req: { readonly sessionId: string; readonly confirmShortId: string }) => {
     events.push(`execute:${req.sessionId}:${req.confirmShortId}`)
     if (opts.resetOverride === 'throw') throw new Error('disk full')
     if (opts.resetOverride === 'unverified') return { ok: true, phase: 'DONE', verified: false, sameId: true, sessionId: req.sessionId }
+    if (opts.resetOverride === 'same-id-false') {
+      return { ok: true, phase: 'DONE', verified: true, sameId: false, sessionId: req.sessionId, operationId: 'op-e1', forkId: 'fork-e1' }
+    }
+    if (opts.resetOverride === 'wrong-session-id') {
+      return { ok: true, phase: 'DONE', verified: true, sameId: true, sessionId: 'session-99999999-other-session-id', operationId: 'op-e9', forkId: 'fork-e9' }
+    }
     // Simulate dsh-session-inplace-reset >= 0.13.8 releasing the live runtime on commit (goals cleared in fresh log).
     liveAgent = undefined
     return {
@@ -157,17 +192,18 @@ function makeHarness(opts: {
   const runnerDeps: MemberSessionResetRunnerDeps = {
     enabled: () => opts.enabled ?? true,
     execute: () => opts.execute ?? true,
-    logMiB: () => 20,
-    maxAgeHours: () => 24,
-    nowMs: () => NOW,
+    logMiB: () => opts.logMiB ?? 20,
+    maxAgeHours: () => opts.maxAgeHours ?? 24,
+    nowMs: opts.nowMs ?? (() => NOW),
+    ...(opts.statePath !== undefined ? { statePath: opts.statePath } : {}),
     service: () => ('service' in opts ? opts.service : defaultService),
     packageVersionPaths: () => [],
     workloads: () => opts.workloads ?? [makeWorkload()],
-    logSizes: () => new Map([[SESSION_ID, 30 * MIB]]),
+    logSizes: () => new Map([[SESSION_ID, opts.logBytes ?? 30 * MIB]]),
     sessionOf: id => (id === SESSION_ID ? liveAgent : undefined),
     archived: () => false,
     materializing: () => false,
-    seatQueues: () => ({ queued: 0, steered: 0 }),
+    seatQueues: () => ({ queued: queuedCount, steered: 0 }),
     jobsService: () => ({ list: () => [] }),
     castQueueService: () => undefined,
     goalsService: () => goalsService,
@@ -209,9 +245,10 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
         reason: null,
         operationId: 'op-reset-001',
         forkId: 'session-fork-backup-001',
-        goalPreserved: true,
+        goalSnapshotTaken: true,
         goalRecreated: true,
         goalId: 'goal-new-2',
+        recoveryHint: null,
       },
     })
     expect(h.sessionResetExecute).toHaveBeenCalledWith({ sessionId: SESSION_ID, confirmShortId: SHORT_ID })
@@ -235,8 +272,14 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
       succeededTotal: 1,
       failedTotal: 0,
       degradedSessions: [],
+      lastResetAtBySession: { [SESSION_ID]: new Date(NOW).toISOString() },
     })
     expect(h.onAttempt).toHaveBeenCalledTimes(1)
+
+    // Subsequent sweep immediately after success must NOT re-reset the same session (cooldown blocks loop).
+    expect(await h.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+    expect(h.sessionResetExecute).toHaveBeenCalledTimes(1)
+    expect(h.goalCreateSpy).toHaveBeenCalledTimes(1)
   })
 
   it('succeeds via direct goals.create when remoteExportCreate is absent, and succeeds without goals/create when session has no active goal', async () => {
@@ -252,7 +295,7 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     expect(noGoalRes).toMatchObject({
       ran: true,
       outcome: 'succeeded',
-      record: { goalPreserved: false, goalRecreated: false, goalId: null },
+      record: { goalSnapshotTaken: false, goalRecreated: false, goalId: null, recoveryHint: null },
     })
     expect(noGoal.goalCreateSpy).not.toHaveBeenCalled()
     expect(noGoal.resolveAgent).not.toHaveBeenCalled()
@@ -264,12 +307,12 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     expect(completeRes).toMatchObject({
       ran: true,
       outcome: 'succeeded',
-      record: { goalPreserved: false, goalRecreated: false, goalId: null },
+      record: { goalSnapshotTaken: false, goalRecreated: false, goalId: null, recoveryHint: null },
     })
     expect(completeGoal.goalCreateSpy).not.toHaveBeenCalled()
   })
 
-  it('goal recreation failure: stops in place, marks degraded, and NEVER retries on subsequent sweeps', async () => {
+  it('goal recreation failure: stops in place, marks degraded with forkId recoveryHint, and NEVER retries on subsequent sweeps', async () => {
     const h = makeHarness({
       initialGoal: { objective: 'Critical standing goal', maxGoalRounds: 256, phase: 'active' },
       goalCreateMode: 'throw',
@@ -286,10 +329,11 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
         reason: 'goal-recreate-failed',
         operationId: 'op-reset-001',
         forkId: 'session-fork-backup-001',
-        goalPreserved: true,
+        goalSnapshotTaken: true,
         goalRecreated: false,
       },
     })
+    expect(first.ran && first.record.recoveryHint).toContain('session-fork-backup-001')
     expect(h.runner.status()).toMatchObject({
       degraded: true,
       degradedStage: 'goal-recreate',
@@ -324,8 +368,9 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
       expect(res, mode).toMatchObject({
         ran: true,
         outcome: 'degraded',
-        record: { status: 'degraded', stage: 'goal-verify', reason: expectedReason, goalPreserved: true, goalRecreated: false },
+        record: { status: 'degraded', stage: 'goal-verify', reason: expectedReason, goalSnapshotTaken: true, goalRecreated: false },
       })
+      expect(res.ran && res.record.recoveryHint).toContain('session-fork-backup-001')
       expect(await h.runner.runOnce(), `${mode} no retry`).toMatchObject({ ran: false, outcome: 'degraded-stopped' })
       expect(h.sessionResetExecute).toHaveBeenCalledTimes(1)
     }
@@ -339,8 +384,9 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
       expect(res, resolveMode).toMatchObject({
         ran: true,
         outcome: 'degraded',
-        record: { status: 'degraded', stage: 'session-rematerialize', goalPreserved: true, goalRecreated: false },
+        record: { status: 'degraded', stage: 'session-rematerialize', goalSnapshotTaken: true, goalRecreated: false },
       })
+      expect(res.ran && res.record.recoveryHint).toContain('session-fork-backup-001')
       expect(h.goalCreateSpy).not.toHaveBeenCalled()
       expect(await h.runner.runOnce()).toMatchObject({ ran: false, outcome: 'degraded-stopped' })
       expect(h.sessionResetExecute).toHaveBeenCalledTimes(1)
@@ -355,7 +401,7 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     expect(await noCreate.runner.runOnce()).toMatchObject({
       ran: true,
       outcome: 'degraded',
-      record: { stage: 'goal-snapshot', reason: 'goals-create-unavailable', goalPreserved: true },
+      record: { stage: 'goal-snapshot', reason: 'goals-create-unavailable', goalSnapshotTaken: true, recoveryHint: null },
     })
     expect(noCreate.sessionResetExecute).not.toHaveBeenCalled()
 
@@ -366,7 +412,7 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     expect(await noResolve.runner.runOnce()).toMatchObject({
       ran: true,
       outcome: 'degraded',
-      record: { stage: 'goal-snapshot', reason: 'session-resolve-unavailable', goalPreserved: true },
+      record: { stage: 'goal-snapshot', reason: 'session-resolve-unavailable', goalSnapshotTaken: true, recoveryHint: null },
     })
     expect(noResolve.sessionResetExecute).not.toHaveBeenCalled()
   })
@@ -467,5 +513,251 @@ describe('#990 Slice 2: member session in-place reset execution', () => {
     releaseExecute()
     expect(await firstPromise).toMatchObject({ ran: true, outcome: 'succeeded' })
     expect(h.runner.status().inFlightSessionId).toBeNull()
+  })
+
+  it('enforces per-session cooldown and persists both cooldown and degraded latch across restarts', async () => {
+    const dir = makeTempDir()
+    const cooldownStatePath = join(dir, 'cooldown-state.json')
+    let clock = NOW
+
+    // Age-only policy (logMiB=0, maxAgeHours=24); sameId reset preserves old header.createdAt (NOW - 48h).
+    const firstBoot = makeHarness({
+      logMiB: 0,
+      maxAgeHours: 24,
+      nowMs: () => clock,
+      statePath: cooldownStatePath,
+      initialGoal: { objective: 'Age policy goal', maxGoalRounds: 32, phase: 'active' },
+    })
+    expect(await firstBoot.runner.runOnce()).toMatchObject({ ran: true, outcome: 'succeeded' })
+    expect(firstBoot.sessionResetExecute).toHaveBeenCalledTimes(1)
+
+    // 5 minutes later in same process: cooldown + effective age from lastResetAt block repeat reset.
+    clock = NOW + 5 * 60_000
+    expect(await firstBoot.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+    expect(firstBoot.sessionResetExecute).toHaveBeenCalledTimes(1)
+
+    // Simulated process restart 12 hours later: fresh runner loads persisted cooldown and STILL does not reset.
+    clock = NOW + 12 * HOUR_MS
+    const secondBoot = makeHarness({
+      logMiB: 0,
+      maxAgeHours: 24,
+      nowMs: () => clock,
+      statePath: cooldownStatePath,
+      initialGoal: { objective: 'Age policy goal', maxGoalRounds: 32, phase: 'active' },
+    })
+    expect(secondBoot.runner.lastResetAtOf(SESSION_ID)).toBe(NOW)
+    expect(await secondBoot.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+    expect(secondBoot.sessionResetExecute).not.toHaveBeenCalled()
+
+    // Once full 24h duration threshold has elapsed since lastResetAt, session becomes eligible again.
+    clock = NOW + 24 * HOUR_MS
+    expect(await secondBoot.runner.runOnce()).toMatchObject({ ran: true, outcome: 'succeeded' })
+    expect(secondBoot.sessionResetExecute).toHaveBeenCalledTimes(1)
+
+    // Log-size-only policy (maxAgeHours=0) enforces MEMBER_SESSION_RESET_MIN_COOLDOWN_MS (1h).
+    let logClock = NOW
+    const logOnly = makeHarness({ logMiB: 20, maxAgeHours: 0, logBytes: 30 * MIB, nowMs: () => logClock })
+    expect(await logOnly.runner.runOnce()).toMatchObject({ ran: true, outcome: 'succeeded' })
+    logClock = NOW + MEMBER_SESSION_RESET_MIN_COOLDOWN_MS - 1
+    expect(await logOnly.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+
+    // Degraded latch persists across process restarts (never retries after restart).
+    const degradedPath = join(dir, 'degraded-state.json')
+    const failBoot = makeHarness({
+      statePath: degradedPath,
+      initialGoal: { objective: 'Must not retry after restart', maxGoalRounds: 32, phase: 'active' },
+      goalCreateMode: 'throw',
+    })
+    expect(await failBoot.runner.runOnce()).toMatchObject({ ran: true, outcome: 'degraded', record: { reason: 'goal-recreate-failed' } })
+
+    const restartedAfterFail = makeHarness({
+      statePath: degradedPath,
+      initialGoal: { objective: 'Must not retry after restart', maxGoalRounds: 32, phase: 'active' },
+    })
+    expect(restartedAfterFail.runner.status()).toMatchObject({
+      degraded: true,
+      degradedStage: 'goal-recreate',
+      degradedReason: 'goal-recreate-failed',
+      degradedSessions: [SESSION_ID],
+    })
+    expect(await restartedAfterFail.runner.runOnce()).toEqual({ ran: false, outcome: 'degraded-stopped', reason: 'goal-recreate-failed' })
+    expect(restartedAfterFail.sessionResetExecute).not.toHaveBeenCalled()
+
+    // Corrupt persisted state file fails closed (degraded, zero retries).
+    const corruptPath = join(dir, 'corrupt-state.json')
+    writeFileSync(corruptPath, '{not valid json', 'utf8')
+    const corruptRunner = makeHarness({ statePath: corruptPath })
+    expect(corruptRunner.runner.status()).toMatchObject({ degraded: true, degradedReason: 'state-file-corrupt' })
+    expect(await corruptRunner.runner.runOnce()).toEqual({ ran: false, outcome: 'degraded-stopped', reason: 'state-file-corrupt' })
+    expect(corruptRunner.sessionResetExecute).not.toHaveBeenCalled()
+  })
+
+  it('kills critical-path mutations: E1 (sameId), E9 (sessionId mismatch), E4 (missing recovery fields), E10 (empty objective), E11 (cache version), E3 (paused goal), E7 (degradedSessions)', async () => {
+    // E1: sameId !== true must degrade at session-reset and never recreate goal.
+    const e1 = makeHarness({
+      initialGoal: { objective: 'Keep me', maxGoalRounds: 32, phase: 'active' },
+      resetOverride: 'same-id-false',
+    })
+    expect(await e1.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'session-reset', reason: 'session-reset-unverified' },
+    })
+    expect(e1.goalCreateSpy).not.toHaveBeenCalled()
+
+    // E9: mismatched returned sessionId must degrade at session-reset and never recreate goal.
+    const e9 = makeHarness({
+      initialGoal: { objective: 'Keep me', maxGoalRounds: 32, phase: 'active' },
+      resetOverride: 'wrong-session-id',
+    })
+    expect(await e9.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'session-reset', reason: 'session-reset-unverified' },
+    })
+    expect(e9.goalCreateSpy).not.toHaveBeenCalled()
+
+    // E4: recoveryStatus missing `operations` or `issues` must fail closed (never call sessionResetExecute).
+    const e4MissingOps = makeHarness({ recoveryOverride: 'missing-operations' })
+    expect(await e4MissingOps.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'preflight', reason: 'pending-recovery' },
+    })
+    expect(e4MissingOps.sessionResetExecute).not.toHaveBeenCalled()
+
+    const e4MissingIssues = makeHarness({ recoveryOverride: 'missing-issues' })
+    expect(await e4MissingIssues.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'preflight', reason: 'pending-recovery' },
+    })
+    expect(e4MissingIssues.sessionResetExecute).not.toHaveBeenCalled()
+
+    // E10: active goal with blank objective or invalid maxGoalRounds must fail closed before sessionResetExecute.
+    const e10BlankObj = makeHarness({
+      initialGoal: { objective: '   ', maxGoalRounds: 32, phase: 'active' },
+    })
+    expect(await e10BlankObj.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'goal-snapshot', reason: 'goal-snapshot-invalid' },
+    })
+    expect(e10BlankObj.sessionResetExecute).not.toHaveBeenCalled()
+
+    const e10BadRounds = makeHarness({
+      initialGoal: { objective: 'Valid text', maxGoalRounds: 0, phase: 'active' },
+    })
+    expect(await e10BadRounds.runner.runOnce()).toMatchObject({
+      ran: true,
+      outcome: 'degraded',
+      record: { stage: 'goal-snapshot', reason: 'goal-snapshot-invalid' },
+    })
+    expect(e10BadRounds.sessionResetExecute).not.toHaveBeenCalled()
+
+    // E11: createCachedMemberSessionResetReader invalidates immediately when version() advances within TTL.
+    let cacheNow = NOW
+    let cacheVer = 0
+    let reads = 0
+    const cached = createCachedMemberSessionResetReader(
+      () => {
+        reads += 1
+        return evaluateMemberSessionResetCandidates({
+          enabled: true,
+          logMiB: 20,
+          maxAgeHours: 24,
+          capability: { available: true, service: 'sessionReset', version: '0.13.8', minVersion: '0.13.8' },
+          nowMs: cacheNow,
+          members: [],
+        })
+      },
+      { ttlMs: 30_000, nowMs: () => cacheNow, version: () => cacheVer },
+    )
+    cached()
+    cacheNow += 5_000
+    cached()
+    expect(reads).toBe(1)
+    cacheVer += 1
+    cached()
+    expect(reads).toBe(2)
+
+    // E3: direct call to exported executeMemberSessionReset rejects paused / blocked goal before reset.
+    for (const phase of ['paused', 'blocked'] as const) {
+      const execSpy = vi.fn()
+      const res = await executeMemberSessionReset(SESSION_ID, {
+        service: {
+          version: '0.13.8',
+          sessionResetRecoveryStatus: async () => ({ operations: [], issues: [] }),
+          sessionResetDryRun: async () => ({ ok: true, canReset: true }),
+          sessionResetExecute: execSpy,
+        },
+        packageVersionPaths: [],
+        sessionOf: () => makeAgent(1, 'idle'),
+        goalsService: { get: () => ({ id: 'g-1', objective: 'Paused goal', maxGoalRounds: 16, phase }) },
+      })
+      expect(res, phase).toMatchObject({ status: 'degraded', stage: 'goal-snapshot', reason: 'goal-phase-ineligible' })
+      expect(execSpy).not.toHaveBeenCalled()
+    }
+
+    // E7: degradedSessions excludes the session both in candidate evaluation and when runner resumes with degraded=false.
+    const evalDegraded = evaluateMemberSessionResetCandidates({
+      enabled: true,
+      logMiB: 20,
+      maxAgeHours: 24,
+      capability: { available: true, service: 'sessionReset', version: '0.13.8', minVersion: '0.13.8' },
+      nowMs: NOW,
+      members: [{
+        ...makeWorkload(),
+        loaded: true,
+        archived: false,
+        sizeBytes: 30 * MIB,
+        createdAtMs: NOW - 48 * HOUR_MS,
+        busy: false,
+        shellJobsQuiet: true,
+        queues: { queued: 0, steered: 0 },
+        castQueued: 0,
+        materializing: false,
+        goalPhase: 'none',
+        degraded: true,
+      }],
+    })
+    expect(evalDegraded.candidates[0]).toMatchObject({ eligible: false })
+    expect(evalDegraded.candidates[0]?.blockedReasons).toContain('degraded')
+
+    const partialStatePath = join(makeTempDir(), 'session-excluded.json')
+    writeFileSync(partialStatePath, JSON.stringify({
+      version: 1,
+      degraded: false,
+      degradedStage: null,
+      degradedReason: null,
+      attemptsTotal: 1,
+      succeededTotal: 0,
+      failedTotal: 1,
+      lastAttempt: null,
+      degradedSessions: [SESSION_ID],
+      lastResetAtBySession: {},
+    }), 'utf8')
+    const excludedRunner = makeHarness({ statePath: partialStatePath })
+    expect(await excludedRunner.runner.runOnce()).toEqual({ ran: false, outcome: 'idle', reason: 'no-eligible-candidates' })
+    expect(excludedRunner.sessionResetExecute).not.toHaveBeenCalled()
+  })
+
+  it('re-checks busy and queue state synchronously right before sessionResetExecute and skips cleanly without degrading', async () => {
+    const becameBusy = makeHarness({
+      initialGoal: { objective: 'Keep working', maxGoalRounds: 32, phase: 'active' },
+      dryRunOverride: 'turn-busy',
+    })
+    expect(await becameBusy.runner.runOnce()).toEqual({ ran: false, outcome: 'skipped', reason: 'session-became-busy' })
+    expect(becameBusy.sessionResetExecute).not.toHaveBeenCalled()
+    expect(becameBusy.runner.status().degraded).toBe(false)
+    expect(becameBusy.runner.status().attemptsTotal).toBe(0)
+
+    const queueFilled = makeHarness({
+      initialGoal: { objective: 'Keep working', maxGoalRounds: 32, phase: 'active' },
+      dryRunOverride: 'enqueue-message',
+    })
+    expect(await queueFilled.runner.runOnce()).toEqual({ ran: false, outcome: 'skipped', reason: 'queue-became-non-empty' })
+    expect(queueFilled.sessionResetExecute).not.toHaveBeenCalled()
+    expect(queueFilled.runner.status().degraded).toBe(false)
   })
 })

@@ -8,7 +8,8 @@
  * lacks `@local/dsh-session-inplace-reset >= 0.13.8` or any required idle/queue/goal probe is unreadable.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/member-session-reset
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 export const MIN_INPLACE_RESET_VERSION = '0.13.8'
 export const INPLACE_RESET_SERVICE = 'sessionReset'
@@ -17,6 +18,8 @@ export const INPLACE_RESET_PACKAGE = '@local/dsh-session-inplace-reset'
 export const MEMBER_SESSION_RESET_CACHE_TTL_MS = 30_000
 /** Default periodic sweep cadence (5 min) when execution is explicitly opted in (#990 Slice 2). */
 export const MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS = 5 * 60_000
+/** Minimum per-session cooldown after a successful reset when `maxAgeHours` is 0 (log-size-only mode). */
+export const MEMBER_SESSION_RESET_MIN_COOLDOWN_MS = 3_600_000
 
 const STRICT_SEMVER = /^(\d+)\.(\d+)\.(\d+)$/
 const MIB = 1024 * 1024
@@ -68,6 +71,10 @@ export interface MemberSessionResetProbe extends MemberSessionResetWorkload {
   readonly castQueued: number | undefined
   readonly materializing: boolean
   readonly goalPhase: MemberGoalPhase
+  /** Epoch ms of the most recent successful in-place reset for this session (persisted across restarts). */
+  readonly lastResetAtMs?: number | null
+  /** True when this session has been latched degraded after a failed reset attempt. */
+  readonly degraded?: boolean
 }
 
 export interface MemberSessionResetCandidate {
@@ -105,14 +112,17 @@ export interface MemberGoalSnapshot {
 
 export interface MemberSessionResetRecord {
   readonly sessionId: string | null
-  readonly status: 'succeeded' | 'degraded'
+  readonly status: 'succeeded' | 'degraded' | 'skipped'
   readonly stage: ResetExecutionStage
   readonly reason: string | null
   readonly operationId: string | null
   readonly forkId: string | null
-  readonly goalPreserved: boolean
+  /** True when an active goal snapshot was captured in memory before reset (NOT persisted to disk; on post-reset restore failure, recover manually from `forkId`). */
+  readonly goalSnapshotTaken: boolean
   readonly goalRecreated: boolean
   readonly goalId: string | null
+  /** Present when post-reset goal restoration fails after an in-memory snapshot was taken, pointing operators to the backup `forkId`. */
+  readonly recoveryHint: string | null
   readonly at: string
 }
 
@@ -126,6 +136,7 @@ export interface MemberSessionResetExecutionStatus {
   readonly failedTotal: number
   readonly lastAttempt: MemberSessionResetRecord | null
   readonly degradedSessions: readonly string[]
+  readonly lastResetAtBySession: Readonly<Record<string, string>>
 }
 
 export interface MemberSessionResetReading {
@@ -248,13 +259,23 @@ export function evaluateMemberSessionResetCandidates(input: MemberSessionResetEv
   const thresholdsConfigured = logMiB > 0 || maxAgeHours > 0
   const logThresholdBytes = logMiB * MIB
   const maxAgeMs = maxAgeHours * HOUR_MS
+  const cooldownMs = maxAgeHours > 0 ? maxAgeMs : MEMBER_SESSION_RESET_MIN_COOLDOWN_MS
 
   const candidates: MemberSessionResetCandidate[] = input.members.map(member => {
     const sizeBytes = typeof member.sizeBytes === 'number' && Number.isFinite(member.sizeBytes) && member.sizeBytes >= 0
       ? Math.trunc(member.sizeBytes)
       : null
-    const ageMs = typeof member.createdAtMs === 'number' && Number.isFinite(member.createdAtMs) && member.createdAtMs <= input.nowMs
-      ? input.nowMs - member.createdAtMs
+    const createdAtMs = typeof member.createdAtMs === 'number' && Number.isFinite(member.createdAtMs)
+      ? member.createdAtMs
+      : null
+    const lastResetAtMs = typeof member.lastResetAtMs === 'number' && Number.isFinite(member.lastResetAtMs) && member.lastResetAtMs >= 0
+      ? member.lastResetAtMs
+      : null
+    const ageOriginMs = lastResetAtMs !== null
+      ? (createdAtMs !== null ? Math.max(createdAtMs, lastResetAtMs) : lastResetAtMs)
+      : createdAtMs
+    const ageMs = ageOriginMs !== null && ageOriginMs <= input.nowMs
+      ? input.nowMs - ageOriginMs
       : null
     const ageHours = ageMs === null ? null : roundHours(ageMs)
 
@@ -268,6 +289,10 @@ export function evaluateMemberSessionResetCandidates(input: MemberSessionResetEv
     if (!input.capability.available) blocked.push(`capability-unavailable:${input.capability.reason}`)
     if (!member.loaded) blocked.push('not-loaded')
     if (member.archived) blocked.push('archived')
+    if (member.degraded === true) blocked.push('degraded')
+    if (lastResetAtMs !== null && (input.nowMs < lastResetAtMs || input.nowMs - lastResetAtMs < cooldownMs)) {
+      blocked.push('cooldown')
+    }
     if (thresholdsConfigured && exceededThresholds.length === 0) blocked.push('below-threshold')
 
     // Idle gates (fail-closed on unknown busy or unreadable jobs)
@@ -368,6 +393,10 @@ export interface CollectMemberSessionResetDeps {
   readonly jobsService: unknown
   readonly castQueueService: unknown
   readonly goalsService: unknown
+  /** Optional persisted last-reset epoch ms lookup per session (for cooldown & effective age). */
+  readonly lastResetAt?: (sessionId: string) => number | undefined
+  /** Optional persisted degraded-session lookup (excludes failed sessions from eligibility). */
+  readonly degradedSession?: (sessionId: string) => boolean
 }
 
 function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
@@ -488,6 +517,8 @@ export function collectMemberSessionResetReading(deps: CollectMemberSessionReset
         castQueued: readCastQueued(deps.castQueueService, row.sessionId),
         materializing: deps.materializing(row.sessionId),
         goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
+        ...(deps.lastResetAt !== undefined ? { lastResetAtMs: deps.lastResetAt(row.sessionId) ?? null } : {}),
+        ...(deps.degradedSession !== undefined ? { degraded: deps.degradedSession(row.sessionId) === true } : {}),
       }
     })
     return evaluateMemberSessionResetCandidates({
@@ -606,6 +637,11 @@ export interface ExecuteMemberSessionResetDeps {
   readonly service: unknown
   readonly packageVersionPaths: readonly string[]
   readonly sessionOf: (sessionId: string) => unknown
+  readonly archived?: (sessionId: string) => boolean
+  readonly materializing?: (sessionId: string) => boolean
+  readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
+  readonly jobsService?: unknown
+  readonly castQueueService?: unknown
   readonly resolveAgent?: (sessionId: string) => Promise<{ readonly agent?: unknown; readonly error?: { readonly message?: string } }>
   readonly goalsService: unknown
   /** Optional explicit `goals/create` invoker; defaults to `goalsService.remoteExportCreate` then `goalsService.create`. */
@@ -620,11 +656,18 @@ function makeRecord(input: Omit<MemberSessionResetRecord, 'at'> & { readonly now
     reason: input.reason,
     operationId: input.operationId,
     forkId: input.forkId,
-    goalPreserved: input.goalPreserved,
+    goalSnapshotTaken: input.goalSnapshotTaken,
     goalRecreated: input.goalRecreated,
     goalId: input.goalId,
+    recoveryHint: input.recoveryHint,
     at: new Date(input.nowMs).toISOString(),
   }
+}
+
+function goalRecoveryHint(forkId: string | null): string {
+  return forkId !== null
+    ? `in-memory goal snapshot was not restored; recover manually from backup fork ${forkId}`
+    : 'in-memory goal snapshot was not restored; inspect session backup manually'
 }
 
 function extractCreatedGoalId(created: unknown): string | undefined {
@@ -668,10 +711,13 @@ function readGoalViewStrict(goalsService: unknown, agent: unknown): { readonly o
  * Strict fail-stop contract (ZERO retries):
  * 1. Probe `@local/dsh-session-inplace-reset >= 0.13.8` (`sessionReset` service + version gate).
  * 2. Preflight `sessionResetRecoveryStatus` + `sessionResetDryRun`.
- * 3. Snapshot current active goal before reset (and verify `resolveAgent` + `goals/create` exist before resetting).
- * 4. Call `sessionResetExecute({ sessionId, confirmShortId })` and require `{ ok: true, phase: 'DONE', verified: true, sameId: true }`.
- * 5. If an active goal was snapshotted: cold-rematerialize the session (`resolveAgent`), recreate via `goals/create`,
+ * 3. Snapshot current active goal in memory before reset (and verify `resolveAgent` + `goals/create` + `goals.get` exist).
+ * 4. Re-check live session idle/queue state synchronously immediately before calling `sessionResetExecute`
+ *    (aborting cleanly as `skipped` without degrading if the session became busy during async preflight).
+ * 5. Call `sessionResetExecute({ sessionId, confirmShortId })` and require `{ ok: true, phase: 'DONE', verified: true, sameId: true, sessionId }`.
+ * 6. If an active goal was snapshotted: cold-rematerialize the session (`resolveAgent`), recreate via `goals/create`,
  *    and read back via `goals.get` to confirm `phase === 'active'`, `objective`, `maxGoalRounds`, and `id`.
+ *    Note: the goal snapshot lives only in memory; if any post-reset step fails, `recoveryHint` points operators to `forkId`.
  * Any failure at any step stops in place and returns `status: 'degraded'` (never throws, never retries).
  */
 export async function executeMemberSessionReset(
@@ -684,7 +730,14 @@ export async function executeMemberSessionReset(
   const degraded = (
     stage: ResetExecutionStage,
     reason: string,
-    extra: { readonly operationId?: string | null; readonly forkId?: string | null; readonly goalPreserved?: boolean; readonly goalRecreated?: boolean; readonly goalId?: string | null } = {},
+    extra: {
+      readonly operationId?: string | null
+      readonly forkId?: string | null
+      readonly goalSnapshotTaken?: boolean
+      readonly goalRecreated?: boolean
+      readonly goalId?: string | null
+      readonly recoveryHint?: string | null
+    } = {},
   ): MemberSessionResetRecord => makeRecord({
     sessionId,
     status: 'degraded',
@@ -692,9 +745,23 @@ export async function executeMemberSessionReset(
     reason,
     operationId: extra.operationId ?? null,
     forkId: extra.forkId ?? null,
-    goalPreserved: extra.goalPreserved ?? false,
+    goalSnapshotTaken: extra.goalSnapshotTaken ?? false,
     goalRecreated: extra.goalRecreated ?? false,
     goalId: extra.goalId ?? null,
+    recoveryHint: extra.recoveryHint ?? null,
+    nowMs: now(),
+  })
+  const skipped = (reason: string, goalSnapshotTaken = false): MemberSessionResetRecord => makeRecord({
+    sessionId,
+    status: 'skipped',
+    stage: 'preflight',
+    reason,
+    operationId: null,
+    forkId: null,
+    goalSnapshotTaken,
+    goalRecreated: false,
+    goalId: null,
+    recoveryHint: null,
     nowMs: now(),
   })
 
@@ -766,14 +833,43 @@ export async function executeMemberSessionReset(
 
   const createGoal = savedGoal !== null ? resolveGoalCreator(deps) : undefined
   if (savedGoal !== null) {
-    if (createGoal === undefined) return degraded('goal-snapshot', 'goals-create-unavailable', { goalPreserved: true })
-    if (typeof deps.resolveAgent !== 'function') return degraded('goal-snapshot', 'session-resolve-unavailable', { goalPreserved: true })
+    if (createGoal === undefined) return degraded('goal-snapshot', 'goals-create-unavailable', { goalSnapshotTaken: true })
+    if (typeof deps.resolveAgent !== 'function') return degraded('goal-snapshot', 'session-resolve-unavailable', { goalSnapshotTaken: true })
     if (typeof (deps.goalsService as GoalsServiceLike | undefined)?.get !== 'function') {
-      return degraded('goal-snapshot', 'goals-readback-unavailable', { goalPreserved: true })
+      return degraded('goal-snapshot', 'goals-readback-unavailable', { goalSnapshotTaken: true })
     }
   }
 
-  // 4. Execute in-place reset via `@local/dsh-session-inplace-reset`.
+  // 4. Synchronous pre-execute idle & queue re-check (closes TOCTOU gap after async recovery/dry-run awaits).
+  const liveAgent = (() => {
+    try { return deps.sessionOf(sessionId) } catch { return undefined }
+  })()
+  if (liveAgent === undefined) return skipped('session-not-loaded', savedGoal !== null)
+  if (readAgentBusy(liveAgent) !== false) return skipped('session-became-busy', savedGoal !== null)
+  if (deps.archived !== undefined) {
+    try { if (deps.archived(sessionId) === true) return skipped('session-archived', savedGoal !== null) } catch { return skipped('session-archived', savedGoal !== null) }
+  }
+  if (deps.materializing !== undefined) {
+    try { if (deps.materializing(sessionId) === true) return skipped('session-materializing', savedGoal !== null) } catch { return skipped('session-materializing', savedGoal !== null) }
+  }
+  if (deps.seatQueues !== undefined) {
+    let queues: { readonly queued: number; readonly steered: number } | undefined
+    try { queues = deps.seatQueues(sessionId) } catch { queues = undefined }
+    if (queues === undefined || queues.queued > 0 || queues.steered > 0) {
+      return skipped('queue-became-non-empty', savedGoal !== null)
+    }
+  }
+  if (deps.jobsService !== undefined && readShellJobsQuiet(deps.jobsService, sessionId) !== true) {
+    return skipped('active-shell-jobs', savedGoal !== null)
+  }
+  if (deps.castQueueService !== undefined) {
+    const castQueued = readCastQueued(deps.castQueueService, sessionId)
+    if (castQueued === undefined || castQueued > 0) {
+      return skipped('cast-queue-non-empty', savedGoal !== null)
+    }
+  }
+
+  // 5. Execute in-place reset via `@local/dsh-session-inplace-reset`.
   let operationId: string | null = null
   let forkId: string | null = null
   try {
@@ -781,16 +877,16 @@ export async function executeMemberSessionReset(
     operationId = typeof res?.operationId === 'string' && res.operationId !== '' ? res.operationId : null
     forkId = typeof res?.forkId === 'string' && res.forkId !== '' ? res.forkId : null
     if (res?.ok !== true || res?.phase !== 'DONE' || res?.verified !== true || res?.sameId !== true || res?.sessionId !== sessionId) {
-      return degraded('session-reset', 'session-reset-unverified', { operationId, forkId, goalPreserved: savedGoal !== null })
+      return degraded('session-reset', 'session-reset-unverified', { operationId, forkId, goalSnapshotTaken: savedGoal !== null })
     }
     if (typeof res.releaseWarning === 'string' && res.releaseWarning !== '') {
-      return degraded('session-reset', 'runtime-not-released', { operationId, forkId, goalPreserved: savedGoal !== null })
+      return degraded('session-reset', 'runtime-not-released', { operationId, forkId, goalSnapshotTaken: savedGoal !== null })
     }
   } catch {
-    return degraded('session-reset', 'session-reset-failed', { operationId, forkId, goalPreserved: savedGoal !== null })
+    return degraded('session-reset', 'session-reset-failed', { operationId, forkId, goalSnapshotTaken: savedGoal !== null })
   }
 
-  // 5. No active goal to restore -> done.
+  // 6. No active goal to restore -> done.
   if (savedGoal === null) {
     return makeRecord({
       sessionId,
@@ -799,44 +895,46 @@ export async function executeMemberSessionReset(
       reason: null,
       operationId,
       forkId,
-      goalPreserved: false,
+      goalSnapshotTaken: false,
       goalRecreated: false,
       goalId: null,
+      recoveryHint: null,
       nowMs: now(),
     })
   }
 
-  // 6. Cold-rematerialize the reset session (dsh-session-inplace-reset >= 0.13.8 releases live runtime on commit).
+  // 7. Cold-rematerialize the reset session (dsh-session-inplace-reset >= 0.13.8 releases live runtime on commit).
+  const hint = goalRecoveryHint(forkId)
   let postAgent: unknown
   try {
     const resolved = await deps.resolveAgent!(sessionId)
     if (resolved?.error !== undefined) {
-      return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalPreserved: true })
+      return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalSnapshotTaken: true, recoveryHint: hint })
     }
     postAgent = resolved?.agent ?? deps.sessionOf(sessionId)
   } catch {
-    return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalPreserved: true })
+    return degraded('session-rematerialize', 'session-rematerialize-failed', { operationId, forkId, goalSnapshotTaken: true, recoveryHint: hint })
   }
   if (postAgent === undefined || postAgent === null) {
-    return degraded('session-rematerialize', 'session-rematerialize-empty', { operationId, forkId, goalPreserved: true })
+    return degraded('session-rematerialize', 'session-rematerialize-empty', { operationId, forkId, goalSnapshotTaken: true, recoveryHint: hint })
   }
 
-  // 7. Recreate goal via `goals/create`.
+  // 8. Recreate goal via `goals/create`.
   let createdId: string | undefined
   try {
     const created = await createGoal!(postAgent, { objective: savedGoal.objective, maxGoalRounds: savedGoal.maxGoalRounds })
     if (created === null || created === undefined || typeof created !== 'object') {
-      return degraded('goal-recreate', 'goal-recreate-empty', { operationId, forkId, goalPreserved: true })
+      return degraded('goal-recreate', 'goal-recreate-empty', { operationId, forkId, goalSnapshotTaken: true, recoveryHint: hint })
     }
     createdId = extractCreatedGoalId(created)
   } catch {
-    return degraded('goal-recreate', 'goal-recreate-failed', { operationId, forkId, goalPreserved: true })
+    return degraded('goal-recreate', 'goal-recreate-failed', { operationId, forkId, goalSnapshotTaken: true, recoveryHint: hint })
   }
 
-  // 8. Read back goal and verify objective, maxGoalRounds, active phase, and id.
+  // 9. Read back goal and verify objective, maxGoalRounds, active phase, and id.
   const postGoalRead = readGoalViewStrict(deps.goalsService, postAgent)
   if (!postGoalRead.ok) {
-    return degraded('goal-verify', 'goal-readback-failed', { operationId, forkId, goalPreserved: true, goalId: createdId ?? null })
+    return degraded('goal-verify', 'goal-readback-failed', { operationId, forkId, goalSnapshotTaken: true, goalId: createdId ?? null, recoveryHint: hint })
   }
   const verifiedGoal = postGoalRead.view
   if (
@@ -847,7 +945,7 @@ export async function executeMemberSessionReset(
     || verifiedGoal.maxGoalRounds !== savedGoal.maxGoalRounds
     || (createdId !== undefined && verifiedGoal.id !== createdId)
   ) {
-    return degraded('goal-verify', 'goal-verify-mismatch', { operationId, forkId, goalPreserved: true, goalId: createdId ?? null })
+    return degraded('goal-verify', 'goal-verify-mismatch', { operationId, forkId, goalSnapshotTaken: true, goalId: createdId ?? null, recoveryHint: hint })
   }
 
   const finalGoalId = typeof verifiedGoal.id === 'string' && verifiedGoal.id !== '' ? verifiedGoal.id : (createdId ?? null)
@@ -858,11 +956,84 @@ export async function executeMemberSessionReset(
     reason: null,
     operationId,
     forkId,
-    goalPreserved: true,
+    goalSnapshotTaken: true,
     goalRecreated: true,
     goalId: finalGoalId,
+    recoveryHint: null,
     nowMs: now(),
   })
+}
+
+export interface MemberSessionResetPersistedState {
+  readonly version: 1
+  readonly degraded: boolean
+  readonly degradedStage: ResetExecutionStage | null
+  readonly degradedReason: string | null
+  readonly attemptsTotal: number
+  readonly succeededTotal: number
+  readonly failedTotal: number
+  readonly lastAttempt: MemberSessionResetRecord | null
+  readonly degradedSessions: readonly string[]
+  readonly lastResetAtBySession: Readonly<Record<string, number>>
+}
+
+const VALID_RESET_STAGES: ReadonlySet<string> = new Set<ResetExecutionStage>([
+  'capability',
+  'preflight',
+  'goal-snapshot',
+  'session-reset',
+  'session-rematerialize',
+  'goal-recreate',
+  'goal-verify',
+  'done',
+])
+
+function isValidPersistedRecord(raw: unknown): raw is MemberSessionResetRecord {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const r = raw as Record<string, unknown>
+  return (r.sessionId === null || typeof r.sessionId === 'string')
+    && (r.status === 'succeeded' || r.status === 'degraded' || r.status === 'skipped')
+    && typeof r.stage === 'string' && VALID_RESET_STAGES.has(r.stage)
+    && (r.reason === null || typeof r.reason === 'string')
+    && (r.operationId === null || typeof r.operationId === 'string')
+    && (r.forkId === null || typeof r.forkId === 'string')
+    && typeof r.goalSnapshotTaken === 'boolean'
+    && typeof r.goalRecreated === 'boolean'
+    && (r.goalId === null || typeof r.goalId === 'string')
+    && (r.recoveryHint === null || typeof r.recoveryHint === 'string')
+    && typeof r.at === 'string'
+}
+
+function parsePersistedState(raw: unknown): MemberSessionResetPersistedState | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const s = raw as Record<string, unknown>
+  if (s.version !== 1) return undefined
+  if (typeof s.degraded !== 'boolean') return undefined
+  if (s.degradedStage !== null && (typeof s.degradedStage !== 'string' || !VALID_RESET_STAGES.has(s.degradedStage))) return undefined
+  if (s.degradedReason !== null && typeof s.degradedReason !== 'string') return undefined
+  if (typeof s.attemptsTotal !== 'number' || !Number.isSafeInteger(s.attemptsTotal) || s.attemptsTotal < 0) return undefined
+  if (typeof s.succeededTotal !== 'number' || !Number.isSafeInteger(s.succeededTotal) || s.succeededTotal < 0) return undefined
+  if (typeof s.failedTotal !== 'number' || !Number.isSafeInteger(s.failedTotal) || s.failedTotal < 0) return undefined
+  if (s.lastAttempt !== null && !isValidPersistedRecord(s.lastAttempt)) return undefined
+  if (!Array.isArray(s.degradedSessions) || !s.degradedSessions.every(x => typeof x === 'string' && x !== '')) return undefined
+  if (s.lastResetAtBySession === null || typeof s.lastResetAtBySession !== 'object' || Array.isArray(s.lastResetAtBySession)) return undefined
+  const lastResetAtBySession: Record<string, number> = {}
+  for (const [k, v] of Object.entries(s.lastResetAtBySession as Record<string, unknown>)) {
+    if (k === '' || typeof v !== 'number' || !Number.isFinite(v) || v < 0) return undefined
+    lastResetAtBySession[k] = v
+  }
+  return {
+    version: 1,
+    degraded: s.degraded,
+    degradedStage: s.degradedStage as ResetExecutionStage | null,
+    degradedReason: s.degradedReason,
+    attemptsTotal: s.attemptsTotal,
+    succeededTotal: s.succeededTotal,
+    failedTotal: s.failedTotal,
+    lastAttempt: s.lastAttempt === null ? null : { ...s.lastAttempt },
+    degradedSessions: [...s.degradedSessions],
+    lastResetAtBySession,
+  }
 }
 
 export interface MemberSessionResetRunnerDeps {
@@ -871,6 +1042,8 @@ export interface MemberSessionResetRunnerDeps {
   readonly logMiB: () => number
   readonly maxAgeHours: () => number
   readonly nowMs?: () => number
+  /** Optional JSON file path to persist per-session cooldown timestamps and degraded latch across restarts. */
+  readonly statePath?: string
   readonly service: () => unknown
   readonly packageVersionPaths: () => readonly string[]
   readonly workloads: () => readonly MemberSessionResetWorkload[]
@@ -893,9 +1066,10 @@ export type MemberSessionResetSweepResult =
   | { readonly ran: true; readonly outcome: 'succeeded' | 'degraded'; readonly record: MemberSessionResetRecord }
 
 /**
- * #990 Slice 2 runner: executes at most one eligible member-session reset per sweep with single-flight locking.
- * On ANY failure (missing/old plugin, preflight, goal snapshot, reset, rematerialize, goal recreate, or readback),
- * latches degraded state immediately and NEVER retries automatically.
+ * #990 Slice 2 runner: executes at most one eligible member-session reset per sweep with single-flight locking,
+ * per-session cooldown tracking, and persistent state across process restarts.
+ * On ANY failure (missing/old plugin, preflight, goal snapshot, reset, rematerialize, goal recreate, readback,
+ * or corrupt/unwritable state file), latches degraded state immediately and NEVER retries automatically.
  */
 export class MemberSessionResetRunner {
   private inFlightSessionId: string | null = null
@@ -907,10 +1081,87 @@ export class MemberSessionResetRunner {
   private failedTotal = 0
   private lastAttempt: MemberSessionResetRecord | null = null
   private readonly degradedSessions = new Set<string>()
+  private readonly lastResetAtBySession = new Map<string, number>()
 
-  constructor(private readonly deps: MemberSessionResetRunnerDeps) {}
+  constructor(private readonly deps: MemberSessionResetRunnerDeps) {
+    this.loadPersistedState()
+  }
+
+  lastResetAtOf(sessionId: string): number | undefined {
+    return this.lastResetAtBySession.get(sessionId)
+  }
+
+  isSessionDegraded(sessionId: string): boolean {
+    return this.degradedSessions.has(sessionId)
+  }
+
+  private loadPersistedState(): void {
+    const path = this.deps.statePath
+    if (path === undefined || path === '') return
+    try {
+      if (!existsSync(path)) return
+      const parsed = parsePersistedState(JSON.parse(readFileSync(path, 'utf8')))
+      if (parsed === undefined) {
+        this.degraded = true
+        this.degradedStage = 'preflight'
+        this.degradedReason = 'state-file-corrupt'
+        try { this.deps.logger?.warn?.('a2a: member session reset state file %s is corrupt; latching degraded (fail-closed)', path) } catch { /* ignore */ }
+        return
+      }
+      this.degraded = parsed.degraded
+      this.degradedStage = parsed.degradedStage
+      this.degradedReason = parsed.degradedReason
+      this.attemptsTotal = parsed.attemptsTotal
+      this.succeededTotal = parsed.succeededTotal
+      this.failedTotal = parsed.failedTotal
+      this.lastAttempt = parsed.lastAttempt === null ? null : { ...parsed.lastAttempt }
+      for (const id of parsed.degradedSessions) this.degradedSessions.add(id)
+      for (const [id, ts] of Object.entries(parsed.lastResetAtBySession)) this.lastResetAtBySession.set(id, ts)
+    } catch {
+      this.degraded = true
+      this.degradedStage = 'preflight'
+      this.degradedReason = 'state-file-corrupt'
+      try { this.deps.logger?.warn?.('a2a: failed to read member session reset state file %s; latching degraded (fail-closed)', path) } catch { /* ignore */ }
+    }
+  }
+
+  private persistState(): boolean {
+    const path = this.deps.statePath
+    if (path === undefined || path === '') return true
+    const lastResetObj: Record<string, number> = {}
+    for (const [id, ts] of [...this.lastResetAtBySession.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      lastResetObj[id] = ts
+    }
+    const payload: MemberSessionResetPersistedState = {
+      version: 1,
+      degraded: this.degraded,
+      degradedStage: this.degradedStage,
+      degradedReason: this.degradedReason,
+      attemptsTotal: this.attemptsTotal,
+      succeededTotal: this.succeededTotal,
+      failedTotal: this.failedTotal,
+      lastAttempt: this.lastAttempt === null ? null : { ...this.lastAttempt },
+      degradedSessions: [...this.degradedSessions].sort(),
+      lastResetAtBySession: lastResetObj,
+    }
+    const tmp = `${path}.tmp.${String(process.pid)}.${String(Date.now())}`
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+      renameSync(tmp, path)
+      return true
+    } catch {
+      try { rmSync(tmp, { force: true }) } catch { /* ignore cleanup failure */ }
+      try { this.deps.logger?.warn?.('a2a: failed to persist member session reset state to %s', path) } catch { /* ignore */ }
+      return false
+    }
+  }
 
   status(): MemberSessionResetExecutionStatus {
+    const lastResetIso: Record<string, string> = {}
+    for (const [id, ts] of [...this.lastResetAtBySession.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      lastResetIso[id] = new Date(ts).toISOString()
+    }
     return {
       degraded: this.degraded,
       degradedStage: this.degradedStage,
@@ -921,6 +1172,7 @@ export class MemberSessionResetRunner {
       failedTotal: this.failedTotal,
       lastAttempt: this.lastAttempt === null ? null : { ...this.lastAttempt },
       degradedSessions: [...this.degradedSessions].sort(),
+      lastResetAtBySession: lastResetIso,
     }
   }
 
@@ -932,7 +1184,17 @@ export class MemberSessionResetRunner {
     this.failedTotal += 1
     this.lastAttempt = record
     if (record.sessionId !== null) this.degradedSessions.add(record.sessionId)
-    try { this.deps.logger?.warn?.('a2a: member session reset degraded at %s (%s) for %s; automatic execution paused (no retry)', record.stage, record.reason ?? 'unknown', record.sessionId ?? 'host') } catch { /* logging must not throw */ }
+    this.persistState()
+    try {
+      const hintSuffix = record.recoveryHint !== null ? ` (${record.recoveryHint})` : ''
+      this.deps.logger?.warn?.(
+        'a2a: member session reset degraded at %s (%s) for %s; automatic execution paused (no retry)%s',
+        record.stage,
+        record.reason ?? 'unknown',
+        record.sessionId ?? 'host',
+        hintSuffix,
+      )
+    } catch { /* logging must not throw */ }
     try { this.deps.onAttempt?.(record) } catch { /* callback must not throw */ }
     return { ran: true, outcome: 'degraded', record }
   }
@@ -966,9 +1228,10 @@ export class MemberSessionResetRunner {
           reason: capability.reason,
           operationId: null,
           forkId: null,
-          goalPreserved: false,
+          goalSnapshotTaken: false,
           goalRecreated: false,
           goalId: null,
+          recoveryHint: null,
           nowMs: now(),
         }))
       }
@@ -989,6 +1252,8 @@ export class MemberSessionResetRunner {
         jobsService: this.deps.jobsService(),
         castQueueService: this.deps.castQueueService(),
         goalsService: this.deps.goalsService(),
+        lastResetAt: id => this.lastResetAtBySession.get(id),
+        degradedSession: id => this.degradedSessions.has(id),
       })
       if (reading.error !== undefined) {
         return this.latchDegraded(makeRecord({
@@ -998,9 +1263,10 @@ export class MemberSessionResetRunner {
           reason: 'candidate-scan-unreadable',
           operationId: null,
           forkId: null,
-          goalPreserved: false,
+          goalSnapshotTaken: false,
           goalRecreated: false,
           goalId: null,
+          recoveryHint: null,
           nowMs: now(),
         }))
       }
@@ -1018,6 +1284,11 @@ export class MemberSessionResetRunner {
           service,
           packageVersionPaths,
           sessionOf: this.deps.sessionOf,
+          archived: this.deps.archived,
+          materializing: this.deps.materializing,
+          seatQueues: this.deps.seatQueues,
+          jobsService: this.deps.jobsService(),
+          castQueueService: this.deps.castQueueService(),
           ...(this.deps.resolveAgent !== undefined ? { resolveAgent: this.deps.resolveAgent } : {}),
           goalsService: this.deps.goalsService(),
           ...(this.deps.createGoal !== undefined ? { createGoal: this.deps.createGoal } : {}),
@@ -1026,13 +1297,34 @@ export class MemberSessionResetRunner {
         this.inFlightSessionId = null
       }
 
+      if (record.status === 'skipped') {
+        return { ran: false, outcome: 'skipped', reason: record.reason ?? 'session-became-busy' }
+      }
       if (record.status === 'degraded') {
         return this.latchDegraded(record)
       }
 
+      const resetAtMs = Date.parse(record.at)
+      this.lastResetAtBySession.set(target.sessionId, Number.isFinite(resetAtMs) ? resetAtMs : now())
       this.attemptsTotal += 1
       this.succeededTotal += 1
       this.lastAttempt = record
+      if (!this.persistState()) {
+        this.degraded = true
+        this.degradedStage = 'done'
+        this.degradedReason = 'state-persist-failed'
+        this.failedTotal += 1
+        this.degradedSessions.add(target.sessionId)
+        const failRecord: MemberSessionResetRecord = {
+          ...record,
+          status: 'degraded',
+          stage: 'done',
+          reason: 'state-persist-failed',
+        }
+        this.lastAttempt = failRecord
+        try { this.deps.onAttempt?.(failRecord) } catch { /* callback must not throw */ }
+        return { ran: true, outcome: 'degraded', record: failRecord }
+      }
       try { this.deps.logger?.info?.('a2a: member session %s reset in place (op=%s, goalRecreated=%s)', target.sessionId, record.operationId ?? '-', String(record.goalRecreated)) } catch { /* logging must not throw */ }
       try { this.deps.onAttempt?.(record) } catch { /* callback must not throw */ }
       return { ran: true, outcome: 'succeeded', record }
@@ -1045,9 +1337,10 @@ export class MemberSessionResetRunner {
         reason: 'unexpected-error',
         operationId: null,
         forkId: null,
-        goalPreserved: false,
+        goalSnapshotTaken: false,
         goalRecreated: false,
         goalId: null,
+        recoveryHint: null,
         nowMs: now(),
       }))
     }

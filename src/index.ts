@@ -2218,6 +2218,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       execute: () => config.superagentMemberSessionResetExecute === true,
       logMiB: () => config.superagentMemberSessionResetLogMiB ?? 0,
       maxAgeHours: () => config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      statePath: join(home, 'a2a', 'member-session-reset.json'),
       service: () => ctx.get(INPLACE_RESET_SERVICE as never),
       packageVersionPaths: memberResetPackagePaths,
       workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
@@ -2251,6 +2252,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
       seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
       jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
+      lastResetAt: id => memberSessionResetRunner.lastResetAtOf(id),
+      degradedSession: id => memberSessionResetRunner.isSessionDegraded(id),
     }), { version: () => memberResetCacheVersion })
     const readMemberSessionReset = () => {
       const base = cachedMemberSessionResetRead()

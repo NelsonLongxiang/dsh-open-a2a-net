@@ -79,6 +79,7 @@ describe('#990 Slice 1: GET /__dsh_a2a/state memberSessionReset read surface', (
           failedTotal: 0,
           lastAttempt: null,
           degradedSessions: [],
+          lastResetAtBySession: {},
         },
       })
     } finally {
