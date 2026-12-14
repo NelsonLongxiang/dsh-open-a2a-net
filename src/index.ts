@@ -2943,7 +2943,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).
       const held = superagentRoleTools.heldBy(exec.agent as unknown as RoleAgent | undefined)
-      if (held !== undefined) { try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) } }
+      if (held !== undefined) {
+        const executorSession = exec.agent !== undefined ? String((exec.agent as { id: unknown }).id) : held.session
+        const rawCallId = (exec as { callId?: unknown }).callId
+        const traceRef = typeof rawCallId === 'string' && rawCallId !== '' ? rawCallId : undefined
+        try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments, { executorSession, ...(traceRef !== undefined ? { traceRef } : {}) }) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) }
+      }
       const refusal = superagentRoleTools.guard(exec.name, exec.agent as unknown as RoleAgent | undefined, exec.arguments)
       if (refusal !== undefined) (exec.agent !== undefined ? superagentTeams!.ofSession(String(exec.agent.id)) ?? superagentHost! : superagentHost!).noteRefusal('superagent-role-tools', { ...(exec.agent !== undefined ? { caller: String(exec.agent.id) } : {}), target: exec.name })
       return refusal

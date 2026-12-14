@@ -15,7 +15,7 @@ import type { SuperagentHost } from './index.ts'
 import { OBSERVER_OPEN_MAX, proposerKind } from './policy.ts'
 import { grantableTool, memberBoundary, roleTools } from './role-tools.ts'
 import { parseDecision } from './decisions.ts'
-import type { DescriptionAlias } from './tool-manifest.ts'
+import { type DescriptionAlias, isRootGrantRefusedName } from './tool-manifest.ts'
 import { COMPLETED_WITHOUT_TICKET } from './receipts.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -726,6 +726,10 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const role = me === undefined ? undefined : h?.toolRoleOf(me)
       if (h === undefined || me === undefined || role === undefined) return { ok: false, code: 'not-team', error: 'a2a_tool_request serves only the sessions of a superagent team on this host' }
       const name = String(args.name ?? '').trim()
+      // #909 §2.3 B2 / B2-4: refuse whole-bundle root/transport names (`a2a`, `run_code`) before any `already-yours` branch.
+      if (isRootGrantRefusedName(name)) {
+        return { ok: false, code: 'not-grantable', error: `${name} is a root/transport bundle and cannot be requested as a whole; ask for a specific grantable tool` }
+      }
       if (h.grantedTools(me).includes(name) || roleTools(role).includes(name)) return { ok: true, granted: true, note: `${name} is already yours to use` }
       // T6: a member or an observer already has every tool but the boundary and what the owner blocked; a grant would never
       // apply to it (its guard reads no grants), so it never raises a card (redundancy review 2026-11-18).

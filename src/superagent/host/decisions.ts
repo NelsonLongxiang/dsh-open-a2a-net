@@ -11,6 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { dirname } from 'node:path'
 import { parseFileRef } from '../../blob-store.ts'
 import { validObserverCardState, type ObserverCardBinding, type ObserverDecision } from './observer-decisions.ts'
+import type { CredentialCardBinding } from './tool-dispatch.ts'
 
 export type DecisionLevel = 'P0' | 'P1' | 'P2' | 'P3'
 const LEVELS: readonly string[] = ['P0', 'P1', 'P2', 'P3']
@@ -110,6 +111,8 @@ export interface StoredCard extends DecisionSpec {
   /** Files the proposer put on the card (C8). */
   readonly files?: readonly DecisionFile[]
   readonly observerBinding?: ObserverCardBinding
+  /** #909 §2.3 B2: immutable host-owned canonical capability/tool binding persisted on credential-audit cards (never inside DecisionSpec). */
+  readonly credentialBinding?: CredentialCardBinding
   /** A credential summary card's record: the newest {@link ACCESSES_KEPT} accesses and how many there were. */
   readonly accesses?: readonly CardAccess[]
   readonly accessCount?: number
@@ -453,7 +456,7 @@ export class DecisionBook {
   orphanStopCards(): StoredCard[] { return this.cards.filter(card => card.source === 'health' && card.orphanStop !== undefined) }
 
   /** A card of the router's or an observer's own. An identical open question returns the existing card. */
-  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; supersedes?: string; relatedTicketId?: string; orphanStop?: StoredCard['orphanStop'] }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
+  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; credentialBinding?: CredentialCardBinding; supersedes?: string; relatedTicketId?: string; orphanStop?: StoredCard['orphanStop'] }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
     const question = input.question.trim()
     if (question === '' || question.length > QUESTION_MAX) return { ok: false, code: 'question', error: `question is required, at most ${String(QUESTION_MAX)} characters` }
     // #888 D2: only the router's and an observer's own cards may ask the owner to fill something in; host-fixed cards never.
@@ -492,6 +495,7 @@ export class DecisionBook {
       ...(input.orphanStop !== undefined ? { orphanStop: input.orphanStop } : {}),
       ...(oldCard !== undefined ? { supersedes: oldCard.id } : {}),
       ...(input.observerTarget === undefined ? {} : { observerBinding: { generation: randomUUID(), createdAt: input.at, proposer: input.by, target: input.observerTarget } }),
+      ...(input.credentialBinding !== undefined ? { credentialBinding: { ...input.credentialBinding } } : {}),
       ...(input.outbound !== undefined ? { outbound: { ...input.outbound } } : {}),
       ...(input.files !== undefined && input.files.length > 0 ? { files: input.files } : {}),
     }
