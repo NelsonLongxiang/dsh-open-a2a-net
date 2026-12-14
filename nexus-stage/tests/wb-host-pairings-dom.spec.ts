@@ -10,6 +10,7 @@ import {
   hostPairStateOf,
   pairedHostOf,
   pendingHostPairOf,
+  safeInviteSummaryOf,
 } from '../src/wb-host-pairings.ts'
 
 const XSS = '<img src=x onerror="window.__pwned=1">'
@@ -88,6 +89,40 @@ describe('#838 S2e host pairings panel', () => {
     const unreadable = hostPairStateOf(snapshot({ paired: { ok: false, code: 'unreadable' } }))
     expect(unreadable?.paired).toEqual({ ok: false, code: 'unreadable' })
     expect(hostPairStateOf({ ok: false })).toBeUndefined()
+
+    const invite = safeInviteSummaryOf({
+      v: 1,
+      code: 'PAIR-CODE-SECRET',
+      apiKey: 'API-KEY-SECRET',
+      secret: 'RAW-SECRET',
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080', 'http://u:p@10.0.0.1:3080', 'javascript:alert(1)'],
+      expires: Date.parse('2026-12-14T12:15:00.000Z'),
+    })
+    expect(invite).toEqual({
+      v: 1,
+      fingerprint: FP64_OWN,
+      addresses: ['http://10.0.0.1:3080'],
+      expiresAt: '2026-12-14T12:15:00.000Z',
+    })
+    expect(safeInviteSummaryOf('bad')).toBeUndefined()
+  })
+
+  it('renders both empty-state messages when pending and paired lists are both empty', async () => {
+    const panel = createHostPairingsPanel({
+      read: async () => ({ status: 200, body: snapshot({ pending: [], paired: { ok: true, peers: [] } }) }),
+      act: async () => ({ status: 200, body: { ok: true } }),
+    })
+    document.body.replaceChildren(panel.root)
+    await panel.refresh(); await flush()
+
+    expect(panel.waiting()).toBe(0)
+    const pendingBox = panel.root.querySelector('.wb-host-pair-pending')
+    const pairedBox = panel.root.querySelector('.wb-host-pair-paired')
+    expect(pendingBox?.textContent).toContain('待确认配对提议（0）')
+    expect(pendingBox?.textContent).toContain('当前无待确认的跨主机配对提议。')
+    expect(pairedBox?.textContent).toContain('已配对主机（0）')
+    expect(pairedBox?.textContent).toContain('尚无已配对主机。')
   })
 
   it('renders host identity, full fingerprints, ops, and paired hosts as safe text (zero HTML injection)', async () => {
@@ -121,7 +156,23 @@ describe('#838 S2e host pairings panel', () => {
     let state = snapshot({ pending: [pendingRow()], paired: { ok: true, peers: [pairedRow()] } })
     const act = vi.fn(async (body: Record<string, unknown>) => {
       if (body.action === 'invite') {
-        return { status: 200, body: { ok: true, invite: { v: 1, code: 'ABCD1234', fingerprint: FP64_OWN, addresses: ['http://10.0.0.1:3080'], expires: Date.parse('2026-12-14T12:15:00.000Z') } } }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            invite: {
+              v: 1,
+              code: 'PAIR-CODE-SECRET-9999',
+              apiKey: 'API-KEY-SECRET-8888',
+              secret: 'RAW-SECRET-7777',
+              privateKey: 'PRIV-KEY-6666',
+              token: 'BEARER-TOKEN-5555',
+              fingerprint: FP64_OWN,
+              addresses: ['http://10.0.0.1:3080', 'http://u:LEAKPASS@10.0.0.1:3080'],
+              expires: Date.parse('2026-12-14T12:15:00.000Z'),
+            },
+          },
+        }
       }
       if (body.action === 'accept') {
         state = snapshot({ pending: [], paired: { ok: true, peers: [pairedRow()] } })
@@ -138,7 +189,13 @@ describe('#838 S2e host pairings panel', () => {
 
     button(panel.root, '生成一次性邀请码').click(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'invite' })
-    expect(panel.root.textContent).toContain('ABCD1234')
+    // Allowlisted metadata renders safely; one-time pairing code, apiKey, and secret fields never enter the DOM.
+    expect(panel.root.textContent).toContain('2026-12-14T12:15:00.000Z')
+    expect(panel.root.textContent).toContain('http://10.0.0.1:3080')
+    for (const secret of ['PAIR-CODE-SECRET-9999', 'API-KEY-SECRET-8888', 'RAW-SECRET-7777', 'PRIV-KEY-6666', 'BEARER-TOKEN-5555', 'LEAKPASS']) {
+      expect(panel.root.textContent, secret).not.toContain(secret)
+      expect(panel.root.innerHTML, secret).not.toContain(secret)
+    }
 
     button(panel.root, '同意配对').click(); await flush(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'accept', pairId: 'pair_0123456789abcdef', verifyLink: true })
@@ -156,6 +213,11 @@ describe('#838 S2e host pairings panel', () => {
 
     button(panel.root, '吊销').click(); await flush(); await flush()
     expect(act).toHaveBeenCalledWith({ action: 'revoke', id: 'pair_fedcba9876543210' })
+
+    const checkboxAfterRefresh = panel.root.querySelector('input[type="checkbox"]') as HTMLInputElement
+    checkboxAfterRefresh.checked = true
+    button(panel.root, '吊销').click(); await flush(); await flush()
+    expect(act).toHaveBeenCalledWith({ action: 'revoke', id: 'pair_fedcba9876543210', rollbackNetwork: true })
 
     // Verify reject path on a fresh pending proposal.
     state = snapshot({ pending: [pendingRow({ pairId: 'pair_1111222233334444' })] })

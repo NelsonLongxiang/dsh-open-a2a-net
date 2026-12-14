@@ -182,6 +182,31 @@ export function hostPairStateOf(raw: unknown): HostPairState | undefined {
   }
 }
 
+export interface SafeInviteSummary {
+  readonly v?: number
+  readonly fingerprint?: string
+  readonly addresses: readonly string[]
+  readonly expiresAt?: string
+}
+
+/**
+ * Strict field allowlist for invite metadata rendered in the DOM: never copies or renders
+ * one-time pairing `code`, `apiKey`, `secret`, `token`, `privateKey`, or arbitrary extra fields.
+ */
+export function safeInviteSummaryOf(raw: unknown): SafeInviteSummary | undefined {
+  if (!isRecord(raw)) return undefined
+  const v = typeof raw.v === 'number' && Number.isInteger(raw.v) && raw.v > 0 ? raw.v : undefined
+  const fingerprint = typeof raw.fingerprint === 'string' && FP64_RE.test(raw.fingerprint) ? raw.fingerprint : undefined
+  const addresses = Array.isArray(raw.addresses) ? raw.addresses.filter(safeHttpUrl) : []
+  const expiresAt = typeof raw.expires === 'number' && Number.isFinite(raw.expires) ? new Date(raw.expires).toISOString() : undefined
+  return {
+    ...(v !== undefined ? { v } : {}),
+    ...(fingerprint !== undefined ? { fingerprint } : {}),
+    addresses,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  }
+}
+
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag)
   if (className !== undefined) node.className = className
@@ -260,13 +285,22 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
 
   inviteBtn.addEventListener('click', () => {
     void runAction({ action: 'invite' }, body => {
-      if (isRecord(body.invite)) {
+      const summary = safeInviteSummaryOf(body.invite)
+      if (summary !== undefined) {
+        const lines: string[] = ['一次性邀请已创建（配对码与凭据不在页面明文渲染）。']
+        if (summary.v !== undefined) lines.push(`版本：v${String(summary.v)}`)
+        if (summary.fingerprint !== undefined) lines.push(`本机指纹：${summary.fingerprint}`)
+        if (summary.addresses.length > 0) lines.push(`可连接地址：${summary.addresses.join(', ')}`)
+        if (summary.expiresAt !== undefined) lines.push(`有效期至：${summary.expiresAt}`)
         inviteOut.hidden = false
-        inviteOut.textContent = JSON.stringify(body.invite, null, 2)
-        const exp = typeof body.invite.expires === 'number' ? new Date(body.invite.expires).toISOString() : ''
-        statusLine.textContent = exp !== '' ? `已生成一次性邀请码（有效期至 ${exp}）` : '已生成一次性邀请码'
+        inviteOut.textContent = lines.join('\n')
+        statusLine.textContent = summary.expiresAt !== undefined
+          ? `已生成一次性邀请（有效期至 ${summary.expiresAt}）`
+          : '已生成一次性邀请'
       } else {
-        statusLine.textContent = '已生成一次性邀请码'
+        inviteOut.hidden = true
+        inviteOut.textContent = ''
+        statusLine.textContent = '已生成一次性邀请'
       }
     }, false)
   })
