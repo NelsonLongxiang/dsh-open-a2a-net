@@ -180,7 +180,7 @@ export function mapUserServeRoute(method, pathname, searchParams, body) {
   if (rest.length === 2 && rest[0] === 'sessions' && rest[1] !== '') {
     if (method !== 'GET') return { kind: 'error', status: 405, code: 'method-not-allowed', error: `${method} /sessions/<id> is not allowed` }
     const q = new URLSearchParams({ id: rest[1] })
-    for (const k of ['before', 'limit', 'chars']) {
+    for (const k of ['before', 'limit', 'chars', 'request_id']) {
       const v = searchParams.get(k)
       if (v !== null) q.set(k, v)
     }
@@ -442,6 +442,7 @@ export async function startUserServe(options) {
       ...(node.key !== undefined ? { 'X-API-Key': node.key } : {}),
       ...(mapped.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(typeof req.headers[ON_BEHALF_OF_HEADER] === 'string' ? { [ON_BEHALF_OF_HEADER]: req.headers[ON_BEHALF_OF_HEADER] } : {}),
+      ...(typeof req.headers['x-dsh-request-id'] === 'string' ? { 'X-DSH-Request-Id': req.headers['x-dsh-request-id'] } : {}),
     }
 
     const upstreamUrl = `${node.baseUrl}${mapped.path}`

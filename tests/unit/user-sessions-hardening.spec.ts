@@ -47,9 +47,11 @@ describe('the read route refuses ids that only look like sessions (N1 a)', () =>
   afterEach(async () => { configureOwnerDelegates(undefined); await new Promise<void>(resolve => server.close(() => resolve())) })
   const call = async (method: string, path: string) => { const res = await fetch(base + path, { method, headers: { [OWNER_DELEGATE_HEADER]: token } }); const text = await res.text(); return { status: res.status, json: text === '' ? {} : JSON.parse(text) as Record<string, any> } }
 
-  it.each([['a dot-dot after the prefix', 'session-../outside'], ['an encoded slash', 'session-..%2F..%2Foutside'], ['a path after a real id', `${LIVE}/../../outside`], ['a backslash', 'session-..\\\\outside'], ['a trailing newline', `${LIVE}%0A`], ['too short', 'session-0123456'], ['65 characters after the prefix', 'session-' + 'a'.repeat(65)]])('%s is a 400 with no audit line', async (_n, id) => {
+  it.each([['a dot-dot after the prefix', 'session-../outside'], ['an encoded slash', 'session-..%2F..%2Foutside'], ['a path after a real id', `${LIVE}/../../outside`], ['a backslash', 'session-..\\\\outside'], ['a trailing newline', `${LIVE}%0A`], ['too short', 'session-0123456'], ['65 characters after the prefix', 'session-' + 'a'.repeat(65)]])('%s is a 400 with a refused audit line (#951 S3)', async (_n, id) => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${id}`)).status).toBe(400)
-    expect(audit()).toBe('')
+    const rows = audit().split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(rows).toEqual([expect.objectContaining({ action: 'read', outcome: 'refused', code: 'id', request_id: expect.stringMatching(/^req_[0-9a-f]{16}$/) })])
+    expect(audit()).not.toContain('outside')
   })
   it('the longest id the shape allows (64 after the prefix) is looked up and is a 404, not a 400', async () => {
     expect((await call('GET', '/__dsh_a2a/user/session?id=session-' + 'a'.repeat(64))).status).toBe(404)
@@ -58,10 +60,12 @@ describe('the read route refuses ids that only look like sessions (N1 a)', () =>
     expect((await call('POST', `/__dsh_a2a/user/session?id=${LIVE}`)).status).toBe(405)
     expect(audit()).toBe('')
   })
-  it('a session log over the size cap is a 413 and no audit line (N1 g)', async () => {
+  it('a session log over the size cap is a 413 with a refused audit line (N1 g, #951 S3)', async () => {
     truncateSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), TRANSCRIPT_MAX_FILE_BYTES + 1)
     const res = await call('GET', `/__dsh_a2a/user/session?id=${LIVE}`)
-    expect(res.status).toBe(413); expect(res.json.code).toBe('too-large'); expect(audit()).toBe('')
+    expect(res.status).toBe(413); expect(res.json.code).toBe('too-large')
+    const rows = audit().split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
+    expect(rows).toEqual([expect.objectContaining({ action: 'read', target: LIVE, outcome: 'refused', code: 'too-large', request_id: expect.stringMatching(/^req_[0-9a-f]{16}$/) })])
   })
   it('before accepts 999999999 and refuses a tenth digit, as the documented bound says (N2)', async () => {
     expect((await call('GET', `/__dsh_a2a/user/session?id=${LIVE}&before=999999999`)).status).toBe(200)
