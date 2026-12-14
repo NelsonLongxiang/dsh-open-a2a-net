@@ -482,3 +482,12 @@ body{background:var(--n-bg);color:var(--n-ink);font:13px/1.45 system-ui,"Segoe U
 .wb-sa-access-tool{white-space:nowrap}
 .wb-sa-access-kinds{color:var(--n-ink-muted);overflow-wrap:anywhere}
 .wb-sa-access-preview{grid-column:1/-1;margin-bottom:4px;padding:2px 6px;border-radius:4px;background:var(--n-surface-2,rgba(127,127,127,.08));white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}
+
+/* #838 S2e: browser-owner host-pairings panel mounted inside the 主机 tab. */
+.wb-host-pairings{margin-top:12px;padding-top:10px;border-top:1px solid var(--n-line,rgba(127,127,127,.22));display:flex;flex-direction:column;gap:8px}
+.wb-host-pair-own,.wb-host-pair-pending,.wb-host-pair-paired{display:flex;flex-direction:column;gap:6px}
+.wb-host-pair-invite-bar,.wb-host-pair-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.wb-host-pair-invite-out{margin:0;padding:6px 8px;border-radius:6px;background:var(--n-surface-2,rgba(127,127,127,.08));font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}
+.wb-host-pair-invite-out[hidden]{display:none}
+.wb-host-pair-card{padding:8px;border:1px solid var(--n-line,rgba(127,127,127,.22));border-radius:6px;display:flex;flex-direction:column;gap:4px;font-size:12px}
+.wb-host-pair-ops{margin:2px 0 0;padding-left:16px;font-size:11px;color:var(--n-ink-muted);overflow-wrap:anywhere}

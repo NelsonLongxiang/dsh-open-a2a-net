@@ -71,6 +71,8 @@ export interface HostPairingsDeps {
   copy?(text: string): Promise<void>
   /** Optional clock for invite-expiry checks (defaults to `Date.now`). */
   now?(): number
+  /** Optional hook invoked after each refresh updates `waiting()`. */
+  onChange?(): void
 }
 
 export interface HostPairingsPanel {
@@ -527,6 +529,8 @@ export function createHostPairingsPanel(deps: HostPairingsDeps): HostPairingsPan
     } catch (error) {
       waitingCount = 0
       statusLine.textContent = `读取配对状态失败：${error instanceof Error ? error.message : String(error)}`
+    } finally {
+      deps.onChange?.()
     }
   }
 
