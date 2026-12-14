@@ -68,6 +68,8 @@ export interface Config {
   readonly superagentStateKeepDays: number
   /** #990 Slice 1: opt-in periodic in-place reset policy for long-running local member sessions; default off (read-only candidate evaluation in Slice 1). */
   readonly superagentMemberSessionResetEnabled: boolean
+  /** #990 Slice 2: opt-in execution switch for eligible member session resets via `@local/dsh-session-inplace-reset >= 0.13.8`; requires `superagentMemberSessionResetEnabled: true`; default off. */
+  readonly superagentMemberSessionResetExecute: boolean
   /** #990 Slice 1: log-size threshold (MiB) for member session reset eligibility; 0 disables size trigger. */
   readonly superagentMemberSessionResetLogMiB: number
   /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
@@ -316,8 +318,9 @@ export const Config: s<Config> = s.object({
   // A keep window under one day is refused by the planner (RETENTION_MIN_MS), which would leave a host warning hourly and
   // doing nothing; 0 is the only way to switch the cut off, and it means off.
   superagentStateKeepDays: s.union([s.const(0), s.number().min(1)]).default(2),
-  // #990 Slice 1: opt-in member session in-place reset thresholds (default off; Slice 1 only evaluates and exposes read-only candidates on /__dsh_a2a/state).
+  // #990 Slice 1/2: opt-in member session in-place reset thresholds and execution switch (both default off).
   superagentMemberSessionResetEnabled: s.boolean().default(false),
+  superagentMemberSessionResetExecute: s.boolean().default(false),
   superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
   superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
