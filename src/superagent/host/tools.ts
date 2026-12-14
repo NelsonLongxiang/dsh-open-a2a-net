@@ -597,7 +597,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   }))
   ctx.tools.register(defineTool({
     name: 'a2a_decision_propose',
-    description: 'Team observer only: put something you noticed to the owner as a decision card, with options and the one you recommend. Once the owner decides, the decision goes to the router as a request.',
+    description: alias('a2a_decision_propose', 'Team observer only: put something you noticed to the owner as a decision card, with options and the one you recommend. Once the owner decides, the decision goes to the router as a request.'),
     parameters: cardParameters,
     output: { ...anyProps, render: (_args, value) => said('decision card', value) },
     presentCall: () => ({ card: 'generic', title: 'decision card', kind: 'other', rawInput: {} }),
@@ -740,7 +740,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Design outbound-requests O1, O2: asking another team on a ticket, through a P0 card the owner or an approver decides.
   ctx.tools.register(defineTool({
     name: 'a2a_outbound_request',
-    description: 'Team session only: ask another team for something this ticket needs. You do not message other teams yourself: this raises a P0 decision card with the address and your exact text, and the host sends it from the team\'s A2A identity once the owner, or an approver the owner named, approves. Their formal receipt comes back to the ticket as a note. The router may ask on any open ticket; a member or an observer only on the ticket it holds. address: <zone>/<id8> or <zone>/canvas/<name> (optionally @<fp8>), or a linked and admitted CLI handle <zone>/<16 hex>.',
+    description: alias('a2a_outbound_request', 'Team session only: ask another team for something this ticket needs. You do not message other teams yourself: this raises a P0 decision card with the address and your exact text, and the host sends it from the team\'s A2A identity once the owner, or an approver the owner named, approves. Their formal receipt comes back to the ticket as a note. The router may ask on any open ticket; a member or an observer only on the ticket it holds. address: <zone>/<id8> or <zone>/canvas/<name> (optionally @<fp8>), or a linked and admitted CLI handle <zone>/<16 hex>.'),
     parameters: {
       ticket_id: { type: 'string', required: true, description: 'The open ticket this is for.' },
       address: { type: 'string', required: true, description: 'The other team\'s A2A address.' },
@@ -798,7 +798,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   // Design outbound-requests O3: an approver the owner named decides outbound cards it did not raise, with a reason.
   ctx.tools.register(defineTool({
     name: 'a2a_decision_decide',
-    description: 'Named approvers decide outbound cards as before. With owner-enabled observerDecides they may also decide eligible observer-proposed cards, never their own. Team observers keep their other eligible local cards. Read kind=cards for the exact generation; give one existing option and a reason.',
+    description: alias('a2a_decision_decide', 'Named approvers decide outbound cards as before. With owner-enabled observerDecides they may also decide eligible observer-proposed cards, never their own. Team observers keep their other eligible local cards. Read kind=cards for the exact generation; give one existing option and a reason.'),
     parameters: {
       card_id: { type: 'string', required: true, description: 'The card id, or the grant id when revoking.' },
       revoke_grant: { type: 'boolean', description: 'Observer only. Revoke the named team message grant.' },

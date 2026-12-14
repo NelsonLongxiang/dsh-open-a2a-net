@@ -95,7 +95,7 @@ describe('#909 S4w aliases', () => {
       expect(mine.length).toBeLessThanOrEqual(A2A_BUDGETS.legacyAliasChars)
     }
     expect(seen.sort()).toEqual(expect.arrayContaining(['a2a_ticket_read', 'a2a_ticket_report', 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_ticket_request']))
-    expect((on.ctx.tools.get('a2a_decision_propose') as unknown as { description: string }).description).toBe((off.ctx.tools.get('a2a_decision_propose') as unknown as { description: string }).description)
+    expect((on.ctx.tools.get('a2a_user') as unknown as { description: string }).description).toBe((off.ctx.tools.get('a2a_user') as unknown as { description: string }).description)
     expect(PILOT_ALIASES.get('a2a_ticket_read')).toBe(legacyAliasDescription('ticket', 'read'))
   })
 })

@@ -15,6 +15,7 @@ import { peerContentOf } from '../../node-self.ts'
 import { resolveActionIdentity } from './action-identity.ts'
 import { BUILDER_READ_PILOT_ACTIONS, builderReadCapabilityId, enrollBuilderReadPilot } from './builder-read-dispatch.ts'
 import { CORE_WRITE_PILOT_ACTIONS, coreWriteCapabilityId, enrollCoreWritePilot } from './core-write-dispatch.ts'
+import { DECISION_OUTBOUND_PILOT_ACTIONS, decisionOutboundCapabilityId, enrollDecisionOutboundPilot } from './decision-outbound-dispatch.ts'
 import { enrollFilePilot, FILE_PILOT_ACTIONS, fileCapabilityId } from './file-dispatch.ts'
 import { enrollMemberCardPilot, MEMBER_CARD_PILOT_ACTIONS, memberCardCapabilityId } from './member-card-dispatch.ts'
 import { enrollPeerMessagePilot, PEER_MESSAGE_PILOT_ACTIONS, peerMessageCapabilityId } from './peer-message-dispatch.ts'
@@ -41,6 +42,7 @@ export const PILOT_ALIASES: ReadonlyMap<string, string> = new Map([
   ...MEMBER_CARD_PILOT_ACTIONS.map(([domain, action]) => [memberCardCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...TEAM_TOOL_PILOT_ACTIONS.map(([domain, action]) => [teamToolCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
   ...PEER_MESSAGE_PILOT_ACTIONS.map(([domain, action]) => [peerMessageCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
+  ...DECISION_OUTBOUND_PILOT_ACTIONS.map(([domain, action]) => [decisionOutboundCapabilityId(domain, action), legacyAliasDescription(domain, action)] as const),
 ])
 
 /** Enrolled but keeping their full text: a session that gets no root may still call them (router, assistant: `a2a_whoami`). */
@@ -110,6 +112,7 @@ export function createProgressiveDisclosure(): ProgressiveDisclosure {
       enrollMemberCardPilot(dispatcher, lookup)
       enrollTeamToolPilot(dispatcher, lookup)
       enrollPeerMessagePilot(dispatcher, lookup)
+      enrollDecisionOutboundPilot(dispatcher, lookup)
       const enrolled = dispatcher.enrolledCapabilityIds()
       if (enrolled.length === 0) return { enrolled, rootRegistered: false }
       registerRootTool(ctx, dispatcher, roleTools)
