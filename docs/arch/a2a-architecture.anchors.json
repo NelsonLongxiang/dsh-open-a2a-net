@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "81da4c2594f049fb734ccdcb2cc5a7b3833b6a457ed0c34bdb473389e409ca02",
+    "src/index.ts": "cf08914e72bd8902da9951a9c49db06630cfaeb0ea5ea5e7c3d11a49924fed77",
     "src/faces/admin.ts": "3dbbaf92c82f9291f56c315c62131f6697285e8cd6a20ba024d084640eb28109",
     "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:5629",
+      "ref": "src/index.ts:5639",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,7 +267,7 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:4827",
+      "ref": "src/index.ts:4835",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {

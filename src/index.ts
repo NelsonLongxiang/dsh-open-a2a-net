@@ -192,7 +192,7 @@ import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
-import { controlRefusalNext } from './control-refusal.ts'
+import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
 import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
@@ -4406,7 +4406,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
           const payload = JSON.stringify({ ...result, steered, removed })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
-          })().catch(()=>{if(!res.headersSent){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({error:'queued task cancellation could not be committed'}))}else if(!res.writableEnded)res.end()})
+          })().catch(()=>{if(!res.headersSent){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,code:'cancel-failed',error:'queued task cancellation could not be committed',next:hostControlRouteRefusalNext('cancel-failed')}))}else if(!res.writableEnded)res.end()})
         })
       }),
     }), 'a2a: task cancel route')
@@ -4434,11 +4434,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
           const now = Date.now()
           let result: Record<string, JsonValue>
           if (target === '' || message === '') {
-            result = { ok: false, error: 'team and message are required' }
+            result = { ok: false, code: 'dispatch-input', error: 'team and message are required', next: hostControlRouteRefusalNext('dispatch-input') }
           } else if (message.length > 4000) {
-            result = { ok: false, error: 'message exceeds the 4000-char cap' }
+            result = { ok: false, code: 'dispatch-message-too-long', error: 'message exceeds the 4000-char cap', next: hostControlRouteRefusalNext('dispatch-message-too-long') }
           } else if (now - (dispatchLastAt.get(client) ?? 0) < 5_000) {
-            result = { ok: false, error: 'rate limited: one quick dispatch per 5s per client' }
+            result = { ok: false, code: 'dispatch-rate-limited', error: 'rate limited: one quick dispatch per 5s per client', next: hostControlRouteRefusalNext('dispatch-rate-limited') }
           } else {
             dispatchLastAt.set(client, now)
             try {
@@ -4452,8 +4452,16 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
               const liveJoined = joinedSessions.list().find(id => liveRoots.has(id))
               const hostFace = liveJoined !== undefined ? `${config.team}/${id8(liveJoined)}` : config.team
               result = await routeTrunk({ team: target, message, async: true }, undefined, AbortSignal.timeout(20_000), hostFace)
+              if (result.ok === false && (typeof result.next !== 'string' || result.next.trim() === '')) {
+                const embeddedNext = typeof result.error === 'string' ? /(?:^|\n| — )next:\s*([^\n]+)/.exec(result.error)?.[1]?.trim() : undefined
+                result = {
+                  ...result,
+                  ...(result.code === undefined ? { code: 'dispatch-failed' } : {}),
+                  next: embeddedNext && embeddedNext.length > 0 ? embeddedNext : hostControlRouteRefusalNext('dispatch-failed'),
+                }
+              }
             } catch (error) {
-              result = { ok: false, error: `dispatch failed: ${error instanceof Error ? error.message : String(error)}` }
+              result = { ok: false, code: 'dispatch-failed', error: `dispatch failed: ${error instanceof Error ? error.message : String(error)}`, next: hostControlRouteRefusalNext('dispatch-failed') }
             }
           }
           const payload = JSON.stringify(result)
@@ -5181,7 +5189,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (config.gateAgentLessCalls === 'refuse') {
           return {
             ok: false,
+            code: 'agent-less-refused',
             error: 'gateAgentLessCalls=refuse: host-side (agent-less) routing is disabled by configuration — route from a joined session instead',
+            next: hostControlRouteRefusalNext('agent-less-refused'),
           }
         }
       }
