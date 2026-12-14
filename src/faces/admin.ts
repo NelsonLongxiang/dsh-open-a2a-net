@@ -17,6 +17,7 @@
  */
 import type { ScopeHint } from '../scope-hints.ts'
 import type { OriginClaimUnboundWindowReading, WindowMeasureView } from '../window-measure.ts'
+import type { MemberSessionResetReading } from '../superagent/host/member-session-reset.ts'
 import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
 import { childLabel } from '../superagent/host/root-dispatch.ts'
@@ -146,6 +147,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
   /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
   readonly originClaimSources?: () => OriginClaimReading
+  /** #990 Slice 1: read-only member session in-place reset candidate evaluation & capability probe. */
+  readonly memberSessionReset?: () => MemberSessionResetReading
   readonly unboundInboundCount: number
   readonly boundMissInboundCount: number
   readonly boundMissRecent: ReadonlyArray<{ caller: string; audience: string; count: number; lastAt: number }>
@@ -580,6 +583,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
           // #64: who sends which form, and the hosts whose names keep them out of every count.
           ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
+          // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset (never breaks /state).
+          ...(d.memberSessionReset !== undefined ? { memberSessionReset: (() => { try { return d.memberSessionReset!() } catch { return { mode: 'read-only' as const, error: 'unreadable' as const } } })() } : {}),
           // Accepted unbound (no-audience) OriginClaim envelopes — the
           // drain gauge for closing originClaimUnboundWindow.
           unboundInbound: d.unboundInboundCount,

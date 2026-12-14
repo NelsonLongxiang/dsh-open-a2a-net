@@ -196,6 +196,9 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `superagentStructuredConsent` | `true` | 绑定内容哈希的属主结构化确认闸门（#967 G2/G3），覆盖 `superagent_blueprint_apply`、`superagent_issue_file`、`superagent_rules_apply`、`a2a_member_rules_apply` 四个入口：普通对话回复（如「不要做」）永不放行，必须经浏览器属主在 `/__dsh_a2a/superagent/consent` 显式确认。自 #967 S1 起默认开。没有浏览器属主入口的宿主须显式设为 `false`，沿用旧的时间戳闸门（属主之后的留言）一个版本。 |
 | `superagentProgressiveDisclosure` | `false` | #909 S4w。为 `true` 时，在旧工具之外注册单一入口 `a2a`（先 `action: help`，再 `domain`/`action`/`params`），并把它所替代的旧工具（`ticket`、`self`、`network`、`blueprint` 的动作）说明缩成一行别名；旧名仍可调用。某个角色看得到的这类动作不足两个时不给它 `a2a`。每次 `a2a` 调用都由角色守卫按它解析到的旧工具判定，结果也按该旧工具的方式标记对端内容。关闭时不注册、不改任何说明。 |
 | `pairReceiverAutoAdmit` | `false` | #838 S2b。可选开关：为 `true` 时，允许接收方浏览器属主在 `POST /__dsh_a2a/pair { action: 'accept', pairId, admit: { canvas, member } }` 确认配对时，将**仅限于成对蓝图已验签 `half.other` 所属**的限定远端成员（`<peerTeam>/<8hex>@<peerFp8>`）自动准入指定既有本机画布，并强制钉选 `ownerKey = half.other.publicKey`、锚定首次接触验签来源 `observedHome`。默认关闭（传 `admit` 返 `403 auto-admit-disabled`；入站待确认阶段永不写画布）。 |
+| `superagentMemberSessionResetEnabled` | `false` | #990 第一片。可选开关：控制长跑本机 superagent `member` 成员会话的定期原地重置策略（依赖 `@local/dsh-session-inplace-reset >= 0.13.8`，探测不到或版本过低时 fail-closed 跳过）。默认关闭；第一片仅在 `GET /__dsh_a2a/state` 暴露只读候选判定（`memberSessionReset`），不执行重置。 |
+| `superagentMemberSessionResetLogMiB` | `0` | #990 第一片。按物理会话日志大小触发的阈值（单位 MiB；`0` 关闭，开启最小为 `5`），用于只读候选判定。 |
+| `superagentMemberSessionResetMaxAgeHours` | `0` | #990 第一片。按会话运行时长触发的阈值（单位小时；`0` 关闭，开启最小为 `1`），用于只读候选判定。 |
 | `peers` | `[]` | 种子 base URL；被引荐的 peers 从其卡片学习。 |
 | `delegates` | `[]` | 区域委托：`{ name, url, publicKey }` 发布在卡片上。 |
 | `team` | `'dsh'` | 本节点暴露给直连路由的团队名。 |

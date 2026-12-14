@@ -10,6 +10,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { SuperagentHost, type SuperagentHostDeps } from './index.ts'
+import type { MemberSessionResetWorkload } from './member-session-reset.ts'
 export { ensureMarketYglRoute, ensureTeamYglHome, ensureTeamYglProject, exportYglBin, refreshYglCapabilities, startWhenYglKnown, yglCapabilities, yglSettled } from './ygl-home.ts'
 
 const TEAM_ID = /^[0-9a-f]{8}$/
@@ -62,6 +63,11 @@ export class SuperagentTeams {
   /** Every team's health problems, each with the team it belongs to (reliability R6). */
   health(): Array<Record<string, unknown>> {
     return [['', this.primary] as const, ...this.extras].flatMap(([id, team]) => team.health().map(problem => ({ ...problem, teamId: id, team: team.settings.canvas ?? '' })))
+  }
+
+  /** #990 Slice 1: read-only local `member` workload summaries across all teams for session reset candidate evaluation. */
+  localMemberResetWorkloads(): MemberSessionResetWorkload[] {
+    return [['', this.primary] as const, ...this.extras].flatMap(([id, team]) => team.localMemberResetWorkloads(id))
   }
 
   observerDecisionBoard(): Array<Record<string, unknown>> {

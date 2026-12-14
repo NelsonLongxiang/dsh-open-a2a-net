@@ -66,6 +66,12 @@ export interface Config {
   readonly superagentTeamRoleInPrompt: boolean
   /** #1308: days ended work stays in a team's superagent state document before it is moved to the per-day archive; 0 keeps all. */
   readonly superagentStateKeepDays: number
+  /** #990 Slice 1: opt-in periodic in-place reset policy for long-running local member sessions; default off (read-only candidate evaluation in Slice 1). */
+  readonly superagentMemberSessionResetEnabled: boolean
+  /** #990 Slice 1: log-size threshold (MiB) for member session reset eligibility; 0 disables size trigger. */
+  readonly superagentMemberSessionResetLogMiB: number
+  /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
+  readonly superagentMemberSessionResetMaxAgeHours: number
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
@@ -310,6 +316,10 @@ export const Config: s<Config> = s.object({
   // A keep window under one day is refused by the planner (RETENTION_MIN_MS), which would leave a host warning hourly and
   // doing nothing; 0 is the only way to switch the cut off, and it means off.
   superagentStateKeepDays: s.union([s.const(0), s.number().min(1)]).default(2),
+  // #990 Slice 1: opt-in member session in-place reset thresholds (default off; Slice 1 only evaluates and exposes read-only candidates on /__dsh_a2a/state).
+  superagentMemberSessionResetEnabled: s.boolean().default(false),
+  superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
+  superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),
