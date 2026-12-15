@@ -124,6 +124,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly teamRolePrompt?: () => import('../superagent/host/team-role-prompt.ts').TeamRolePromptStateView | undefined
   /** #1420 slice 2b: the ticket work directories: how many, retired today, blocked (absent when the pass is off). */
   readonly ticketDirs?: () => import('../superagent/host/ticket-dir-retire.ts').TicketDirRetireState | undefined
+  /** wm#474: read-only inspection of host preset ygl mode (local vs market) and per-team router preset/tool state. */
+  readonly superagentYgl?: () => import('../superagent/host/ygl-preset-state.ts').SuperagentYglStateView | undefined
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
@@ -623,6 +625,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.parkedFollowups !== undefined ? { parkedFollowups: d.parkedFollowups().map(row => ({ ...row })) } : {}),
           ...((v => v !== undefined ? { teamRolePrompt: v } : {})(d.teamRolePrompt?.())),
           ...((v => v !== undefined ? { ticketDirs: v } : {})(d.ticketDirs?.())),
+          ...((v => v !== undefined ? { superagentYgl: v } : {})(d.superagentYgl?.())),
           // S1: flat node registry — local sessions and remote card
           // nodes in one table, zone-qualified team handles as the
           // stable cross-host addresses. Local ids are the session
