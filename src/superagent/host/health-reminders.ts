@@ -36,6 +36,20 @@ export interface HealthDedupOptions {
   readonly onDuplicate?: (row: ReceiptUnsettledDedupRow) => void
 }
 
+/** One persisted decided/observer-acted health reminder hold-off window (#1410). */
+export interface HealthHoldRow {
+  readonly key: string
+  readonly until: number
+}
+
+/** Optional persistence hook so health reminder holds (e.g. 先忽略 24 小时) survive restarts (#1410). */
+export interface HealthHoldOptions {
+  readonly persist?: {
+    readonly load: () => ReadonlyArray<HealthHoldRow>
+    readonly save: (rows: ReadonlyArray<HealthHoldRow>) => void
+  }
+}
+
 /** How often the host looks (reliability R7: 对照上游的每小时,这里 15 分钟). */
 export const HEALTH_TICK_MS = 15 * 60_000
 /** How long a decided hold-off lasts: a day for 先忽略, an hour otherwise. */
@@ -175,10 +189,11 @@ export class HealthReminders {
     private readonly at: () => string,
     private readonly observer?: HealthObserver,
     private readonly dedup?: HealthDedupOptions,
+    private readonly holdStore?: HealthHoldOptions,
   ) {}
 
   /** One look: rebuild the pairing from the open cards, take back what went away, raise cards for what is new. */
-  /** Read the kept observer hours once; a broken store starts empty rather than failing the look. */
+  /** Read the kept observer hours, dedup rows, and hold-off windows once; a broken store starts empty rather than failing the look. */
   private load(): void {
     if (this.loaded) return
     this.loaded = true
@@ -203,6 +218,14 @@ export class HealthReminders {
         }
       }
     } catch { /* start empty */ }
+    try {
+      for (const row of this.holdStore?.persist?.load() ?? []) {
+        if (typeof row.key === 'string' && row.key !== '' && Number.isFinite(row.until)) {
+          const prev = this.held.get(row.key)
+          if (prev === undefined || row.until > prev.until) this.held.set(row.key, { until: row.until })
+        }
+      }
+    } catch { /* start empty */ }
   }
 
   /** Keep the observer hours; a failed write leaves them in memory for this run. */
@@ -215,10 +238,17 @@ export class HealthReminders {
     try { this.dedup?.persist?.save(this.dedupRecords()) } catch { /* memory still holds them */ }
   }
 
+  /** Keep decided/observer-acted hold-off windows across restarts (#1410); a failed write leaves them in memory for this run. */
+  private saveHolds(): void {
+    try { this.holdStore?.persist?.save(this.activeHolds()) } catch { /* memory still holds them */ }
+  }
+
   tick(problems: readonly HealthProblem[], now: number): void {
     this.load()
     const before = JSON.stringify(this.observerHolds())
     const beforeDedup = JSON.stringify(this.dedupRecords())
+    const beforeHolds = JSON.stringify(this.activeHolds())
+    for (const [key, hold] of [...this.held]) if (now >= hold.until) this.held.delete(key)
     // A restart empties the map: the open cards say which problems still have a card (the key rides in reason).
     if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
     const keys = new Set(problems.map(problemKey))
@@ -318,10 +348,14 @@ export class HealthReminders {
     }
     if (JSON.stringify(this.observerHolds()) !== before) this.save()
     if (JSON.stringify(this.dedupRecords()) !== beforeDedup) this.saveDedup()
+    if (JSON.stringify(this.activeHolds()) !== beforeHolds) this.saveHolds()
   }
 
   /** Deduplicated `receipt-unsettled` alert records, for state inspection and tests (#1022). */
   dedupRecords(): ReadonlyArray<ReceiptUnsettledDedupRow> { return [...this.deliveredDedup.values()] }
+
+  /** Active decided/observer-acted hold-off windows, for persistence and tests (#1410). */
+  activeHolds(): ReadonlyArray<HealthHoldRow> { return [...this.held].map(([key, hold]) => ({ key, until: hold.until })) }
 
   /**
    * The observer filed a request or raised a card (R7a): each problem it was told about whose token the text carries is
@@ -336,19 +370,30 @@ export class HealthReminders {
       this.held.set(key, { until: at + HOLD_OTHER_MS })
       changed = true
     }
-    if (changed) this.save()
+    if (changed) {
+      this.save()
+      this.saveHolds()
+    }
   }
 
   /** The problems the observer holds now, for the state and tests. */
   observerHolds(): ReadonlyArray<{ key: string; observer: string; since: number }> { return [...this.pending].map(([key, told]) => ({ key, ...told })) }
 
-  /** The owner decided a reminder: hold its problem off, a day for 忽略, an hour otherwise. */
-  decided(cardId: string, chosen: string, at: number): void {
+  /** The owner decided a reminder: hold its problem off, a day for 忽略, an hour otherwise; persists across restarts (#1410). */
+  decided(cardId: string, chosen: string, at: number, fallbackKey?: string): void {
+    this.load()
+    if (this.open.size === 0) for (const card of this.openCards()) if (card.reason !== undefined) this.open.set(card.reason, card.id)
+    let matchedKey: string | undefined
     for (const [key, id] of [...this.open]) {
       if (id !== cardId) continue
       this.open.delete(key)
-      this.held.set(key, { until: at + (chosen.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS) })
-      return
+      matchedKey = key
+      break
     }
+    const key = matchedKey ?? (fallbackKey !== undefined && fallbackKey !== '' ? fallbackKey : undefined)
+    if (key === undefined) return
+    if (this.pending.delete(key)) this.save()
+    this.held.set(key, { until: at + (chosen.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS) })
+    this.saveHolds()
   }
 }

@@ -2648,6 +2648,7 @@ describe('a2a plugin module surface', () => {
       wakeReconcileIntervalMs: 60_000,
       wakeReconcileBackoffBaseMs: 5_000,
       wakeReconcileMaxBackoffMs: 600_000,
+      wakeExcludeSessions: [],
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
       seatNames: {},
