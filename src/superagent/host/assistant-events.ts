@@ -15,14 +15,14 @@
  */
 
 /** What can be told, in the order a message lists them. */
-export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD'] as const
+export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS'] as const
 export type AssistantEventCode = typeof ASSISTANT_EVENT_CODES[number]
 /** BACK: a seat that was stuck is moving again; MOVE: the team that was still is moving again. */
 export type RecoveryCode = 'BACK' | 'MOVE'
 
 const MINUTE = 60_000
 /** Which recovery each event has; CARD has none. */
-const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined }
+const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE' }
 
 export interface EventConfig {
   readonly on: readonly AssistantEventCode[]
@@ -106,6 +106,72 @@ export function restoreAssistantEvents(raw: unknown): AssistantEventsRule | unde
   return typeof rule === 'object' ? rule : undefined
 }
 
+/** #931 R3c: default cadence in minutes before `FOCUS` alerts on missing goal progress. */
+export const TEAM_GOAL_DEFAULT_EVERY_MIN = 30
+/** Maximum goal text length in Unicode code points. */
+export const TEAM_GOAL_TEXT_MAX = 500
+const TEAM_GOAL_NODE_RE = /^[A-Za-z0-9._:/-]{1,120}$/
+const TEAM_GOAL_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+
+/** #931 R3c: the team's static goal statement and cadence for `FOCUS`. Absent by default. */
+export interface TeamGoalRule {
+  readonly text: string
+  /** Optional ygl-trees node id whose latest evidence timestamp is checked on each beat. */
+  readonly node?: string
+  /** Minutes without progress before `FOCUS` fires (integer 1..1440, default 30). */
+  readonly everyMin: number
+  /** Host-stamped ISO time when this goal took effect; never taken from a request. */
+  readonly updatedAt?: string
+}
+
+/**
+ * Parse a `TeamSettings.goal` update. `null` clears it; any `updatedAt` in the request is ignored (stamped by the host).
+ */
+export function parseTeamGoal(raw: unknown): TeamGoalRule | undefined | string {
+  if (raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'goal must be an object or null'
+  const { text, node, everyMin, updatedAt: _stamp, ...unknown } = raw as Record<string, unknown>
+  const extra = Object.keys(unknown)[0]
+  if (extra !== undefined) return `goal.${extra} is not a setting`
+  if (typeof text !== 'string') return 'goal.text must be a non-empty string'
+  const trimmed = text.trim()
+  if (trimmed === '' || [...trimmed].length > TEAM_GOAL_TEXT_MAX || TEAM_GOAL_CONTROL_RE.test(trimmed)) {
+    return `goal.text must be 1 to ${String(TEAM_GOAL_TEXT_MAX)} plain characters`
+  }
+  let cleanNode: string | undefined
+  if (node !== undefined && node !== null && node !== '') {
+    if (typeof node !== 'string' || !TEAM_GOAL_NODE_RE.test(node.trim())) {
+      return 'goal.node must be 1 to 120 plain identifier characters (letters, digits, . _ : / -)'
+    }
+    cleanNode = node.trim()
+  }
+  let cadence = TEAM_GOAL_DEFAULT_EVERY_MIN
+  if (everyMin !== undefined) {
+    if (typeof everyMin !== 'number' || !Number.isInteger(everyMin) || everyMin < 1 || everyMin > MINUTES_MAX) {
+      return `goal.everyMin must be a whole number of minutes from 1 to ${String(MINUTES_MAX)}`
+    }
+    cadence = everyMin
+  }
+  return { text: trimmed, ...(cleanNode !== undefined ? { node: cleanNode } : {}), everyMin: cadence }
+}
+
+/** Stamp `updatedAt` on the host when a goal is first set or changed; keep the existing stamp when unchanged. */
+export function stampTeamGoal(previous: TeamGoalRule | undefined, next: TeamGoalRule | undefined, now: string): TeamGoalRule | undefined {
+  if (next === undefined) return undefined
+  const { updatedAt: _drop, ...plain } = next
+  const same = previous !== undefined && previous.text === plain.text && previous.node === plain.node && previous.everyMin === plain.everyMin
+  const validPrev = same && typeof previous.updatedAt === 'string' && Number.isFinite(Date.parse(previous.updatedAt))
+  return { ...plain, updatedAt: validPrev ? previous.updatedAt : now }
+}
+
+/** Restore a stored `TeamGoalRule` from disk; a corrupt value restores as absent. */
+export function restoreTeamGoal(raw: unknown): TeamGoalRule | undefined {
+  const rule = parseTeamGoal(raw)
+  if (typeof rule !== 'object') return undefined
+  const stamp = raw !== null && typeof raw === 'object' ? (raw as { updatedAt?: unknown }).updatedAt : undefined
+  return typeof stamp === 'string' && Number.isFinite(Date.parse(stamp)) ? { ...rule, updatedAt: stamp } : rule
+}
+
 /** One seat of the team as the host sees it at this beat. Observers and assistants are never listed. */
 export interface SeatSnapshot {
   readonly session: string
@@ -129,12 +195,33 @@ export interface CardSnapshot {
   readonly stale: boolean
 }
 
+/** Explicit status of the optional ygl evidence probe for `FOCUS` (design §2.3 D). */
+export type YglProbeStatus = 'fresh' | 'stale' | 'empty' | 'ygl-skipped'
+
+/** #931 R3c: team goal progress inputs for the `FOCUS` condition on this beat. */
+export interface GoalSnapshot {
+  readonly text: string
+  readonly node?: string
+  readonly everyMin: number
+  /** When the goal took effect (ms); prevents firing immediately on a newly set goal. */
+  readonly updatedAtMs?: number
+  /** Latest `ready` report timestamp (ms) on this team, or null when none exists yet. */
+  readonly lastReadyAtMs: number | null
+  /** Latest ygl evidence timestamp (ms) when probed successfully; null if none or skipped. */
+  readonly yglEvidenceAtMs?: number | null
+  readonly yglStatus: YglProbeStatus
+  /** Short reason when `yglStatus === 'ygl-skipped'`. */
+  readonly yglSkipReason?: string
+}
+
 export interface TeamSnapshot {
   readonly nowMs: number
   readonly seats: readonly SeatSnapshot[]
   /** The latest time anything changed on a ticket of the team, in ms; undefined when the host does not know. */
   readonly lastActivityMs: number | undefined
   readonly cards: readonly CardSnapshot[]
+  /** Present only when `TeamSettings.goal` is configured; absent means `FOCUS` never fires. */
+  readonly goal?: GoalSnapshot
 }
 
 /** What the host keeps between beats. */
@@ -192,6 +279,16 @@ interface Condition { readonly code: AssistantEventCode; readonly subject?: stri
 
 const keyOf = (code: AssistantEventCode, subject?: string): string => subject === undefined ? code : `${code}:${subject}`
 
+function latestGoalProgressMs(goal: GoalSnapshot): number | undefined {
+  const times: number[] = []
+  if (typeof goal.lastReadyAtMs === 'number' && Number.isFinite(goal.lastReadyAtMs)) times.push(goal.lastReadyAtMs)
+  if (goal.yglStatus !== 'ygl-skipped' && typeof goal.yglEvidenceAtMs === 'number' && Number.isFinite(goal.yglEvidenceAtMs)) times.push(goal.yglEvidenceAtMs)
+  return times.length > 0 ? Math.max(...times) : undefined
+}
+
+const GOAL_DETAIL_MAX = 120
+const shortGoal = (text: string): string => text.length <= GOAL_DETAIL_MAX ? text : `${text.slice(0, GOAL_DETAIL_MAX - 1)}…`
+
 /** The conditions that hold at this beat. */
 function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const out: Condition[] = []
@@ -207,6 +304,26 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const loaded = snap.seats.filter(seat => seat.loaded)
   if (loaded.length > 0 && loaded.every(seat => seat.idle === true) && snap.seats.every(seat => seat.queued === 0)) add('HALT', cfg.haltMin * MINUTE, { seats: loaded.length })
   if (snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs >= cfg.quietMin * MINUTE) add('QUIET', 0, { quietMinutes: Math.floor((snap.nowMs - snap.lastActivityMs) / MINUTE) })
+  if (snap.goal !== undefined) {
+    const goal = snap.goal
+    const everyMs = goal.everyMin * MINUTE
+    const progressMs = latestGoalProgressMs(goal)
+    const baselineMs = progressMs !== undefined
+      ? (goal.updatedAtMs !== undefined && Number.isFinite(goal.updatedAtMs) ? Math.max(progressMs, goal.updatedAtMs) : progressMs)
+      : (goal.updatedAtMs !== undefined && Number.isFinite(goal.updatedAtMs) ? goal.updatedAtMs : undefined)
+    const overdue = baselineMs === undefined || snap.nowMs - baselineMs >= everyMs
+    if (overdue) {
+      const staleMinutes = baselineMs === undefined ? goal.everyMin : Math.floor((snap.nowMs - baselineMs) / MINUTE)
+      add('FOCUS', 0, {
+        everyMin: goal.everyMin,
+        staleMinutes,
+        goal: shortGoal(goal.text),
+        yglStatus: goal.yglStatus,
+        ...(goal.node !== undefined ? { node: goal.node } : {}),
+        ...(goal.yglStatus === 'ygl-skipped' && goal.yglSkipReason !== undefined && goal.yglSkipReason !== '' ? { yglSkipReason: goal.yglSkipReason } : {}),
+      })
+    }
+  }
   return out
 }
 
@@ -231,6 +348,11 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
     case 'HALT': return snap.seats.some(item => item.loaded && item.idle === false)
     case 'QUIET': return snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs < cfg.quietMin * MINUTE
     case 'CARD': return true
+    case 'FOCUS': {
+      if (snap.goal === undefined) return false
+      const progressMs = latestGoalProgressMs(snap.goal)
+      return progressMs !== undefined && snap.nowMs - progressMs < snap.goal.everyMin * MINUTE
+    }
   }
 }
 
@@ -274,6 +396,8 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     const code = key.split(':')[0] as AssistantEventCode
     if (entry.told === undefined) continue // not yet told: it starts over if it comes back
     if (!cfg.on.includes(code)) continue
+    // If the owner cleared or rewrote TeamSettings.goal so FOCUS is no longer configured (or has no progress yet), drop it without emitting a spurious MOVE.
+    if (code === 'FOCUS' && (snap.goal === undefined || !recovered(key, snap, cfg))) continue
     if (!recovered(key, snap, cfg)) {
       // No evidence it ended: keep it as it was, so a seat that comes back stuck is not told again, and a flicker is not a recovery.
       const unknownSince = entry.unknownSince ?? snap.nowMs

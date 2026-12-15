@@ -17,6 +17,16 @@ import { eventKey, FRESH_STATE, parseEngineState, stepAssistantEvents, type Assi
 export const ASSISTANT_EVENTS_BEAT_MS = 60_000
 /** How long an event may wait for the observer to settle it, and how long the limit looks back: an hour (the same quiet period as the health check). */
 export const ASSISTANT_EVENTS_HOUR_MS = 3_600_000
+/** Default timeout for an optional async ygl evidence probe so a slow ygl call never blocks a beat. */
+export const YGL_PROBE_TIMEOUT_MS = 3_000
+
+/** #931 R3c (design §2.3 D): result of an optional ygl evidence probe for `TeamSettings.goal.node`. */
+export type YglEvidenceProbeResult =
+  | { readonly ok: true; readonly latestEvidenceAt: number | null }
+  | { readonly ok: false; readonly reason: string }
+
+/** #931 R3c: optional injectable probe checking latest ygl evidence timestamp (ms) for `goal.node`. */
+export type YglEvidenceProbe = (nodeId: string) => YglEvidenceProbeResult | Promise<YglEvidenceProbeResult>
 
 /** The token an event carries, so the host can see the observer acted on it. */
 export const eventToken = (id: string): string => `[助理事件 ${id}]`
@@ -42,6 +52,48 @@ export interface RunnerDeps {
   readonly escalate: (item: { readonly token: string; readonly text: string; readonly why: 'unsettled' | 'undelivered' }) => boolean
   readonly now: () => string
   readonly logger: { readonly info: (format: string, ...args: unknown[]) => void; readonly warn: (format: string, ...args: unknown[]) => void }
+  /** #931 R3c: optional ygl evidence probe for `FOCUS` when `TeamSettings.goal.node` is set. Absent or failing degrades to `ygl-skipped`. */
+  readonly yglEvidenceProbe?: YglEvidenceProbe
+  /** Optional timeout (ms) for async `yglEvidenceProbe`; defaults to `YGL_PROBE_TIMEOUT_MS`. */
+  readonly yglProbeTimeoutMs?: number
+}
+
+const MINUTE = 60_000
+
+/** Apply the outcome of an optional ygl evidence probe to `snap.goal`, always setting explicit `yglStatus` (never silently treating a missing/failed probe as no progress). */
+export function applyYglProbeResult(snap: TeamSnapshot, result: YglEvidenceProbeResult | undefined): TeamSnapshot {
+  if (snap.goal === undefined) return snap
+  if (snap.goal.node === undefined || result === undefined) {
+    return {
+      ...snap,
+      goal: {
+        ...snap.goal,
+        yglEvidenceAtMs: null,
+        yglStatus: 'ygl-skipped',
+        ...(snap.goal.node !== undefined && result === undefined ? { yglSkipReason: snap.goal.yglSkipReason ?? 'no-ygl-probe' } : {}),
+      },
+    }
+  }
+  if (!result.ok) {
+    const reason = typeof result.reason === 'string' && result.reason.trim() !== '' ? result.reason.trim().slice(0, 120) : 'probe-failed'
+    return { ...snap, goal: { ...snap.goal, yglEvidenceAtMs: null, yglStatus: 'ygl-skipped', yglSkipReason: reason } }
+  }
+  if (result.latestEvidenceAt === null) {
+    return { ...snap, goal: { ...snap.goal, yglEvidenceAtMs: null, yglStatus: 'empty', yglSkipReason: undefined } }
+  }
+  if (typeof result.latestEvidenceAt !== 'number' || !Number.isFinite(result.latestEvidenceAt)) {
+    return { ...snap, goal: { ...snap.goal, yglEvidenceAtMs: null, yglStatus: 'ygl-skipped', yglSkipReason: 'invalid-timestamp' } }
+  }
+  const fresh = snap.nowMs - result.latestEvidenceAt < snap.goal.everyMin * MINUTE
+  return {
+    ...snap,
+    goal: {
+      ...snap.goal,
+      yglEvidenceAtMs: result.latestEvidenceAt,
+      yglStatus: fresh ? 'fresh' : 'stale',
+      yglSkipReason: undefined,
+    },
+  }
 }
 
 const LINE: Record<string, (event: AssistantEvent) => string> = {
@@ -55,6 +107,14 @@ const LINE: Record<string, (event: AssistantEvent) => string> = {
     : e.detail.reason === 'stale' ? 'a card is no longer current'
       : e.detail.reason === 'carried-over' ? `a card has been waiting ${String(e.detail.minutes)} minutes (it was already waiting when the host started)`
         : `a card has been waiting ${String(e.detail.minutes)} minutes`,
+  FOCUS: e => {
+    const ygl = e.detail.yglStatus === 'ygl-skipped'
+      ? ` (ygl-skipped${typeof e.detail.yglSkipReason === 'string' && e.detail.yglSkipReason !== '' ? `: ${e.detail.yglSkipReason}` : ''})`
+      : e.detail.yglStatus === 'empty' ? ' (ygl: no evidence)' : e.detail.yglStatus === 'stale' ? ' (ygl: stale)' : ''
+    const mins = typeof e.detail.staleMinutes === 'number' ? ` for ${String(e.detail.staleMinutes)} minutes` : ''
+    const goal = typeof e.detail.goal === 'string' && e.detail.goal !== '' ? ` — goal: ${e.detail.goal}` : ''
+    return `no ready progress toward team goal${mins} (cadence ${String(e.detail.everyMin)}m)${ygl}${goal}`
+  },
   BACK: e => `${e.of ?? 'a seat'} is over: the seat is moving again`,
   MOVE: e => `${e.of ?? 'the team'} is over: the team is moving again`,
 }
@@ -81,12 +141,19 @@ export class AssistantEventRunner {
   private kept: RunnerKept = { open: [], toldAt: [] }
   /** What the file holds now, to write only when it changes. */
   private written: string | undefined
+  /** Single-flight guard when an async ygl evidence probe is running so overlapping timer ticks never pile up. */
+  private probing = false
 
   constructor(private readonly d: RunnerDeps) {}
 
-  /** One beat. Never throws. */
+  /** One beat. Never throws. Synchronous when no async ygl probe is needed; single-flight when an async probe is in flight. */
   tick(): void {
-    try { this.beat() } catch (error) { this.d.logger.warn('superagent: assistant events beat skipped: %s', String(error)) }
+    try { this.beatSync() } catch (error) { this.d.logger.warn('superagent: assistant events beat skipped: %s', String(error)) }
+  }
+
+  /** One beat awaiting an optional async ygl evidence probe (with timeout and fail-safe `ygl-skipped` degradation). Never throws. */
+  async tickAsync(): Promise<void> {
+    try { await this.beatAsync() } catch (error) { this.d.logger.warn('superagent: assistant events beat skipped: %s', String(error)) }
   }
 
   /**
@@ -123,17 +190,98 @@ export class AssistantEventRunner {
     if (text !== this.written) { this.d.kept.write(data); this.written = text }
   }
 
-  private beat(): void {
+  private prepareBeat(): { readonly rule: AssistantEventsRule; readonly observers: readonly string[]; readonly snapshot: TeamSnapshot } | undefined {
     const rule = this.d.rule()
     if (rule === undefined || !rule.enabled) {
       // Turning it off forgets what was kept, so turning it on again begins as a fresh listener.
       if (this.state !== undefined || this.written !== undefined) { this.state = undefined; this.written = undefined; this.d.kept.clear() } // what is kept in memory is read again, from nothing
-      return
+      return undefined
     }
     const observers = this.d.observers()
-    if (observers.length === 0) return
+    if (observers.length === 0) return undefined
     const snapshot = this.d.snapshot()
-    if (snapshot === undefined) return
+    if (snapshot === undefined) return undefined
+    return { rule, observers, snapshot }
+  }
+
+  private async awaitProbe(promise: Promise<YglEvidenceProbeResult>): Promise<YglEvidenceProbeResult> {
+    const timeoutMs = this.d.yglProbeTimeoutMs ?? YGL_PROBE_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const guarded = promise.then(
+        value => value,
+        () => ({ ok: false as const, reason: 'probe-error' }),
+      )
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return await guarded
+      const timeout = new Promise<YglEvidenceProbeResult>(resolve => {
+        timer = setTimeout(() => resolve({ ok: false, reason: 'probe-timeout' }), timeoutMs)
+        if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') timer.unref()
+      })
+      return await Promise.race([guarded, timeout])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  private beatSync(): void {
+    const prepared = this.prepareBeat()
+    if (prepared === undefined) return
+    const { rule, observers, snapshot } = prepared
+    const node = snapshot.goal?.node
+    const probe = node !== undefined && rule.on.includes('FOCUS') ? this.d.yglEvidenceProbe : undefined
+    if (probe === undefined) {
+      this.finishBeat(rule, observers, applyYglProbeResult(snapshot, undefined))
+      return
+    }
+    if (this.probing) return
+    let raw: YglEvidenceProbeResult | Promise<YglEvidenceProbeResult>
+    try { raw = probe(node!) } catch {
+      this.finishBeat(rule, observers, applyYglProbeResult(snapshot, { ok: false, reason: 'probe-error' }))
+      return
+    }
+    if (raw !== null && typeof raw === 'object' && 'then' in raw && typeof (raw as PromiseLike<unknown>).then === 'function') {
+      this.probing = true
+      void this.awaitProbe(raw as Promise<YglEvidenceProbeResult>).then(
+        res => {
+          this.probing = false
+          try {
+            const currentRule = this.d.rule()
+            if (currentRule === undefined || !currentRule.enabled) return
+            this.finishBeat(currentRule, observers, applyYglProbeResult(snapshot, res))
+          } catch (error) { this.d.logger.warn('superagent: assistant events beat skipped: %s', String(error)) }
+        },
+        () => { this.probing = false },
+      )
+      return
+    }
+    this.finishBeat(rule, observers, applyYglProbeResult(snapshot, raw as YglEvidenceProbeResult))
+  }
+
+  private async beatAsync(): Promise<void> {
+    const prepared = this.prepareBeat()
+    if (prepared === undefined) return
+    const { rule, observers, snapshot } = prepared
+    const node = snapshot.goal?.node
+    const probe = node !== undefined && rule.on.includes('FOCUS') ? this.d.yglEvidenceProbe : undefined
+    if (probe === undefined) {
+      this.finishBeat(rule, observers, applyYglProbeResult(snapshot, undefined))
+      return
+    }
+    let result: YglEvidenceProbeResult
+    try {
+      const raw = probe(node!)
+      result = raw !== null && typeof raw === 'object' && 'then' in raw && typeof (raw as PromiseLike<unknown>).then === 'function'
+        ? await this.awaitProbe(raw as Promise<YglEvidenceProbeResult>)
+        : raw as YglEvidenceProbeResult
+    } catch {
+      result = { ok: false, reason: 'probe-error' }
+    }
+    const currentRule = this.d.rule()
+    if (currentRule === undefined || !currentRule.enabled) return
+    this.finishBeat(currentRule, observers, applyYglProbeResult(snapshot, result))
+  }
+
+  private finishBeat(rule: AssistantEventsRule, observers: readonly string[], snapshot: TeamSnapshot): void {
     this.load()
     const now = snapshot.nowMs
     // What the observer did not settle in an hour goes to the owner.

@@ -58,7 +58,7 @@ export function keepControlRefusal(request: Pick<IncomingMessage, 'headers'> & P
 // credentialAckMinutes (#823 review): how soon a credential-access card closes itself is the owner's call too; a session
 // that touches credentials must not be able to shorten the card that watches it.
 // autoApprove (#888 D5): letting the host take recommendations is the owner's call; a session must not turn it on or widen it.
-const RULE_FIELDS = ['rules', 'dispatch', 'profiles', 'prepare', 'prompts', 'extraTools', 'approvers', 'blockedTools', 'mcp', 'assistantMcpServers', 'observerCast', 'observerCardDraft', 'castOff', 'observerTriggerRouter', 'idleSweep', 'decisionPush', 'credentialAckMinutes', 'autoApprove', 'observerDecides', 'assistantScope', 'assistantEvents'] as const
+const RULE_FIELDS = ['rules', 'dispatch', 'profiles', 'prepare', 'prompts', 'extraTools', 'approvers', 'blockedTools', 'mcp', 'assistantMcpServers', 'observerCast', 'observerCardDraft', 'castOff', 'observerTriggerRouter', 'idleSweep', 'decisionPush', 'credentialAckMinutes', 'autoApprove', 'observerDecides', 'assistantScope', 'assistantEvents', 'goal'] as const
 
 /**
  * Settings only the owner's own browser may write: what lets a session decide in the owner's place or act through the owner's
