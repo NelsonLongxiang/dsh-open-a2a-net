@@ -19,7 +19,7 @@ describe('#57 forward probe on /__dsh_a2a/state', () => {
           expect(res.status).toBe(200)
           s = await res.json() as Record<string, any>
         }, { timeout: 10_000 })
-        expect(s.forward).toEqual({ enabled: forwardDirect !== false, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
+        expect(s.forward).toEqual({ enabled: forwardDirect !== false, dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
       } finally { await n.dispose() }
     })
   }

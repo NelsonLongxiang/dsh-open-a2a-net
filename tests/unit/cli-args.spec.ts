@@ -364,8 +364,8 @@ describe('a2a-net CLI: read commands and errors', () => {
     expect(table.stdout).toMatch(/conservation: conserved=false delta=-1\nsettlement: mode=enforce refusalsTotal=87 offChain=2\n$/)
   })
 
-  it('#57 tasks carries the forward block exactly in JSON and prints one human line with on/off, settled, on-chain and refused', async () => {
-    const forward = { enabled: false, settled: 3, settledOnChain: 2, settledOffChain: 1, refused: 4, futureField: { untouched: [1] } }
+  it('#57 tasks carries the forward block exactly in JSON and prints one human line with on/off, dispatched, settled, on-chain and refused', async () => {
+    const forward = { enabled: false, dispatched: 5, settled: 3, settledOnChain: 2, settledOffChain: 1, refused: 4, futureField: { untouched: [1] } }
     const host = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [], forward } }))
     servers.push(host.server)
     const HOME = tmpHomeDir(), env = { HOME, A2A_CLI_HOME: HOME }
@@ -374,10 +374,17 @@ describe('a2a-net CLI: read commands and errors', () => {
     expect(JSON.parse(json.stdout)).toEqual({ pending: [], dead: [], archived: [], forward })
     const off = await runCli(['tasks', '--home', host.url], env)
     expect(off.code, off.stderr).toBe(0)
-    expect(off.stdout).toMatch(/^forward: off settled 3 \(on-chain 2\) refused 4$/m)
+    expect(off.stdout).toMatch(/^forward: off dispatched 5 settled 3 \(on-chain 2\) refused 4$/m)
     const onHost = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [], forward: { ...forward, enabled: true } } }))
     servers.push(onHost.server)
-    expect((await runCli(['tasks', '--home', onHost.url], env)).stdout).toMatch(/^forward: on settled 3 \(on-chain 2\) refused 4$/m)
+    expect((await runCli(['tasks', '--home', onHost.url], env)).stdout).toMatch(/^forward: on dispatched 5 settled 3 \(on-chain 2\) refused 4$/m)
+    // An older host sends no dispatched: the line says 0, never "undefined".
+    const { dispatched: _dropped, ...older } = forward
+    const oldHost = await stubHost(() => ({ status: 200, body: { tasks: [], tasksDead: [], archived: [], forward: older } }))
+    servers.push(oldHost.server)
+    const old = await runCli(['tasks', '--home', oldHost.url], env)
+    expect(old.code, old.stderr).toBe(0)
+    expect(old.stdout).toMatch(/^forward: off dispatched 0 settled 3 \(on-chain 2\) refused 4$/m)
   })
 
   it('#57 tasks prints no forward line and no forward key when an older host sends no forward block', async () => {
