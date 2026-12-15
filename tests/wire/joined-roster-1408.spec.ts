@@ -10,17 +10,37 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const joinedWriteFault = { prefix: '', failRenameTarget: '' }
+const joinedWriteFault = {
+  prefix: '',
+  partialTempPrefix: '',
+  failRenameTarget: '',
+  failCanvasPrefix: '',
+  failCanvasAfterCount: 0,
+  canvasWrites: 0,
+  directJoinedWrites: [] as string[],
+}
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return {
     ...fs,
     writeFileSync: (file: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
-      if (joinedWriteFault.prefix !== '' && typeof file === 'string' && file.startsWith(joinedWriteFault.prefix)) {
-        throw Object.assign(new Error('injected unwritable joined.json'), { code: 'EACCES' })
-      }
-      if (joinedWriteFault.failRenameTarget !== '' && typeof file === 'string' && file === joinedWriteFault.failRenameTarget) {
-        throw Object.assign(new Error('injected unwritable joined.json fallback'), { code: 'EACCES' })
+      if (typeof file === 'string') {
+        if (joinedWriteFault.failRenameTarget !== '' && file === joinedWriteFault.failRenameTarget) {
+          joinedWriteFault.directJoinedWrites.push(file)
+        }
+        if (joinedWriteFault.partialTempPrefix !== '' && file.startsWith(joinedWriteFault.partialTempPrefix)) {
+          fs.writeFileSync(file, '{"sessions":[', 'utf8')
+          throw Object.assign(new Error('ENOSPC: partial write interrupted'), { code: 'ENOSPC' })
+        }
+        if (joinedWriteFault.prefix !== '' && file.startsWith(joinedWriteFault.prefix)) {
+          throw Object.assign(new Error('injected unwritable joined.json'), { code: 'EACCES' })
+        }
+        if (joinedWriteFault.failCanvasPrefix !== '' && file.startsWith(joinedWriteFault.failCanvasPrefix)) {
+          joinedWriteFault.canvasWrites += 1
+          if (joinedWriteFault.canvasWrites > joinedWriteFault.failCanvasAfterCount) {
+            throw Object.assign(new Error('injected unwritable canvas.json'), { code: 'EACCES' })
+          }
+        }
       }
       return (fs.writeFileSync as (...args: unknown[]) => unknown)(file, ...rest)
     },
@@ -128,7 +148,12 @@ async function mount(
 const mounted: Array<() => Promise<void>> = []
 afterEach(async () => {
   joinedWriteFault.prefix = ''
+  joinedWriteFault.partialTempPrefix = ''
   joinedWriteFault.failRenameTarget = ''
+  joinedWriteFault.failCanvasPrefix = ''
+  joinedWriteFault.failCanvasAfterCount = 0
+  joinedWriteFault.canvasWrites = 0
+  joinedWriteFault.directJoinedWrites.length = 0
   while (mounted.length > 0) await (mounted.pop() as () => Promise<void>)()
 })
 
@@ -366,12 +391,14 @@ describe('#1408 joined roster at the host', () => {
     expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-fa112222' })).body).toMatchObject({ ok: true })
     expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
 
-    // Path 1: temp-write failure on joined.json (fails before canvas revocation).
-    joinedWriteFault.prefix = join(m.home, 'a2a', 'joined.json')
+    // Path 1: mid-write temp failure on joined.json (fails before canvas revocation; prior joined.json kept byte-for-byte).
+    const priorJoinedBytes = readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8')
+    joinedWriteFault.partialTempPrefix = `${join(m.home, 'a2a', 'joined.json')}.tmp-`
     const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
     expect(failed.status).toBe(503)
     expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
-    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-fa112222'] })
+    expect(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8')).toBe(priorJoinedBytes)
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
     expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
     expect((await getOwnerState(m.port, 'session-fa112222')).body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
     const stateAfterWriteFail = await getState(m.port)
@@ -379,13 +406,15 @@ describe('#1408 joined roster at the host', () => {
     expect((stateAfterWriteFail.canvas as { teams: Array<{ name: string; members: Array<{ id: string }> }> }).teams.find(t => t.name === 'alpha')?.members.map(r => r.id)).toEqual(['session-fa112222'])
     expect((stateAfterWriteFail.canvas as { suspendedMembers: unknown[] }).suspendedMembers).toEqual([])
 
-    // Path 2: rename + fallback failure on joined.json AFTER revokeCanvasMember ran -> canvas membership rolls back cleanly.
-    joinedWriteFault.prefix = ''
+    // Path 2: renameSync failure on joined.json AFTER revokeCanvasMember ran -> never writes joined.json in place, keeps prior snapshot, and rolls back canvas cleanly.
+    joinedWriteFault.partialTempPrefix = ''
     joinedWriteFault.failRenameTarget = join(m.home, 'a2a', 'joined.json')
     const failedCommit = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
     expect(failedCommit.status).toBe(503)
     expect(failedCommit.body).toMatchObject({ ok: false, code: 'leave-failed' })
-    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-fa112222'] })
+    expect(joinedWriteFault.directJoinedWrites).toEqual([])
+    expect(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8')).toBe(priorJoinedBytes)
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
     expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
     expect((await getOwnerState(m.port, 'session-fa112222')).body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
     const stateAfterCommitFail = await getState(m.port)
@@ -399,6 +428,66 @@ describe('#1408 joined roster at the host', () => {
     expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: [] })
     expect(canvasMembers(m.home)).toEqual([])
     expect((await getOwnerState(m.port, 'session-fa112222')).status).toBe(404)
+  })
+
+  it('/__dsh_a2a/leave rolls back canvas memory on revokeLocal persist failure and cleans up staged joined temp', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-ca112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-ca112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-ca112222' })).body).toMatchObject({ ok: true })
+
+    // Fail canvas.json persistence inside revokeLocal: leave returns 503, joined.json & node stay intact,
+    // staged joined temp is cleaned up, canvas.json on disk is unchanged, canvas in-memory slots match disk, and store fails closed.
+    joinedWriteFault.failCanvasPrefix = `${join(m.home, 'a2a', 'canvas.json')}.tmp-`
+    joinedWriteFault.failCanvasAfterCount = 0
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-ca112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-ca112222'] })
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
+    expect(canvasMembers(m.home)).toEqual(['session-ca112222'])
+    expect((await getOwnerState(m.port, 'session-ca112222')).body).toMatchObject({ ok: true, id: 'session-ca112222', live: true })
+    const state = await getState(m.port)
+    const canvas = state.canvas as { error?: string; suspendedMembers: unknown[]; memberSlots: Array<{ name: string; member: string }> }
+    expect(canvas.error).toContain('canvas suspension persistence failed')
+    expect(canvas.suspendedMembers).toEqual([])
+    expect(canvas.memberSlots.some(slot => slot.name === 'alpha' && slot.member === 'session-ca112222')).toBe(true)
+  })
+
+  it('/__dsh_a2a/leave surfaces canvas rollback write failure explicitly and keeps canvas memory aligned with committed disk state', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-cb112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-cb112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-cb112222' })).body).toMatchObject({ ok: true })
+
+    // Allow revokeLocal's first canvas.json persist to succeed, then fail BOTH joined.json renameSync AND the subsequent canvas rollback write.
+    joinedWriteFault.failRenameTarget = join(m.home, 'a2a', 'joined.json')
+    joinedWriteFault.failCanvasPrefix = `${join(m.home, 'a2a', 'canvas.json')}.tmp-`
+    joinedWriteFault.failCanvasAfterCount = 1
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-cb112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(String(failed.body.error)).toContain('injected rename failure on joined.json')
+    expect(String(failed.body.error)).toContain('canvas rollback failed')
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-cb112222'] })
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
+    expect((await getOwnerState(m.port, 'session-cb112222')).body).toMatchObject({ ok: true, id: 'session-cb112222', live: true })
+    // Disk canvas.json has the committed revocation ([]), canvasStore memory matches disk (not stale pre-revoke), and store is read-only with explicit error.
+    expect(canvasMembers(m.home)).toEqual([])
+    const state = await getState(m.port)
+    const canvas = state.canvas as { error?: string; memberSlots: Array<{ name: string; member: string }> }
+    expect(canvas.error).toContain('canvas leave rollback persistence failed')
+    expect(canvas.memberSlots.filter(slot => slot.name === 'alpha')).toEqual([])
   })
 
   it('/__dsh_a2a/join fails closed with 503 join-failed when joined.json cannot be persisted over a valid snapshot, and subsequent reads stay consistent', async () => {

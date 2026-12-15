@@ -719,10 +719,16 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           }
         } catch (error) {
           staged?.abort()
+          let responseError = String(error)
           if (canvasRevoked && canvasRollback !== undefined && typeof canvasStore.restoreRevokeRollback === 'function') {
-            try { canvasStore.restoreRevokeRollback(canvasRollback) } catch { /* best-effort rollback */ }
+            try {
+              canvasStore.restoreRevokeRollback(canvasRollback)
+            } catch (rollbackError) {
+              logger.warn(`a2a: leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`)
+              responseError = `${responseError}; canvas rollback failed: ${String(rollbackError)}`
+            }
           }
-          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: String(error), next: adminRefusalNext('leave-failed') })
+          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: responseError, next: adminRefusalNext('leave-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
         }
         // Leaving the network leaves every canvas team too: membership

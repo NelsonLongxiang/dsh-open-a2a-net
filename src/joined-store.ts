@@ -185,9 +185,10 @@ export class JoinedSessions {
           if (process.platform !== 'win32') {
             try { const dir = openSync(dirname(this.path), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) } } catch { /* best effort */ }
           }
-        } catch {
+        } catch (error) {
+          // Never fall back to in-place writeFileSync(this.path): that can truncate the prior valid snapshot before failing.
           try { unlinkSync(temp) } catch { /* nothing was left behind */ }
-          writeFileSync(this.path, body, { mode: 0o600 })
+          throw error
         }
         this.corrupt = false
         this.ids = nextIds
@@ -347,11 +348,10 @@ export class JoinedSessions {
         // The rename itself reaches the disk with the directory; a failure here leaves the new document in place.
         try { const dir = openSync(dirname(this.path), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) } } catch { /* best effort */ }
       }
-      return
-    } catch {
+    } catch (error) {
+      // Never fall back to in-place writeFileSync(this.path): preserve the prior valid snapshot byte-for-byte on failure.
       try { unlinkSync(temp) } catch { /* nothing was left behind */ }
+      throw error
     }
-    // A rename the platform refused (a Windows reader holding the file open): fall back to the in-place write.
-    writeFileSync(this.path, body, { mode: 0o600 })
   }
 }

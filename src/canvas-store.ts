@@ -555,15 +555,26 @@ export class CanvasStore {
       suspended: this.suspended.map(row => ({ ...row })),
     }
   }
-  /** #1408: restore membership and suspension state captured by {@link captureRevokeRollback} and persist it back to disk. */
+  /** #1408: restore membership and suspension state captured by {@link captureRevokeRollback} and persist it back to disk.
+   *  If persisting the rollback fails, aligns memory with the already-committed disk state, locks the store read-only with an
+   *  explicit error, and rethrows so callers surface the rollback failure instead of swallowing it. */
   restoreRevokeRollback(snap: { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] }): void {
+    const committed = this.captureRevokeRollback()
     this.teams = snap.teams.map(entry => ({ name: entry.name, members: [...entry.members] }))
     this.suspended = snap.suspended.map(row => ({ ...row }))
-    this.persist()
+    try {
+      this.persist()
+    } catch (error) {
+      this.teams = committed.teams
+      this.suspended = committed.suspended
+      this.readOnlyReason = `canvas leave rollback persistence failed: ${String(error)}`
+      throw error
+    }
   }
   /** Durably revoke canvas consent BEFORE join/agent state is removed. */
   revokeLocal(id: string, ownQualified: string | undefined, inferredBare: string | undefined, reason: SuspendedCanvasMember['reason'], team?: string): boolean {
     if (this.readOnlyReason || this.failedSuspension) throw Error(this.state().error)
+    const before = this.captureRevokeRollback()
     let changed = false
     for (const entry of this.teams) {
       if (team !== undefined && entry.name !== team) continue
@@ -573,7 +584,16 @@ export class CanvasStore {
       const kept = entry.members.filter(m => (m !== id && m !== ownQualified) || this.isSuspended(entry.name,m))
       if (kept.length !== entry.members.length) { entry.members = kept; changed = true }
     }
-    if (changed) { try { this.persist() } catch (error) { this.failedSuspension = true; throw error } }
+    if (changed) {
+      try {
+        this.persist()
+      } catch (error) {
+        this.teams = before.teams
+        this.suspended = before.suspended
+        this.failedSuspension = true
+        throw error
+      }
+    }
     return changed
   }
   /** Owner-only CAS. The caller supplies the exact slot and the complete current suspension records. */
