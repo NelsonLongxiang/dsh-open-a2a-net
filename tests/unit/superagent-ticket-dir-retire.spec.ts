@@ -26,6 +26,10 @@ const CREATED = '2026-11-20T08:00:00.000Z'
 const newId = (): string => randomBytes(16).toString('hex')
 const dir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)))
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+/** Whether this git writes a worktree's links as relative paths under worktree.useRelativePaths: 2.48 on. Before that
+ *  it ignores the setting and writes absolute ones, which the other tests here already cover. */
+const relativeWorktrees = (version: string): boolean => { const m = /(\d+)\.(\d+)/.exec(version); return m !== null && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 48)) }
+const gitVersion = execFileSync('git', ['--version'], { encoding: 'utf8' })
 const look = (over: Partial<TicketDirLook> = {}): TicketDirLook => ({ now: LATER, processIds: new Set(), scheduledIds: new Set(), seatCwds: [], git: runGit, ...over })
 const row = (root: string, path: string, layout: TicketDirLayout, ticketId: string, over: Partial<TicketDirRow> = {}): TicketDirRow =>
   ({ ticketId, path, root, layout, state: 'ended', team: '', createdAt: CREATED, endedAt: ENDED, outcome: 'done', ...over })
@@ -116,7 +120,11 @@ describe('retiring a ticket\'s work directory', () => {
     expect(reasons).toEqual(['dirty', 'unpushed', 'detached-unmerged', 'ignored-content'])
   }, 60_000)
 
-  it('removes a worktree git linked by relative paths, with its entry', async () => {
+  it('reads which git versions write relative worktree links', () => {
+    expect(['git version 2.43.0', 'git version 2.47.1.windows.1', 'git version 2.48.0', 'git version 2.54.0 (Apple Git-157)', 'git version 3.0.0'].map(relativeWorktrees)).toEqual([false, false, true, true, true])
+  })
+
+  it.skipIf(!relativeWorktrees(gitVersion))('removes a worktree git linked by relative paths, with its entry', async () => {
     const { root, repo } = workspace()
     const id = newId(), path = join(repo, '.worktrees', id)
     git(repo, '-c', 'worktree.useRelativePaths=true', 'worktree', 'add', '-q', '-b', `b-${id}`, path, 'main')
