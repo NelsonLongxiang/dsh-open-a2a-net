@@ -17,12 +17,48 @@ const joinedWriteFault = {
   failCanvasPrefix: '',
   failCanvasAfterCount: 0,
   canvasWrites: 0,
+  failCanvasDirFsyncPath: '',
+  failCanvasDirFsyncAfterCount: 0,
+  canvasDirFsyncCalls: 0,
+  failCanvasLockRemovePath: '',
+  failCanvasLockRemoveAfterCount: 0,
+  canvasLockRemoveCalls: 0,
   directJoinedWrites: [] as string[],
 }
+const trackedDirFds = new Set<number>()
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return {
     ...fs,
+    openSync: (path: Parameters<typeof fs.openSync>[0], flags: Parameters<typeof fs.openSync>[1], ...rest: unknown[]) => {
+      const fd = (fs.openSync as (...args: unknown[]) => number)(path, flags, ...rest)
+      if (joinedWriteFault.failCanvasDirFsyncPath !== '' && typeof path === 'string' && path === joinedWriteFault.failCanvasDirFsyncPath && flags === 'r') {
+        trackedDirFds.add(fd)
+      }
+      return fd
+    },
+    fsyncSync: (fd: Parameters<typeof fs.fsyncSync>[0]) => {
+      if (trackedDirFds.has(fd)) {
+        joinedWriteFault.canvasDirFsyncCalls += 1
+        if (joinedWriteFault.canvasDirFsyncCalls > joinedWriteFault.failCanvasDirFsyncAfterCount) {
+          throw Object.assign(new Error('EIO: injected canvas directory fsync failure'), { code: 'EIO' })
+        }
+      }
+      return fs.fsyncSync(fd)
+    },
+    closeSync: (fd: Parameters<typeof fs.closeSync>[0]) => {
+      trackedDirFds.delete(fd)
+      return fs.closeSync(fd)
+    },
+    rmSync: (path: Parameters<typeof fs.rmSync>[0], ...rest: unknown[]) => {
+      if (joinedWriteFault.failCanvasLockRemovePath !== '' && typeof path === 'string' && path === joinedWriteFault.failCanvasLockRemovePath) {
+        joinedWriteFault.canvasLockRemoveCalls += 1
+        if (joinedWriteFault.canvasLockRemoveCalls > joinedWriteFault.failCanvasLockRemoveAfterCount) {
+          throw Object.assign(new Error('EACCES: injected canvas lock cleanup failure'), { code: 'EACCES' })
+        }
+      }
+      return (fs.rmSync as (...args: unknown[]) => unknown)(path, ...rest)
+    },
     writeFileSync: (file: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
       if (typeof file === 'string') {
         if (joinedWriteFault.failRenameTarget !== '' && file === joinedWriteFault.failRenameTarget) {
@@ -153,7 +189,14 @@ afterEach(async () => {
   joinedWriteFault.failCanvasPrefix = ''
   joinedWriteFault.failCanvasAfterCount = 0
   joinedWriteFault.canvasWrites = 0
+  joinedWriteFault.failCanvasDirFsyncPath = ''
+  joinedWriteFault.failCanvasDirFsyncAfterCount = 0
+  joinedWriteFault.canvasDirFsyncCalls = 0
+  joinedWriteFault.failCanvasLockRemovePath = ''
+  joinedWriteFault.failCanvasLockRemoveAfterCount = 0
+  joinedWriteFault.canvasLockRemoveCalls = 0
   joinedWriteFault.directJoinedWrites.length = 0
+  trackedDirFds.clear()
   while (mounted.length > 0) await (mounted.pop() as () => Promise<void>)()
 })
 
@@ -488,6 +531,129 @@ describe('#1408 joined roster at the host', () => {
     const canvas = state.canvas as { error?: string; memberSlots: Array<{ name: string; member: string }> }
     expect(canvas.error).toContain('canvas leave rollback persistence failed')
     expect(canvas.memberSlots.filter(slot => slot.name === 'alpha')).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32')('/__dsh_a2a/leave keeps canvas memory aligned with disk and fails closed when directory fsync throws after revokeLocal rename', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-cd112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-cd112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-cd112222' })).body).toMatchObject({ ok: true })
+
+    // Fail directory fsync AFTER revokeLocal has already renamed canvas.json on disk.
+    joinedWriteFault.failCanvasDirFsyncPath = join(m.home, 'a2a')
+    joinedWriteFault.failCanvasDirFsyncAfterCount = 0
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-cd112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-cd112222'] })
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
+    expect((await getOwnerState(m.port, 'session-cd112222')).body).toMatchObject({ ok: true, id: 'session-cd112222', live: true })
+    // Disk already committed the revocation; memory/state must match disk (not stale pre-revoke) and enter fail-closed read-only.
+    const diskCanvas = JSON.parse(readFileSync(join(m.home, 'a2a', 'canvas.json'), 'utf8')) as { revision: number; teams: Array<{ name: string; members: string[] }> }
+    expect(diskCanvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    const state = await getState(m.port)
+    const canvas = state.canvas as { revision: number; error?: string; memberSlots: Array<{ name: string; member: string }>; teams: Array<{ name: string; members: unknown[] }> }
+    expect(canvas.revision).toBe(diskCanvas.revision)
+    expect(canvas.memberSlots.filter(slot => slot.name === 'alpha')).toEqual([])
+    expect(canvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    expect(canvas.error).toContain('canvas directory fsync failed after rename')
+  })
+
+  it('/__dsh_a2a/leave keeps canvas memory aligned with disk and fails closed when lock cleanup throws after revokeLocal rename', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-ce112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-ce112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-ce112222' })).body).toMatchObject({ ok: true })
+
+    // Fail canvas.json.lock removal AFTER revokeLocal has already renamed canvas.json on disk.
+    joinedWriteFault.failCanvasLockRemovePath = join(m.home, 'a2a', 'canvas.json.lock')
+    joinedWriteFault.failCanvasLockRemoveAfterCount = 0
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-ce112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-ce112222'] })
+    expect(readdirSync(join(m.home, 'a2a')).some(name => name.startsWith('joined.json.tmp-'))).toBe(false)
+    const diskCanvas = JSON.parse(readFileSync(join(m.home, 'a2a', 'canvas.json'), 'utf8')) as { revision: number; teams: Array<{ name: string; members: string[] }> }
+    expect(diskCanvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    const state = await getState(m.port)
+    const canvas = state.canvas as { revision: number; error?: string; memberSlots: Array<{ name: string; member: string }>; teams: Array<{ name: string; members: unknown[] }> }
+    expect(canvas.revision).toBe(diskCanvas.revision)
+    expect(canvas.memberSlots.filter(slot => slot.name === 'alpha')).toEqual([])
+    expect(canvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    expect(canvas.error).toContain('canvas lock cleanup failed after rename')
+  })
+
+  it.skipIf(process.platform === 'win32')('/__dsh_a2a/leave keeps restored canvas memory aligned with disk and fails closed when directory fsync throws after rollback rename', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-cf112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-cf112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-cf112222' })).body).toMatchObject({ ok: true })
+
+    // Allow revokeLocal's first canvas write + dir fsync to succeed, fail joined.json rename, then fail dir fsync AFTER rollback rename commits.
+    joinedWriteFault.failRenameTarget = join(m.home, 'a2a', 'joined.json')
+    joinedWriteFault.failCanvasDirFsyncPath = join(m.home, 'a2a')
+    joinedWriteFault.failCanvasDirFsyncAfterCount = 1
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-cf112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(String(failed.body.error)).toContain('injected rename failure on joined.json')
+    expect(String(failed.body.error)).toContain('canvas rollback failed')
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-cf112222'] })
+    // Disk already has the restored pre-revoke member; memory/state must reflect disk (restored, not revoked) and enter fail-closed read-only.
+    const diskCanvas = JSON.parse(readFileSync(join(m.home, 'a2a', 'canvas.json'), 'utf8')) as { revision: number; teams: Array<{ name: string; members: string[] }> }
+    expect(diskCanvas.teams.find(t => t.name === 'alpha')?.members).toEqual(['session-cf112222'])
+    const state = await getState(m.port)
+    const canvas = state.canvas as { revision: number; error?: string; memberSlots: Array<{ name: string; member: string }>; teams: Array<{ name: string; members: unknown[] }> }
+    expect(canvas.revision).toBe(diskCanvas.revision)
+    expect(canvas.memberSlots.some(slot => slot.name === 'alpha' && slot.member === 'session-cf112222')).toBe(true)
+    expect(canvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    expect(canvas.error).toContain('canvas directory fsync failed after rename')
+  })
+
+  it('/__dsh_a2a/leave keeps restored canvas memory aligned with disk and fails closed when lock cleanup throws after rollback rename', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-d0112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-d0112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-d0112222' })).body).toMatchObject({ ok: true })
+
+    // Allow revokeLocal's first canvas write + lock cleanup to succeed, fail joined.json rename, then fail lock cleanup AFTER rollback rename commits.
+    joinedWriteFault.failRenameTarget = join(m.home, 'a2a', 'joined.json')
+    joinedWriteFault.failCanvasLockRemovePath = join(m.home, 'a2a', 'canvas.json.lock')
+    joinedWriteFault.failCanvasLockRemoveAfterCount = 1
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-d0112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(String(failed.body.error)).toContain('injected rename failure on joined.json')
+    expect(String(failed.body.error)).toContain('canvas rollback failed')
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-d0112222'] })
+    const diskCanvas = JSON.parse(readFileSync(join(m.home, 'a2a', 'canvas.json'), 'utf8')) as { revision: number; teams: Array<{ name: string; members: string[] }> }
+    expect(diskCanvas.teams.find(t => t.name === 'alpha')?.members).toEqual(['session-d0112222'])
+    const state = await getState(m.port)
+    const canvas = state.canvas as { revision: number; error?: string; memberSlots: Array<{ name: string; member: string }>; teams: Array<{ name: string; members: unknown[] }> }
+    expect(canvas.revision).toBe(diskCanvas.revision)
+    expect(canvas.memberSlots.some(slot => slot.name === 'alpha' && slot.member === 'session-d0112222')).toBe(true)
+    expect(canvas.teams.find(t => t.name === 'alpha')?.members).toEqual([])
+    expect(canvas.error).toContain('canvas lock cleanup failed after rename')
   })
 
   it('/__dsh_a2a/join fails closed with 503 join-failed when joined.json cannot be persisted over a valid snapshot, and subsequent reads stay consistent', async () => {

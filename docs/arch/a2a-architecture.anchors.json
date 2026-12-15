@@ -5,7 +5,7 @@
   "sources": {
     "src/index.ts": "ea4f2a30edc38863010bf57361ea6a70e87137e9f81d7402c2c0152a35f0027a",
     "src/faces/admin.ts": "5c763601433357755b540ec7420a2312ffb81f9933389b4e7759055a97be3117",
-    "src/canvas-store.ts": "a79ea152becef61aa60a4a85a817ec320220a3bedafa329706769d20f608b67b",
+    "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "a181ad1962997da75422236b9e3a78fdcf98f70a0494dabea211c1a1823ac5be",
     "nexus-stage/src/workbench.ts": "807fdf1ac5f4433430e01a69b34f8a70d49cabcb296deaec35c85ea2cefc5d9b",

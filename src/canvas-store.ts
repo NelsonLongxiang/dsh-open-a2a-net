@@ -144,6 +144,7 @@ export class CanvasStore {
   private disk: string | undefined
   private readOnlyReason = ''
   private lastWriteError = ''
+  private lastWriteReplaced = false
   private failedSuspension = false
   private readonly path: string
   private readonly listeners = new Set<() => void>()
@@ -394,19 +395,24 @@ export class CanvasStore {
   private persist(): void {
     try { this.write(); this.committed = this.serialize(); this.lastWriteError = '' } catch (error) {
       this.lastWriteError = String(error)
-      const previous = JSON.parse(this.committed) as CanvasSnapshot
-      this.teams = previous.teams.map(t => ({ name: t.name, members: [...t.members] }))
-      this.suspended = [...previous.suspendedMembers ?? []]
-      this.memberOwners = { ...previous.memberOwners }
-      this.cliHome = { ...previous.cliHome }; this.cliHomeCleared = new Set(previous.cliHomeCleared)
-      this.roots = new Set(previous.roots ?? [])
-      this.children = Object.fromEntries(Object.entries(previous.children ?? {}).map(([name, list]) => [name, list.map(c => ({ ...c }))]))
-      this.requesters = Object.fromEntries(Object.entries(previous.requesters ?? {}).map(([name, list]) => [name, [...list]]))
-      this.seatKeys = { ...previous.seatKeys }
-      this.labels = new Map(Object.entries(previous.labels ?? {}))
-      this.pairGrants = Object.fromEntries(Object.entries(previous.pairGrants ?? {}).map(([name, grants]) => [name, { ...grants }]))
-      this.requesterPairGrants = Object.fromEntries(Object.entries(previous.requesterPairGrants ?? {}).map(([name, grants]) => [name, { ...grants }]))
-      this.revision = previous.revision ?? 0
+      if (!this.lastWriteReplaced) {
+        const previous = JSON.parse(this.committed) as CanvasSnapshot
+        this.teams = previous.teams.map(t => ({ name: t.name, members: [...t.members] }))
+        this.suspended = [...previous.suspendedMembers ?? []]
+        this.memberOwners = { ...previous.memberOwners }
+        this.cliHome = { ...previous.cliHome }; this.cliHomeCleared = new Set(previous.cliHomeCleared)
+        this.roots = new Set(previous.roots ?? [])
+        this.children = Object.fromEntries(Object.entries(previous.children ?? {}).map(([name, list]) => [name, list.map(c => ({ ...c }))]))
+        this.requesters = Object.fromEntries(Object.entries(previous.requesters ?? {}).map(([name, list]) => [name, [...list]]))
+        this.seatKeys = { ...previous.seatKeys }
+        this.labels = new Map(Object.entries(previous.labels ?? {}))
+        this.pairGrants = Object.fromEntries(Object.entries(previous.pairGrants ?? {}).map(([name, grants]) => [name, { ...grants }]))
+        this.requesterPairGrants = Object.fromEntries(Object.entries(previous.requesterPairGrants ?? {}).map(([name, grants]) => [name, { ...grants }]))
+        this.revision = previous.revision ?? 0
+      } else if (!this.readOnlyReason) {
+        // The file on disk was already replaced: keep memory aligned with committed disk state and fail closed.
+        this.readOnlyReason = 'canvas persistence failed after rename: ' + String(error)
+      }
       throw error
     }
     for (const listener of this.listeners) {
@@ -418,6 +424,7 @@ export class CanvasStore {
     return JSON.stringify({ teams: this.teams, memberOwners: this.memberOwners, suspendedMembers: this.suspended, cliHome: this.cliHome, cliHomeCleared: [...this.cliHomeCleared], roots: [...this.roots], children: this.children, requesters: this.requesters, seatKeys: this.seatKeys, labels: Object.fromEntries(this.labels), pairGrants: this.pairGrants, requesterPairGrants: this.requesterPairGrants, revision: this.revision })
   }
   private write(): void {
+    this.lastWriteReplaced = false
     if (this.readOnlyReason) throw Error(this.readOnlyReason)
     const revision = this.revision + 1
     const snapshot: CanvasSnapshot = { formatVersion: 2, revision,
@@ -439,6 +446,7 @@ export class CanvasStore {
       const lock = this.path + '.lock'
       // Never steal another writer's lock. Diagnostics do not authorize removal.
       try { mkdirSync(lock) } catch (error) { throw Error('canvas lock held at ' + lock + ': ' + JSON.stringify(this.lockInfo()) + ' (' + String(error) + ')') }
+      let hasPrimaryError = false
       try {
         writeFileSync(lock + '/owner.json', JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() }), { mode: 0o600, flag: 'wx' })
         const current = existsSync(this.path) ? readFileSync(this.path, 'utf8') : undefined
@@ -451,19 +459,42 @@ export class CanvasStore {
             if (readFileSync(backup, 'utf8') !== current) throw Error('canvas pre-v2 backup differs; inspect before migration: ' + backup)
           } else this.replaceFile(backup, current)
         }
-        this.replaceFile(this.path, bytes)
-        this.disk = bytes
-      } finally { rmSync(lock, { recursive: true }) }
+        this.replaceFile(this.path, bytes, () => {
+          // Rename of canvas.json just committed on disk: advance disk/revision/committed immediately so any
+          // post-rename failure (directory fsync or lock cleanup) keeps memory aligned with the actual file on disk.
+          this.lastWriteReplaced = true
+          this.disk = bytes
+          this.revision = revision
+          this.committed = this.serialize()
+        })
+      } catch (error) {
+        hasPrimaryError = true
+        throw error
+      } finally {
+        try {
+          rmSync(lock, { recursive: true })
+        } catch (lockError) {
+          if (this.lastWriteReplaced && !this.readOnlyReason) {
+            this.readOnlyReason = 'canvas lock cleanup failed after rename: ' + String(lockError)
+          }
+          if (!hasPrimaryError) throw lockError
+        }
+      }
+    } else {
+      this.revision = revision
     }
-    this.revision = revision
   }
 
-  private replaceFile(target: string, bytes: string): void {
+  private replaceFile(target: string, bytes: string, onReplaced?: () => void): void {
     const temporary = target + '.tmp-' + randomUUID()
+    let renamed = false
+    let hasPrimaryError = false
     try {
       writeFileSync(temporary, bytes, { mode: 0o600, flag: 'wx' })
       const fd = openSync(temporary, 'r+'); try { fsyncSync(fd) } finally { closeSync(fd) }
       renameSync(temporary, target)
+      renamed = true
+      onReplaced?.()
       if (process.platform !== 'win32') {
         try {
           const dir = openSync(dirname(target), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) }
@@ -473,7 +504,19 @@ export class CanvasStore {
           throw error
         }
       }
-    } finally { rmSync(temporary, { force: true }) }
+    } catch (error) {
+      hasPrimaryError = true
+      throw error
+    } finally {
+      try {
+        rmSync(temporary, { force: true })
+      } catch (cleanupError) {
+        if (renamed && !this.readOnlyReason) {
+          this.readOnlyReason = 'canvas post-rename cleanup failed: ' + String(cleanupError)
+        }
+        if (!hasPrimaryError) throw cleanupError
+      }
+    }
   }
   private lockInfo(): { path: string; owner?: unknown; error?: string } | undefined {
     const path = this.path + '.lock'
@@ -556,25 +599,26 @@ export class CanvasStore {
     }
   }
   /** #1408: restore membership and suspension state captured by {@link captureRevokeRollback} and persist it back to disk.
-   *  If persisting the rollback fails, aligns memory with the already-committed disk state, locks the store read-only with an
-   *  explicit error, and rethrows so callers surface the rollback failure instead of swallowing it. */
+   *  On pre-rename failure, persist() restores memory back to the committed (revoked) disk state and we lock read-only.
+   *  On post-rename failure (directory fsync or lock cleanup after rename), persist() keeps memory aligned with the newly
+   *  committed (restored) disk state and locks read-only. In both cases the error is rethrown for callers to surface. */
   restoreRevokeRollback(snap: { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] }): void {
-    const committed = this.captureRevokeRollback()
     this.teams = snap.teams.map(entry => ({ name: entry.name, members: [...entry.members] }))
     this.suspended = snap.suspended.map(row => ({ ...row }))
     try {
       this.persist()
     } catch (error) {
-      this.teams = committed.teams
-      this.suspended = committed.suspended
-      this.readOnlyReason = `canvas leave rollback persistence failed: ${String(error)}`
+      if (!this.lastWriteReplaced) {
+        this.readOnlyReason = `canvas leave rollback persistence failed: ${String(error)}`
+      } else if (!this.readOnlyReason) {
+        this.readOnlyReason = `canvas leave rollback post-rename failed: ${String(error)}`
+      }
       throw error
     }
   }
   /** Durably revoke canvas consent BEFORE join/agent state is removed. */
   revokeLocal(id: string, ownQualified: string | undefined, inferredBare: string | undefined, reason: SuspendedCanvasMember['reason'], team?: string): boolean {
     if (this.readOnlyReason || this.failedSuspension) throw Error(this.state().error)
-    const before = this.captureRevokeRollback()
     let changed = false
     for (const entry of this.teams) {
       if (team !== undefined && entry.name !== team) continue
@@ -588,8 +632,6 @@ export class CanvasStore {
       try {
         this.persist()
       } catch (error) {
-        this.teams = before.teams
-        this.suspended = before.suspended
         this.failedSuspension = true
         throw error
       }
@@ -601,11 +643,10 @@ export class CanvasStore {
     if (this.readOnlyReason || this.failedSuspension) return { ok: false, error: this.state().error }
     const records = this.suspensionOf(team, member)
     if (revision !== this.revision || !records.length || !this.rawMembersOf(team).includes(member) || JSON.stringify(expected) !== JSON.stringify(records)) return { ok: false, error: 'canvas version, member slot or suspension records changed; refresh first' }
-    const old = this.suspended
-    const entry = this.teams.find(t => t.name === team)!, members = entry.members
+    const entry = this.teams.find(t => t.name === team)!
     this.suspended = this.suspended.filter(r => r.team !== team || r.member !== member)
     if (action === 'delete') { entry.members = entry.members.filter(m => m !== member); this.clearPairGrant(team, member) }
-    try { this.persist(); return { ok: true } } catch (error) { this.suspended = old; entry.members = members; return { ok: false, error: String(error) } }
+    try { this.persist(); return { ok: true } } catch (error) { return { ok: false, error: String(error) } }
   }
 
   /** Frozen, operator-linked CLI home; undefined means unknown or ambiguous. */
