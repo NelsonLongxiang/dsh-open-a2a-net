@@ -30,4 +30,15 @@ describe('#57 forward counts under a failing ledger write', () => {
     expect(l.resolveFromMessage('[A2A receipt] task fwd-2 done', judge)).toBeDefined()
     expect(l.forwardTotals()).toMatchObject({ settled: 2, settledOnChain: 2 })
   })
+  it('a booking whose write fails counts nothing, and the retry counts the forward once', () => {
+    const l = new TaskLedger(join(mkdtempSync(join(tmpdir(), 'fwd-rb-')), 'tasks.json'))
+    disk.fail = true
+    expect(() => forward(l, 'fwd-book')).toThrow()
+    expect(l.forwardTotals()).toEqual({ dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
+    expect(l.list()).toEqual([])
+    disk.fail = false
+    forward(l, 'fwd-book')
+    expect(l.forwardTotals().dispatched).toBe(1)
+    expect(l.list()).toHaveLength(1)
+  })
 })

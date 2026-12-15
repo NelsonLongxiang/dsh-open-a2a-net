@@ -7,13 +7,13 @@ import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { ghostNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
-import { bootNode, reservePort, runContext, tmpHome, preseedNodeKey } from './harness.ts'
+import { bootNode, reservePort, runContext, tmpHome, preseedNodeKey, steerText } from './harness.ts'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 const id='session-aaaaaaaa11112222',bare='dsh/aaaaaaaa'
 // #334 forbids new bare writes. These tests deliberately start from historical snapshots.
 const legacyHome=(members:string[]=[bare],owners:Record<string,string>={})=>{const home=tmpHome();mkdirSync(join(home,'a2a'),{recursive:true});writeFileSync(join(home,'a2a/canvas.json'),JSON.stringify({teams:[{name:'ops',members}],...(Object.keys(owners).length?{memberOwners:owners}:{})}));return home}
-const post=async(base:string,path:string,body:unknown)=>{const res=await fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:res.status,body:await res.json()}}
-const state=async(base:string)=>await fetch(base+'/__dsh_a2a/state').then(r=>r.json())
+const post=async(base:string,path:string,body:unknown,signal?:AbortSignal)=>{const res=await fetch(base+path,{signal,method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:res.status,body:await res.json()}}
+const state=async(base:string,signal?:AbortSignal)=>await fetch(base+'/__dsh_a2a/state',{signal}).then(r=>r.json())
 const route=async(n:Awaited<ReturnType<typeof bootNode>>,message:string)=>await n.ctx.tools.get('a2a_route')!.execute({team:'dsh/canvas/ops',message},{signal:new AbortController().signal} as never) as any
 describe('#335 real canvas lifecycle',()=>{
  it('#338 B1 a stale lock and stale local member do not break boot or repeated state polling',async()=>{
@@ -148,36 +148,47 @@ describe('#335 real canvas lifecycle',()=>{
  for(const action of ['leave','remove','archive'])it(action+' suspends inferred bare slots, persists them and requires exact owner restore',async()=>{
   const a=await bootNode({name:'A335',home:legacyHome(),session:'A335-'+action,team:'dsh',agentId:id,sessionNodes:true})
   let restarted:Awaited<ReturnType<typeof bootNode>>|undefined
+  let firstClose: Promise<void> | undefined
+  // Leave time for fixture teardown if a loopback request stalls.
+  const signal = AbortSignal.timeout(12_000)
+  const send = (base: string, path: string, body: unknown) => post(base, path, body, signal)
+  const readState = (base: string) => state(base, signal)
   try{
-   await post(a.baseUrl,'/__dsh_a2a/join',{id})
-   await post(a.baseUrl,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:bare})
-   const before=await state(a.baseUrl)
+   await send(a.baseUrl,'/__dsh_a2a/join',{id})
+   await send(a.baseUrl,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:bare})
+   const before=await readState(a.baseUrl)
    expect(before.canvas.canvasLegacyBareMembers).toBe(true);expect(before.canvas.legacyBareMembers).toBe(1)
-   const routed=await post(a.baseUrl,'/__dsh_a2a/dispatch',{team:'dsh/canvas/ops',message:'before leave'})
+   const routed=await send(a.baseUrl,'/__dsh_a2a/dispatch',{team:'dsh/canvas/ops',message:'before leave'})
    expect(routed.body.ok).toBe(true)
-   const used=await state(a.baseUrl);expect(used.canvas.legacyInferenceResolutions).toBeGreaterThan(0)
-   const poll=await state(a.baseUrl);expect(poll.canvas.legacyInferenceResolutions).toBe(used.canvas.legacyInferenceResolutions)
-   if(action==='leave')expect((await post(a.baseUrl,'/__dsh_a2a/leave',{id})).status).toBe(200)
-   else if(action==='remove')expect((await post(a.baseUrl,'/__dsh_a2a/canvas',{action:'remove-member',name:'ops',id})).body.ok).toBe(true)
+   const used=await readState(a.baseUrl);expect(used.canvas.legacyInferenceResolutions).toBeGreaterThan(0)
+   const poll=await readState(a.baseUrl);expect(poll.canvas.legacyInferenceResolutions).toBe(used.canvas.legacyInferenceResolutions)
+   if(action==='leave')expect((await send(a.baseUrl,'/__dsh_a2a/leave',{id})).status).toBe(200)
+   else if(action==='remove')expect((await send(a.baseUrl,'/__dsh_a2a/canvas',{action:'remove-member',name:'ops',id})).body.ok).toBe(true)
    else a.ctx.provide('workspaceRegistry',{archivedSessionIds:[id]} as never)
-   const after=await state(a.baseUrl)
+   const after=await readState(a.baseUrl)
    expect(after.canvas.suspendedMembersCount).toBe(1)
    expect(after.canvas.teams.find((t:any)=>t.name==='ops').members).toEqual([])
    expect(after.canvas.retainedMembers).toContainEqual(expect.objectContaining({team:'ops',member:bare,suspended:true}))
    const disk=JSON.parse(readFileSync(join(a.home,'a2a/canvas.json'),'utf8'))
    expect(disk.teams[0].members).toEqual([bare]);expect(disk.suspendedMembers[0].reason).toBe(action)
-   await a.dispose()
+   await (firstClose ??= a.dispose())
    restarted=await bootNode({name:'A335',session:'A335-'+action,team:'dsh',agentId:id,sessionNodes:true,home:a.home})
-   await post(restarted.baseUrl,'/__dsh_a2a/join',{id})
-   await post(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:bare})
-   expect((await post(restarted.baseUrl,'/__dsh_a2a/dispatch',{team:'dsh/canvas/ops',message:'after rejoin'})).body.ok).toBe(false)
-   const current=await state(restarted.baseUrl),records=current.canvas.suspendedMembers
-   expect((await post(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'restore-suspended',name:'ops',id:bare,revision:current.canvas.revision-1,expected:records})).body.ok).toBe(false)
-   expect((await post(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'restore-suspended',name:'ops',id:bare,revision:current.canvas.revision,expected:records})).body.ok).toBe(true)
-   const restored=await route(restarted,'owner restored')
-   expect(restored.ok,JSON.stringify(restored)).toBe(true)
-  }finally{await restarted?.dispose();await a.dispose()}
- },20000)
+   await send(restarted.baseUrl,'/__dsh_a2a/join',{id})
+   await send(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'add-member',name:'ops',id:bare})
+   expect((await send(restarted.baseUrl,'/__dsh_a2a/dispatch',{team:'dsh/canvas/ops',message:'after rejoin'})).body.ok).toBe(false)
+   const current=await readState(restarted.baseUrl),records=current.canvas.suspendedMembers
+   expect((await send(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'restore-suspended',name:'ops',id:bare,revision:current.canvas.revision-1,expected:records})).body.ok).toBe(false)
+   expect((await send(restarted.baseUrl,'/__dsh_a2a/canvas',{action:'restore-suspended',name:'ops',id:bare,revision:current.canvas.revision,expected:records})).body.ok).toBe(true)
+   // This case covers restored delivery. Waiting for a final reply adds unrelated work.
+   const restored = await restarted.ctx.tools.get('a2a_route')!.execute(
+     { team: 'dsh/canvas/ops', message: 'owner restored', async: true }, { signal } as never,
+   ) as { ok: boolean }
+   expect(restored.ok, JSON.stringify(restored)).toBe(true)
+   await vi.waitFor(() => expect(restarted!.steered.map(steerText).filter(text => text.includes('owner restored'))).toHaveLength(1))
+  } finally {
+   await Promise.all([firstClose ??= a.dispose(), restarted?.dispose()])
+  }
+ },20_000)
  it('failed durable suspension refuses leave, keeps join and cannot serve canvas rows',async()=>{
   const a=await bootNode({name:'A335fail',home:legacyHome(),session:'A335fail',team:'dsh',agentId:id,sessionNodes:true})
   try{

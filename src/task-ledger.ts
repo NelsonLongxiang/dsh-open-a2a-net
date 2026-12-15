@@ -389,8 +389,13 @@ export class TaskLedger {
       ...birthFacts(peer, birth, team, sender, this.now(), this.warn),
       status: 'pending' as const,
     }, ...this.tasks]
+    if (this.noteForwardBirth(birth)) this.forwardCounts = { ...this.forwardCounts, dispatched: this.forwardCounts.dispatched + 1 }
     this.trimOwed()
     this.persist()
+  }
+
+  private noteForwardBirth(birth?: OutboundBirth): boolean {
+    return birth?.forwarded === true
   }
 
   track(taskId: string, team: string, peer: string, contextId?: string, brief?: string, sender?: Sender, birth?: OutboundBirth): void {
@@ -413,6 +418,7 @@ export class TaskLedger {
       ...birthFacts(peer, birth, team, sender, this.now(), this.warn),
       status: 'pending' as const,
     }, ...this.tasks]
+    if (this.noteForwardBirth(birth)) this.forwardCounts = { ...this.forwardCounts, dispatched: this.forwardCounts.dispatched + 1 }
     this.trimOwed()
     this.persist()
   }
@@ -890,7 +896,7 @@ export class TaskLedger {
     return [...this.refusals]
   }
 
-  /** #57 probe: how many forwarded rows settled (on/off the settlement chain) or were cancelled/abandoned, ever. */
+  /** #57 probe: how many forwarded rows were booked, settled (on/off the settlement chain) or were cancelled/abandoned, ever. */
   forwardTotals(): ForwardCounts {
     return { ...this.forwardCounts }
   }
@@ -1298,8 +1304,8 @@ export class TaskLedger {
 }
 
 /** #57 probe: lifetime counts of forwarded rows (see TaskLedger.forwardTotals). */
-export interface ForwardCounts { settled: number; settledOnChain: number; settledOffChain: number; refused: number }
-export const EMPTY_FORWARD_COUNTS: Readonly<ForwardCounts> = Object.freeze({ settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
+export interface ForwardCounts { dispatched: number; settled: number; settledOnChain: number; settledOffChain: number; refused: number }
+export const EMPTY_FORWARD_COUNTS: Readonly<ForwardCounts> = Object.freeze({ dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 })
 /**
  * Count one archived row: only a forwarded row counts. A receipt settles it, on the chain unless its settler was
  * off-chain (a row with no settledBy predates settlement judgement and counts off-chain); a cancel or abandon is
@@ -1319,5 +1325,5 @@ export function parseForwardCounts(raw: unknown): ForwardCounts {
   if (raw === null || typeof raw !== 'object') return { ...EMPTY_FORWARD_COUNTS }
   const r = raw as Record<string, unknown>
   const n = (v: unknown): number => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : 0
-  return { settled: n(r.settled), settledOnChain: n(r.settledOnChain), settledOffChain: n(r.settledOffChain), refused: n(r.refused) }
+  return { dispatched: n(r.dispatched), settled: n(r.settled), settledOnChain: n(r.settledOnChain), settledOffChain: n(r.settledOffChain), refused: n(r.refused) }
 }

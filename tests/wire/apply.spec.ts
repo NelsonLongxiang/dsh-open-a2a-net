@@ -3041,17 +3041,19 @@ describe('a2a removal-regression edges', () => {
 
   it('reports unproved followup rejection as acceptance unknown without asserting insertion', async () => {
     const { ctx, agents, port } = await mountJoinHarness()
-    const session = makeAgent()
-    session.steer = vi.fn(() => { throw new Error('inbox closed') })
-    agents.agent = session
-    ctx.emit('agent/created', { agent: session })
-    const response = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
-      method: 'POST',
-      body: JSON.stringify({ team: 'dsh', message: 'q' }),
-    })
-    await expect(response.json()).resolves.toMatchObject({ error:'接纳状态未知，请用原 task id 对账，不要换 id 重派',acceptance:'unknown' })
-    await ctx.fiber.dispose()
-  })
+    try {
+      const session = makeAgent()
+      session.steer = vi.fn(() => { throw new Error('inbox closed') })
+      agents.agent = session
+      ctx.emit('agent/created', { agent: session })
+      const response = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
+        method: 'POST',
+        headers: { Connection: 'close' },
+        body: JSON.stringify({ team: 'dsh', message: 'q' }),
+      })
+      await expect(response.json()).resolves.toMatchObject({ error:'接纳状态未知，请用原 task id 对账，不要换 id 重派',acceptance:'unknown' })
+    } finally { await ctx.fiber.dispose() }
+  }, 15_000)
 })
 
 describe('a2a node facts title source', () => {

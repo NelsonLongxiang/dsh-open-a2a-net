@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { signOriginClaim } from '../../src/origin-claim.ts'
-import { bootNode, reservePort, type MeshNode } from './harness.ts'
+import { bootNode, bootWithRetry, reservePort, type MeshNode } from './harness.ts'
 
 const LINK = 'link-key-a-b-0123456789abcdef'
 const keyOf = (node: MeshNode) => createPrivateKey(readFileSync(join(node.home, 'a2a', 'node-key.pem'), 'utf8'))
@@ -19,11 +19,20 @@ const claim = (signer: MeshNode, zone: string, url: string, method: string, body
   signOriginClaim({ url, method, ...(body !== undefined ? { body } : {}) }, { caller: zone, callerUrl: signer.baseUrl, privateKey: keyOf(signer), unbound: false, now: Date.now() })
 
 async function trio() {
-  const pa = await reservePort(), pb = await reservePort(), pc = await reservePort()
-  const a = await bootNode({ name: 'A', session: 'link-a', team: 'alpha', port: pa, sessionNodes: true, apiKey: 'fleet-key-of-a', peers: ['http://127.0.0.1:' + pb], linkKeys: { ['http://127.0.0.1:' + pb]: LINK }, cardCacheTtlMs: 0 })
-  const b = await bootNode({ name: 'B', session: 'link-b', team: 'beta', port: pb, sessionNodes: true, apiKey: 'dedicated-key-of-b', peers: [a.baseUrl], linkKeys: { [a.baseUrl]: LINK }, cardCacheTtlMs: 0 })
-  const c = await bootNode({ name: 'C', session: 'link-c', team: 'gamma', port: pc, sessionNodes: true, cardCacheTtlMs: 0 })
-  return { a, b, c }
+  return bootWithRetry(async () => {
+    const pb = await reservePort()
+    const a = await bootNode({ name: 'A', session: 'link-a', team: 'alpha', sessionNodes: true, apiKey: 'fleet-key-of-a', peers: ['http://127.0.0.1:' + pb], linkKeys: { ['http://127.0.0.1:' + pb]: LINK }, cardCacheTtlMs: 0 })
+    let b: MeshNode | undefined
+    try {
+      b = await bootNode({ name: 'B', session: 'link-b', team: 'beta', port: pb, sessionNodes: true, apiKey: 'dedicated-key-of-b', peers: [a.baseUrl], linkKeys: { [a.baseUrl]: LINK }, cardCacheTtlMs: 0 })
+      const c = await bootNode({ name: 'C', session: 'link-c', team: 'gamma', sessionNodes: true, cardCacheTtlMs: 0 })
+      return { a, b, c }
+    } catch (error) {
+      await b?.dispose()
+      await a.dispose()
+      throw error
+    }
+  })
 }
 
 describe('#317 link keys on the peer faces', () => {
@@ -85,10 +94,9 @@ describe('#317 link keys on the peer faces', () => {
     } finally { await a.dispose(); await b.dispose(); await c.dispose() }
   })
   it('review of #318 R3: one key shared by two links admits each peer by its own verified origin', async () => {
-    const pa = await reservePort(), pb = await reservePort(), pc = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'dup-a', team: 'alpha', port: pa, sessionNodes: true, cardCacheTtlMs: 0 })
-    const c = await bootNode({ name: 'C', session: 'dup-c', team: 'gamma', port: pc, sessionNodes: true, cardCacheTtlMs: 0 })
-    const b = await bootNode({ name: 'B', session: 'dup-b', team: 'beta', port: pb, sessionNodes: true, apiKey: 'dedicated-key-of-b', linkKeys: { [a.baseUrl]: LINK, [c.baseUrl]: LINK }, cardCacheTtlMs: 0 })
+    const a = await bootNode({ name: 'A', session: 'dup-a', team: 'alpha', sessionNodes: true, cardCacheTtlMs: 0 })
+    const c = await bootNode({ name: 'C', session: 'dup-c', team: 'gamma', sessionNodes: true, cardCacheTtlMs: 0 })
+    const b = await bootNode({ name: 'B', session: 'dup-b', team: 'beta', sessionNodes: true, apiKey: 'dedicated-key-of-b', linkKeys: { [a.baseUrl]: LINK, [c.baseUrl]: LINK }, cardCacheTtlMs: 0 })
     try {
       const log = b.baseUrl + '/a2a/log?caller_session=x%2F11111111&id=none'
       const get = (signer: MeshNode, zone: string) => fetch(log, { headers: { 'X-API-Key': LINK, ...claim(signer, zone, b.baseUrl + '/a2a/log', 'GET') } }).then(r => r.status)
@@ -115,7 +123,7 @@ describe('#317 link keys on the peer faces', () => {
     const bouncer = createServer((req, res) => { res.writeHead(302, { Location: thirdUrl + (req.url ?? '/') }); res.end() })
     await new Promise<void>(resolve => bouncer.listen(0, '127.0.0.1', resolve))
     const peerUrl = 'http://127.0.0.1:' + String((bouncer.address() as AddressInfo).port)
-    const a = await bootNode({ name: 'A', session: 'redir-a', team: 'alpha', port: await reservePort(), sessionNodes: true, apiKey: 'fleet-key-of-a', peers: [peerUrl], linkKeys: { [peerUrl]: LINK }, cardCacheTtlMs: 0 })
+    const a = await bootNode({ name: 'A', session: 'redir-a', team: 'alpha', sessionNodes: true, apiKey: 'fleet-key-of-a', peers: [peerUrl], linkKeys: { [peerUrl]: LINK }, cardCacheTtlMs: 0 })
     try {
       const url = a.baseUrl + '/__dsh_a2a/remote-session-log?peer=' + encodeURIComponent(peerUrl) + '&id=none'
       const body = await (await fetch(url, { headers: { 'X-API-Key': 'fleet-key-of-a' } })).json() as { ok?: boolean }
@@ -123,6 +131,12 @@ describe('#317 link keys on the peer faces', () => {
       await fetch(a.baseUrl + '/__dsh_a2a/state', { headers: { 'X-API-Key': 'fleet-key-of-a' } }) // card refresh through the client
       await new Promise(resolve => setTimeout(resolve, 300))
       expect(seen).toEqual([])
-    } finally { await a.dispose(); third.close(); bouncer.close() }
+    } finally {
+      await a.dispose()
+      await Promise.all([
+        new Promise<void>(resolve => third.close(() => resolve())),
+        new Promise<void>(resolve => bouncer.close(() => resolve())),
+      ])
+    }
   })
 })

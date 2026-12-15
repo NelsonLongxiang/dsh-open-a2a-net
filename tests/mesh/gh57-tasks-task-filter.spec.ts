@@ -105,7 +105,7 @@ describe('#57 a2a-net tasks --task <id>', () => {
       expect(plainHit.stdout).toContain(targetId)
       expect(plainHit.stdout).not.toContain('direct-noise-0')
       expect(plainHit.stdout).not.toContain('direct-other-pending')
-      expect(plainHit.stdout).toContain('forward: on settled 1 (on-chain 1) refused 0')
+      expect(plainHit.stdout).toContain('forward: on dispatched 0 settled 1 (on-chain 1) refused 0')
 
       // JSON mode returns exact filtered tiers + taskId + host summary blocks.
       const jsonHit = await runCli(cliHome, ['tasks', '--task', targetId, '--json', '--home', homeUrl])

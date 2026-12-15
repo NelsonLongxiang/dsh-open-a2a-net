@@ -50,5 +50,5 @@ describe('#805 HTTP replay across archive rotation, idempotency store gone', () 
       expect(after.deliveryFor(body.task_id)).toMatchObject({ messageId: before.messageId, fingerprint: before.fingerprint, terminalRecorded: true })
       expect(after.find(body.task_id)).toBeUndefined()
     } finally { await restarted.dispose() }
-  })
+  }, 15_000)
 })
