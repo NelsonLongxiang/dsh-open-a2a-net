@@ -245,12 +245,26 @@ export class WakeCoordinator<T> {
   }
 
   check(id: string, path: WakePath): WakeAdmission {
+    const config = this.deps.config()
+    if (isSessionWakeExcluded(id, config.excludeSessions)) {
+      return checkWakeAdmission({ sessionId: id, path, config, rssBytes: 0 })
+    }
+    const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
+      ? config.memoryBudgetMiB
+      : 0
+    const rssBytes = budgetMiB > 0 ? this.deps.readRssBytes() : 0
+    if (budgetMiB > 0 && rssBytes >= budgetMiB * MIB) {
+      return checkWakeAdmission({ sessionId: id, path, config, rssBytes })
+    }
+    const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
+      ? config.maxLogMiB
+      : 0
     return checkWakeAdmission({
       sessionId: id,
       path,
-      config: this.deps.config(),
-      logSizeBytes: this.deps.readLogSizeBytes(id),
-      rssBytes: this.deps.readRssBytes(),
+      config,
+      ...(maxLogMiB > 0 ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
+      rssBytes,
     })
   }
 

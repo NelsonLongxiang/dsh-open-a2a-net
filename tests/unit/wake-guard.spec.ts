@@ -194,6 +194,37 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     coord.dispose()
   })
 
+  it('skips readLogSizeBytes completely under default config (maxLogMiB=0) across 1,000 admission checks and wakes', async () => {
+    let maxLogMiB = 0
+    let excludeSessions: string[] = []
+    const readLogSizeBytes = vi.fn(() => 200 * MIB)
+    const readRssBytes = vi.fn(() => 500 * MIB)
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ excludeSessions, maxLogMiB, maxConcurrent: 0, memoryBudgetMiB: 0 }),
+      readRssBytes,
+      readLogSizeBytes,
+      startMaterialize: (id) => Promise.resolve(`agent:${id}`),
+    })
+
+    const paths = ['boot', 'reconcile', 'route'] as const
+    for (let i = 0; i < 1_000; i += 1) {
+      const admission = coord.check(`session-${String(i)}`, paths[i % 3]!)
+      expect(admission).toEqual({ allow: true })
+    }
+    expect(await coord.enqueue('session-wake-1', 'route', 'foreground')!).toBe('agent:session-wake-1')
+    expect(readLogSizeBytes).toHaveBeenCalledTimes(0)
+    expect(readRssBytes).toHaveBeenCalledTimes(0)
+
+    // Once maxLogMiB > 0, excluded sessions still skip disk stat, while non-excluded sessions query log size.
+    maxLogMiB = 100
+    excludeSessions = ['session-excluded']
+    expect(coord.check('session-excluded', 'route')).toMatchObject({ allow: false, reason: 'excluded' })
+    expect(readLogSizeBytes).toHaveBeenCalledTimes(0)
+    expect(coord.check('session-checked', 'route')).toMatchObject({ allow: false, reason: 'log-too-large' })
+    expect(readLogSizeBytes).toHaveBeenCalledTimes(1)
+    coord.dispose()
+  })
+
   it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and holds queued wakes on memory budget until RSS recovers', async () => {
     let rssBytes = 1_000 * MIB
     let current = 0
