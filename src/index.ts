@@ -192,7 +192,7 @@ import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
-import { projectTranscriptEvents } from './session-transcript.ts'
+import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
 import { controlRefusalNext, hostControlRouteRefusalNext } from './control-refusal.ts'
 import { registerFileFaces } from './faces/files.ts'
@@ -1787,10 +1787,46 @@ export function apply(ctx: Context, bootConfig: Config): void {
     return Array.isArray(session.events) ? (session.events as readonly (SessionEventLike | undefined)[]) : []
   }
 
+  /** #990: O(1) zero-copy event count when the host Session exposes `seq`, falling back to `sessionEventsOf`. */
+  function sessionEventCountOf(agent: Agent): number {
+    const session = agent.session as { seq?: unknown; snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } | undefined
+    if (session === undefined) return 0
+    if (typeof session.seq === 'number' && Number.isSafeInteger(session.seq) && session.seq >= 0) return session.seq
+    return sessionEventsOf(agent).length
+  }
+
+  /** #990: O(1) zero-copy single-event read when the host Session exposes `eventAt`, falling back to `sessionEventsOf`. */
+  function sessionEventAtOf(agent: Agent, index: number): SessionEventLike | undefined {
+    if (index < 0) return undefined
+    const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
+    if (typeof session?.eventAt === 'function') {
+      try { return session.eventAt(index) as SessionEventLike | undefined } catch { /* fall through */ }
+    }
+    return sessionEventsOf(agent)[index]
+  }
+
+  /** #990: collapse whitespace into at most `cap` chars without allocating a full-string regex copy on multi-MB text. */
+  function collapseSummary(raw: string, cap: number): string {
+    let out = ''
+    let inSpace = true
+    for (let i = 0; i < raw.length && out.length < cap; i += 1) {
+      const ch = raw[i]!
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || /\s/.test(ch)) {
+        if (!inSpace) {
+          out += ' '
+          inSpace = true
+        }
+      } else {
+        out += ch
+        inSpace = false
+      }
+    }
+    return out.endsWith(' ') ? out.slice(0, -1) : out
+  }
+
   function sessionTitleOf(agent: Agent): string | undefined {
-    const events = sessionEventsOf(agent)
-    const length = events.length
-    const tail = length > 0 ? events[length - 1] : undefined
+    const length = sessionEventCountOf(agent)
+    const tail = length > 0 ? sessionEventAtOf(agent, length - 1) : undefined
     const cached = titleCache.get(agent)
     if (cached !== undefined && cached.length === length && cached.tail === tail) return cached.title
     const title = ctx.get('sessionTitle')?.get(agent.session)?.title
@@ -1847,35 +1883,37 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const RECENT_ACTIVITY_SCAN_LIMIT = 500
 
   function recentActivityOf(agent: Agent): string {
-    const events = sessionEventsOf(agent)
-    const length = events.length
-    const tail = length > 0 ? events[length - 1] : undefined
+    const length = sessionEventCountOf(agent)
+    const tail = length > 0 ? sessionEventAtOf(agent, length - 1) : undefined
     const cached = recentActivityCache.get(agent)
     if (cached !== undefined && cached.length === length && cached.tail === tail) return cached.value
-    const value = scanRecentActivity(events.filter((event): event is { type?: string } => event !== undefined))
-    recentActivityCache.set(agent, { length, tail, value })
-    return value
-  }
-
-  function scanRecentActivity(events: readonly ({ type?: string } | undefined)[]): string {
-    const floor = Math.max(0, events.length - RECENT_ACTIVITY_SCAN_LIMIT)
-    for (let index = events.length - 1; index >= floor; index -= 1) {
-      const event = events[index]
+    const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
+    const useDirect = typeof session?.eventAt === 'function'
+    const fallbackEvents = useDirect ? undefined : sessionEventsOf(agent)
+    const effectiveLength = useDirect ? length : fallbackEvents!.length
+    const floor = Math.max(0, effectiveLength - RECENT_ACTIVITY_SCAN_LIMIT)
+    let value = 'no activity yet'
+    for (let index = effectiveLength - 1; index >= floor; index -= 1) {
+      const event = useDirect ? sessionEventAtOf(agent, index) : fallbackEvents![index]
       if (event === undefined) continue
       const blocks = event.type === 'user/message'
-        ? (event as { data: { content: Array<{ type: string; text?: string }> } }).data.content
+        ? (event as { data?: { content?: ReadonlyArray<{ type?: string; text?: string }> } }).data?.content
         : event.type === 'assistant/message'
-          ? (event as { data: { message: { content: Array<{ type: string; text?: string }> } } }).data.message.content
+          ? (event as { data?: { message?: { content?: ReadonlyArray<{ type?: string; text?: string }> } } }).data?.message?.content
           : undefined
-      const text = blocks
-        ?.filter((block): block is { type: 'text'; text: string } => block.type === 'text')
-        .map(block => block.text)
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      if (text !== undefined && text !== '') return text.slice(0, 160)
+      if (blocks === undefined) continue
+      let snippet = ''
+      for (const block of blocks) {
+        if (block?.type !== 'text' || typeof block.text !== 'string' || block.text === '') continue
+        const part = collapseSummary(block.text, 160 - snippet.length)
+        if (part === '') continue
+        snippet = snippet === '' ? part : `${snippet} ${part}`.slice(0, 160)
+        if (snippet.length >= 160) break
+      }
+      if (snippet !== '') { value = snippet; break }
     }
-    return 'no activity yet'
+    recentActivityCache.set(agent, { length, tail, value })
+    return value
   }
 
   /**
@@ -2756,11 +2794,24 @@ export function apply(ctx: Context, bootConfig: Config): void {
     revokeFiles: (id, files, canvas, to) => { for (const file of files) { blobStore.revoke(file.sha256, `${config.team}/canvas/${canvas}`, id); if (to !== '') blobStore.revoke(file.sha256, to, id) } },
     // #931 R1d: a loaded session's own events as turns, for the observer's context read; one not loaded here answers no-log.
     sessionTurns: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectTranscriptEvents(sessionEventsOf(agent)) },
+    sessionRecentTurns: (id, opts) => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : projectRecentTranscriptEvents(sessionEventsOf(agent), opts) },
     // #1259: of the input lines, only those whose author the host proves are shown; the rest stay redacted.
     observerContextAgentKinds: OBSERVER_VISIBLE_INPUT_KINDS,
     // #931 R1e: the summary view's facts about a loaded seat: counts and a reason kind, never a message.
     seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
-    sessionStopReason: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent)) },
+    sessionStopReason: id => {
+      const agent = sessionNodes.get(id)
+      if (agent === undefined) return undefined
+      const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
+      if (typeof session?.eventAt === 'function') {
+        for (let i = sessionEventCountOf(agent) - 1; i >= 0; i -= 1) {
+          const ev = sessionEventAtOf(agent, i)
+          if (ev?.type === 'turn/end') return typeof ev.data?.reason?.kind === 'string' ? ev.data.reason.kind : undefined
+        }
+        return undefined
+      }
+      return lastTurnReason(sessionEventsOf(agent))
+    },
     seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
     teamSend: teamCanvasSend,
@@ -3003,9 +3054,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
     const endedTurnOf = (agent: Agent): number | undefined => {
-      const events = sessionEventsOf(agent)
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const e = events[i] as { type?: unknown; data?: { turn?: unknown } } | undefined
+      const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
+      const useDirect = typeof session?.eventAt === 'function'
+      const fallback = useDirect ? undefined : sessionEventsOf(agent)
+      const len = useDirect ? sessionEventCountOf(agent) : fallback!.length
+      for (let i = len - 1; i >= 0; i -= 1) {
+        const e = (useDirect ? sessionEventAtOf(agent, i) : fallback![i]) as { type?: unknown; data?: { turn?: unknown } } | undefined
         if (e?.type === 'turn/end' && typeof e.data?.turn === 'number') return e.data.turn
         if (e?.type === 'turn/start') return undefined
       }
@@ -3643,7 +3697,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // waiter itself fires at most once per armed task, which is the dedup.
       const row = taskLedger.list().find(entry => entry.taskId === taskId)
       if (row !== undefined && (row.status !== 'pending' || activeDelegationHolder(row).holder !== sessionTeamOf(target))) return
-      const summary = `${finalText.trim().replace(/\s+/g, ' ').slice(0, SUMMARY_CAP) || 'done'} (auto)`
+      const summary = `${collapseSummary(finalText, SUMMARY_CAP) || 'done'} (auto)`
       // v2 envelope projection: header stays byte-compatible for every
       // legacy correlator; the machine JSON rides exactly one following line.
       // #114 S5 binding: onBehalfOf names the session that did the work (the

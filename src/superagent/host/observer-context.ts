@@ -17,7 +17,7 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/observer-context
  */
 
-import type { TranscriptTurn } from '../../session-transcript.ts'
+import type { RecentTranscriptProjection, TranscriptTurn } from '../../session-transcript.ts'
 import { credentialAccess, redactedPreview } from './credential-audit.ts'
 
 export const OBSERVER_CONTEXT_TURNS_DEFAULT = 5
@@ -196,6 +196,8 @@ export interface ObserverContextDeps {
   /** The team and role of a session, or undefined when it is on no team here. */
   readonly seat: (session: string) => { readonly team: string; readonly role: string } | undefined
   readonly turnsOf: (session: string) => readonly TranscriptTurn[] | undefined
+  /** #990: optional bounded tail reader; when supplied, avoids projecting full session text for summary/errors/tail views. */
+  readonly recentTurnsOf?: (session: string, options: { readonly maxTurns: number; readonly includeText: boolean }) => RecentTranscriptProjection | undefined
   readonly factsOf: (session: string) => SeatFacts
   /** Whether the session is restricted: what it holds is never paraphrased. A check that throws reads as restricted. */
   readonly restricted?: (session: string) => boolean
@@ -229,23 +231,30 @@ export function readObserverContext(deps: ObserverContextDeps, actor: string, ar
   if (view !== 'summary' && view !== 'turns' && view !== 'errors') return { ok: false, code: 'view', error: 'view is summary, turns or errors' }
   const count = parseContextTurns(args.turns)
   if (count === undefined) return { ok: false, code: 'turns', error: `turns is an integer from 1 to ${String(OBSERVER_CONTEXT_TURNS_MAX)}` }
-  const log = deps.turnsOf(session)
+  let restricted = false
+  try { restricted = deps.restricted?.(session) === true } catch { restricted = true }
+  const recent = deps.recentTurnsOf !== undefined
+    ? deps.recentTurnsOf(session, {
+      maxTurns: restricted || view === 'summary' ? 0 : count,
+      includeText: !restricted && view === 'turns',
+    })
+    : undefined
+  const log = deps.recentTurnsOf !== undefined ? recent?.turns : deps.turnsOf(session)
   const record = (answer: ObserverContextResult): ObserverContextResult => {
     let written = false
     try { written = deps.audit({ kind: 'observer.context.read', team, actor, target: session, view, turns: view === 'summary' ? 0 : count, bytes: bytesOf(answer) }) === true } catch { written = false }
     return written ? answer : { ok: false, code: 'audit-unavailable', error: 'the read could not be audited, so it is not returned' }
   }
-  let restricted = false
-  try { restricted = deps.restricted?.(session) === true } catch { restricted = true }
   if (restricted) {
-    const at = lastActivityOf(log)
-    return record({ ok: false, code: 'restricted', error: 'that session is restricted: what it holds is not read out', session, role: seat.role, turnCount: log === undefined ? null : log.length, lastActivityAt: at === undefined || !Number.isFinite(at) ? null : new Date(at).toISOString() })
+    const at = deps.recentTurnsOf !== undefined ? recent?.lastActivityAt : lastActivityOf(log)
+    const turnCount = deps.recentTurnsOf !== undefined ? (recent === undefined ? null : recent.totalTurns) : (log === undefined ? null : log.length)
+    return record({ ok: false, code: 'restricted', error: 'that session is restricted: what it holds is not read out', session, role: seat.role, turnCount, lastActivityAt: at === undefined || !Number.isFinite(at) ? null : new Date(at).toISOString() })
   }
   // The summary is made of the host's own facts, so it answers for a session that is not loaded too.
   if (log === undefined && view !== 'summary') return { ok: false, code: 'no-log', error: 'this host cannot read that session\'s log' }
   let answer: ObserverContextResult
   if (view === 'summary') {
-    const last = lastActivityOf(log)
+    const last = deps.recentTurnsOf !== undefined ? recent?.lastActivityAt : lastActivityOf(log)
     const summary = { ok: true as const, session, view: 'summary' as const, truncated: false as boolean, ...contextSummary(seat.role, deps.factsOf(session), last, deps.now()) }
     // Lists are what grows: drop their last entries until the answer fits.
     const lists = (): Array<unknown[] | null> => [summary.recentInterventions, summary.activeTemplates, summary.recentSelfChecks, summary.openTickets]
