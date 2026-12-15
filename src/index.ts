@@ -44,6 +44,7 @@ import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
 import { fileURLToPath } from 'node:url'
 import { JoinedSessions } from './joined-store.ts'
+import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
@@ -899,6 +900,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // host restarts silently dropped every join. The store remounts the node
   // whenever the Agent comes back, until the user leaves.
   const joinedSessions = new JoinedSessions(join(home, 'a2a', 'joined.json'))
+  // #1408: a corrupt store reads as no joins at all (its contract); say so once at boot instead of dropping every seat
+  // from the network in silence, and hold the canvas member prune for this process (see pruneCanvasMemberships).
+  let joinedCorruptHold = joinedSessions.isCorrupt()
+  if (joinedCorruptHold) logger.warn('a2a: joined.json could not be read as a join document; every join intent reads as empty until seats re-join (the unreadable bytes are kept beside it as joined.json.corrupt-*). Canvas member pruning is held for this run.')
   // #19 D3/D4: per-session exposure tiers — 'linked' floor (the absence
   // default, so existing members transfer automatically) with a voluntary
   // 'fleet' opt-up. D4 (成文): group visibility = strictest member tier;
@@ -1325,7 +1330,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)))
     }
     return resolving.then(result => {
-      if (result.agent !== undefined) return result.agent
+      if (result.agent !== undefined) {
+        // #1408: a face that hands back a session already running fires no agent/created; a joined one still gets its node.
+        syncJoinedLiveRoots(id)
+        return result.agent
+      }
       throw new Error(`materialize refused: ${result.error?.message ?? 'unknown session resolution failure'}`)
     })
   }
@@ -1466,8 +1475,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
       logger.info(`a2a: restored session ${id8(id)} is back on the node network`)
     }
   }
+  /**
+   * #1408: a live root that holds a join intent but has no node — the intent arrived after its Agent did (a reload
+   * that restored it from joined.json, a join written by another path) and agent/created does not fire again for a
+   * running session. Such a seat answered neither as live (no node) nor as cold (it has a live root), so routes,
+   * team deliveries and the card all missed it. Mount it; archived sessions stay off the network.
+   * @param only - check just this session; every live root when omitted.
+   */
+  const syncJoinedLiveRoots = (only?: string): void => {
+    const ids = only === undefined ? [...liveRoots.keys()] : [only]
+    let isArchived: ((id: string) => boolean) | undefined
+    let archivedRead = false
+    for (const id of ids) {
+      if (sessionNodes.has(id) || !joinedSessions.has(id)) continue
+      const agent = liveRoots.get(id)
+      if (agent === undefined) continue
+      if (!archivedRead) { isArchived = archivedSessionFilter(); archivedRead = true }
+      if (isArchived?.(id) === true) continue
+      mountSessionNode(agent)
+      logger.info(`a2a: joined session ${id8(id)} was running without its node; mounted it on the network`)
+    }
+  }
   const pruneArchivedJoins = (): void => {
     remountRestored()
+    syncJoinedLiveRoots()
     const isArchived = archivedSessionFilter()
     if (isArchived === undefined) return
     for (const id of joinedSessions.list()) {
@@ -1501,6 +1532,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * the archive prune runs (boot settlement and the state poll).
    */
   const pruneCanvasMemberships = (): void => {
+    // #1408: with joined.json unreadable every local member looks intent-less, and this sweep used to delete them all
+    // from canvas.json for good. An empty reading is not the user leaving: hold the sweep until a run starts from a
+    // readable store (a later reload that reads the file again does not lift the hold; a restart does).
+    if (joinedCorruptHold || joinedSessions.isCorrupt()) {
+      if (!joinedCorruptHold) logger.warn('a2a: joined.json could not be read as a join document; canvas member pruning is held for this run')
+      joinedCorruptHold = true
+      return
+    }
     for (const name of canvasStore.list()) {
       for (const id of canvasStore.membersOf(name)) {
         // Remote member refs (zone-qualified team handles) have no local
@@ -1677,6 +1716,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (!team.startsWith(prefix)) return undefined
     const suffix = team.slice(prefix.length)
     remountRestored()
+    // #1408: a running seat whose join intent never got its node is live, not missing.
+    const liveMatches = [...liveRoots.keys()].filter(id => id8(id) === suffix && !sessionNodes.has(id))
+    if (liveMatches.length > 0) {
+      // F7's self-heal, as the cold wake does it: the file may hold an intent memory lost.
+      if (!liveMatches.some(id => joinedSessions.has(id))) joinedSessions.reload()
+      for (const id of liveMatches) syncJoinedLiveRoots(id)
+    }
     const isArchived = archivedSessionFilter()
     return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
   }
@@ -1687,6 +1733,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
    */
   function deliverableNode(id: string): Agent | undefined {
     remountRestored()
+    // #1408: a joined seat that is running without its node takes the handover too.
+    if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
   }
 
@@ -2443,6 +2491,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // advertised too: their routes are wake-on-route's to honor, and
           // without the listing a cross-node caller has no candidate and
           // the wake never fires.
+          // #1408: a joined seat running without its node is published as live, not left out of both kinds of row.
+          syncJoinedLiveRoots()
           const isArchived = archivedSessionFilter()
           // Discovery invisibility for unjoined sessions (owner ruling B,
           // 2026-09-02): an unjoined session node is not advertised at all —
@@ -2582,13 +2632,24 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
+  // #1408: a team handover that finds its seat joined but cold wakes it when the host opted in (superagentWakeColdMembers);
+  // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
+  const wakeForHandover = createHandoverWake({
+    enabled: () => config.superagentWakeColdMembers === true,
+    joined: id => joinedSessions.has(id),
+    archived: id => archivedSessionFilter()?.(id) === true,
+    live: id => liveRoots.has(id),
+    materialize: id => { lastWakeDemandAt = Date.now(); return materializeOnce(id) },
+    woken: id => { logger.info(`a2a: seat ${id8(id)} woke for a team handover; retrying the team's held work`); for (const team of superagentTeams?.all() ?? []) team.resumeHeld() },
+    warn: message => { logger.warn(message) },
+  })
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
     home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     // #1308: the state document's keep window; 0 leaves the document growing as before.
     stateKeepDays: config.superagentStateKeepDays,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
     structuredConsent, consentGate,
-    deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) return false; let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
+    deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) { wakeForHandover(id); return false } let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
     peerHostMatches: async (url, key) => (await fetchPeerCard(url))?.publicKey === key,
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
@@ -2845,6 +2906,14 @@ export function apply(ctx: Context, bootConfig: Config): void {
     warmPeerCards: () => { for (const url of peerStore.list()) void cachedCardFetch(url).catch(() => undefined) },
   }) : undefined
   teamsHandle = superagentTeams
+  // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running, sits on a canvas
+  // team or holds a superagent team role is the network the owner built, and it stays. Dead ids go first.
+  joinedSessions.setProtected(id => {
+    if (archivedSessionFilter()?.(id) === true) return false
+    if (liveRoots.has(id) || sessionNodes.has(id)) return true
+    if (canvasStore.list().some(name => canvasStore.membersOf(name).includes(id))) return true
+    return superagentTeams !== undefined && (superagentTeams.ofSession(id) !== undefined || superagentTeams.all().some(team => team.isObserver(id)))
+  })
   // Staffing changes (S1a): the host's executor, through the canvas and team routes' own checks.
   // T5-B (dispatcher's PT-4 addition 1): whether a session holds an open a2a ticket, for dsh-prompt-templates' wrap-up
   // self-check. Read-only; undefined (unknown) when this host runs no superagent team.
@@ -4581,8 +4650,19 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
     // gh#77: the session-log faces (local transcript reader + remote-log proxy) live in src/faces/session-log.ts.
     registerSessionLogFaces(webServer, { ctx, config, controlRoute, scanSessionLogList, readSessionLogTail, peerStore, peerFetch, peerRequestHeaders, directoryPeerCandidates, memoizedCardFetch })
-    // #951 S1: owner operations on local sessions.
-    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: sessionNodes, joinedSessions, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    // #951 S1: owner operations on local sessions. #1408: they see the network's seats as before (mounted nodes and
+    // cold joined seats, never an unjoined session); a joined seat that runs without its node gets the node on first
+    // touch instead of reading as not live.
+    const ownerFaceSeat = (id: string): Agent | undefined => {
+      if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
+      return sessionNodes.get(id)
+    }
+    const ownerFaceSeats = {
+      has: (id: string): boolean => ownerFaceSeat(id) !== undefined,
+      get: (id: string): Agent | undefined => ownerFaceSeat(id),
+      keys: (): Iterable<string> => sessionNodes.keys(),
+    }
+    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
