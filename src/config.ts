@@ -236,7 +236,8 @@ export interface Config {
   readonly wakeOverLimitPolicy: 'skip' | 'defer'
   /**
    * #990: global cap on simultaneous session materializations (`sessionController.resolveAgent`) across all wake paths.
-   * Default `1` (at most one session wakes at a time).
+   * Default `0` (unlimited — preserves original per-id single-flight parallelism across distinct sessions); set `1` to
+   * wake at most one session at a time with foreground route priority.
    */
   readonly wakeMaxConcurrent: number
   /**
@@ -369,7 +370,7 @@ export const Config: s<Config> = s.object({
   wakeExcludeSessions: s.array(s.string()).default([]),
   wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]).default(0),
   wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
-  wakeMaxConcurrent: s.number().min(1).default(1),
+  wakeMaxConcurrent: s.number().min(0).default(0),
   wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(0),
   seatNames: s.dict(s.any()).default({}),
   /**

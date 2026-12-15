@@ -215,7 +215,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakeExcludeSessions` | `[]` | #990 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过；为空时默认行为不变。 |
 | `wakeMaxLogMiB` | `0` | #990 允许唤醒的最大会话历史日志体积（MiB，`0` 表示关闭，默认行为不变）。最新 `session.*.jsonl[.zstd]` 超过该阈值时按 `wakeOverLimitPolicy` 处理。 |
 | `wakeOverLimitPolicy` | `'skip'` | #990 日志超过 `wakeMaxLogMiB` 时的策略：`'skip'` 在启动预热、对账与按需路由唤醒中一律跳过/拒绝；`'defer'` 在启动预热与对账中延后大日志席位（优先唤醒正常席位），按需路由唤醒在不超过 `wakeMemoryBudgetMiB` 且串行排队时可按需唤醒。 |
-| `wakeMaxConcurrent` | `1` | #990 跨全部唤醒路径（启动预热、对账、按需路由唤醒）的全局并发唤醒上限；默认 `1`（一次只唤醒一席，前台路由优先）。 |
+| `wakeMaxConcurrent` | `0` | #990 跨全部唤醒路径（启动预热、对账、按需路由唤醒）的可选全局并发唤醒上限；`0`（默认）保持原有按会话 ID 合并、不同 ID 并行的默认行为，设为 `1` 可一次只唤醒一席且前台路由优先。 |
 | `wakeMemoryBudgetMiB` | `0` | #990 发起唤醒前的宿主 RSS 内存预算上限（MiB，`0` 表示关闭，默认行为不变）。当 `process.memoryUsage().rss` 达到该上限时暂缓/拒绝新唤醒以避免 OOM。 |
 | `seatNames` | `{}` | 按完整本机会话 id（`session-…` 形式，至多 1024 条）保存的人工席位展示名（≤64 字）；拒绝 Cc/Cf 控制/格式字符、行段分隔符、无可见内容的名字，以及形似路由地址的名字（如 `dsh/66abc2cf`、`zone/canvas/x`）。启动配置逐条丢弃非法项并警告，不拖垮插件；属主写入仍整次校验。工作台主人设置中选择会话、输入并显式保存；留空保存清除。即时用于卡面、whoami、CLI teams 和画布，不改标题、句柄或准入；A2A 模型工具携带命名字段会被拒。 |
 | `teamScope` | `true` | 团队范围的一个开关（属主 2026-11-18；两个按半拆分的旧键 `teamScopeRouting` / `teamScopeInfo` 已随 #282 T1 移除，配置中若仍保留则启动时忽略并记录一条警告、宿主照常启动，唯一生效的是 `teamScope`）：路由检查调用方与目标是否同队（S3，未声明任何团队的会话没有网络），`a2a_teams` / `a2a_status` / `a2a_probe` 只在已加入团队范围内作答（S5）。`false` 两者一起放开。属主面板改后立即生效。 |

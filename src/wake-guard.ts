@@ -2,14 +2,15 @@
  * #990: wake admission guards, global concurrency serialization, and RSS memory budget
  * across `wakeJoinedOnBoot`, `wakeReconcile`, and on-demand route wakes (`wakeColdTeam`).
  *
- * All guards default to off (`excludeSessions=[]`, `maxLogMiB=0`, `memoryBudgetMiB=0`) so
- * unconfigured hosts keep existing behavior while still serializing wakes (`maxConcurrent=1`).
+ * All guards default to off (`excludeSessions=[]`, `maxLogMiB=0`, `maxConcurrent=0`, `memoryBudgetMiB=0`) so
+ * unconfigured hosts preserve exact original behavior (per-id single-flight, parallel across distinct ids).
  * @module @nelsonlongxiang/dsh-open-a2a-net/wake-guard
  */
 
 const MIB = 1024 * 1024
 const SHORT_HEX_RE = /^[0-9a-f]{8}$/i
 const BLOCKED_HISTORY_CAP = 64
+const DEFAULT_MEMORY_RETRY_MS = 5_000
 
 export type WakePath = 'boot' | 'reconcile' | 'route'
 export type WakeBlockReason = 'excluded' | 'log-too-large' | 'memory-budget'
@@ -158,19 +159,22 @@ interface QueuedWake<T> {
   readonly id: string
   readonly path: WakePath
   priority: WakePriority
+  budgetBlockedRecorded?: boolean
   readonly resolve: (value: T) => void
   readonly reject: (error: unknown) => void
 }
 
 /**
- * Global single-flight wake coordinator enforcing a hard concurrency cap (default 1: one session at a time),
- * foreground-over-background ordering, and pre-launch memory-budget/admission re-checks.
+ * Global single-flight wake coordinator enforcing an optional concurrency cap (`0` = unlimited by default;
+ * `>= 1` caps concurrent materializations), foreground-over-background ordering, and pre-launch memory-budget
+ * admission re-checks (holding queued requests until RSS recovers instead of dropping them).
  */
 export class WakeCoordinator<T> {
   private readonly inFlight = new Map<string, Promise<T>>()
   private readonly active = new Set<string>()
   private readonly queue: QueuedWake<T>[] = []
   private readonly recentBlocked: WakeSkippedRecord[] = []
+  private budgetRetryTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
 
   constructor(private readonly deps: {
@@ -179,15 +183,45 @@ export class WakeCoordinator<T> {
     readonly readLogSizeBytes: (id: string) => number | undefined
     readonly startMaterialize: (id: string) => Promise<T> | undefined
     readonly now?: () => number
+    readonly memoryRetryMs?: number
   }) {}
 
   private now(): number {
     return this.deps.now?.() ?? Date.now()
   }
 
-  private maxConcurrent(): number {
+  private configuredMaxConcurrent(): number {
     const raw = this.deps.config().maxConcurrent
-    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 0
+  }
+
+  private concurrencyLimit(): number {
+    const cap = this.configuredMaxConcurrent()
+    return cap === 0 ? Number.POSITIVE_INFINITY : cap
+  }
+
+  private armBudgetRetry(): void {
+    if (this.disposed || this.budgetRetryTimer !== undefined) return
+    const delayMs = typeof this.deps.memoryRetryMs === 'number' && Number.isFinite(this.deps.memoryRetryMs) && this.deps.memoryRetryMs > 0
+      ? Math.floor(this.deps.memoryRetryMs)
+      : DEFAULT_MEMORY_RETRY_MS
+    this.budgetRetryTimer = setTimeout(() => {
+      this.budgetRetryTimer = undefined
+      this.pump()
+    }, delayMs)
+    this.budgetRetryTimer.unref?.()
+  }
+
+  private clearBudgetRetry(): void {
+    if (this.budgetRetryTimer !== undefined) {
+      clearTimeout(this.budgetRetryTimer)
+      this.budgetRetryTimer = undefined
+    }
+  }
+
+  /** Re-check memory budget / concurrency and resume any held queued wakes. */
+  poke(): void {
+    this.pump()
   }
 
   hasInFlight(id: string): boolean {
@@ -244,7 +278,7 @@ export class WakeCoordinator<T> {
 
     // Fast path: when a concurrency slot is immediately free, invoke startMaterialize synchronously so callers
     // observing `undefined` (no wake face composed) preserve exact synchronous no-face semantics.
-    if (this.active.size < this.maxConcurrent() && this.queue.length === 0) {
+    if (this.active.size < this.concurrencyLimit() && this.queue.length === 0) {
       const admission = this.check(id, path)
       if (!admission.allow) {
         this.recordBlocked(id, path, admission)
@@ -286,33 +320,47 @@ export class WakeCoordinator<T> {
 
   private pump(): void {
     if (this.disposed) return
-    while (this.active.size < this.maxConcurrent() && this.queue.length > 0) {
-      const next = this.queue.shift()!
+    while (this.active.size < this.concurrencyLimit() && this.queue.length > 0) {
+      const head = this.queue[0]!
       // Re-check admission & memory budget right before starting: a preceding wake may have pushed RSS over budget!
-      const admission = this.check(next.id, next.path)
+      const admission = this.check(head.id, head.path)
       if (!admission.allow) {
-        this.recordBlocked(next.id, next.path, admission)
-        next.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
+        if (admission.reason === 'memory-budget') {
+          // Hold the queued request in place (do NOT shift or reject) and retry once RSS recovers.
+          if (head.budgetBlockedRecorded !== true) {
+            head.budgetBlockedRecorded = true
+            this.recordBlocked(head.id, head.path, admission)
+          }
+          this.armBudgetRetry()
+          return
+        }
+        this.queue.shift()
+        this.recordBlocked(head.id, head.path, admission)
+        head.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
         continue
       }
-      const started = this.deps.startMaterialize(next.id)
+      this.queue.shift()
+      this.clearBudgetRetry()
+      const started = this.deps.startMaterialize(head.id)
       if (started === undefined) {
-        next.reject(new Error('materializer-unavailable'))
+        head.reject(new Error('materializer-unavailable'))
         continue
       }
-      this.active.add(next.id)
+      this.active.add(head.id)
       void started.then(
-        value => { next.resolve(value) },
-        error => { next.reject(error) },
+        value => { head.resolve(value) },
+        error => { head.reject(error) },
       ).finally(() => {
-        this.active.delete(next.id)
+        this.active.delete(head.id)
         this.pump()
       })
     }
+    if (this.queue.length === 0) this.clearBudgetRetry()
   }
 
   dispose(): void {
     this.disposed = true
+    this.clearBudgetRetry()
     while (this.queue.length > 0) {
       const item = this.queue.shift()!
       item.reject(new Error('wake coordinator disposed'))
@@ -323,7 +371,7 @@ export class WakeCoordinator<T> {
     const cfg = this.deps.config()
     const rssBytes = this.deps.readRssBytes()
     return {
-      maxConcurrent: this.maxConcurrent(),
+      maxConcurrent: this.configuredMaxConcurrent(),
       active: this.active.size,
       queued: this.queue.length,
       activeIds: [...this.active],

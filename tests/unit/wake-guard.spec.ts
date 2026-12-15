@@ -82,7 +82,7 @@ function makeConfig(home: string, overrides: Partial<Config> = {}): Config {
     wakeExcludeSessions: [],
     wakeMaxLogMiB: 0,
     wakeOverLimitPolicy: 'skip',
-    wakeMaxConcurrent: 1,
+    wakeMaxConcurrent: 0,
     wakeMemoryBudgetMiB: 0,
     stateColdRowsTtlMs: 5_000,
     cardCacheTtlMs: 60_000,
@@ -159,7 +159,42 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
       .toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer' })
   })
 
-  it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and re-checks memory budget before dequeue', async () => {
+  it('preserves default parallel wakes across distinct session ids when maxConcurrent is 0 (unlimited) while keeping same-id single-flight', async () => {
+    const started: string[] = []
+    let active = 0
+    let peak = 0
+    const gates = new Map<string, () => void>()
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ maxConcurrent: 0 }),
+      readRssBytes: () => 500 * MIB,
+      readLogSizeBytes: () => 1 * MIB,
+      startMaterialize: (id) => {
+        started.push(id)
+        active += 1
+        peak = Math.max(peak, active)
+        return new Promise<string>((resolve) => {
+          gates.set(id, () => {
+            active -= 1
+            resolve(`agent:${id}`)
+          })
+        })
+      },
+    })
+    const p1 = coord.enqueue('s1', 'boot', 'background')!
+    const p1Dup = coord.enqueue('s1', 'route', 'foreground')!
+    const p2 = coord.enqueue('s2', 'route', 'foreground')!
+    expect(p1Dup).toBe(p1)
+    expect(started).toEqual(['s1', 's2'])
+    expect(peak).toBe(2)
+    expect(coord.snapshot()).toMatchObject({ maxConcurrent: 0, active: 2, queued: 0 })
+    gates.get('s1')!()
+    gates.get('s2')!()
+    expect(await p1).toBe('agent:s1')
+    expect(await p2).toBe('agent:s2')
+    coord.dispose()
+  })
+
+  it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and holds queued wakes on memory budget until RSS recovers', async () => {
     let rssBytes = 1_000 * MIB
     let current = 0
     let peak = 0
@@ -170,6 +205,7 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
       config: () => ({ maxConcurrent: 1, memoryBudgetMiB: 4_000 }),
       readRssBytes: () => rssBytes,
       readLogSizeBytes: () => 5 * MIB,
+      memoryRetryMs: 25,
       startMaterialize: (id) => {
         started.push(id)
         current += 1
@@ -200,15 +236,34 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     await vi.waitFor(() => { expect(started).toEqual(['s1', 's-fg']) })
     expect(peak).toBe(1)
 
-    // While s-fg wakes, RSS rises above budget (4,000 MiB) -> finishing s-fg MUST immediately reject queued s-bg & s-over-budget without launching them!
+    // While s-fg wakes, RSS rises above budget (4,000 MiB) -> finishing s-fg MUST hold queued s-bg & s-over-budget
+    // in place (NOT shift/reject them) while recording the memory-budget hold.
+    let bgSettled = false
+    let lastSettled = false
+    void pBg.then(() => { bgSettled = true }, () => { bgSettled = true })
+    void pLast.then(() => { lastSettled = true }, () => { lastSettled = true })
     rssBytes = 4_200 * MIB
     gates.get('s-fg')!()
     expect(await pFg).toBe('agent:s-fg')
-    await expect(pBg).rejects.toThrow(WakeBlockedError)
-    await expect(pLast).rejects.toThrow(WakeBlockedError)
+    await new Promise(resolve => setTimeout(resolve, 40))
     expect(started).toEqual(['s1', 's-fg'])
-    expect(peak).toBe(1)
+    expect(bgSettled).toBe(false)
+    expect(lastSettled).toBe(false)
+    expect(coord.snapshot()).toMatchObject({ active: 0, queued: 2, queuedIds: ['s-bg', 's-over-budget'] })
     expect(coord.snapshot().recentBlocked.some(b => b.id === 's-bg' && b.reason === 'memory-budget')).toBe(true)
+
+    // Once RSS drops below budget, the EXACT SAME held promises pBg and pLast resume sequentially and resolve!
+    rssBytes = 2_000 * MIB
+    await vi.waitFor(() => { expect(started).toEqual(['s1', 's-fg', 's-bg']) })
+    expect(peak).toBe(1)
+    gates.get('s-bg')!()
+    expect(await pBg).toBe('agent:s-bg')
+    await vi.waitFor(() => { expect(started).toEqual(['s1', 's-fg', 's-bg', 's-over-budget']) })
+    gates.get('s-over-budget')!()
+    expect(await pLast).toBe('agent:s-over-budget')
+    expect(peak).toBe(1)
+    expect(coord.snapshot()).toMatchObject({ active: 0, queued: 0 })
+    coord.dispose()
   })
 })
 
@@ -263,7 +318,7 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
           [hugeId, 'log-too-large'],
           [afterBudgetId, 'memory-budget'],
         ])
-        expect(state.wakeGuard).toMatchObject({ maxConcurrent: 1, memoryBudgetMiB: 500, maxLogMiB: 2, excludedCount: 1 })
+        expect(state.wakeGuard).toMatchObject({ maxConcurrent: 0, memoryBudgetMiB: 500, maxLogMiB: 2, excludedCount: 1 })
       }, { timeout: 5_000 })
       expect(woken).toEqual([okId])
     } finally {

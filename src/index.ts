@@ -1364,11 +1364,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
     excludeSessions: config.wakeExcludeSessions ?? [],
     maxLogMiB: config.wakeMaxLogMiB ?? 0,
     overLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
-    maxConcurrent: config.wakeMaxConcurrent ?? 1,
+    maxConcurrent: config.wakeMaxConcurrent ?? 0,
     memoryBudgetMiB: config.wakeMemoryBudgetMiB ?? 0,
   })
-  // Global wake coordinator (#990): per-id single-flight + global concurrency cap (default 1: at most one session wakes
-  // at a time across boot prewarm, reconcile, and on-demand route wakes) + foreground priority + RSS memory budget.
+  // Global wake coordinator (#990): per-id single-flight + optional global concurrency cap (`0` = unlimited default,
+  // preserving original parallel wakes across distinct ids; `1` = serialize one session at a time) + foreground
+  // priority + RSS memory budget (holding queued wakes until RSS recovers).
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
@@ -2071,6 +2072,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         return
       }
       const now = Date.now()
+      wakeCoordinator.poke()
       for (const id of reconcileFailures.keys()) {
         if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileFailures.delete(id)
       }
