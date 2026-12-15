@@ -664,9 +664,50 @@ export class MemberExecutor implements Executor {
     this.prepared = Object.fromEntries(Object.entries(this.prepared).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended })) as Record<string, true>
     this.lastMembers = Object.fromEntries(Object.entries(this.lastMembers).filter(([id]) => this.d.ticket(id) !== undefined).slice(-LAST_MEMBERS_CAP))
     this.noteRecords = Object.fromEntries(Object.entries(this.noteRecords).filter(([id]) => { const t = this.d.ticket(id); return t !== undefined && !t.ended }))
+    this.pruneAssignmentCaches()
     mkdirSync(dirname(this.d.path), { recursive: true })
     const temporary = `${this.d.path}.tmp-${randomUUID()}`
     try { writeFileSync(temporary, JSON.stringify({ workspaces: this.assignmentWorkspaces, bindings: this.bindings, parked: this.parked, repos: this.ticketRepos, ticketCards: this.ticketCards, ticketMembers: this.ticketMembers, ticketPriorities: this.ticketPriorities, schedulingAudit: this.schedulingAudit, slotReleases: this.slotReleases, unbound: this.unbound, consumedRuns: this.consumedRuns, restartOrigin: this.restartOrigin, restartedRuns: this.restartedRuns, runDeliveries: this.runDeliveries, hostPrObservations: this.hostPrObservations, priorityStreak: this.priorityStreak, lastMembers: this.lastMembers, noteRecords: this.noteRecords }), { mode: 0o600, flag: 'wx' }); renameSync(temporary, this.d.path) } finally { rmSync(temporary, { force: true }) }
+  }
+
+  /**
+   * #990: drop per-assignment in-memory entries once an assignment is no longer bound, parked, waiting, unbound,
+   * assigning, delivering or preparing — normal completion (`ready`/`failed`/`dropped`) previously left `inputSentSeq`,
+   * `chainSent`, `retries`, `cardInputs`, `deferredIdle`, `resuming` and `refused` growing without bound.
+   */
+  private pruneAssignmentCaches(): void {
+    const live = new Set<string>()
+    for (const b of this.bindings) live.add(b.assignmentId)
+    for (const b of this.parked) live.add(b.assignmentId)
+    for (const w of this.waiting) live.add(w.assignmentId)
+    for (const u of Object.values(this.unbound)) live.add(u.assignmentId)
+    for (const id of this.assigning.keys()) live.add(id)
+    for (const id of this.delivering) live.add(id)
+    for (const id of this.beingPrepared) live.add(id)
+    for (const id of this.inputSentSeq.keys()) if (!live.has(id)) this.inputSentSeq.delete(id)
+    for (const id of this.chainSent.keys()) if (!live.has(id)) this.chainSent.delete(id)
+    for (const id of this.retries.keys()) if (!live.has(id)) this.retries.delete(id)
+    for (const id of this.cardInputs.keys()) if (!live.has(id)) this.cardInputs.delete(id)
+    for (const id of this.deferredIdle.keys()) if (!live.has(id)) this.deferredIdle.delete(id)
+    for (const id of this.resuming) if (!live.has(id)) this.resuming.delete(id)
+    for (const id of this.refused.keys()) if (!live.has(id)) this.refused.delete(id)
+    const now = Date.now()
+    for (const [member, at] of this.stopping) {
+      if (now - at >= STOPPING_MS) { this.stopping.delete(member); this.stoppedOn.delete(member) }
+    }
+  }
+
+  /** #990: read-only sizes of per-assignment in-memory caches (diagnostics and memory-bound regression tests). */
+  inMemoryCacheSizes(): { readonly inputSentSeq: number; readonly chainSent: number; readonly retries: number; readonly cardInputs: number; readonly deferredIdle: number; readonly resuming: number; readonly refused: number } {
+    return {
+      inputSentSeq: this.inputSentSeq.size,
+      chainSent: this.chainSent.size,
+      retries: this.retries.size,
+      cardInputs: this.cardInputs.size,
+      deferredIdle: this.deferredIdle.size,
+      resuming: this.resuming.size,
+      refused: this.refused.size,
+    }
   }
 
   /** A member is leaving the team (removed from the canvas): the stop its Assignment gets next says so. */
@@ -2076,7 +2117,11 @@ export class MemberExecutor implements Executor {
       if (this.delivering.has(assignment.id)) { this.deliverAgain.add(assignment.id); return }
       const binding = this.bindings.find(b => b.assignmentId === assignment.id)
       // A parked Assignment comes back through the launch loop once its member is free.
-      if (binding === undefined) { if (this.parked.some(b => b.assignmentId === assignment.id) || this.isUnbound(assignment.id)) this.launch(); return }
+      if (binding === undefined) {
+        if (this.parked.some(b => b.assignmentId === assignment.id) || this.isUnbound(assignment.id)) this.launch()
+        else this.chainSent.delete(assignment.id)
+        return
+      }
       if (this.closed || binding.card !== undefined || binding.deferredAssign === true || this.beingPrepared.has(assignment.id)) return
       // #1142: the last Input card is still in the member's queue: hold, and close the delivery chain as an empty pass would.
       const lastSent = this.inputSentSeq.get(assignment.id)
@@ -2149,7 +2194,7 @@ export class MemberExecutor implements Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     const binding = this.bindings.find(b => b.assignmentId === assignment.id)
     this.waiting = this.waiting.filter(w => w.assignmentId !== assignment.id)
-    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.beingPrepared.delete(assignment.id)
+    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.beingPrepared.delete(assignment.id); this.refused.delete(assignment.id)
     const parked = this.parked.find(b => b.assignmentId === assignment.id)
     if (parked !== undefined) {
       // It holds no turn and may be on another ticket by now: nothing to stop. A member removed from the team is told.
@@ -2350,6 +2395,8 @@ export class MemberExecutor implements Executor {
         this.bindings = this.bindings.filter(b => b !== binding)
       }
     }
+    // A waiting Assignment whose ticket ended or moved past pending while this host was down is forgotten before save() prunes orphan caches.
+    this.waiting = this.waiting.filter(w => { const t = this.d.ticket(w.ticketId); return t !== undefined && !t.ended && t.assignments.find(a => a.id === w.assignmentId)?.state === 'pending' })
     this.save()
     if (!this.hasPendingReconcile()) queueMicrotask(() => this.launch())
   }

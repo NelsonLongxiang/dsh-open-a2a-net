@@ -19,12 +19,14 @@
  * runs keep the document bounded.
  *  - every trigger waiting on a thread or in its running eval, named by a kept decision or a kept ticket, or whose disposition reaches a kept ticket
  *    or a kept decision; a disposition goes with its trigger;
- *  - every thread (their count stays small; dropped ids left in a thread's lists are ended work and resolve to nothing).
+ *  - every thread that is busy (pending triggers or running eval), recent (`lastAt ?? createdAt` at or after the horizon),
+ *    subscribed by a kept ticket, or referenced by a kept decision, trigger, outbox row or kept ticket; provably dead
+ *    per-request threads (such as one-shot `workbench:*` and `a2a:*` threads) older than the horizon go (#990);
  *  - a row whose timestamp cannot be read.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/state-retention
  */
 
-import { latestAssignment, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
+import { latestAssignment, threadKey, type Decision, type Thread, type Ticket, type Trigger, type TriggerDisposition } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StoredMessage } from './store.ts'
 
 /** The rows a plan reads: the same arrays the state document holds. */
@@ -44,6 +46,8 @@ export interface RetentionPlan {
   readonly triggers: readonly string[]
   readonly decisions: readonly string[]
   readonly outbox: readonly string[]
+  /** Dead threads older than the horizon with no kept references (#990). Optional for legacy hand-built plans. */
+  readonly threads?: readonly string[]
 }
 
 const DAY = 24 * 60 * 60 * 1000
@@ -127,10 +131,36 @@ export function planStateRetention(input: RetentionInput, options: { readonly no
     return !reached.some(keptTicket)
   }).map(tr => tr.id)
 
-  return { horizon: new Date(horizon).toISOString(), tickets: [...goneTickets], triggers, decisions, outbox }
+  const goneTriggers = new Set(triggers)
+  const goneOutbox = new Set(outbox)
+  const keptDecisionThreads = new Set(input.decisions.filter(d => !goneDecisions.has(d.id)).map(d => d.threadKey))
+  const keptTriggerThreads = new Set<string>()
+  for (const tr of input.triggers) {
+    if (goneTriggers.has(tr.id)) continue
+    for (const ref of tr.threads) keptTriggerThreads.add(threadKey(ref))
+    if (tr.channel?.thread !== undefined) keptTriggerThreads.add(tr.channel.thread)
+  }
+  const keptOutboxThreads = new Set<string>()
+  for (const row of input.outbox) {
+    if (goneOutbox.has(row.message.id)) continue
+    if (row.message.channel.thread !== undefined) keptOutboxThreads.add(row.message.channel.thread)
+  }
+  // #990: prune provably dead threads (one-shot workbench/a2a request threads previously accumulated forever in state.json
+  // and JsonRepositories.threadRows even across hourly retention runs). Fail-closed: keep any thread that is busy, recent,
+  // unparseable, subscribed by a kept ticket, or named by any kept decision/trigger/outbox/ticket.
+  const threads = input.threads.filter(th => {
+    if (busyThreads.has(th.key)) return false
+    if (!older(th.lastAt ?? th.createdAt, horizon)) return false
+    if (th.subscriptions.some(keptTicket) || (th.context ?? []).some(keptTicket)) return false
+    if (keptDecisionThreads.has(th.key) || keptTriggerThreads.has(th.key) || keptOutboxThreads.has(th.key)) return false
+    if (keptTicketText.includes(JSON.stringify(th.key))) return false
+    return true
+  }).map(th => th.key)
+
+  return { horizon: new Date(horizon).toISOString(), tickets: [...goneTickets], triggers, decisions, outbox, threads }
 }
 
 /** How much a plan removes, for a log line or a dry run. */
-export function retentionCounts(plan: RetentionPlan): { tickets: number; triggers: number; decisions: number; outbox: number } {
-  return { tickets: plan.tickets.length, triggers: plan.triggers.length, decisions: plan.decisions.length, outbox: plan.outbox.length }
+export function retentionCounts(plan: RetentionPlan): { tickets: number; triggers: number; decisions: number; outbox: number; threads: number } {
+  return { tickets: plan.tickets.length, triggers: plan.triggers.length, decisions: plan.decisions.length, outbox: plan.outbox.length, threads: plan.threads?.length ?? 0 }
 }

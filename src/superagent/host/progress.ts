@@ -108,7 +108,12 @@ export class ProgressReceipts {
       for (const item of due) {
         try {
           const result = await this.d.a2a.progress(item.address, item.step)
-          if (result === 'gone') { this.gone.add(item.task); continue }
+          if (result === 'gone') {
+            this.gone.delete(item.task)
+            this.gone.add(item.task)
+            if (this.gone.size > PROGRESS_RECORD_CAP) this.gone.delete(this.gone.keys().next().value!)
+            continue
+          }
           this.sent[item.task] = item.record
           this.d.logger.info('superagent: progress %d (%s) to A2A task %s', item.record.n, item.record.state, item.task)
         } catch (error) { this.d.logger.warn('superagent: progress for A2A task %s failed (retried later): %s', item.task, String(error)) }
@@ -127,5 +132,9 @@ export class ProgressReceipts {
       if (task !== undefined) open.add(task)
     })
     this.sent = Object.fromEntries(Object.entries(this.sent).filter(([task]) => open.has(task)).sort((a, b) => a[1].at - b[1].at).slice(-PROGRESS_RECORD_CAP))
+    for (const task of this.gone) if (!open.has(task)) this.gone.delete(task)
   }
+
+  /** #990: read-only size of the in-memory gone-task set (diagnostics and memory-bound regression tests). */
+  goneSize(): number { return this.gone.size }
 }

@@ -590,14 +590,20 @@ export class SuperagentHost {
       assessor, executor, outbox,
       // P2 light path: decided inside the intake's unit of work, before any pass can hand the message to the router.
       emit: event => {
-        if (event.type === 'ticket.ended' && event.data.ticketId === this.explicitStoppedReasonFor && event.data.by === 'human' && event.data.outcome === 'stopped') {
-          // The pinned core omits reasons equal to the outcome. Restore the explicit reason inside its unit of work.
-          const ticket = this.store.tickets.get(event.data.ticketId)
-          if (ticket?.ended !== undefined) {
-            ticket.ended = { ...ticket.ended, reason: 'stopped' }
-            this.store.tickets.save(ticket)
-            event.data.reason = 'stopped'
+        if (event.type === 'ticket.ended') {
+          if (event.data.ticketId === this.explicitStoppedReasonFor && event.data.by === 'human' && event.data.outcome === 'stopped') {
+            // The pinned core omits reasons equal to the outcome. Restore the explicit reason inside its unit of work.
+            const ticket = this.store.tickets.get(event.data.ticketId)
+            if (ticket?.ended !== undefined) {
+              ticket.ended = { ...ticket.ended, reason: 'stopped' }
+              this.store.tickets.save(ticket)
+              event.data.reason = 'stopped'
+            }
           }
+          // #990: reclaim per-ticket bounded-set entries immediately when a ticket ends so excess above BOUNDED_SET_CAP
+          // converges without waiting for another write.
+          this.reclaimTicketBoundedSets(event.data.ticketId)
+          return
         }
         if (event.type === 'ticket.resumed') { this.noteReopened(event.data as { ticketId: string; triggerId: string }); return }
         if (event.type !== 'trigger.received') return; const id = (event.data as { triggerId: string }).triggerId; if (!this.named.rework(id)) this.lightPath(id)
@@ -714,16 +720,143 @@ export class SuperagentHost {
   }
 
   /**
+   * #990: soft cap for in-memory dedup/reminder sets.
+   *
+   * Bound contract: each bounded set (`yglReminded`, `acknowledgedCardNotices`, `handedOver`) is bounded by
+   * `max(BOUNDED_SET_CAP, activeEntries)`:
+   * - `yglReminded`: active = open tickets (`ticket !== undefined && ticket.ended === undefined`);
+   * - `acknowledgedCardNotices`: active = `card-notice:*` inputs still referenced by at least one open ticket;
+   * - `handedOver`: active = outbox rows still in `status === 'pending'`.
+   *
+   * Live entries are never evicted while active. Settled entries are reclaimed immediately on `ticket.ended` /
+   * `recordReplySent` and on `trimBoundedSets()` (called from `runPass()` and `stateRetentionTick()`), so
+   * once active count falls below `BOUNDED_SET_CAP`, sizes converge immediately without waiting for new writes.
+   */
+  private static readonly BOUNDED_SET_CAP = 2_048
+
+  private static trimBoundedSet(set: Set<string>, isLive: (entry: string) => boolean): void {
+    if (set.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    for (const candidate of set) {
+      if (set.size <= SuperagentHost.BOUNDED_SET_CAP) break
+      if (!isLive(candidate)) set.delete(candidate)
+    }
+  }
+
+  private static addBoundedProtectingLive(set: Set<string>, key: string, isLive: (entry: string) => boolean): void {
+    set.delete(key)
+    set.add(key)
+    SuperagentHost.trimBoundedSet(set, isLive)
+  }
+
+  private isTicketOpen(ticketId: string): boolean {
+    const ticket = this.store.tickets.get(ticketId)
+    return ticket !== undefined && ticket.ended === undefined
+  }
+
+  private trimYglReminded(): void {
+    SuperagentHost.trimBoundedSet(this.yglReminded, id => this.isTicketOpen(id))
+  }
+
+  private recordYglReminded(ticketId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.yglReminded, ticketId, id => this.isTicketOpen(id))
+  }
+
+  private trimAcknowledgedCardNotices(): void {
+    if (this.acknowledgedCardNotices.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    const openNoticeIds = new Set<string>()
+    this.store.tickets.forEach(ticket => {
+      if (ticket.ended !== undefined) return
+      for (const input of ticket.inputs) if (input.kind === 'note' && input.id.startsWith('card-notice:')) openNoticeIds.add(input.id)
+    })
+    SuperagentHost.trimBoundedSet(this.acknowledgedCardNotices, entry => {
+      const sep = entry.indexOf('\0')
+      const noticeId = sep >= 0 ? entry.slice(sep + 1) : entry
+      return openNoticeIds.has(noticeId)
+    })
+  }
+
+  private recordAcknowledgedCardNotice(key: string): void {
+    this.acknowledgedCardNotices.delete(key)
+    this.acknowledgedCardNotices.add(key)
+    this.trimAcknowledgedCardNotices()
+  }
+
+  private trimHandedOver(): void {
+    SuperagentHost.trimBoundedSet(this.handedOver, id => this.store.messages.get(id)?.status === 'pending')
+  }
+
+  private recordHandedOver(messageId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.handedOver, messageId, id => this.store.messages.get(id)?.status === 'pending')
+  }
+
+  /** #990: reclaim ended-ticket entries in place without waiting for any subsequent write. */
+  private reclaimTicketBoundedSets(ticketId: string): void {
+    this.yglReminded.delete(ticketId)
+    if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
+    if (this.acknowledgedCardNotices.size === 0) return
+    const ticket = this.store.tickets.get(ticketId)
+    const closedNoticeIds = new Set<string>()
+    if (ticket !== undefined) {
+      for (const input of ticket.inputs) {
+        if (input.kind === 'note' && input.id.startsWith('card-notice:')) closedNoticeIds.add(input.id)
+      }
+    }
+    if (closedNoticeIds.size > 0) {
+      this.store.tickets.forEach(other => {
+        if (other.ended !== undefined || other.id === ticketId) return
+        for (const input of other.inputs) {
+          if (input.kind === 'note' && closedNoticeIds.has(input.id)) closedNoticeIds.delete(input.id)
+        }
+      })
+      if (closedNoticeIds.size > 0) {
+        for (const entry of this.acknowledgedCardNotices) {
+          const sep = entry.indexOf('\0')
+          const noticeId = sep >= 0 ? entry.slice(sep + 1) : entry
+          if (closedNoticeIds.has(noticeId)) this.acknowledgedCardNotices.delete(entry)
+        }
+      }
+    }
+    if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
+  }
+
+  /** #990: converge all bounded sets to `<= max(BOUNDED_SET_CAP, activeEntries)` without requiring a new write. */
+  private trimBoundedSets(): void {
+    if (this.yglReminded.size > SuperagentHost.BOUNDED_SET_CAP) this.trimYglReminded()
+    if (this.acknowledgedCardNotices.size > SuperagentHost.BOUNDED_SET_CAP) this.trimAcknowledgedCardNotices()
+    if (this.handedOver.size > SuperagentHost.BOUNDED_SET_CAP) this.trimHandedOver()
+  }
+
+  /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
+  inMemoryCacheSizes(): {
+    readonly yglReminded: number
+    readonly acknowledgedCardNotices: number
+    readonly handedOver: number
+    readonly deliveredMessageRuns: number
+    readonly progressGone: number
+    readonly executor: ReturnType<MemberExecutor['inMemoryCacheSizes']>
+  } {
+    return {
+      yglReminded: this.yglReminded.size,
+      acknowledgedCardNotices: this.acknowledgedCardNotices.size,
+      handedOver: this.handedOver.size,
+      deliveredMessageRuns: this.deliveredMessageRuns.size,
+      progressGone: this.progress.goneSize(),
+      executor: this.executor.inMemoryCacheSizes(),
+    }
+  }
+
+  /**
    * #1308: move ended work older than `stateKeepDays` out of the state document into the per-day archive. Nothing runs
    * when the window is 0 or unset; a run that fails (the archive cannot be written, the document is unreadable) removes
    * nothing and says why in the log. Never throws into the host's timers.
    */
   private stateRetentionTick(): void {
+    this.trimBoundedSets()
     const keepDays = this.d.stateKeepDays
     if (keepDays === undefined || keepDays <= 0) return
     try {
       const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
-      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, keepDays, out.archives.join(', '))
+      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
       else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
     } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
   }
@@ -3196,7 +3329,7 @@ export class SuperagentHost {
             && Object.prototype.hasOwnProperty.call(ackedBy, session)
             && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
         })()
-        this.acknowledgedCardNotices.add(`${session}\0${input.id}`)
+        this.recordAcknowledgedCardNotice(`${session}\0${input.id}`)
         if (!alreadyPersisted) matched.push(input.id)
       }
       if (matched.length > 0) pendingToPersist.push({ ticketId: ticket.id, noticeIds: matched })
@@ -3977,7 +4110,7 @@ export class SuperagentHost {
    */
   yglReadyRefusal(member: string, ticketId: string, state: string, ids: readonly string[]): { ok: false; code: string; error: string } | undefined {
     if (state !== 'ready' || ids.length > 0 || (this.d.hasTool?.(member, YGL_WRITE) !== true && this.d.hasTool?.(member, YGL_TREES) !== true) || this.yglReminded.has(ticketId)) return undefined
-    this.yglReminded.add(ticketId)
+    this.recordYglReminded(ticketId)
     return { ok: false, code: 'ygl-record', error: 'Before ready, record what this ticket found in ygl-trees: evidence and claims with mcp__ygl__write (or mcp__ygl__trees), and kb add what the next session should reuse. Then report ready again with the ids in ygl. If nothing here is worth keeping, report ready again and say why in summary; this reminder comes only once.' }
   }
 
@@ -6187,7 +6320,7 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.handedOver.add(row.message.id)
+          this.recordHandedOver(row.message.id)
           this.recordReplySent(row.message.id)
           return
         }
@@ -6203,7 +6336,7 @@ export class SuperagentHost {
       // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
       const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
       if (!(typeof out === 'boolean' ? out : out.ok)) return
-      this.handedOver.add(row.message.id)
+      this.recordHandedOver(row.message.id)
       this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
@@ -6472,6 +6605,7 @@ export class SuperagentHost {
     this.receipts.tick()
     if (this.receiptEndedWorkbenchRequests()) this.flushOutbox()
     this.progress.tick()
+    this.trimBoundedSets()
   }
 
   /**
