@@ -178,7 +178,9 @@ describe('#990 JsonRepositories.prune', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'state-retention-')), 'state.json')
     const store = new JsonRepositories(path)
     fill(store)
-    for (let i = 0; i < 200; i += 1) store.atomic(() => store.messages.save(message('bulk-' + String(i), 'sent', 9, 'gone')))
+    store.atomic(() => {
+      for (let i = 0; i < 200; i += 1) store.messages.save(message('bulk-' + String(i), 'sent', 9, 'gone'))
+    })
     const before = statSync(path).size
     const plan = planStateRetention(store.retentionInput(), KEEP)
     expect(retentionCounts(plan)).toEqual({ tickets: 1, triggers: 1, decisions: 1, outbox: 201 })
