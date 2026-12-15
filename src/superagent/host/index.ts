@@ -2942,6 +2942,26 @@ export class SuperagentHost {
     return this.d.stageFiles(session, list, canvas)
   }
 
+  /** #971: whether `a2a_assistant_decision_propose` is offered to this session (personal-assistant seat + owner switch on). */
+  assistantCardProposeOffered(session: string): boolean { return this.isAssistant(session) && this.settingsValue.assistantCardPropose === true }
+
+  /**
+   * #971: raise a personal-assistant confirmation card (`source: 'assistant'`). Pushed to the market with
+   * `proposer_kind: 'assistant'` and the seat's stable `seat_id` so the market routes it exclusively to the assigned
+   * person and verifies `live.source === card.proposer_kind`. Stays outside team tickets and observer/auto-approve rules.
+   */
+  proposeAssistantDecision(by: string, question: string, spec: DecisionSpec, reason: string): Record<string, unknown> {
+    if (!this.isAssistant(by)) return { ok: false, code: 'not-assistant', error: 'only a personal-assistant seat may raise an assistant confirmation card' }
+    if (!this.assistantCardProposeOffered(by)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+    if (needsInput(spec)) return { ok: false, code: 'inputs', error: 'assistant confirmation cards take no inputs' }
+    if (reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason' }
+    this.named.syncSeats()
+    const out = this.decisions.propose({ source: 'assistant', by, question, reason: reason.trim(), spec, at: this.now() })
+    if (!out.ok) return out
+    const seatId = this.named.seatIdOf(by)
+    return { ...out, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}) }
+  }
+
   /** Raise a card of the router's or an observer's own (decision cards C2, C8; #1125 supersede + ticket linkage). */
   proposeDecision(source: 'router' | 'observer', by: string, question: string, spec: DecisionSpec, reason?: string, files?: readonly DecisionFile[], options?: { readonly supersedes?: string; readonly relatedTicketId?: string }): Record<string, unknown> {
     if (source === 'observer') this.named.syncSeats()
@@ -5192,6 +5212,26 @@ export class SuperagentHost {
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
       return { ok: true, approved: chosen === OUTBOUND_APPROVE }
     }
+    // #971: a personal-assistant confirmation card stays strictly outside the team's ticket dispatch flow:
+    // record the person's decision (pushing `decided` with `proposer_kind: 'assistant'` and `seat_id`) and
+    // deliver the receipt directly back to the assistant session, never filing a router ticket request.
+    if (card.source === 'assistant') {
+      if (attached.length > 0) return reject({ ok: false, code: 'choice', error: 'assistant confirmation cards take no canvas files' })
+      try {
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored)
+      } catch {
+        return { ok: false, code: 'storage', error: 'decision could not be saved; retry to complete' }
+      }
+      const who = signer === undefined ? '本人/属主' : proxySignature(signer)
+      const receiptText = `[确认卡回执] 卡 ${card.id} 已由${who}确认：\n问题：${card.question}\n${answer}`
+      let notified = false
+      try {
+        const res = this.d.deliverToSession(card.by, receiptText)
+        notified = typeof res === 'boolean' ? res : res.ok
+      } catch { notified = false }
+      const seatId = this.named.seatIdOf(card.by)
+      return { ok: true, id: card.id, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}), notified }
+    }
     const requestText = `[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`
     if (card.ticketId === undefined) {
       const error = workbenchRequestError(requestText.trim())
@@ -5378,6 +5418,11 @@ export class SuperagentHost {
         `[决策卡停手注] 卡 ${card.id} ${signer === undefined ? '已被属主撤回' : `已由代理（${signer}）代属主撤回`}（原因：${why}），停止按 ${card.id} 执行。`,
         at,
       )
+    } else if (card.source === 'assistant') {
+      const who = signer === undefined ? '本人/属主' : `代理（${signer}）`
+      try {
+        void this.d.deliverToSession(card.by, `[确认卡已撤回] 卡 ${card.id} 已由${who}撤回（原因：${why}）。原确认请求已取消，不要继续执行。`)
+      } catch { /* best-effort notice */ }
     }
     return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
   }
