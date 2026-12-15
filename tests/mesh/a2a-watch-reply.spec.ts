@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, runContext, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, reservePort, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { KV, pollMailbox, renewDeposit, scope, sendReply, type A2aConfig } from '../../src/superagent/a2a-watch.ts'
 import { key, type Commands, type Health, type OutboundMessage, type SourceContext, type Trigger } from '../../src/superagent/source-types.ts'
@@ -63,7 +63,7 @@ const deposit = async (node: MeshNode, id: Id) => {
   const card = signCard({ name: id.name, session: `cli-${id.name}`, team: handleOf(id), capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, id.key)
   expect((await control(node, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
 }
-const mail = async (node: MeshNode, id: Id) => (await control(node, { action: 'inbox', handle: handleOf(id) }) as { mail: Array<Record<string, unknown>> }).mail
+const mail = async (node: MeshNode, id: Id) => (await control(node, signedCliDepositAction(id.key, 'inbox', handleOf(id))) as { mail: Array<Record<string, unknown>> }).mail
 
 describe('superagent p3: a2a Source replies on a real host', () => {
   it('one receipt settles a linked caller, the next message is a new a2a- task in its context, and an unlinked caller gets nothing', async () => {

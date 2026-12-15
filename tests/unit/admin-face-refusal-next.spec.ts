@@ -9,7 +9,7 @@ import { LayoutStore } from '../../src/layout-store.ts'
 import { CANVAS_MEMBER_CAP, CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
+const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'cli-signature-invalid', 'cli-signature-required', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
 const STORE_CODES = ['no-team', 'read-only']
 
 function mount(over: Record<string, unknown> = {}) {
@@ -240,6 +240,11 @@ describe('#282 S1 admin refusals carry one next step', () => {
     expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify({ team: 'zone/0123456789abcdef' }) }))
       .toEqual({ status: 200, body: refusal('cli-publish', 'a CLI identity may not be named after this host\'s zone "zone" — choose another agent name') })
     expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'admission', handle: 'a/0123456789abcdef', caller: 'b' })).toEqual({ status: 200, body: { ok: false } })
-    expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'revoke', handle: 'a/0123456789abcdef' })).toEqual({ status: 200, body: { ok: false } })
+    expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'revoke', handle: 'a/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('cli-signature-required', 'cli-deposit revoke requires a handle signature — upgrade your a2a-net CLI') })
+    expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'inbox', handle: 'a/0123456789abcdef' }))
+      .toEqual({ status: 200, body: refusal('cli-signature-required', 'cli-deposit inbox requires a handle signature — upgrade your a2a-net CLI') })
+    expect(await face.call('/__dsh_a2a/cli-deposit', { action: 'revoke', handle: 'a/0123456789abcdef', ts: Date.now(), sig: 'bad-sig' }))
+      .toEqual({ status: 200, body: refusal('cli-signature-invalid', 'cli-deposit revoke handle signature verification failed') })
   })
 })

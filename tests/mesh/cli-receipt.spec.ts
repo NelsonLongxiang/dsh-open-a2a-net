@@ -14,7 +14,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, cliEnv, postJson, reservePort, runContext, tmpHome } from './harness.ts'
+import { bootNode, cliEnv, postJson, reservePort, runContext, signedCliDepositAction, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
 
@@ -54,7 +54,7 @@ describe('superagent p1: receipt <task_id> (real host)', () => {
         const out = await cli(homes[ASKER.name], ['route', handleOf(WORKER), text, '--task', task, '--context', `ctx-${task}`])
         expect(out.code, out.stderr).toBe(0)
       }
-      const askerMail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: handleOf(ASKER) }) }).then(r => r.json())) as { mail: Mail[] }).mail
+      const askerMail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(ASKER.key, 'inbox', handleOf(ASKER))) }).then(r => r.json())) as { mail: Mail[] }).mail
 
       await ask('job-1', 'please build it')
       await ask('job-2', 'which branch?')

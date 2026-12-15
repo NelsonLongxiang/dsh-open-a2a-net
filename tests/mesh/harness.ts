@@ -9,7 +9,7 @@
  */
 import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
-import { generateKeyPairSync, createPrivateKey, createPublicKey } from 'node:crypto'
+import { generateKeyPairSync, createPrivateKey, createPublicKey, sign, type KeyObject } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -23,6 +23,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard, encodePublicKey } from '../../src/card.ts'
+import { cliDepositActionPayload } from '../../src/cli-deposit.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 import { apply, type Config } from '../../src/index.ts'
 
@@ -290,6 +291,19 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
 /** POST one JSON body to a node's route. */
 export const postJson = (url: string, path: string, body: unknown): Promise<Response> =>
   globalThis.fetch(`${url}${path}`, { method: 'POST', body: JSON.stringify(body) })
+
+/** Sign a `cli-deposit` `inbox` or `revoke` request body with the handle's Ed25519 private key. */
+export function signedCliDepositAction(
+  key: KeyObject,
+  action: 'inbox' | 'revoke',
+  handle: string,
+  extra: { readonly after_seq?: number; readonly ts?: number } = {},
+): Record<string, unknown> {
+  const ts = extra.ts ?? Date.now()
+  const afterSeq = action === 'inbox' ? extra.after_seq : undefined
+  const sig = sign(null, Buffer.from(cliDepositActionPayload(action, handle, ts, afterSeq)), key).toString('base64')
+  return { action, handle, ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}), ts, sig }
+}
 
 /**
  * Ghost node: a raw HTTP server publishing one hand-crafted card at the

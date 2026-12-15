@@ -11,7 +11,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign, type KeyObject } from 'node:crypto'
-import { bootNode, postJson, reservePort, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, postJson, reservePort, signedCliDepositAction, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -39,7 +39,7 @@ type State = { tasks: Array<Record<string, any>>; archived?: Array<Record<string
 const state = async (n: MeshNode): Promise<State> => await fetch(`${n.baseUrl}/__dsh_a2a/state`).then(async r => await r.json()) as State
 const owed = async (n: MeshNode, id: string) => (await state(n)).tasks.find(t => t.taskId === id)
 const mailRow = async (n: MeshNode, id: Id, transport: string) =>
-  ((await (await postJson(n.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(id) })).json()) as { mail: Array<Record<string, unknown>> }).mail.find(m => m.task_id === transport)
+  ((await (await postJson(n.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(id.key, 'inbox', handleOf(id)))).json()) as { mail: Array<Record<string, unknown>> }).mail.find(m => m.task_id === transport)
 
 const step = async <X>(label: string, f: () => Promise<X>): Promise<X> => { try { return await f() } catch (e) { throw new Error(`${label}: ${String((e as Error).message)} ${String(((e as { cause?: Error }).cause)?.message ?? '')}`) } }
 const boot = async (settlementAuth: 'observe' | 'enforce', port: number, home: string) => {

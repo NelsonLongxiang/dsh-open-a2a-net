@@ -251,6 +251,48 @@ export function verifyAdmissionQuery(cardJson: string | undefined, q: { handle: 
   }
 }
 
+/**
+ * The bytes a CLI identity signs for `cli-deposit` `inbox` and `revoke` actions.
+ * The CLI builds the same JSON array (`cli/a2a.mjs`); a unit test pins the two together.
+ */
+export const cliDepositActionPayload = (action: 'inbox' | 'revoke', handle: string, ts: number, afterSeq?: number): string =>
+  action === 'inbox' && afterSeq !== undefined
+    ? JSON.stringify(['a2a-cli-inbox/2', handle, ts, afterSeq])
+    : JSON.stringify([`a2a-cli-${action}`, handle, ts])
+
+/**
+ * Extract the SPKI public key (base64) for a deposited handle (live or offline tombstone),
+ * also supporting partial test doubles that expose only `get()`.
+ */
+export function cliDepositPublicKey(
+  store: Pick<CliDepositStore, 'get'> & { readonly heldKey?: (handle: string) => string | undefined },
+  handle: string,
+): string | undefined {
+  if (typeof store.heldKey === 'function') return store.heldKey(handle)
+  const cardJson = store.get(handle)?.cardJson
+  if (cardJson === undefined) return undefined
+  const key = publicKeyOf(cardJson)
+  return key === '' ? undefined : key
+}
+
+/**
+ * Whether a `cli-deposit` `inbox` or `revoke` request is signed by `handle`'s deposited key,
+ * within `ADMISSION_QUERY_WINDOW_MS`, over the exact action fields.
+ */
+export function verifyCliDepositAction(
+  publicKeySpkiBase64: string | undefined,
+  q: { action: 'inbox' | 'revoke'; handle: string; ts: number; sig: string; afterSeq?: number },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(cliDepositActionPayload(q.action, q.handle, q.ts, q.afterSeq)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
 
