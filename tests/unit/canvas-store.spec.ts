@@ -75,7 +75,7 @@ describe('CanvasStore', () => {
   })
 
   it('removeMember removes from one team only; remove deletes the team', () => {
-    const store = new CanvasStore(tmpFile())
+    const store = new CanvasStore('')
     store.create('alpha')
     store.addMember('alpha', 'session-a')
     expect(store.removeMember('alpha', 'session-a')).toBe(true)
