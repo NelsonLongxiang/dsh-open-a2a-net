@@ -128,29 +128,32 @@ describe('#990 CliDepositStore orphaned handle pruning', () => {
 })
 
 describe('#990 ReconciliationReminders bounded tracking maps', () => {
-  it('sweeps expired nudgeAt/failedUntil entries on scan() and caps bursts at REMINDER_TRACK_CAP', () => {
+  it('sweeps expired nudgeAt/failedUntil entries on scan(), evicts dead sessions, and protects live sessions above cap', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gh990-remind-'))
     let clock = 1_000_000
     const ledger = new TaskLedger(join(dir, 'ledger.json'), { now: () => clock, staleTtlMs: 10 * 86_400_000 })
     const failingAgent: ReminderAgent = { id: 'sess-fail-1', status: 'idle' }
+    let liveAgents: ReminderAgent[] = [failingAgent]
+    const warns: string[] = []
     ledger.track('t-fail-1', 'ops/sess-fai', 'local', undefined, 'original', { kind: 'session', id: 'caller/aaaaaaaa' })
     clock += 10 * 60_000
     const reminders = new ReconciliationReminders({
       ledger,
-      agents: () => [failingAgent],
+      agents: () => liveAgents,
       resolve: () => failingAgent,
       sender: () => undefined,
       available: () => true,
       followup: () => { throw new Error('boom') },
       now: () => clock,
-      warn: () => undefined,
+      warn: code => warns.push(code),
     })
 
     reminders.scan()
     expect(reminders.inMemoryCacheSizes().failedUntil).toBe(1)
 
+    // Dead/disposed session churn past REMINDER_TRACK_CAP is capped at REMINDER_TRACK_CAP.
     for (let i = 0; i < REMINDER_TRACK_CAP + 80; i++) {
-      reminders.noteNudge(`session-${String(i)}`)
+      reminders.noteNudge(`dead-session-${String(i)}`)
     }
     expect(reminders.inMemoryCacheSizes().nudgeAt).toBe(REMINDER_TRACK_CAP)
 
@@ -159,6 +162,18 @@ describe('#990 ReconciliationReminders bounded tracking maps', () => {
     failingAgent.status = 'busy'
     reminders.scan()
     expect(reminders.inMemoryCacheSizes()).toEqual({ failedUntil: 0, nudgeAt: 0 })
+
+    // When live sessions themselves exceed REMINDER_TRACK_CAP, none are deleted and a warning is emitted.
+    const liveCount = REMINDER_TRACK_CAP + 20
+    liveAgents = Array.from({ length: liveCount }, (_, i) => ({ id: `live-${String(i)}`, status: 'busy' }))
+    for (const agent of liveAgents) reminders.noteNudge(String(agent.id))
+    expect(reminders.inMemoryCacheSizes().nudgeAt).toBe(liveCount)
+    expect(warns).toContain('REMINDER_TRACK_CAP')
+
+    // Once those sessions leave, scan() reclaims dead entries back down to <= REMINDER_TRACK_CAP.
+    liveAgents = []
+    reminders.scan()
+    expect(reminders.inMemoryCacheSizes().nudgeAt).toBe(REMINDER_TRACK_CAP)
   })
 })
 
@@ -322,13 +337,17 @@ describe('#990 MemberExecutor and SuperagentHost per-session cache bounds', () =
     exec.forgetMember('m-active')
   })
 
-  it('bounds SuperagentHost turnRuns/openTurns/stoppingTurns/unnumberedTurnRuns and clears them on forgetSession', () => {
+  it('keeps ALL in-use SuperagentHost session entries when active sessions exceed cap (warns instead of deleting), and evicts only ended/disposed sessions', () => {
     const home = mkdtempSync(join(tmpdir(), 'gh990-host-'))
+    const warnings: string[] = []
     const host = new SuperagentHost({
       home,
       stateDir: join(home, 'superagent'),
       now: () => '2026-12-15T00:00:00.000Z',
-      logger: { info: () => undefined, warn: () => undefined },
+      logger: {
+        info: () => undefined,
+        warn: (fmt: string, ...args: unknown[]) => warnings.push(`${fmt} ${args.map(String).join(' ')}`),
+      },
       deliverToSession: () => true,
       sessionName: (id: string) => id,
       hasTool: () => true,
@@ -337,23 +356,52 @@ describe('#990 MemberExecutor and SuperagentHost per-session cache bounds', () =
       teamRoleResident: () => false,
     } as never)
 
-    for (let i = 0; i < 600; i++) {
-      const sid = `sess-${String(i)}`
-      host.memberTurnStopping(sid, 1)
-      host.memberInboxClaimed(sid, undefined, 2)
-    }
-    const capped = host.sessionTrackingCacheSizes()
-    expect(capped.turnRuns).toBeLessThanOrEqual(512)
-    expect(capped.openTurns).toBeLessThanOrEqual(512)
-    expect(capped.stoppingTurns).toBeLessThanOrEqual(512)
+    const recordDelivered = (host as unknown as {
+      recordDeliveredSessionMessage: (sid: string, msgId: string, tk: string, run: string) => void
+    }).recordDeliveredSessionMessage.bind(host)
 
-    // forgetSession drops every tracking entry for a disposed session.
-    const latest = 'sess-599'
-    const beforeForget = host.sessionTrackingCacheSizes()
-    host.forgetSession(latest)
-    const afterForget = host.sessionTrackingCacheSizes()
-    expect(afterForget.turnRuns).toBe(beforeForget.turnRuns - 1)
-    expect(afterForget.openTurns).toBe(beforeForget.openTurns - 1)
-    expect(afterForget.stoppingTurns).toBe(beforeForget.stoppingTurns - 1)
+    // 1. All-active overflow (> 512 concurrent in-use sessions): ZERO entries deleted across all 4 tables, warning emitted.
+    const activeCount = 540
+    for (let i = 0; i < activeCount; i++) {
+      const sid = `sess-${String(i)}`
+      recordDelivered(sid, `msg-${String(i)}`, `tk-${String(i)}`, `run-${String(i)}`)
+      host.memberInboxClaimed(sid, `msg-${String(i)}`, 1)
+      host.memberTurnStopping(sid, 1)
+
+      const unnumSid = `unnum-${String(i)}`
+      recordDelivered(unnumSid, `umsg-${String(i)}`, `utk-${String(i)}`, `urun-${String(i)}`)
+      host.memberInboxClaimed(unnumSid, `umsg-${String(i)}`)
+    }
+    const allActive = host.sessionTrackingCacheSizes()
+    expect(allActive.turnRuns).toBe(activeCount)
+    expect(allActive.openTurns).toBe(activeCount)
+    expect(allActive.stoppingTurns).toBe(activeCount)
+    expect(allActive.unnumberedTurnRuns).toBe(activeCount)
+    // Earliest active session still retains its exact turn->run attribution.
+    expect(host.activeTurnRunOf('sess-0', 'tk-0', 1)).toBe('run-0')
+    expect(host.activeTurnRunOf('unnum-0', 'utk-0')).toBe('urun-0')
+    for (const table of ['turnRuns', 'openTurns', 'stoppingTurns', 'unnumberedTurnRuns']) {
+      expect(warnings.some(line => line.includes(table) && line.includes('above cap') && line.includes('512'))).toBe(true)
+    }
+
+    // 2. End turns on sess-1..sess-539 while keeping earliest sess-0 STILL running:
+    // ended sessions are evicted so turnRuns converges <= 512, while earliest running sess-0 stays intact.
+    for (let i = 1; i < activeCount; i++) {
+      host.memberIdle(`sess-${String(i)}`, undefined, 1)
+    }
+    const afterEnded = host.sessionTrackingCacheSizes()
+    expect(afterEnded.turnRuns).toBeLessThanOrEqual(512)
+    expect(afterEnded.openTurns).toBe(1)
+    expect(afterEnded.stoppingTurns).toBe(1)
+    expect(host.activeTurnRunOf('sess-0', 'tk-0', 1)).toBe('run-0')
+
+    // 3. forgetSession drops every tracking entry for a disposed session.
+    host.forgetSession('sess-0')
+    expect(host.activeTurnRunOf('sess-0', 'tk-0', 1)).toBeUndefined()
+    expect(host.sessionTrackingCacheSizes().openTurns).toBe(0)
+    expect(host.sessionTrackingCacheSizes().stoppingTurns).toBe(0)
+    host.forgetSession('unnum-0')
+    expect(host.activeTurnRunOf('unnum-0', 'utk-0')).toBeUndefined()
+    expect(host.sessionTrackingCacheSizes().unnumberedTurnRuns).toBe(activeCount - 1)
   })
 })

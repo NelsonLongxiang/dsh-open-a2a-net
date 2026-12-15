@@ -722,10 +722,16 @@ export class MemberExecutor implements Executor {
     }
   }
 
+  /** #990: whether `member` currently holds any bound, parked, or in-flight assigning work. */
+  hasActiveWork(member: string): boolean {
+    if (this.bindings.some(b => b.member === member) || this.parked.some(b => b.member === member)) return true
+    for (const a of this.assigning.values()) if (a.binding.member === member) return true
+    return false
+  }
+
   /** #990: reclaim per-member in-memory tracking once a session is disposed and holds no active/parked/assigning work. */
   forgetMember(member: string): void {
-    if (this.bindings.some(b => b.member === member) || this.parked.some(b => b.member === member)) return
-    for (const a of this.assigning.values()) if (a.binding.member === member) return
+    if (this.hasActiveWork(member)) return
     this.claimSeq.delete(member)
     this.claimedAt.delete(member)
     this.stopping.delete(member)

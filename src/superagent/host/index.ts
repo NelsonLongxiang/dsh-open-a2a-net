@@ -1427,6 +1427,48 @@ export class SuperagentHost {
   /** #990: upper bound on per-session turn-run tracking and role-fallback warnings across session churn. */
   private static readonly TURN_RUN_SESSION_CAP = 512
   private static readonly ROLE_FALLBACK_WARN_CAP = 512
+  /** #990: tracks which session tables have logged an active-session overflow warning while above cap. */
+  private readonly sessionTableOverflowWarned = new Set<string>()
+
+  private warnSessionTableOverflow(table: string, size: number): void {
+    if (this.sessionTableOverflowWarned.has(table)) return
+    this.sessionTableOverflowWarned.add(table)
+    this.d.logger.warn('superagent: %s has %d active sessions (above cap %d); keeping all active entries', table, size, SuperagentHost.TURN_RUN_SESSION_CAP)
+  }
+
+  private clearSessionTableOverflowWarning(table: string, size: number): void {
+    if (size <= SuperagentHost.TURN_RUN_SESSION_CAP) this.sessionTableOverflowWarned.delete(table)
+  }
+
+  /** #990: whether `sessionId` currently has an open/stopping/unconsumed turn or active executor binding. */
+  private isActiveTurnSession(sessionId: string): boolean {
+    if (this.openTurns.has(sessionId)) return true
+    if ((this.stoppingTurns.get(sessionId)?.length ?? 0) > 0) return true
+    if ((this.turnRuns.get(sessionId)?.size ?? 0) > 0) return true
+    if (this.unnumberedTurnRuns.has(sessionId)) return true
+    return this.executor.hasActiveWork(sessionId)
+  }
+
+  /**
+   * #990: evict only ended/idle `turnRuns` sentinels above `TURN_RUN_SESSION_CAP`.
+   * Active/in-use sessions are never deleted; if active sessions alone exceed the cap, emit a warning instead.
+   */
+  private pruneInactiveTurnSessions(protectSessionId?: string): void {
+    if (this.turnRuns.size <= SuperagentHost.TURN_RUN_SESSION_CAP) {
+      this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+      return
+    }
+    for (const sid of this.turnRuns.keys()) {
+      if (this.turnRuns.size <= SuperagentHost.TURN_RUN_SESSION_CAP) break
+      if (sid === protectSessionId || this.isActiveTurnSession(sid)) continue
+      this.turnRuns.delete(sid)
+    }
+    if (this.turnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+      this.warnSessionTableOverflow('turnRuns', this.turnRuns.size)
+    } else {
+      this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+    }
+  }
 
   /** #990: reclaim per-session in-memory turn/warning caches when a session agent is disposed. */
   forgetSession(sessionId: string): void {
@@ -1436,6 +1478,10 @@ export class SuperagentHost {
     this.unnumberedTurnRuns.delete(sessionId)
     this.roleFallbackWarned.delete(sessionId)
     this.executor.forgetMember(sessionId)
+    this.clearSessionTableOverflowWarning('turnRuns', this.turnRuns.size)
+    this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+    this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+    this.clearSessionTableOverflowWarning('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
   }
 
   /** #990: read-only sizes of per-session turn-run and warning caches (diagnostics and memory-bound regressions). */
@@ -1462,12 +1508,7 @@ export class SuperagentHost {
     if (map === undefined) {
       map = new Map()
       this.turnRuns.set(sessionId, map)
-      while (this.turnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
-        const oldest = this.turnRuns.keys().next().value!
-        this.turnRuns.delete(oldest)
-        this.openTurns.delete(oldest)
-        this.stoppingTurns.delete(oldest)
-      }
+      this.pruneInactiveTurnSessions(sessionId)
     } else {
       this.turnRuns.delete(sessionId)
       this.turnRuns.set(sessionId, map)
@@ -1491,8 +1532,15 @@ export class SuperagentHost {
     if (q.length > 64) q.shift()
     this.stoppingTurns.delete(sessionId)
     this.stoppingTurns.set(sessionId, q)
-    while (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
-      this.stoppingTurns.delete(this.stoppingTurns.keys().next().value!)
+    if (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+      for (const [sid, pending] of this.stoppingTurns) {
+        if (pending.length === 0) this.stoppingTurns.delete(sid)
+      }
+      if (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('stoppingTurns', this.stoppingTurns.size)
+      } else {
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
     }
   }
 
@@ -1525,15 +1573,25 @@ export class SuperagentHost {
     if (turn !== undefined && stoppingQueue !== undefined) {
       const idx = stoppingQueue.indexOf(turn)
       if (idx !== -1) stoppingQueue.splice(idx, 1)
-      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+      if (stoppingQueue.length === 0) {
+        this.stoppingTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
     } else if (turn === undefined && stoppingQueue !== undefined && stoppingQueue.length > 0) {
       turn = stoppingQueue.shift()
-      if (stoppingQueue.length === 0) this.stoppingTurns.delete(sessionId)
+      if (stoppingQueue.length === 0) {
+        this.stoppingTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('stoppingTurns', this.stoppingTurns.size)
+      }
     }
     if (explicitRun !== undefined) {
       if (turn !== undefined) {
         this.turnRuns.get(sessionId)?.delete(turn)
-        if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+        if (this.openTurns.get(sessionId) === turn) {
+          this.openTurns.delete(sessionId)
+          this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+        }
+        this.pruneInactiveTurnSessions()
       }
       return { kind: 'run', run: explicitRun }
     }
@@ -1541,7 +1599,11 @@ export class SuperagentHost {
       const map = this.turnRuns.get(sessionId)
       const entry = map?.get(turn)
       map?.delete(turn)
-      if (this.openTurns.get(sessionId) === turn) this.openTurns.delete(sessionId)
+      if (this.openTurns.get(sessionId) === turn) {
+        this.openTurns.delete(sessionId)
+        this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+      }
+      this.pruneInactiveTurnSessions()
       return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'unattributed' }
     }
     // No explicit turn or stopping turn: after any slot release/supersede (`requiresRunAttribution`) an unattributed
@@ -1555,6 +1617,8 @@ export class SuperagentHost {
       const entry = map?.get(open)
       map?.delete(open)
       this.openTurns.delete(sessionId)
+      this.clearSessionTableOverflowWarning('openTurns', this.openTurns.size)
+      this.pruneInactiveTurnSessions()
       return entry !== undefined ? { kind: 'run', run: entry.run } : { kind: 'legacy' }
     }
     if (this.turnRuns.has(sessionId)) {
@@ -1562,6 +1626,7 @@ export class SuperagentHost {
     }
     const legacy = this.unnumberedTurnRuns.get(sessionId)
     this.unnumberedTurnRuns.delete(sessionId)
+    this.clearSessionTableOverflowWarning('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
     return legacy !== undefined ? { kind: 'run', run: legacy.run } : { kind: 'legacy' }
   }
 
@@ -1644,8 +1709,8 @@ export class SuperagentHost {
       const map = this.turnMapOf(sessionId)
       this.openTurns.delete(sessionId)
       this.openTurns.set(sessionId, numbered)
-      while (this.openTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
-        this.openTurns.delete(this.openTurns.keys().next().value!)
+      if (this.openTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('openTurns', this.openTurns.size)
       }
       if (key !== undefined && delivered !== undefined) {
         this.deliveredMessageRuns.delete(key)
@@ -1671,8 +1736,8 @@ export class SuperagentHost {
       this.deliveredMessageRuns.delete(key)
       this.unnumberedTurnRuns.delete(sessionId)
       this.unnumberedTurnRuns.set(sessionId, delivered)
-      while (this.unnumberedTurnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
-        this.unnumberedTurnRuns.delete(this.unnumberedTurnRuns.keys().next().value!)
+      if (this.unnumberedTurnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.warnSessionTableOverflow('unnumberedTurnRuns', this.unnumberedTurnRuns.size)
       }
       this.memberEvent(sessionId, 'read', delivered.run)
       return

@@ -2,10 +2,11 @@
  * refreshPeerCard (single owner + mirror): the mirror re-reads a peer's card
  * after a change ping or a relayed edit.
  */
+import { EventEmitter } from 'node:events'
 import { generateKeyPairSync } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ORIGIN_CLAIM_CALLER_NOT_ASCII, signOriginClaim } from '../../src/origin-claim.ts'
-import { refreshPeerCard, registerCanvasNotify, CANVAS_NOTIFY_DEBOUNCE_MS, type CanvasNotifyDeps } from '../../src/faces/canvas-notify.ts'
+import { refreshPeerCard, registerCanvasNotify, CANVAS_NOTIFY_DEBOUNCE_MS, CANVAS_REFRESH_TRACK_CAP, type CanvasNotifyDeps } from '../../src/faces/canvas-notify.ts'
 import type { CardCacheEntry } from '../../src/runtime.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 
@@ -115,5 +116,48 @@ describe('change ping recipients', () => {
     // The notifier keeps working: the next change still tries again, and still only logs.
     await expect(flush()).resolves.toBeUndefined()
     await vi.waitFor(() => { expect(debug.filter(line => line.includes(ORIGIN_CLAIM_CALLER_NOT_ASCII))).toHaveLength(2) })
+  })
+
+  it('#990 bounds lastRefresh at CANVAS_REFRESH_TRACK_CAP and clears it on teardown', async () => {
+    vi.useFakeTimers()
+    const total = CANVAS_REFRESH_TRACK_CAP + 10
+    const urls = Array.from({ length: total }, (_, i) => `http://127.0.0.1:${String(20000 + i)}`)
+    const cardCache = new Map<string, CardCacheEntry>(urls.map(u => [u, { at: Date.now(), card: card(u) }]))
+    const disposers: Array<() => void> = []
+    let handler!: (req: any, res: any) => void
+    const d = {
+      ctx: { effect: (fn: () => unknown) => { const out = fn(); if (typeof out === 'function') disposers.push(out as () => void) } },
+      logger: { debug: () => undefined },
+      peerStore: { list: () => urls },
+      canvasStore: { onChange: () => () => {} },
+      cardCache,
+      originClaimHeaders: () => ({}),
+      verifyOriginClaim: async () => ({ ok: true }),
+      callerLinkedToThisHost: () => false,
+      cachedCardFetch: async () => undefined,
+      peerFetch: async () => new Response('{"ok":true}'),
+    } as unknown as CanvasNotifyDeps
+    registerCanvasNotify({ register: (route: { handler: (req: any, res: any) => void }) => { handler = route.handler; return () => {} } } as never, d)
+
+    const ping = async (url: string): Promise<{ ok: boolean; refreshed?: number; deferred?: number }> => {
+      const req = Object.assign(new EventEmitter(), { method: 'POST', headers: { 'x-a2a-caller-url': url }, destroy: () => {} })
+      let body = ''
+      let resolve!: () => void
+      const done = new Promise<void>(r => { resolve = r })
+      const res = { writeHead: () => {}, end: (text: string) => { body = text; resolve() } }
+      handler(req, res)
+      req.emit('data', Buffer.from('{}'))
+      req.emit('end')
+      await done
+      return JSON.parse(body) as { ok: boolean; refreshed?: number; deferred?: number }
+    }
+
+    for (const url of urls) {
+      expect(await ping(url)).toEqual({ ok: true, refreshed: 1, deferred: 0 })
+    }
+    // Oldest peer was evicted past CANVAS_REFRESH_TRACK_CAP -> refreshes immediately; newest stays throttled.
+    expect(await ping(urls[0]!)).toEqual({ ok: true, refreshed: 1, deferred: 0 })
+    expect(await ping(urls[urls.length - 1]!)).toEqual({ ok: true, refreshed: 0, deferred: 1 })
+    for (const dispose of disposers) dispose()
   })
 })

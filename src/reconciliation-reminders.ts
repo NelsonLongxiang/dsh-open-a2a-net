@@ -38,6 +38,7 @@ export class ReconciliationReminders {
   private active=new Set<string>()
   private failedUntil=new Map<string,number>()
   private nudgeAt=new Map<string,number>()
+  private trackOverflowWarned=false
   readonly diagnostics: { lastCheckedAt:number; unresolved:number; blockedSessions:number; inboxUnavailable:number; answeredReceiptDebt:number; lastError?:{at:number;code:string} }={lastCheckedAt:0,unresolved:0,blockedSessions:0,inboxUnavailable:0,answeredReceiptDebt:0}
   constructor(private readonly d: ReminderDeps) {}
   stop():void { this.stopped=true }
@@ -50,9 +51,25 @@ export class ReconciliationReminders {
   }
   private pruneTrackers(now:number):void {
     for(const [id,until] of this.failedUntil) if(until<=now) this.failedUntil.delete(id)
-    while(this.failedUntil.size>REMINDER_TRACK_CAP) this.failedUntil.delete(this.failedUntil.keys().next().value!)
     for(const [id,at] of this.nudgeAt) if(now-at>=REMINDER_MIN_MS) this.nudgeAt.delete(id)
-    while(this.nudgeAt.size>REMINDER_TRACK_CAP) this.nudgeAt.delete(this.nudgeAt.keys().next().value!)
+    if(this.failedUntil.size<=REMINDER_TRACK_CAP && this.nudgeAt.size<=REMINDER_TRACK_CAP){
+      this.trackOverflowWarned=false
+      return
+    }
+    const liveIds=new Set(this.d.agents().map(a=>String(a.id)))
+    for(const id of this.failedUntil.keys()){
+      if(this.failedUntil.size<=REMINDER_TRACK_CAP)break
+      if(!liveIds.has(id))this.failedUntil.delete(id)
+    }
+    for(const id of this.nudgeAt.keys()){
+      if(this.nudgeAt.size<=REMINDER_TRACK_CAP)break
+      if(!liveIds.has(id))this.nudgeAt.delete(id)
+    }
+    if(this.failedUntil.size>REMINDER_TRACK_CAP || this.nudgeAt.size>REMINDER_TRACK_CAP){
+      if(!this.trackOverflowWarned){this.trackOverflowWarned=true;this.d.warn('REMINDER_TRACK_CAP')}
+    }else{
+      this.trackOverflowWarned=false
+    }
   }
   private now():number {return this.d.now?.()??Date.now()}
   private idle(agent:ReminderAgent):boolean {return !this.stopped && agent.status==='idle' && this.d.agents().includes(agent)}
