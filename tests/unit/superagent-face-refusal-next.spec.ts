@@ -46,6 +46,9 @@ const CODES: ReadonlyArray<readonly [code: string, status: number]> = [
   ['outbound-unavailable', 503],
   ['unavailable', 503],
   ['diagnostics-unavailable', 503],
+  // #1420: the owner's ticket-directory view.
+  ['ticket-dirs-limit', 400],
+  ['ticket-dirs-unavailable', 503],
   ['internal-error', 500],
   // Codes the face already emitted in its own source before this slice (#282 review round 1, item 2).
   ['arguments', 400],

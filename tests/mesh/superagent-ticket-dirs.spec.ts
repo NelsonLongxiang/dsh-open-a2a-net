@@ -1,0 +1,131 @@
+// @vitest-environment node
+/** #1420 slice 1: the owner's read-only ticket-directory view, over real HTTP and a real directory tree. */
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { request } from 'node:http'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
+import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { MockGuiConnection } from './harness.ts'
+
+const ORIGIN = 'https://dsh.example.test:18443'
+const PATH = '/__dsh_a2a/superagent/ticket-dirs'
+const contexts: Context[] = []
+const dirs: string[] = []
+afterEach(async () => {
+  for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const OPEN = 'a'.repeat(32), ENDED = 'b'.repeat(32), ARCHIVED = 'c'.repeat(32), STRAY = 'd'.repeat(32), WORKTREE = 'e'.repeat(32)
+
+async function fixture() {
+  const ws = mkdtempSync(join(tmpdir(), 'a2a-ticket-dirs-route-'))
+  dirs.push(ws)
+  for (const name of [OPEN, ENDED, ARCHIVED, STRAY, 'project']) mkdirSync(join(ws, name))
+  mkdirSync(join(ws, 'project', '.worktrees', WORKTREE), { recursive: true })
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(MockGuiConnection, { origin: ORIGIN })
+  const forEach = vi.fn((visit: (ticket: { id: string; ended?: { at: string; outcome: string } }) => void) => {
+    visit({ id: OPEN })
+    visit({ id: ENDED, ended: { at: '2026-12-10T00:00:00.000Z', outcome: 'completed' } })
+  })
+  const archivedTickets = vi.fn(() => new Map([[ARCHIVED, { endedAt: '2026-11-01T00:00:00.000Z', outcome: 'dropped' }]]))
+  const capturedWorkspaces = vi.fn((): string[] => [])
+  const team = { store: { tickets: { forEach } }, archivedTickets, executor: { capturedWorkspaces }, decide: vi.fn() }
+  const sessionNodes = new Map<string, unknown>([
+    ['session-member', { session: { header: { cwd: ws } } }],
+    ['session-headerless', { session: {} }],
+  ])
+  const deps = {
+    ctx, config: { team: 'dsh' }, superagentHost: team, sessionNodes,
+    superagentTeams: { get: () => team, rows: () => [{ id: '', primary: true, open: false }], all: () => [team], decisionCards: () => [], health: () => [] },
+    controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => (req: IncomingMessage, res: ServerResponse) => {
+      if (req.headers['x-fixture-control-denied'] === '1') { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: false, code: 'control-refused' })); return }
+      handler(req, res)
+    },
+    readJsonBody: (req: IncomingMessage, _res: ServerResponse, use: (body: Record<string, unknown>) => void) => {
+      let body = ''; req.on('data', part => { body += String(part) }); req.on('end', () => use(JSON.parse(body)))
+    },
+  } as unknown as SuperagentFaceDeps
+  registerSuperagentFaces(ctx.webServer, deps)
+  const send = (path: string, body?: Record<string, unknown>, headers: Record<string, string> = {}) => new Promise<{ status: number; text: string; data: any }>((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: ctx.webServer.port, path, method: body === undefined ? 'GET' : 'POST',
+      headers: { host: new URL(ORIGIN).host, origin: ORIGIN, 'content-type': 'application/json', cookie: 'dsh-auth-test=1', ...headers } }, (res) => {
+      let text = ''; res.on('data', part => { text += String(part) }); res.on('end', () => { let data: unknown; try { data = JSON.parse(text) } catch { data = text }; resolve({ status: res.statusCode!, text, data }) })
+    })
+    req.once('error', reject); req.end(body === undefined ? undefined : JSON.stringify(body))
+  })
+  return { ws, send, reads: [forEach, archivedTickets, capturedWorkspaces] }
+}
+
+describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
+  it('opens only to the browser owner and reads nothing before that', async () => {
+    const f = await fixture()
+    const blocked = await f.send(PATH, undefined, { 'x-fixture-control-denied': '1' })
+    const unauthenticated = await f.send(PATH, undefined, { cookie: '', 'x-api-key': 'fixture-key' })
+    const nonOwner = await f.send(PATH, undefined, { cookie: 'fixture-api-operator=1' })
+    const write = await f.send(PATH, {})
+    expect([blocked.status, unauthenticated.status, nonOwner.status, write.status]).toEqual([403, 401, 403, 405])
+    expect(write.data).toMatchObject({ ok: false, code: 'method' })
+    for (const read of f.reads) expect(read).not.toHaveBeenCalled()
+  })
+
+  it('refuses an owner delegate header without browser login', async () => {
+    const f = await fixture()
+    configureOwnerDelegates({
+      check: token => token === 'fixture-owner-delegate' ? { ok: true, id: 'd-fixture', name: 'fixture-delegate' } : { ok: false, reason: 'unknown' },
+      audit: vi.fn(() => true),
+    })
+    try {
+      const delegated = await f.send(PATH, undefined, { cookie: '', [OWNER_DELEGATE_HEADER]: 'fixture-owner-delegate' })
+      expect(delegated).toMatchObject({ status: 401, data: { ok: false, code: 'owner-proof' } })
+      for (const read of f.reads) expect(read).not.toHaveBeenCalled()
+    } finally {
+      configureOwnerDelegates(undefined)
+    }
+  })
+
+  it('lists the ticket directories under a live seat\'s cwd, classified against live and archived tickets', async () => {
+    const f = await fixture()
+    const reply = await f.send(PATH)
+    expect(reply.status).toBe(200)
+    const byId = Object.fromEntries((reply.data.rows as { ticketId: string }[]).map(row => [row.ticketId, row]))
+    expect(byId[OPEN]).toEqual({ ticketId: OPEN, path: join(f.ws, OPEN), root: f.ws, layout: 'root', state: 'open', team: '' })
+    expect(byId[ENDED]).toMatchObject({ layout: 'root', state: 'ended', team: '', endedAt: '2026-12-10T00:00:00.000Z', outcome: 'completed' })
+    expect(byId[ARCHIVED]).toMatchObject({ layout: 'root', state: 'ended', endedAt: '2026-11-01T00:00:00.000Z', outcome: 'dropped' })
+    expect(byId[STRAY]).toEqual({ ticketId: STRAY, path: join(f.ws, STRAY), root: f.ws, layout: 'root', state: 'unknown' })
+    expect(byId[WORKTREE]).toMatchObject({ path: join(f.ws, 'project', '.worktrees', WORKTREE), layout: 'worktree', state: 'unknown' })
+    expect(reply.data.counts).toEqual({ total: 5, open: 1, ended: 2, unknown: 2, root: 4, worktree: 1, ticketDir: 0 })
+    expect(reply.data.roots).toEqual([{ path: f.ws, readable: true, entries: 5, ticketDirs: 5 }])
+    expect(reply.data.truncated).toBe(false)
+    expect(typeof reply.data.at).toBe('string')
+  })
+
+  it('validates limit, cuts the rows at it and keeps the counts whole', async () => {
+    const f = await fixture()
+    for (const bad of ['0', '-1', 'abc', '5001', '1.5']) {
+      const refused = await f.send(`${PATH}?limit=${bad}`)
+      expect(refused).toMatchObject({ status: 400, data: { ok: false, code: 'ticket-dirs-limit', next: superagentFaceRefusalNext('ticket-dirs-limit') } })
+    }
+    const cut = await f.send(`${PATH}?limit=2`)
+    expect(cut.status).toBe(200)
+    expect(cut.data.rows).toHaveLength(2)
+    expect(cut.data).toMatchObject({ truncated: true, counts: { total: 5 } })
+  })
+
+  it('answers 503 without the failure text when the tickets cannot be read', async () => {
+    const f = await fixture()
+    f.reads[0]!.mockImplementationOnce(() => { throw new Error('/fixture-hidden/team/state.json') })
+    const failure = await f.send(PATH)
+    expect(failure).toMatchObject({ status: 503, data: { ok: false, code: 'ticket-dirs-unavailable', next: superagentFaceRefusalNext('ticket-dirs-unavailable') } })
+    expect(failure.text).not.toContain('/fixture-hidden/team/state.json')
+  })
+})

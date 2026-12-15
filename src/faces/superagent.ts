@@ -26,6 +26,7 @@ import { DECISION_PENDING_BY, decisionPendingAudience } from '../superagent/host
 import type { SuperagentHost } from '../superagent/host/index.ts'
 import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.ts'
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
+import { TICKET_DIRS_LIMIT_DEFAULT, TICKET_DIRS_LIMIT_MAX, ticketDirsView, ticketLedger } from '../superagent/host/ticket-dirs.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
 import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsBrowserOwnerAlone, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
@@ -180,6 +181,10 @@ export function superagentFaceRefusalNext(code: string): string {
       return 'retry the same request once this host finishes the pending write'
     case 'diagnostics-unavailable':
       return 'retry GET /__dsh_a2a/superagent/diagnostics once the sessions service is back'
+    case 'ticket-dirs-limit':
+      return `pass limit as an integer between 1 and ${String(TICKET_DIRS_LIMIT_MAX)}, or leave it out for the first ${String(TICKET_DIRS_LIMIT_DEFAULT)} rows, and retry`
+    case 'ticket-dirs-unavailable':
+      return 'retry GET /__dsh_a2a/superagent/ticket-dirs once; if it keeps failing, check this host can still list its seats\' workspaces'
     case 'internal-error':
       return 'retry the same request once; if it keeps failing inspect the logs of this host for the superagent face error'
     // Codes this face already emits in its own source (#282 review, round 1).
@@ -321,6 +326,41 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }
     }),
   }), 'a2a: owner aggregate diagnostics')
+  ctx.effect(() => webServer.register({
+    kind: 'exact',
+    path: '/__dsh_a2a/superagent/ticket-dirs',
+    handler: controlRoute((req, res) => {
+      const send = (status: number, value: unknown): void => {
+        value = superagentRefusal(status, value);
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(JSON.stringify(value))
+      }
+      if (!requireBrowserOwner(req, send, false)) return
+      if (req.method !== 'GET') { send(405, { code: 'method' }); return }
+      // #1420 slice 1: the ticket directories members left in their workspaces, by name only, classified against the teams'
+      // tickets and their retention archives. Roots: every live seat's cwd and every workspace captured for an assignment.
+      const raw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('limit')
+      let limit = TICKET_DIRS_LIMIT_DEFAULT
+      if (raw !== null) {
+        const parsed = /^\d+$/.test(raw) ? Number(raw) : NaN
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > TICKET_DIRS_LIMIT_MAX) { send(400, { ok: false, code: 'ticket-dirs-limit', error: `limit must be an integer 1..${String(TICKET_DIRS_LIMIT_MAX)}` }); return }
+        limit = parsed
+      }
+      try {
+        const teams = superagentTeams.rows().flatMap((row) => { const team = superagentTeams.get(row.id); return team === undefined ? [] : [{ id: row.id, team }] })
+        const ledger = ticketLedger(teams.map(({ id, team }) => ({ id, forEachTicket: visit => team.store.tickets.forEach(visit), archived: () => team.archivedTickets() })))
+        const roots = new Set<string>()
+        for (const agent of sessionNodes.values()) {
+          const cwd = (agent.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd
+          if (typeof cwd === 'string') roots.add(cwd)
+        }
+        for (const { team } of teams) for (const workspace of team.executor.capturedWorkspaces()) roots.add(workspace)
+        send(200, ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit }))
+      } catch {
+        send(503, { ok: false, code: 'ticket-dirs-unavailable', error: 'the ticket directories could not be listed; nothing was returned' })
+      }
+    }),
+  }), 'a2a: owner ticket directories view')
   {
     // superagent design v4, PR-B: the owner's workbench face of the engine (owner control route only).
     // GET: the engine state; POST: settings (router, allowed senders, Sources, pause), request (the workbench Source),
