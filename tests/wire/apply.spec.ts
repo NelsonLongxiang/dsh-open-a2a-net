@@ -2633,6 +2633,7 @@ describe('a2a plugin module surface', () => {
       announce: false,
       isolated: false,
       forwardDirect: true,
+      forwardDirectScopeHint: false,
       receiptBypassProgressMax: 20,
       receiptBypassProgressIntervalMs: 60_000,
       receiptBypassAttentionMax: 20,
@@ -2653,6 +2654,7 @@ describe('a2a plugin module surface', () => {
       wakeOverLimitPolicy: 'skip',
       wakeMaxConcurrent: 0,
       wakeMemoryBudgetMiB: 0,
+      parkedFollowupGraceMs: 60_000,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
       seatNames: {},
@@ -2695,6 +2697,8 @@ describe('a2a plugin module surface', () => {
       superagentMemberSessionResetExecute: false,
       superagentMemberSessionResetLogMiB: 0,
       superagentMemberSessionResetMaxAgeHours: 0,
+      // #1408: a team handover does not wake a cold joined seat unless the host opts in.
+      superagentWakeColdMembers: false,
     })
   })
 })

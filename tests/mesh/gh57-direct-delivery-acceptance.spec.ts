@@ -43,7 +43,12 @@ async function runCli(cliHome: string, args: string[]) {
   })
 }
 
-async function setupHosts(opts: { readonly forwardDirect?: boolean; readonly admitCliOnB?: boolean } = {}) {
+async function setupHosts(opts: {
+  readonly forwardDirect?: boolean
+  readonly forwardDirectScopeHint?: boolean
+  readonly admitCliOnB?: boolean
+  readonly shareScopeOnA?: boolean
+} = {}) {
   const portA = await reservePort()
   const portB = await reservePort()
   const common = {
@@ -53,7 +58,10 @@ async function setupHosts(opts: { readonly forwardDirect?: boolean; readonly adm
     cardCacheTtlMs: 0,
     ...(opts.forwardDirect !== undefined ? { forwardDirect: opts.forwardDirect } : {}),
   }
-  const a = await bootNode({ name: 'A', session: 'gh57-home', team: 'alpha', port: portA, peers: [`http://127.0.0.1:${String(portB)}`], ...common })
+  const a = await bootNode({
+    name: 'A', session: 'gh57-home', team: 'alpha', port: portA, peers: [`http://127.0.0.1:${String(portB)}`], ...common,
+    ...(opts.forwardDirectScopeHint === undefined ? {} : { forwardDirectScopeHint: opts.forwardDirectScopeHint }),
+  })
   const b = await bootNode({ name: 'B', session: 'gh57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: [a.baseUrl], ...common })
 
   const cliHome = mkdtempSync(join(tmpdir(), 'gh57-cli-'))
@@ -86,7 +94,9 @@ async function setupHosts(opts: { readonly forwardDirect?: boolean; readonly adm
 
   // #1017 / #282 S3: Host A puts the CLI and ONLY the remote canvas owner target in scope (no direct per-member link).
   await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: cliHandle })
-  await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: 'beta/canvas/ops' })
+  if (opts.shareScopeOnA !== false) {
+    await post(a, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: 'beta/canvas/ops' })
+  }
 
   const agent = b.agents.agent as { steer: (payload: unknown) => void; session: { events: unknown[] } }
   agent.steer = (payload: unknown) => {
@@ -224,6 +234,32 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
       await b.dispose()
     }
   }, 40_000)
+
+  it.each([undefined, false, true])('keeps sender-scope refusals local with forwardDirectScopeHint=%s', async scopeHint => {
+    const { a, b, cliHome } = await setupHosts({
+      shareScopeOnA: false, admitCliOnB: false,
+      ...(scopeHint === undefined ? {} : { forwardDirectScopeHint: scopeHint }),
+    })
+    try {
+      const target = 'beta/canvas/ops'
+      const taskId = 'direct-gh57-scope-hint'
+      const out = await runCli(cliHome, ['route', target, '--sync', '--task', taskId, '--json', 'sender scope check'])
+      expect(out.code, out.stderr).toBe(1)
+      expect(JSON.parse(out.stdout)).toMatchObject({
+        delivery: 'not-sent', task_id: taskId, error: expect.stringContaining('target is outside sender scope'),
+        next: scopeHint === true
+          ? `ask the operator of this CLI's home host to check that the original CLI (${cliHandle}) and the target (${target}) share an effective canvas membership for this send`
+          : `ask this host's operator to link ${target} here: drag it (or one of its members) into a canvas team on this host`,
+      })
+      expect(b.steered).toHaveLength(0)
+      expect(readLedgerRows(a.home)).toEqual([])
+      expect(readLedgerRows(b.home)).toEqual([])
+      expect((await nodeState(a)).forward).toEqual(noForwards)
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 20_000)
 
   it('honours forwardDirect: false rollback locally without forwarding to B', async () => {
     const { a, b, cliHome } = await setupHosts({ forwardDirect: false })

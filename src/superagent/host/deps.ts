@@ -32,6 +32,8 @@ export interface SuperagentHostDeps {
   readonly home: string
   /** Whether a local session is loaded and on the network, so the host can put a card into it (reliability R6). */
   readonly sessionLoaded?: (sessionId: string) => boolean
+  /** #1410: whether a local session is excluded from automatic wake (`wakeExcludeSessions`); intentionally cold seats do not raise not-loaded health cards. */
+  readonly sessionWakeExcluded?: (sessionId: string) => boolean
   /** Whether the host has finished waking its sessions after starting: before that, one not loaded yet is no problem. */
   readonly bootSettled?: () => boolean
   /** #961 S1: when true, role & rule definitions live in the resident system-prompt section, so ticket cards omit repeated role/rule lines. Default false. */
@@ -130,6 +132,8 @@ export interface SuperagentHostDeps {
    * undefined when this host cannot read that session's log. Absent here, every context read answers `no-log`.
    */
   readonly sessionTurns?: (sessionId: string) => readonly import('../../session-transcript.ts').TranscriptTurn[] | undefined
+  /** #990: bounded tail turn projection so observer context reads never duplicate multi-hundred-MiB full session history. */
+  readonly sessionRecentTurns?: (sessionId: string, options: { readonly maxTurns: number; readonly includeText: boolean }) => import('../../session-transcript.ts').RecentTranscriptProjection | undefined
   /** #931: whether the host has marked a local session as holding content from outside this host. */
   readonly externalMarkOf?: (sessionId: string) => boolean
   /** #931 5d: marks a local session as holding content from outside this host (a line from an assistant that holds some). */

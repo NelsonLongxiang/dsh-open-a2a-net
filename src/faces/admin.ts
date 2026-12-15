@@ -39,7 +39,7 @@ import { CLI_HANDLE_RE, verifyAdmissionQuery, type CliDepositStore } from '../cl
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
-import type { JoinedSessions } from '../joined-store.ts'
+import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
 import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
@@ -119,6 +119,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
   readonly reconcileStatus: { state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
   readonly wakeGuard?: () => import('../wake-guard.ts').WakeGuardSnapshot
+  /** #1416: A2A follow-ups queued on an idle session past the grace period. */
+  readonly parkedFollowups?: () => readonly import('../parked-followups.ts').ParkedFollowupRow[]
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
@@ -460,6 +462,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // C face: the stale/conversational tail as a count, so the
           // panel can render only truly settleable debt.
           tasksStaleCount: taskLedger.list().filter(task => task.status === 'pending' && (task.receiptExpected === false || Date.now() - task.startedAt >= 60 * 60_000)).length,
+          // #1408: the join-intent store itself — how full it is (the old 64 cap silently pushed long-standing seats out)
+          // and whether the file read back corrupt (every intent then reads as empty, and the canvas prune holds).
+          joinedStore: { count: joinedSessions.list().length, cap: JOIN_CAP, corrupt: joinedSessions.isCorrupt() },
           tasksDead: taskLedger.list()
             .filter(task => task.status === 'dead')
             .map(task => ({ taskId: task.taskId, team: task.team, peer: task.peer, startedAt: task.startedAt, deadAt: task.deadAt ?? task.startedAt, reason: task.reason ?? 'unspecified', ...(task.answeredAt !== undefined ? { answeredAt: task.answeredAt } : {}),
@@ -610,6 +615,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // needs-repair state — the cold row's "why am I still cold".
           reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows], ...(reconcileStatus.skipped !== undefined ? { skipped: [...reconcileStatus.skipped] } : {}) },
           ...(d.wakeGuard !== undefined ? { wakeGuard: d.wakeGuard() } : {}),
+          // #1416: follow-ups a host exit left queued with no turn to take them; POST /__dsh_a2a/followups/resume wakes one session.
+          ...(d.parkedFollowups !== undefined ? { parkedFollowups: d.parkedFollowups().map(row => ({ ...row })) } : {}),
           // S1: flat node registry — local sessions and remote card
           // nodes in one table, zone-qualified team handles as the
           // stable cross-host addresses. Local ids are the session

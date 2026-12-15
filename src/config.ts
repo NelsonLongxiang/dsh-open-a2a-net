@@ -48,6 +48,8 @@ export interface Config {
   readonly isolated: boolean
   /** Forward online local CLI deliveries one hop after a local miss. Default on from 0.6.38; explicit false opts out. */
   readonly forwardDirect: boolean
+  /** Explain which canvas relationship the sender should check after a scope refusal. Default false. */
+  readonly forwardDirectScopeHint: boolean
   /** Observer ruling 2026-11-23: at most this many progress receipts per owed task skip team-scope as receipts of an admitted task. */
   readonly receiptBypassProgressMax: number
   /** Observer ruling 2026-11-23: the shortest gap between two such progress receipts. */
@@ -74,6 +76,13 @@ export interface Config {
   readonly superagentMemberSessionResetLogMiB: number
   /** #990 Slice 1: session age threshold (hours) for member session reset eligibility; 0 disables age trigger. */
   readonly superagentMemberSessionResetMaxAgeHours: number
+  /**
+   * #1408: when a team handover (an assignment, an input, a candidate card for a cold router, a remote team's work
+   * for a served member) finds the session joined but not loaded, wake it and let the team's retry deliver once it is
+   * up, instead of failing until something else loads it. For hosts that run with `wakeJoinedOnBoot` and
+   * `wakeReconcile` off. Default false: the handover fails as before and the health check reports the seat.
+   */
+  readonly superagentWakeColdMembers?: boolean
   /**
    * #967 G2/G3: require explicit browser owner UI confirmation bound to the proposal content hash before
    * `superagent_blueprint_apply`, `superagent_issue_file`, `superagent_rules_apply`, or `a2a_member_rules_apply` runs.
@@ -219,8 +228,9 @@ export interface Config {
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
   /**
-   * #990: per-session wake exclude list (exact session IDs or 8-hex short IDs).
-   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake.
+   * #990 / #1410: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
+   * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
    * Empty by default (preserves existing behavior).
    */
   readonly wakeExcludeSessions: string[]
@@ -245,6 +255,11 @@ export interface Config {
    * When `process.memoryUsage().rss >= wakeMemoryBudgetMiB * 1024 * 1024`, new wakes are deferred/refused instead of risking OOM.
    */
   readonly wakeMemoryBudgetMiB: number
+  /**
+   * #1416: how long an A2A follow-up must stay queued on an idle session before the state face lists it under
+   * `parkedFollowups` (a host exit or Agent disposal leaves such an entry with no turn to take it).
+   */
+  readonly parkedFollowupGraceMs: number
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -331,6 +346,7 @@ export const Config: s<Config> = s.object({
   announce: s.boolean().default(false),
   isolated: s.boolean().default(false),
   forwardDirect: s.boolean().default(true),
+  forwardDirectScopeHint: s.boolean().default(false),
   receiptBypassProgressMax: s.number().default(20),
   receiptBypassProgressIntervalMs: s.number().default(60_000),
   receiptBypassAttentionMax: s.number().default(20),
@@ -350,6 +366,8 @@ export const Config: s<Config> = s.object({
   superagentMemberSessionResetExecute: s.boolean().default(false),
   superagentMemberSessionResetLogMiB: s.union([s.const(0), s.number().min(5)]).default(0),
   superagentMemberSessionResetMaxAgeHours: s.union([s.const(0), s.number().min(1)]).default(0),
+  // #1408: wake a joined-but-cold seat a team handover finds (opt-in; default off keeps the handover failing as before).
+  superagentWakeColdMembers: s.boolean().default(false),
   // #967 S1: on by default; an explicit false keeps the old timestamp gate for one more version.
   superagentStructuredConsent: s.boolean().default(true),
   superagentProgressiveDisclosure: s.boolean().default(false),
@@ -372,6 +390,7 @@ export const Config: s<Config> = s.object({
   wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
   wakeMaxConcurrent: s.number().min(0).default(0),
   wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(0),
+  parkedFollowupGraceMs: s.number().min(0).default(60_000),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks
@@ -472,4 +491,38 @@ export const Config: s<Config> = s.object({
 export function legacyTeamScopeKeys(raw: unknown): string[] {
   const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
   return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
+}
+
+const WAKE_EXCLUDE_SHORT_HEX_RE = /^[0-9a-f]{8}$/i
+const WAKE_EXCLUDE_IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
+
+function wakeExcludeShortIds(sessionId: string): readonly string[] {
+  const bare = sessionId.replace(/^session-/, '')
+  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
+  const out: string[] = []
+  if (imported !== null) {
+    const short = imported[1]!.slice(0, 8).toLowerCase()
+    out.push(short, `import-${short}`)
+  }
+  const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (bareHex !== '') out.push(bareHex)
+  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
+  return out
+}
+
+/**
+ * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`).
+ */
+export function isWakeExcludedSession(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
+  if (excludeSessions === undefined || excludeSessions.length === 0) return false
+  const shorts = wakeExcludeShortIds(sessionId)
+  for (const raw of excludeSessions) {
+    if (typeof raw !== 'string') continue
+    const entry = raw.trim()
+    if (entry === '') continue
+    if (entry === sessionId) return true
+    if ((WAKE_EXCLUDE_SHORT_HEX_RE.test(entry) || WAKE_EXCLUDE_IMPORT_HEX_RE.test(entry)) && shorts.includes(entry.toLowerCase())) return true
+  }
+  return false
 }

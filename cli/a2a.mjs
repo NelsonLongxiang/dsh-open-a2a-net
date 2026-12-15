@@ -50,7 +50,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
-对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks [--readiness] · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
@@ -2494,6 +2494,13 @@ async function main() {
     return
   }
   if (cmd === 'tasks') {
+    const taskId = flag('--task')
+    if (has('--task')) {
+      if (taskId === undefined || flagsOf('--task').length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(taskId)) {
+        usage('tasks --task takes one task id printed by route (letters, digits, . _ : -; at most 80)')
+      }
+      if (has('--readiness')) usage('tasks --task cannot combine with --readiness')
+    }
     const s = await state()
     // #125: how far this host is from settlementAuth enforce; reads the same snapshot, changes nothing.
     if (has('--readiness')) {
@@ -2503,16 +2510,22 @@ async function main() {
       else for (const line of readinessLines(report, home())) console.log(line)
       return
     }
-    const pending = s.tasks ?? []
-    const dead = s.tasksDead ?? []
-    const archived = s.archived ?? []
-    if (has('--json')) { console.log(JSON.stringify({ pending, dead, archived, ...(s.settlement === undefined ? {} : { settlement: s.settlement }), ...(s.forward === undefined ? {} : { forward: s.forward }), ...(s.conservation === undefined ? {} : { conservation: s.conservation }) }, null, 2)); return }
+    const matchesTask = row => row?.taskId === taskId
+    const pending = taskId === undefined ? (s.tasks ?? []) : (s.tasks ?? []).filter(matchesTask)
+    const dead = taskId === undefined ? (s.tasksDead ?? []) : (s.tasksDead ?? []).filter(matchesTask)
+    const archived = taskId === undefined ? (s.archived ?? []) : (s.archived ?? []).filter(matchesTask)
+    if (has('--json')) { console.log(JSON.stringify({ ...(taskId === undefined ? {} : { taskId }), pending, dead, archived, ...(s.settlement === undefined ? {} : { settlement: s.settlement }), ...(s.forward === undefined ? {} : { forward: s.forward }), ...(s.conservation === undefined ? {} : { conservation: s.conservation }) }, null, 2)); return }
+    if (taskId !== undefined && pending.length === 0 && dead.length === 0 && archived.length === 0) {
+      console.log(`[tasks] no retained ledger row for task ${taskId}`)
+      return
+    }
+    const cap = taskId === undefined ? 20 : Number.MAX_SAFE_INTEGER
     console.log(`pending (${String(pending.length)}):`)
-    listCapped(pending, 20, t => `  ${String(t.taskId)} → ${String(t.team)} ${String(t.direction ?? '')}${t.consumed===undefined?'':t.consumed?' consumed':' delivered-unconsumed'}${t.receiptDelivery?' '+String(t.receiptDelivery):''}${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
+    listCapped(pending, cap, t => `  ${String(t.taskId)} → ${String(t.team)} ${String(t.direction ?? '')}${t.consumed===undefined?'':t.consumed?' consumed':' delivered-unconsumed'}${t.receiptDelivery?' '+String(t.receiptDelivery):''}${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
     console.log(`dead (${String(dead.length)}):`)
-    listCapped(dead, 20, t => `  ${String(t.taskId)} → ${String(t.team)} (${String(t.reason ?? '?')})${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
+    listCapped(dead, cap, t => `  ${String(t.taskId)} → ${String(t.team)} (${String(t.reason ?? '?')})${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
     console.log(`archived (${String(archived.length)}):`)
-    listCapped(archived, 20, t => `  ${String(t.taskId)} ${String(t.outcome ?? '?')}${t.disposition !== undefined ? ` disposition=${String(t.disposition)}` : ''}${t.endedBy !== undefined && t.endedBy !== 'receipt' ? ` (${String(t.endedBy)})` : ''}${t.withdrawalResult?` withdrawal=${String(t.withdrawalResult)}`:''}${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
+    listCapped(archived, cap, t => `  ${String(t.taskId)} ${String(t.outcome ?? '?')}${t.disposition !== undefined ? ` disposition=${String(t.disposition)}` : ''}${t.endedBy !== undefined && t.endedBy !== 'receipt' ? ` (${String(t.endedBy)})` : ''}${t.withdrawalResult?` withdrawal=${String(t.withdrawalResult)}`:''}${senderTail(t)}${t.reminderAttempts!==undefined?` reminders=${t.reminderDelivered??0}/${t.reminderAttempts} last=${t.reminderLastAt??'?'}${t.repeatedlyUnreconciled?' 多次提醒未对账':''}`:''}`)
     if (s.conservation != null) console.log(`conservation: conserved=${String(s.conservation.conserved)} delta=${String(s.conservation.delta)}`)
     if (s.settlement != null) console.log(`settlement: mode=${String(s.settlement.mode)} refusalsTotal=${String(s.settlement.refusalsTotal)} offChain=${String(s.settlement.offChain)}`)
     if (s.settlement?.enforceRefused) console.log(`enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
