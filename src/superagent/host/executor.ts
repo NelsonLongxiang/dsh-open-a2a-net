@@ -17,10 +17,10 @@
  * ran what and where each ticket belongs.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/executor
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { dirname, isAbsolute } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { noteCardLine, noteInputLine, proxyOfTrigger, proxySignature, type NoteAuthor } from './note-author.ts'
 import { ticketStage, waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 
@@ -64,6 +64,8 @@ export interface MemberExecutorDeps {
   readonly prepare?: () => { readonly command: string; readonly timeoutMs: number } | undefined
   /** A local member session's workspace directory. */
   readonly workspaceOf?: (member: string) => string | undefined
+  /** #1420 A: the team's id on this host ('' is the primary team), written into each ticket directory's ticket.json. */
+  readonly team?: string
   /** Run a prepare command; tests replace it. */
   readonly runPrepare?: PrepareRunner
   /** How many tickets may run at once; 0 is no cap (design reliability R5). */
@@ -750,6 +752,17 @@ export class MemberExecutor implements Executor {
   /** The original dispatched workspace; old bindings never acquire a scope from a later cwd. */
   workspaceFor(member: string, ticketId: string): string | undefined { const b = this.bindingFor(member, ticketId); return b ? this.assignmentWorkspaces[b.assignmentId + ':' + b.member] : undefined }
   private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }
+  /**
+   * #1420 A: the ticket directory a member is told to use. A local member's is made in its workspace before the card goes
+   * out; a remote member, or a workspace where it cannot be made, gets the same path relative to its own workspace.
+   */
+  private ticketDirFor(ticket: Ticket, member: string): string {
+    if (!member.startsWith('session-')) return ticketDirRelative(ticket)
+    const workspace = this.d.workspaceOf?.(member)
+    const made = makeTicketDir(workspace, ticket, member, this.d.team)
+    if (made === undefined && typeof workspace === 'string' && workspace !== '') this.d.logger.warn('superagent: ticket %s directory not made in the workspace of %s', ticket.id, member)
+    return made ?? ticketDirRelative(ticket)
+  }
   /** Every binding (for the workbench). */
   list(): readonly Binding[] { return [...this.bindings, ...this.parked] }
 
@@ -1941,7 +1954,8 @@ export class MemberExecutor implements Executor {
           if (preparing !== undefined) { member = candidate; break }
           tried = candidate
           const a2aRoot = this.d.hasA2aRoot?.(candidate) === true
-          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id), ...this.pendingInputLines(ticket, assignment.id, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot })
+          const ticketDir = this.ticketDirFor(ticket, candidate)
+          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id), ...this.pendingInputLines(ticket, assignment.id, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot, ticketDir })
           // Reserve the member before any external effect, but do not claim that the card arrived or the assignment started.
           const binding: Binding = { member: candidate, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run, card: 'sending' }
           const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
@@ -2033,7 +2047,7 @@ export class MemberExecutor implements Executor {
     const name = now.execution?.name ?? now.id
     const notes = [...(this.d.memberNotes?.(binding.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
     const a2aRoot = this.d.hasA2aRoot?.(binding.member) === true
-    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId), ...this.pendingInputLines(now, binding.assignmentId, a2aRoot)], runOf(binding), this.decisionCardsOfTicket(now.id), { a2aRoot })
+    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId), ...this.pendingInputLines(now, binding.assignmentId, a2aRoot)], runOf(binding), this.decisionCardsOfTicket(now.id), { a2aRoot, ticketDir: this.ticketDirFor(now, binding.member) })
     const wasDeferred = binding.deferredAssign === true
     delete binding.deferredAssign
     binding.card = 'sending'
@@ -2095,7 +2109,8 @@ export class MemberExecutor implements Executor {
     if (ticket === undefined) return
     if (preparing === 'no-workspace') { fail(`prepare command not run: member ${member} has no workspace directory`); return }
     const name = ticket.execution?.name ?? ticket.id
-    const env = { SUPERAGENT_TICKET_ID: ticket.id, SUPERAGENT_TICKET_NAME: name, SUPERAGENT_REPO: this.ticketRepos[ticket.id] ?? '', SUPERAGENT_MEMBER: member }
+    const ticketDir = makeTicketDir(preparing.cwd, ticket, member, this.d.team) ?? join(preparing.cwd, ...ticketDirRelative(ticket).split('/'))
+    const env = { SUPERAGENT_TICKET_ID: ticket.id, SUPERAGENT_TICKET_NAME: name, SUPERAGENT_TICKET_DIR: ticketDir, SUPERAGENT_REPO: this.ticketRepos[ticket.id] ?? '', SUPERAGENT_MEMBER: member }
     const result = await (this.d.runPrepare ?? defaultPrepare)(preparing.command, preparing.cwd, env, preparing.timeoutMs)
     if (this.closed) return
     const now = this.d.ticket(ticketId)
@@ -2451,10 +2466,52 @@ const MEMBER_A2A_TOOLS: MemberCardTools = {
 
 const MEMBER_A2A_HINT = 'Call a2a with domain and action as named below and all other arguments inside params; a2a with action=help lists what each domain takes.'
 
+/** #1420 A: the folder in a member's workspace that holds each ticket's own directory, by the month the ticket was created. */
+export const TICKET_DIR_FOLDER = 'a2a-tickets'
+const TICKET_DIR_WRITER = 'superagent host (#1420)'
+/** A ticket id that may stand as one path segment (never `.` or `..`); the same rule ticket files read by. */
+const TICKET_DIR_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/
+
+/** #1420 A: a ticket's own directory, relative to the member's workspace: a2a-tickets/<yyyy-mm it was created>/<ticket id>. */
+export function ticketDirRelative(ticket: Pick<Ticket, 'id' | 'createdAt'>): string {
+  const created = typeof ticket.createdAt === 'string' && /^\d{4}-\d{2}/.test(ticket.createdAt) ? ticket.createdAt : new Date().toISOString()
+  return `${TICKET_DIR_FOLDER}/${created.slice(0, 7)}/${ticket.id}`
+}
+
+/**
+ * #1420 A: make a local member's ticket directory, with a ticket.json that names the ticket, the team ('' is the primary
+ * team, as the stock sweep writes it), the member and when it was created (never its title). Returns the absolute path,
+ * or undefined when the workspace is unknown or not a directory, or when a link or a file stands on the way under it,
+ * or when the directory made does not resolve to its place under the workspace (a level swapped for a link meanwhile):
+ * nothing is written through a link and no such path is handed out. What is already there stays as it is.
+ */
+export function makeTicketDir(workspace: string | undefined, ticket: Pick<Ticket, 'id' | 'createdAt'>, member: string, team = ''): string | undefined {
+  if (typeof workspace !== 'string' || !isAbsolute(workspace) || !TICKET_DIR_ID.test(ticket.id)) return undefined
+  try {
+    if (!statSync(workspace).isDirectory()) return undefined
+    const parts = ticketDirRelative(ticket).split('/')
+    let at = workspace
+    for (const part of parts) {
+      at = join(at, part)
+      const st = lstatSync(at, { throwIfNoEntry: false })
+      if (st === undefined) { mkdirSync(at); continue } // one level at a time: a link raced in at this level makes mkdir fail
+      if (st.isSymbolicLink() || !st.isDirectory()) return undefined
+    }
+    // A level checked above and swapped for a link before the next mkdir would have taken the rest elsewhere: the made
+    // directory must resolve to where it was meant to be before anything is written in it or its path handed out. The
+    // workspace's own path may go through links (the host's layout); below it, none.
+    if (realpathSync(at) !== join(realpathSync(workspace), ...parts)) return undefined
+    const manifest = { ticketId: ticket.id, team, member, createdAt: ticket.createdAt, writtenBy: TICKET_DIR_WRITER }
+    try { writeFileSync(join(at, 'ticket.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' }) } catch { /* already there, or not writable: the directory still serves */ }
+    return at
+  } catch { return undefined }
+}
+
 /** The first message a member gets for a ticket: what it may do, bounded by its Mandate, and how to report. */
-export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string, decisionCards: readonly string[] = [], opts: { readonly a2aRoot?: boolean } = {}): string {
+export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string, decisionCards: readonly string[] = [], opts: { readonly a2aRoot?: boolean; readonly ticketDir?: string } = {}): string {
   const origin = trigger(ticket.origin.triggerId)
   const name = ticket.execution?.name ?? ticket.id
+  const ticketDir = opts.ticketDir ?? ticketDirRelative(ticket)
   // #909 §3.4: choose tool names structurally at system instruction lines only; NEVER regex-rewrite user title/scope/request text.
   const t = opts.a2aRoot === true ? MEMBER_A2A_TOOLS : MEMBER_LEGACY_TOOLS
   return [
@@ -2472,7 +2529,7 @@ export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trig
     origin === undefined ? '(the original message is not readable)' : origin.text,
     '',
     ...(pending.length > 0 ? [...pending, ''] : []),
-    `Work in your own workspace, in a directory or worktree named ${name}; in a git checkout, create that worktree at .worktrees/${name} and list .worktrees/ in the checkout's .git/info/exclude, so the checkout stays clean (your sandbox writes only inside your workspace: a path beside the checkout is refused). Stay within the scope; derive what to do from the request yourself.`,
+    `Work in your own workspace. This ticket's directory is ${ticketDir}${isAbsolute(ticketDir) ? '' : ' in your workspace (make it if it is missing)'}: keep its files there. For git work, create a worktree at .worktrees/${name} in the checkout instead and list .worktrees/ in the checkout's .git/info/exclude, so the checkout stays clean (your sandbox writes only inside your workspace: a path beside the checkout is refused). Earlier tickets' directories are under ${TICKET_DIR_FOLDER}/<yyyy-mm>/<ticket id>/. Stay within the scope; derive what to do from the request yourself.`,
     ...(opts.a2aRoot === true ? [MEMBER_A2A_HINT] : []),
     `Do not open sessions, subagents, or A2A routes. Report with ${t.report}, naming ticket_id ${ticket.id}. When you hand off (a result, a question, waiting, blocked) you may get another ticket; a later [superagent input] brings this one back:`,
     '- progress while you work only when something changed for the person; waiting when you wait for a Trigger;',

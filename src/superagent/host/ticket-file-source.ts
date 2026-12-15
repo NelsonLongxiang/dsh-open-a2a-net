@@ -8,6 +8,9 @@ export interface TicketFileSource { readonly bytes: Uint8Array; readonly sha256:
 export class TicketFileSourceError extends Error { constructor(readonly code: string) { super(code) } }
 const inside = (path: string, root: string): boolean => { const r = relative(root, path); return r !== '' && !isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep) }
 const marker = (root: string): boolean => ['.git', 'package.json'].some(name => { try { return existsSync(join(root, name)) && !lstatSync(join(root, name)).isSymbolicLink() } catch { return false } })
+/** #1420 A: a ticket's own directory in the member's workspace, a2a-tickets/<yyyy-mm>/<ticket id> (executor.ts TICKET_DIR_FOLDER). */
+export const TICKET_DIR_FOLDER = 'a2a-tickets'
+const MONTH = /^\d{4}-\d{2}$/
 const protectedPart = (part: string): boolean => part.startsWith('.') || ['data', 'home', 'state', 'credentials', 'secrets', 'node_modules', 'a2a-inbox', 'feedback'].includes(part.toLowerCase()) || /\.(?:db|sqlite|sqlite3|key|pem|p12|pfx|kdbx)$/i.test(part)
 
 /** Resolve a Host-known cwd spelling against the immutable assignment root, without following source-file links. */
@@ -37,16 +40,23 @@ export function readTicketFileSources(workspace: string, ticketId: string, paths
     const workspaceAbs = resolve(workspacePath, p)
     const abs = inside(workspaceAbs, workspacePath) ? resolve(cwd, relative(workspacePath, workspaceAbs)) : workspaceAbs
     if (!inside(abs, cwd)) throw new TicketFileSourceError('source-path-denied')
-    const first = relative(cwd, abs).split(sep)[0]!
-    const rootedProject = marker(cwd)
-    if (!rootedProject && protectedPart(first)) throw new TicketFileSourceError('source-path-denied')
-    const project = rootedProject ? cwd : join(cwd, first)
-    if (!marker(project)) throw new TicketFileSourceError('project-root-unknown')
-    const repoName = repo?.split('/').at(-1)
-    const projectName = basename(project) === ticketId && basename(resolve(project, '..')) === '.worktrees' ? basename(resolve(project, '../..')) : basename(project)
-    if (repoName && projectName !== repoName) throw new TicketFileSourceError('source-project-mismatch')
-    const bases = [join(project, 'tmp', ticketId), join(project, '.worktrees', ticketId, 'tmp', ticketId)]
-    const base = bases.find(root => inside(abs, root))
+    const parts = relative(cwd, abs).split(sep)
+    const first = parts[0]!
+    let project: string, base: string | undefined
+    if (first === TICKET_DIR_FOLDER && MONTH.test(parts[1] ?? '') && parts[2] === ticketId && parts.length > 3) {
+      // #1420 A: the ticket's own directory in the workspace, whichever repository the ticket names.
+      project = base = join(cwd, TICKET_DIR_FOLDER, parts[1]!, ticketId)
+    } else {
+      const rootedProject = marker(cwd)
+      if (!rootedProject && protectedPart(first)) throw new TicketFileSourceError('source-path-denied')
+      project = rootedProject ? cwd : join(cwd, first)
+      if (!marker(project)) throw new TicketFileSourceError('project-root-unknown')
+      const repoName = repo?.split('/').at(-1)
+      const projectName = basename(project) === ticketId && basename(resolve(project, '..')) === '.worktrees' ? basename(resolve(project, '../..')) : basename(project)
+      if (repoName && projectName !== repoName) throw new TicketFileSourceError('source-project-mismatch')
+      const bases = [join(project, 'tmp', ticketId), join(project, '.worktrees', ticketId, 'tmp', ticketId)]
+      base = bases.find(root => inside(abs, root))
+    }
     if (!base || relative(base, abs).split(sep).some(protectedPart)) throw new TicketFileSourceError('source-path-denied')
     let fd: number | undefined
     try {

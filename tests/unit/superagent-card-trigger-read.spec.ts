@@ -28,10 +28,12 @@ async function team(opts: { prepare?: () => Promise<{ ok: boolean; output: strin
   let claim: Claim = 'during-send'
   let onCard: () => void = () => {}
   let h: SuperagentHost
+  // The member's own workspace: the host makes each ticket's a2a-tickets/<month>/<id> directory in it (#1420 A).
+  const workspace = mkdtempSync(join(tmpdir(), 'card-read-ws-'))
   h = new SuperagentHost({
     home: mkdtempSync(join(tmpdir(), 'card-read-')), canvasTeam: () => ({ local: [R, M], remote: [] }),
     logger: { info() {}, warn() {} }, interval: () => () => {}, memberTurn: () => ({ quiet: true, text: '' }),
-    ...(opts.prepare !== undefined ? { workspaceOf: () => tmpdir(), runPrepare: opts.prepare } : {}),
+    ...(opts.prepare !== undefined ? { workspaceOf: () => workspace, runPrepare: opts.prepare } : {}),
     deliverToSession: ((id: string, text: string) => {
       if (id !== M) return true
       sent.push(text)
