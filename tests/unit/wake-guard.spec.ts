@@ -1,0 +1,471 @@
+/**
+ * #990: wake admission guards (per-session exclude, log-size skip/defer),
+ * global concurrency=1 wake serialization, and RSS memory budget across
+ * `wakeJoinedOnBoot`, `wakeReconcile`, and on-demand route wakes.
+ */
+import { mkdtempSync } from '../temp-dirs.ts'
+import { describe, expect, it, vi } from 'vitest'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Context, Service } from '@deepseek-ai/cordis'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import ToolRuntime from '@deepseek-ai/dsh-tools'
+import TimerService from '@deepseek-ai/cordis-plugin-timer'
+import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { apply, type Config } from '../../src/index.ts'
+import {
+  WakeBlockedError,
+  WakeCoordinator,
+  checkWakeAdmission,
+  isSessionWakeExcluded,
+} from '../../src/wake-guard.ts'
+
+const MIB = 1024 * 1024
+
+class FakeAgentsService extends Service {
+  readonly map = new Map<string, Agent>()
+  constructor(ctx: Context) { super(ctx, 'agents') }
+  requireInitiator(): Agent {
+    const first = [...this.map.values()][0]
+    if (first === undefined) throw new Error('no initiator')
+    return first
+  }
+  roots(): Agent[] { return [...this.map.values()] }
+  get(id: Agent['id']): Agent | undefined { return this.map.get(String(id)) }
+}
+
+function fakeAgent(id: string): Agent {
+  return {
+    id: SessionId(id),
+    session: { id: SessionId(id), snapshotEvents: () => [] },
+    turnStatus: () => 'idle',
+    steer: vi.fn(),
+    followup: vi.fn(),
+  } as unknown as Agent
+}
+
+function writeJoined(home: string, ids: string[]): void {
+  mkdirSync(join(home, 'a2a'), { recursive: true })
+  writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ids }))
+}
+
+function writeSessionLog(home: string, sessionId: string, bytes: number, zstd = false): void {
+  const dir = join(home, 'sessions', 'bucket-a', sessionId)
+  mkdirSync(dir, { recursive: true })
+  const name = zstd ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl'
+  writeFileSync(join(dir, name), Buffer.alloc(bytes, 0x61))
+}
+
+function makeConfig(home: string, overrides: Partial<Config> = {}): Config {
+  return {
+    apiKey: '',
+    session: 'host-sess',
+    team: 'dsh',
+    routeTimeoutMs: 5_000,
+    flushTimeoutMs: 300_000,
+    announce: false,
+    agentName: 'wake-guard-test',
+    peers: [],
+    delegates: [],
+    sessionNodes: true,
+    wakeJoinedOnBoot: false,
+    wakePrewarmDelayMs: 0,
+    wakePrewarmQuietMs: 0,
+    wakeBootStaggerMs: 0,
+    wakeReconcile: false,
+    wakeReconcileIntervalMs: 50,
+    wakeReconcileBackoffBaseMs: 50,
+    wakeReconcileMaxBackoffMs: 5_000,
+    wakeExcludeSessions: [],
+    wakeMaxLogMiB: 0,
+    wakeOverLimitPolicy: 'skip',
+    wakeMaxConcurrent: 1,
+    wakeMemoryBudgetMiB: 0,
+    stateColdRowsTtlMs: 5_000,
+    cardCacheTtlMs: 60_000,
+    cardCacheNegativeTtlMs: 30_000,
+    remoteRowsTtlMs: 15_000,
+    dshHome: home,
+    cardTtlMs: 172_800_000,
+    ...overrides,
+  } as unknown as Config
+}
+
+async function createHost(home: string, overrides: Partial<Config> = {}) {
+  const ctx = new Context()
+  await ctx.plugin(SystemPrompt)
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(TimerService)
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+  await ctx.plugin(FakeAgentsService)
+  const agents = ctx.get('agents') as unknown as FakeAgentsService
+  const port = (ctx as unknown as { webServer: WebServer }).webServer.port
+  return {
+    ctx,
+    agents,
+    url: `http://127.0.0.1:${String(port)}`,
+    start: () => apply(ctx, makeConfig(home, overrides)),
+    dispose: () => ctx.fiber.dispose(),
+  }
+}
+
+describe('#990 wake-guard pure admission & WakeCoordinator', () => {
+  it('matches per-session exclude by exact full ID or 8-hex short prefix', () => {
+    const id = '2d98ac34-1111-4222-8333-444444444444'
+    expect(isSessionWakeExcluded(id, [])).toBe(false)
+    expect(isSessionWakeExcluded(id, undefined)).toBe(false)
+    expect(isSessionWakeExcluded(id, [id])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['2d98ac34'])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['  2D98AC34  '])).toBe(true)
+    expect(isSessionWakeExcluded(id, ['deadbeef', ''])).toBe(false)
+    expect(isSessionWakeExcluded(id, ['2d98'])).toBe(false)
+  })
+
+  it('enforces exclude, memory budget, and skip vs defer log-size policies with unchanged defaults', () => {
+    const id = '2d98ac34-1111-4222-8333-444444444444'
+    // Defaults off: even a 317 MiB log and 7.5 GiB RSS are admitted (default behavior unchanged).
+    expect(checkWakeAdmission({ sessionId: id, path: 'boot', config: {}, logSizeBytes: 317 * MIB, rssBytes: 7_500 * MIB })).toEqual({ allow: true, logSizeBytes: 317 * MIB })
+
+    // Exclude blocks all three paths.
+    for (const path of ['boot', 'reconcile', 'route'] as const) {
+      expect(checkWakeAdmission({ sessionId: id, path, config: { excludeSessions: ['2d98ac34'] }, logSizeBytes: 1 * MIB, rssBytes: 100 * MIB }))
+        .toMatchObject({ allow: false, reason: 'excluded', action: 'skip' })
+    }
+
+    // Memory budget blocks all three paths when RSS >= budget.
+    for (const path of ['boot', 'reconcile', 'route'] as const) {
+      expect(checkWakeAdmission({ sessionId: id, path, config: { memoryBudgetMiB: 4_096 }, logSizeBytes: 1 * MIB, rssBytes: 4_096 * MIB }))
+        .toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer' })
+    }
+
+    // Log size > maxLogMiB under `skip` blocks all three paths.
+    for (const path of ['boot', 'reconcile', 'route'] as const) {
+      expect(checkWakeAdmission({ sessionId: id, path, config: { maxLogMiB: 50, overLimitPolicy: 'skip' }, logSizeBytes: 51 * MIB, rssBytes: 100 * MIB }))
+        .toMatchObject({ allow: false, reason: 'log-too-large', action: 'skip' })
+    }
+
+    // Log size > maxLogMiB under `defer`: boot defers; reconcile & route mark deferredOversized when RSS under budget,
+    // and still block when RSS reaches budget.
+    expect(checkWakeAdmission({ sessionId: id, path: 'boot', config: { maxLogMiB: 50, overLimitPolicy: 'defer' }, logSizeBytes: 51 * MIB, rssBytes: 100 * MIB }))
+      .toMatchObject({ allow: false, reason: 'log-too-large', action: 'defer' })
+    expect(checkWakeAdmission({ sessionId: id, path: 'reconcile', config: { maxLogMiB: 50, overLimitPolicy: 'defer', memoryBudgetMiB: 4_096 }, logSizeBytes: 51 * MIB, rssBytes: 1_000 * MIB }))
+      .toMatchObject({ allow: true, deferredOversized: true })
+    expect(checkWakeAdmission({ sessionId: id, path: 'route', config: { maxLogMiB: 50, overLimitPolicy: 'defer', memoryBudgetMiB: 4_096 }, logSizeBytes: 51 * MIB, rssBytes: 1_000 * MIB }))
+      .toMatchObject({ allow: true, deferredOversized: true })
+    expect(checkWakeAdmission({ sessionId: id, path: 'route', config: { maxLogMiB: 50, overLimitPolicy: 'defer', memoryBudgetMiB: 4_096 }, logSizeBytes: 51 * MIB, rssBytes: 4_500 * MIB }))
+      .toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer' })
+  })
+
+  it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and re-checks memory budget before dequeue', async () => {
+    let rssBytes = 1_000 * MIB
+    let current = 0
+    let peak = 0
+    const started: string[] = []
+    const gates = new Map<string, () => void>()
+
+    const coord = new WakeCoordinator<string>({
+      config: () => ({ maxConcurrent: 1, memoryBudgetMiB: 4_000 }),
+      readRssBytes: () => rssBytes,
+      readLogSizeBytes: () => 5 * MIB,
+      startMaterialize: (id) => {
+        started.push(id)
+        current += 1
+        peak = Math.max(peak, current)
+        return new Promise<string>((resolve) => {
+          gates.set(id, () => {
+            current -= 1
+            resolve(`agent:${id}`)
+          })
+        })
+      },
+    })
+
+    const p1 = coord.enqueue('s1', 'boot', 'background')!
+    const p1Dup = coord.enqueue('s1', 'route', 'foreground')!
+    expect(p1Dup).toBe(p1) // same-id single-flight
+
+    const pBg = coord.enqueue('s-bg', 'boot', 'background')!
+    const pFg = coord.enqueue('s-fg', 'route', 'foreground')!
+    const pLast = coord.enqueue('s-over-budget', 'boot', 'background')!
+
+    expect(started).toEqual(['s1'])
+    expect(coord.snapshot()).toMatchObject({ active: 1, queued: 3, activeIds: ['s1'], queuedIds: ['s-fg', 's-bg', 's-over-budget'] })
+
+    // Finish s1 -> foreground s-fg MUST launch ahead of background s-bg!
+    gates.get('s1')!()
+    expect(await p1).toBe('agent:s1')
+    await vi.waitFor(() => { expect(started).toEqual(['s1', 's-fg']) })
+    expect(peak).toBe(1)
+
+    // While s-fg wakes, RSS rises above budget (4,000 MiB) -> finishing s-fg MUST immediately reject queued s-bg & s-over-budget without launching them!
+    rssBytes = 4_200 * MIB
+    gates.get('s-fg')!()
+    expect(await pFg).toBe('agent:s-fg')
+    await expect(pBg).rejects.toThrow(WakeBlockedError)
+    await expect(pLast).rejects.toThrow(WakeBlockedError)
+    expect(started).toEqual(['s1', 's-fg'])
+    expect(peak).toBe(1)
+    expect(coord.snapshot().recentBlocked.some(b => b.id === 's-bg' && b.reason === 'memory-budget')).toBe(true)
+  })
+})
+
+describe('#990 wake-guard integration across boot prewarm, reconcile, and on-demand route wake', () => {
+  it('boot prewarm skips excluded and oversized sessions while waking normal ones, and pauses on RSS memory budget', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-boot-'))
+    const excludedId = '2d98ac34-0000-4000-8000-000000000001'
+    const hugeId = 'aaaaaaaa-0000-4000-8000-000000000002'
+    const okId = 'bbbbbbbb-0000-4000-8000-000000000003'
+    const afterBudgetId = 'cccccccc-0000-4000-8000-000000000004'
+    writeJoined(home, [excludedId, hugeId, okId, afterBudgetId])
+    writeSessionLog(home, excludedId, 1 * MIB)
+    writeSessionLog(home, hugeId, 3 * MIB, true)
+    writeSessionLog(home, okId, 100 * 1024)
+    writeSessionLog(home, afterBudgetId, 100 * 1024)
+
+    const host = await createHost(home, {
+      wakeJoinedOnBoot: true,
+      wakeReconcile: false,
+      wakeExcludeSessions: ['2d98ac34'],
+      wakeMaxLogMiB: 2,
+      wakeOverLimitPolicy: 'skip',
+      wakeMemoryBudgetMiB: 500,
+    })
+    let rssBytes = 100 * MIB
+    const woken: string[] = []
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => rssBytes) as never)
+    host.ctx.provide('sessionController', {
+      resolveAgent: async (id: string) => {
+        woken.push(id)
+        const ag = fakeAgent(id)
+        host.agents.map.set(id, ag)
+        host.ctx.emit('agent/created', { agent: ag })
+        // After waking okId, simulate RSS crossing the 500 MiB ceiling -> afterBudgetId must pause!
+        rssBytes = 600 * MIB
+        return { agent: ag }
+      },
+    } as never)
+
+    try {
+      host.start()
+      await vi.waitFor(async () => {
+        const res = await fetch(`${host.url}/__dsh_a2a/state`)
+        const state = await res.json() as {
+          prewarm: { state: string; woken: number; skipped: Array<{ id: string; reason: string }> }
+          wakeGuard: { memoryBudgetMiB: number; maxLogMiB: number; excludedCount: number; maxConcurrent: number }
+        }
+        expect(state.prewarm.state).toBe('paused:memory-budget')
+        expect(state.prewarm.woken).toBe(1)
+        expect(state.prewarm.skipped.map(s => [s.id, s.reason])).toEqual([
+          [excludedId, 'excluded'],
+          [hugeId, 'log-too-large'],
+          [afterBudgetId, 'memory-budget'],
+        ])
+        expect(state.wakeGuard).toMatchObject({ maxConcurrent: 1, memoryBudgetMiB: 500, maxLogMiB: 2, excludedCount: 1 })
+      }, { timeout: 5_000 })
+      expect(woken).toEqual([okId])
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('wakeReconcile skips excluded/oversized, pauses on memory budget, and resumes when RSS drops below budget', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-reconcile-'))
+    const excludedId = '2d98ac34-0000-4000-8000-000000000011'
+    const okId = 'dddddddd-0000-4000-8000-000000000012'
+    writeJoined(home, [excludedId, okId])
+    writeSessionLog(home, okId, 64 * 1024)
+
+    const host = await createHost(home, {
+      wakeJoinedOnBoot: false,
+      wakeReconcile: true,
+      wakeReconcileIntervalMs: 50,
+      wakeExcludeSessions: [excludedId],
+      wakeMemoryBudgetMiB: 400,
+    })
+    let rssBytes = 500 * MIB
+    const woken: string[] = []
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => rssBytes) as never)
+    host.ctx.provide('sessionController', {
+      resolveAgent: async (id: string) => {
+        woken.push(id)
+        const ag = fakeAgent(id)
+        host.agents.map.set(id, ag)
+        host.ctx.emit('agent/created', { agent: ag })
+        return { agent: ag }
+      },
+    } as never)
+
+    try {
+      host.start()
+      await vi.waitFor(async () => {
+        const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
+          reconcile: { state: string; skipped: Array<{ id: string; reason: string }>; woken: number }
+        }
+        expect(state.reconcile.state).toBe('paused:memory-budget')
+        expect(state.reconcile.skipped.map(s => [s.id, s.reason])).toEqual([
+          [excludedId, 'excluded'],
+          [okId, 'memory-budget'],
+        ])
+      }, { timeout: 5_000 })
+      expect(woken).toEqual([])
+
+      // Drop RSS below budget -> next reconcile tick wakes okId while keeping excludedId skipped!
+      rssBytes = 200 * MIB
+      await vi.waitFor(async () => {
+        const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
+          reconcile: { state: string; woken: number; skipped: Array<{ id: string; reason: string }> }
+        }
+        expect(state.reconcile.woken).toBe(1)
+        expect(state.reconcile.skipped.map(s => [s.id, s.reason])).toEqual([[excludedId, 'excluded']])
+      }, { timeout: 5_000 })
+      expect(woken).toEqual([okId])
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('on-demand route wake blocks excluded/oversized targets and serializes concurrent route wakes to concurrency=1', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-route-'))
+    const excludedId = '2d98ac34-0000-4000-8000-000000000021'
+    const hugeId = 'eeeeeeee-0000-4000-8000-000000000022'
+    const targetA = '11111111-0000-4000-8000-000000000023'
+    const targetB = '22222222-0000-4000-8000-000000000024'
+    writeJoined(home, [excludedId, hugeId, targetA, targetB])
+    writeSessionLog(home, hugeId, 3 * MIB)
+    writeSessionLog(home, targetA, 32 * 1024)
+    writeSessionLog(home, targetB, 32 * 1024)
+
+    const host = await createHost(home, {
+      wakeJoinedOnBoot: false,
+      wakeReconcile: false,
+      wakeExcludeSessions: ['2d98ac34'],
+      wakeMaxLogMiB: 2,
+      wakeOverLimitPolicy: 'skip',
+      wakeMaxConcurrent: 1,
+      teamScope: false,
+      originClaimWindow: true,
+    })
+    let activeWakes = 0
+    let peakWakes = 0
+    const gates = new Map<string, () => void>()
+    const started: string[] = []
+    host.ctx.provide('sessionController', {
+      resolveAgent: async (id: string) => {
+        started.push(id)
+        activeWakes += 1
+        peakWakes = Math.max(peakWakes, activeWakes)
+        await new Promise<void>(resolve => { gates.set(id, resolve) })
+        activeWakes -= 1
+        const ag = fakeAgent(id)
+        host.agents.map.set(id, ag)
+        host.ctx.emit('agent/created', { agent: ag })
+        return { agent: ag }
+      },
+    } as never)
+
+    try {
+      host.start()
+      const postDirect = (team: string) => fetch(`${host.url}/a2a/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team, message: 'ping', wait: false, caller: 'ext/12345678' }),
+      }).then(r => r.json() as Promise<{ routed?: boolean; error?: string }>)
+
+      // Excluded & oversized targets refuse immediately without calling resolveAgent.
+      const resExcl = await postDirect('dsh/2d98ac34')
+      expect(resExcl.error).toContain('wakeExcludeSessions')
+      const resHuge = await postDirect('dsh/eeeeeeee')
+      expect(resHuge.error).toContain('wakeMaxLogMiB')
+      expect(started).toEqual([])
+
+      // Two concurrent on-demand route wakes for targetA and targetB serialize strictly 1 at a time!
+      const pA = postDirect('dsh/11111111')
+      const pB = postDirect('dsh/22222222')
+      await vi.waitFor(() => { expect(started).toEqual([targetA]) })
+      expect(peakWakes).toBe(1)
+
+      gates.get(targetA)!()
+      await vi.waitFor(() => { expect(started).toEqual([targetA, targetB]) })
+      expect(peakWakes).toBe(1)
+
+      gates.get(targetB)!()
+      const [outA, outB] = await Promise.all([pA, pB])
+      expect(outA.error).toBeUndefined()
+      expect(outB.error).toBeUndefined()
+      expect(peakWakes).toBe(1)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('under wakeOverLimitPolicy=defer, reconcile wakes normal sessions ahead of oversized ones, and on-demand route obeys memory budget', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-defer-'))
+    const hugeId = 'ffffffff-0000-4000-8000-000000000031'
+    const smallId = '99999999-0000-4000-8000-000000000032'
+    writeJoined(home, [hugeId, smallId])
+    writeSessionLog(home, hugeId, 3 * MIB, true)
+    writeSessionLog(home, smallId, 32 * 1024)
+
+    const host = await createHost(home, {
+      wakeJoinedOnBoot: false,
+      wakeReconcile: true,
+      wakeReconcileIntervalMs: 50,
+      wakeReconcileMaxBackoffMs: 60_000,
+      wakeMaxLogMiB: 2,
+      wakeOverLimitPolicy: 'defer',
+      wakeMemoryBudgetMiB: 500,
+      teamScope: false,
+      originClaimWindow: true,
+    })
+    let rssBytes = 100 * MIB
+    const woken: string[] = []
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => rssBytes) as never)
+    host.ctx.provide('sessionController', {
+      resolveAgent: async (id: string) => {
+        woken.push(id)
+        const ag = fakeAgent(id)
+        host.agents.map.set(id, ag)
+        host.ctx.emit('agent/created', { agent: ag })
+        return { agent: ag }
+      },
+    } as never)
+
+    try {
+      host.start()
+      // Reconcile wakes smallId first and parks hugeId as deferred (action: 'defer').
+      await vi.waitFor(async () => {
+        const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json() as {
+          reconcile: { woken: number; skipped: Array<{ id: string; reason: string; action: string }> }
+        }
+        expect(state.reconcile.woken).toBe(1)
+        expect(state.reconcile.skipped.some(s => s.id === hugeId && s.reason === 'log-too-large' && s.action === 'defer')).toBe(true)
+      }, { timeout: 5_000 })
+      expect(woken).toEqual([smallId])
+
+      // On-demand route to hugeId when RSS >= budget refuses with memory-budget.
+      rssBytes = 550 * MIB
+      const refused = await fetch(`${host.url}/a2a/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team: 'dsh/ffffffff', message: 'ping', wait: false, caller: 'ext/12345678' }),
+      }).then(r => r.json() as Promise<{ error?: string }>)
+      expect(refused.error).toContain('wakeMemoryBudgetMiB')
+      expect(woken).toEqual([smallId])
+
+      // Once RSS is back under budget, explicit on-demand route under `defer` wakes hugeId cleanly.
+      rssBytes = 150 * MIB
+      const ok = await fetch(`${host.url}/a2a/direct`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team: 'dsh/ffffffff', message: 'ping', wait: false, caller: 'ext/12345678' }),
+      }).then(r => r.json() as Promise<{ error?: string }>)
+      expect(ok.error).toBeUndefined()
+      expect(woken).toEqual([smallId, hugeId])
+    } finally {
+      await host.dispose()
+    }
+  })
+})

@@ -218,6 +218,32 @@ export interface Config {
   readonly wakeReconcileBackoffBaseMs: number
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
+  /**
+   * #990: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake.
+   * Empty by default (preserves existing behavior).
+   */
+  readonly wakeExcludeSessions: string[]
+  /**
+   * #990: maximum on-disk session log size in MiB allowed for automatic/route wake (`0` = disabled, default unchanged).
+   * Sessions whose newest `session.*.jsonl[.zstd]` exceeds this threshold are skipped or deferred per `wakeOverLimitPolicy`.
+   */
+  readonly wakeMaxLogMiB: number
+  /**
+   * #990: policy when a session's log exceeds `wakeMaxLogMiB` (`'skip'` default: refuse/skip across boot, reconcile, and route;
+   * `'defer'`: defer behind normal-sized sessions during boot/reconcile and allow serialized on-demand wake while within `wakeMemoryBudgetMiB`).
+   */
+  readonly wakeOverLimitPolicy: 'skip' | 'defer'
+  /**
+   * #990: global cap on simultaneous session materializations (`sessionController.resolveAgent`) across all wake paths.
+   * Default `1` (at most one session wakes at a time).
+   */
+  readonly wakeMaxConcurrent: number
+  /**
+   * #990: host RSS memory ceiling in MiB for launching session wakes (`0` = disabled, default unchanged).
+   * When `process.memoryUsage().rss >= wakeMemoryBudgetMiB * 1024 * 1024`, new wakes are deferred/refused instead of risking OOM.
+   */
+  readonly wakeMemoryBudgetMiB: number
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -340,6 +366,11 @@ export const Config: s<Config> = s.object({
   wakeReconcileIntervalMs: s.number().default(60_000),
   wakeReconcileBackoffBaseMs: s.number().default(5_000),
   wakeReconcileMaxBackoffMs: s.number().default(600_000),
+  wakeExcludeSessions: s.array(s.string()).default([]),
+  wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]).default(0),
+  wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
+  wakeMaxConcurrent: s.number().min(1).default(1),
+  wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(0),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks

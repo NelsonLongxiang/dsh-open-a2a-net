@@ -1763,7 +1763,7 @@ describe('a2a session nodes (opt-in join)', () => {
     await ctx.fiber.dispose()
   })
 
-  it('route wake never waits on the boot queue, and the parked boot wake skips it', async () => {
+  it('route wake serializes behind an active boot wake (wakeMaxConcurrent=1) without waiting on the boot stagger, and the parked boot wake skips it', async () => {
     const home = tmpHome()
     const slowId = 'session-2-0000-0000-0000-000000000000'
     mkdirSync(join(home, 'a2a'), { recursive: true })
@@ -1793,21 +1793,24 @@ describe('a2a session nodes (opt-in join)', () => {
       return woken
     })
     ctx.provide('sessionController', { resolveAgent: async (id: string) => ({ agent: await materialize(id) }) } as never)
-    // The boot queue's first wake (slowId) is in flight and the long stagger
-    // parks agent-1's boot wake — but a route addressed to agent-1 wakes it
-    // at once, and when the parked boot wake finally runs it skips the id
-    // the route already materialized.
+    // #990: default wakeMaxConcurrent=1 serializes wakes so slowId and agent-1 never decode concurrently;
+    // once slowId settles, the foreground route wake runs immediately without waiting on wakeBootStaggerMs (5s),
+    // and when the parked boot wake finally runs it skips the id the route already materialized.
     apply(ctx, makeConfig({ sessionNodes: true, wakeJoinedOnBoot: true, wakeBootStaggerMs: 5_000, dshHome: home }))
     const port = (ctx as unknown as { webServer: WebServer }).webServer.port
     await vi.waitFor(() => { expect(materialize).toHaveBeenCalledWith(slowId) })
-    const routeResponse = await globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
+    const routePromise = globalThis.fetch(`http://127.0.0.1:${String(port)}/a2a/direct`, {
       method: 'POST',
       body: JSON.stringify({ team: 'dsh/agent-1', message: 'route wake during the stagger window', wait: false }),
     })
+    // Under wakeMaxConcurrent=1, agent-1 waits for slowId rather than stacking two log replays concurrently.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(materialize).not.toHaveBeenCalledWith('agent-1')
+    releaseSlow?.()
+    const routeResponse = await routePromise
     const routed = await routeResponse.json() as { delivered?: boolean }
     expect(routed.delivered).toBe(true)
     expect(materialize).toHaveBeenCalledWith('agent-1')
-    releaseSlow?.()
     await new Promise(resolve => setTimeout(resolve, 30))
     // agent-1 was materialized exactly once — by the route, not the queue.
     const calls = materialize.mock.calls.map(call => String(call[0]))
@@ -2648,6 +2651,11 @@ describe('a2a plugin module surface', () => {
       wakeReconcileIntervalMs: 60_000,
       wakeReconcileBackoffBaseMs: 5_000,
       wakeReconcileMaxBackoffMs: 600_000,
+      wakeExcludeSessions: [],
+      wakeMaxLogMiB: 0,
+      wakeOverLimitPolicy: 'skip',
+      wakeMaxConcurrent: 1,
+      wakeMemoryBudgetMiB: 0,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
       seatNames: {},

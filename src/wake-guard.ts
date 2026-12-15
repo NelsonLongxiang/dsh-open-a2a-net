@@ -1,0 +1,339 @@
+/**
+ * #990: wake admission guards, global concurrency serialization, and RSS memory budget
+ * across `wakeJoinedOnBoot`, `wakeReconcile`, and on-demand route wakes (`wakeColdTeam`).
+ *
+ * All guards default to off (`excludeSessions=[]`, `maxLogMiB=0`, `memoryBudgetMiB=0`) so
+ * unconfigured hosts keep existing behavior while still serializing wakes (`maxConcurrent=1`).
+ * @module @nelsonlongxiang/dsh-open-a2a-net/wake-guard
+ */
+
+const MIB = 1024 * 1024
+const SHORT_HEX_RE = /^[0-9a-f]{8}$/i
+const BLOCKED_HISTORY_CAP = 64
+
+export type WakePath = 'boot' | 'reconcile' | 'route'
+export type WakeBlockReason = 'excluded' | 'log-too-large' | 'memory-budget'
+export type WakeOverLimitPolicy = 'skip' | 'defer'
+export type WakePriority = 'foreground' | 'background'
+
+export interface WakeGuardConfig {
+  readonly excludeSessions?: readonly string[]
+  readonly maxLogMiB?: number
+  readonly overLimitPolicy?: WakeOverLimitPolicy
+  readonly maxConcurrent?: number
+  readonly memoryBudgetMiB?: number
+}
+
+export interface WakeSkippedRecord {
+  readonly id: string
+  readonly path: WakePath
+  readonly reason: WakeBlockReason
+  readonly action: 'skip' | 'defer'
+  readonly detail: string
+  readonly at: number
+  readonly logSizeBytes?: number
+  readonly rssBytes?: number
+}
+
+export type WakeAdmission =
+  | { readonly allow: true; readonly deferredOversized?: boolean; readonly logSizeBytes?: number }
+  | {
+    readonly allow: false
+    readonly reason: WakeBlockReason
+    readonly action: 'skip' | 'defer'
+    readonly detail: string
+    readonly logSizeBytes?: number
+    readonly rssBytes?: number
+  }
+
+export interface WakeGuardSnapshot {
+  readonly maxConcurrent: number
+  readonly active: number
+  readonly queued: number
+  readonly activeIds: readonly string[]
+  readonly queuedIds: readonly string[]
+  readonly memoryBudgetMiB: number
+  readonly maxLogMiB: number
+  readonly overLimitPolicy: WakeOverLimitPolicy
+  readonly excludedCount: number
+  readonly rssMiB: number
+  readonly recentBlocked: readonly WakeSkippedRecord[]
+}
+
+/** Error thrown when a queued wake is blocked by memory budget or admission upon dequeue. */
+export class WakeBlockedError extends Error {
+  readonly reason: WakeBlockReason
+  readonly action: 'skip' | 'defer'
+
+  constructor(reason: WakeBlockReason, action: 'skip' | 'defer', message: string) {
+    super(message)
+    this.name = 'WakeBlockedError'
+    this.reason = reason
+    this.action = action
+  }
+}
+
+const shortId = (sessionId: string): string => sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+const formatMiB = (bytes: number): string => `${(bytes / MIB).toFixed(1)} MiB`
+
+/**
+ * Whether `sessionId` matches the configured per-session wake exclude list.
+ * Accepts either the exact full session ID or an exact 8-hex short ID prefix (`id8`).
+ */
+export function isSessionWakeExcluded(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
+  if (excludeSessions === undefined || excludeSessions.length === 0) return false
+  const short = shortId(sessionId)
+  for (const raw of excludeSessions) {
+    if (typeof raw !== 'string') continue
+    const entry = raw.trim()
+    if (entry === '') continue
+    if (entry === sessionId) return true
+    if (SHORT_HEX_RE.test(entry) && short === entry.toLowerCase()) return true
+  }
+  return false
+}
+
+/**
+ * Evaluate whether `sessionId` may be woken on `path` given exclude list, RSS memory budget, and log-size cap.
+ */
+export function checkWakeAdmission(input: {
+  readonly sessionId: string
+  readonly path: WakePath
+  readonly config: WakeGuardConfig
+  readonly logSizeBytes?: number
+  readonly rssBytes: number
+}): WakeAdmission {
+  const { sessionId, path, config, logSizeBytes, rssBytes } = input
+  if (isSessionWakeExcluded(sessionId, config.excludeSessions)) {
+    return {
+      allow: false,
+      reason: 'excluded',
+      action: 'skip',
+      detail: `session "${sessionId}" is excluded from automatic/route wake by wakeExcludeSessions`,
+    }
+  }
+  const budgetMiB = typeof config.memoryBudgetMiB === 'number' && Number.isFinite(config.memoryBudgetMiB) && config.memoryBudgetMiB > 0
+    ? config.memoryBudgetMiB
+    : 0
+  if (budgetMiB > 0 && rssBytes >= budgetMiB * MIB) {
+    return {
+      allow: false,
+      reason: 'memory-budget',
+      action: 'defer',
+      rssBytes,
+      detail: `wake deferred: host RSS (${formatMiB(rssBytes)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
+    }
+  }
+  const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
+    ? config.maxLogMiB
+    : 0
+  if (maxLogMiB > 0 && logSizeBytes !== undefined && logSizeBytes > maxLogMiB * MIB) {
+    const policy: WakeOverLimitPolicy = config.overLimitPolicy === 'defer' ? 'defer' : 'skip'
+    if (policy === 'skip') {
+      return {
+        allow: false,
+        reason: 'log-too-large',
+        action: 'skip',
+        logSizeBytes,
+        detail: `session "${sessionId}" wake skipped: log size ${formatMiB(logSizeBytes)} exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB)`,
+      }
+    }
+    if (path === 'boot') {
+      return {
+        allow: false,
+        reason: 'log-too-large',
+        action: 'defer',
+        logSizeBytes,
+        detail: `session "${sessionId}" boot wake deferred: log size ${formatMiB(logSizeBytes)} exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB)`,
+      }
+    }
+    // Under `defer`, reconcile deprioritizes oversized sessions behind normal ones, and on-demand routes may wake
+    // them (serialized through concurrency=1) once RSS passed the budget check above.
+    return { allow: true, deferredOversized: true, logSizeBytes }
+  }
+  return { allow: true, ...(logSizeBytes !== undefined ? { logSizeBytes } : {}) }
+}
+
+interface QueuedWake<T> {
+  readonly id: string
+  readonly path: WakePath
+  priority: WakePriority
+  readonly resolve: (value: T) => void
+  readonly reject: (error: unknown) => void
+}
+
+/**
+ * Global single-flight wake coordinator enforcing a hard concurrency cap (default 1: one session at a time),
+ * foreground-over-background ordering, and pre-launch memory-budget/admission re-checks.
+ */
+export class WakeCoordinator<T> {
+  private readonly inFlight = new Map<string, Promise<T>>()
+  private readonly active = new Set<string>()
+  private readonly queue: QueuedWake<T>[] = []
+  private readonly recentBlocked: WakeSkippedRecord[] = []
+  private disposed = false
+
+  constructor(private readonly deps: {
+    readonly config: () => WakeGuardConfig
+    readonly readRssBytes: () => number
+    readonly readLogSizeBytes: (id: string) => number | undefined
+    readonly startMaterialize: (id: string) => Promise<T> | undefined
+    readonly now?: () => number
+  }) {}
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now()
+  }
+
+  private maxConcurrent(): number {
+    const raw = this.deps.config().maxConcurrent
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1
+  }
+
+  hasInFlight(id: string): boolean {
+    return this.inFlight.has(id)
+  }
+
+  recordBlocked(id: string, path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): void {
+    this.recentBlocked.push({
+      id,
+      path,
+      reason: admission.reason,
+      action: admission.action,
+      detail: admission.detail,
+      at: this.now(),
+      ...(admission.logSizeBytes !== undefined ? { logSizeBytes: admission.logSizeBytes } : {}),
+      ...(admission.rssBytes !== undefined ? { rssBytes: admission.rssBytes } : {}),
+    })
+    if (this.recentBlocked.length > BLOCKED_HISTORY_CAP) {
+      this.recentBlocked.splice(0, this.recentBlocked.length - BLOCKED_HISTORY_CAP)
+    }
+  }
+
+  check(id: string, path: WakePath): WakeAdmission {
+    return checkWakeAdmission({
+      sessionId: id,
+      path,
+      config: this.deps.config(),
+      logSizeBytes: this.deps.readLogSizeBytes(id),
+      rssBytes: this.deps.readRssBytes(),
+    })
+  }
+
+  /**
+   * Enqueue a session wake. Same-id callers share the single in-flight promise (promoting a queued background
+   * entry to foreground when a route arrives for it). Returns `undefined` only when no wake face is composed
+   * and an immediate launch attempt finds no materializer.
+   */
+  enqueue(id: string, path: WakePath, priority: WakePriority): Promise<T> | undefined {
+    const existing = this.inFlight.get(id)
+    if (existing !== undefined) {
+      if (priority === 'foreground') {
+        const idx = this.queue.findIndex(item => item.id === id)
+        if (idx >= 0 && this.queue[idx]!.priority !== 'foreground') {
+          const [entry] = this.queue.splice(idx, 1)
+          entry!.priority = 'foreground'
+          const insertAt = this.queue.findIndex(item => item.priority !== 'foreground')
+          if (insertAt < 0) this.queue.push(entry!)
+          else this.queue.splice(insertAt, 0, entry!)
+        }
+      }
+      return existing
+    }
+    if (this.disposed) return Promise.reject(new Error('wake coordinator disposed'))
+
+    // Fast path: when a concurrency slot is immediately free, invoke startMaterialize synchronously so callers
+    // observing `undefined` (no wake face composed) preserve exact synchronous no-face semantics.
+    if (this.active.size < this.maxConcurrent() && this.queue.length === 0) {
+      const admission = this.check(id, path)
+      if (!admission.allow) {
+        this.recordBlocked(id, path, admission)
+        return Promise.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
+      }
+      const started = this.deps.startMaterialize(id)
+      if (started === undefined) return undefined
+      this.active.add(id)
+      const flight = started.finally(() => {
+        this.active.delete(id)
+        if (this.inFlight.get(id) === flight) this.inFlight.delete(id)
+        this.pump()
+      })
+      this.inFlight.set(id, flight)
+      return flight
+    }
+
+    let resolveWake!: (value: T) => void
+    let rejectWake!: (error: unknown) => void
+    const promise = new Promise<T>((resolve, reject) => {
+      resolveWake = resolve
+      rejectWake = reject
+    })
+    const entry: QueuedWake<T> = { id, path, priority, resolve: resolveWake, reject: rejectWake }
+    if (priority === 'foreground') {
+      const insertAt = this.queue.findIndex(item => item.priority !== 'foreground')
+      if (insertAt < 0) this.queue.push(entry)
+      else this.queue.splice(insertAt, 0, entry)
+    } else {
+      this.queue.push(entry)
+    }
+    const tracked = promise.finally(() => {
+      if (this.inFlight.get(id) === tracked) this.inFlight.delete(id)
+    })
+    this.inFlight.set(id, tracked)
+    this.pump()
+    return tracked
+  }
+
+  private pump(): void {
+    if (this.disposed) return
+    while (this.active.size < this.maxConcurrent() && this.queue.length > 0) {
+      const next = this.queue.shift()!
+      // Re-check admission & memory budget right before starting: a preceding wake may have pushed RSS over budget!
+      const admission = this.check(next.id, next.path)
+      if (!admission.allow) {
+        this.recordBlocked(next.id, next.path, admission)
+        next.reject(new WakeBlockedError(admission.reason, admission.action, admission.detail))
+        continue
+      }
+      const started = this.deps.startMaterialize(next.id)
+      if (started === undefined) {
+        next.reject(new Error('materializer-unavailable'))
+        continue
+      }
+      this.active.add(next.id)
+      void started.then(
+        value => { next.resolve(value) },
+        error => { next.reject(error) },
+      ).finally(() => {
+        this.active.delete(next.id)
+        this.pump()
+      })
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    while (this.queue.length > 0) {
+      const item = this.queue.shift()!
+      item.reject(new Error('wake coordinator disposed'))
+    }
+  }
+
+  snapshot(): WakeGuardSnapshot {
+    const cfg = this.deps.config()
+    const rssBytes = this.deps.readRssBytes()
+    return {
+      maxConcurrent: this.maxConcurrent(),
+      active: this.active.size,
+      queued: this.queue.length,
+      activeIds: [...this.active],
+      queuedIds: this.queue.map(q => q.id),
+      memoryBudgetMiB: typeof cfg.memoryBudgetMiB === 'number' && Number.isFinite(cfg.memoryBudgetMiB) && cfg.memoryBudgetMiB > 0 ? cfg.memoryBudgetMiB : 0,
+      maxLogMiB: typeof cfg.maxLogMiB === 'number' && Number.isFinite(cfg.maxLogMiB) && cfg.maxLogMiB > 0 ? cfg.maxLogMiB : 0,
+      overLimitPolicy: cfg.overLimitPolicy === 'defer' ? 'defer' : 'skip',
+      excludedCount: Array.isArray(cfg.excludeSessions) ? cfg.excludeSessions.filter(s => typeof s === 'string' && s.trim() !== '').length : 0,
+      rssMiB: Math.round((rssBytes / MIB) * 10) / 10,
+      recentBlocked: [...this.recentBlocked],
+    }
+  }
+}

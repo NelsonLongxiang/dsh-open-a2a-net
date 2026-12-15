@@ -48,6 +48,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
+import { WakeBlockedError, WakeCoordinator, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -1330,24 +1331,53 @@ export function apply(ctx: Context, bootConfig: Config): void {
     })
   }
 
-  // Per-id single-flight: a materialization is a full log replay (seconds of
-  // main-thread decode for a large session), so two wake paths converging on
-  // one cold id — a route arriving while boot prewarm is already replaying it —
-  // must join the in-flight replay, not stack a second one. Rejections
-  // propagate to every waiter (each caller keeps its own error policy); the
-  // map entry clears in `finally` so a later wake can retry after a failure.
-  const materializeInFlight = new Map<string, Promise<Agent>>()
-  const materializeOnce = (id: string): Promise<Agent> | undefined => {
-    const inFlight = materializeInFlight.get(id)
-    if (inFlight !== undefined) return inFlight
-    const started = materialize(id)
-    if (started === undefined) return undefined
-    const flight = started.finally(() => {
-      if (materializeInFlight.get(id) === flight) materializeInFlight.delete(id)
-    })
-    materializeInFlight.set(id, flight)
-    return flight
+  // #990: single-session on-disk log size lookup (mirrors scanSessionLogList's newest session.*.jsonl[.zstd] stat)
+  // without scanning unrelated sessions on every wake admission check.
+  const sessionLogSizeBytes = (id: string): number | undefined => {
+    try {
+      for (const sessionsRoot of sessionLogRoots()) {
+        for (const bucket of readdirSync(sessionsRoot, { withFileTypes: true })) {
+          if (!bucket.isDirectory()) continue
+          const dir = join(sessionsRoot, bucket.name, id)
+          if (!existsSync(dir)) continue
+          const files = readdirSync(dir).filter(name => name.startsWith('session.') && (name.endsWith('.jsonl.zstd') || name.endsWith('.jsonl')))
+          let newest: { mtimeMs: number; sizeBytes: number } | undefined
+          for (const name of files) {
+            const st = statSync(join(dir, name))
+            if (newest === undefined || st.mtimeMs > newest.mtimeMs) newest = { mtimeMs: st.mtimeMs, sizeBytes: st.size }
+          }
+          if (newest !== undefined) return newest.sizeBytes
+        }
+      }
+    } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
+    return undefined
   }
+  const readWakeRssBytes = (): number => {
+    const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
+    if (typeof custom === 'function') {
+      const value = (custom as () => unknown)()
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+    }
+    return process.memoryUsage().rss
+  }
+  const wakeGuardConfig = () => ({
+    excludeSessions: config.wakeExcludeSessions ?? [],
+    maxLogMiB: config.wakeMaxLogMiB ?? 0,
+    overLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
+    maxConcurrent: config.wakeMaxConcurrent ?? 1,
+    memoryBudgetMiB: config.wakeMemoryBudgetMiB ?? 0,
+  })
+  // Global wake coordinator (#990): per-id single-flight + global concurrency cap (default 1: at most one session wakes
+  // at a time across boot prewarm, reconcile, and on-demand route wakes) + foreground priority + RSS memory budget.
+  const wakeCoordinator = new WakeCoordinator<Agent>({
+    config: wakeGuardConfig,
+    readRssBytes: readWakeRssBytes,
+    readLogSizeBytes: sessionLogSizeBytes,
+    startMaterialize: materialize,
+  })
+  ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
+  const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
+    wakeCoordinator.enqueue(id, path, priority)
 
   /**
    * Why a cold-team wake produced no flight — the failure shapes the
@@ -1357,12 +1387,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * means the team names no cold joined session; `no-face` means one
    * matched but this host composes no wake face, so the wake could never
    * have succeeded; `archived` means one matched but archive is closure —
-   * the session restores from the workspace archive, the route does not.
+   * the session restores from the workspace archive, the route does not;
+   * `blocked` means wake admission refused it (excluded, oversized log,
+   * or RSS memory budget reached).
    */
   type ColdWake =
     | { readonly kind: 'flight'; readonly flight: Promise<Agent> }
     | { readonly kind: 'no-face' }
     | { readonly kind: 'archived' }
+    | { readonly kind: 'blocked'; readonly reason: WakeBlockReason; readonly detail: string }
     | { readonly kind: 'no-match' }
 
   /**
@@ -1399,21 +1432,52 @@ export function apply(ctx: Context, bootConfig: Config): void {
       joinedSessions.reload()
       aliasId = matchJoined()
     }
-    // Canvas teams wake their first cold joined member (member order is
-    // the routing priority; an archived member never wakes; the initiator
-    // itself is skipped — issue #41, the self-route rule on canvas tiers).
-    const id = aliasId ?? canvasColdMemberId(parseCanvasTeamName(team), skipId)
-    // #1291: a running session that is archived is that closure too, not a miss to look for elsewhere.
-    // An archived session never wakes: archive is closure, not sleep.
-    if (id === undefined) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
-    // An archived match is its own honest signal: the intent and the session
-    // both exist — archive closure is why the wake refuses (the archived
-    // shape reading as "no cold match" cost a double-host diagnosis on
-    // 2026-09-01). Restoring the session, not retrying the route, is the fix.
-    if (archivedSessionFilter()?.(id) === true) return { kind: 'archived' }
+    const isArchived = archivedSessionFilter()
+    let id: string | undefined = aliasId
+    if (id !== undefined) {
+      if (isArchived?.(id) === true) return { kind: 'archived' }
+      const admission = wakeCoordinator.check(id, 'route')
+      if (!admission.allow) {
+        wakeCoordinator.recordBlocked(id, 'route', admission)
+        logger.warn(`a2a: route wake blocked for ${id8(id)} (${admission.reason}): ${admission.detail}`)
+        return { kind: 'blocked', reason: admission.reason, detail: admission.detail }
+      }
+    } else {
+      // Canvas teams wake their first admissible cold joined member (preferring normal-sized members over
+      // deferred-oversized ones; skipping archived, initiator, and wake-blocked members).
+      const canvas = parseCanvasTeamName(team)
+      const candidates = canvas === undefined
+        ? []
+        : canvasLocalMembersOf(canvas, true).filter(memberId =>
+          memberId !== skipId && joinedSessions.has(memberId) && !liveRoots.has(memberId) && isArchived?.(memberId) !== true)
+      if (candidates.length === 0) return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
+      let deferredCandidate: string | undefined
+      let firstBlocked: { readonly id: string; readonly admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
+      for (const candidate of candidates) {
+        const admission = wakeCoordinator.check(candidate, 'route')
+        if (admission.allow) {
+          if (admission.deferredOversized === true) {
+            deferredCandidate ??= candidate
+            continue
+          }
+          id = candidate
+          break
+        }
+        firstBlocked ??= { id: candidate, admission }
+      }
+      id ??= deferredCandidate
+      if (id === undefined) {
+        if (firstBlocked !== undefined) {
+          wakeCoordinator.recordBlocked(firstBlocked.id, 'route', firstBlocked.admission)
+          logger.warn(`a2a: route wake blocked for ${id8(firstBlocked.id)} (${firstBlocked.admission.reason}): ${firstBlocked.admission.detail}`)
+          return { kind: 'blocked', reason: firstBlocked.admission.reason, detail: firstBlocked.admission.detail }
+        }
+        return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
+      }
+    }
     // Route demand is foreground: boot prewarm yields to it for a quiet window.
     lastWakeDemandAt = Date.now()
-    const flight = materializeOnce(id)
+    const flight = materializeOnce(id, 'route', 'foreground')
     return flight === undefined ? { kind: 'no-face' } : { kind: 'flight', flight }
   }
 
@@ -1935,11 +1999,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
 
     /** F-observability: the boot prewarm's lifecycle, surfaced on the state route (F: prewarm not running was invisible). */
     const prewarmStatus: {
-      state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled'
+      state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'
       attempted: number
       woken: number
       failed: Array<{ id: string; error: string }>
-    } = { state: 'off', attempted: 0, woken: 0, failed: [] }
+      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
+    } = { state: 'off', attempted: 0, woken: 0, failed: [], skipped: [] }
     // A prewarm that has not begun yet reads 'off' for a moment at boot; the first two minutes count as waking too.
     bootPrewarm.settled = () => prewarmStatus.state !== 'draining' && (prewarmStatus.state !== 'off' || Date.now() - bootStartedAt >= 120_000)
 
@@ -1953,13 +2018,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // needs-repair state for corrupt logs. Scoped beside prewarmStatus:
     // the state route reads both, and its cancel flag is its own.
     const reconcileStatus: {
-      state: 'off' | 'idle' | 'draining'
+      state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'
       lastTickAt: number
       lastChecked: number
       woken: number
       rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>
-    } = { state: 'off', lastTickAt: 0, lastChecked: 0, woken: 0, rows: [] }
+      skipped: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }>
+    } = { state: 'off', lastTickAt: 0, lastChecked: 0, woken: 0, rows: [], skipped: [] }
     const reconcileFailures = new Map<string, { attempts: number; nextRetryAt: number; error: string; needsRepair: boolean }>()
+    const reconcileDeferredUntil = new Map<string, number>()
     const CORRUPT_LOG_SIGNATURE = /corrupt/i
     const RECONCILE_YIELD_MS = 1_000
     const recordWakeFailure = (id: string, error: string): void => {
@@ -2007,16 +2074,58 @@ export function apply(ctx: Context, bootConfig: Config): void {
       for (const id of reconcileFailures.keys()) {
         if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileFailures.delete(id)
       }
-      const due = joinedSessions.list().filter(id =>
+      for (const id of reconcileDeferredUntil.keys()) {
+        if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileDeferredUntil.delete(id)
+      }
+      const rawDue = joinedSessions.list().filter(id =>
         !liveRoots.has(id)
         && joinedSessions.has(id)
         && archivedSessionFilter()?.(id) !== true
-        && !materializeInFlight.has(id)
+        && !wakeCoordinator.hasInFlight(id)
         && (reconcileFailures.get(id)?.nextRetryAt ?? 0) <= now)
+      const normalDue: string[] = []
+      const deferredDue: string[] = []
+      const skippedNow: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> = []
+      let memoryBudgetBlocked: { id: string; admission: Extract<ReturnType<typeof wakeCoordinator.check>, { allow: false }> } | undefined
+      for (const candidate of rawDue) {
+        const admission = wakeCoordinator.check(candidate, 'reconcile')
+        if (!admission.allow) {
+          skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
+          if (admission.reason === 'memory-budget') {
+            memoryBudgetBlocked ??= { id: candidate, admission }
+          }
+          continue
+        }
+        if (admission.deferredOversized === true) {
+          const until = reconcileDeferredUntil.get(candidate)
+          if (until === undefined) {
+            // First observation under `defer`: park for slow cooldown so normal sessions drain first.
+            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
+            reconcileDeferredUntil.set(candidate, now + cooldown)
+            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(now + cooldown).toISOString()}` })
+          } else if (until > now) {
+            skippedNow.push({ id: candidate, reason: 'log-too-large', action: 'defer', detail: `deferred oversized session "${candidate}" until ${new Date(until).toISOString()}` })
+          } else {
+            deferredDue.push(candidate)
+          }
+        } else {
+          reconcileDeferredUntil.delete(candidate)
+          normalDue.push(candidate)
+        }
+      }
+      const due = [...normalDue, ...deferredDue]
       reconcileStatus.lastTickAt = now
       reconcileStatus.lastChecked = due.length
       reconcileStatus.rows = [...reconcileFailures.entries()]
         .map(([rowId, row]) => ({ id: rowId, error: row.error, attempts: row.attempts, nextRetryAt: row.nextRetryAt, needsRepair: row.needsRepair }))
+      reconcileStatus.skipped = skippedNow
+      if (memoryBudgetBlocked !== undefined && due.length === 0) {
+        wakeCoordinator.recordBlocked(memoryBudgetBlocked.id, 'reconcile', memoryBudgetBlocked.admission)
+        reconcileStatus.state = 'paused:memory-budget'
+        logger.warn(`reconcile wake paused: ${memoryBudgetBlocked.admission.detail}`)
+        schedule(reconcileTick, interval)
+        return
+      }
       if (due.length === 0) {
         reconcileStatus.state = 'idle'
         schedule(reconcileTick, interval)
@@ -2034,7 +2143,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       reconcilePostponed = 0
       reconcileStatus.state = 'draining'
       const id = due[0]!
-      const flight = materializeOnce(id)
+      const wasDeferred = normalDue.length === 0
+      const flight = materializeOnce(id, 'reconcile', 'background')
       if (flight === undefined) {
         // The shape that silently killed the boot prewarm mid-queue: here
         // it records a reason and the next pass re-derives the set.
@@ -2042,12 +2152,27 @@ export function apply(ctx: Context, bootConfig: Config): void {
         schedule(reconcileTick, Math.min(RECONCILE_YIELD_MS, interval))
         return
       }
+      let nextDelay = Math.min(RECONCILE_YIELD_MS, interval)
       void flight
         .then(() => {
           reconcileFailures.delete(id)
+          reconcileDeferredUntil.delete(id)
           reconcileStatus.woken += 1
         })
         .catch(error => {
+          if (error instanceof WakeBlockedError) {
+            reconcileStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
+            if (error.reason === 'memory-budget') {
+              reconcileStatus.state = 'paused:memory-budget'
+              nextDelay = interval
+            }
+            logger.warn(`reconcile wake of ${id} skipped (${error.reason}): ${error.message}`)
+            return
+          }
+          if (wasDeferred) {
+            const cooldown = Math.max(config.wakeReconcileMaxBackoffMs, config.wakeReconcileBackoffBaseMs, interval)
+            reconcileDeferredUntil.set(id, Date.now() + cooldown)
+          }
           recordWakeFailure(id, String(error).slice(0, 200))
           logger.warn(`reconcile wake of ${id} failed: ${String(error).slice(0, 200)}`)
         })
@@ -2055,7 +2180,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // A quick re-check after each attempt keeps a multi-id drain
           // moving at the yield cadence; the interval cadence resumes as
           // soon as a pass finds nothing due.
-          if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, Math.min(RECONCILE_YIELD_MS, interval))
+          if (!reconcileCancelled && ctx.fiber.uid !== null) schedule(reconcileTick, nextDelay)
         })
     }
 
@@ -2125,9 +2250,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
             return
           }
           const id = ids[index++]!
+          const admission = wakeCoordinator.check(id, 'boot')
+          if (!admission.allow) {
+            wakeCoordinator.recordBlocked(id, 'boot', admission)
+            prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
+            logger.warn(`boot wake of ${id} skipped (${admission.reason}): ${admission.detail}`)
+            if (admission.reason === 'memory-budget') {
+              prewarmStatus.state = 'paused:memory-budget'
+              return
+            }
+            if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, 0)
+            return
+          }
           prewarmStatus.attempted += 1
           const startedAt = Date.now()
-          const flight = materializeOnce(id)
+          const flight = materializeOnce(id, 'boot', 'background')
           if (flight === undefined) {
             prewarmStatus.failed.push({ id, error: 'materializer-unavailable' })
             // F8 fix: a bare return here used to kill the drain mid-queue —
@@ -2138,8 +2275,21 @@ export function apply(ctx: Context, bootConfig: Config): void {
             schedule(step, config.wakeBootStaggerMs)
             return
           }
+          let pausedByBudget = false
           void flight
+            .then(() => {
+              prewarmStatus.woken += 1
+            })
             .catch(error => {
+              if (error instanceof WakeBlockedError) {
+                prewarmStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
+                logger.warn(`boot wake of ${id} skipped (${error.reason}): ${error.message}`)
+                if (error.reason === 'memory-budget') {
+                  prewarmStatus.state = 'paused:memory-budget'
+                  pausedByBudget = true
+                }
+                return
+              }
               prewarmStatus.failed.push({ id, error: String(error).slice(0, 200) })
               // Feed the reconciler's backoff bookkeeping so a boot-time
               // failure does not get hammered again without a pause.
@@ -2147,7 +2297,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
               logger.warn(`boot wake of ${id} failed: ${String(error)}`)
             })
             .then(() => {
-              prewarmStatus.woken += 1
+              if (pausedByBudget) return
               logger.info(`a2a: boot prewarm ${id8(id)} settled in ${String(Date.now() - startedAt)}ms (${String(ids.length - index)} left)`)
               if (!prewarmCancelled && ctx.fiber.uid !== null) schedule(step, config.wakeBootStaggerMs)
             })
@@ -2257,7 +2407,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
       sessionOf: memberResetLiveSessionOf,
       archived: id => archivedSessionFilter()?.(id) === true,
-      materializing: id => materializeInFlight.has(id),
+      materializing: id => wakeCoordinator.hasInFlight(id),
       seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
       jobsService: () => ctx.get('jobs' as never),
       castQueueService: () => ctx.get('promptTemplates' as never),
@@ -2281,7 +2431,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
       service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: memberResetPackagePaths(),
       workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
-      sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
+      sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => wakeCoordinator.hasInFlight(id),
       seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
       jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
       lastResetAt: id => memberSessionResetRunner.lastResetAtOf(id),
@@ -2299,7 +2449,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -3732,7 +3882,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       }
       return { ok: false, error: 'No live DSH agent is available to accept this message.' }
     }
-    return { ok: false, ...(wake.kind === 'no-match' ? { localMiss: true as const } : {}), error: wake.kind === 'no-face' ? noWakeFaceText(team) : wake.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team) }
+    return { ok: false, ...(wake.kind === 'no-match' ? { localMiss: true as const } : {}), error: wake.kind === 'blocked' ? wake.detail : wake.kind === 'no-face' ? noWakeFaceText(team) : wake.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team) }
   }
 
   /**
@@ -5871,7 +6021,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         }
         if (live === undefined) {
           endRoute(flight)
-          return { ok: false, error: wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), code: -32000 }
+          return { ok: false, error: wake?.kind === 'blocked' ? wake.detail : wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), code: -32000 }
         }
         woken = Promise.resolve(live)
       }
