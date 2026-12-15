@@ -3,46 +3,58 @@
  * (local stdio vs market Streamable HTTP, plus per-team `settings.mcp` marketYgl pilot).
  *
  * Pure inspection only: never mutates state, never probes external endpoints, and never
- * exposes bearer tokens, credentials, query strings, fragments, invalid env values, or
- * raw host filesystem paths.
+ * exposes bearer tokens, URLs (hosts, ports, paths, queries, fragments), raw upstream
+ * error strings, invalid env values, or host filesystem paths.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/ygl-preset-state
  */
 import { ROUTER_PRESET, YGL_READ_TOOLS, YGL_WORK_TOOLS } from './role-tools.ts'
 import { MARKET_YGL_PREFIX, YGL_MCP_PREFIX_ENV, YGL_MCP_TOKEN_ENV, YGL_MCP_URL_ENV, marketYglProblem } from './ygl-home.ts'
 import type { McpServerState, TeamMcpServer } from './team-mcp.ts'
 
+const DEFAULT_MARKET_YGL_PREFIX = 'ygllc'
+const YGL_READ_SET: ReadonlySet<string> = new Set(YGL_READ_TOOLS)
+const YGL_WORK_SET: ReadonlySet<string> = new Set(YGL_WORK_TOOLS)
+
+export type MarketYglUrlStatus = 'valid' | 'invalid'
+
+export type TeamMarketYglPilotProblemCode =
+  | 'no-seat'
+  | 'seat-fault'
+  | 'catalog-unavailable'
+  | 'server-unavailable'
+  | 'status-unavailable'
+
 export interface TeamMcpStatusSummary {
   readonly name: string
   readonly state: McpServerState
   readonly offered: number
   readonly problem?: string
+  readonly faults?: readonly unknown[]
 }
 
-const DEFAULT_MARKET_YGL_PREFIX = 'ygllc'
-const YGL_READ_SET: ReadonlySet<string> = new Set(YGL_READ_TOOLS)
-const YGL_WORK_SET: ReadonlySet<string> = new Set(YGL_WORK_TOOLS)
+function classifyUrlStatus(raw: string | undefined): MarketYglUrlStatus {
+  if (typeof raw !== 'string' || raw.trim() === '') return 'invalid'
+  return marketYglProblem(raw) === undefined ? 'valid' : 'invalid'
+}
 
-/** Sanitize an http(s) URL to `origin + pathname` only; returns null if malformed or non-http(s). */
-export function sanitizeMarketYglUrl(raw: string | undefined): string | null {
-  if (typeof raw !== 'string' || raw.trim() === '') return null
-  try {
-    const parsed = new URL(raw.trim())
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    return `${parsed.origin}${parsed.pathname}`
-  } catch {
-    return null
-  }
+function classifyPilotProblem(status: TeamMcpStatusSummary | undefined): TeamMarketYglPilotProblemCode | undefined {
+  if (status === undefined) return 'status-unavailable'
+  if (status.state === 'ready') return undefined
+  if (status.state === 'no-seat') return 'no-seat'
+  if ((status.faults?.length ?? 0) > 0) return 'seat-fault'
+  if (status.offered === 0) return 'catalog-unavailable'
+  return 'server-unavailable'
 }
 
 export interface MarketYglMountSummary {
-  readonly url: string
+  readonly urlStatus: MarketYglUrlStatus
   readonly upstreamPrefix: string
   readonly tokenConfigured: boolean
   readonly registeredTools: readonly string[]
 }
 
 interface LiveMarketYglMount {
-  readonly url: string
+  readonly urlStatus: MarketYglUrlStatus
   readonly upstreamPrefix: string
   readonly tokenConfigured: boolean
   readonly tools: Set<string>
@@ -62,9 +74,8 @@ export function trackMarketYglMount(input: {
   readonly upstreamPrefix: string
   readonly tokenConfigured: boolean
 }): MarketYglMountHandle {
-  const safeUrl = sanitizeMarketYglUrl(input.url) ?? ''
   const entry: LiveMarketYglMount = {
-    url: safeUrl,
+    urlStatus: classifyUrlStatus(input.url),
     upstreamPrefix: MARKET_YGL_PREFIX.test(input.upstreamPrefix) ? input.upstreamPrefix : DEFAULT_MARKET_YGL_PREFIX,
     tokenConfigured: input.tokenConfigured === true,
     tools: new Set<string>(),
@@ -87,10 +98,10 @@ export function trackMarketYglMount(input: {
   }
 }
 
-/** Snapshot of currently live `superagent-ygl-market` mounts in this host process (sorted, secret-free). */
+/** Snapshot of currently live `superagent-ygl-market` mounts in this host process (sorted, URL/secret-free). */
 export function activeMarketYglMounts(): readonly MarketYglMountSummary[] {
   return [...activeMounts].map(entry => ({
-    url: entry.url,
+    urlStatus: entry.urlStatus,
     upstreamPrefix: entry.upstreamPrefix,
     tokenConfigured: entry.tokenConfigured,
     registeredTools: [...entry.tools].sort(),
@@ -100,8 +111,8 @@ export function activeMarketYglMounts(): readonly MarketYglMountSummary[] {
 export interface HostPresetYglState {
   readonly mode: 'market' | 'local'
   readonly transport: 'streamable-http' | 'stdio'
-  readonly url?: string | null
-  readonly urlValid?: boolean
+  readonly urlConfigured: boolean
+  readonly urlStatus?: MarketYglUrlStatus
   readonly upstreamPrefix?: string | null
   readonly prefixValid?: boolean
   readonly tokenConfigured?: boolean
@@ -123,12 +134,12 @@ export interface TeamRouterYglState {
 
 export interface TeamMarketYglPilotState {
   readonly server: string
-  readonly url: string | null
+  readonly urlStatus: MarketYglUrlStatus
   readonly prefix: string
   readonly scope: string
-  readonly state: 'ready' | 'no-seat' | 'unavailable'
+  readonly state: McpServerState
   readonly offered: number
-  readonly problem?: string
+  readonly problemCode?: TeamMarketYglPilotProblemCode
 }
 
 export interface TeamYglStateRow {
@@ -170,15 +181,15 @@ export function buildSuperagentYglState(input: {
 
   let hostPreset: HostPresetYglState
   if (isMarket) {
-    const urlValid = marketYglProblem(rawUrl) === undefined
+    const urlStatus = classifyUrlStatus(rawUrl)
     const rawPrefix = (env[YGL_MCP_PREFIX_ENV] ?? '').trim()
     const effectivePrefix = rawPrefix === '' ? DEFAULT_MARKET_YGL_PREFIX : rawPrefix
     const prefixValid = MARKET_YGL_PREFIX.test(effectivePrefix)
     hostPreset = {
       mode: 'market',
       transport: 'streamable-http',
-      url: urlValid ? sanitizeMarketYglUrl(rawUrl) : null,
-      urlValid,
+      urlConfigured: true,
+      urlStatus,
       upstreamPrefix: prefixValid ? effectivePrefix : null,
       prefixValid,
       tokenConfigured: (env[YGL_MCP_TOKEN_ENV] ?? '').trim() !== '',
@@ -188,6 +199,7 @@ export function buildSuperagentYglState(input: {
     hostPreset = {
       mode: 'local',
       transport: 'stdio',
+      urlConfigured: false,
       homeConfigured: (env.SUPERAGENT_YGL_HOME ?? '').trim() !== '',
       activeMarketMounts,
     }
@@ -196,16 +208,17 @@ export function buildSuperagentYglState(input: {
   const teams: TeamYglStateRow[] = input.teams.map(team => {
     const pilotServer = team.teamMcpServers.find(s => s.marketYgl !== undefined)
     const pilotStatus = pilotServer === undefined ? undefined : team.teamMcpStatuses.find(s => s.name === pilotServer.name)
+    const problemCode = pilotServer === undefined || pilotServer.marketYgl === undefined ? undefined : classifyPilotProblem(pilotStatus)
     const teamMarketYglPilot: TeamMarketYglPilotState | null = pilotServer === undefined || pilotServer.marketYgl === undefined
       ? null
       : {
           server: pilotServer.name,
-          url: sanitizeMarketYglUrl(pilotServer.url),
+          urlStatus: classifyUrlStatus(pilotServer.url),
           prefix: pilotServer.marketYgl.prefix,
           scope: pilotServer.marketYgl.scope,
           state: pilotStatus?.state ?? 'unavailable',
           offered: pilotStatus?.offered ?? 0,
-          ...(pilotStatus?.problem !== undefined && pilotStatus.state !== 'ready' ? { problem: pilotStatus.problem } : {}),
+          ...(problemCode !== undefined ? { problemCode } : {}),
         }
 
     const registeredYglTools = [...new Set(team.routerRegisteredYglTools.filter(t => YGL_WORK_SET.has(t)))].sort()

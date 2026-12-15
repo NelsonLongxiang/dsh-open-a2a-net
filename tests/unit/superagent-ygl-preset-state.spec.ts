@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
  * wm#474 unit tests for the read-only host-side ygl preset & router inspection surface
- * (`buildSuperagentYglState`, `sanitizeMarketYglUrl`, and `superagent-ygl-market` live mount tracking).
+ * (`buildSuperagentYglState` and `superagent-ygl-market` live mount tracking).
  */
 import { describe, expect, it } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
@@ -9,7 +9,6 @@ import { apply as applyYglMarket } from '../../src/superagent/ygl-market.ts'
 import {
   activeMarketYglMounts,
   buildSuperagentYglState,
-  sanitizeMarketYglUrl,
   trackMarketYglMount,
 } from '../../src/superagent/host/ygl-preset-state.ts'
 import { ROUTER_PRESET } from '../../src/superagent/host/role-tools.ts'
@@ -36,6 +35,7 @@ describe('wm#474 read-only ygl preset state', () => {
       hostPreset: {
         mode: 'local',
         transport: 'stdio',
+        urlConfigured: false,
         homeConfigured: true,
         activeMarketMounts: [],
       },
@@ -58,11 +58,14 @@ describe('wm#474 read-only ygl preset state', () => {
     expect(JSON.stringify(view)).not.toContain('private-ygl-dir')
   })
 
-  it('reports market streamable-http mode with sanitized URL, effective prefix, and tokenConfigured bool without leaking token bytes', () => {
+  it('reports market streamable-http mode via status enum/booleans and never outputs host, port, path, or token from hostPreset', () => {
     const token = 'SYNTHETIC_SECRET_BEARER_TOKEN_474'
+    const host = 'intranet-ygl-host.internal'
+    const port = '9820'
+    const pathSecret = 'path-credential-474'
     const view = buildSuperagentYglState({
       env: {
-        [YGL_MCP_URL_ENV]: ' https://market.example/mcp ',
+        [YGL_MCP_URL_ENV]: ` https://${host}:${port}/gateway/${pathSecret}/mcp `,
         [YGL_MCP_PREFIX_ENV]: 'ygl',
         [YGL_MCP_TOKEN_ENV]: token,
       },
@@ -82,8 +85,8 @@ describe('wm#474 read-only ygl preset state', () => {
     expect(view.hostPreset).toEqual({
       mode: 'market',
       transport: 'streamable-http',
-      url: 'https://market.example/mcp',
-      urlValid: true,
+      urlConfigured: true,
+      urlStatus: 'valid',
       upstreamPrefix: 'ygl',
       prefixValid: true,
       tokenConfigured: true,
@@ -98,24 +101,32 @@ describe('wm#474 read-only ygl preset state', () => {
       allowedYglTools: ['mcp__ygl__read', 'mcp__ygl__trees'],
       grantedMarketYglTools: [],
     })
-    expect(JSON.stringify(view)).not.toContain(token)
+    const raw = JSON.stringify(view)
+    expect(raw).not.toContain(token)
+    expect(raw).not.toContain(host)
+    expect(raw).not.toContain(port)
+    expect(raw).not.toContain(pathSecret)
+    expect(raw).not.toContain('https://')
   })
 
   it('defaults upstreamPrefix to ygllc and fails closed without leaking invalid URL credentials/query/fragment or invalid prefix', () => {
     const marker = 'SYNTHETIC_LEAK_MARKER_474'
     const defaultPrefixView = buildSuperagentYglState({
-      env: { [YGL_MCP_URL_ENV]: 'https://market.example/mcp' },
+      env: { [YGL_MCP_URL_ENV]: 'https://intranet.internal:8443/secret-path/mcp' },
       activeMounts: [],
       teams: [],
     })
     expect(defaultPrefixView.hostPreset).toMatchObject({
       mode: 'market',
-      url: 'https://market.example/mcp',
-      urlValid: true,
+      urlConfigured: true,
+      urlStatus: 'valid',
       upstreamPrefix: 'ygllc',
       prefixValid: true,
       tokenConfigured: false,
     })
+    expect(JSON.stringify(defaultPrefixView)).not.toContain('intranet.internal')
+    expect(JSON.stringify(defaultPrefixView)).not.toContain('8443')
+    expect(JSON.stringify(defaultPrefixView)).not.toContain('secret-path')
 
     for (const badUrl of [
       `https://user:${marker}@market.example/mcp`,
@@ -130,19 +141,21 @@ describe('wm#474 read-only ygl preset state', () => {
       })
       expect(badView.hostPreset).toMatchObject({
         mode: 'market',
-        url: null,
-        urlValid: false,
+        urlConfigured: true,
+        urlStatus: 'invalid',
         upstreamPrefix: null,
         prefixValid: false,
       })
       expect(JSON.stringify(badView)).not.toContain(marker)
+      expect(JSON.stringify(badView)).not.toContain('market.example')
     }
-
-    expect(sanitizeMarketYglUrl(`https://u:${marker}@market.example/mcp?q=${marker}#${marker}`)).toBe('https://market.example/mcp')
-    expect(sanitizeMarketYglUrl('ftp://market.example/mcp')).toBeNull()
   })
 
-  it('distinguishes unloaded, unknown-preset, and non-router-preset routers and reports per-team marketYgl pilot state', () => {
+  it('distinguishes router states and maps teamMarketYglPilot URL and failures to fixed codes without leaking URLs or raw upstream error text', () => {
+    const pilotHost = 'pilot-internal.corp'
+    const pilotPort = '9443'
+    const pilotPathSecret = 'pilot-path-tok-474'
+    const rawUpstreamLeak = 'HTTP 401 from https://upstream-secret.corp:9443/mcp?token=LEAK_ERR_474'
     const view = buildSuperagentYglState({
       env: {},
       activeMounts: [],
@@ -155,44 +168,81 @@ describe('wm#474 read-only ygl preset state', () => {
           routerPreset: null,
           routerRegisteredYglTools: [],
           routerExtraTools: ['team__market-ygl__ygl__read', 'unrelated_tool'],
-          teamMcpServers: [{ name: 'market-ygl', url: 'https://market.example/mcp', transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:alpha' } }],
-          teamMcpStatuses: [{ name: 'market-ygl', url: 'https://market.example/mcp', state: 'ready', offered: 2, seats: [] }],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/${pilotPathSecret}/mcp`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:alpha' } }],
+          teamMcpStatuses: [{ name: 'market-ygl', state: 'ready', offered: 2 }],
         },
         {
-          teamId: 'secondary',
+          teamId: 'fail-catalog',
           canvas: 'beta',
           routerSessionId: 'session-r-wrong',
           routerLoaded: true,
           routerPreset: 'superagent-member',
           routerRegisteredYglTools: ['mcp__ygl__read'],
           routerExtraTools: [],
-          teamMcpServers: [],
-          teamMcpStatuses: [],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/${pilotPathSecret}/mcp`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:beta' } }],
+          teamMcpStatuses: [{ name: 'market-ygl', state: 'unavailable', offered: 0, problem: rawUpstreamLeak }],
         },
         {
-          teamId: 'tertiary',
-          canvas: null,
+          teamId: 'fail-seat',
+          canvas: 'gamma',
           routerSessionId: 'session-r-unknown',
           routerLoaded: true,
           routerPreset: null,
           routerRegisteredYglTools: [],
           routerExtraTools: [],
-          teamMcpServers: [],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/${pilotPathSecret}/mcp`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:gamma' } }],
+          teamMcpStatuses: [{ name: 'market-ygl', state: 'unavailable', offered: 2, problem: rawUpstreamLeak, faults: [{ seatId: 'seat-1', problem: rawUpstreamLeak }] }],
+        },
+        {
+          teamId: 'fail-no-seat',
+          canvas: 'delta',
+          routerSessionId: null,
+          routerLoaded: false,
+          routerPreset: null,
+          routerRegisteredYglTools: [],
+          routerExtraTools: [],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/${pilotPathSecret}/mcp`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:delta' } }],
+          teamMcpStatuses: [{ name: 'market-ygl', state: 'no-seat', offered: 0, problem: rawUpstreamLeak }],
+        },
+        {
+          teamId: 'fail-missing-status',
+          canvas: 'epsilon',
+          routerSessionId: null,
+          routerLoaded: false,
+          routerPreset: null,
+          routerRegisteredYglTools: [],
+          routerExtraTools: [],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/mcp?bad=1`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:epsilon' } }],
           teamMcpStatuses: [],
+        },
+        {
+          teamId: 'fail-server',
+          canvas: 'zeta',
+          routerSessionId: null,
+          routerLoaded: false,
+          routerPreset: null,
+          routerRegisteredYglTools: [],
+          routerExtraTools: [],
+          teamMcpServers: [{ name: 'market-ygl', url: `https://${pilotHost}:${pilotPort}/${pilotPathSecret}/mcp`, transport: 'streamable-http', marketYgl: { prefix: 'ygl', scope: 'bench:zeta' } }],
+          teamMcpStatuses: [{ name: 'market-ygl', state: 'unavailable', offered: 1, problem: rawUpstreamLeak }],
         },
       ],
     })
-    expect(view.teams[0]).toMatchObject({
+    expect(view.teams[0]).toEqual({
       teamId: 'primary',
+      canvas: 'alpha',
       router: {
         sessionId: 'session-r-unloaded',
         loaded: false,
+        preset: null,
         effectiveYglMode: 'unloaded',
+        registeredYglTools: [],
+        allowedYglTools: [],
         grantedMarketYglTools: ['team__market-ygl__ygl__read'],
       },
       teamMarketYglPilot: {
         server: 'market-ygl',
-        url: 'https://market.example/mcp',
+        urlStatus: 'valid',
         prefix: 'ygl',
         scope: 'bench:alpha',
         state: 'ready',
@@ -200,10 +250,35 @@ describe('wm#474 read-only ygl preset state', () => {
       },
     })
     expect(view.teams[1]?.router.effectiveYglMode).toBe('non-router-preset')
+    expect(view.teams[1]?.teamMarketYglPilot).toEqual({
+      server: 'market-ygl',
+      urlStatus: 'valid',
+      prefix: 'ygl',
+      scope: 'bench:beta',
+      state: 'unavailable',
+      offered: 0,
+      problemCode: 'catalog-unavailable',
+    })
     expect(view.teams[2]?.router.effectiveYglMode).toBe('unknown')
+    expect(view.teams[2]?.teamMarketYglPilot?.problemCode).toBe('seat-fault')
+    expect(view.teams[3]?.teamMarketYglPilot?.problemCode).toBe('no-seat')
+    expect(view.teams[4]?.teamMarketYglPilot).toMatchObject({ urlStatus: 'invalid', state: 'unavailable', problemCode: 'status-unavailable' })
+    expect(view.teams[5]?.teamMarketYglPilot?.problemCode).toBe('server-unavailable')
+
+    for (const row of view.teams) {
+      expect(row.teamMarketYglPilot).not.toHaveProperty('url')
+      expect(row.teamMarketYglPilot).not.toHaveProperty('problem')
+    }
+    const raw = JSON.stringify(view)
+    expect(raw).not.toContain(pilotHost)
+    expect(raw).not.toContain(pilotPort)
+    expect(raw).not.toContain(pilotPathSecret)
+    expect(raw).not.toContain('upstream-secret.corp')
+    expect(raw).not.toContain('LEAK_ERR_474')
+    expect(raw).not.toContain('https://')
   })
 
-  it('tracks live superagent-ygl-market mounts and registered tools without leaking headers and cleans up on dispose', async () => {
+  it('tracks live superagent-ygl-market mounts and registered tools without leaking URLs or headers and cleans up on dispose', async () => {
     const cleanups: Array<() => void> = []
     const registered: string[] = []
     const toolDisposers: Array<() => void> = []
@@ -241,10 +316,13 @@ describe('wm#474 read-only ygl preset state', () => {
     } as unknown as Context
 
     const secret = 'SYNTHETIC_MOUNT_HEADER_SECRET_474'
+    const mountHost = 'mount-intranet-host.internal'
+    const mountPort = '9821'
+    const mountPathSecret = 'mount-secret-path-474'
     await applyYglMarket(fakeCtx, {
       serverName: 'ygl',
       transport: 'streamable-http',
-      url: 'https://market.example/mcp',
+      url: `https://${mountHost}:${mountPort}/${mountPathSecret}/mcp`,
       upstreamPrefix: 'ygl',
       headers: { Authorization: `Bearer ${secret}` },
     })
@@ -252,12 +330,17 @@ describe('wm#474 read-only ygl preset state', () => {
     expect(registered).toEqual(['mcp__ygl__trees', 'mcp__ygl__read'])
     const during = activeMarketYglMounts()
     expect(during).toEqual([{
-      url: 'https://market.example/mcp',
+      urlStatus: 'valid',
       upstreamPrefix: 'ygl',
       tokenConfigured: true,
       registeredTools: ['mcp__ygl__read', 'mcp__ygl__trees'],
     }])
-    expect(JSON.stringify(during)).not.toContain(secret)
+    const rawDuring = JSON.stringify(during)
+    expect(rawDuring).not.toContain(secret)
+    expect(rawDuring).not.toContain(mountHost)
+    expect(rawDuring).not.toContain(mountPort)
+    expect(rawDuring).not.toContain(mountPathSecret)
+    expect(rawDuring).not.toContain('https://')
 
     // Unregistering one tool updates the snapshot; disposing the scope removes the mount cleanly.
     toolDisposers[0]?.()
@@ -266,9 +349,14 @@ describe('wm#474 read-only ygl preset state', () => {
     expect(activeMarketYglMounts()).toEqual([])
 
     // Direct handle dispose is idempotent.
-    const handle = trackMarketYglMount({ url: 'https://market.example/mcp', upstreamPrefix: 'ygllc', tokenConfigured: false })
+    const handle = trackMarketYglMount({ url: `https://${mountHost}:${mountPort}/${mountPathSecret}/mcp`, upstreamPrefix: 'ygllc', tokenConfigured: false })
     handle.registerTool('mcp__ygl__read')
-    expect(activeMarketYglMounts()).toHaveLength(1)
+    expect(activeMarketYglMounts()).toEqual([{
+      urlStatus: 'valid',
+      upstreamPrefix: 'ygllc',
+      tokenConfigured: false,
+      registeredTools: ['mcp__ygl__read'],
+    }])
     handle.dispose()
     handle.dispose()
     expect(activeMarketYglMounts()).toEqual([])
