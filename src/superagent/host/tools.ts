@@ -70,13 +70,13 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const rules = Array.isArray(item.rules) ? [...new Set(item.rules.filter((r): r is string => typeof r === 'string' && r !== ''))] : []
     const repo = str(item.repo)
     // Named dispatch N3: a request that names a seat goes to that seat; the router's member is not asked for, nor used.
-    const named = kind === 'accept' ? host.named.namedIn(candidate?.triggers.map(t => t.id) ?? [triggerId]) : undefined
+    const named = kind === 'accept' ? host.named.namedIn([triggerId]) : undefined
     const memberName = named === undefined ? str(item.member) : undefined
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
     const deliveryReceiver = member ?? named
     if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-recipient' }
     let outcome: Outcome
-    if (kind === 'accept' && candidate?.strength === 'inferred' && host.settings.acceptMode !== 'auto') {
+    if (kind === 'accept' && host.engine.requestStrength(triggerId) === 'inferred' && host.settings.acceptMode !== 'auto') {
       // Upstream accept mode `observe`: a positive assessment of an inferred candidate is recorded as an ignore that says
       // it would accept, with the rules it matched; nothing is accepted.
       if (rules.length === 0) return { ok: false, trigger_id: triggerId, code: 'rules', error: 'an inferred candidate is assessed against the enabled rules: name the rules it matches' }
@@ -105,7 +105,8 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
       if (proposer !== undefined) return { ok: false, trigger_id: triggerId, code: `${proposer}-stop`, error: `${proposer === 'observer' ? "an observer's" : "a member's"} request cannot stop a ticket: accept, attach or ignore it` }
       outcome = { kind: 'stop', ticketId, reason }
     } else return { ok: false, trigger_id: triggerId, code: 'kind', error: 'kind must be accept, attach, stop, complete or ignore' }
-    const decision = host.engine.decide(triggerId, { ...outcome, ...(evalId !== undefined ? { evalId } : {}) })
+    const addressedOutcome = { ...outcome, ...(evalId !== undefined ? { evalId } : {}) }
+    const decision = kind === 'accept' ? host.engine.decideRequest(triggerId, addressedOutcome) : host.engine.decide(triggerId, addressedOutcome)
     // The repository stays with the host (the engine has no such field); it is set before the first Assignment launches.
     const repoSet = decision.kind === 'accept' && decision.ticketId !== undefined && repo !== undefined
     if (repoSet) host.executor.setRepo(decision.ticketId!, repo!)
