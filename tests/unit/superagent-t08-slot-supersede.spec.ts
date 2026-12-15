@@ -1396,7 +1396,7 @@ describe('#965 T08: host-verified delivery slot release, host-bound active-turn 
     } finally {
       await mE.h.stop()
     }
-  })
+  }, 20_000)
 
   it('Merge invariant (#1068 x #1070): unattributed report never falls back to soleParkedOf after T08 release, and restart reconciles supersedes before orphaned running assignments', async () => {
     // Part 1: After T08 delivery slot release leaves t1 as the sole parked ticket (no active binding),

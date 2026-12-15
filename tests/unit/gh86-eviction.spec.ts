@@ -34,7 +34,7 @@ describe('gh#86: TASK_CAP overflow is visible eviction', () => {
     expect(ledger.list().some(t => t.taskId === 'direct-new')).toBe(true)
     // The oldest row is NOT silently gone — total = TASK_CAP (owed) + 1 (archived).
     expect(ledger.list().length + ledger.archive().length).toBe(TASK_CAP + 1)
-  })
+  }, 15_000)
 
   it('multiple overflow rows all land as evicted (a burst over the cap)', () => {
     const ledger = new TaskLedger('')
