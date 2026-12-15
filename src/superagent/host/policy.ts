@@ -144,6 +144,8 @@ export interface TeamSettings {
   readonly mcp?: readonly TeamMcpServer[]
   /** Owner-declared host market MCP server names per personal-assistant session; never inherited from member MCP. */
   readonly assistantMcpServers?: Readonly<Record<string, readonly string[]>>
+  /** #971: true lets personal-assistant seats propose confirmation cards via `a2a_assistant_decision_propose` (owner-only). Absent: off. */
+  readonly assistantCardPropose?: true
 }
 
 /** A member's role and what it takes. */
@@ -425,6 +427,7 @@ export function parseSettings(raw: unknown, current: TeamSettings): { ok: true; 
   const observerTriggerRouter = 'observerTriggerRouter' in r ? r.observerTriggerRouter : current.observerTriggerRouter
   const idleSweep = 'idleSweep' in r ? r.idleSweep : current.idleSweep
   const decisionPush = 'decisionPush' in r ? r.decisionPush : current.decisionPush
+  const assistantCardPropose = 'assistantCardPropose' in r ? r.assistantCardPropose : current.assistantCardPropose
   let prepare = current.prepare
   if ('prepare' in r) {
     if (r.prepare === null || r.prepare === '') prepare = undefined
@@ -510,6 +513,7 @@ export function parseSettings(raw: unknown, current: TeamSettings): { ok: true; 
   if (observerTriggerRouter !== undefined && typeof observerTriggerRouter !== 'boolean') return { ok: false, error: 'observerTriggerRouter must be true or false' }
   if (idleSweep !== undefined && typeof idleSweep !== 'boolean') return { ok: false, error: 'idleSweep must be true or false' }
   if (decisionPush !== undefined && typeof decisionPush !== 'boolean') return { ok: false, error: 'decisionPush must be true or false' }
+  if (assistantCardPropose !== undefined && typeof assistantCardPropose !== 'boolean') return { ok: false, error: 'assistantCardPropose must be true or false' }
   const botsRaw = (r.bots ?? {}) as Record<string, unknown>
   if (Object.keys(botsRaw).some(name => name !== 'a2a')) return { ok: false, error: 'only the a2a Source has a bot list' }
   const bots = 'a2a' in botsRaw ? list(botsRaw.a2a, 'bots.a2a') : current.bots.a2a
@@ -558,7 +562,7 @@ export function parseSettings(raw: unknown, current: TeamSettings): { ok: true; 
   const observers = current.observers ?? []
   const dispatch = 'dispatch' in r ? r.dispatch : current.dispatch ?? ''
   if (typeof dispatch !== 'string' || dispatch.length > DISPATCH_MAX) return { ok: false, error: `dispatch must be text of at most ${String(DISPATCH_MAX)} characters` }
-  return { ok: true, settings: { ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), ...(goal !== undefined ? { goal } : {}), ...(credentialAckMinutes !== undefined ? { credentialAckMinutes } : {}), ...(canvas !== undefined ? { canvas } : {}), ...(router !== undefined ? { router } : {}), ...(reviewer !== undefined ? { reviewer } : {}), members, remoteMembers: current.remoteMembers, ...(current.serves !== undefined ? { serves: current.serves } : {}), repos, allowed: { workbench, a2a, github }, bots: { a2a: bots }, acceptMode, rules, observers, profiles, dispatch: dispatch.trim(), maxConcurrent, ...(prepare !== undefined ? { prepare } : {}), ...(models !== undefined ? { models } : {}), ...(prompts !== undefined ? { prompts } : {}), sources: { workbench: wb, a2a: a, github: gh }, ...(githubIntake !== undefined ? { github: githubIntake } : {}), ...(extraTools !== undefined ? { extraTools } : {}), ...(approvers !== undefined ? { approvers } : {}), ...(blockedTools !== undefined ? { blockedTools } : {}), evalTimeoutMs, paused, ...(progressOff === true ? { progressOff: true as const } : {}), ...(observerCast === true ? { observerCast: true as const } : {}), ...(observerCardDraft === true ? { observerCardDraft: true as const } : {}), ...(observerTriggerRouter === true ? { observerTriggerRouter: true as const } : {}), ...(castOff !== undefined ? { castOff } : {}), ...(idleSweep === true ? { idleSweep: true as const } : {}), ...(decisionPush === true ? { decisionPush: true as const } : {}), ...(mcp !== undefined ? { mcp } : {}), ...(assistantMcpServers !== undefined ? { assistantMcpServers } : {}) } }
+  return { ok: true, settings: { ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), ...(goal !== undefined ? { goal } : {}), ...(credentialAckMinutes !== undefined ? { credentialAckMinutes } : {}), ...(canvas !== undefined ? { canvas } : {}), ...(router !== undefined ? { router } : {}), ...(reviewer !== undefined ? { reviewer } : {}), members, remoteMembers: current.remoteMembers, ...(current.serves !== undefined ? { serves: current.serves } : {}), repos, allowed: { workbench, a2a, github }, bots: { a2a: bots }, acceptMode, rules, observers, profiles, dispatch: dispatch.trim(), maxConcurrent, ...(prepare !== undefined ? { prepare } : {}), ...(models !== undefined ? { models } : {}), ...(prompts !== undefined ? { prompts } : {}), sources: { workbench: wb, a2a: a, github: gh }, ...(githubIntake !== undefined ? { github: githubIntake } : {}), ...(extraTools !== undefined ? { extraTools } : {}), ...(approvers !== undefined ? { approvers } : {}), ...(blockedTools !== undefined ? { blockedTools } : {}), evalTimeoutMs, paused, ...(progressOff === true ? { progressOff: true as const } : {}), ...(observerCast === true ? { observerCast: true as const } : {}), ...(observerCardDraft === true ? { observerCardDraft: true as const } : {}), ...(observerTriggerRouter === true ? { observerTriggerRouter: true as const } : {}), ...(castOff !== undefined ? { castOff } : {}), ...(idleSweep === true ? { idleSweep: true as const } : {}), ...(decisionPush === true ? { decisionPush: true as const } : {}), ...(mcp !== undefined ? { mcp } : {}), ...(assistantMcpServers !== undefined ? { assistantMcpServers } : {}), ...(assistantCardPropose === true ? { assistantCardPropose: true as const } : {}) } }
 }
 
 const QUALIFIED_REF = /^[^/\s@]+\/[0-9a-f]{8}@[0-9a-f]{8}$/

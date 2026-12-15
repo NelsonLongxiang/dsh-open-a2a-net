@@ -609,6 +609,33 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
   }))
 
+  // #971: personal-assistant confirmation-card door (off by default via TeamSettings.assistantCardPropose).
+  // Raises a `source: 'assistant'` card pushed with `proposer_kind: 'assistant'` and the seat's stable `seat_id` so the
+  // market routes it exclusively to the assigned person and verifies `live.source === card.proposer_kind`. Decisions return
+  // to the assistant session itself and never enter the team's ticket dispatch flow.
+  ctx.tools.register(defineTool({
+    name: 'a2a_assistant_decision_propose',
+    description: alias('a2a_assistant_decision_propose', 'Personal assistant only (off by default; owner enables assistantCardPropose): submit a confirmation card to your person\'s 等你拍板 queue for person-only actions (approval/release, acceptance, return). Provide a concise question, 2–6 options, recommended option, level (P0–P3), and reason. Never takes team ticket ids or files; once decided, the confirmation receipt returns directly to your session without opening a team ticket.'),
+    parameters: {
+      question: { type: 'string', required: true, description: 'What your person needs to confirm, in one concrete question.' },
+      options: { type: 'array', items: { type: 'string' }, required: true, description: '2 to 6 distinct options your person decides between.' },
+      recommended: { type: 'string', required: true, description: 'The option you recommend, copied exactly from options.' },
+      level: { type: 'string', description: 'P0 irreversible or production, P1 significant (default), P2 routine, P3 trivial.' },
+      reason: { type: 'string', required: true, description: 'Why you ask for confirmation and recommend that option, in a sentence or two.' },
+    },
+    output: { ...anyProps, render: (_args, value) => said('assistant confirmation card', value) },
+    presentCall: () => ({ card: 'generic', title: 'assistant confirmation card', kind: 'other', rawInput: {} }),
+    execute: async (args: { question?: string; options?: string[]; recommended?: string; level?: string; reason?: string }, exec): Promise<Record<string, JsonValue>> => {
+      const h = host(exec), me = callerOf(exec)
+      if (h === undefined || me === undefined || !h.isAssistant(me)) return { ok: false, code: 'not-assistant', error: 'a2a_assistant_decision_propose serves only a personal-assistant seat on this team' }
+      if (!h.assistantCardProposeOffered(me)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+      const spec = parseDecision({ options: args.options, recommended: args.recommended, level: args.level })
+      if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec }
+      if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason: why you ask your person to confirm, in a sentence or two' }
+      return json(h.proposeAssistantDecision(me, String(args.question ?? ''), spec, args.reason)) as Record<string, JsonValue>
+    },
+  }))
+
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_request',
     description: alias('a2a_ticket_request', `Team member or observer: propose work you noticed that nobody has asked for yet; you need not hold a ticket. Say in text what needs doing and why. The host files it in your name, as an agent's request and never a person's, and the router decides whether to accept, attach or ignore it and who works it. Filing it does not assign it to you or let you start it, and it does not end, stop, change or widen any ticket (a question about your own ticket goes on a2a_ticket_report; another team's help on a2a_outbound_request). An identical open text returns the same request; at most ${String(OBSERVER_OPEN_MAX)} of yours may be open at once.`),
