@@ -39,7 +39,7 @@ import { CLI_HANDLE_RE, verifyAdmissionQuery, type CliDepositStore } from '../cl
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
-import type { JoinedSessions } from '../joined-store.ts'
+import { JOIN_CAP, type JoinedSessions } from '../joined-store.ts'
 import type { LayoutStore } from '../layout-store.ts'
 import { homeA2aWrittenSinceBoot, ownerSettingsRefusalNext, parseOwnerNetworkPeersOp, parseSeatNames, writeHomeA2a, type OwnerNetworkPeersOp, type OwnerSettings } from '../owner-settings.ts'
 import { Config as ConfigSchema } from '../config.ts'
@@ -460,6 +460,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // C face: the stale/conversational tail as a count, so the
           // panel can render only truly settleable debt.
           tasksStaleCount: taskLedger.list().filter(task => task.status === 'pending' && (task.receiptExpected === false || Date.now() - task.startedAt >= 60 * 60_000)).length,
+          // #1408: the join-intent store itself — how full it is (the old 64 cap silently pushed long-standing seats out)
+          // and whether the file read back corrupt (every intent then reads as empty, and the canvas prune holds).
+          joinedStore: { count: joinedSessions.list().length, cap: JOIN_CAP, corrupt: joinedSessions.isCorrupt() },
           tasksDead: taskLedger.list()
             .filter(task => task.status === 'dead')
             .map(task => ({ taskId: task.taskId, team: task.team, peer: task.peer, startedAt: task.startedAt, deadAt: task.deadAt ?? task.startedAt, reason: task.reason ?? 'unspecified', ...(task.answeredAt !== undefined ? { answeredAt: task.answeredAt } : {}),
