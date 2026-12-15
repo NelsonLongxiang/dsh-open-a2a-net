@@ -32,6 +32,21 @@ export interface JoinedSnapshot {
 }
 
 /**
+ * Outcome of reading `joined.json` during {@link JoinedSessions.reload}:
+ * - `'valid'`: a valid snapshot was read and replaced the in-memory set.
+ * - `'absent'`: no file existed on disk; `isCorrupt()` cleared and memory was preserved.
+ * - `'corrupt'`: file existed but was unreadable or malformed; `isCorrupt()` set and memory was preserved.
+ * - `'memory-only'`: store was constructed with an empty path (no backing file).
+ */
+export type JoinedReloadResult = 'valid' | 'absent' | 'corrupt' | 'memory-only'
+
+/** Two-phase handle returned by {@link JoinedSessions.prepareRemove} for atomic multi-store leave. */
+export interface StagedJoinedRemove {
+  readonly commit: () => void
+  readonly abort: () => void
+}
+
+/**
  * Bounded set of session ids whose user joined them to the A2A network,
  * with whole-file persistence. Pure of any registry knowledge: callers ask
  * {@link has} when an Agent appears and record {@link add} / {@link remove}
@@ -99,24 +114,107 @@ export class JoinedSessions {
   /**
    * Remember one join intent, most-recent first, bounded by {@link JOIN_CAP}
    * (the oldest intent beyond the cap is forgotten, unprotected ones first).
+   *
+   * #1408 fail-closed join: when backed by a file, reads any valid disk
+   * snapshot first so sibling disk intents are preserved, writes the updated
+   * snapshot to disk BEFORE mutating memory, and throws if persistence fails —
+   * keeping memory, mounted nodes, and `joined.json` consistent so a subsequent
+   * {@link reload} cannot silently evict a seat whose join returned success.
    * @param id - the joined session id.
    */
   add(id: string): void {
     const before = this.ids.join('\n')
-    this.ids = this.bounded([id, ...this.ids.filter(entry => entry !== id)])
-    this.persist()
+    let base = this.ids
+    if (this.path !== '') {
+      const disk = this.readDiskSnapshot()
+      if (disk.kind === 'valid') base = disk.sessions
+    }
+    const nextIds = this.bounded([id, ...base.filter(entry => entry !== id)])
+    this.writeSnapshot(nextIds)
+    this.ids = nextIds
     if (this.ids.join('\n') !== before) this.notify()
   }
 
   /**
-   * Forget one join intent (the leave operation; a no-op when absent).
+   * Stage a fail-closed removal of one join intent without mutating memory or
+   * replacing `joined.json` yet, so callers coordinating a second store (e.g.
+   * canvas revocation) can abort cleanly before committing either side.
+   * @param id - the session id whose intent is to be removed.
+   */
+  prepareRemove(id: string): StagedJoinedRemove {
+    if (id === '') return { commit: () => {}, abort: () => {} }
+    if (this.path === '') {
+      let settled = false
+      return {
+        commit: () => {
+          if (settled) return
+          settled = true
+          if (!this.has(id)) return
+          this.ids = this.ids.filter(entry => entry !== id)
+          this.notify()
+        },
+        abort: () => { settled = true },
+      }
+    }
+    const disk = this.readDiskSnapshot()
+    if (disk.kind === 'corrupt') {
+      throw new Error(`cannot persist leave: ${disk.error}`)
+    }
+    const inMemory = this.has(id)
+    const onDisk = disk.kind === 'valid' && disk.sessions.includes(id)
+    if (!inMemory && !onDisk) return { commit: () => {}, abort: () => {} }
+    const base = disk.kind === 'valid' ? disk.sessions : this.ids
+    const nextIds = base.filter(entry => entry !== id)
+    const body = JSON.stringify({ sessions: [...nextIds] } satisfies JoinedSnapshot)
+    const temp = `${this.path}.tmp-${randomUUID()}`
+    mkdirSync(dirname(this.path), { recursive: true })
+    try {
+      writeFileSync(temp, body, { mode: 0o600, flag: 'wx' })
+      const fd = openSync(temp, 'r+'); try { fsyncSync(fd) } finally { closeSync(fd) }
+    } catch (error) {
+      try { unlinkSync(temp) } catch { /* nothing was left behind */ }
+      throw error
+    }
+    let settled = false
+    return {
+      commit: () => {
+        if (settled) return
+        settled = true
+        try {
+          renameSync(temp, this.path)
+          if (process.platform !== 'win32') {
+            try { const dir = openSync(dirname(this.path), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) } } catch { /* best effort */ }
+          }
+        } catch (error) {
+          // Never fall back to in-place writeFileSync(this.path): that can truncate the prior valid snapshot before failing.
+          try { unlinkSync(temp) } catch { /* nothing was left behind */ }
+          throw error
+        }
+        this.corrupt = false
+        this.ids = nextIds
+        this.notify()
+      },
+      abort: () => {
+        if (settled) return
+        settled = true
+        try { unlinkSync(temp) } catch { /* already gone */ }
+      },
+    }
+  }
+
+  /**
+   * Forget one join intent (the leave operation; a no-op when absent in both
+   * memory and the persisted file).
+   *
+   * #1408 fail-closed leave: when backed by a file, inspects disk too so a
+   * disk-only intent is removed, persists the updated snapshot BEFORE mutating
+   * memory, and throws if the file is unreadable/corrupt or the write fails —
+   * leaving memory untouched so the caller never reports success while an old
+   * disk intent remains able to resurrect the seat.
    * @param id - the session id whose intent is removed.
    */
   remove(id: string): void {
-    if (!this.has(id)) return
-    this.ids = this.ids.filter(entry => entry !== id)
-    this.persist()
-    this.notify()
+    this.prepareRemove(id).commit()
   }
 
   /**
@@ -137,15 +235,14 @@ export class JoinedSessions {
   }
 
   /**
-   * F7 (wake-intent self-heal): re-read the persisted snapshot into memory.
-   * A boot-time transient (e.g. the workspace registry briefly reporting a
-   * session archived) can prune the in-memory intent while the file still
-   * holds it — the file is the durable source of the user's gesture, so the
-   * reload restores memory to match it. Callers use this as a one-shot
-   * fallback when a wake finds no in-memory match.
+   * F7 / #1408: re-read the persisted snapshot into memory.
+   * - Valid file: replaces memory with the file's intents and returns `'valid'`.
+   * - Absent file: clears `isCorrupt()`, preserves memory, and returns `'absent'`.
+   * - Corrupt/unreadable file: sets `isCorrupt()`, preserves memory, and returns `'corrupt'`.
+   * - Unbacked store (`path === ''`): returns `'memory-only'`.
    */
-  reload(): void {
-    this.restore()
+  reload(): JoinedReloadResult {
+    return this.restore()
   }
 
   /** Cut a most-recent-first list to the cap: unprotected intents leave from the oldest end first. */
@@ -166,18 +263,17 @@ export class JoinedSessions {
     return excess > 0 ? out.slice(0, JOIN_CAP) : out
   }
 
-  /** Load a persisted snapshot on construction, if present. */
-  private restore(): void {
-    if (this.path === '') return
+  /** Inspect the persisted file without mutating `this.ids`. */
+  private readDiskSnapshot(): { kind: 'absent' } | { kind: 'valid'; sessions: string[] } | { kind: 'corrupt'; error: string } {
     // An absent file is a store nobody wrote yet (or one an operator removed): no intents to read, nothing corrupt.
-    if (!existsSync(this.path)) { this.corrupt = false; return }
+    if (!existsSync(this.path)) return { kind: 'absent' }
     let raw: string
     try {
       raw = readFileSync(this.path, 'utf8')
-    } catch {
+    } catch (error) {
       // Present but unreadable: the intents are unknown, which callers must not read as "none".
       this.corrupt = true
-      return
+      return { kind: 'corrupt', error: error instanceof Error ? error.message : String(error) }
     }
     let sessions: unknown
     try {
@@ -188,10 +284,23 @@ export class JoinedSessions {
     if (!Array.isArray(sessions)) {
       // A corrupt store is not fatal: the user re-joins; nothing else is lost. It is said, though (#1408), and kept.
       this.markCorrupt(raw)
-      return
+      return { kind: 'corrupt', error: 'joined.json is not a valid join document' }
     }
+    return {
+      kind: 'valid',
+      sessions: sessions.filter((entry): entry is string => typeof entry === 'string' && entry !== '').slice(0, JOIN_CAP),
+    }
+  }
+
+  /** Load a persisted snapshot on construction or reload, if present and valid. */
+  private restore(): JoinedReloadResult {
+    if (this.path === '') return 'memory-only'
+    const disk = this.readDiskSnapshot()
+    if (disk.kind === 'absent') { this.corrupt = false; return 'absent' }
+    if (disk.kind === 'corrupt') return 'corrupt'
     this.corrupt = false
-    this.ids = sessions.filter((entry): entry is string => typeof entry === 'string' && entry !== '').slice(0, JOIN_CAP)
+    this.ids = disk.sessions
+    return 'valid'
   }
 
   /** #1408: flag the corrupt reading and keep its bytes once per distinct content (a reload re-reads the same file). */
@@ -223,18 +332,14 @@ export class JoinedSessions {
    * write goes to a sibling temporary file, flushed to disk and renamed over
    * the store (canvas-store's order), so a host killed mid-write (an
    * out-of-memory abort, a power cut) leaves the old document or the new one,
-   * never a truncated one.
+   * never a truncated one. Always fails closed (throws on write failure) so
+   * memory never silently diverges from a valid on-disk snapshot.
    */
-  private persist(): void {
+  private writeSnapshot(ids: readonly string[]): void {
     if (this.path === '') return
-    const body = JSON.stringify({ sessions: [...this.ids] } satisfies JoinedSnapshot)
+    const body = JSON.stringify({ sessions: [...ids] } satisfies JoinedSnapshot)
     const temp = `${this.path}.tmp-${randomUUID()}`
-    try {
-      mkdirSync(dirname(this.path), { recursive: true })
-    } catch {
-      // An unwritable home must not break joining; the intent degrades to memory-only.
-      return
-    }
+    mkdirSync(dirname(this.path), { recursive: true })
     try {
       writeFileSync(temp, body, { mode: 0o600, flag: 'wx' })
       const fd = openSync(temp, 'r+'); try { fsyncSync(fd) } finally { closeSync(fd) }
@@ -243,15 +348,10 @@ export class JoinedSessions {
         // The rename itself reaches the disk with the directory; a failure here leaves the new document in place.
         try { const dir = openSync(dirname(this.path), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) } } catch { /* best effort */ }
       }
-      return
-    } catch {
+    } catch (error) {
+      // Never fall back to in-place writeFileSync(this.path): preserve the prior valid snapshot byte-for-byte on failure.
       try { unlinkSync(temp) } catch { /* nothing was left behind */ }
-    }
-    // A rename the platform refused (a Windows reader holding the file open): fall back to the in-place write.
-    try {
-      writeFileSync(this.path, body, { mode: 0o600 })
-    } catch {
-      // An unwritable home must not break joining; the intent degrades to memory-only.
+      throw error
     }
   }
 }

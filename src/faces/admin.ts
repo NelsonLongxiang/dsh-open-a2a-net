@@ -136,6 +136,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly nodeMetadataOf: (agent: Agent) => { name: string; description: string; workspace?: string }
   readonly canvasTeamOf: (name: string) => string
   readonly archivedSessionFilter: () => ((id: string) => boolean) | undefined
+  readonly syncJoinedFromDisk?: () => void
   readonly pruneArchivedJoins: () => void
   readonly pruneCanvasMemberships: () => void
   // Read at use time through `d` (accessors onto index.ts's bindings).
@@ -680,8 +681,13 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           res.end(payload)
           return
         }
+        try {
+          joinedSessions.add(String(agent.id))
+        } catch (error) {
+          const payload = JSON.stringify({ ok: false, code: 'join-failed', error: String(error), next: adminRefusalNext('join-failed') })
+          res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
+        }
         mountSessionNode(agent)
-        joinedSessions.add(String(agent.id))
         const payload = JSON.stringify({ id: body.id, label: sessionLabelOf(agent), team: sessionTeamOf(agent) })
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
@@ -695,12 +701,36 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       readJsonBody(req, res, (body) => {
         const id = typeof body.id === 'string' ? body.id : ''
         // gh#131: read while the session is still joined — its own handle reads as it only then.
-        try { if (id !== '') d.revokeCanvasMember(id, 'leave') } catch (error) {
-          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: String(error), next: adminRefusalNext('leave-failed') })
+        // #1408: stage joined.json removal BEFORE revoking canvas membership, capture a canvas rollback
+        // snapshot in case the final rename/commit fails, and keep canvas, joined.json, memory, and
+        // sessionNodes mutually consistent on every failure path (503 leave-failed).
+        let staged: { commit: () => void; abort: () => void } | undefined
+        let canvasRollback: ReturnType<CanvasStore['captureRevokeRollback']> | undefined
+        let canvasRevoked = false
+        try {
+          if (id !== '') {
+            d.syncJoinedFromDisk?.()
+            staged = typeof joinedSessions.prepareRemove === 'function' ? joinedSessions.prepareRemove(id) : undefined
+            canvasRollback = typeof canvasStore.captureRevokeRollback === 'function' ? canvasStore.captureRevokeRollback() : undefined
+            canvasRevoked = d.revokeCanvasMember(id, 'leave')
+            if (staged !== undefined) staged.commit()
+            else joinedSessions.remove(id)
+            sessionNodes.delete(id)
+          }
+        } catch (error) {
+          staged?.abort()
+          let responseError = String(error)
+          if (canvasRevoked && canvasRollback !== undefined && typeof canvasStore.restoreRevokeRollback === 'function') {
+            try {
+              canvasStore.restoreRevokeRollback(canvasRollback)
+            } catch (rollbackError) {
+              logger.warn(`a2a: leave rollback of canvas store failed for ${id}: ${String(rollbackError)}`)
+              responseError = `${responseError}; canvas rollback failed: ${String(rollbackError)}`
+            }
+          }
+          const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: responseError, next: adminRefusalNext('leave-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
         }
-        if (id !== '') sessionNodes.delete(id)
-        joinedSessions.remove(id)
         // Leaving the network leaves every canvas team too: membership
         // without join consent would be a routing backdoor — and so does
         // a membership a fleet edit stored by the session's handle.
@@ -1174,6 +1204,7 @@ function handedBack<T extends object>(out: T, code: string): T & { code?: string
 export function adminRefusalNext(code: string): string {
   switch (code) {
     case 'join-session': return 'send the id of a session that is live on this host, as GET /__dsh_a2a/state lists it under sessions'
+    case 'join-failed': return 'the session has not joined the network: clear what the error names, then send the same join again'
     case 'leave-failed': return 'the session has not left the network: clear what the error names, then send the same leave again'
     case 'layout-document': return 'send action save with a version-1 layout document, shaped as GET returns it; the stored layout is unchanged'
     case 'layout-action': return 'use action save (with layout) or reset; read the layout with GET'
