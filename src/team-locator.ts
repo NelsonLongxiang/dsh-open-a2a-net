@@ -31,6 +31,25 @@ const clean = (text: string): string => text.replace(/[\u0000-\u001f\u007f]/g, '
 /** A URL's user info never reaches an error text. */
 const bare = (url: string): string => url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/i, '$1')
 
+/**
+ * Canonicalize an HTTP(S) peer URL for linked-set matching, deduplication, and safe display:
+ * normalizes scheme/host/default port, strips userinfo, query, fragment, trailing slashes, and control characters,
+ * while preserving distinct non-root mounted card paths. Falls back to `clean(bare(url))` for non-HTTP(S) inputs.
+ */
+export function canonicalPeerUrl(url: string): string {
+  const trimmed = url.trim()
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const path = parsed.pathname.replace(/\/+$/, '')
+      return clean(`${parsed.origin}${path}`)
+    }
+  } catch { /* fall through to text-level sanitization */ }
+  return clean(bare(trimmed))
+}
+
+const SEEN_RANK: Readonly<Record<TeamSeenAs, number>> = { 'host-team': 0, session: 1, canvas: 2 }
+
 function seenAs(card: A2aPeerCard, team: string): TeamSeenAs | undefined {
   if (card.team === team) return 'host-team'
   if (sessionCandidateMatches(card, team)) return 'session'
@@ -48,14 +67,24 @@ export function locateTeam(team: string, linked: readonly string[], cards: Reado
   const canvasSplit = qualifiedMember === undefined ? splitCanvasOwner(team) : undefined
   const plainTeam = qualifiedMember?.handle ?? canvasSplit!.team
   const ownerFp = qualifiedMember?.fingerprint ?? canvasSplit?.owner
-  const linkedSet = new Set(linked)
-  const hosts: TeamHost[] = []
+  const linkedSet = new Set(linked.map(canonicalPeerUrl))
+  const byUrl = new Map<string, TeamHost>()
   for (const { url, card } of cards) {
     if (card === undefined) continue
     if (ownerFp !== undefined && canvasOwnerFingerprint(card.publicKey) !== ownerFp) continue
     const how = seenAs(card, plainTeam)
-    if (how !== undefined) hosts.push({ url: bare(url), session: clean(card.session), seenAs: how, linked: linkedSet.has(url) })
+    if (how === undefined) continue
+    const canonical = canonicalPeerUrl(url)
+    const entry: TeamHost = { url: canonical, session: clean(card.session), seenAs: how, linked: linkedSet.has(canonical) }
+    const prior = byUrl.get(canonical)
+    if (prior === undefined) {
+      byUrl.set(canonical, entry)
+    } else {
+      const keep = SEEN_RANK[entry.seenAs] < SEEN_RANK[prior.seenAs] ? entry : prior
+      byUrl.set(canonical, { ...keep, linked: prior.linked || entry.linked })
+    }
   }
+  const hosts = [...byUrl.values()]
   hosts.sort((a, b) => Number(b.linked) - Number(a.linked) || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0))
   const shown = hosts.slice(0, LOCATE_HOSTS_MAX)
   const name = clean(team)

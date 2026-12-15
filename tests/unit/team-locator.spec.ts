@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
 import { createDirectForward, ForwardBirths, type ForwardRequest } from '../../src/direct-forward.ts'
 import { TaskLedger } from '../../src/task-ledger.ts'
-import { LOCATE_HOSTS_MAX, locateTeam } from '../../src/team-locator.ts'
+import { canonicalPeerUrl, LOCATE_HOSTS_MAX, locateTeam } from '../../src/team-locator.ts'
 import type { A2aPeerCard } from '../../src/types.ts'
 
 const card = (over: Record<string, unknown>): A2aPeerCard => ({ name: 'n', session: 'host-x', team: 'zone-x', capabilities: {}, expiresAt: 1, publicKey: 'k', signature: 's', ...over }) as unknown as A2aPeerCard
@@ -84,6 +84,44 @@ describe('locateTeam', () => {
     expect(locateTeam(`zone-x/canvas/ops@${linkedFp}`, [LINKED], cards)).toMatchObject({ state: 'linked', hosts: [{ url: LINKED, seenAs: 'canvas', linked: true }] })
     expect(locateTeam(`zone-y/canvas/ops@${learnedFp}`, [LINKED], cards)).toMatchObject({ state: 'unlinked-claim', hosts: [{ url: LEARNED, seenAs: 'canvas', linked: false }] })
     expect(locateTeam(`zone-y/01234567@${learnedFp}`, [LINKED], cards)).toMatchObject({ state: 'unlinked-claim', hosts: [{ url: LEARNED, seenAs: 'session', linked: false }] })
+  })
+
+  it('canonicalizes peer URL spellings so linked hosts are never misclassified as unlinked and aliases deduplicate cleanly', () => {
+    // Trailing slash, uppercase scheme/host, and default port all resolve to the same linked host.
+    expect(canonicalPeerUrl('HTTPS://LINKED.TEST:443/')).toBe('https://linked.test')
+    expect(canonicalPeerUrl('https://user:p@ss@learned.test:3081/?token=secret#frag')).toBe('https://learned.test:3081')
+    expect(canonicalPeerUrl('https://host.test/mount-a/')).toBe('https://host.test/mount-a')
+
+    const trailingLinked = locateTeam('beta', [`${LINKED}/`], [{ url: 'HTTPS://LINKED.TEST:3081', card: card({ team: 'beta' }) }])
+    expect(trailingLinked).toMatchObject({ state: 'linked', hosts: [{ url: LINKED, seenAs: 'host-team', linked: true }] })
+    expect(trailingLinked.next).toContain(LINKED)
+    expect(trailingLinked.next).not.toContain('not linked')
+
+    // Distinct mounted card paths do not cross-authorize each other, while trailing slash on the same mount matches.
+    const mounts = locateTeam('beta', ['https://host.test/mount-a'], [
+      { url: 'https://host.test/mount-a/', card: card({ team: 'beta' }) },
+      { url: 'https://host.test/mount-b', card: card({ team: 'beta' }) },
+    ])
+    expect(mounts.state).toBe('linked')
+    expect(mounts.hosts).toEqual([
+      { url: 'https://host.test/mount-a', session: 'host-x', seenAs: 'host-team', linked: true },
+      { url: 'https://host.test/mount-b', session: 'host-x', seenAs: 'host-team', linked: false },
+    ])
+
+    // Duplicate query/fragment/slash aliases of an unlinked referral collapse into one entry and strip secrets.
+    const flooded = locateTeam('beta', [], [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        url: `https://u:p@ss@learned.test:3081/?token=secret-${String(i)}#frag-${String(i)}`,
+        card: card({ team: 'beta' }),
+      })),
+      { url: 'https://other.test:3081', card: card({ team: 'beta' }) },
+    ])
+    expect(flooded.state).toBe('unlinked-claim')
+    expect(flooded.hosts.map(h => h.url)).toEqual([LEARNED, 'https://other.test:3081'])
+    const serialized = JSON.stringify(flooded)
+    expect(serialized).not.toContain('secret-')
+    expect(serialized).not.toContain('frag-')
+    expect(serialized).not.toContain('u:p@ss')
   })
 })
 
