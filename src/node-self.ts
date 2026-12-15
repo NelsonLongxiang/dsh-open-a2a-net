@@ -90,12 +90,28 @@ const DERIVED_SOURCES: Readonly<Record<string, 'senderSessionId' | 'sessionId'>>
 /** This plugin's A2A tools that hand the model peer-originated text ({@link toolTaint}). */
 const A2A_READ_TOOLS: ReadonlySet<string> = new Set(['a2a_route', 'a2a_tasks', 'a2a_teams', 'a2a_status', 'a2a_probe', 'a2a_file_send', 'a2a_file_fetch', 'a2a_task_read'])
 
+/** Structural read-only interface for the durable ActionJournal (#909 §2.3 B1). */
+export interface ActionJournalReader {
+  lookup(
+    sessionChain: readonly string[],
+    query: { readonly executionId?: string; readonly callId?: string; readonly rootCallId?: string; readonly parentCallId?: string; readonly subCallId?: string },
+  ): {
+    readonly status: 'found' | 'missing' | 'ambiguous' | 'corrupt'
+    readonly started?: { readonly kind: string; readonly capabilityId?: string; readonly legacyName?: string }
+    readonly final?: { readonly phase: string; readonly ok?: boolean; readonly peerContent?: boolean; readonly outboundBody?: boolean }
+  }
+}
+
 /** What the log scan may ask about OTHER sessions. */
 export interface SessionLookups {
   /** Whether that session is marked tainted. */
   readonly tainted: (session: string) => boolean
   /** Whether that id is a session of this host the plugin knows (a live or joined root). */
   readonly local: (session: string) => boolean
+  /** #909 S4a (B1): optional durable ActionJournal for verifying `a2a` root calls across native/PTC/fork histories. */
+  readonly journal?: ActionJournalReader
+  /** Ordered session chain `[currentSession, ...forkAncestors]` searched in `journal`. */
+  readonly sessionChain?: readonly string[]
 }
 
 /** Host-only marker routeTrunk puts on a route result it built from this host alone (a symbol: no peer JSON can carry it). */
@@ -153,21 +169,117 @@ export function sessionSource(events: readonly unknown[], others: SessionLookups
   // carried nothing from outside this host is not evidence. A run_code sub-dispatch has no meta, and an
   // older log has none either: both stay evidence.
   const localCalls = new Set<unknown>()
+  const resultByCallId = new Map<unknown, { readonly peerContent: boolean | undefined; readonly isError: boolean; readonly executionId?: string }>()
   for (const event of events) {
-    const r = event as { type?: unknown; data?: { message?: { toolCallId?: unknown; isError?: unknown }; meta?: { a2aPeerContent?: unknown; a2aOutboundBody?: unknown; a2aCarriedMark?: unknown } } } | null
+    const r = event as {
+      type?: unknown
+      data?: {
+        message?: { toolCallId?: unknown; isError?: unknown }
+        meta?: {
+          a2aPeerContent?: unknown
+          a2aOutboundBody?: unknown
+          a2aCarriedMark?: unknown
+          a2aActionRef?: { executionId?: unknown }
+        }
+      }
+    } | null
     // #881 v2: a result that carried another team's outbound result body (host-written meta) is remote evidence.
     if (r?.type === 'tool/result' && r.data?.meta?.a2aOutboundBody === true) return { local: false, via: 'outbound-result', evidence: true }
     // #931: a read that handed over text from a marked seat (host-written meta) is evidence too, so a fork keeps it.
     if (r?.type === 'tool/result' && r.data?.meta?.a2aCarriedMark === true) return { local: false, via: 'carried-mark', evidence: true }
-    if (r?.type === 'tool/result' && r.data?.meta?.a2aPeerContent === false && r.data.message?.isError !== true) localCalls.add(r.data.message?.toolCallId)
+    if (r?.type === 'tool/result' && r.data?.message?.toolCallId !== undefined) {
+      const execId = typeof r.data.meta?.a2aActionRef?.executionId === 'string' && r.data.meta.a2aActionRef.executionId !== ''
+        ? r.data.meta.a2aActionRef.executionId
+        : undefined
+      resultByCallId.set(r.data.message.toolCallId, {
+        peerContent: typeof r.data.meta?.a2aPeerContent === 'boolean' ? r.data.meta.a2aPeerContent : undefined,
+        isError: r.data.message.isError === true,
+        ...(execId !== undefined ? { executionId: execId } : {}),
+      })
+      if (r.data.meta?.a2aPeerContent === false && r.data.message.isError !== true) localCalls.add(r.data.message.toolCallId)
+    }
   }
+  const hasJournal = others.journal !== undefined && others.sessionChain !== undefined && others.sessionChain.length > 0
+  const isPtcRemoteCapable = (capabilityId: string | undefined): boolean =>
+    capabilityId === undefined || A2A_READ_TOOLS.has(capabilityId) || capabilityId === 'a2a_ticket_read' || capabilityId === 'superagent_read'
   for (const event of events) {
-    const e = event as { type?: unknown; data?: { name?: unknown; callId?: unknown; source?: { kind?: unknown; nodeReminder?: unknown; localSender?: unknown; rpcId?: unknown; senderSessionId?: unknown; sessionId?: unknown; references?: unknown } } } | null
+    const e = event as {
+      type?: unknown
+      data?: {
+        name?: unknown
+        callId?: unknown
+        rootCallId?: unknown
+        parentCallId?: unknown
+        subCallId?: unknown
+        source?: { kind?: unknown; nodeReminder?: unknown; localSender?: unknown; rpcId?: unknown; senderSessionId?: unknown; sessionId?: unknown; references?: unknown }
+      }
+    } | null
     // An A2A tool call in the log (native or a run_code sub-dispatch) is remote evidence: it survives into a
     // fork's inherited prefix, and backs up a mark that was lost.
-    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string' && (A2A_READ_TOOLS.has(e.data.name) || e.data.name === 'a2a')) {
-      if (e.type === 'tool/call' && e.data.callId !== undefined && localCalls.has(e.data.callId)) continue
-      return { local: false, via: `tool:${e.data.name}`, evidence: true }
+    if ((e?.type === 'tool/call' || e?.type === 'tool/ptc-dispatch') && typeof e.data?.name === 'string') {
+      if (A2A_READ_TOOLS.has(e.data.name)) {
+        if (e.type === 'tool/call' && e.data.callId !== undefined && localCalls.has(e.data.callId)) continue
+        return { local: false, via: `tool:${e.data.name}`, evidence: true }
+      }
+      if (e.data.name === 'a2a') {
+        if (e.type === 'tool/ptc-dispatch') {
+          if (!hasJournal) return { local: false, via: 'tool:a2a', evidence: true }
+          const rootCallId = typeof e.data.rootCallId === 'string' && e.data.rootCallId !== '' ? e.data.rootCallId : undefined
+          const parentCallId = typeof e.data.parentCallId === 'string' && e.data.parentCallId !== '' ? e.data.parentCallId : undefined
+          const subCallId = typeof e.data.subCallId === 'string' && e.data.subCallId !== '' ? e.data.subCallId : undefined
+          if (rootCallId === undefined || subCallId === undefined) return { local: false, via: 'tool:a2a:ptc-uncorrelated', evidence: true }
+          const looked = others.journal!.lookup(others.sessionChain!, { rootCallId, ...(parentCallId !== undefined ? { parentCallId } : {}), subCallId })
+          if (looked.status !== 'found') return { local: false, via: `tool:a2a:${looked.status}`, evidence: true }
+          if (looked.final?.outboundBody === true) return { local: false, via: 'outbound-result', evidence: true }
+          if (looked.final?.phase !== 'settled' || looked.final.ok !== true || looked.final.peerContent !== false) {
+            const cap = looked.started?.capabilityId
+            return { local: false, via: cap !== undefined ? `tool:${cap}` : 'tool:a2a:unsettled', evidence: true }
+          }
+          // #909 B1-3 & B1-4: in PTC, pure-local actions (`help`, `self/whoami`, etc.) are not remote evidence;
+          // remote-capable read actions keep old PTC conservative remote evidence (parallel `help` never whitewashes them).
+          if (looked.started?.kind === 'help') continue
+          if (looked.started?.kind === 'action' && !isPtcRemoteCapable(looked.started.capabilityId)) continue
+          return { local: false, via: `tool:${looked.started?.capabilityId ?? 'a2a'}`, evidence: true }
+        }
+        // Native `tool/call` for root `a2a`: reconcile against ActionJournal when available; fail closed on missing/corrupt/unsettled.
+        const res = e.data.callId !== undefined ? resultByCallId.get(e.data.callId) : undefined
+        if (hasJournal) {
+          const callId = typeof e.data.callId === 'string' && e.data.callId !== '' ? e.data.callId : undefined
+          const query = res?.executionId !== undefined
+            ? { executionId: res.executionId }
+            : callId !== undefined
+              ? { callId }
+              : undefined
+          if (query !== undefined) {
+            const looked = others.journal!.lookup(others.sessionChain!, query)
+            if (looked.status === 'found') {
+              if (looked.final?.outboundBody === true) return { local: false, via: 'outbound-result', evidence: true }
+              if (looked.final?.phase !== 'settled') return { local: false, via: 'tool:a2a:unsettled', evidence: true }
+              if (looked.final.peerContent === true || res?.peerContent === true) {
+                return { local: false, via: `tool:${looked.started?.capabilityId ?? 'a2a'}`, evidence: true }
+              }
+              if (looked.final.ok === false && looked.started?.capabilityId !== undefined && A2A_READ_TOOLS.has(looked.started.capabilityId)) {
+                return { local: false, via: `tool:${looked.started.capabilityId}`, evidence: true }
+              }
+              if (res?.isError === true) {
+                return { local: false, via: `tool:${looked.started?.capabilityId ?? 'a2a'}`, evidence: true }
+              }
+              if (looked.started?.kind === 'help') continue
+              if (looked.started?.kind === 'action' && looked.final.peerContent === false) continue
+              return { local: false, via: 'tool:a2a:unresolved', evidence: true }
+            }
+            if (looked.status === 'corrupt' || looked.status === 'ambiguous') {
+              return { local: false, via: `tool:a2a:${looked.status}`, evidence: true }
+            }
+            // looked.status === 'missing': if tool/result claimed an a2aActionRef executionId, missing journal is fail-closed.
+            if (res?.executionId !== undefined) {
+              return { local: false, via: 'tool:a2a:missing', evidence: true }
+            }
+          }
+        }
+        if (e.data.callId !== undefined && localCalls.has(e.data.callId)) continue
+        return { local: false, via: 'tool:a2a', evidence: true }
+      }
     }
     if (e?.type !== 'user/message') continue
     const source = e.data?.source
@@ -428,6 +540,10 @@ export interface SelfUpdateDeps {
   readonly events: (agent: unknown) => readonly unknown[]
   /** Whether an id is a session of this host the plugin knows (for messages naming another session). */
   readonly localSession?: (session: string) => boolean
+  /** #909 S4a (B1): optional durable ActionJournal for verifying `a2a` root calls across native/PTC/fork histories. */
+  readonly journal?: ActionJournalReader
+  /** Ordered session chain `[currentSession, ...forkAncestors]` for ActionJournal fork lookups. */
+  readonly sessionChain?: (agent: unknown, session: string) => readonly string[]
   readonly now?: () => string
   /** A write went through (the binder echoes it in the session's live context). */
   readonly onWritten: (session: string, version: PromptVersion, section: string) => void
@@ -448,7 +564,13 @@ export function selfUpdate(d: SelfUpdateDeps, node: string, session: string, age
   // The CAS sha the model needs: every refusal hands back the layer's current one.
   const current = d.store.get(node)?.prompt.mutable_sha256 ?? ''
   const marked = d.taint.of(session)
-  const logged = marked === '' ? sessionSource(d.events(agent), { tainted: id => d.taint.of(id) !== '', local: id => d.localSession?.(id) === true }) : undefined
+  const logged = marked === ''
+    ? sessionSource(d.events(agent), {
+      tainted: id => d.taint.of(id) !== '',
+      local: id => d.localSession?.(id) === true,
+      ...(d.journal !== undefined ? { journal: d.journal, sessionChain: d.sessionChain !== undefined ? d.sessionChain(agent, session) : [session] } : {}),
+    })
+    : undefined
   // Only remote evidence is persisted; an unknown source or no person's input refuses this call alone.
   if (logged !== undefined && !logged.local && logged.evidence) d.taint.mark(session, `log:${logged.via}`)
   const via = marked !== '' ? marked : logged !== undefined && !logged.local ? `log:${logged.via}` : ''

@@ -56,8 +56,10 @@ import { GITHUB_SOURCE, PrFollower, defaultGh, parsePullRequest, type GhRun } fr
 import { IssueSource } from './github-issues.ts'
 import type { ReportState } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { StateQuery } from './state-query.ts'
-import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, type Role } from './role-tools.ts'
-import { A2A_ROOT_TOOL_NAME } from './tool-manifest.ts'
+import { ASSISTANT_PRESET, MEMBER_PRESET, OBSERVER_PRESET, ROUTER_PRESET, YGL_TREES, blockableTool, grantClass, grantableTool, type Role } from './role-tools.ts'
+import { resolveActionIdentity } from './action-identity.ts'
+import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
+import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
@@ -4546,6 +4548,7 @@ export class SuperagentHost {
   }
 
   requestTool(session: string, role: Role, name: string, why?: string): string {
+    if (isRootGrantRefusedName(name) || !grantableTool(role, name)) return `${name} is not something a team session may be granted.`
     const cls = grantClass(role)
     if (cls === undefined) return `${role} sessions do not accept team extra tool grants.`
     const by = `${cls}:${name}`
@@ -4560,14 +4563,24 @@ export class SuperagentHost {
   }
 
   /** Apply an approved tool request: the tool joins the team's grants for that role, and the sessions' lists update now. */
-  private grantTool(by: string): void {
-    const [cls, name] = [by.slice(0, by.indexOf(':')), by.slice(by.indexOf(':') + 1)] as ['router' | 'member', string]
+  private grantTool(by: string): boolean {
+    const colon = by.indexOf(':')
+    if (colon <= 0) return false
+    const cls = by.slice(0, colon) as 'router' | 'member'
+    const name = by.slice(colon + 1)
+    const targetRole: Role = cls === 'router' ? 'router' : 'member'
+    // #909 §2.3 B2 / B2-4: re-check grantability at replay time so stale or whole-bundle (`a2a`/`run_code`) cards cannot escalate.
+    if ((cls !== 'router' && cls !== 'member') || isRootGrantRefusedName(name) || !grantableTool(targetRole, name)) {
+      this.d.logger.warn('superagent: refused stale or ungrantable tool card %s', by)
+      return false
+    }
     const current = this.settingsValue.extraTools?.[cls] ?? []
-    if (current.includes(name)) return
+    if (current.includes(name)) return true
     const previous = this.settings
     this.writeSettings({ ...this.settingsValue, extraTools: { ...(this.settingsValue.extraTools ?? {}), [cls]: [...current, name] } })
     this.settingsHistory.record(this.now(), 'owner', previous as unknown as Record<string, unknown>, this.settings as unknown as Record<string, unknown>)
     try { this.d.onRolesChanged?.() } catch (error) { this.d.logger.warn('superagent: granted tool not applied: %s', String(error)) }
+    return true
   }
 
   /** A file on one of the cards, for the owner to download (C8). */
@@ -5092,8 +5105,8 @@ export class SuperagentHost {
       this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
-      if (chosen.startsWith('批准')) this.grantTool(card.by)
-      return { ok: true, granted: chosen.startsWith('批准') }
+      const applied = chosen.startsWith('批准') ? this.grantTool(card.by) : false
+      return { ok: true, granted: applied }
     }
     // Design outbound-requests O4: the decision sends, or not; the result reaches the ticket as a note.
     if (card.source === 'outbound') {
@@ -6369,14 +6382,24 @@ export class SuperagentHost {
    * reads, and the boundary is the owner's to set.
    * @returns the kinds recorded, whether or not a card was raised.
    */
-  auditCall(session: string, role: string, tool: string, args: unknown): CredentialKind[] {
-    const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(tool, args, { ownYglHome: this.d.yglHome ?? teamYglHome() })
+  auditCall(session: string, role: string, tool: string, args: unknown, opts?: { readonly executorSession?: string; readonly traceRef?: string }): CredentialKind[] {
+    // #909 §2.3 B2: resolve canonical action identity for root `a2a` calls so verdict, dedup, audit log, and persisted card binding target the exact capability (never root `a2a`).
+    const resolvedRoot = tool === A2A_ROOT_TOOL_NAME ? resolveActionIdentity({ transportName: A2A_ROOT_TOOL_NAME, rawInput: args }) : undefined
+    const auditedTool = resolvedRoot !== undefined
+      ? (resolvedRoot.identity.kind === 'action' && resolvedRoot.entry !== undefined ? resolvedRoot.entry.capabilityId : A2A_ROOT_TOOL_NAME)
+      : tool
+    const auditedArgs = resolvedRoot !== undefined && resolvedRoot.parsed !== undefined && resolvedRoot.parsed.ok && resolvedRoot.parsed.kind === 'action' ? resolvedRoot.parsed.params : args
+    const { kinds, card: cardKinds, paths, overCap, nested } = credentialVerdict(auditedTool, auditedArgs, { ownYglHome: this.d.yglHome ?? teamYglHome() })
     if (kinds.length === 0) return kinds
     const at = this.now(), nowMs = Date.parse(at)
+    const teamRef = this.d.decisionTeamId || 'primary'
+    const credentialBinding: CredentialCardBinding = resolvedRoot !== undefined
+      ? credentialBindingFromIdentity({ identity: resolvedRoot.identity, teamRef, authoritySession: session, executorSession: opts?.executorSession ?? session, traceRef: opts?.traceRef ?? `cred:${session}:${at}` })
+      : credentialBindingFromIdentity({ nativeToolName: auditedTool, teamRef, authoritySession: session, executorSession: opts?.executorSession ?? session, traceRef: opts?.traceRef ?? `cred:${session}:${at}` })
     // #1296: the repeat key names the protected paths, or else this very call by digest; never a token value.
-    const target = credentialTargetDigest(args, cardKinds, paths)
-    const repeatKey = `${session}|${tool}|${[...cardKinds].sort().join(',')}|${target}`
-    const preview = overCap ? overCapPreview(tool, args) : redactedPreview(args)
+    const target = credentialTargetDigest(auditedArgs, cardKinds, paths)
+    const repeatKey = `${session}|${auditedTool}|${[...cardKinds].sort().join(',')}|${target}`
+    const preview = overCap ? overCapPreview(auditedTool, auditedArgs) : redactedPreview(auditedArgs)
     const raiseKinds: CredentialKind[] = []
     const pathlessKinds: CredentialKind[] = []
     let dedupedCard: string | undefined
@@ -6385,8 +6408,8 @@ export class SuperagentHost {
     // What an earlier「知道了」covers is the reading of a place, not sending it somewhere: a call that reads a protected file or
     // another session's credentials and also sends outward is not held back by a window or a gap, and not merged onto a decided
     // card. A request that only carries a header is not that: the header is what it uses, and the same call is merged as before.
-    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(tool, args)
-    const outKey = outbound ? `${session}|out|${credentialCallDigest(args)}` : undefined
+    const outbound = !overCap && cardKinds.some(kind => kind !== 'authorization-header') && sendsProtected(auditedTool, auditedArgs)
+    const outKey = outbound ? `${session}|out|${credentialCallDigest(auditedArgs)}` : undefined
     const cooldownKey = outKey ?? repeatKey
     if (outKey !== undefined) {
       const prev = this.credentialOutCard.get(outKey)
@@ -6427,7 +6450,7 @@ export class SuperagentHost {
       // A stopped session is not suppressed: the same key raises a new card at once, gaps notwithstanding.
       for (const k of cardKinds) if (!raiseKinds.includes(k)) raiseKinds.push(k)
     } else if (priorChoice === '知道了' && nowMs - Date.parse(prior!.decided!.at) < CREDENTIAL_DEDUP_WINDOW_MS) {
-      const count = this.decisions.noteRepeat(repeat!.card, { at, tool, kinds: [...cardKinds], preview }, c =>
+      const count = this.decisions.noteRepeat(repeat!.card, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
         `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（同会话、同工具、同类别、同目标，24 小时内合并在本卡下）`)
       if (count > 0) {
         this.pruneCredentialDedup(nowMs)
@@ -6456,8 +6479,9 @@ export class SuperagentHost {
     if (raiseKinds.length > 0) {
       const who = this.displayName(session)
       const what = raiseKinds.map(kind => CREDENTIAL_KIND_TEXT[kind]).join('、')
-      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${tool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
+      const out = this.decisions.propose({ source: 'health', by: `credential:${session}`, question: `${who} 的 ${auditedTool} 调用${overCap ? '过长未分析' : `触及${what}${outbound ? '，并带有向外发送的动作' : ''}`}（${at}）`, reason: `${nested ? '包装程序从字符串里切出的命令无法逐段分析（层数超过分析上限，或引号已无法还原），按全部命中记录。' : overCap ? `超过分析长度上限（${ANALYSIS_CAP} 字符），未逐段分析，按全部命中记录。` : ''}宿主只记录不拦截；命令预览（已遮蔽）：${preview}`, at,
         observerTarget: { kind: 'credential-ack', supervised: session, optionIndex: 0, preview },
+        credentialBinding,
         spec: { level: 'P1', options: ['知道了', CREDENTIAL_STOP, CREDENTIAL_BLOCK], recommended: '知道了' } })
       // #990: sweep expired/dead dedup entries before inserting new keys so active entries are never evicted ahead of stale ones.
       this.pruneCredentialDedup(nowMs)
@@ -6479,18 +6503,18 @@ export class SuperagentHost {
         }
       } else if (out.code === 'too-many-open') {
         // No dedup key is set: once there is room again, the same access gets a card of its own.
-        full = this.credentialFullCard(session, who, { at, tool, kinds: cardKinds, preview })
+        full = this.credentialFullCard(session, who, { at, tool: auditedTool, kinds: cardKinds, preview })
         if (full !== undefined) dedupedCard = full
       }
     }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
-    this.credentialHits.push({ at, session, role, tool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
+    this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
-    if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, raiseKinds.join(','))
-    else if (full !== undefined) this.d.logger.warn('superagent: credential-access audit (open cards full, card %s): %s (%s) %s touched %s', full, session, role, tool, cardKinds.join(','))
-    else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, tool, cardKinds.join(','))
-    else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, tool, cardKinds.join(','))
-    else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, tool, kinds.join(','))
+    if (card !== undefined) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, raiseKinds.join(','))
+    else if (full !== undefined) this.d.logger.warn('superagent: credential-access audit (open cards full, card %s): %s (%s) %s touched %s', full, session, role, auditedTool, cardKinds.join(','))
+    else if (deduped) this.d.logger.info('superagent: credential-access audit (deduped 24h, card %s): %s (%s) %s touched %s', dedupedCard, session, role, auditedTool, cardKinds.join(','))
+    else if (cardKinds.length > 0) this.d.logger.warn('superagent: credential-access audit: %s (%s) %s touched %s', session, role, auditedTool, cardKinds.join(','))
+    else this.d.logger.info('superagent: credential-access audit (record only): %s (%s) %s mentioned %s', session, role, auditedTool, kinds.join(','))
     return kinds
   }
 
@@ -6630,9 +6654,34 @@ export class SuperagentHost {
       this.d.logger.info('superagent: credential card %s: owner stopped %d ticket(s) of %s', cardId, stopped.length, session)
       return { action: 'stop-tickets', session, stopped, refiled, ...(failed.length > 0 ? { failed } : {}) }
     }
-    const tool = this.credentialHits.find(hit => hit.card === cardId)?.tool ?? /的 (\S+) 调用(?:触及|过长未分析)/.exec(question)?.[1]
-    if (tool === undefined || !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(tool)) return { action: 'block-tool', blocked: false, note: 'the tool behind this card is not known any more (the host restarted); block it in the team settings' }
-    if (!blockableTool('member', tool)) return { action: 'block-tool', tool, blocked: false, note: `${tool} is a team tool a member needs to report and be stopped (or the run_code transport); it cannot be blocked` }
+    // #909 §2.3 B2: resolve block target strictly from persisted host-owned credentialBinding (or exact unambiguous legacy card),
+    // never trusting forged display text and never blocking root `a2a` or `run_code`.
+    const card = this.decisions.get(cardId)
+    const teamRef = this.d.decisionTeamId || 'primary'
+    let resolution: ReturnType<typeof resolveCredentialBlockTarget>
+    let reportedTool: string | undefined
+    if (card?.credentialBinding !== undefined) {
+      reportedTool = card.credentialBinding.targetId
+      resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, binding: card.credentialBinding, role: 'member' })
+    } else if (card !== undefined && isCredentialSummary(card)) {
+      return { action: 'block-tool', blocked: false, code: 'ambiguous-target', note: 'summary card aggregates multiple accesses with no single blockable tool; block a specific tool in the team settings' }
+    } else {
+      const hitTool = this.credentialHits.find(hit => hit.card === cardId)?.tool
+      const legacyFromQuestion = hitTool === undefined && (card === undefined || (card.source === 'health' && card.by === `credential:${session}`))
+        ? /^[^\n]+ 的 ([A-Za-z][A-Za-z0-9_.:/-]{0,63}) 调用(?:触及|过长未分析)/.exec(question)?.[1]
+        : undefined
+      const legacyToolName = hitTool ?? legacyFromQuestion
+      reportedTool = legacyToolName
+      resolution = resolveCredentialBlockTarget({ expectedTeamRef: teamRef, legacyToolName, role: 'member' })
+    }
+    if (!resolution.ok) {
+      this.d.logger.warn('superagent: credential card %s: block refused (%s): %s', cardId, resolution.code, resolution.error)
+      return { action: 'block-tool', ...(reportedTool !== undefined ? { tool: reportedTool } : {}), blocked: false, code: resolution.code, note: resolution.error }
+    }
+    const tool = resolution.capabilityId
+    if (!/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(tool) || !blockableTool('member', tool)) {
+      return { action: 'block-tool', tool, blocked: false, code: 'unblockable', note: `${tool} is a team tool a member needs to report and be stopped (or a root/transport bundle); it cannot be blocked` }
+    }
     const current = this.settingsValue.blockedTools ?? []
     if (current.includes(tool)) return { action: 'block-tool', tool, blocked: true, already: true }
     const saved = this.saveSettings({ blockedTools: [...current, tool] }, () => true, this.d.presetOf ?? (() => undefined))

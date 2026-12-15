@@ -112,8 +112,10 @@ describe('#909 S4p §3.4: structural conditional card rendering (no regex rewrit
     expect(legacyAssign).toContain('acknowledge it with a2a_ticket_ack')
     expect(legacyAssign).toContain('goes back with a2a_ticket_handback')
     expect(legacyAssign).not.toContain('a2a ticket/report')
+    expect(legacyAssign).not.toContain(A2A_ROOT_CARD_HINT)
 
     const progAssign = assignmentCard(sampleTicket, sampleTrigger, 'dsh-open-a2a-net', [], [], 'run-1', ['d-card-1'], { a2aRoot: true })
+    expect(progAssign).toContain(A2A_ROOT_CARD_HINT)
     expect(progAssign).toContain('via a2a ticket/read kind=card')
     expect(progAssign).toContain('Report with a2a ticket/report')
     expect(progAssign).toContain('acknowledge it with a2a ticket/ack')
@@ -130,8 +132,10 @@ describe('#909 S4p §3.4: structural conditional card rendering (no regex rewrit
     const legacyInputs = inputsCard(sampleTicket, inputs, sampleTrigger, 'run-1')
     expect(legacyInputs).toContain('with a2a_ticket_ack before acting on it (or a2a_ticket_handback')
     expect(legacyInputs).toContain('say so with a2a_ticket_report.')
+    expect(legacyInputs).not.toContain(A2A_ROOT_CARD_HINT)
 
     const progInputs = inputsCard(sampleTicket, inputs, sampleTrigger, 'run-1', { a2aRoot: true })
+    expect(progInputs).toContain(A2A_ROOT_CARD_HINT)
     expect(progInputs).toContain('with a2a ticket/ack before acting on it (or a2a ticket/handback')
     expect(progInputs).toContain('Report with a2a ticket/report')
     expect(progInputs).toContain('say so with a2a ticket/report.')
@@ -172,8 +176,91 @@ describe('#909 S4p §3.4: structural conditional card rendering (no regex rewrit
     const memberCardOff = delivered.find(d => d.session === 'session-a')!.text
     expect(memberCardOff).toContain('Report with a2a_ticket_report')
     expect(memberCardOff).not.toContain('a2a ticket/report')
+    expect(memberCardOff).not.toContain(A2A_ROOT_CARD_HINT)
     expect(accepted.ticket_id).toBeTruthy()
     await h.stop()
+  })
+
+  it('delivers canonical a2a ticket/* cards on positive member paths: first dispatch (with pending policy-changed input), prepared dispatch, and live inputsCard', async () => {
+    // 1. Direct dispatch + pending policy-changed input + live follow-up inputsCard when member holds `a2a` root (kills C8, C10, C12, C13)
+    const delivered: Array<{ session: string; text: string }> = []
+    const rootHolders = new Set<string>(['session-r', 'session-a'])
+    const home1 = makeTempHome()
+    const h1 = new SuperagentHost({
+      canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-a'], remote: [] } : undefined,
+      home: home1,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: (session: string, text: string) => { delivered.push({ session, text }); return true },
+      hasTool: (session: string, name: string) => name === A2A_ROOT_TOOL_NAME && rootHolders.has(session),
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      presetOf: () => undefined,
+      now: () => '2026-12-14T22:15:00.000Z',
+    } as never)
+    // Start paused so we can accept a ticket AND inject a pending policy-changed input before first dispatch.
+    expect(h1.saveSettings({ canvas: 'team', router: 'session-r', maxConcurrent: 1, paused: true }, () => true)).toMatchObject({ ok: true })
+    h1.start()
+
+    const asked = h1.request('Keep literal a2a_ticket_report text') as { triggerId: string }
+    const accepted = routeItem(h1, { trigger_id: asked.triggerId, kind: 'accept', title: 'T-root', scope: 's', reason: 'r' } as never) as { ticket_id: string }
+    expect(accepted.ticket_id).toBeTruthy()
+    // Queue a pending `policy-changed` input before first dispatch (kills C8: pendingInputLines must pass a2aRoot).
+    const t = h1.store.tickets.get(accepted.ticket_id)!
+    t.inputs.push({ id: 'pol-pending', kind: 'policy-changed', from: 'v1', to: 'v2', effect: { proactive: false, rules: [] }, at: '2026-12-14T22:15:01.000Z' } as never)
+    t.undelivered.push('pol-pending')
+    h1.store.tickets.save(t)
+    expect(h1.saveSettings({ canvas: 'team', router: 'session-r', maxConcurrent: 1, paused: false }, () => true)).toMatchObject({ ok: true })
+
+    await vi.waitFor(() => { expect(delivered.some(d => d.session === 'session-a')).toBe(true) })
+    const assignOn = delivered.find(d => d.session === 'session-a')!.text
+    expect(assignOn).toContain(A2A_ROOT_CARD_HINT)
+    expect(assignOn).toContain('Report with a2a ticket/report')
+    expect(assignOn).toContain('say so with a2a ticket/report.')
+    expect(assignOn).toContain('Keep literal a2a_ticket_report text')
+    expect(assignOn).not.toContain('Report with a2a_ticket_report')
+
+    // Send a follow-up owner input while the ticket is running -> delivers live `inputsCard` with canonical `a2a ticket/*` (kills C12 & C6)
+    const countBefore = delivered.filter(d => d.session === 'session-a').length
+    expect(h1.answer(accepted.ticket_id, 'Follow-up mentioning a2a_ticket_ack verbatim')).toMatchObject({ ok: true })
+    await vi.waitFor(() => { expect(delivered.filter(d => d.session === 'session-a').length).toBeGreaterThan(countBefore) })
+    const inputCardOn = delivered.filter(d => d.session === 'session-a').at(-1)!.text
+    expect(inputCardOn).toContain(A2A_ROOT_CARD_HINT)
+    expect(inputCardOn).toContain('with a2a ticket/ack before acting on it (or a2a ticket/handback')
+    expect(inputCardOn).toContain('Report with a2a ticket/report')
+    expect(inputCardOn).toContain('Follow-up mentioning a2a_ticket_ack verbatim')
+    await h1.stop()
+
+    // 2. Prepared assignment delivery path when member holds `a2a` root (kills C11)
+    const prepDelivered: Array<{ session: string; text: string }> = []
+    const home2 = makeTempHome()
+    const h2 = new SuperagentHost({
+      canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-p'], remote: [] } : undefined,
+      home: home2,
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: (session: string, text: string) => { prepDelivered.push({ session, text }); return true },
+      hasTool: (session: string, name: string) => name === A2A_ROOT_TOOL_NAME && session === 'session-p',
+      workspaceOf: () => home2,
+      runPrepare: async () => ({ ok: true, output: 'prepared ok' }),
+      interval: () => () => {},
+      memberTurn: () => ({ quiet: true, text: '' }),
+      sessionName: (id: string) => id,
+      presetOf: () => undefined,
+      now: () => '2026-12-14T22:20:00.000Z',
+    } as never)
+    expect(h2.saveSettings({ canvas: 'team', router: 'session-r', maxConcurrent: 1, prepare: { command: 'true', timeoutMinutes: 1 } }, () => true)).toMatchObject({ ok: true })
+    h2.start()
+
+    const asked2 = h2.request('Prepared work item') as { triggerId: string }
+    const accepted2 = routeItem(h2, { trigger_id: asked2.triggerId, kind: 'accept', title: 'T-prep', scope: 's', reason: 'r' } as never) as { ticket_id: string }
+    expect(accepted2.ticket_id).toBeTruthy()
+    await vi.waitFor(() => { expect(prepDelivered.some(d => d.session === 'session-p')).toBe(true) })
+    const prepCard = prepDelivered.find(d => d.session === 'session-p')!.text
+    expect(prepCard).toContain('prepared: the team\'s prepare command ran in your workspace')
+    expect(prepCard).toContain(A2A_ROOT_CARD_HINT)
+    expect(prepCard).toContain('Report with a2a ticket/report')
+    expect(prepCard).not.toContain('Report with a2a_ticket_report')
+    await h2.stop()
   })
 })
 
