@@ -150,7 +150,7 @@ curl -s -X PUT -H "X-Admin-Token: <admin-token>" -H 'Content-Type: application/j
 - 同一时刻只有一种模式在用：设了地址，预设里的两行本地启动（`mcp-ygl` / `mcp-ygl-win`）就不再加载。
 - **回退**：把 `SUPERAGENT_YGL_MCP_URL` 去掉或留空，重启 DSH 服务，即回到本地模式；本机的工作区原样还在。
 
-自检：不带令牌请求 `<market-url>/mcp` 应得 401；在会话里调一次 `mcp__ygl__*` 的读工具（例如 `mcp__ygl__trees` 的 `kb` / `search`），应答应来自市场那侧的团队工作区——市场的 401/403 会原样报成工具错误，不会退回本机数据。
+自检：不带令牌请求 `<market-url>/mcp` 应得 401；读取宿主只读状态 `GET /__dsh_a2a/state` 中的 `superagentYgl` 字段，可直接回读宿主当前模式（`hostPreset.mode` 为 `"market"` 或 `"local"`、`url`、`upstreamPrefix`、`tokenConfigured`、以及进程内已挂载的 `activeMarketMounts`，绝不输出令牌明文）以及每支团队总工的运行态预设与工具面（`teams[].router.loaded` / `preset` / `effectiveYglMode` / `registeredYglTools` / `allowedYglTools` / `grantedMarketYglTools` 与 1.6 团队试接状态 `teamMarketYglPilot`）；再在会话里调一次 `mcp__ygl__*` 的读工具（例如 `mcp__ygl__trees` 的 `kb` / `search`），应答应来自市场那侧的团队工作区——市场的 401/403 会原样报成工具错误，不会退回本机数据。
 
 ---
 
@@ -236,4 +236,5 @@ Windows 不要用 `cmd /c … ygl-trees mcp`：`windowsHide` 只隐藏直接启�
 | 上游在位 | `access_info` 目录里有 `ygllc__read` 等四个工具 |
 | 宿主放行 | 成员和观察者默认可用；总工需在「总工额外放行的工具」里列出；没有被「禁用的工具」拦掉 |
 | 进程隔离 | 两个会话分别 `project use` 不同项目，各自 `agent brief` 返回自己的项目 |
+| 宿主预设回读 | `GET /__dsh_a2a/state` 的 `superagentYgl` 显示 `hostPreset.mode === "market"`、`teams[].router.preset === "superagent-router"`、`effectiveYglMode === "market"`、`allowedYglTools` 仅含只读工具且响应无令牌泄露 |
 | 工作区分开 | 团队工作区 ≠ 属主个人工作区；团队工作区里有 `ygl-trees.db` |

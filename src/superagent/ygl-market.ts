@@ -1,6 +1,7 @@
 /** Mount the host's MCP client with the market's ygl names mapped at tool registration. */
 import type { Context } from '@deepseek-ai/cordis'
 import { MARKET_YGL_PREFIX, YGL_MCP_PREFIX_ENV, marketYglProblem } from './host/ygl-home.ts'
+import { trackMarketYglMount, type MarketYglMountHandle } from './host/ygl-preset-state.ts'
 
 export const name = 'superagent-ygl-market'
 export const inject = ['loader', 'tools']
@@ -18,14 +19,20 @@ type MarketConfig = {
 type Tool = Parameters<Context['tools']['register']>[0]
 
 /** Keep the client's connection and effects in the real preset scope. Change only registered names. */
-function aliasContext(ctx: Context, prefix: string): Context {
+function aliasContext(ctx: Context, prefix: string, mount: MarketYglMountHandle): Context {
   const source = NAMESPACE + prefix + '__'
   const tools = {
     register(definition: Tool) {
       const name = definition.name
       const suffix = name.startsWith(source) ? name.slice(source.length) : ''
       if (!YGL_TOOLS.has(suffix)) return () => {}
-      return ctx.tools.register({ ...definition, name: NAMESPACE + suffix })
+      const aliased = NAMESPACE + suffix
+      const dispose = ctx.tools.register({ ...definition, name: aliased })
+      mount.registerTool(aliased)
+      return () => {
+        mount.unregisterTool(aliased)
+        return dispose()
+      }
     },
   }
   return new Proxy(ctx, {
@@ -58,5 +65,13 @@ export async function apply(ctx: Context, config: MarketConfig): Promise<void> {
   }
   if (ctx.fiber.uid === null) return
   if (typeof client.apply !== 'function' || typeof client.Config !== 'function') throw new Error('superagent: incompatible market MCP client module')
-  await client.apply(aliasContext(ctx, upstreamPrefix), client.Config({ serverName: 'ygl', transport: 'streamable-http', url: url.trim(), headers }))
+  const tokenConfigured = Object.entries(headers ?? {}).some(([key, value]) => key.toLowerCase() === 'authorization' && typeof value === 'string' && value.trim() !== '')
+  const mount = trackMarketYglMount({ url: url.trim(), upstreamPrefix, tokenConfigured })
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => { mount.dispose() })
+  try {
+    await client.apply(aliasContext(ctx, upstreamPrefix, mount), client.Config({ serverName: 'ygl', transport: 'streamable-http', url: url.trim(), headers }))
+  } catch (error) {
+    mount.dispose()
+    throw error
+  }
 }
