@@ -227,7 +227,7 @@ describe('the owner\'s assistant scope page (#931 5f)', () => {
       expect(view).toMatchObject({ ok: true, scope: null, active: false })
       expect(view.commands.map(row => row.command)).toEqual(assistantScopeCommands().map(row => row.command))
       expect(view.commands.map(row => row.command)).not.toContain('help')
-      expect(view.commands.map(row => row.command)).not.toContain('api')
+      expect(view.commands.map(row => row.command)).toContain('api')
       expect(view.commands.map(row => row.command)).not.toContain('issue')
     } finally { await f.dispose() }
   })
