@@ -3,8 +3,8 @@ import { cliHomeChoices, decideCliHome, type CliHomeCandidate } from '../../src/
 import type { A2aPeerCard } from '../../src/types.ts'
 
 const handle = 'ops-cli/a1b2c3d4e5f60718'
-const row = (url: string, linked = true, listed = true): CliHomeCandidate => ({
-  url, linked, card: { sessionTeams: listed ? [{ team: handle, name: 'CLI', description: '', offline: false }] : [] } as unknown as A2aPeerCard,
+const row = (url: string, linked = true, listed = true, offline = false): CliHomeCandidate => ({
+  url, linked, card: { sessionTeams: listed ? [{ team: handle, name: 'CLI', description: '', offline }] : [] } as unknown as A2aPeerCard,
 })
 
 describe('CLI home pin at the operator link gesture', () => {
@@ -36,5 +36,37 @@ describe('CLI home pin at the operator link gesture', () => {
     expect(decideCliHome(handle, 'https://one.test', candidates)).toEqual({ ok: true, home: 'https://one.test' })
     for (const bad of ['https://two.test', 'https://three.test', 'https://one.test/path', 'http://one.test', null]) expect(decideCliHome(handle, bad, candidates).ok).toBe(false)
     expect(decideCliHome('zone/01234567', 'https://one.test', candidates).ok).toBe(false)
+  })
+  it('excludes offline CLI tombstones and non-HTTP(S) or credential-bearing candidate URLs from home pinning', () => {
+    const legacyRow: CliHomeCandidate = {
+      url: 'https://legacy.test',
+      linked: true,
+      card: { sessionTeams: [{ team: handle, name: 'CLI', description: '' }] } as unknown as A2aPeerCard,
+    }
+    // Sole offline tombstone is never offered or pinned (auto or explicit).
+    const offlineOnly = [row('https://tomb.test', true, true, true)]
+    expect(cliHomeChoices(handle, offlineOnly)).toEqual({ homes: [], unreadable: 0 })
+    expect(decideCliHome(handle, undefined, offlineOnly)).toEqual({ ok: true })
+    expect(decideCliHome(handle, 'https://tomb.test', offlineOnly).ok).toBe(false)
+
+    // An offline tombstone on another host does not block auto-pinning the single live home.
+    const mixed = [row('https://live.test', true, true, false), row('https://tomb.test', true, true, true)]
+    expect(cliHomeChoices(handle, mixed)).toEqual({ homes: ['https://live.test'], unreadable: 0 })
+    expect(decideCliHome(handle, undefined, mixed)).toEqual({ ok: true, home: 'https://live.test' })
+    expect(decideCliHome(handle, 'https://tomb.test', mixed).ok).toBe(false)
+
+    // Legacy cards omitting `offline` stay eligible.
+    expect(decideCliHome(handle, undefined, [legacyRow])).toEqual({ ok: true, home: 'https://legacy.test' })
+
+    // Non-HTTP(S) schemes and credential-bearing URLs never enter home choices.
+    const unsafeUrls = [
+      row('ws://ws.test'),
+      row('ftp://ftp.test'),
+      row('file:///etc/hosts'),
+      row('https://user:pass@cred.test'),
+      row('https://clean.test/alias'),
+    ]
+    expect(cliHomeChoices(handle, unsafeUrls)).toEqual({ homes: ['https://clean.test'], unreadable: 0 })
+    expect(decideCliHome(handle, undefined, unsafeUrls)).toEqual({ ok: true, home: 'https://clean.test' })
   })
 })
