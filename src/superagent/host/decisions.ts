@@ -94,7 +94,7 @@ export interface StoredCard extends DecisionSpec {
   readonly id: string
   readonly question: string
   readonly reason?: string
-  readonly source: 'router' | 'observer' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'
+  readonly source: 'router' | 'observer' | 'assistant' | 'ticket' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'
   readonly by: string
   readonly ticketId?: string
   /** #1125: optional open ticket a router/observer card relates to (kept separate from `ticketId`, which is exclusively for `source: 'ticket'` question cards). */
@@ -456,7 +456,7 @@ export class DecisionBook {
   orphanStopCards(): StoredCard[] { return this.cards.filter(card => card.source === 'health' && card.orphanStop !== undefined) }
 
   /** A card of the router's or an observer's own. An identical open question returns the existing card. */
-  propose(input: { source: 'router' | 'observer' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; credentialBinding?: CredentialCardBinding; supersedes?: string; relatedTicketId?: string; orphanStop?: StoredCard['orphanStop'] }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
+  propose(input: { source: 'router' | 'observer' | 'assistant' | 'health' | 'tool' | 'outbound' | 'staffing' | 'sender' | 'peer-channel' | 'blueprint'; by: string; question: string; reason?: string; spec: DecisionSpec; at: string; files?: readonly DecisionFile[]; outbound?: StoredCard['outbound']; observerTarget?: ObserverCardBinding['target']; credentialBinding?: CredentialCardBinding; supersedes?: string; relatedTicketId?: string; orphanStop?: StoredCard['orphanStop'] }): { ok: true; id: string; reused?: true; superseded?: string } | { ok: false; code: string; error: string } {
     const question = input.question.trim()
     if (question === '' || question.length > QUESTION_MAX) return { ok: false, code: 'question', error: `question is required, at most ${String(QUESTION_MAX)} characters` }
     // #888 D2: only the router's and an observer's own cards may ask the owner to fill something in; host-fixed cards never.

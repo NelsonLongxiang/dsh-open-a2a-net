@@ -9,7 +9,7 @@ const dayOf = (at: number): string => new Date(at).toISOString().slice(0, 10)
 const names = new Set([
   A2A_ROOT_TOOL_NAME,
   ...A2A_TOOL_MANIFEST.map(entry => entry.legacyName),
-  'a2a_host_quiet', 'a2a_user', 'node_update_self',
+  'a2a_host_quiet', 'a2a_user', 'a2a_assistant_decision_propose', 'node_update_self',
 ])
 
 export interface ToolCallDay {

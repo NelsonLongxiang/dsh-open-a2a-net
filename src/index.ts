@@ -2896,6 +2896,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     assistantUserOf: id => superagentTeams?.ofSession(id)?.assistantUserOffered(id) === true,
+    assistantCardProposeOf: id => superagentTeams?.ofSession(id)?.assistantCardProposeOffered(id) === true,
     logger,
   })
   function syncRoleTools(): void { for (const agent of liveRootAgents(ctx.get('agents'))) superagentRoleTools.sync(agent as unknown as RoleAgent) }
@@ -4540,7 +4541,14 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
           } else if (now - (dispatchLastAt.get(client) ?? 0) < 5_000) {
             result = { ok: false, code: 'dispatch-rate-limited', error: 'rate limited: one quick dispatch per 5s per client', next: hostControlRouteRefusalNext('dispatch-rate-limited') }
           } else {
+            dispatchLastAt.delete(client)
             dispatchLastAt.set(client, now)
+            if (dispatchLastAt.size > 1_024) {
+              for (const [k, at] of dispatchLastAt) {
+                if (now - at >= 60_000) dispatchLastAt.delete(k)
+              }
+              while (dispatchLastAt.size > 1_024) dispatchLastAt.delete(dispatchLastAt.keys().next().value!)
+            }
             try {
               // gh#36: a quick dispatch rides a LIVE joined session's node
               // team as its caller face when one exists — receipts then

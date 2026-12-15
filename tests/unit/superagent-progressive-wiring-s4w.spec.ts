@@ -224,14 +224,14 @@ describe('#909 S4w a root call', () => {
 })
 
 describe('#909 S4w the registered set', () => {
-  it('is the manifest\'s 48 legacy names plus the recorded exceptions, a2a_host_quiet and (#931 R2b) a2a_user', () => {
+  it('is the manifest\'s 48 legacy names plus the recorded exceptions, a2a_host_quiet, (#931 R2b) a2a_user, and (#971) a2a_assistant_decision_propose', () => {
     const files = ['src/tools/info.ts', 'src/tools/act.ts', 'src/tools/files.ts', 'src/tools/task-read.ts', 'src/tools/host-quiet.ts', 'src/superagent/host/tools.ts', 'src/superagent/host/builder-tools.ts']
     const names = new Set<string>()
     for (const file of files) for (const m of readFileSync(new URL('../../' + file, import.meta.url), 'utf8').matchAll(/\bname: '((?:a2a|superagent)_[a-z_]+)'/g)) names.add(m[1]!)
     for (const m of readFileSync(new URL('../../src/superagent/host/tools.ts', import.meta.url), 'utf8').matchAll(/takeUpTool\('((?:a2a|superagent)_[a-z_]+)'/g)) names.add(m[1]!)
     const listed = new Set(A2A_TOOL_MANIFEST.map(entry => entry.legacyName))
-    // a2a_user is offered to an observer only while the owner's assistant scope is on, and is not on the progressive root yet.
-    expect([...names].filter(n => !listed.has(n)).sort()).toEqual(['a2a_host_quiet', 'a2a_user'])
+    // a2a_user (observer when assistant scope is on) and a2a_assistant_decision_propose (personal-assistant when assistantCardPropose is on) are gated off by default and not on the progressive root yet.
+    expect([...names].filter(n => !listed.has(n)).sort()).toEqual(['a2a_assistant_decision_propose', 'a2a_host_quiet', 'a2a_user'])
     expect([...listed].filter(n => !names.has(n)).sort()).toEqual([])
   })
 })

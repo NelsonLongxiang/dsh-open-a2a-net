@@ -181,7 +181,7 @@ describe('#990 JsonRepositories.prune', () => {
     for (let i = 0; i < 200; i += 1) store.atomic(() => store.messages.save(message('bulk-' + String(i), 'sent', 9, 'gone')))
     const before = statSync(path).size
     const plan = planStateRetention(store.retentionInput(), KEEP)
-    expect(retentionCounts(plan)).toEqual({ tickets: 1, triggers: 1, decisions: 1, outbox: 201 })
+    expect(retentionCounts(plan)).toEqual({ tickets: 1, triggers: 1, decisions: 1, outbox: 201, threads: 1 })
     store.prune(plan)
     expect(statSync(path).size).toBeLessThan(before)
     const again = new JsonRepositories(path)
@@ -192,14 +192,14 @@ describe('#990 JsonRepositories.prune', () => {
     expect(again.triggers.get('t-new')).toBeDefined()
     expect(again.decisions.list()).toEqual([])
     expect(again.messages.list().map(r => r.message.id)).toEqual(['m2'])
-    expect(again.threads.list().map(t => t.key)).toEqual(['k'])
+    expect(again.threads.list().map(t => t.key)).toEqual([])
     expect(JSON.parse(readFileSync(path, 'utf8')).v).toBe(1)
   })
   it('a second plan on the pruned store removes nothing', () => {
     const store = new JsonRepositories('')
     fill(store)
     store.prune(planStateRetention(store.retentionInput(), KEEP))
-    expect(retentionCounts(planStateRetention(store.retentionInput(), KEEP))).toEqual({ tickets: 0, triggers: 0, decisions: 0, outbox: 0 })
+    expect(retentionCounts(planStateRetention(store.retentionInput(), KEEP))).toEqual({ tickets: 0, triggers: 0, decisions: 0, outbox: 0, threads: 0 })
   })
   it('a store that could not load refuses to prune', () => {
     const dir = mkdtempSync(join(tmpdir(), 'state-retention-bad-'))
