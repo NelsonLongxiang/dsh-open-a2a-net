@@ -37,6 +37,7 @@ export interface RetentionRun {
   readonly triggers: number
   readonly decisions: number
   readonly outbox: number
+  readonly threads: number
   /** Which archive files were appended to. */
   readonly archives: readonly string[]
   /** Why nothing was done: the switch is off, nothing was old enough, or the archive could not be written. */
@@ -44,7 +45,7 @@ export interface RetentionRun {
 }
 
 /** One archived row: enough to find it again and to read it back whole. */
-interface ArchiveLine { readonly kind: 'ticket' | 'trigger' | 'decision' | 'outbox'; readonly day: string; readonly archivedAt: string; readonly row: unknown }
+interface ArchiveLine { readonly kind: 'ticket' | 'trigger' | 'decision' | 'outbox' | 'thread'; readonly day: string; readonly archivedAt: string; readonly row: unknown }
 
 /**
  * Whether a file ends on a newline. A missing file, an empty one, or one that cannot be read counts as "ends on a newline":
@@ -73,14 +74,15 @@ const dayOf = (iso: string | undefined, fallback: number): string => {
  * @param root the team's directory; the archive is `<root>/archive/`
  */
 export function applyStateRetention(store: JsonRepositories, options: { readonly root: string; readonly now: number; readonly keepDays: number }): RetentionRun {
-  const none = (reason: RetentionRun['reason']): RetentionRun => ({ pruned: false, tickets: 0, triggers: 0, decisions: 0, outbox: 0, archives: [], reason })
+  const none = (reason: RetentionRun['reason']): RetentionRun => ({ pruned: false, tickets: 0, triggers: 0, decisions: 0, outbox: 0, threads: 0, archives: [], reason })
   if (!Number.isFinite(options.keepDays) || options.keepDays < 0) throw new RangeError('keepDays must be 0 (off) or a positive number of days')
   if (options.keepDays === 0) return none('disabled')
   if (store.loadError !== undefined) return none('store-unreadable')
 
   const input = store.retentionInput()
   const plan = planStateRetention(input, { now: options.now, keepMs: options.keepDays * DAY })
-  const total = plan.tickets.length + plan.triggers.length + plan.decisions.length + plan.outbox.length
+  const planThreads = plan.threads ?? []
+  const total = plan.tickets.length + plan.triggers.length + plan.decisions.length + plan.outbox.length + planThreads.length
   if (total === 0) return none('nothing-to-prune')
 
   const lines: ArchiveLine[] = []
@@ -100,6 +102,10 @@ export function applyStateRetention(store: JsonRepositories, options: { readonly
   for (const id of plan.outbox) {
     const row = input.outbox.find(r => r.message.id === id)
     if (row !== undefined) lines.push({ kind: 'outbox', day: dayOf(row.sentAt ?? row.droppedAt ?? row.queuedAt, options.now), archivedAt: new Date(options.now).toISOString(), row })
+  }
+  for (const key of planThreads) {
+    const row = input.threads.find(th => th.key === key)
+    if (row !== undefined) lines.push({ kind: 'thread', day: dayOf(row.lastAt ?? row.createdAt, options.now), archivedAt: new Date(options.now).toISOString(), row })
   }
 
   // Group by day so one day's rows land in one file, in a stable order.
@@ -129,7 +135,7 @@ export function applyStateRetention(store: JsonRepositories, options: { readonly
   }
 
   store.prune(plan)
-  return { pruned: true, tickets: plan.tickets.length, triggers: plan.triggers.length, decisions: plan.decisions.length, outbox: plan.outbox.length, archives: [...files.keys()].sort() }
+  return { pruned: true, tickets: plan.tickets.length, triggers: plan.triggers.length, decisions: plan.decisions.length, outbox: plan.outbox.length, threads: planThreads.length, archives: [...files.keys()].sort() }
 }
 
 /** The smallest keep window the runner accepts, the planner's own floor. */

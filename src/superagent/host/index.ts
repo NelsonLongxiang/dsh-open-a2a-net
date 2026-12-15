@@ -715,12 +715,39 @@ export class SuperagentHost {
    * when the window is 0 or unset; a run that fails (the archive cannot be written, the document is unreadable) removes
    * nothing and says why in the log. Never throws into the host's timers.
    */
+  private static readonly BOUNDED_SET_CAP = 2_048
+
+  private static addBounded(set: Set<string>, key: string): void {
+    set.delete(key)
+    set.add(key)
+    if (set.size > SuperagentHost.BOUNDED_SET_CAP) set.delete(set.keys().next().value!)
+  }
+
+  /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
+  inMemoryCacheSizes(): {
+    readonly yglReminded: number
+    readonly acknowledgedCardNotices: number
+    readonly handedOver: number
+    readonly deliveredMessageRuns: number
+    readonly progressGone: number
+    readonly executor: ReturnType<MemberExecutor['inMemoryCacheSizes']>
+  } {
+    return {
+      yglReminded: this.yglReminded.size,
+      acknowledgedCardNotices: this.acknowledgedCardNotices.size,
+      handedOver: this.handedOver.size,
+      deliveredMessageRuns: this.deliveredMessageRuns.size,
+      progressGone: this.progress.goneSize(),
+      executor: this.executor.inMemoryCacheSizes(),
+    }
+  }
+
   private stateRetentionTick(): void {
     const keepDays = this.d.stateKeepDays
     if (keepDays === undefined || keepDays <= 0) return
     try {
       const out = applyStateRetention(this.store, { root: this.stateDir, now: Date.parse(this.now()), keepDays })
-      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, keepDays, out.archives.join(', '))
+      if (out.pruned) this.d.logger.info('superagent: state retention: archived and removed %d ticket(s), %d trigger(s), %d decision(s), %d outbox row(s), %d thread(s) older than %d day(s) into %s', out.tickets, out.triggers, out.decisions, out.outbox, out.threads, keepDays, out.archives.join(', '))
       else if (out.reason === 'archive-write-failed' || out.reason === 'store-unreadable') this.d.logger.warn('superagent: state retention skipped (%s): the document keeps every row', out.reason)
     } catch (error) { this.d.logger.warn('superagent: state retention skipped: %s', String(error)) }
   }
@@ -3128,7 +3155,7 @@ export class SuperagentHost {
             && Object.prototype.hasOwnProperty.call(ackedBy, session)
             && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
         })()
-        this.acknowledgedCardNotices.add(`${session}\0${input.id}`)
+        SuperagentHost.addBounded(this.acknowledgedCardNotices, `${session}\0${input.id}`)
         if (!alreadyPersisted) matched.push(input.id)
       }
       if (matched.length > 0) pendingToPersist.push({ ticketId: ticket.id, noticeIds: matched })
@@ -3909,7 +3936,7 @@ export class SuperagentHost {
    */
   yglReadyRefusal(member: string, ticketId: string, state: string, ids: readonly string[]): { ok: false; code: string; error: string } | undefined {
     if (state !== 'ready' || ids.length > 0 || (this.d.hasTool?.(member, YGL_WRITE) !== true && this.d.hasTool?.(member, YGL_TREES) !== true) || this.yglReminded.has(ticketId)) return undefined
-    this.yglReminded.add(ticketId)
+    SuperagentHost.addBounded(this.yglReminded, ticketId)
     return { ok: false, code: 'ygl-record', error: 'Before ready, record what this ticket found in ygl-trees: evidence and claims with mcp__ygl__write (or mcp__ygl__trees), and kb add what the next session should reuse. Then report ready again with the ids in ygl. If nothing here is worth keeping, report ready again and say why in summary; this reminder comes only once.' }
   }
 
@@ -6060,7 +6087,7 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          this.handedOver.add(row.message.id)
+          SuperagentHost.addBounded(this.handedOver, row.message.id)
           this.recordReplySent(row.message.id)
           return
         }
@@ -6076,7 +6103,7 @@ export class SuperagentHost {
       // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
       const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
       if (!(typeof out === 'boolean' ? out : out.ok)) return
-      this.handedOver.add(row.message.id)
+      SuperagentHost.addBounded(this.handedOver, row.message.id)
       this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
