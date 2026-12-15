@@ -44,7 +44,7 @@ import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
-import { HealthReminders, HEALTH_TICK_MS, cleanName, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
+import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
 import { selfCheckIdle } from '../idle-watch.ts'
 import { buildMemberToolsView, resolveExtraTools, unresolvedExtraToolHealth, type MemberToolsView, type UnresolvedExtraTool } from './extra-tools.ts'
 import { DecisionPush, PUSH_TICK_MS } from './decision-push.ts'
@@ -551,6 +551,39 @@ export class SuperagentHost {
       { persist: { load: () => { const path = join(dir, 'health-dedup.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as ReceiptUnsettledDedupRow[] : [] },
           save: rows => { const path = join(dir, 'health-dedup.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } },
         onDuplicate: row => { d.logger.info('superagent: duplicate health alert suppressed (%s, duplicates=%d)', row.dedupKey, row.duplicates) } },
+      // #1410: persist decided/observer-acted health holds (e.g. 先忽略 24 小时) across host restarts; bootstrap once from recent decided health cards on upgrade and write atomically right away.
+      { persist: (() => {
+          const saveHolds = (rows: ReadonlyArray<HealthHoldRow>): void => {
+            const path = join(dir, 'health-holds.json'), temporary = `${path}.tmp-${String(process.pid)}`
+            mkdirSync(dir, { recursive: true })
+            writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 })
+            renameSync(temporary, path)
+          }
+          return {
+            load: (): HealthHoldRow[] => {
+              const path = join(dir, 'health-holds.json')
+              if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as HealthHoldRow[]
+              const nowMs = Date.parse(this.now())
+              const byKey = new Map<string, number>()
+              for (const card of this.decisions.list()) {
+                if (card.source !== 'health' || card.by !== 'health' || card.reason === undefined || card.decided === undefined) continue
+                const atMs = Date.parse(card.decided.at)
+                if (!Number.isFinite(atMs)) continue
+                const picked = card.decided.option !== undefined && card.options[card.decided.option] !== undefined ? card.options[card.decided.option]! : card.decided.text
+                const until = atMs + (picked.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS)
+                if (Number.isFinite(nowMs) && until <= nowMs) continue
+                const prev = byKey.get(card.reason)
+                if (prev === undefined || until > prev) byKey.set(card.reason, until)
+              }
+              const rows = [...byKey].map(([key, until]) => ({ key, until }))
+              if (rows.length > 0) {
+                try { saveHolds(rows) } catch { /* memory still holds them */ }
+              }
+              return rows
+            },
+            save: saveHolds,
+          }
+        })() },
     )
     // R7b (workbench-market 18, #880): a member's question goes to the team's loaded observer first.
     this.questionGate = new QuestionGate({
@@ -696,6 +729,7 @@ export class SuperagentHost {
     // Reliability R7: look at the team's health every 15 minutes; a new problem raises one card (the boot grace period
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
+    this.healthReminders.hydrate()
     this.healthTimer = this.d.interval(() => {
       try {
         const problems = this.health()
@@ -5416,7 +5450,7 @@ export class SuperagentHost {
       this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice, ...withFiles }, stored)
       const granted = grantAfterCommit()
       if (!granted.ok) return { ok: false, code: 'storage', retryable: true, error: `decision saved but attachment grant failed: ${granted.error}` }
-      this.healthReminders.decided(card.id, chosen, Date.parse(at))
+      this.healthReminders.decided(card.id, chosen, Date.parse(at), card.by === 'health' ? card.reason : undefined)
       // Owner ruling 2026-11-23 (ticket 4351d67f): on a credential-access card the owner's own choice acts. Only this
       // owner route reaches here; the timeout writes 「知道了」 without it, and an approver may decide outbound cards only.
       const audited = /^credential(?:-full)?:(.+)$/s.exec(card.by)?.[1]
@@ -7634,9 +7668,10 @@ export class SuperagentHost {
     const loaded = this.d.sessionLoaded
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
+    const excluded = (id: string): boolean => this.d.sessionWakeExcluded?.(id) === true
     if (this.d.bootSettled?.() !== false) {
-      if (router !== undefined && !loaded(router)) out.push({ code: 'router-not-loaded', session: router })
-      for (const member of members) if (!loaded(member)) out.push({ code: 'member-not-loaded', session: member })
+      if (router !== undefined && !loaded(router) && !excluded(router)) out.push({ code: 'router-not-loaded', session: router })
+      for (const member of members) if (!loaded(member) && !excluded(member)) out.push({ code: 'member-not-loaded', session: member })
     }
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()

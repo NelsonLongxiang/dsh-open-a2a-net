@@ -221,8 +221,9 @@ export interface Config {
   /** Backoff ceiling; corrupt-log rows park as needs-repair and never retry. */
   readonly wakeReconcileMaxBackoffMs: number
   /**
-   * #990: per-session wake exclude list (exact session IDs or 8-hex short IDs).
-   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake.
+   * #990 / #1410: per-session wake exclude list (exact session IDs or 8-hex short IDs).
+   * Listed sessions are never woken by `wakeJoinedOnBoot`, `wakeReconcile`, or on-demand route wake,
+   * and do not raise `router-not-loaded` / `member-not-loaded` Superagent health alerts.
    * Empty by default (preserves existing behavior).
    */
   readonly wakeExcludeSessions: string[]
@@ -475,4 +476,38 @@ export const Config: s<Config> = s.object({
 export function legacyTeamScopeKeys(raw: unknown): string[] {
   const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
   return (['teamScopeRouting', 'teamScopeInfo'] as const).filter((k) => o[k] !== undefined)
+}
+
+const WAKE_EXCLUDE_SHORT_HEX_RE = /^[0-9a-f]{8}$/i
+const WAKE_EXCLUDE_IMPORT_HEX_RE = /^import-[0-9a-f]{8}$/i
+
+function wakeExcludeShortIds(sessionId: string): readonly string[] {
+  const bare = sessionId.replace(/^session-/, '')
+  const imported = bare.match(/^import-([0-9a-fA-F]+)/)
+  const out: string[] = []
+  if (imported !== null) {
+    const short = imported[1]!.slice(0, 8).toLowerCase()
+    out.push(short, `import-${short}`)
+  }
+  const bareHex = bare.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (bareHex !== '') out.push(bareHex)
+  const rawHex = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
+  if (rawHex !== '' && rawHex !== bareHex) out.push(rawHex)
+  return out
+}
+
+/**
+ * #1410: whether `sessionId` matches `wakeExcludeSessions` (exact full session ID, 8-hex short ID, or `import-<8hex>`).
+ */
+export function isWakeExcludedSession(sessionId: string, excludeSessions: readonly string[] | undefined): boolean {
+  if (excludeSessions === undefined || excludeSessions.length === 0) return false
+  const shorts = wakeExcludeShortIds(sessionId)
+  for (const raw of excludeSessions) {
+    if (typeof raw !== 'string') continue
+    const entry = raw.trim()
+    if (entry === '') continue
+    if (entry === sessionId) return true
+    if ((WAKE_EXCLUDE_SHORT_HEX_RE.test(entry) || WAKE_EXCLUDE_IMPORT_HEX_RE.test(entry)) && shorts.includes(entry.toLowerCase())) return true
+  }
+  return false
 }
