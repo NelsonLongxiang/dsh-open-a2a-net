@@ -17,9 +17,10 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { readObserverContext, type ObserverContextAudit, type SeatFacts } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
+import { archivedTickets, type ArchiveCache } from './ticket-dirs.ts'
 import type { MemberSessionResetWorkload } from './member-session-reset.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
@@ -307,7 +308,7 @@ function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
 
 export class SuperagentHost {
   readonly store: JsonRepositories
-  readonly engine: Engine
+  readonly engine: ThreadRoutedEngine
   private readonly outbox: Outbox
   private settingsValue: TeamSettings
   private readonly settingsPath: string
@@ -1650,6 +1651,8 @@ export class SuperagentHost {
   private piEventLog: PiEvents | undefined
   /** The team's state directory (executor.json, pi-events.json, …). */
   private readonly stateDir: string
+  /** #1420: parsed retention archive files, by path, reused while a file keeps its identity and change stamps. */
+  private readonly archivedTicketCache: ArchiveCache = new Map()
   private piEvents(): PiEvents { return this.piEventLog ??= new PiEvents(join(this.stateDir, 'pi-events.json')) }
   /** Pi facts whose effect ran in this process (seat, run, event): never run again here, whatever the journal managed to write. */
   private readonly piApplied = new Set<string>()
@@ -2208,6 +2211,7 @@ export class SuperagentHost {
     if (this.d.teamRoleInPrompt !== true) return false
     if (session !== undefined && this.d.teamRoleResident?.(session) === true) return true
     const key = session ?? ''
+    this.d.onTeamRoleFallback?.(key)
     if (!this.roleFallbackWarned.has(key)) {
       this.roleFallbackWarned.add(key)
       this.d.logger.warn('superagent: team-role prompt is on but its section cannot be relied on for %s: the ticket card keeps its role and rule lines', key === '' ? '(no session)' : key)
@@ -8012,6 +8016,14 @@ export class SuperagentHost {
   /** Number of open tickets currently waiting on a person (matches workbench `personTickets()`, zero-clone). */
   personWaitingCount(): number {
     return this.store.tickets.countWhere(ticket => ticket.ended === undefined && ticketStage(ticket).stage === 'person')
+  }
+
+  /**
+   * #1420: the tickets that state retention (#1308) moved out of this team's document, read from `archive/state-<day>.jsonl`.
+   * Every one of them ended. Read-only. A file is parsed again whenever its identity or change stamps differ (ticket-dirs.ts).
+   */
+  archivedTickets(): ReadonlyMap<string, { endedAt?: string; outcome?: string }> {
+    return archivedTickets(join(this.stateDir, 'archive'), this.archivedTicketCache)
   }
 
   /** A ticket as the router reads it. */

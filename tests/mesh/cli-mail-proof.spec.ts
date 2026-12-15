@@ -12,7 +12,7 @@ import { writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, cliEnv, reservePort } from './harness.ts'
+import { bootNode, cliEnv, reservePort, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const LEGACY_OPEN_SCOPE = { teamScope: false } as const
@@ -56,7 +56,7 @@ describe('superagent p1: mailbox rows carry proof and receipt_for (real hosts)',
         writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: id.name, uuid: id.uuid, handle: handleOf(id), home: a.baseUrl, privateKeyPem: id.key.export({ format: 'pem', type: 'pkcs8' }) }), { mode: 0o600 })
         homes[id.name] = home
       }
-      const mail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: handleOf(READER) }) }).then(r => r.json())) as { mail: Mail[] }).mail
+      const mail = async (): Promise<Mail[]> => ((await fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(READER.key, 'inbox', handleOf(READER))) }).then(r => r.json())) as { mail: Mail[] }).mail
       const signal = { signal: new AbortController().signal } as never
 
       // Wire face, a deposited CLI caller.

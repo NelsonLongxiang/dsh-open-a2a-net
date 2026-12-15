@@ -8,8 +8,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { namedTicket, skippedTickets } from '../../src/superagent/host/thread-routing.ts'
+import { memberActor } from '../../src/superagent/host/policy.ts'
+import type { Trigger } from '../../src/superagent/upstream/dsh-superagent/src/core/index.ts'
 
-async function makeTeam() {
+const dispatchBot = 'market/0123456789abcdef'
+
+async function makeTeam(mode?: 'observe' | 'auto') {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const home = mkdtempSync(join(tmpdir(), 'sa-1270-'))
@@ -26,8 +30,11 @@ async function makeTeam() {
     sessionName: (id: string) => id,
     presetOf: () => undefined,
     workspaceOf: () => workspace,
+    callerDeclares: (caller: string, capability: string) => caller === dispatchBot && capability === 'directedSeats',
   } as never)
-  expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true, () => undefined)).toMatchObject({ ok: true })
+  expect(h.saveSettings({ canvas: 'team', router: 'session-r', ...(mode && { acceptMode: mode, sources: { a2a: true },
+    bots: { a2a: [dispatchBot] }, rules: [{ name: 'dispatch', text: 'Handle the dispatch.' }] })
+  }, () => true, () => undefined)).toMatchObject({ ok: true })
   h.start()
   const ticket = (id: string) => h.store.tickets.get(id)!
   const open = (title: string): { id: string; thread: string; trigger: string } => {
@@ -57,8 +64,167 @@ async function makeTeam() {
   const got = (id: string, triggerId: string): boolean => ticket(id).inputs.some(i => i.kind === 'trigger' && i.triggerId === triggerId)
   const reopenNotes = (id: string): string[] => ticket(id).inputs.flatMap(i => i.kind === 'note' && i.text.includes('被重开') ? [i.text] : [])
   const subscribers = (thread: string): string[] => h.store.threads.where(t => t.ref.id === thread)[0]!.subscriptions
-  return { h, ticket, open, end, shared, say, got, reopenNotes, subscribers }
+  return { h, routeItem, ticket, open, end, shared, say, got, reopenNotes, subscribers, holder }
 }
+
+it.each([false, true])('#1424 accepts each request from a shared Eval with its own origin and mandate (reverse: %s)', async reverse => {
+  const { h, routeItem, ticket } = await makeTeam()
+  try {
+    const primary = { source: 'workbench', id: 'shared-thread' }
+    const requests = [
+      { id: 'request-a', actor: { source: 'workbench', id: 'owner' }, human: true, scope: 'scope A', thread: 'detail-a', member: 'session-m1' },
+      { id: 'request-b', actor: { source: 'workbench', id: memberActor('session-m2') }, human: false, scope: 'scope B', thread: 'detail-b', member: 'session-m2' },
+    ]
+    for (const [index, request] of requests.entries()) {
+      h.engine.receive({ id: request.id, source: 'workbench', actor: request.actor, human: request.human, addressed: 'direct',
+        threads: [primary, { source: 'workbench', id: request.thread }], text: request.scope, meta: {},
+        at: new Date(Date.UTC(2026, 11, 15, 0, 0, index)).toISOString() })
+    }
+    h.pass()
+    expect(h.engine.candidate('request-a')?.triggers.map(trigger => trigger.id)).toEqual(['request-a', 'request-b'])
+    const ordered = reverse ? requests.toReversed() : requests
+    const results = ordered.map(request => routeItem(h, { trigger_id: request.id, kind: 'accept',
+      title: request.scope, scope: request.scope, reason: 'owner request', member: request.member }))
+    expect(new Set(results.map(result => result.ticket_id)).size).toBe(2)
+    for (const [index, request] of ordered.entries()) {
+      const result = results[index]!
+      expect(result).toMatchObject({ ok: true, trigger_id: request.id, decision: 'accept' })
+      const opened = ticket(result.ticket_id as string)
+      const decision = h.store.decisions.byThread('workbench:shared-thread').find(row => row.id === result.decision_id)
+      expect(opened.origin).toEqual({ triggerId: request.id, triggerIds: [request.id] })
+      expect(opened.mandate).toMatchObject({ actor: request.actor, scope: request.scope })
+      expect(decision).toMatchObject({ threadKey: 'workbench:shared-thread', triggerIds: [request.id], ticketId: opened.id, mandate: opened.mandate })
+      expect(h.store.threads.get('workbench:' + request.thread)?.subscriptions).toEqual([opened.id])
+    }
+  } finally { await h.stop() }
+})
+
+describe('#1424 independent accepts in one evaluation', () => {
+  const thread = { source: 'workbench', id: 'accept-batch' }
+  const threadKey = 'workbench:accept-batch'
+  const accept = { kind: 'accept' as const, title: 'Request', scope: 'One request', reason: 'Route the request' }
+
+  function batch(h: Awaited<ReturnType<typeof makeTeam>>['h'], second: Partial<Trigger> = {}) {
+    const owner: Trigger = {
+      id: 'request-a', source: 'workbench', threads: [thread], actor: { source: 'workbench', id: 'owner' },
+      human: true, addressed: 'direct', at: '2026-12-15T00:00:00.000Z', text: 'Owner request', meta: {},
+    }
+    expect(h.engine.receive(owner)).toBe('stored')
+    expect(h.engine.receive({ ...owner, id: 'request-b', at: '2026-12-15T00:00:01.000Z', text: 'Second request', ...second })).toBe('stored')
+    h.pass()
+    const evaluation = h.store.threads.get(threadKey)!.evaluating!
+    expect(evaluation.triggerIds).toEqual(['request-a', 'request-b'])
+    return evaluation
+  }
+
+  it('leaves the other request pending for its own evaluation and later acceptance', async () => {
+    const { h, routeItem, ticket } = await makeTeam()
+    try {
+      const first = batch(h)
+      const a = routeItem(h, { ...accept, trigger_id: 'request-a' })
+      expect(a).toMatchObject({ ok: true, decision: 'accept' })
+      expect(ticket(a.ticket_id as string).origin).toEqual({ triggerId: 'request-a', triggerIds: ['request-a'] })
+      expect(h.store.threads.get(threadKey)?.pending).toEqual(['request-b'])
+      expect(h.engine.candidate('request-b')).toBeUndefined()
+      expect(h.store.triggers.disposition('request-b')?.decisionId).toBeUndefined()
+
+      h.pass()
+      const bCandidate = h.engine.candidate('request-b')!
+      expect(bCandidate.evalId).not.toBe(first.id)
+      expect(bCandidate.triggers.map(trigger => trigger.id)).toEqual(['request-b'])
+      expect(h.store.threads.get(threadKey)?.pending).toEqual([])
+      const b = routeItem(h, { ...accept, trigger_id: 'request-b', scope: 'Second request' })
+      expect(b).toMatchObject({ ok: true, decision: 'accept' })
+      expect(b.ticket_id).not.toBe(a.ticket_id)
+      expect(ticket(b.ticket_id as string)).toMatchObject({ origin: { triggerId: 'request-b', triggerIds: ['request-b'] },
+        mandate: { scope: 'Second request' } })
+    } finally { await h.stop() }
+  })
+
+  it('records an inferred request as would-accept in observe mode even beside an explicit request', async () => {
+    const { h, routeItem } = await makeTeam('observe')
+    try {
+      const original = batch(h, { human: false, actor: { source: 'workbench', id: 'cli' } })
+      expect(original).toMatchObject({ primary: 'request-a', strength: 'explicit' })
+      const decide = h.engine.decide.bind(h.engine)
+      const gateSnapshot = vi.spyOn(h.engine, 'decide').mockImplementation((id, outcome) => {
+        expect(h.store.threads.get(threadKey)?.evaluating).toMatchObject({ primary: 'request-b', strength: 'inferred',
+          basis: { via: 'bot', sender: 'cli', observation: { mode: 'observe' } } })
+        return decide(id, outcome)
+      })
+      const out = routeItem(h, { ...accept, trigger_id: 'request-b', rules: ['dispatch'] })
+      expect(out).toMatchObject({ ok: true, decision: 'ignore', reason: [{ code: 'observed' }] })
+      expect(gateSnapshot).toHaveBeenCalledOnce()
+      expect(h.store.decisions.get(out.decision_id as string)).toMatchObject({ kind: 'ignore', strength: 'inferred',
+        triggerIds: ['request-b'], audit: { wouldAccept: true, rules: ['dispatch'] } })
+      expect(h.store.tickets.where(() => true)).toEqual([])
+      expect(h.store.threads.get(threadKey)?.pending).toEqual(['request-a'])
+    } finally { await h.stop() }
+  })
+
+  it('refuses an inadmissible request sharing an explicit evaluation and preserves the batch', async () => {
+    const { h, routeItem } = await makeTeam()
+    try {
+      const original = batch(h, { human: false, actor: { source: 'workbench', id: 'unlisted-bot' } })
+      expect(original.primary).toBe('request-a')
+      expect(routeItem(h, { ...accept, trigger_id: 'request-b' })).toMatchObject({ ok: false, error: expect.stringContaining('botNotListed') })
+      expect(h.store.threads.get(threadKey)?.evaluating).toEqual(original)
+      expect(h.store.tickets.where(() => true)).toEqual([])
+      expect(h.store.decisions.byThread(threadKey)).toEqual([])
+      expect(routeItem(h, { ...accept, trigger_id: 'request-a' })).toMatchObject({ ok: true, decision: 'accept' })
+    } finally { await h.stop() }
+  })
+
+  it('applies the named seat only to the request that named it', async () => {
+    const { h, routeItem, holder } = await makeTeam('auto')
+    try {
+      batch(h, { source: 'a2a', actor: { source: 'a2a', id: dispatchBot }, human: false,
+        text: '[A2A dispatch] {"for":"session-m2"}\nNamed request', meta: { proof: 'origin-claim', admission: 'cli-deposit' } })
+      expect(h.named.namedIn(['request-a', 'request-b'])).toBe('session-m2')
+      const a = routeItem(h, { ...accept, trigger_id: 'request-a', member: 'session-m1' })
+      expect(a).toMatchObject({ ok: true, decision: 'accept' })
+      expect(h.executor.memberOfTicket(a.ticket_id as string)?.member).toBe('session-m1')
+      expect(h.named.isNamed(a.ticket_id as string)).toBe(false)
+      h.pass()
+      const b = routeItem(h, { ...accept, trigger_id: 'request-b', rules: ['dispatch'], member: 'session-m3' })
+      expect(b).toMatchObject({ ok: true, decision: 'accept' })
+      h.pass()
+      expect(h.named.isNamed(b.ticket_id as string)).toBe(true)
+      expect(await holder(b.ticket_id as string)).toBe('session-m2')
+    } finally { await h.stop() }
+  })
+
+  it('hands a stale eval ID to the core before writing a narrowed evaluation', async () => {
+    const { h } = await makeTeam()
+    try {
+      const original = batch(h)
+      const save = vi.spyOn(h.store.threads, 'save')
+      const outcome = { ...accept, evalId: 'stale-eval' }
+      expect(() => h.engine.decideRequest('request-a', outcome)).toThrow(expect.objectContaining({ code: 'evalFinished' }))
+      expect(save).not.toHaveBeenCalled()
+      expect(h.store.threads.get(threadKey)?.evaluating).toEqual(original)
+      expect(h.store.decisions.byThread(threadKey)).toEqual([])
+    } finally { await h.stop() }
+  })
+
+  it('reassesses the entire batch when its stored policy version is stale', async () => {
+    const { h } = await makeTeam()
+    try {
+      const original = batch(h)
+      const row = h.store.threads.get(threadKey)!
+      // Simulate an Eval loaded after a policy change, before live invalidation runs.
+      h.store.threads.save({ ...row, evaluating: { ...original, policyVersion: 'previous-policy' } })
+      const out = h.engine.decideRequest('request-a', { ...accept, evalId: original.id })
+      expect(out).toMatchObject({ kind: 'unavailable', reason: [{ code: 'policyChanged' }], triggerIds: ['request-a', 'request-b'] })
+      expect(h.store.threads.get(threadKey)?.pending).toEqual(['request-a', 'request-b'])
+      expect(h.store.tickets.where(() => true)).toEqual([])
+      h.pass()
+      const fresh = h.engine.candidate('request-a')!
+      expect(fresh.evalId).not.toBe(original.id)
+      expect(fresh.triggers.map(trigger => trigger.id)).toEqual(['request-a', 'request-b'])
+    } finally { await h.stop() }
+  })
+})
 
 describe('#1270 a Thread several tickets share', () => {
   it('ended A and open B: a new message reaches B, A stays ended and stays subscribed', async () => {

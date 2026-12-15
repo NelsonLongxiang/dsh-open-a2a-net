@@ -745,6 +745,8 @@ export class MemberExecutor implements Executor {
     this.parked = this.parked.filter(b => b.assignmentId !== assignmentId)
     if (this.bindings.length + this.parked.length !== before) this.save()
   }
+  /** #1420: the distinct workspaces captured for the current assignments (read-only; the ticket-directory view scans them). */
+  capturedWorkspaces(): string[] { return [...new Set(Object.values(this.assignmentWorkspaces))] }
   /** The original dispatched workspace; old bindings never acquire a scope from a later cwd. */
   workspaceFor(member: string, ticketId: string): string | undefined { const b = this.bindingFor(member, ticketId); return b ? this.assignmentWorkspaces[b.assignmentId + ':' + b.member] : undefined }
   private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }

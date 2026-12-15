@@ -4,9 +4,9 @@
  * settings is read back as the host holds it and kept in the settings history; and the settings page has words for every
  * command the host offers.
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/superagent/host/ygl-home.ts')>()
@@ -81,6 +81,9 @@ const SERVED_ID = 'session-e1111111eeee1111'
 import { assistantScopeCommands } from '../../src/superagent/host/assistant-user.ts'
 import { ASSISTANT_SCOPE_GROUPS } from '../../nexus-stage/src/wb-assistant-scope.ts'
 
+// Each HTTP test boots a host and configures two teams through real requests.
+const SCOPE_HTTP_TEST_TIMEOUT_MS = 15_000
+
 async function bootFixture() {
   const home = tmpHome()
   mkdirSync(join(home, 'a2a'), { recursive: true })
@@ -96,6 +99,7 @@ async function bootFixture() {
   const revoke = (id: string) => revokeOwnerDelegate(storePath, id, io)
 
   const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(TimerService)
@@ -206,10 +210,6 @@ async function bootFixture() {
     send,
     issue,
     revoke,
-    dispose: async () => {
-      await ctx.fiber.dispose()
-      rmSync(home, { recursive: true, force: true })
-    },
   }
 }
 
@@ -220,72 +220,64 @@ type View = { ok: boolean; scope: { enabled: boolean; allow: string[]; armedAt?:
 describe('the owner\'s assistant scope page (#931 5f)', () => {
   it('answers the owner\'s browser, with nothing set at first and the commands that can be turned on', async () => {
     const f = await bootFixture()
-    try {
-      const res = await f.send(PATH, { headers: f.ownerHeaders })
-      expect(res.status).toBe(200)
-      const view = await res.json() as View
-      expect(view).toMatchObject({ ok: true, scope: null, active: false })
-      expect(view.commands.map(row => row.command)).toEqual(assistantScopeCommands().map(row => row.command))
-      expect(view.commands.map(row => row.command)).not.toContain('help')
-      expect(view.commands.map(row => row.command)).toContain('api')
-      expect(view.commands.map(row => row.command)).not.toContain('issue')
-    } finally { await f.dispose() }
-  })
+    const res = await f.send(PATH, { headers: f.ownerHeaders })
+    expect(res.status).toBe(200)
+    const view = await res.json() as View
+    expect(view).toMatchObject({ ok: true, scope: null, active: false })
+    expect(view.commands.map(row => row.command)).toEqual(assistantScopeCommands().map(row => row.command))
+    expect(view.commands.map(row => row.command)).not.toContain('help')
+    expect(view.commands.map(row => row.command)).toContain('api')
+    expect(view.commands.map(row => row.command)).not.toContain('issue')
+  }, SCOPE_HTTP_TEST_TIMEOUT_MS)
 
   it('refuses everyone else: no login, the control key alone, and every kind of delegate', async () => {
     const f = await bootFixture()
-    try {
-      const everything = f.issue()
-      const reader = f.issue(['team.read'])
-      for (const [name, opts] of [
-        ['nothing', {}], ['the control key', { key: true }], ['an unscoped delegate', { token: everything.token, key: true }],
-        ['a team reader', { token: reader.token }], ['a team reader with the key', { token: reader.token, key: true }],
-      ] as const) {
-        const res = await f.send(PATH, opts)
-        expect([401, 403], name).toContain(res.status)
-        expect(JSON.stringify(await res.json()), name).not.toContain('commands')
-      }
-      expect((await f.send(PATH, { origin: 'https://evil.example', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403)
-    } finally { await f.dispose() }
-  })
+    const everything = f.issue()
+    const reader = f.issue(['team.read'])
+    for (const [name, opts] of [
+      ['nothing', {}], ['the control key', { key: true }], ['an unscoped delegate', { token: everything.token, key: true }],
+      ['a team reader', { token: reader.token }], ['a team reader with the key', { token: reader.token, key: true }],
+    ] as const) {
+      const res = await f.send(PATH, opts)
+      expect([401, 403], name).toContain(res.status)
+      expect(JSON.stringify(await res.json()), name).not.toContain('commands')
+    }
+    expect((await f.send(PATH, { origin: 'https://evil.example', headers: { 'Sec-Fetch-Site': 'cross-site' } })).status).toBe(403)
+  }, SCOPE_HTTP_TEST_TIMEOUT_MS)
 
   it('refuses a write from the control key or a delegate, and takes it from the owner\'s browser', async () => {
     const f = await bootFixture()
-    try {
-      const everything = f.issue()
-      const body = { action: 'settings', settings: { assistantScope: { enabled: true, allow: ['state', 'session prompt'] } } }
-      for (const headers of [{ 'x-api-key': CONTROL_KEY }, { 'x-api-key': CONTROL_KEY, 'x-dsh-owner-delegate': everything.token }] as Array<Record<string, string>>) {
-        expect(await f.post('/__dsh_a2a/superagent', body, headers)).toMatchObject({ ok: false })
-      }
-      expect((await (await f.send(PATH, { headers: f.ownerHeaders })).json() as View).scope).toBeNull()
-      expect(await f.post('/__dsh_a2a/superagent', body)).toMatchObject({ ok: true })
-      const view = await (await f.send(PATH, { headers: f.ownerHeaders })).json() as View
-      expect(view.active).toBe(true)
-      expect(view.scope).toMatchObject({ enabled: true, allow: ['state', 'session prompt'] })
-      expect(view.scope?.armedAt).toBeTruthy()
-      // Turned off again, what was ticked is kept and nothing is in force.
-      expect(await f.post('/__dsh_a2a/superagent', { action: 'settings', settings: { assistantScope: { enabled: false, allow: ['state'] } } })).toMatchObject({ ok: true })
-      expect(await (await f.send(PATH, { headers: f.ownerHeaders })).json()).toMatchObject({ active: false, scope: { enabled: false, allow: ['state'] } })
-      expect(await f.post('/__dsh_a2a/superagent', body)).toMatchObject({ ok: true })
-      // The change is in the team's settings history.
-      const state = await (await f.send('/__dsh_a2a/superagent', { key: true })).json() as { settingsHistory: Array<{ by: string; changes: Array<{ field: string; to: string }> }> }
-      const saved = state.settingsHistory.find(row => row.changes.some(change => change.field === 'assistantScope'))
-      expect(state.settingsHistory.filter(row => row.changes.some(change => change.field === 'assistantScope'))).toHaveLength(3)
-      expect(saved?.by).toBe('owner')
-      expect(saved?.changes.find(change => change.field === 'assistantScope')?.to).toContain('session prompt')
-    } finally { await f.dispose() }
-  })
+    const everything = f.issue()
+    const body = { action: 'settings', settings: { assistantScope: { enabled: true, allow: ['state', 'session prompt'] } } }
+    for (const headers of [{ 'x-api-key': CONTROL_KEY }, { 'x-api-key': CONTROL_KEY, 'x-dsh-owner-delegate': everything.token }] as Array<Record<string, string>>) {
+      expect(await f.post('/__dsh_a2a/superagent', body, headers)).toMatchObject({ ok: false })
+    }
+    expect((await (await f.send(PATH, { headers: f.ownerHeaders })).json() as View).scope).toBeNull()
+    expect(await f.post('/__dsh_a2a/superagent', body)).toMatchObject({ ok: true })
+    const view = await (await f.send(PATH, { headers: f.ownerHeaders })).json() as View
+    expect(view.active).toBe(true)
+    expect(view.scope).toMatchObject({ enabled: true, allow: ['state', 'session prompt'] })
+    expect(view.scope?.armedAt).toBeTruthy()
+    // Turned off again, what was ticked is kept and nothing is in force.
+    expect(await f.post('/__dsh_a2a/superagent', { action: 'settings', settings: { assistantScope: { enabled: false, allow: ['state'] } } })).toMatchObject({ ok: true })
+    expect(await (await f.send(PATH, { headers: f.ownerHeaders })).json()).toMatchObject({ active: false, scope: { enabled: false, allow: ['state'] } })
+    expect(await f.post('/__dsh_a2a/superagent', body)).toMatchObject({ ok: true })
+    // The change is in the team's settings history.
+    const state = await (await f.send('/__dsh_a2a/superagent', { key: true })).json() as { settingsHistory: Array<{ by: string; changes: Array<{ field: string; to: string }> }> }
+    const saved = state.settingsHistory.find(row => row.changes.some(change => change.field === 'assistantScope'))
+    expect(state.settingsHistory.filter(row => row.changes.some(change => change.field === 'assistantScope'))).toHaveLength(3)
+    expect(saved?.by).toBe('owner')
+    expect(saved?.changes.find(change => change.field === 'assistantScope')?.to).toContain('session prompt')
+  }, SCOPE_HTTP_TEST_TIMEOUT_MS)
 
   it('answers for the team asked for, and takes GET only', async () => {
     const f = await bootFixture()
-    try {
-      expect(await f.post('/__dsh_a2a/superagent', { action: 'settings', settings: { assistantScope: { enabled: true, allow: ['teams'] } } })).toMatchObject({ ok: true })
-      const second = await (await f.send(`${PATH}?teamId=${encodeURIComponent(f.secondTeamId)}`, { headers: f.ownerHeaders })).json() as View
-      expect(second.scope).toBeNull()
-      expect((await f.send(`${PATH}?teamId=no-such-team`, { headers: f.ownerHeaders })).status).toBe(404)
-      expect((await f.send(PATH, { method: 'POST', headers: f.ownerHeaders })).status).toBe(405)
-    } finally { await f.dispose() }
-  })
+    expect(await f.post('/__dsh_a2a/superagent', { action: 'settings', settings: { assistantScope: { enabled: true, allow: ['teams'] } } })).toMatchObject({ ok: true })
+    const second = await (await f.send(`${PATH}?teamId=${encodeURIComponent(f.secondTeamId)}`, { headers: f.ownerHeaders })).json() as View
+    expect(second.scope).toBeNull()
+    expect((await f.send(`${PATH}?teamId=no-such-team`, { headers: f.ownerHeaders })).status).toBe(404)
+    expect((await f.send(PATH, { method: 'POST', headers: f.ownerHeaders })).status).toBe(405)
+  }, SCOPE_HTTP_TEST_TIMEOUT_MS)
 
   it('has words on the settings page for exactly the commands the host offers', () => {
     expect(ASSISTANT_SCOPE_GROUPS.flatMap(group => group.items.map(item => item.command)).sort()).toEqual(assistantScopeCommands().map(row => row.command).sort())

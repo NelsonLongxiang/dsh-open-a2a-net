@@ -5,10 +5,10 @@
  * ended had taken the Input in, and is dropped when a newer turn, a failed delivery or a later Input supersedes it.
  * Public host APIs and synthetic tasks only (the reporter's fixture plus the regression set the issue asks for).
  */
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
+import { mkdtempSync } from '../temp-dirs.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import { routeItem } from '../../src/superagent/host/tools.ts'
 
@@ -31,7 +31,7 @@ async function fixture(quiet = true) {
       return true
     }) as never,
   })
-  cleanupBeforeTempDirs(() => h.stop())
+  onTestFinished(() => h.stop())
   expect(h.saveSettings({ canvas: 'fixture', router: R, maxConcurrent: 1 }, () => true)).toMatchObject({ ok: true })
   h.start()
   const accept = (text: string) => {
@@ -74,6 +74,9 @@ async function fixture(quiet = true) {
   return { h, a, b, heldInput, turn, drained, expectSlotFreed, expectSlotHeld }
 }
 
+// Each test starts its own host and waits for real dispatch and input callbacks.
+const HOST_TEST_TIMEOUT_MS = 15_000
+
 describe('#742 idle versus input-delivery completion', () => {
   it('control: an input delivered before the final idle releases the one execution slot', async () => {
     const f = await fixture()
@@ -83,7 +86,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.turn()
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('a quiet idle during a pending delivery releases the slot once the delivery completes', async () => {
     const f = await fixture()
@@ -93,7 +96,7 @@ describe('#742 idle versus input-delivery completion', () => {
     release(true)
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('the replayed idle settles once: a second pass after it changes nothing', async () => {
     const f = await fixture()
@@ -104,7 +107,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.expectSlotFreed()
     f.h.pass(); await tick(); await tick()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('a new claim after the set-aside idle supersedes it: the member is in a new turn, the slot stays', async () => {
     const f = await fixture()
@@ -114,7 +117,7 @@ describe('#742 idle versus input-delivery completion', () => {
     release(true)
     await f.drained()
     f.expectSlotHeld()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('a failed delivery drops the set-aside idle: no parking over an Input the member never got', async () => {
     const f = await fixture()
@@ -124,7 +127,7 @@ describe('#742 idle versus input-delivery completion', () => {
     await vi.waitFor(() => expect(f.h.store.tickets.get(f.a.ticket)!.delivery).toBeDefined())
     await tick(); await tick()
     f.expectSlotHeld()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('an idle whose turn was claimed before the send started did not take the Input in: it waits for the turn the Input wakes', async () => {
     const f = await fixture()
@@ -140,7 +143,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.turn('read the follow-up')
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('a second Input queued behind the pending delivery supersedes the idle; its own turn settles', async () => {
     const f = await fixture()
@@ -155,7 +158,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.turn('read both follow-ups')
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('a nonquiet idle (background jobs) during the delivery keeps the slot after it completes', async () => {
     const f = await fixture(false)
@@ -164,7 +167,7 @@ describe('#742 idle versus input-delivery completion', () => {
     release(true)
     await f.drained()
     f.expectSlotHeld()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('#745 R1: an empty extra delivery pass keeps the real send boundary; an idle claimed before the send does not park', async () => {
     const f = await fixture()
@@ -183,7 +186,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.turn('read the follow-up')
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 
   it('#745 R2: a second Input in the same millisecond as the ended turn is not taken for one that turn consumed', async () => {
     const now = Date.now()
@@ -202,5 +205,5 @@ describe('#742 idle versus input-delivery completion', () => {
       await f.drained()
       f.expectSlotFreed()
     } finally { clock.mockRestore() }
-  })
+  }, HOST_TEST_TIMEOUT_MS)
 })

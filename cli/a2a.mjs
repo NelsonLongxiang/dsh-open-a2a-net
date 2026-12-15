@@ -1761,7 +1761,10 @@ async function cmdSuperagent() {
 
 /** One mailbox read: the rows, plus the gh#113 seq bounds when the host has them. */
 async function fetchMail(handle, { transientOk = false } = {}) {
-  const out = await control({ action: 'inbox', handle })
+  const id = identity()
+  const ts = Date.now()
+  const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-inbox', handle, ts])), createPrivateKey(id.privateKeyPem)).toString('base64')
+  const out = await control({ action: 'inbox', handle, ts, sig })
   if (out.ok !== true || !Array.isArray(out.mail)) {
     // Only a waiting caller sits out a transient host state, decided by the HTTP status rather than the error text
     // (a proxy 502 may carry its own JSON error). A one-shot listing still fails loudly: a broken host is never
@@ -2611,7 +2614,11 @@ async function main() {
     return
   }
   if (cmd === 'revoke') {
-    const out = await control({ action: 'revoke', handle: identity().handle })
+    const id = identity()
+    const ts = Date.now()
+    const sig = edSign(null, Buffer.from(JSON.stringify(['a2a-cli-revoke', id.handle, ts])), createPrivateKey(id.privateKeyPem)).toString('base64')
+    const out = await control({ action: 'revoke', handle: id.handle, ts, sig })
+    if (out.ok !== true && typeof out.error === 'string' && out.error !== '') die(`[revoke] ${out.error}${nextLine('revoke', out)}`)
     console.log(`[revoke] ${out.ok === true ? 'deregistered' : 'nothing to revoke'}`)
     return
   }

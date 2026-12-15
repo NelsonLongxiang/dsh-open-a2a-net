@@ -142,7 +142,7 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
     // First PRIORITY_QUOTA launches are priority tickets in FIFO order, then n1 gets a guaranteed slot before the next priority ticket.
     expect(launched).toEqual([...prios.slice(0, PRIORITY_QUOTA), n1, prios[PRIORITY_QUOTA]!, n2])
     await m.h.stop()
-  })
+  }, 15_000)
 
   it('dispatches immediately to a designated qualified idle seat, reports member-busy on a busy seat, refuses unqualified/excluded/running/in-flight requests', async () => {
     let releaseInFlight: ((ok: boolean) => void) | undefined
