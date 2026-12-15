@@ -38,6 +38,10 @@ export interface ClaimSourceRow extends ClaimSource {
   readonly unbound: number
   readonly noEnvelope: number
   readonly lastAt: string
+  /** ISO timestamp of the latest unbound (v1) request from this source, when unbound > 0. */
+  readonly lastUnboundAt?: string
+  /** ISO timestamp of the latest no-envelope request from this source, when noEnvelope > 0. */
+  readonly lastNoEnvelopeAt?: string
 }
 
 export interface UncountableHost {
@@ -87,7 +91,10 @@ export class OriginClaimMeter {
       this.rows.set(key, row)
     }
     row[form] += 1
-    row.lastAt = new Date(this.now()).toISOString()
+    const iso = new Date(this.now()).toISOString()
+    row.lastAt = iso
+    if (form === 'unbound') row.lastUnboundAt = iso
+    else if (form === 'noEnvelope') row.lastNoEnvelopeAt = iso
   }
 
   /**

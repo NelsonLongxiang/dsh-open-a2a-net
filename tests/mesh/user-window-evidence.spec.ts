@@ -44,7 +44,8 @@ describe('a2a user window on a real node', () => {
       expect(single.code).toBe(1)
       const one = JSON.parse(single.stdout)
       expect(one).toMatchObject({ ok: false, verdict: 'NOT_READY', expected: null, summary: { hosts: 1, ZERO: 0, DRAINING: 1, UNKNOWN: 0 } })
-      expect(one.hosts[0]).toMatchObject({ home: a.baseUrl, verdict: 'DRAINING', window: { zeroStreakDays: 0, persisted: true }, nonZero: [] })
+      expect(one.hosts[0]).toMatchObject({ home: a.baseUrl, verdict: 'DRAINING', window: { zeroStreakDays: 0, persisted: true }, nonZero: [], sources: { totalSources: 0, offending: [], uncountable: [], dropped: 0 }, boundMissRecent: [] })
+      expect(typeof one.hosts[0].sources.since).toBe('string')
       expect(typeof one.hosts[0].version).toBe('string')
       // A node that started today has no whole day yet: no day rows, and the sums are zero.
       expect(one.hosts[0]).toMatchObject({ days: [], totals: { legacy: 0, unbound: 0, boundMiss: 0 } })

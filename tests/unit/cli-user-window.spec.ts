@@ -17,14 +17,25 @@ const zero = (k: number): Day => ({ day: dayAgo(k), legacy: 0, unbound: 0, bound
 /** Whole days 1..n back, all zero, newest first. */
 const zeros = (n: number): Day[] => Array.from({ length: n }, (_, i) => zero(i + 1))
 const win = (days: Day[], streak: number, over: Record<string, unknown> = {}) => ({ since: dayAgo(Math.max(...days.map((_, i) => i + 1))), zeroStreakDays: streak, persisted: true, days, ...over })
-const ok = (home: string, originClaimWindow: unknown, extra: Record<string, unknown> = {}) => ({ ok: true, home, body: { version: '0.8.4', originClaimWindow, ...extra } })
+const cleanSources = (over: Record<string, unknown> = {}) => ({
+  since: new Date(NOW - 8 * 86_400_000).toISOString(),
+  sources: [{ source: 'http://peer.example:1', team: 'dsh', verified: true, bound: 12, unbound: 0, noEnvelope: 0, lastAt: new Date(NOW - 60_000).toISOString() }],
+  uncountable: [],
+  dropped: 0,
+  ...over,
+})
+const ok = (home: string, originClaimWindow: unknown, extra: Record<string, unknown> = {}) => ({
+  ok: true,
+  home,
+  body: { version: '0.8.10', originClaimWindow, originClaimSources: cleanSources(), ...extra },
+})
 const judge = (read: Record<string, unknown>) => judgeHost(read, NOW)
 
 describe('judgeHost: ZERO', () => {
-  it('is ZERO for 7 valid whole days at zero, whatever today holds', () => {
-    const days = [{ day: dayAgo(0), legacy: 3, unbound: 1, boundMiss: 2 }, ...zeros(10)]
+  it('is ZERO for 7 valid whole days at zero when today has zero hits and sources are clean', () => {
+    const days = [{ day: dayAgo(0), legacy: 0, unbound: 0, boundMiss: 0, invalid: true as const }, ...zeros(10)]
     const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days }))
-    expect(row).toMatchObject({ home: A, verdict: 'ZERO', reasons: [], nonZero: [], version: '0.8.4', window: { zeroStreakDays: 10, persisted: true } })
+    expect(row).toMatchObject({ home: A, verdict: 'ZERO', reasons: [], nonZero: [], version: '0.8.10', window: { zeroStreakDays: 10, persisted: true }, sources: { totalSources: 1, offending: [], uncountable: [], dropped: 0 }, boundMissRecent: [] })
   })
   it('is ZERO at exactly 7 days', () => {
     expect(judge(ok(A, win(zeros(WINDOW_DAYS_REQUIRED), 7))).verdict).toBe('ZERO')
@@ -32,6 +43,12 @@ describe('judgeHost: ZERO', () => {
 })
 
 describe('judgeHost: DRAINING', () => {
+  it('is DRAINING when today already recorded a legacy, unbound, or boundMiss hit even after 7 clean days', () => {
+    const days = [{ day: dayAgo(0), legacy: 3, unbound: 1, boundMiss: 2 }, ...zeros(10)]
+    const row = judge(ok(A, { since: dayAgo(10), zeroStreakDays: 10, persisted: true, days }))
+    expect(row.verdict).toBe('DRAINING')
+    expect(row.nonZero).toEqual([{ day: dayAgo(0), legacy: 3, unbound: 1, boundMiss: 2, today: true }])
+  })
   it('names the day and the counter of a non-zero bucket in the last 7 days', () => {
     const days = zeros(10); days[2] = { ...zero(3), unbound: 2 }
     const row = judge(ok(A, win(days, 2)))
@@ -236,5 +253,103 @@ describe('a window that contradicts itself is UNKNOWN (review P1)', () => {
     const row = judge(ok(A, win(zeros(3), 3, { since: dayAgo(-2) })))
     expect(row.verdict).toBe('UNKNOWN')
     expect(row.reasons.join()).toMatch(/since is in the future/)
+  })
+})
+
+describe('originClaimSources and boundMissRecent gate (#64)', () => {
+  it('missing originClaimSources is UNKNOWN (never ZERO), while still surfacing boundMissRecent', () => {
+    const row = judge({
+      ok: true,
+      home: A,
+      body: {
+        version: '0.8.10-hotfix.4',
+        originClaimWindow: win(zeros(10), 10),
+        boundMissRecent: [{ caller: 'ecom-pd-rsi', audience: 'http://100.75.181.127:12080', count: 3, lastAt: NOW - 60_000, secret: 'SECRET-BM' }],
+      },
+    })
+    expect(row.verdict).toBe('UNKNOWN')
+    expect(row.reasons.join('|')).toMatch(/no-sources/)
+    expect(row.sources).toBeNull()
+    expect(row.boundMissRecent).toEqual([{
+      caller: 'ecom-pd-rsi',
+      audience: 'http://100.75.181.127:12080',
+      count: 3,
+      lastAt: new Date(NOW - 60_000).toISOString(),
+      inWindow: true,
+    }])
+    expect(JSON.stringify(row)).not.toContain('SECRET')
+  })
+
+  it('uncountable hosts, dropped sources, and malformed originClaimSources are UNKNOWN', () => {
+    const unc = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: cleanSources({ uncountable: [{ source: 'http://bad.example', team: '中文队' }] }),
+    }))
+    expect(unc.verdict).toBe('UNKNOWN')
+    expect(unc.reasons.join('|')).toMatch(/uncountable-sources/)
+
+    const drop = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: cleanSources({ dropped: 2 }),
+    }))
+    expect(drop.verdict).toBe('UNKNOWN')
+    expect(drop.reasons.join('|')).toMatch(/dropped-sources/)
+
+    const badShape = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: { since: 'not-a-date', sources: [], uncountable: [], dropped: 0 },
+    }))
+    expect(badShape.verdict).toBe('UNKNOWN')
+    expect(badShape.reasons.join('|')).toMatch(/bad-sources-shape/)
+  })
+
+  it('in-window offending sources (and pre-timestamp offending sources) hold the host at DRAINING; pre-window historical hits do not deadlock ZERO', () => {
+    const inWin = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: cleanSources({
+        sources: [{
+          source: 'ecom-pd-rsi/fdb20e67c761407d', team: 'ecom-pd-rsi', verified: true, cli: true,
+          bound: 10, unbound: 3, noEnvelope: 0,
+          lastAt: new Date(NOW - 30_000).toISOString(),
+          lastUnboundAt: new Date(NOW - 30_000).toISOString(),
+          secretField: 'SECRET-SRC',
+        }],
+      }),
+    }))
+    expect(inWin.verdict).toBe('DRAINING')
+    expect(inWin.reasons.join('|')).toMatch(/offending-sources.*ecom-pd-rsi/)
+    expect(inWin.sources?.offending).toHaveLength(1)
+    expect(inWin.sources?.offending[0]).toMatchObject({ source: 'ecom-pd-rsi/fdb20e67c761407d', unbound: 3, inWindow: true })
+    expect(JSON.stringify(inWin)).not.toContain('SECRET')
+
+    // Pre-timestamp build with unbound > 0 fails closed as inWindow: true.
+    const noTs = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: cleanSources({
+        sources: [{ source: 'http://legacy.example', team: 'dsh', verified: true, bound: 5, unbound: 1, noEnvelope: 0, lastAt: new Date(NOW - 9 * 86_400_000).toISOString() }],
+      }),
+    }))
+    expect(noTs.verdict).toBe('DRAINING')
+    expect(noTs.sources?.offending[0]?.inWindow).toBe(true)
+
+    // Historical offense strictly before the 7-day clean window does NOT deadlock a continuously running ZERO host.
+    const historical = judge(ok(A, win(zeros(10), 10), {
+      originClaimSources: cleanSources({
+        sources: [{
+          source: 'http://migrated.example', team: 'dsh', verified: true,
+          bound: 100, unbound: 2, noEnvelope: 0,
+          lastAt: new Date(NOW - 60_000).toISOString(),
+          lastUnboundAt: new Date(NOW - 9 * 86_400_000).toISOString(),
+        }],
+      }),
+      boundMissRecent: [{ caller: 'migrated', audience: 'http://old.example', count: 2, lastAt: NOW - 9 * 86_400_000 }],
+    }))
+    expect(historical.verdict).toBe('ZERO')
+    expect(historical.sources?.offending[0]?.inWindow).toBe(false)
+    expect(historical.boundMissRecent[0]?.inWindow).toBe(false)
+
+    // In-window boundMissRecent holds a host at DRAINING and appears in windowLines.
+    const missInWin = judge(ok(A, win(zeros(10), 10), {
+      boundMissRecent: [{ caller: 'ecom-pd-rsi', audience: 'http://100.75.181.127:12080', count: 1, lastAt: NOW - 30_000 }],
+    }))
+    expect(missInWin.verdict).toBe('DRAINING')
+    const rendered = windowLines({ hosts: [inWin, missInWin], unlisted: [], expected: null, verdict: 'NOT_READY', summary: { hosts: 2, ZERO: 0, DRAINING: 2, UNKNOWN: 0 } }).join('\n')
+    expect(rendered).toContain('source offending ecom-pd-rsi/fdb20e67c761407d')
+    expect(rendered).toContain('boundMissRecent ecom-pd-rsi -> http://100.75.181.127:12080')
   })
 })
