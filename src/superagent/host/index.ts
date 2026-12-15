@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path'
 import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
+import { archivedTickets, type ArchiveCache } from './ticket-dirs.ts'
 import type { MemberSessionResetWorkload } from './member-session-reset.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
@@ -1650,6 +1651,8 @@ export class SuperagentHost {
   private piEventLog: PiEvents | undefined
   /** The team's state directory (executor.json, pi-events.json, …). */
   private readonly stateDir: string
+  /** #1420: parsed retention archive files, by path, reused while a file's size is unchanged. */
+  private readonly archivedTicketCache: ArchiveCache = new Map()
   private piEvents(): PiEvents { return this.piEventLog ??= new PiEvents(join(this.stateDir, 'pi-events.json')) }
   /** Pi facts whose effect ran in this process (seat, run, event): never run again here, whatever the journal managed to write. */
   private readonly piApplied = new Set<string>()
@@ -8012,6 +8015,14 @@ export class SuperagentHost {
   /** Number of open tickets currently waiting on a person (matches workbench `personTickets()`, zero-clone). */
   personWaitingCount(): number {
     return this.store.tickets.countWhere(ticket => ticket.ended === undefined && ticketStage(ticket).stage === 'person')
+  }
+
+  /**
+   * #1420: the tickets that state retention (#1308) moved out of this team's document, read from `archive/state-<day>.jsonl`.
+   * Every one of them ended. Read-only. A file is parsed again only when its size changes.
+   */
+  archivedTickets(): ReadonlyMap<string, { endedAt?: string; outcome?: string }> {
+    return archivedTickets(join(this.stateDir, 'archive'), this.archivedTicketCache)
   }
 
   /** A ticket as the router reads it. */
