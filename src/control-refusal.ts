@@ -26,7 +26,8 @@ export function controlRefusalNext(code: ControlRefusalCode, maxBytes?: number):
 
 /**
  * #282 S1: refusal codes for the inline host control routes registered in src/index.ts
- * (`/__dsh_a2a/dispatch`, `/__dsh_a2a/tasks/cancel`) and agent-less host routing (`gateAgentLessCalls=refuse`).
+ * (`/__dsh_a2a/dispatch`, `/__dsh_a2a/tasks/cancel`, `/__dsh_a2a/followups/resume`) and agent-less host routing
+ * (`gateAgentLessCalls=refuse`).
  */
 export type HostControlRouteRefusalCode =
   | 'dispatch-input'
@@ -35,6 +36,11 @@ export type HostControlRouteRefusalCode =
   | 'dispatch-failed'
   | 'agent-less-refused'
   | 'cancel-failed'
+  | 'followups-resume-input'
+  | 'followups-resume-archived'
+  | 'followups-resume-not-loaded'
+  | 'followups-resume-running'
+  | 'followups-resume-failed'
 
 /**
  * The one next step of an inline host control-route refusal.
@@ -56,5 +62,15 @@ export function hostControlRouteRefusalNext(code: HostControlRouteRefusalCode): 
       return 'send from a joined session via a2a_route, or change gateAgentLessCalls away from "refuse" to allow host-side dispatch'
     case 'cancel-failed':
       return 'check GET /__dsh_a2a/state to see whether the task is still owed, then retry POST /__dsh_a2a/tasks/cancel'
+    case 'followups-resume-input':
+      return 'pass the full local session id as session in the POST /__dsh_a2a/followups/resume JSON body, as GET /__dsh_a2a/state lists it under parkedFollowups'
+    case 'followups-resume-archived':
+      return 'restore the session from the archive first if its queued follow-ups should still be delivered'
+    case 'followups-resume-not-loaded':
+      return 'read the reason above (a wake guard, or no wake face on this host), clear it, then send POST /__dsh_a2a/followups/resume again'
+    case 'followups-resume-running':
+      return 'nothing to do: the running session takes its queued follow-ups itself; check GET /__dsh_a2a/state after its turn ends'
+    case 'followups-resume-failed':
+      return 'read the error above and GET /__dsh_a2a/state for the session\'s queued follow-ups before sending POST /__dsh_a2a/followups/resume again'
   }
 }

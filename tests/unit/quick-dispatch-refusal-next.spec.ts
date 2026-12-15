@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
- * #282 S1: inline host control routes (`/__dsh_a2a/dispatch`, `/__dsh_a2a/tasks/cancel`)
- * and `gateAgentLessCalls=refuse` each carry a refusal code and one concrete next step.
+ * #282 S1: inline host control routes (`/__dsh_a2a/dispatch`, `/__dsh_a2a/tasks/cancel`,
+ * `/__dsh_a2a/followups/resume`) and `gateAgentLessCalls=refuse` each carry a refusal code and one concrete next step.
  */
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -17,6 +17,11 @@ const CODES: readonly HostControlRouteRefusalCode[] = [
   'dispatch-failed',
   'agent-less-refused',
   'cancel-failed',
+  'followups-resume-input',
+  'followups-resume-archived',
+  'followups-resume-not-loaded',
+  'followups-resume-running',
+  'followups-resume-failed',
 ]
 
 describe('#282 S1 inline host control-route refusals', () => {
@@ -34,6 +39,8 @@ describe('#282 S1 inline host control-route refusals', () => {
     expect(hostControlRouteRefusalNext('dispatch-failed')).toContain('/__dsh_a2a/state')
     expect(hostControlRouteRefusalNext('agent-less-refused')).toContain('gateAgentLessCalls')
     expect(hostControlRouteRefusalNext('cancel-failed')).toContain('/__dsh_a2a/tasks/cancel')
+    expect(hostControlRouteRefusalNext('followups-resume-input')).toContain('parkedFollowups')
+    expect(hostControlRouteRefusalNext('followups-resume-failed')).toContain('/__dsh_a2a/followups/resume')
   })
 
   it('guards both halves of the contract: every code used in src/index.ts matches hostControlRouteRefusalNext cases', () => {
