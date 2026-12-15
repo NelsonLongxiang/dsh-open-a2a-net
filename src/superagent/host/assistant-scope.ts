@@ -20,7 +20,7 @@ export interface AssistantScopeRule {
 }
 
 export const ASSISTANT_SCOPE_API_WRITES_MAX = 16
-const PATH_MAX = 200
+export const ASSISTANT_API_PATH_MAX = 200
 /**
  * The write paths an assistant may ever be given: a closed list that code review adds to, one path at a time. A call through
  * `a2a_user api` lands on the owner's route with the owner's authority, so no path is on it until someone has shown that what
@@ -32,18 +32,30 @@ export const ASSISTANT_API_WRITE_ROUTES: readonly string[] = []
  * canvas, the host's administration, the team's own settings, decisions, staffing, members and consent, and so every route
  * under `superagent`) and a seat's stop or release. A prefix, not a path segment: `canvas-layout` and `admin-x` begin with one.
  */
-const NEVER_ROUTES = ['/__dsh_a2a/owner-delegates', '/__dsh_a2a/owner-settings', '/__dsh_a2a/node-ops', '/__dsh_a2a/admin', '/__dsh_a2a/canvas', '/__dsh_a2a/fleet-canvas-op', '/__dsh_a2a/superagent',
+export const ASSISTANT_API_NEVER_WRITE_ROUTES = ['/__dsh_a2a/owner-delegates', '/__dsh_a2a/owner-settings', '/__dsh_a2a/node-ops', '/__dsh_a2a/admin', '/__dsh_a2a/canvas', '/__dsh_a2a/fleet-canvas-op', '/__dsh_a2a/superagent',
   '/__dsh_a2a/user/session/stop', '/__dsh_a2a/user/session/release'] as const
 
 const LISTED = new Map(USER_COMMAND_SPECS.map(spec => [spec.command, spec]))
 
+/** A path in its plain form: under the host's own routes, with nothing to resolve, decode or escape. */
+export function plainApiPathFault(path: unknown): string | undefined {
+  if (typeof path !== 'string' || path.length > ASSISTANT_API_PATH_MAX || !/^\/__dsh_a2a\/[A-Za-z0-9._~/-]+$/.test(path)) return `is not a plain path under /__dsh_a2a/ of at most ${String(ASSISTANT_API_PATH_MAX)} characters`
+  if (path.split('/').some(part => part === '.' || part === '..') || path.includes('//') || path.endsWith('/')) return 'is not in its normal form'
+  return undefined
+}
+
+/** Whether a path begins with a write-forbidden route prefix (case-insensitive, prefix match). */
+export function isNeverWriteRoute(path: string): boolean {
+  const lower = path.toLowerCase()
+  return ASSISTANT_API_NEVER_WRITE_ROUTES.some(route => lower.startsWith(route))
+}
+
 /** A write path in its plain form: under the host's own routes, with nothing to resolve, decode or escape. */
 function pathFault(path: unknown, registered: readonly string[]): string | undefined {
-  if (typeof path !== 'string' || path.length > PATH_MAX || !/^\/__dsh_a2a\/[A-Za-z0-9._~/-]+$/.test(path)) return `is not a plain path under /__dsh_a2a/ of at most ${String(PATH_MAX)} characters`
-  if (path.split('/').some(part => part === '.' || part === '..') || path.includes('//') || path.endsWith('/')) return 'is not in its normal form'
-  const lower = path.toLowerCase()
-  if (NEVER_ROUTES.some(route => lower.startsWith(route))) return 'is a route no scope may name'
-  if (!registered.includes(path)) return 'is not a route an assistant may be given'
+  const plain = plainApiPathFault(path)
+  if (plain !== undefined) return plain
+  if (isNeverWriteRoute(path as string)) return 'is a route no scope may name'
+  if (!registered.includes(path as string)) return 'is not a route an assistant may be given'
   return undefined
 }
 

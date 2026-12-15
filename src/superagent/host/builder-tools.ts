@@ -11,6 +11,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { randomBytes } from 'node:crypto'
+import { splitCanvasOwner } from '../../canvas-id.ts'
+import { suggestAdmissionFixes, type AdmissionSuggestion } from '../../net-doctor.ts'
+import type { VerifiedUnadmittedRow } from '../../verified-unadmitted.ts'
 import { RULE_TEMPLATES } from './rule-templates.ts'
 import { cleanName } from './health-reminders.ts'
 import { consentPayloadHash, type StructuredConsentGate } from './consent-gate.ts'
@@ -404,7 +407,7 @@ export const BLUEPRINT_LEGACY_FULL_DESCRIPTIONS = Object.freeze({
 export const BUILDER_READ_LEGACY_FULL_DESCRIPTIONS = Object.freeze({
   inventory: 'Team builder only: a read-only inventory of this instance — teams with their canvas, router and members (by seatId), each member\'s preset, role, intake rules and repository, the team and dispatch rules with their revisions, root teams and their children, the local sessions on no team (candidates) and the staffing ledger. It never shows credentials, MCP servers, tool grants, bots, allow-lists, GitHub settings or file paths.',
   ruleTemplates: 'Team builder only: the built-in rule templates to start a draft from — the router\'s intake rules (team), dispatch, and a member\'s intake rules (member). Text only; <…> marks what to fill in with the owner. Each says which running team it comes from.',
-  netDoctor: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting. A `suggestion` (when present) is a fragment for this host only, from its own verified findings: propose it as a blueprint with its targetHost; it never runs by itself.',
+  netDoctor: 'Team builder only, read-only: how this host\'s network keys (peers, originClaimUrl, originClaimAudiences, originClaimByPeer) are set — effective value, layer, file vs running — and the offline checks it can make. Name one configured peer to also ask it how it sees this host. Peer-reported rejects are UNVERIFIED hints: never draft a change for either host from them alone; confirm on the host that owns the setting. A `suggestion` or `admissionSuggestion` (when present) is a read-only fragment for this host only, from its own verified findings: propose it as a blueprint with its targetHost; it never runs by itself.',
 })
 
 /** Opt-in #909 S1 compatibility options for `registerBuilderTools` (defaults off so existing registrations stay unchanged). */
@@ -496,6 +499,128 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
   }
 }
 
+function parseVerifiedUnadmittedRows(raw: unknown): VerifiedUnadmittedRow[] {
+  if (!Array.isArray(raw)) return []
+  const rows: VerifiedUnadmittedRow[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const r = item as Record<string, unknown>
+    if (
+      typeof r.caller === 'string' && typeof r.callerOrigin === 'string'
+      && typeof r.signerFp8 === 'string' && typeof r.targetTeam === 'string'
+      && typeof r.isCli === 'boolean' && typeof r.count === 'number' && typeof r.lastAt === 'number'
+    ) {
+      rows.push({
+        caller: r.caller,
+        callerOrigin: r.callerOrigin,
+        signerFp8: r.signerFp8,
+        targetTeam: r.targetTeam,
+        isCli: r.isCli,
+        count: r.count,
+        lastAt: r.lastAt,
+      })
+    }
+  }
+  return rows
+}
+
+function deriveAdmissionSuggestion(
+  report: Readonly<Record<string, unknown>>,
+  inventory: () => InventoryInput,
+  diffContext?: () => DiffContext,
+): AdmissionSuggestion | undefined {
+  const verifiedUnadmitted = parseVerifiedUnadmittedRows(report.verifiedUnadmitted)
+  if (verifiedUnadmitted.length === 0) return undefined
+  try {
+    const diffCtx = diffContext?.()
+    const reportSuggestion = report.suggestion !== null && typeof report.suggestion === 'object'
+      ? report.suggestion as { readonly targetHost?: unknown }
+      : undefined
+    const hostId = typeof diffCtx?.hostId === 'string' && diffCtx.hostId !== ''
+      ? diffCtx.hostId
+      : (typeof reportSuggestion?.targetHost === 'string' && reportSuggestion.targetHost !== '' ? reportSuggestion.targetHost : undefined)
+    if (hostId === undefined) return undefined
+
+    const inv = inventory()
+    const teamCanvases = new Set<string>()
+    const plainCanvases = new Set<string>()
+    const existingMembers = new Map<string, Set<string>>()
+    const existingRequesters = new Map<string, Set<string>>()
+
+    if (Array.isArray(inv?.teams)) {
+      for (const team of inv.teams) {
+        const canvas = team?.settings?.canvas
+        if (typeof canvas === 'string' && canvas !== '') teamCanvases.add(canvas)
+      }
+    }
+    if (Array.isArray(inv?.canvases)) {
+      for (const canvas of inv.canvases) {
+        if (typeof canvas?.name !== 'string' || canvas.name === '') continue
+        if (diffCtx?.teamOfCanvas?.(canvas.name) !== undefined) {
+          teamCanvases.add(canvas.name)
+          continue
+        }
+        if (teamCanvases.has(canvas.name)) continue
+        plainCanvases.add(canvas.name)
+        const members = new Set<string>()
+        if (Array.isArray(canvas.members)) {
+          for (const member of canvas.members) {
+            if (typeof member?.ref === 'string' && member.ref !== '') members.add(member.ref)
+          }
+        }
+        existingMembers.set(canvas.name, members)
+      }
+    }
+    if (diffCtx?.canvases !== undefined) {
+      for (const [name, list] of Object.entries(diffCtx.canvases)) {
+        if (teamCanvases.has(name) || diffCtx.teamOfCanvas?.(name) !== undefined) {
+          teamCanvases.add(name)
+          plainCanvases.delete(name)
+          continue
+        }
+        if (!Array.isArray(list)) continue
+        const set = existingMembers.get(name) ?? new Set<string>()
+        for (const member of list) if (typeof member === 'string' && member !== '') set.add(member)
+        existingMembers.set(name, set)
+      }
+    }
+    if (diffCtx?.teamOfCanvas !== undefined) {
+      const ownSep = hostId.lastIndexOf('@')
+      const ownTeam = ownSep > 0 ? hostId.slice(0, ownSep) : ''
+      const prefix = ownTeam !== '' ? `${ownTeam}/canvas/` : ''
+      if (prefix !== '') {
+        for (const row of verifiedUnadmitted) {
+          const base = splitCanvasOwner(row.targetTeam).team
+          if (!base.startsWith(prefix)) continue
+          const canvas = base.slice(prefix.length)
+          if (canvas !== '' && diffCtx.teamOfCanvas(canvas) !== undefined) {
+            teamCanvases.add(canvas)
+            plainCanvases.delete(canvas)
+          }
+        }
+      }
+    }
+    if (diffCtx?.canvasRequesters !== undefined) {
+      for (const canvas of teamCanvases) {
+        const list = diffCtx.canvasRequesters(canvas)
+        if (Array.isArray(list)) {
+          existingRequesters.set(canvas, new Set(list.filter((h): h is string => typeof h === 'string' && h !== '')))
+        }
+      }
+    }
+    return suggestAdmissionFixes({
+      verifiedUnadmitted,
+      hostId,
+      teamCanvases,
+      plainCanvases,
+      existingRequesters,
+      existingMembers,
+    })
+  } catch {
+    return undefined
+  }
+}
+
 /** Register the builder's tools; `isBuilder` says whether the calling session is a team builder. */
 export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string) => boolean, inventory: () => InventoryInput, blueprints?: BlueprintDeps, options?: RegisterBuilderToolsOptions): void {
   const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
@@ -530,7 +655,12 @@ export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string
     parameters: { peer: { type: 'string', description: 'A peer URL already in this host\'s peers; empty for this host only.' } },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: Record<string, unknown>) => said('network doctor', value) },
     presentCall: () => ({ card: 'generic', title: 'network doctor (read)', kind: 'other', rawInput: {} }),
-    execute: async (args: { peer?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => caller(exec) ? JSON.parse(JSON.stringify({ ok: true, ...await netDoctor(typeof args.peer === 'string' ? args.peer : undefined) })) as Record<string, JsonValue> : refused,
+    execute: async (args: { peer?: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
+      if (!caller(exec)) return refused
+      const report = await netDoctor(typeof args.peer === 'string' ? args.peer : undefined)
+      const admissionSuggestion = deriveAdmissionSuggestion(report, inventory, blueprints.diffContext)
+      return JSON.parse(JSON.stringify({ ok: true, ...report, ...(admissionSuggestion !== undefined ? { admissionSuggestion } : {}) })) as Record<string, JsonValue>
+    },
   } as never))
   const handlers = createBlueprintHandlers(isBuilder, blueprints)
   if (useProgressive) enrollBlueprintPilot(options.dispatcher!, handlers)

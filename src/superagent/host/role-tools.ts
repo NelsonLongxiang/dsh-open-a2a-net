@@ -199,7 +199,7 @@ export function scheduleTargetRefusal(name: string, args: unknown): string | und
  */
 export function grantableTool(role: Role, name: string): boolean {
   if (role === 'assistant' || role === 'builder') return false
-  if (roleTools(role).includes(name) || TEAM_TOOLS.includes(name) || TRANSPORT.has(name)) return false
+  if (roleTools(role).includes(name) || TEAM_TOOLS.includes(name) || TRANSPORT.has(name) || name === ROOT_TOOL) return false
   if (['a2a_route', 'a2a_file_send', 'a2a_team_join', 'a2a_team_leave'].includes(name) || name.startsWith('mcp__ygl__') || name.startsWith('schedule_')) return false
   return !/subagent|^task$|^agent$|^session[_/]|^sessions?$/i.test(name) && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(name)
 }
@@ -217,7 +217,7 @@ export function grantClass(role: Role): 'router' | 'member' | undefined {
  * report and be stopped, and never the run_code transport.
  */
 export function blockableTool(role: Role, name: string): boolean {
-  return !TRANSPORT.has(name) && (!roleTools(role).includes(name) || MEMBER_WORK_TOOLS.includes(name))
+  return !TRANSPORT.has(name) && name !== ROOT_TOOL && (!roleTools(role).includes(name) || MEMBER_WORK_TOOLS.includes(name))
 }
 
 export function roleToolRefusal(role: Role, name: string, args?: unknown, granted: readonly string[] = [], blocked: readonly string[] = [], allowedMcpServers: readonly string[] = []): string | undefined {

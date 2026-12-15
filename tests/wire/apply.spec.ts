@@ -2687,6 +2687,7 @@ describe('a2a plugin module surface', () => {
       // #1308: the team state document's keep window.
       superagentStateKeepDays: 2,
       superagentMemberSessionResetEnabled: false,
+      superagentMemberSessionResetExecute: false,
       superagentMemberSessionResetLogMiB: 0,
       superagentMemberSessionResetMaxAgeHours: 0,
     })

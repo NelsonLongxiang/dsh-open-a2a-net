@@ -21,7 +21,7 @@ import { scope as a2aScope } from '../a2a-watch.ts'
 import { parseMcpServers, type TeamMcpServer } from './team-mcp.ts'
 import { parseObserverDecisionRule, type ObserverDecisionRule } from './observer-decisions.ts'
 import { parseAssistantScope, restoreAssistantScope, type AssistantScopeRule } from './assistant-scope.ts'
-import { parseAssistantEvents, restoreAssistantEvents, type AssistantEventsRule } from './assistant-events.ts'
+import { parseAssistantEvents, parseTeamGoal, restoreAssistantEvents, restoreTeamGoal, type AssistantEventsRule, type TeamGoalRule } from './assistant-events.ts'
 
 /** The Sources this host runs. */
 export const SOURCES = ['workbench', 'a2a', 'github'] as const
@@ -118,6 +118,8 @@ export interface TeamSettings {
   readonly assistantScope?: AssistantScopeRule
   /** #931 R3a: whether the host tells the observer when the team stalls, piles up or waits on a card; off unless the owner turns it on. */
   readonly assistantEvents?: AssistantEventsRule
+  /** #931 R3c: team goal statement and cadence for `FOCUS`; absent unless the owner sets one, `updatedAt` is stamped by the host. */
+  readonly goal?: TeamGoalRule
   /** How long the router may take over a candidate before its Eval expires (upstream: re-queued twice, then unavailable). */
   readonly evalTimeoutMs: number
   /** Pause processing (upstream docs/003): Sources still record Triggers; Evals, dispatch and replies wait. */
@@ -368,6 +370,13 @@ export function parseSettings(raw: unknown, current: TeamSettings): { ok: true; 
     if (typeof parsed === 'string') return { ok: false, error: parsed }
     assistantEvents = parsed
   }
+  let goal = current.goal
+  if ('goal' in r) {
+    const parsed = parseTeamGoal(r.goal)
+    if (typeof parsed === 'string') return { ok: false, error: parsed }
+    // A request never sets updatedAt: keep the current stamp here, and the host stamps on save if changed.
+    goal = parsed === undefined ? undefined : { ...parsed, ...(current.goal?.updatedAt !== undefined ? { updatedAt: current.goal.updatedAt } : {}) }
+  }
   let autoApprove = current.autoApprove
   if ('autoApprove' in r) {
     const parsed = parseAutoApprove(r.autoApprove, current.autoApprove)
@@ -549,7 +558,7 @@ export function parseSettings(raw: unknown, current: TeamSettings): { ok: true; 
   const observers = current.observers ?? []
   const dispatch = 'dispatch' in r ? r.dispatch : current.dispatch ?? ''
   if (typeof dispatch !== 'string' || dispatch.length > DISPATCH_MAX) return { ok: false, error: `dispatch must be text of at most ${String(DISPATCH_MAX)} characters` }
-  return { ok: true, settings: { ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), ...(credentialAckMinutes !== undefined ? { credentialAckMinutes } : {}), ...(canvas !== undefined ? { canvas } : {}), ...(router !== undefined ? { router } : {}), ...(reviewer !== undefined ? { reviewer } : {}), members, remoteMembers: current.remoteMembers, ...(current.serves !== undefined ? { serves: current.serves } : {}), repos, allowed: { workbench, a2a, github }, bots: { a2a: bots }, acceptMode, rules, observers, profiles, dispatch: dispatch.trim(), maxConcurrent, ...(prepare !== undefined ? { prepare } : {}), ...(models !== undefined ? { models } : {}), ...(prompts !== undefined ? { prompts } : {}), sources: { workbench: wb, a2a: a, github: gh }, ...(githubIntake !== undefined ? { github: githubIntake } : {}), ...(extraTools !== undefined ? { extraTools } : {}), ...(approvers !== undefined ? { approvers } : {}), ...(blockedTools !== undefined ? { blockedTools } : {}), evalTimeoutMs, paused, ...(progressOff === true ? { progressOff: true as const } : {}), ...(observerCast === true ? { observerCast: true as const } : {}), ...(observerCardDraft === true ? { observerCardDraft: true as const } : {}), ...(observerTriggerRouter === true ? { observerTriggerRouter: true as const } : {}), ...(castOff !== undefined ? { castOff } : {}), ...(idleSweep === true ? { idleSweep: true as const } : {}), ...(decisionPush === true ? { decisionPush: true as const } : {}), ...(mcp !== undefined ? { mcp } : {}), ...(assistantMcpServers !== undefined ? { assistantMcpServers } : {}) } }
+  return { ok: true, settings: { ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), ...(goal !== undefined ? { goal } : {}), ...(credentialAckMinutes !== undefined ? { credentialAckMinutes } : {}), ...(canvas !== undefined ? { canvas } : {}), ...(router !== undefined ? { router } : {}), ...(reviewer !== undefined ? { reviewer } : {}), members, remoteMembers: current.remoteMembers, ...(current.serves !== undefined ? { serves: current.serves } : {}), repos, allowed: { workbench, a2a, github }, bots: { a2a: bots }, acceptMode, rules, observers, profiles, dispatch: dispatch.trim(), maxConcurrent, ...(prepare !== undefined ? { prepare } : {}), ...(models !== undefined ? { models } : {}), ...(prompts !== undefined ? { prompts } : {}), sources: { workbench: wb, a2a: a, github: gh }, ...(githubIntake !== undefined ? { github: githubIntake } : {}), ...(extraTools !== undefined ? { extraTools } : {}), ...(approvers !== undefined ? { approvers } : {}), ...(blockedTools !== undefined ? { blockedTools } : {}), evalTimeoutMs, paused, ...(progressOff === true ? { progressOff: true as const } : {}), ...(observerCast === true ? { observerCast: true as const } : {}), ...(observerCardDraft === true ? { observerCardDraft: true as const } : {}), ...(observerTriggerRouter === true ? { observerTriggerRouter: true as const } : {}), ...(castOff !== undefined ? { castOff } : {}), ...(idleSweep === true ? { idleSweep: true as const } : {}), ...(decisionPush === true ? { decisionPush: true as const } : {}), ...(mcp !== undefined ? { mcp } : {}), ...(assistantMcpServers !== undefined ? { assistantMcpServers } : {}) } }
 }
 
 const QUALIFIED_REF = /^[^/\s@]+\/[0-9a-f]{8}@[0-9a-f]{8}$/
@@ -568,7 +577,7 @@ export function parseRemoteMember(raw: unknown): RemoteMember | undefined {
  */
 export function parseStoredSettings(raw: unknown): { ok: true; settings: TeamSettings } | { ok: false; error: string } {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: 'settings must be an object' }
-  const { members: _members, remoteMembers: _remote, observers: _observers, serves, repos, profiles, observerDecides: savedObserverRule, assistantScope: savedScope, assistantEvents: savedEvents, ...rest } = raw as Record<string, unknown>
+  const { members: _members, remoteMembers: _remote, observers: _observers, serves, repos, profiles, observerDecides: savedObserverRule, assistantScope: savedScope, assistantEvents: savedEvents, goal: savedGoal, ...rest } = raw as Record<string, unknown>
   // Repositories are checked against the pool when the owner writes them; here only their shape, for whoever they name.
   const named = repos !== null && typeof repos === 'object' && !Array.isArray(repos) ? Object.keys(repos) : []
   const profiled = profiles !== null && typeof profiles === 'object' && !Array.isArray(profiles) ? Object.keys(profiles) : []
@@ -590,10 +599,11 @@ export function parseStoredSettings(raw: unknown): { ok: true; settings: TeamSet
   }
   const assistantScope = restoreAssistantScope(savedScope)
   const assistantEvents = restoreAssistantEvents(savedEvents)
+  const goal = restoreTeamGoal(savedGoal)
   const rule = parseObserverDecisionRule(savedObserverRule)
   const stamp = savedObserverRule !== null && typeof savedObserverRule === 'object' ? (savedObserverRule as { armedAt?: unknown }).armedAt : undefined
   const observerDecides = typeof rule === 'object' && typeof stamp === 'string' && Number.isFinite(Date.parse(stamp)) ? { ...rule, armedAt: stamp } : undefined
-  return { ok: true, settings: { ...parsed.settings, ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), members: [], remoteMembers: [], observers: [], ...(served !== undefined ? { serves: served } : {}) } }
+  return { ok: true, settings: { ...parsed.settings, ...(autoApprove !== undefined ? { autoApprove } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(assistantEvents !== undefined ? { assistantEvents } : {}), ...(goal !== undefined ? { goal } : {}), members: [], remoteMembers: [], observers: [], ...(served !== undefined ? { serves: served } : {}) } }
 }
 
 /**

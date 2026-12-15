@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** #838 (optional step): the read-only `a2a-net doctor` prints the host's own net-doctor answer and nothing else. */
 import { describe, expect, it } from 'vitest'
-import { doctorLines, show } from '../../cli/net-doctor.mjs'
+import { doctorLines, sanitizeDoctorReport, show } from '../../cli/net-doctor.mjs'
 
 const report = {
   ok: true,
@@ -85,5 +85,297 @@ describe('doctorLines', () => {
 
   it('cuts a very long value instead of flooding the terminal', () => {
     expect(show('x'.repeat(5000)).length).toBeLessThanOrEqual(240)
+  })
+
+  it('#838 S2f: omits pairedHosts and verifiedUnadmitted sections when absent or empty', () => {
+    const clean = doctorLines({ ok: true, rows: [], notes: [], findings: [], verifiedUnadmitted: [] }, 'http://h').join('\n')
+    expect(clean).not.toContain('paired hosts')
+    expect(clean).not.toContain('verified unadmitted callers')
+  })
+
+  it('#838 S2f: prints pairedHosts (none, active+revoked, and unreadable), projects valid origins, and replaces non-compliant URLs with fixed placeholder', () => {
+    const none = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: true, activeCount: 0, revokedCount: 0, peers: [] },
+    }, 'http://h').join('\n')
+    expect(none).toContain('paired hosts  none')
+
+    const populated = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: {
+        ok: true,
+        activeCount: 5,
+        revokedCount: 2,
+        peers: [
+          {
+            id: 'p1',
+            name: 'peer-valid',
+            team: 'beta',
+            baseUrl: 'https://b.example:3082/internal?token=QUERYSECRET#frag',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            publicKey: 'RAW_PUBLIC_KEY_SHOULD_NOT_APPEAR',
+          },
+          {
+            id: 'p2',
+            name: 'peer-old',
+            team: 'gamma',
+            baseUrl: 'http://old.example:3083',
+            fingerprint: 'cc33dd44',
+            pairedAt: '2026-12-10T10:00:00Z',
+            revokedAt: '2026-12-12T12:00:00Z',
+          },
+          {
+            id: 'p3',
+            name: 'peer-userinfo',
+            team: 'delta',
+            baseUrl: 'https://ops:p@TOPSECRET@u.example:3084/secret',
+            fingerprint: 'ee55ff66',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+          {
+            id: 'p4',
+            name: 'peer-noscheme',
+            team: 'eps',
+            baseUrl: 'b.example/secret-path?token=QS',
+            fingerprint: '11223344',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+          {
+            id: 'p5',
+            name: 'peer-ftp',
+            team: 'zeta',
+            baseUrl: 'ftp://u:p@c.example/p?x=1',
+            fingerprint: '55667788',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+          {
+            id: 'p6',
+            name: 'peer-empty',
+            team: 'eta',
+            baseUrl: '',
+            fingerprint: '9900aabb',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+        ],
+      },
+    }, 'http://h').join('\n')
+    // Honors server-reported counts (kills N7 when activeCount != peers.length).
+    expect(populated).toContain('paired hosts (5 active, 2 revoked):')
+    expect(populated).toContain('  https://b.example:3082  name=peer-valid  team=beta  key=aa11bb22  status=active')
+    expect(populated).toContain('  http://old.example:3083  name=peer-old  team=gamma  key=cc33dd44  status=revoked(2026-12-12T12:00:00Z)')
+    expect(populated).toContain('  (invalid origin)  name=peer-userinfo  team=delta  key=ee55ff66  status=active')
+    expect(populated).toContain('  (invalid origin)  name=peer-noscheme  team=eps  key=11223344  status=active')
+    expect(populated).toContain('  (invalid origin)  name=peer-ftp  team=zeta  key=55667788  status=active')
+    expect(populated).toContain('  (invalid origin)  name=peer-empty  team=eta  key=9900aabb  status=active')
+    for (const leaked of ['TOPSECRET', 'QUERYSECRET', '/internal', '#frag', 'secret-path', 'QS', 'ftp://', 'x=1', '***@', 'u.example', 'c.example', 'RAW_PUBLIC_KEY_SHOULD_NOT_APPEAR']) {
+      expect(populated, leaked).not.toContain(leaked)
+    }
+
+    const unreadable = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: false, code: 'unreadable' },
+    }, 'http://h').join('\n')
+    expect(unreadable).toContain('paired hosts  unreadable (unreadable)')
+  })
+
+  it('#838 S2f: prints verifiedUnadmitted callers with verified/CLI tags, strict origin projection, and newline collapse', () => {
+    const out = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      verifiedUnadmitted: [
+        {
+          caller: 'alpha\nFAKE-LINE',
+          callerOrigin: 'https://a.example:3081/secret-path?sig=ORIGSECRET#h',
+          signerFp8: 'deadbeef',
+          targetTeam: 'beta',
+          isCli: false,
+          count: 3,
+          lastAt: 1_700_000_000_000,
+        },
+        {
+          caller: 'ops-cli',
+          callerOrigin: 'http://cli.example:3089',
+          signerFp8: '1234abcd',
+          targetTeam: 'beta',
+          isCli: true,
+          count: 1,
+          lastAt: 1_700_000_001_000,
+        },
+        {
+          caller: 'bad-origin',
+          callerOrigin: 'd.example/p?k=V',
+          signerFp8: '00001111',
+          targetTeam: 'beta',
+          isCli: false,
+          count: -5,
+          lastAt: 1_700_000_002_000,
+        },
+        {
+          caller: 'userinfo-origin',
+          callerOrigin: 'https://u:pw@e.example:3090/x',
+          signerFp8: '22223333',
+          targetTeam: 'beta',
+          isCli: false,
+          count: 2,
+          lastAt: 1_700_000_003_000,
+        },
+      ],
+    }, 'http://h')
+    const joined = out.join('\n')
+    expect(joined).toContain('verified unadmitted callers (4) — signature verified, missing canvas/team admission on this host (read-only; draft an owner-confirmed admission blueprint if intended):')
+    expect(joined).toContain('[verified] alpha FAKE-LINE@deadbeef  origin=https://a.example:3081  target=beta  count=3x')
+    expect(joined).toContain('[verified CLI] ops-cli@1234abcd  origin=http://cli.example:3089  target=beta  count=1x')
+    // Non-compliant origin -> fixed placeholder; negative count -> ?x (kills N14).
+    expect(joined).toContain('[verified] bad-origin@00001111  origin=(invalid origin)  target=beta  count=?x')
+    expect(joined).toContain('[verified] userinfo-origin@22223333  origin=(invalid origin)  target=beta  count=2x')
+    for (const leaked of ['ORIGSECRET', '/secret-path', 'd.example', 'k=V', 'u:pw@', '***@', 'e.example', 'count=-5x']) {
+      expect(joined, leaked).not.toContain(leaked)
+    }
+    expect(out.some(l => l === 'FAKE-LINE')).toBe(false)
+  })
+
+  it('#838 S2f: survives malformed pairedHosts and verifiedUnadmitted shapes without throwing', () => {
+    const unprintable = Object.create(null)
+    expect(() => doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: true, activeCount: -1, revokedCount: 'x', peers: [null, 42, { baseUrl: unprintable, name: unprintable }] },
+      verifiedUnadmitted: [null, 'bad', { caller: unprintable, signerFp8: unprintable, count: -5 }],
+    } as never, 'http://h')).not.toThrow()
+    expect(() => doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: { ok: 'odd' },
+      verifiedUnadmitted: 'not-an-array',
+    } as never, 'http://h')).not.toThrow()
+  })
+
+  it('#838 S2f: sanitizeDoctorReport projects origins with fixed placeholder and strips raw key/secret fields for --json', () => {
+    const clean = {
+      ok: true,
+      rows: [],
+      findings: [],
+      pairedHosts: {
+        ok: true,
+        activeCount: 1,
+        revokedCount: 0,
+        peers: [{ id: 'p1', name: 'peer-b', team: 'beta', baseUrl: 'https://b.example:3082', fingerprint: 'aa11bb22', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null }],
+      },
+      verifiedUnadmitted: [
+        { caller: 'cli-peer/11223344', callerOrigin: 'https://c.example:3083', signerFp8: 'cc33dd44', targetTeam: 'alpha', isCli: true, count: 2, lastAt: 1_700_000_000_000 },
+      ],
+    }
+    expect(sanitizeDoctorReport(clean)).toEqual(clean)
+
+    const dirty = sanitizeDoctorReport({
+      ok: true,
+      rows: [],
+      findings: [],
+      apiKey: 'TOP_SECRET_API_KEY',
+      publicKey: 'TOP_LEVEL_PUBKEY',
+      pairedHosts: {
+        ok: true,
+        activeCount: 2,
+        revokedCount: 0,
+        secret: 'PAIRED_SECRET',
+        peers: [
+          {
+            id: 'p1',
+            name: 'peer-path',
+            team: 'beta',
+            baseUrl: 'https://b.example:3082/secret-path?q=1#frag',
+            fingerprint: 'aa11bb22',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            publicKey: 'MCowBQYDK2VwAyEA_RAW_PUB_1',
+            apiKey: 'PEER_API_KEY',
+          },
+          {
+            id: 'p2',
+            name: 'peer-userinfo',
+            team: 'gamma',
+            baseUrl: 'https://user:pw@u.example:3082/internal?token=SECRET#frag',
+            fingerprint: 'cc33dd44',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+            privateKey: 'PEER_PRIV_KEY',
+          },
+          {
+            id: 'p3',
+            name: 'peer-ftp',
+            team: 'delta',
+            baseUrl: 'ftp://f.example:21/x',
+            fingerprint: 'ee55ff66',
+            pairedAt: '2026-12-14T10:00:00Z',
+            revokedAt: null,
+          },
+        ],
+      },
+      verifiedUnadmitted: [
+        {
+          caller: 'cli-a/11223344',
+          callerOrigin: 'https://c.example:3083/private?sig=LEAK#h',
+          signerFp8: '11223344',
+          targetTeam: 'alpha',
+          isCli: true,
+          count: 1,
+          lastAt: 1_700_000_000_000,
+          signerKey: 'MCowBQYDK2VwAyEA_SIGNER_KEY',
+          secret: 'ROW_SECRET',
+        },
+        {
+          caller: 'cli-b/55667788',
+          callerOrigin: 'https://alice:hunter2@d.example:3084/p',
+          signerFp8: '55667788',
+          targetTeam: 'alpha',
+          isCli: false,
+          count: 2,
+          lastAt: 1_700_000_001_000,
+        },
+      ],
+    }) as Record<string, unknown>
+
+    expect(dirty.pairedHosts).toEqual({
+      ok: true,
+      activeCount: 2,
+      revokedCount: 0,
+      peers: [
+        { id: 'p1', name: 'peer-path', team: 'beta', baseUrl: 'https://b.example:3082', fingerprint: 'aa11bb22', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+        { id: 'p2', name: 'peer-userinfo', team: 'gamma', baseUrl: '(invalid origin)', fingerprint: 'cc33dd44', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+        { id: 'p3', name: 'peer-ftp', team: 'delta', baseUrl: '(invalid origin)', fingerprint: 'ee55ff66', pairedAt: '2026-12-14T10:00:00Z', revokedAt: null },
+      ],
+    })
+    expect(dirty.verifiedUnadmitted).toEqual([
+      { caller: 'cli-a/11223344', callerOrigin: 'https://c.example:3083', signerFp8: '11223344', targetTeam: 'alpha', isCli: true, count: 1, lastAt: 1_700_000_000_000 },
+      { caller: 'cli-b/55667788', callerOrigin: '(invalid origin)', signerFp8: '55667788', targetTeam: 'alpha', isCli: false, count: 2, lastAt: 1_700_000_001_000 },
+    ])
+    const serialized = JSON.stringify(dirty)
+    for (const leaked of ['TOP_SECRET_API_KEY', 'TOP_LEVEL_PUBKEY', 'PAIRED_SECRET', 'MCowBQYDK2VwAyEA', 'PEER_API_KEY', 'PEER_PRIV_KEY', 'ROW_SECRET', 'user:pw', 'alice:hunter2', 'token=SECRET', 'secret-path', 'sig=LEAK', 'ftp://', 'publicKey', 'privateKey', 'signerKey', 'apiKey', 'secret']) {
+      expect(serialized, leaked).not.toContain(leaked)
+    }
+
+    expect(sanitizeDoctorReport({ ok: true, pairedHosts: { ok: false, code: 'unreadable', publicKey: 'LEAK', raw: 'bad' } })).toEqual({
+      ok: true,
+      pairedHosts: { ok: false, code: 'unreadable' },
+    })
+    expect(sanitizeDoctorReport({ ok: true, pairedHosts: { ok: 'weird', secret: 'LEAK' } })).toEqual({
+      ok: true,
+      pairedHosts: { ok: false, code: 'unreadable' },
+    })
   })
 })

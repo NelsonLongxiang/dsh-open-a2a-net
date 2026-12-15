@@ -61,6 +61,7 @@ import { formatReceipt, holdsRow, parseReceipt, receiptExtras, receiptTaskId, ta
 import { holdsOpenTicket, readSelfChecks, readSeatNotes } from './superagent/host/self-check-read.ts'
 import { SuperagentHost, workerRemotes } from './superagent/host/index.ts'
 import { registerSuperagentTools } from './superagent/host/tools.ts'
+import { ActionJournal } from './superagent/host/action-identity.ts'
 import { createProgressiveDisclosure, effectiveToolName } from './superagent/host/progressive-wiring.ts'
 import { peerDeliveryId, peerMessageText, signPeerStatus, type PeerMessage } from './superagent/host/peer-channel.ts'
 import { ASSISTANT_PRESET, BUILDER_PRESET, RoleTools, scopeKeyOf, type RoleAgent } from './superagent/host/role-tools.ts'
@@ -160,7 +161,7 @@ import { registerBuilderIssueTools, registerBuilderTools, type InventoryInput } 
 import { hostDiffWiring } from './superagent/host/builder-diff-state.ts'
 import { BuilderRegistry } from './superagent/host/builder-registry.ts'; import { BLUEPRINT_REVIEW_TTL_MS, BuilderRequestStore, buildBlueprintView, delegateRequestIdFrom } from './superagent/host/builder-requests.ts'; import { BlueprintCardLedger, BlueprintCards } from './superagent/host/blueprint-card.ts'
 import { formatBlueprintCardState } from './superagent/host/blueprint-audit.ts'; import { readSeatStatus, lastTurnReason, seatQueuesOf } from './user-sessions.ts'
-import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE } from './superagent/host/member-session-reset.ts'
+import { collectMemberSessionResetReading, createCachedMemberSessionResetReader, INPLACE_RESET_PACKAGE, INPLACE_RESET_SERVICE, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS, MemberSessionResetRunner } from './superagent/host/member-session-reset.ts'
 import { registerBuilderFace } from './faces/builder.ts'
 import { registerConsentFace } from './faces/consent.ts'
 import { consentWaiting } from './superagent/host/consent-waiting.ts'
@@ -1249,10 +1250,41 @@ export function apply(ctx: Context, bootConfig: Config): void {
       a = next
     }
   }
-  ctx.on('tools/post-execute', (exec, result, next) => { const named = effectiveToolName(exec.name, exec.arguments); const via = result.isError ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch)$/.test(named) ? `${named}:error` : '') : toolTaint(named, result.value); if (via !== '') markLineage(exec.agent, via); return next() })
+  const actionJournal = new ActionJournal({ dir: join(home, 'a2a', 'action-journal') })
+  const sessionJournalChainOf = (agent: unknown, fallbackSession?: string): readonly string[] => {
+    const chain: string[] = []
+    const seen = new Set<string>()
+    let cur = agent as { id?: unknown; session?: { header?: { parentSession?: unknown; forkedFrom?: unknown } } } | undefined
+    for (let depth = 0; cur !== undefined && depth < 8; depth++) {
+      const id = typeof cur.id === 'string' && cur.id !== '' ? cur.id : undefined
+      if (id !== undefined && !seen.has(id)) { seen.add(id); chain.push(id) }
+      const header = cur.session?.header
+      const parent = typeof header?.parentSession === 'string' && header.parentSession !== ''
+        ? header.parentSession
+        : typeof header?.forkedFrom === 'string' && header.forkedFrom !== ''
+          ? header.forkedFrom
+          : undefined
+      if (parent === undefined || seen.has(parent)) break
+      seen.add(parent)
+      chain.push(parent)
+      cur = ctx.get('agents')?.get(parent as never) as typeof cur
+    }
+    if (chain.length === 0 && fallbackSession !== undefined && fallbackSession !== '') chain.push(fallbackSession)
+    return chain
+  }
+  ctx.on('tools/post-execute', (exec, result, next) => {
+    const named = effectiveToolName(exec.name, exec.arguments)
+    const errCode = !result.isError && result.value !== null && typeof result.value === 'object' ? (result.value as { code?: unknown }).code : undefined
+    const barrierUncertain = exec.name === 'a2a' && (errCode === 'journal-outcome-failed' || errCode === 'handler-error')
+    const via = result.isError || barrierUncertain
+      ? (/^a2a_(route|tasks|teams|status|probe|file_send|file_fetch|task_read)$/.test(named) ? `${named}:error` : barrierUncertain ? 'a2a:error' : '')
+      : toolTaint(named, result.value)
+    if (via !== '') markLineage(exec.agent, via)
+    return next()
+  })
   const nodeTasks = new NodeTasks(join(home, 'a2a'), { probe: githubProbe(), logger, onSettled: (node, p) => nodeBinder.remind(node, settledReminder(p)) })
   nodeTasks.schedule(ctx)
-  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id) } })
+  const nodeBinder = createNodeBinder({ store: nodeStore, bindings: nodeBindings, logger, joined: id => joinedSessions.has(id), joinedList: () => joinedSessions.list(), archived: id => archivedSessionFilter()?.(id) === true, live: id => liveRoots.get(id), tasksText: node => nodeTasks.render(node), pendingReminders: node => nodeTasks.takePending(node).map(settledReminder), selfUpdate: { store: nodeStore, queue: nodeReviews, taint: nodeTaint, events: agent => sessionEventsOf(agent as Agent), localSession: id => liveRoots.has(id) || joinedSessions.has(id), journal: actionJournal, sessionChain: (agent, session) => sessionJournalChainOf(agent, session) } })
   // No boot reconcile: a joined.json that failed to parse reads as empty, and ending every binding on that
   // reading would destroy them (the 3081 lesson). A stale row is harmless — mount checks joined itself.
   ctx.effect(() => joinedSessions.onChange(() => { nodeBinder.reconcile() }), 'a2a: node bindings follow join')
@@ -2205,6 +2237,62 @@ export function apply(ctx: Context, bootConfig: Config): void {
           remoteRowsInFlight = undefined
         })
     }
+    // #990 Slice 1/2: opt-in member session reset candidate reader (30s cache) + Slice 2 execution runner (both default off).
+    const memberResetPackagePaths = (): readonly string[] => {
+      const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
+      const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
+      return [join(resolveDshHome(), 'profiles', profileName, 'node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')]
+    }
+    const memberResetLiveSessionOf = (id: string): unknown => sessionNodes.get(id) ?? (() => { try { return ctx.get('agents')?.get(SessionId(id)) } catch { return undefined } })()
+    let memberResetCacheVersion = 0
+    const memberSessionResetRunner = new MemberSessionResetRunner({
+      enabled: () => config.superagentMemberSessionResetEnabled === true,
+      execute: () => config.superagentMemberSessionResetExecute === true,
+      logMiB: () => config.superagentMemberSessionResetLogMiB ?? 0,
+      maxAgeHours: () => config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      statePath: join(home, 'a2a', 'member-session-reset.json'),
+      service: () => ctx.get(INPLACE_RESET_SERVICE as never),
+      packageVersionPaths: memberResetPackagePaths,
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [],
+      logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf,
+      archived: id => archivedSessionFilter()?.(id) === true,
+      materializing: id => materializeInFlight.has(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: () => ctx.get('jobs' as never),
+      castQueueService: () => ctx.get('promptTemplates' as never),
+      goalsService: () => ctx.get('goals' as never),
+      resolveAgent: async id => {
+        const face = wakeFace()
+        if (face === undefined) return { error: { message: 'sessionController unavailable' } }
+        return face.resolveAgent(SessionId(id))
+      },
+      logger,
+      onAttempt: () => { memberResetCacheVersion += 1 },
+    })
+    if (config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true) {
+      ctx.effect(() => {
+        const timer = setInterval(() => { void memberSessionResetRunner.runOnce() }, MEMBER_SESSION_RESET_SWEEP_INTERVAL_MS)
+        timer.unref()
+        return () => { clearInterval(timer) }
+      }, 'a2a: member session reset runner')
+    }
+    const cachedMemberSessionResetRead = createCachedMemberSessionResetReader(() => collectMemberSessionResetReading({
+      enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
+      service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: memberResetPackagePaths(),
+      workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
+      sessionOf: memberResetLiveSessionOf, archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
+      seatQueues: id => { const agent = memberResetLiveSessionOf(id) as Agent | undefined; return agent === undefined ? undefined : seatQueuesOf(agent) },
+      jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
+      lastResetAt: id => memberSessionResetRunner.lastResetAtOf(id),
+      degradedSession: id => memberSessionResetRunner.isSessionDegraded(id),
+    }), { version: () => memberResetCacheVersion })
+    const readMemberSessionReset = () => {
+      const base = cachedMemberSessionResetRead()
+      return config.superagentMemberSessionResetEnabled === true && config.superagentMemberSessionResetExecute === true
+        ? { ...base, mode: 'execute' as const, execution: memberSessionResetRunner.status() }
+        : base
+    }
     whenWebServerSettled((webServer) => {
       // gh#77 B1: the admin faces live in src/faces/admin.ts.
       registerAdminFaces(webServer, {
@@ -2247,19 +2335,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         originClaimSources: () => originClaimSources(),
-        memberSessionReset: createCachedMemberSessionResetReader(() => {
-          const rawProfile = (() => { try { return (ctx.get('profileContext' as never) as { name?: unknown } | undefined)?.name } catch { return undefined } })()
-          const profileName = typeof rawProfile === 'string' && /^[A-Za-z0-9._-]+$/.test(rawProfile) ? rawProfile : 'default'
-          const pkgRel = join('node_modules', ...INPLACE_RESET_PACKAGE.split('/'), 'package.json')
-          return collectMemberSessionResetReading({
-            enabled: config.superagentMemberSessionResetEnabled === true, logMiB: config.superagentMemberSessionResetLogMiB ?? 0, maxAgeHours: config.superagentMemberSessionResetMaxAgeHours ?? 0,
-            service: ctx.get(INPLACE_RESET_SERVICE as never), packageVersionPaths: [join(resolveDshHome(), 'profiles', profileName, pkgRel)],
-            workloads: () => superagentTeams?.localMemberResetWorkloads() ?? [], logSizes: () => new Map(scanSessionLogList().map(row => [row.id, row.sizeBytes])),
-            sessionOf: id => sessionNodes.get(id), archived: id => archivedSessionFilter()?.(id) === true, materializing: id => materializeInFlight.has(id),
-            seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
-            jobsService: ctx.get('jobs' as never), castQueueService: ctx.get('promptTemplates' as never), goalsService: ctx.get('goals' as never),
-          })
-        }),
+        memberSessionReset: readMemberSessionReset,
         get unboundInboundCount() { return unboundInboundCount },
         get boundMissInboundCount() { return boundMissInboundCount },
         get boundMissRecent() { return boundMissRecent },
@@ -2809,7 +2885,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const superagentHost: SuperagentHost | undefined = superagentTeams?.primary
   // PR-D: the router and the members call only their role's tools — a host guard, whatever preset the session runs.
   // #909 S4w: the single `a2a` entry exists only while this switch is on; off, nothing below changes.
-  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure() : undefined
+  const progressive = config.superagentProgressiveDisclosure === true ? createProgressiveDisclosure({ journal: actionJournal }) : undefined
   const superagentRoleTools = new RoleTools({
     ...(progressive !== undefined ? { progressive: progressive.roleHooks } : {}),
     // superagent-builder TB1: a session under the builder preset that holds no team role is the team builder.
@@ -2944,7 +3020,12 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       // The credential-access audit: a team session's call that touches credentials or another session's files is recorded
       // and told to the owner; it is not refused here (the boundary is the owner's to set).
       const held = superagentRoleTools.heldBy(exec.agent as unknown as RoleAgent | undefined)
-      if (held !== undefined) { try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) } }
+      if (held !== undefined) {
+        const executorSession = exec.agent !== undefined ? String((exec.agent as { id: unknown }).id) : held.session
+        const rawCallId = (exec as { callId?: unknown }).callId
+        const traceRef = typeof rawCallId === 'string' && rawCallId !== '' ? rawCallId : undefined
+        try { superagentTeams!.ofSession(held.session)?.auditCall(held.session, held.role, exec.name, exec.arguments, { executorSession, ...(traceRef !== undefined ? { traceRef } : {}) }) } catch (error) { logger.warn('superagent: credential-access audit failed: %s', String(error)) }
+      }
       const refusal = superagentRoleTools.guard(exec.name, exec.agent as unknown as RoleAgent | undefined, exec.arguments)
       if (refusal !== undefined) (exec.agent !== undefined ? superagentTeams!.ofSession(String(exec.agent.id)) ?? superagentHost! : superagentHost!).noteRefusal('superagent-role-tools', { ...(exec.agent !== undefined ? { caller: String(exec.agent.id) } : {}), target: exec.name })
       return refusal

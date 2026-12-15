@@ -348,6 +348,30 @@ const bench = createWorkbench({
       try { return await res.json() as Record<string, unknown> } catch { return { ok: false, error: `HTTP ${res.status}` } }
     },
   },
+  // #838 S2e: browser-owner host-pairing panel (GET/POST /__dsh_a2a/pair; host enforces browser-owner-only).
+  hostPairings: {
+    async read() {
+      try {
+        const res = await controlFetch('/__dsh_a2a/pair', { cache: 'no-store' })
+        try { return { status: res.status, body: await res.json() as Record<string, unknown> } } catch { return { status: res.status, body: {} } }
+      } catch {
+        return { status: 0, body: { ok: false, error: '主机不可达，请确认本机服务已启动' } }
+      }
+    },
+    async act(body) {
+      try {
+        const res = await controlFetch('/__dsh_a2a/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        let parsed: Record<string, unknown>
+        try { parsed = await res.json() as Record<string, unknown> } catch { parsed = { ok: false, error: `HTTP ${res.status}` } }
+        if (res.ok && parsed.ok === true && (body.action === 'accept' || body.action === 'revoke' || body.action === 'unpair')) {
+          void poll()
+        }
+        return { status: res.status, body: parsed }
+      } catch {
+        return { status: 0, body: { ok: false, error: '主机不可达，操作未确认，请刷新核对' } }
+      }
+    },
+  },
   async requestRecovery(body) {
     const res = await controlFetch('/__dsh_a2a/request-recovery', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     return recoveryOwnerResponse(res)
@@ -513,6 +537,7 @@ const bench = createWorkbench({
   },
 })
 app.appendChild(bench.root)
+void bench.refreshHostPairings()
 // 0.6.13: board node picks now resolve against the live bench state.
 openNodeChat = (id) => { bench.openNodeChat(id) }
 
