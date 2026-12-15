@@ -70,6 +70,16 @@ describe('#282 S1 admin refusals carry one next step', () => {
     expect(face.left).not.toHaveBeenCalled()
   })
 
+  it('leave that cannot persist joined.json: 503 leave-failed and sessionNodes keeps the mounted node', async () => {
+    const sessionNodes = new Map([['session-a', { id: 'session-a' }]])
+    const face = mount({
+      sessionNodes,
+      joinedSessions: { has: () => true, add: () => {}, remove: () => { throw new Error('EACCES: read-only') } },
+    })
+    expect(await face.call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 503, body: refusal('leave-failed', 'Error: EACCES: read-only') })
+    expect(sessionNodes.has('session-a')).toBe(true)
+  })
+
   it('a leave that works carries neither code nor next', async () => {
     expect(await mount().call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 200, body: { id: 'session-a' } })
   })

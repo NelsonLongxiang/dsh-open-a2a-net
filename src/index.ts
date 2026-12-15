@@ -43,7 +43,7 @@ import { LayoutStore } from './layout-store.ts'
 import { peerLinkDisplay } from './peer-link-display.ts'
 import { canvasOwners, canvasFailure } from './canvas-discovery.ts'
 import { fileURLToPath } from 'node:url'
-import { JoinedSessions } from './joined-store.ts'
+import { JoinedSessions, type JoinedReloadResult } from './joined-store.ts'
 import { createHandoverWake } from './handover-wake.ts'
 import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
@@ -1422,6 +1422,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
    * is the addressed target by definition).
    * @returns the wake outcome: a flight, or the reason none was started.
    */
+  /**
+   * #1408: deterministically reconcile in-memory join intents and mounted session nodes
+   * against `joined.json`.
+   * - Valid disk snapshot: updates in-memory intents to the snapshot and unmounts any
+   *   mounted `sessionNodes` no longer named on disk (reconciling reverse divergence at
+   *   every join-reading seam, independent of request order).
+   * - Absent or corrupt/unreadable file: preserves in-memory intents and mounted
+   *   `sessionNodes` unchanged (for corrupt files, `joinedSessions.isCorrupt()` stays true
+   *   and `pruneCanvasMemberships()` holds).
+   */
+  const syncJoinedFromDisk = (): JoinedReloadResult => {
+    const status = joinedSessions.reload()
+    if (status === 'valid') {
+      for (const mountedId of [...sessionNodes.keys()]) {
+        if (!joinedSessions.has(mountedId)) {
+          sessionNodes.delete(mountedId)
+          nodeBinder.suspend(mountedId)
+          logger.info(`a2a: joined.json no longer names ${id8(mountedId)}; unmounted its session node`)
+        }
+      }
+    }
+    return status
+  }
+
   /** Whether the team names a joined session of this host that is running but archived, its node still mounted or not. */
   const runsArchived = (team: string, skipId?: string): boolean => {
     const isArchived = archivedSessionFilter()
@@ -1433,18 +1457,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
 
   const wakeColdTeam = (team: string, skipId?: string): ColdWake => {
-    // F7 (wake-intent self-heal): a boot-time transient can prune the
-    // in-memory intent while joined.json still holds it (memory/file
-    // divergence — the live repro on 0.5.40). The persisted file is the
-    // durable source of the user's gesture: if the in-memory match fails,
-    // reload once and retry before giving up.
-    const matchJoined = (): string | undefined =>
-      joinedSessions.list().find(entry => !liveRoots.has(entry) && `${config.team}/${id8(entry)}` === team)
-    let aliasId = matchJoined()
-    if (aliasId === undefined) {
-      joinedSessions.reload()
-      aliasId = matchJoined()
-    }
+    // F7 / #1408: reconcile with joined.json up front so forward and reverse divergence
+    // converge deterministically regardless of request order.
+    syncJoinedFromDisk()
+    const aliasId = joinedSessions.list().find(entry => !liveRoots.has(entry) && `${config.team}/${id8(entry)}` === team)
     const isArchived = archivedSessionFilter()
     let id: string | undefined = aliasId
     if (id !== undefined) {
@@ -1566,6 +1582,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   const pruneArchivedJoins = (): void => {
     remountRestored()
+    syncJoinedFromDisk()
     syncJoinedLiveRoots()
     const isArchived = archivedSessionFilter()
     if (isArchived === undefined) return
@@ -1784,12 +1801,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     if (!team.startsWith(prefix)) return undefined
     const suffix = team.slice(prefix.length)
     remountRestored()
+    syncJoinedFromDisk()
     // #1408: a running seat whose join intent never got its node is live, not missing.
-    const liveMatches = [...liveRoots.keys()].filter(id => id8(id) === suffix && !sessionNodes.has(id))
-    if (liveMatches.length > 0) {
-      // F7's self-heal, as the cold wake does it: the file may hold an intent memory lost.
-      if (!liveMatches.some(id => joinedSessions.has(id))) joinedSessions.reload()
-      for (const id of liveMatches) syncJoinedLiveRoots(id)
+    for (const id of liveRoots.keys()) {
+      if (id8(id) === suffix && !sessionNodes.has(id)) syncJoinedLiveRoots(id)
     }
     const isArchived = archivedSessionFilter()
     return [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
@@ -1801,11 +1816,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
    */
   function deliverableNode(id: string): Agent | undefined {
     remountRestored()
-    // #1408: a joined seat that is running without its node takes the handover too (reread joined.json on miss).
-    if (!sessionNodes.has(id) && liveRoots.has(id)) {
-      if (!joinedSessions.has(id)) joinedSessions.reload()
-      syncJoinedLiveRoots(id)
-    }
+    syncJoinedFromDisk()
+    // #1408: a joined seat that is running without its node takes the handover too.
+    if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
   }
 
@@ -2543,7 +2556,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -2688,6 +2701,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
           // without the listing a cross-node caller has no candidate and
           // the wake never fires.
           // #1408: a joined seat running without its node is published as live, not left out of both kinds of row.
+          syncJoinedFromDisk()
           syncJoinedLiveRoots()
           const isArchived = archivedSessionFilter()
           // Discovery invisibility for unjoined sessions (owner ruling B,
@@ -2832,7 +2846,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
   const wakeForHandover = createHandoverWake({
     enabled: () => config.superagentWakeColdMembers === true,
-    joined: id => { if (!joinedSessions.has(id)) joinedSessions.reload(); return joinedSessions.has(id) },
+    joined: id => { syncJoinedFromDisk(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
     materialize: id => { lastWakeDemandAt = Date.now(); return materializeOnce(id) },
@@ -4926,18 +4940,20 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // cold joined seats, never an unjoined session); a joined seat that runs without its node gets the node on first
     // touch instead of reading as not live.
     const ownerFaceSeat = (id: string): Agent | undefined => {
-      if (!sessionNodes.has(id) && liveRoots.has(id)) {
-        if (!joinedSessions.has(id)) joinedSessions.reload()
-        syncJoinedLiveRoots(id)
-      }
+      syncJoinedFromDisk()
+      if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
       return sessionNodes.get(id)
     }
     const ownerFaceSeats = {
       has: (id: string): boolean => ownerFaceSeat(id) !== undefined,
       get: (id: string): Agent | undefined => ownerFaceSeat(id),
-      keys: (): Iterable<string> => sessionNodes.keys(),
+      keys: (): Iterable<string> => { syncJoinedFromDisk(); return sessionNodes.keys() },
     }
-    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    const ownerFaceJoined = {
+      has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
+      list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
+    }
+    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
@@ -6152,7 +6168,10 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     // (same shape as a member slot) passed down by routeTrunk; the host face
     // passes none and never exempts.
     const callerNodeId = originAgentId
-    let teamIsLocal = team === config.team
+    // #1408: reconcile with joined.json before deciding locality so forward and reverse divergence
+    // converge deterministically (parity with /a2a/direct and owner faces).
+    syncJoinedFromDisk()
+    const teamIsLocal = team === config.team
       || resolveAgentForTeam(team) !== undefined
       || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
       // Issue #41 (self-route rule on canvas tiers): the initiator's own
@@ -6161,13 +6180,6 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
       // #1291: a canvas whose only local member is archived is still this host's to answer, with the archive remedy.
       || (canvasName !== undefined && runsArchived(team, callerNodeId))
-    // #1408: a cold seat whose join intent was restored in joined.json after boot must not be short-circuited
-    // before wakeColdTeam() gets to reload and wake it (parity with /a2a/direct).
-    if (!teamIsLocal && canvasName === undefined && team.startsWith(`${config.team}/`)) {
-      joinedSessions.reload()
-      teamIsLocal = resolveAgentForTeam(team) !== undefined
-        || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
-    }
     // gh#45 CLI mailbox: a delivery targeting a DEPOSITED CLI handle is
     // local by definition — it lands in the deposit's mailbox (the CLI
     // polls while alive; receipts and messages never wake anything).

@@ -136,6 +136,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly nodeMetadataOf: (agent: Agent) => { name: string; description: string; workspace?: string }
   readonly canvasTeamOf: (name: string) => string
   readonly archivedSessionFilter: () => ((id: string) => boolean) | undefined
+  readonly syncJoinedFromDisk?: () => void
   readonly pruneArchivedJoins: () => void
   readonly pruneCanvasMemberships: () => void
   // Read at use time through `d` (accessors onto index.ts's bindings).
@@ -695,12 +696,20 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       readJsonBody(req, res, (body) => {
         const id = typeof body.id === 'string' ? body.id : ''
         // gh#131: read while the session is still joined — its own handle reads as it only then.
-        try { if (id !== '') d.revokeCanvasMember(id, 'leave') } catch (error) {
+        // #1408: sync disk-only intents before revoking canvas membership, persist the leave
+        // BEFORE dropping sessionNodes, and refuse (503 leave-failed) if persistence fails so
+        // memory, mounted nodes, and joined.json cannot drift into a resurrectable half-state.
+        try {
+          if (id !== '') {
+            d.syncJoinedFromDisk?.()
+            d.revokeCanvasMember(id, 'leave')
+            joinedSessions.remove(id)
+            sessionNodes.delete(id)
+          }
+        } catch (error) {
           const payload = JSON.stringify({ ok: false, code: 'leave-failed', error: String(error), next: adminRefusalNext('leave-failed') })
           res.writeHead(503, { 'Content-Type': 'application/json' }); res.end(payload); return
         }
-        if (id !== '') sessionNodes.delete(id)
-        joinedSessions.remove(id)
         // Leaving the network leaves every canvas team too: membership
         // without join consent would be a routing backdoor — and so does
         // a membership a fleet edit stored by the session's handle.

@@ -8,8 +8,27 @@ import { mkdtempSync } from '../temp-dirs.ts'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+const writeFault = { prefix: '' }
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    writeFileSync: (file: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
+      if (writeFault.prefix !== '' && typeof file === 'string' && file.startsWith(writeFault.prefix)) {
+        throw Object.assign(new Error('injected unwritable joined.json'), { code: 'EACCES' })
+      }
+      return (fs.writeFileSync as (...args: unknown[]) => unknown)(file, ...rest)
+    },
+  }
+})
+
 import { JOIN_CAP, JoinedSessions } from '../../src/joined-store.ts'
+
+afterEach(() => {
+  writeFault.prefix = ''
+})
 
 /** A fresh persistence path under a per-test directory. */
 function storePath(): string {
@@ -190,5 +209,70 @@ describe('JoinedSessions persistence', () => {
     store.remove('agent-1')
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-2'] })
     expect(readdirSync(join(path, '..'))).toEqual(['joined.json'])
+  })
+
+  it('#1408: remove fails closed on disk write failure without mutating memory or notifying listeners', () => {
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    store.add('agent-1')
+    store.add('agent-2')
+    const changes = vi.fn()
+    store.onChange(changes)
+    writeFault.prefix = path
+    expect(() => store.remove('agent-1')).toThrow(/injected unwritable joined\.json/)
+    expect(store.has('agent-1')).toBe(true)
+    expect(store.list()).toEqual(['agent-2', 'agent-1'])
+    expect(changes).not.toHaveBeenCalled()
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-2', 'agent-1'] })
+    // Clearing the fault lets a retried remove succeed cleanly.
+    writeFault.prefix = ''
+    store.remove('agent-1')
+    expect(store.has('agent-1')).toBe(false)
+    expect(store.list()).toEqual(['agent-2'])
+    expect(changes).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-2'] })
+  })
+
+  it('#1408: remove deletes an intent that exists only on disk while preserving other disk intents', () => {
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    expect(store.list()).toEqual([])
+    seedFile(path, JSON.stringify({ sessions: ['agent-disk-only', 'agent-keep'] }))
+    store.remove('agent-disk-only')
+    expect(store.has('agent-disk-only')).toBe(false)
+    expect(store.list()).toEqual(['agent-keep'])
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-keep'] })
+    expect(store.reload()).toBe('valid')
+    expect(store.has('agent-disk-only')).toBe(false)
+    expect(store.list()).toEqual(['agent-keep'])
+  })
+
+  it('#1408: remove fails closed when joined.json is corrupt without dropping memory or overwriting the file', () => {
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    store.add('agent-1')
+    writeFileSync(path, '{"sessions":["broken', 'utf8')
+    expect(() => store.remove('agent-1')).toThrow(/cannot persist leave/)
+    expect(store.isCorrupt()).toBe(true)
+    expect(store.has('agent-1')).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('{"sessions":["broken')
+  })
+
+  it('#1408: reload reports valid, absent, corrupt and memory-only outcomes accurately', () => {
+    expect(new JoinedSessions('').reload()).toBe('memory-only')
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    expect(store.reload()).toBe('absent')
+    store.add('agent-1')
+    expect(store.reload()).toBe('valid')
+    rmSync(path)
+    expect(store.reload()).toBe('absent')
+    expect(store.list()).toEqual(['agent-1'])
+    writeFileSync(path, 'not-json', 'utf8')
+    expect(store.reload()).toBe('corrupt')
+    expect(store.list()).toEqual(['agent-1'])
+    writeFileSync(path, JSON.stringify({ sessions: [] }), 'utf8')
+    expect(store.reload()).toBe('valid')
+    expect(store.list()).toEqual([])
   })
 })

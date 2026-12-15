@@ -6,9 +6,23 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+
+const joinedWriteFault = { prefix: '' }
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    writeFileSync: (file: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
+      if (joinedWriteFault.prefix !== '' && typeof file === 'string' && file.startsWith(joinedWriteFault.prefix)) {
+        throw Object.assign(new Error('injected unwritable joined.json'), { code: 'EACCES' })
+      }
+      return (fs.writeFileSync as (...args: unknown[]) => unknown)(file, ...rest)
+    },
+  }
+})
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -104,11 +118,26 @@ async function mount(
 
 const mounted: Array<() => Promise<void>> = []
 afterEach(async () => {
+  joinedWriteFault.prefix = ''
   while (mounted.length > 0) await (mounted.pop() as () => Promise<void>)()
 })
 
 const getState = async (port: number): Promise<Record<string, unknown>> =>
   await (await fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/state`)).json() as Record<string, unknown>
+
+const postJson = async (port: number, path: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
+  const res = await fetch(`http://127.0.0.1:${String(port)}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  return { status: res.status, body: await res.json() as Record<string, unknown> }
+}
+
+const getOwnerState = async (port: number, id: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+  const res = await fetch(`http://127.0.0.1:${String(port)}/__dsh_a2a/user/session/state?id=${id}`, { headers: mockGuiLogin() })
+  return { status: res.status, body: await res.json() as Record<string, unknown> }
+}
 
 const canvasMembers = (home: string): string[] =>
   (JSON.parse(readFileSync(join(home, 'a2a', 'canvas.json'), 'utf8')) as { teams: Array<{ members: string[] }> }).teams.flatMap(team => team.members)
@@ -288,5 +317,139 @@ describe('#1408 joined roster at the host', () => {
     const archived = await ownerState('session-ffff6666')
     expect(archived.status).toBe(200)
     expect(archived.body).toMatchObject({ ok: true, id: 'session-ffff6666', live: false })
+  })
+
+  it('formal /__dsh_a2a/leave removes the seat and immediate owner/route access does not resurrect it', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-1ea01111')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-1ea01111' })).status).toBe(200)
+    expect((await getOwnerState(m.port, 'session-1ea01111')).status).toBe(200)
+    expect((await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/1ea01111', message: 'before leave' }, noAgent()) as { ok: boolean }).ok).toBe(true)
+    expect(seat.steer).toHaveBeenCalledTimes(1)
+
+    const left = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-1ea01111' })
+    expect(left).toEqual({ status: 200, body: { id: 'session-1ea01111' } })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: [] })
+
+    // Immediate owner face and route accesses see the seat as gone and never remount it.
+    const afterOwner = await getOwnerState(m.port, 'session-1ea01111')
+    expect(afterOwner.status).toBe(404)
+    expect(afterOwner.body).toMatchObject({ ok: false, code: 'unknown-session' })
+    const afterRoute = await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/1ea01111', message: 'after leave' }, noAgent()) as { ok: boolean }
+    expect(afterRoute.ok).toBe(false)
+    expect(seat.steer).toHaveBeenCalledTimes(1)
+  })
+
+  it('/__dsh_a2a/leave fails closed with 503 leave-failed when joined.json cannot be persisted, keeping memory and mounted node intact', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-fa112222')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-fa112222' })).status).toBe(200)
+
+    // Inject write failure on joined.json: leave must refuse and must not drop memory or sessionNodes.
+    joinedWriteFault.prefix = join(m.home, 'a2a', 'joined.json')
+    const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
+    expect(failed.status).toBe(503)
+    expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-fa112222'] })
+    const stillLive = await getOwnerState(m.port, 'session-fa112222')
+    expect(stillLive.status).toBe(200)
+    expect(stillLive.body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
+    const stateRow = ((await getState(m.port)).sessions as Array<{ id: string; joined?: boolean }>).find(r => r.id === 'session-fa112222')
+    expect(stateRow?.joined).toBe(true)
+
+    // Once persistence recovers, retrying the exact same leave succeeds and clears disk + memory.
+    joinedWriteFault.prefix = ''
+    const retried = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
+    expect(retried).toEqual({ status: 200, body: { id: 'session-fa112222' } })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: [] })
+    expect((await getOwnerState(m.port, 'session-fa112222')).status).toBe(404)
+  })
+
+  it('/__dsh_a2a/leave removes a disk-only join intent that is absent from memory without dropping sibling intents', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const diskOnly = makeAgent('session-d15c3333')
+    const keepSeat = makeAgent('session-ceeb4444')
+    answering(m.ctx, diskOnly)
+    answering(m.ctx, keepSeat)
+    for (const agent of [diskOnly, keepSeat]) {
+      m.agents.agents.push(agent)
+      m.ctx.emit('agent/created', { agent })
+    }
+    // Neither seat is in memory or sessionNodes; both exist only on disk.
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['session-d15c3333', 'session-ceeb4444'] }), 'utf8')
+    const left = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-d15c3333' })
+    expect(left).toEqual({ status: 200, body: { id: 'session-d15c3333' } })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-ceeb4444'] })
+    // Subsequent direct queries never resurrect diskOnly, while keepSeat remains joined.
+    expect((await getOwnerState(m.port, 'session-d15c3333')).status).toBe(404)
+    expect((await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/d15c3333', message: 'gone' }, noAgent()) as { ok: boolean }).ok).toBe(false)
+    expect(diskOnly.steer).not.toHaveBeenCalled()
+    expect((await getOwnerState(m.port, 'session-ceeb4444')).body).toMatchObject({ ok: true, id: 'session-ceeb4444', live: true })
+  })
+
+  it('reverse divergence: valid disk snapshot removing a mounted seat converges deterministically on direct access without an unrelated miss', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seatA = makeAgent('session-aaaa5555')
+    const seatB = makeAgent('session-bbbb5555')
+    answering(m.ctx, seatA)
+    answering(m.ctx, seatB)
+    for (const agent of [seatA, seatB]) {
+      m.agents.agents.push(agent)
+      m.ctx.emit('agent/created', { agent })
+    }
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-aaaa5555' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-bbbb5555' })).status).toBe(200)
+    // Externally write a valid snapshot removing only seatA while both are still mounted in memory.
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['session-bbbb5555'] }), 'utf8')
+    // Direct owner face query on seatA converges immediately (no prior miss on any other seat), while seatB stays live.
+    const ownerA = await getOwnerState(m.port, 'session-aaaa5555')
+    expect(ownerA.status).toBe(404)
+    expect(ownerA.body).toMatchObject({ ok: false, code: 'unknown-session' })
+    expect((await getOwnerState(m.port, 'session-bbbb5555')).body).toMatchObject({ ok: true, id: 'session-bbbb5555', live: true })
+    // Now remove seatB on disk and hit a2a_route directly (no prior owner face or state call).
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: [] }), 'utf8')
+    const routeB = await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/bbbb5555', message: 'removed on disk' }, noAgent()) as { ok: boolean }
+    expect(routeB.ok).toBe(false)
+    expect(seatB.steer).not.toHaveBeenCalled()
+    const sessions = (await getState(m.port)).sessions as Array<{ id: string; joined?: boolean }>
+    expect(sessions.find(r => r.id === 'session-aaaa5555')?.joined).toBe(false)
+    expect(sessions.find(r => r.id === 'session-bbbb5555')?.joined).toBe(false)
+  })
+
+  it('reverse divergence boundaries: absent or corrupt joined.json preserves in-memory intents and mounted seats', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seat = makeAgent('session-ceea6666')
+    answering(m.ctx, seat)
+    m.agents.agents.push(seat)
+    m.ctx.emit('agent/created', { agent: seat })
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-ceea6666' })).status).toBe(200)
+
+    // Boundary 1: missing file preserves memory & mounted node, corrupt flag stays false.
+    rmSync(join(m.home, 'a2a', 'joined.json'))
+    expect((await getOwnerState(m.port, 'session-ceea6666')).body).toMatchObject({ ok: true, id: 'session-ceea6666', live: true })
+    expect((await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/ceea6666', message: 'absent file' }, noAgent()) as { ok: boolean }).ok).toBe(true)
+    const stateAbsent = await getState(m.port)
+    expect(stateAbsent.joinedStore).toMatchObject({ count: 1, corrupt: false })
+    expect((stateAbsent.sessions as Array<{ id: string; joined?: boolean }>).find(r => r.id === 'session-ceea6666')?.joined).toBe(true)
+
+    // Boundary 2: corrupt file preserves memory & mounted node, flags corrupt: true.
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), '{"sessions":["session-ceea6666', 'utf8')
+    expect((await getOwnerState(m.port, 'session-ceea6666')).body).toMatchObject({ ok: true, id: 'session-ceea6666', live: true })
+    expect((await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/ceea6666', message: 'corrupt file' }, noAgent()) as { ok: boolean }).ok).toBe(true)
+    expect(seat.steer).toHaveBeenCalledTimes(2)
+    const stateCorrupt = await getState(m.port)
+    expect(stateCorrupt.joinedStore).toMatchObject({ count: 1, corrupt: true })
+    expect((stateCorrupt.sessions as Array<{ id: string; joined?: boolean }>).find(r => r.id === 'session-ceea6666')?.joined).toBe(true)
   })
 })
