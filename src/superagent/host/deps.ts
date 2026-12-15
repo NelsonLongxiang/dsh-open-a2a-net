@@ -148,6 +148,14 @@ export interface SuperagentHostDeps {
   readonly yglEvidenceProbe?: import('./assistant-events-runner.ts').YglEvidenceProbe
   /** #931 R3c: optional timeout (ms) for async `yglEvidenceProbe`. */
   readonly yglProbeTimeoutMs?: number
+  /** #931 R3e: optional post-hoc verification/review signals for the assistant self-scorecard; absent layers stay explicitly `unavailable`. */
+  readonly scorecardSignals?: () => {
+    readonly reviewedCount?: number
+    readonly adoptedCount?: number
+    readonly interruptedGoodDirectionCount?: number
+    readonly checkedCount?: number
+    readonly falseCompletionCount?: number
+  } | undefined
   /** #931 R1e: a loaded session's waiting messages, queued for its next turn and steered into this one; undefined when unread. */
   readonly seatQueues?: (sessionId: string) => { readonly queued: number; readonly steered: number } | undefined
   /** #931 R1e: the reason kind of a loaded session's newest finished turn. */
