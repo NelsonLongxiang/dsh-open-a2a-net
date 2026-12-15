@@ -94,6 +94,8 @@ Canvas rows in `a2a-net teams` carry an owner-qualified id, `<zone>/canvas/<name
 
 `a2a-net tasks --json` returns the existing `pending`, `dead`, and `archived` arrays plus `settlement` and `conservation` copied unchanged from `/__dsh_a2a/state`. These blocks include the lifetime `settlement.refusalsTotal`, refusal ring and mode, and the host conservation verdict/counters/duplicate ids. Older hosts omit a block they do not expose; the CLI does not manufacture zero counters or a passing verdict. Plain `tasks` appends a conservation line (`conserved`, `delta`) and a settlement line (`mode`, `refusalsTotal`, `offChain`) when the respective block exists, and a further `enforce refused` line (reason and blockers) when the settlement block carries `enforceRefused`; plain lists cap at 20 rows per section.
 
+`a2a-net tasks --task <id>` narrows `pending`, `dead`, and `archived` to the single retained task id across all three ledger tiers (never truncated by the 20-row plain cap; cannot combine with `--readiness`). With `--json`, it returns `{ taskId, pending, dead, archived, ... }` plus the host's `settlement` / `forward` / `conservation` blocks unchanged; without `--json`, it prints `[tasks] no retained ledger row for task <id>` when no retained tier holds that id. Useful alongside `a2a-net inbox --task <id>` for single-task `#57` cross-host reconciliation on both the home and target hosts.
+
 ## Files (#91 file channel)
 
 Files do not go through session messages: use the file channel below, never JPFILE-PART/base64 chunks in `route`. Any JPFILE-PART message is refused with `-32008` / `file-channel-required` and `advice.reason: use-file-channel` carrying the send commands; nothing is delivered.
