@@ -35,7 +35,7 @@ import { reminderView } from '../reconciliation-state.ts'
 import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, validRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
 import { qualifiedCanvasId } from '../canvas-id.ts'
 import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './canvas-notify.ts'
-import { CLI_HANDLE_RE, verifyAdmissionQuery, type CliDepositStore } from '../cli-deposit.ts'
+import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, type CliDepositStore } from '../cli-deposit.ts'
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
@@ -743,14 +743,21 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const verdict = d.admissionRecheck(caller, handle, ingress === 'local', task)
             payload = JSON.stringify({ ok: true, admitted: verdict.ok, ...(verdict.ok ? { rule: verdict.rule } : {}) })
           }
-        } else if (action === 'revoke') {
-          payload = JSON.stringify({ ok: cliDeposits.revoke(typeof (body as { handle?: unknown }).handle === 'string' ? (body as { handle: string }).handle : '') })
-        } else if (action === 'inbox') {
-          const handle = typeof (body as { handle?: unknown }).handle === 'string' ? (body as { handle: string }).handle : ''
-          // gh#113: seq bounds and the loss counter ride beside the rows; after_seq trims to newer rows.
-          const after = (body as { after_seq?: unknown }).after_seq
-          const box = cliDeposits.readMailbox(handle, typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined)
-          payload = JSON.stringify({ ok: true, ...box })
+        } else if (action === 'revoke' || action === 'inbox') {
+          const q = body as { handle?: unknown; after_seq?: unknown; ts?: unknown; sig?: unknown }
+          const handle = typeof q.handle === 'string' ? q.handle : ''
+          const after = action === 'inbox' ? q.after_seq : undefined
+          const afterSeq = typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined
+          if (typeof q.ts !== 'number' || !Number.isFinite(q.ts) || typeof q.sig !== 'string' || q.sig === '') {
+            payload = JSON.stringify({ ok: false, code: 'cli-signature-required', error: `cli-deposit ${action} requires a handle signature — upgrade your a2a-net CLI`, next: adminRefusalNext('cli-signature-required') })
+          } else {
+            const badAfter = after !== undefined && afterSeq === undefined
+            const key = cliDepositPublicKey(cliDeposits, handle)
+            const signed = !badAfter && handle !== '' && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now())
+            payload = JSON.stringify(signed
+              ? (action === 'revoke' ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...cliDeposits.readMailbox(handle, afterSeq) })
+              : { ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${action} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
+          }
         } else {
           payload = JSON.stringify({ ok: true, deposits: cliDeposits.list().map(row => ({ handle: row.handle, name: row.name, depositedAt: row.depositedAt, expiresAt: row.expiresAt })) })
         }
@@ -1175,6 +1182,8 @@ export function adminRefusalNext(code: string): string {
     case 'fleet-peer-not-json': return 'check that the URL reaches the peer itself; upgrade that peer, or change its teams on that host directly'
     case 'fleet-failed': return 'the operation may or may not have reached the peer: re-read that peer\'s canvas before sending it again'
     case 'cli-publish': return 'clear what the error names (agent name, card signature or handle; a handle held by another key must be revoked first), then publish a freshly signed card'
+    case 'cli-signature-required': return 'upgrade a2a-net CLI to a version that signs cli-deposit inbox and revoke requests with the handle key'
+    case 'cli-signature-invalid': return 'sign the request with this handle\'s deposited key and a current timestamp (within 5 minutes), or publish this handle first with `a2a-net publish`'
     case 'canvas-cli-member': return 'send name and the id of a CLI handle that is already a member of that team, as GET /__dsh_a2a/state lists it under canvas.teams'
     case 'canvas-home-lookup': return 'nothing was changed: check that the tracked peers are up, then ask for the home options again'
     case 'canvas-exists': return 'send a name that no team under canvas.teams in GET /__dsh_a2a/state uses, or send create without requireNew to take the existing team'

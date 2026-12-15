@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode, reservePort, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -93,7 +93,7 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
       expect(sync2.stdout).toContain('· completed — not sent a second time')
 
       const inbox = await globalThis.fetch(`${a.baseUrl}/__dsh_a2a/cli-deposit`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inbox', handle: HANDLE }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(signedCliDepositAction(createPrivateKey(id.privateKeyPem), 'inbox', HANDLE)),
       }).then(async r => await r.json() as { mail: Array<{ text: string }> })
       expect(inbox.mail.filter(m => m.text.includes('resend probe gh112'))).toHaveLength(1)
     } finally {

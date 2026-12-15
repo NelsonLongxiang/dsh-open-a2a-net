@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
-import { bootNode, reservePort, type MeshNode } from './harness.ts'
+import { bootNode, reservePort, signedCliDepositAction, type MeshNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -76,7 +76,7 @@ describe('#222 F1 remote CLI pinned-home admission (real hosts; scope on)', () =
       const inspect = () => post(target.baseUrl, '/__dsh_a2a/canvas', { action: 'cli-home-options', name: 'ops', id: handle })
       expect(await inspect()).toMatchObject({ ok: true, homes: expect.arrayContaining(homes.map(x => x.baseUrl)) })
       expect(readFileSync(join(target.home, 'a2a', 'canvas.json'), 'utf8')).toBe(before)
-      await post(homes[1]!.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'revoke', handle })
+      await post(homes[1]!.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(key, 'revoke', handle))
       const updated = await inspect()
       expect(updated.homes).toEqual([homes[0]!.baseUrl]) // no stale cached advertiser
       expect((await link(target, homes[1]!.baseUrl)).ok).toBe(false)
@@ -142,7 +142,7 @@ describe('#222 F1 remote CLI pinned-home admission (real hosts; scope on)', () =
     try {
       await deposit(homes[0]!)
       expect((await link(target)).ok).toBe(true)
-      await post(homes[0]!.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'revoke', handle })
+      await post(homes[0]!.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(key, 'revoke', handle))
       await deposit(homes[1]!)
       expect((await link(target)).ok).toBe(true)
       expect(pinOf(target)).toBe(homes[0]!.baseUrl)

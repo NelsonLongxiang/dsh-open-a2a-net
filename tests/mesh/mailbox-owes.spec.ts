@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, runContext, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, reservePort, runContext, signedCliDepositAction, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { MAILBOX_CAP } from '../../src/cli-deposit.ts'
 
@@ -42,7 +42,7 @@ const send = async (node: MeshNode, from: Id, team: string, taskId: string, mess
 }
 const state = async (node: MeshNode) => await fetch(`${node.baseUrl}/__dsh_a2a/state`).then(r => r.json()) as { tasks: Array<Record<string, unknown>>; archived: Array<Record<string, unknown>> }
 const owedIn = async (node: MeshNode, team: string) => (await state(node)).tasks.filter(t => t.direction === 'inbound' && t.team === team && t.status === 'pending' && t.answeredAt === undefined)
-const mailbox = async (node: MeshNode, id: Id) => (await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'inbox', handle: handleOf(id) })).json() as { mail: Array<{ task_id?: string }> }).mail
+const mailbox = async (node: MeshNode, id: Id) => (await (await postJson(node.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(id.key, 'inbox', handleOf(id)))).json() as { mail: Array<{ task_id?: string }> }).mail
 function cliHome(node: MeshNode, id: Id): string {
   const home = mkdtempSync(join(process.cwd(), 'tmp', 'mailbox-owes-'))
   writeFileSync(join(home, 'cli.json'), JSON.stringify({ name: id.name, uuid: id.uuid, handle: handleOf(id), home: node.baseUrl, privateKeyPem: id.key.export({ format: 'pem', type: 'pkcs8' }) }), { mode: 0o600 })
@@ -126,7 +126,7 @@ describe('superagent p1-mailbox-owes: a deposit that owes receipts', () => {
       expect((await owedIn(a, handleOf(OWER))).map(t => t.taskId).sort()).toEqual(['f-1', 'f-3'])
       expect((await send(a, WRITERS[0]!, handleOf(OWER), 'f-4')).body).toMatchObject({ task_status: 'TASK_STATE_DELIVERED' })
       // Keyed on the row, not the live deposit: once the identity's deposit is gone, a stranger still cannot settle what it owed.
-      expect(((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'revoke', handle: handleOf(OWER) })).json()) as { ok?: boolean }).ok).toBe(true)
+      expect(((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(OWER.key, 'revoke', handleOf(OWER)))).json()) as { ok?: boolean }).ok).toBe(true)
       await send(a, OTHER, handleOf(WRITERS[0]!), 'fake-f-1', '[A2A receipt] task f-1 done')
       expect((await owedIn(a, handleOf(OWER))).map(t => t.taskId)).toContain('f-1')
     } finally {
