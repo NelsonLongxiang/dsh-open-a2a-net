@@ -2633,6 +2633,7 @@ describe('a2a plugin module surface', () => {
       announce: false,
       isolated: false,
       forwardDirect: true,
+      forwardDirectScopeHint: false,
       receiptBypassProgressMax: 20,
       receiptBypassProgressIntervalMs: 60_000,
       receiptBypassAttentionMax: 20,

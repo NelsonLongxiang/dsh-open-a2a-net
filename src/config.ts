@@ -48,6 +48,8 @@ export interface Config {
   readonly isolated: boolean
   /** Forward online local CLI deliveries one hop after a local miss. Default on from 0.6.38; explicit false opts out. */
   readonly forwardDirect: boolean
+  /** Explain which canvas relationship the sender should check after a scope refusal. Default false. */
+  readonly forwardDirectScopeHint: boolean
   /** Observer ruling 2026-11-23: at most this many progress receipts per owed task skip team-scope as receipts of an admitted task. */
   readonly receiptBypassProgressMax: number
   /** Observer ruling 2026-11-23: the shortest gap between two such progress receipts. */
@@ -332,6 +334,7 @@ export const Config: s<Config> = s.object({
   announce: s.boolean().default(false),
   isolated: s.boolean().default(false),
   forwardDirect: s.boolean().default(true),
+  forwardDirectScopeHint: s.boolean().default(false),
   receiptBypassProgressMax: s.number().default(20),
   receiptBypassProgressIntervalMs: s.number().default(60_000),
   receiptBypassAttentionMax: s.number().default(20),

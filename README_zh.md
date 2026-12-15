@@ -187,6 +187,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `announce` | `false` | 发布本节点 agent 卡片供 peer 发现。 |
 | `isolated` | `false` | 不向任何对端发请求：取卡、目录扫描、路由、远端日志读取、canvas 变更推送、舰队 canvas-op 中继一律拒绝（gh#193）。`a2a/peers.json` 不动，被拒的请求也不给对端扣分；入站面照常应答；state 面显示 `isolated: true`。供测试与验收主机使用。 |
 | `forwardDirect` | `true` | 从 0.6.38 起默认开启，本机目标未找到时，允许替已验签且在线的本地CLI转发一跳；仍检查发送作用域和跳数预算。A 链接 B 接收成员，B 链接 CLI 并钉住 A；对端不会再转发；显式设 `forwardDirect: false` 恢复 CLI 仅投本机。 |
+| `forwardDirectScopeHint` | `false` | 作用域拒绝 CLI 转发时，提示 home 运维核对原 CLI 与目标是否处于同一有效画布范围。 |
 | `receiptBypassProgressMax` | `20` | 每个欠单任务最多有多少条进度回执可作为「已准入任务的回执」免发送方 team-scope（其余边界固定：确认一次、每个 attention 问题一次且不超过 `receiptBypassAttentionMax` 个、只认回执本身、只发往记录的回执目标、只在欠单期间）；超出的按 team-scope 判并记告警。`0` 有效，表示进度回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
 | `receiptBypassProgressIntervalMs` | `60000` | 同一任务两条这类进度回执的最小间隔；更近的按 team-scope 判并记告警。`0` 有效，表示不限间隔（仍受条数约束）；只有非有限或负值才按默认。极大的有限值等于首条之后不再放行进度。 |
 | `receiptBypassAttentionMax` | `20` | 每个欠单任务最多有多少个不同的 attention 问题可作为「已准入任务的回执」免发送方 team-scope；已放行的问题重发是同一条回执。超出的按 team-scope 判并记告警。`0` 有效，表示 attention 回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
