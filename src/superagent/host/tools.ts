@@ -609,6 +609,33 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     },
   }))
 
+  // #971: personal-assistant confirmation-card door (off by default via TeamSettings.assistantCardPropose).
+  // Raises a `source: 'assistant'` card pushed with `proposer_kind: 'assistant'` and the seat's stable `seat_id` so the
+  // market routes it exclusively to the assigned person and verifies `live.source === card.proposer_kind`. Decisions return
+  // to the assistant session itself and never enter the team's ticket dispatch flow.
+  ctx.tools.register(defineTool({
+    name: 'a2a_assistant_decision_propose',
+    description: alias('a2a_assistant_decision_propose', 'Personal assistant only (off by default; owner enables assistantCardPropose): submit a confirmation card to your person\'s 等你拍板 queue for person-only actions (approval/release, acceptance, return). Provide a concise question, 2–6 options, recommended option, level (P0–P3), and reason. Never takes team ticket ids or files; once decided, the confirmation receipt returns directly to your session without opening a team ticket.'),
+    parameters: {
+      question: { type: 'string', required: true, description: 'What your person needs to confirm, in one concrete question.' },
+      options: { type: 'array', items: { type: 'string' }, required: true, description: '2 to 6 distinct options your person decides between.' },
+      recommended: { type: 'string', required: true, description: 'The option you recommend, copied exactly from options.' },
+      level: { type: 'string', description: 'P0 irreversible or production, P1 significant (default), P2 routine, P3 trivial.' },
+      reason: { type: 'string', required: true, description: 'Why you ask for confirmation and recommend that option, in a sentence or two.' },
+    },
+    output: { ...anyProps, render: (_args, value) => said('assistant confirmation card', value) },
+    presentCall: () => ({ card: 'generic', title: 'assistant confirmation card', kind: 'other', rawInput: {} }),
+    execute: async (args: { question?: string; options?: string[]; recommended?: string; level?: string; reason?: string }, exec): Promise<Record<string, JsonValue>> => {
+      const h = host(exec), me = callerOf(exec)
+      if (h === undefined || me === undefined || !h.isAssistant(me)) return { ok: false, code: 'not-assistant', error: 'a2a_assistant_decision_propose serves only a personal-assistant seat on this team' }
+      if (!h.assistantCardProposeOffered(me)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+      const spec = parseDecision({ options: args.options, recommended: args.recommended, level: args.level })
+      if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec }
+      if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason: why you ask your person to confirm, in a sentence or two' }
+      return json(h.proposeAssistantDecision(me, String(args.question ?? ''), spec, args.reason)) as Record<string, JsonValue>
+    },
+  }))
+
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_request',
     description: alias('a2a_ticket_request', `Team member or observer: propose work you noticed that nobody has asked for yet; you need not hold a ticket. Say in text what needs doing and why. The host files it in your name, as an agent's request and never a person's, and the router decides whether to accept, attach or ignore it and who works it. Filing it does not assign it to you or let you start it, and it does not end, stop, change or widen any ticket (a question about your own ticket goes on a2a_ticket_report; another team's help on a2a_outbound_request). An identical open text returns the same request; at most ${String(OBSERVER_OPEN_MAX)} of yours may be open at once.`),
@@ -838,9 +865,9 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   }
   ctx.tools.register(defineTool({
     name: 'a2a_ticket_read',
-    description: alias('a2a_ticket_read', 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.'),
+    description: alias('a2a_ticket_read', 'Team member or observer only, read-only: where your work stands before you act on it. kind mine: your open tickets; kind ticket: one of them (ticket_id); kind card: current status of a decision card by card_id (state, decided option, supersededBy, withdrawn). An observer can also read kind team (the team\'s open and recent tickets) and kind decisions (the router\'s recent decisions), kind health (the host\'s health problems, which reach the observer first), kind balance (G8 per-seat lesson balance and recent report negation density across local team seats), and from this host\'s prompt-template plugin kind library (the cards, their versions, switches and intervals), kind templates (one session\'s own templates, session_id) and kind interventions (each time a card went into a session: schedule, event, manual by the owner, or a plugin; digests only, never text). An approver the owner named reads kind outbound: waiting outbound cards; named local approvers also read kind cards for eligible observer-proposed cards under observerDecides. Observers read their own decision-receipts without a ticket id. Approval status is in a2a_whoami.approval. It changes nothing.'),
     parameters: {
-      kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | library | templates | interventions | outbound | outbound_result' },
+      kind: { type: 'string', required: true, description: 'mine | ticket | card | team | decisions | context | cards | decision-receipts | health | balance | library | templates | interventions | outbound | outbound_result' },
       session_id: { type: 'string', description: 'For kind templates (required): the session whose own templates to read; for kind interventions: one session; for kind context (observer): the router or member of this team whose recent work to read.' },
       view: { type: 'string', description: 'For kind context: summary (default: state, tickets, last report, queues, self-checks, lesson counts, cards), turns or errors.' },
       turns: { type: 'number', description: 'For kind context, views turns and errors: how many of the newest turns, 1..20 (default 5).' },
@@ -889,7 +916,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id); kind outbound is for that list' }
         return { ok: true, cards: json(h.decisionCards().filter(card => card.source === 'outbound').map(card => ({ id: card.id, question: card.question, ...(card.reason !== undefined ? { reason: card.reason } : {}), by: card.by, at: card.at, options: card.options }))) }
       }
-      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, library, templates and interventions are for observers; a member reads kind mine or ticket' }
+      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, balance, library, templates and interventions are for observers; a member reads kind mine or ticket' }
       // The observer has no assignment card to name the team's ygl-trees project: kind team carries it (#762 review).
       // The ygl block comes before the tickets: the host prunes long tool results keeping the head, and the 3084 pilot's
       // observer lost ygl.project behind 50 tickets.
@@ -899,11 +926,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.kind === 'context') return json(h.observerContext(me, { session_id: args.session_id, view: args.view, turns: args.turns })) as Record<string, JsonValue>
       // R7a (workbench-market 18 §七 3): the host's health list, which the observer sees first.
       if (args.kind === 'health') return { ok: true, health: json(h.health()) }
+      // #931 R3d (G8): per-seat lesson balance and recent report negation density across local team seats.
+      if (args.kind === 'balance') return { ok: true, ...(json(h.teamBalance()) as Record<string, JsonValue>) }
       // Observer phase 1 (#883): the same host's prompt-template library, a session's own templates, and the intervention log.
       if (args.kind === 'library' || args.kind === 'templates' || args.kind === 'interventions') {
         return json(await h.promptTemplates(args.kind, { ...(args.session_id !== undefined ? { session_id: String(args.session_id) } : {}), ...(args.since !== undefined ? { since: String(args.since) } : {}), ...(args.source !== undefined ? { source: String(args.source) } : {}), ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}) })) as Record<string, JsonValue>
       }
-      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, library, templates or interventions' }
+      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, balance, library, templates or interventions' }
     }),
   }))
 

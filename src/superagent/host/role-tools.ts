@@ -155,8 +155,10 @@ export function isAllowedAssistantMcpTool(name: string, allowedMcpServers: reado
 const PEER_CHANNEL_TOOL = 'a2a_team_message'
 /** #931 R2b: the observer's way to the owner's commands, offered only while the owner's assistant scope is on. */
 export const ASSISTANT_USER_TOOL = 'a2a_user'
+/** #971: personal-assistant confirmation-card proposal door, offered only while `assistantCardPropose` is on. */
+export const ASSISTANT_DECISION_PROPOSE_TOOL = 'a2a_assistant_decision_propose'
 
-export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !SELF_REFLECT_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', PEER_CHANNEL_TOOL, 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS, ASSISTANT_USER_TOOL]
+export const TEAM_TOOLS: readonly string[] = [...ROUTER_TOOLS.filter(name => !SCHEDULE_TOOLS.includes(name) && !SELF_TOOLS.includes(name) && !SELF_REFLECT_TOOLS.includes(name) && !YGL_READ_TOOLS.includes(name) && !ROUTER_READ_TOOLS.includes(name)), 'a2a_ticket_read', 'a2a_ticket_report', PEER_CHANNEL_TOOL, 'a2a_ticket_ack', 'a2a_ticket_handback', 'a2a_member_rules_propose', 'a2a_member_rules_apply', 'a2a_ticket_request', 'a2a_decision_propose', 'a2a_ticket_note', 'a2a_card_cast', 'a2a_card_queue', 'a2a_card_draft', 'a2a_decision_decide', 'superagent_net_doctor', 'superagent_org_read', 'superagent_rule_templates', 'superagent_blueprint_propose', 'superagent_blueprint_apply', 'superagent_blueprint_withdraw', ...BUILDER_ISSUE_TOOLS, ASSISTANT_USER_TOOL, ASSISTANT_DECISION_PROPOSE_TOOL]
 
 /**
  * Design tool-requests T6 (owner 2026-11-11: granting tools one by one was too much to operate). A member or an observer may
@@ -289,6 +291,8 @@ export interface RoleToolsDeps {
   readonly peerMessageOf?: (sessionId: string) => boolean
   /** #931 R2b: whether the owner's assistant scope is on for this observer, so that `a2a_user` is offered. */
   readonly assistantUserOf?: (sessionId: string) => boolean
+  /** #971: whether the owner turned on `assistantCardPropose` for this personal-assistant seat. */
+  readonly assistantCardProposeOf?: (sessionId: string) => boolean
   /** Tools the owner granted this session's team for its role (design tool-requests T1). */
   readonly grantedOf?: (sessionId: string) => readonly string[]
   /** The tools the owner blocked for this team's members and observers (T6). */
@@ -367,6 +371,11 @@ export class RoleTools {
     if (name === ASSISTANT_USER_TOOL) {
       return held?.role === 'observer' && held.session === String(agent?.id) && this.d.assistantUserOf?.(held.session) === true ? undefined : '[superagent] not-granted'
     }
+    if (name === ASSISTANT_DECISION_PROPOSE_TOOL) {
+      if (held?.role !== 'assistant' || held.session !== String(agent?.id) || this.d.assistantCardProposeOf?.(held.session) !== true) return '[superagent] not-granted'
+      const blocked = this.d.blockedOf?.(held.session) ?? []
+      return blocked.includes(ASSISTANT_DECISION_PROPOSE_TOOL) ? `[superagent-role-tools] the owner has blocked ${ASSISTANT_DECISION_PROPOSE_TOOL} for this team's members` : undefined
+    }
     // #909 S4w: a call through the root `a2a` is judged as the legacy tool it resolves to, by this very guard (stop-hand,
     // card notice, role list, owner blocks, schedule targets), so the two doors cannot differ. A help call grants nothing.
     if (name === ROOT_TOOL && this.d.progressive?.rootRegistered() === true) {
@@ -407,10 +416,11 @@ export class RoleTools {
     const blocked = role === undefined || role === 'router' ? [] : this.d.blockedOf?.(id) ?? []
     const peerMessage = (role === 'member' || role === 'observer') && this.d.peerMessageOf?.(id) === true
     const userTool = role === 'observer' && this.d.assistantUserOf?.(id) === true
+    const assistantCardTool = role === 'assistant' && this.d.assistantCardProposeOf?.(id) === true && !blocked.includes(ASSISTANT_DECISION_PROPOSE_TOOL)
     const assistantMcp = role === 'assistant' ? (this.d.assistantMcpServersOf?.(id) ?? []) : []
     // #909 S4w: whether the root `a2a` is shown to this session (never while the switch is off, so nothing changes then).
     const root = this.d.progressive?.rootRegistered() === true && this.d.progressive.rootVisible({ role, session: id, granted, blocked, allowedMcpServers: assistantMcp, peerMessage })
-    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${userTool}|${assistantMcp.join(',')}|${root}`
+    const key = `${granted.join(',')}|${blocked.join(',')}|${peerMessage}|${userTool}|${assistantCardTool}|${assistantMcp.join(',')}|${root}`
     const current = this.applied.get(id)
     // A restriction made while some of this plugin's own tools were not yet visible in the session's scope (a session restored
     // as the host starts) would hide them for good, since nothing about the role changed (a router left without superagent_*
@@ -434,7 +444,7 @@ export class RoleTools {
       let names: readonly string[] = []
       try { names = tools.schemas?.(scope).map(tool => tool.name).filter(name => name.startsWith('mcp__') || name.startsWith('team__')) ?? [] } catch { /* guard still fails closed */ }
       const deny = [...new Set([...names, ...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...MEMBER_WORK_TOOLS.filter(n => !ASSISTANT_TOOLS.includes(n)), ...blocked])]
-        .filter(name => roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined && has(name))
+        .filter(name => (name === ASSISTANT_DECISION_PROPOSE_TOOL ? !assistantCardTool : roleToolRefusal('assistant', name, undefined, [], blocked, assistantMcp) !== undefined) && has(name))
       if (!root && has(ROOT_TOOL) && !deny.includes(ROOT_TOOL)) deny.push(ROOT_TOOL)
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return

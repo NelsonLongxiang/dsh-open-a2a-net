@@ -67,7 +67,8 @@ import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
-import { stampTeamGoal, type GoalSnapshot, type SeatSnapshot, type TeamSnapshot } from './assistant-events.ts'
+import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type TeamSnapshot } from './assistant-events.ts'
+import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
 import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { promptSeat } from './assistant-session.ts'
@@ -942,6 +943,16 @@ export class SuperagentHost {
     // A card that was superseded, decided or withdrawn is no longer open, so it is not here: the cards below are all current.
     const cards = this.decisions.open().filter(card => card.observerBinding !== undefined).map(card => ({ id: card.id, atMs: Date.parse(card.at), stale: false }))
       .filter(card => Number.isFinite(card.atMs))
+    const balance: BalanceSeatSnapshot[] = this.teamBalance().seats.map(row => ({
+      session: row.session,
+      lessonsStatus: row.lessons.status,
+      lessonsImbalanced: row.lessons.status === 'ok' && row.lessons.imbalanced,
+      ...(row.lessons.status === 'ok' ? { right: row.lessons.right, wrong: row.lessons.wrong } : {}),
+      negationSufficient: row.negationPer100.sufficient,
+      negationExceeded: row.negationPer100.exceeded,
+      negationPer100: row.negationPer100.density,
+      sampleChars: row.negationPer100.sampleChars,
+    }))
     const goalRule = this.settingsValue.goal
     const goalUpdatedMs = goalRule?.updatedAt !== undefined ? Date.parse(goalRule.updatedAt) : NaN
     const goal: GoalSnapshot | undefined = goalRule === undefined ? undefined : {
@@ -953,7 +964,42 @@ export class SuperagentHost {
       yglStatus: 'ygl-skipped',
       ...(goalRule.node !== undefined && this.d.yglEvidenceProbe === undefined ? { yglSkipReason: 'no-ygl-probe' } : {}),
     }
-    return { nowMs, seats, lastActivityMs, cards, ...(goal !== undefined ? { goal } : {}) }
+    return { nowMs, seats, lastActivityMs, cards, balance, ...(goal !== undefined ? { goal } : {}) }
+  }
+
+  /**
+   * #931 R3d (G8): per-seat feedback balance across all local seats of this team (router, members, and observer itself;
+   * excludes remote seats and `personal-assistant`). When `dsh-prompt-templates` is absent or exposes no lesson summary,
+   * each seat explicitly reports `lessons: { status: 'unavailable', reason }` without fabricating `0/0`.
+   */
+  teamBalance(options?: BalanceOptions): TeamBalanceView {
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const reportsBySeat = new Map<string, Array<{ at: string; summary: string }>>()
+    this.store.tickets.forEach(ticket => {
+      const report = ticket.assignments.at(-1)?.report
+      if (report === undefined || typeof report.summary !== 'string' || report.summary.trim() === '') return
+      const member = this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
+      if (member === undefined) return
+      let list = reportsBySeat.get(member)
+      if (list === undefined) { list = []; reportsBySeat.set(member, list) }
+      list.push({ at: report.at, summary: report.summary })
+    })
+    const inputs: SeatBalanceInput[] = this.membersView().members
+      .filter(row => row.remote !== true && !this.isAssistant(row.sessionId))
+      .map(row => {
+        const recent = [...(reportsBySeat.get(row.sessionId) ?? [])]
+          .sort((a, b) => b.at.localeCompare(a.at))
+          .map(entry => entry.summary)
+        const notes = part(() => this.d.seatNotes?.(row.sessionId))
+        return {
+          session: row.sessionId,
+          ...(row.name !== undefined ? { name: row.name } : {}),
+          role: row.role === 'router' ? 'router' as const : row.role === 'observer' ? 'observer' as const : 'member' as const,
+          ...(notes?.lessons !== undefined ? { lessons: notes.lessons } : {}),
+          recentReports: recent,
+        }
+      })
+    return evaluateTeamBalance(inputs, options)
   }
 
   stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.eventsTimer?.(); this.eventsTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
@@ -3027,6 +3073,26 @@ export class SuperagentHost {
     const canvas = this.settings.canvas
     if (this.d.stageFiles === undefined || canvas === undefined) return { ok: false, code: 'files', error: 'this host cannot put files on a card' }
     return this.d.stageFiles(session, list, canvas)
+  }
+
+  /** #971: whether `a2a_assistant_decision_propose` is offered to this session (personal-assistant seat + owner switch on). */
+  assistantCardProposeOffered(session: string): boolean { return this.isAssistant(session) && this.settingsValue.assistantCardPropose === true }
+
+  /**
+   * #971: raise a personal-assistant confirmation card (`source: 'assistant'`). Pushed to the market with
+   * `proposer_kind: 'assistant'` and the seat's stable `seat_id` so the market routes it exclusively to the assigned
+   * person and verifies `live.source === card.proposer_kind`. Stays outside team tickets and observer/auto-approve rules.
+   */
+  proposeAssistantDecision(by: string, question: string, spec: DecisionSpec, reason: string): Record<string, unknown> {
+    if (!this.isAssistant(by)) return { ok: false, code: 'not-assistant', error: 'only a personal-assistant seat may raise an assistant confirmation card' }
+    if (!this.assistantCardProposeOffered(by)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+    if (needsInput(spec)) return { ok: false, code: 'inputs', error: 'assistant confirmation cards take no inputs' }
+    if (reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason' }
+    this.named.syncSeats()
+    const out = this.decisions.propose({ source: 'assistant', by, question, reason: reason.trim(), spec, at: this.now() })
+    if (!out.ok) return out
+    const seatId = this.named.seatIdOf(by)
+    return { ...out, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}) }
   }
 
   /** Raise a card of the router's or an observer's own (decision cards C2, C8; #1125 supersede + ticket linkage). */
@@ -5279,6 +5345,26 @@ export class SuperagentHost {
       void this.outbound.decided(card.id, chosen === OUTBOUND_APPROVE, this.settingsValue.canvas ?? '', ticketId => this.store.tickets.get(ticketId)?.title).catch(error => this.d.logger.warn('superagent: approved outbound %s needs reconciliation: %s', card.id, String(error)))
       return { ok: true, approved: chosen === OUTBOUND_APPROVE }
     }
+    // #971: a personal-assistant confirmation card stays strictly outside the team's ticket dispatch flow:
+    // record the person's decision (pushing `decided` with `proposer_kind: 'assistant'` and `seat_id`) and
+    // deliver the receipt directly back to the assistant session, never filing a router ticket request.
+    if (card.source === 'assistant') {
+      if (attached.length > 0) return reject({ ok: false, code: 'choice', error: 'assistant confirmation cards take no canvas files' })
+      try {
+        this.decisions.decide(card.id, { ...decider, at, text: answer, ...choice }, stored)
+      } catch {
+        return { ok: false, code: 'storage', error: 'decision could not be saved; retry to complete' }
+      }
+      const who = signer === undefined ? '本人/属主' : proxySignature(signer)
+      const receiptText = `[确认卡回执] 卡 ${card.id} 已由${who}确认：\n问题：${card.question}\n${answer}`
+      let notified = false
+      try {
+        const res = this.d.deliverToSession(card.by, receiptText)
+        notified = typeof res === 'boolean' ? res : res.ok
+      } catch { notified = false }
+      const seatId = this.named.seatIdOf(card.by)
+      return { ok: true, id: card.id, source: 'assistant', ...(seatId !== undefined ? { seat_id: seatId } : {}), notified }
+    }
     const requestText = `[决策卡]（${card.source === 'router' ? '总工' : '观察者'}提出）${card.question}\n${answer}`
     if (card.ticketId === undefined) {
       const error = workbenchRequestError(requestText.trim())
@@ -5465,6 +5551,11 @@ export class SuperagentHost {
         `[决策卡停手注] 卡 ${card.id} ${signer === undefined ? '已被属主撤回' : `已由代理（${signer}）代属主撤回`}（原因：${why}），停止按 ${card.id} 执行。`,
         at,
       )
+    } else if (card.source === 'assistant') {
+      const who = signer === undefined ? '本人/属主' : `代理（${signer}）`
+      try {
+        void this.d.deliverToSession(card.by, `[确认卡已撤回] 卡 ${card.id} 已由${who}撤回（原因：${why}）。原确认请求已取消，不要继续执行。`)
+      } catch { /* best-effort notice */ }
     }
     return { ok: true, id: card.id, state: 'withdrawn', reason: why, at }
   }

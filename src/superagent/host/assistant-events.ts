@@ -15,14 +15,14 @@
  */
 
 /** What can be told, in the order a message lists them. */
-export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS'] as const
+export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS', 'BALANCE'] as const
 export type AssistantEventCode = typeof ASSISTANT_EVENT_CODES[number]
 /** BACK: a seat that was stuck is moving again; MOVE: the team that was still is moving again. */
 export type RecoveryCode = 'BACK' | 'MOVE'
 
 const MINUTE = 60_000
 /** Which recovery each event has; CARD has none. */
-const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE' }
+const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE', BALANCE: 'BACK' }
 
 export interface EventConfig {
   readonly on: readonly AssistantEventCode[]
@@ -195,6 +195,23 @@ export interface CardSnapshot {
   readonly stale: boolean
 }
 
+/** #931 R3d: the two independent G8 balance dimensions that can trigger `BALANCE`. */
+export const BALANCE_DIMENSIONS = ['lessons', 'negation'] as const
+export type BalanceDimension = typeof BALANCE_DIMENSIONS[number]
+
+/** #931 R3d: one local seat's G8 balance inputs (router, member, or observer itself; never remote or personal-assistant). */
+export interface BalanceSeatSnapshot {
+  readonly session: string
+  readonly lessonsStatus: 'ok' | 'unavailable'
+  readonly lessonsImbalanced: boolean
+  readonly right?: number
+  readonly wrong?: number
+  readonly negationSufficient: boolean
+  readonly negationExceeded: boolean
+  readonly negationPer100: number
+  readonly sampleChars: number
+}
+
 /** Explicit status of the optional ygl evidence probe for `FOCUS` (design §2.3 D). */
 export type YglProbeStatus = 'fresh' | 'stale' | 'empty' | 'ygl-skipped'
 
@@ -220,6 +237,8 @@ export interface TeamSnapshot {
   /** The latest time anything changed on a ticket of the team, in ms; undefined when the host does not know. */
   readonly lastActivityMs: number | undefined
   readonly cards: readonly CardSnapshot[]
+  /** Optional G8 balance snapshot per local seat (including observer); absent means BALANCE is not evaluated. */
+  readonly balance?: readonly BalanceSeatSnapshot[]
   /** Present only when `TeamSettings.goal` is configured; absent means `FOCUS` never fires. */
   readonly goal?: GoalSnapshot
 }
@@ -229,8 +248,8 @@ export interface EngineState {
   readonly v: 1
   /** False until one beat has been taken: that beat adopts what is already true without telling it. */
   readonly baselined: boolean
-  /** `since`: when it began to hold (for an adopted one, when it was adopted). `unknownSince`: when it last could not be judged. */
-  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined; readonly unknownSince?: number }>>
+  /** `since`: when it began to hold (for an adopted one, when it was adopted). `unknownSince`: when it last could not be judged. `balanceDims`: triggering dimension(s) awaiting recovery evidence for `BALANCE`. */
+  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined; readonly unknownSince?: number; readonly balanceDims?: readonly BalanceDimension[] }>>
   /** `adoptedAt`: the card was already there when the listener began, and has not been told yet. */
   readonly cards: Readonly<Record<string, { readonly stale: boolean; readonly waitTold: boolean; readonly adoptedAt?: number }>>
 }
@@ -247,13 +266,23 @@ export function parseEngineState(raw: unknown): EngineState {
   if (raw === null || typeof raw !== 'object') return FRESH_STATE
   const r = raw as Record<string, unknown>
   if (r.v !== 1 || typeof r.baselined !== 'boolean' || r.conditions === null || typeof r.conditions !== 'object' || r.cards === null || typeof r.cards !== 'object') return FRESH_STATE
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number; balanceDims?: readonly BalanceDimension[] }> = {}
   for (const [key, value] of Object.entries(r.conditions as Record<string, unknown>)) {
-    const entry = value as { since?: unknown; told?: unknown; unknownSince?: unknown } | null
+    const entry = value as { since?: unknown; told?: unknown; unknownSince?: unknown; balanceDims?: unknown } | null
     if (entry === null || typeof entry !== 'object' || typeof entry.since !== 'number' || !Number.isFinite(entry.since)) return FRESH_STATE
     if (entry.told !== undefined && entry.told !== 'told' && entry.told !== 'adopted') return FRESH_STATE
     if (entry.unknownSince !== undefined && (typeof entry.unknownSince !== 'number' || !Number.isFinite(entry.unknownSince))) return FRESH_STATE
-    conditions[key] = { since: entry.since, told: entry.told as 'told' | 'adopted' | undefined, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
+    let balanceDims: readonly BalanceDimension[] | undefined
+    if (entry.balanceDims !== undefined) {
+      if (!Array.isArray(entry.balanceDims) || entry.balanceDims.length === 0 || entry.balanceDims.some(dim => !(BALANCE_DIMENSIONS as readonly unknown[]).includes(dim))) return FRESH_STATE
+      balanceDims = BALANCE_DIMENSIONS.filter(dim => (entry.balanceDims as unknown[]).includes(dim))
+    }
+    conditions[key] = {
+      since: entry.since,
+      told: entry.told as 'told' | 'adopted' | undefined,
+      ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}),
+      ...(balanceDims !== undefined ? { balanceDims } : {}),
+    }
   }
   const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   for (const [key, value] of Object.entries(r.cards as Record<string, unknown>)) {
@@ -275,9 +304,36 @@ export interface AssistantEvent {
   readonly detail: Readonly<Record<string, string | number | boolean>>
 }
 
-interface Condition { readonly code: AssistantEventCode; readonly subject?: string; readonly key: string; readonly holdMs: number; readonly detail: Record<string, string | number | boolean> }
+interface Condition { readonly code: AssistantEventCode; readonly subject?: string; readonly key: string; readonly holdMs: number; readonly detail: Record<string, string | number | boolean>; readonly balanceDims?: readonly BalanceDimension[] }
 
 const keyOf = (code: AssistantEventCode, subject?: string): string => subject === undefined ? code : `${code}:${subject}`
+
+function balanceDimRecovered(dim: BalanceDimension, row: BalanceSeatSnapshot | undefined): boolean {
+  if (row === undefined) return false
+  return dim === 'lessons'
+    ? row.lessonsStatus === 'ok' && !row.lessonsImbalanced
+    : row.negationSufficient && !row.negationExceeded
+}
+
+function mergeBalanceDims(
+  prevDims: readonly BalanceDimension[] | undefined,
+  activeDims: readonly BalanceDimension[],
+  row: BalanceSeatSnapshot | undefined,
+): readonly BalanceDimension[] {
+  const keep = new Set<BalanceDimension>(activeDims)
+  for (const dim of prevDims ?? []) {
+    if (!balanceDimRecovered(dim, row)) keep.add(dim)
+  }
+  return BALANCE_DIMENSIONS.filter(dim => keep.has(dim))
+}
+
+function remainingBalanceDims(
+  prevDims: readonly BalanceDimension[] | undefined,
+  row: BalanceSeatSnapshot | undefined,
+): readonly BalanceDimension[] {
+  const target: readonly BalanceDimension[] = prevDims !== undefined && prevDims.length > 0 ? prevDims : BALANCE_DIMENSIONS
+  return target.filter(dim => !balanceDimRecovered(dim, row))
+}
 
 function latestGoalProgressMs(goal: GoalSnapshot): number | undefined {
   const times: number[] = []
@@ -293,7 +349,9 @@ const shortGoal = (text: string): string => text.length <= GOAL_DETAIL_MAX ? tex
 function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const out: Condition[] = []
   const on = new Set(cfg.on)
-  const add = (code: AssistantEventCode, holdMs: number, detail: Record<string, string | number | boolean>, subject?: string): void => { if (on.has(code)) out.push({ code, subject, key: keyOf(code, subject), holdMs, detail }) }
+  const add = (code: AssistantEventCode, holdMs: number, detail: Record<string, string | number | boolean>, subject?: string, balanceDims?: readonly BalanceDimension[]): void => {
+    if (on.has(code)) out.push({ code, subject, key: keyOf(code, subject), holdMs, detail, ...(balanceDims !== undefined ? { balanceDims } : {}) })
+  }
   for (const seat of snap.seats) {
     if (seat.loaded && seat.idle === true && seat.openTickets > 0 && seat.lastReport !== 'ready') add('IDLE', cfg.idleMin * MINUTE, { openTickets: seat.openTickets, ...(seat.lastReport !== undefined ? { lastReport: seat.lastReport } : {}) }, seat.session)
     if (seat.role === 'member' && seat.loaded && seat.idle === true && seat.openTickets === 0) add('FREE', cfg.freeMin * MINUTE, {}, seat.session)
@@ -324,6 +382,24 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
       })
     }
   }
+  for (const row of snap.balance ?? []) {
+    const lessonsBad = row.lessonsStatus === 'ok' && row.lessonsImbalanced
+    const negationBad = row.negationSufficient && row.negationExceeded
+    if (lessonsBad || negationBad) {
+      const dims: BalanceDimension[] = [
+        ...(lessonsBad ? ['lessons' as const] : []),
+        ...(negationBad ? ['negation' as const] : []),
+      ]
+      add('BALANCE', 0, {
+        lessonsStatus: row.lessonsStatus,
+        lessonsImbalanced: lessonsBad,
+        negationExceeded: negationBad,
+        negationPer100: row.negationPer100,
+        sampleChars: row.sampleChars,
+        ...(row.lessonsStatus === 'ok' && row.right !== undefined && row.wrong !== undefined ? { right: row.right, wrong: row.wrong } : {}),
+      }, row.session, dims)
+    }
+  }
   return out
 }
 
@@ -334,7 +410,7 @@ const rank = (event: AssistantEvent): number => ASSISTANT_EVENT_CODES.indexOf((e
  * @returns true: evidence it ended (the seat is loaded and known to be moving or to hold nothing; the team is seen moving);
  * false: it cannot be told (the seat is unloaded, gone, or its state is not known; no activity time).
  */
-function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
+function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig, balanceDims?: readonly BalanceDimension[]): boolean {
   const code = key.split(':')[0] as AssistantEventCode
   const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
   const seat = subject === undefined ? undefined : snap.seats.find(item => item.session === subject)
@@ -352,6 +428,10 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
       if (snap.goal === undefined) return false
       const progressMs = latestGoalProgressMs(snap.goal)
       return progressMs !== undefined && snap.nowMs - progressMs < snap.goal.everyMin * MINUTE
+    }
+    case 'BALANCE': {
+      const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
+      return remainingBalanceDims(balanceDims, row).length === 0
     }
   }
 }
@@ -374,7 +454,7 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
   const events: AssistantEvent[] = []
   /** Tells an event if it may be told at this beat; false leaves whatever it would have changed as it was. */
   const tell = (event: AssistantEvent): boolean => { if (!allowed(eventKey(event))) return false; events.push(event); return true }
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number; balanceDims?: readonly BalanceDimension[] }> = {}
   const active = conditionsOf(snap, cfg)
   for (const cond of active) {
     const before = prev.conditions[cond.key]
@@ -388,7 +468,12 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
       // Still holding a cooldown after it was adopted: the team was already in this state when the host came up. Tell it once.
       if (tell({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: { ...cond.detail, carriedOver: true } })) told = 'told'
     }
-    conditions[cond.key] = { since, told }
+    let balanceDims: readonly BalanceDimension[] | undefined
+    if (cond.code === 'BALANCE') {
+      const row = cond.subject === undefined ? undefined : snap.balance?.find(item => item.session === cond.subject)
+      balanceDims = mergeBalanceDims(before?.balanceDims, cond.balanceDims ?? [], row)
+    }
+    conditions[cond.key] = { since, told, ...(balanceDims !== undefined ? { balanceDims } : {}) }
   }
   const stillActive = new Set(active.map(cond => cond.key))
   for (const [key, entry] of Object.entries(prev.conditions)) {
@@ -398,7 +483,16 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     if (!cfg.on.includes(code)) continue
     // If the owner cleared or rewrote TeamSettings.goal so FOCUS is no longer configured (or has no progress yet), drop it without emitting a spurious MOVE.
     if (code === 'FOCUS' && (snap.goal === undefined || !recovered(key, snap, cfg))) continue
-    if (!recovered(key, snap, cfg)) {
+    if (code === 'BALANCE') {
+      const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
+      const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
+      const remaining = remainingBalanceDims(entry.balanceDims, row)
+      if (remaining.length > 0) {
+        const unknownSince = entry.unknownSince ?? snap.nowMs
+        if (snap.nowMs - unknownSince < UNKNOWN_FORGET_MS) conditions[key] = { since: entry.since, told: entry.told, unknownSince, balanceDims: remaining }
+        continue
+      }
+    } else if (!recovered(key, snap, cfg, entry.balanceDims)) {
       // No evidence it ended: keep it as it was, so a seat that comes back stuck is not told again, and a flicker is not a recovery.
       const unknownSince = entry.unknownSince ?? snap.nowMs
       if (snap.nowMs - unknownSince < UNKNOWN_FORGET_MS) conditions[key] = { since: entry.since, told: entry.told, unknownSince }
@@ -408,7 +502,14 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     if (recovery === undefined || entry.told !== 'told') continue
     const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
     // A recovery that may not be told yet stays as it was, and is told on a beat that has room.
-    if (!tell({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })) conditions[key] = { since: entry.since, told: entry.told, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
+    if (!tell({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })) {
+      conditions[key] = {
+        since: entry.since,
+        told: entry.told,
+        ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}),
+        ...(entry.balanceDims !== undefined ? { balanceDims: entry.balanceDims } : {}),
+      }
+    }
   }
   const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   if (cfg.on.includes('CARD')) {

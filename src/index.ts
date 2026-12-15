@@ -2896,6 +2896,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     cardNoticeOf: id => superagentTeams?.ofSession(id)?.pendingCardNoticeOf(id),
     peerMessageOf: id => (superagentTeams?.ofSession(id)?.peerGrantViews(id).length ?? 0) > 0,
     assistantUserOf: id => superagentTeams?.ofSession(id)?.assistantUserOffered(id) === true,
+    assistantCardProposeOf: id => superagentTeams?.ofSession(id)?.assistantCardProposeOffered(id) === true,
     logger,
   })
   function syncRoleTools(): void { for (const agent of liveRootAgents(ctx.get('agents'))) superagentRoleTools.sync(agent as unknown as RoleAgent) }
