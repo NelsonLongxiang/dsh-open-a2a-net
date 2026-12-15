@@ -66,7 +66,7 @@ import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
-import type { BalanceSeatSnapshot, SeatSnapshot, TeamSnapshot } from './assistant-events.ts'
+import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type TeamSnapshot } from './assistant-events.ts'
 import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
 import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
@@ -729,6 +729,9 @@ export class SuperagentHost {
   /** #931 R3a-2b: one beat of the assistant events (what the timer runs; a test may call it). Never throws. */
   assistantEventsTick(): void { this.events().tick() }
 
+  /** #931 R3c: one beat awaiting an optional async ygl evidence probe for `FOCUS`. Never throws. */
+  assistantEventsTickAsync(): Promise<void> { return this.events().tickAsync() }
+
   /**
    * #931 R3b: the observer did something with this text (a request, a note, a card, a decision, an a2a_user call): the events it
    * was told whose token the text carries are settled. Never throws, and does nothing while the events are off.
@@ -761,6 +764,8 @@ export class SuperagentHost {
       },
       now: () => this.now(),
       logger: this.d.logger,
+      ...(this.d.yglEvidenceProbe !== undefined ? { yglEvidenceProbe: this.d.yglEvidenceProbe } : {}),
+      ...(this.d.yglProbeTimeoutMs !== undefined ? { yglProbeTimeoutMs: this.d.yglProbeTimeoutMs } : {}),
     })
   }
 
@@ -776,10 +781,17 @@ export class SuperagentHost {
     const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
     const nowMs = Date.parse(this.now())
     let lastActivityMs: number | undefined
+    let lastReadyAtMs: number | null = null
     const reports = new Map<string, { state: string; at: string }>()
     this.store.tickets.forEach(ticket => {
       const touched = Date.parse(ticket.updatedAt)
       if (Number.isFinite(touched) && (lastActivityMs === undefined || touched > lastActivityMs)) lastActivityMs = touched
+      for (const assignment of ticket.assignments) {
+        if (assignment.report?.state === 'ready') {
+          const readyAt = Date.parse(assignment.report.at)
+          if (Number.isFinite(readyAt) && (lastReadyAtMs === null || readyAt > lastReadyAtMs)) lastReadyAtMs = readyAt
+        }
+      }
       const report = ticket.assignments.at(-1)?.report
       const member = report === undefined ? undefined : this.executor.memberOfTicket(ticket.id)?.member ?? this.executor.lastMemberOf(ticket.id)
       if (report !== undefined && member !== undefined) { const kept = reports.get(member); if (kept === undefined || report.at > kept.at) reports.set(member, { state: report.state, at: report.at }) }
@@ -806,7 +818,18 @@ export class SuperagentHost {
       negationPer100: row.negationPer100.density,
       sampleChars: row.negationPer100.sampleChars,
     }))
-    return { nowMs, seats, lastActivityMs, cards, balance }
+    const goalRule = this.settingsValue.goal
+    const goalUpdatedMs = goalRule?.updatedAt !== undefined ? Date.parse(goalRule.updatedAt) : NaN
+    const goal: GoalSnapshot | undefined = goalRule === undefined ? undefined : {
+      text: goalRule.text,
+      ...(goalRule.node !== undefined ? { node: goalRule.node } : {}),
+      everyMin: goalRule.everyMin,
+      ...(Number.isFinite(goalUpdatedMs) ? { updatedAtMs: goalUpdatedMs } : {}),
+      lastReadyAtMs,
+      yglStatus: 'ygl-skipped',
+      ...(goalRule.node !== undefined && this.d.yglEvidenceProbe === undefined ? { yglSkipReason: 'no-ygl-probe' } : {}),
+    }
+    return { nowMs, seats, lastActivityMs, cards, balance, ...(goal !== undefined ? { goal } : {}) }
   }
 
   /**
@@ -916,8 +939,8 @@ export class SuperagentHost {
     const rows = [answer.ticket, ...(Array.isArray(answer.tickets) ? answer.tickets : [])]
     const said = (text: unknown): boolean => typeof text === 'string' && text.trim() !== ''
     const tickets = rows.flatMap(value => {
-      const row = value as { id?: unknown; report?: { summary?: unknown } | null; question?: unknown; cardNotices?: unknown } | null | undefined
-      const words = said(row?.report?.summary) || said(row?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
+      const row = value as { id?: unknown; report?: { summary?: unknown } | null; latestAssignment?: { report?: { summary?: unknown } | null } | null; question?: unknown; attention?: { question?: unknown } | null; cardNotices?: unknown } | null | undefined
+      const words = said(row?.report?.summary) || said(row?.latestAssignment?.report?.summary) || said(row?.question) || said(row?.attention?.question) || (Array.isArray(row?.cardNotices) && row.cardNotices.length > 0)
       return typeof row?.id === 'string' && words ? [row.id] : []
     })
     const seats = [
@@ -967,6 +990,7 @@ export class SuperagentHost {
     const selfChecks = part(() => this.d.selfChecksOf?.(session))
     return {
       openTickets: this.executor.ticketsOf(session).map(id => ({ id, title: this.store.tickets.get(id)?.title ?? '', stage: this.ticket(id)?.stage ?? null })),
+      ...(this.settingsValue.goal !== undefined ? { goal: this.settingsValue.goal.text } : {}),
       ...(busy !== undefined ? { busy } : {}),
       ...(lastReport !== undefined ? { lastReport } : {}),
       ...(queues !== undefined ? { queues } : {}),
@@ -1055,6 +1079,7 @@ export class SuperagentHost {
       teamView: () => {
         const view = this.membersView(), seats = view.members.filter(row => !this.isAssistant(row.sessionId))
         return { id: view.teamId, canvas: view.canvas, router: view.router, paused: this.settingsValue.paused === true,
+          ...(this.settingsValue.goal !== undefined ? { goal: this.settingsValue.goal } : {}),
           seats: { router: seats.filter(row => row.role === 'router').length, observers: seats.filter(row => row.role === 'observer').length, members: seats.filter(row => row.role === 'member').length },
           openTickets: this.store.tickets.where(ticket => ticket.ended === undefined).length, waitingCards: this.decisionCards().length }
       },
@@ -1076,6 +1101,8 @@ export class SuperagentHost {
       },
       note: (who, ticketId, text) => this.observerNote(who, ticketId, text),
       request: (who, text) => this.requestForMember(who, text),
+      teamIds: () => [this.assistantAuditTeam(), this.d.decisionTeamId, this.settingsValue.canvas].filter((id): id is string => typeof id === 'string' && id !== ''),
+      assistantCalls: limit => this.assistantCalls(limit),
     }, actor, args)
   }
 
@@ -6948,8 +6975,9 @@ export class SuperagentHost {
       try { this.decisions.initializeObserverHistory() } catch { return { ok: false, error: 'observer decision history is unavailable' } }
     }
     const assistantScope = armAssistantScope(this.settingsValue.assistantScope, parsed.settings.assistantScope, this.now())
-    const { autoApprove: _requested, observerDecides: _observer, assistantScope: _scope, ...withoutRules } = parsed.settings
-    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}) }
+    const goal = stampTeamGoal(this.settingsValue.goal, parsed.settings.goal, this.now())
+    const { autoApprove: _requested, observerDecides: _observer, assistantScope: _scope, goal: _goal, ...withoutRules } = parsed.settings
+    parsed.settings = { ...withoutRules, ...(armed !== undefined ? { autoApprove: armed } : {}), ...(observerDecides !== undefined ? { observerDecides } : {}), ...(assistantScope !== undefined ? { assistantScope } : {}), ...(goal !== undefined ? { goal } : {}) }
     this.writeSettings(parsed.settings)
     // #671: the staffing executor writes its own history line for each rule set it changes, so a write it makes is not also
     // recorded as the owner's edit (that moved the revision twice and left a line for an edit nobody made).

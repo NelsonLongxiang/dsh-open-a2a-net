@@ -30,6 +30,7 @@ import {
   ASSISTANT_EVENT_CODES,
   DEFAULT_EVENT_CONFIG,
   FRESH_STATE,
+  parseEngineState,
   stepAssistantEvents,
   type BalanceSeatSnapshot,
   type EngineState,
@@ -197,6 +198,93 @@ describe('BALANCE event decision core & BACK recovery', () => {
       session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 3, negationSufficient: false, negationExceeded: false, negationPer100: 0, sampleChars: 0,
     }]), balanceOnly)
     expect(s4.events).toEqual([{ code: 'BACK', of: 'BALANCE', subject: 'session-m1', detail: {} }])
+
+    // Staying balanced on the following beat -> quiet (BACK fires once only)
+    const s5 = stepAssistantEvents(s4.state, snap(T0 + 5 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 3, negationSufficient: false, negationExceeded: false, negationPer100: 0, sampleChars: 0,
+    }]), balanceOnly)
+    expect(s5.events).toEqual([])
+  })
+
+  it('does not emit BACK when lessons triggered BALANCE, then lessons become unavailable while negation reports are normal', () => {
+    const s1 = stepAssistantEvents(baselined, snap(T0, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: true, right: 1, wrong: 3, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 150,
+    }]), balanceOnly)
+    expect(s1.events).toHaveLength(1)
+    expect(s1.events[0]).toMatchObject({ code: 'BALANCE', subject: 'session-m1', detail: { lessonsImbalanced: true, negationExceeded: false } })
+    expect(s1.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['lessons'])
+
+    // Lessons plugin disappears while reports still have >= 100 chars and normal negation density -> MUST NOT emit BACK
+    const s2 = stepAssistantEvents(s1.state, snap(T0 + MIN, [{
+      session: 'session-m1', lessonsStatus: 'unavailable', lessonsImbalanced: false, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 150,
+    }]), balanceOnly)
+    expect(s2.events).toEqual([])
+    expect(s2.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['lessons'])
+
+    // Lessons return balanced -> genuine BACK fires once
+    const s3 = stepAssistantEvents(s2.state, snap(T0 + 2 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 3, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 150,
+    }]), balanceOnly)
+    expect(s3.events).toEqual([{ code: 'BACK', of: 'BALANCE', subject: 'session-m1', detail: {} }])
+
+    const s4 = stepAssistantEvents(s3.state, snap(T0 + 3 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 3, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 150,
+    }]), balanceOnly)
+    expect(s4.events).toEqual([])
+  })
+
+  it('does not emit BACK when negation triggered BALANCE, then report sample drops below 100 chars while lessons are normal', () => {
+    const s1 = stepAssistantEvents(baselined, snap(T0, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 1, negationSufficient: true, negationExceeded: true, negationPer100: 3.5, sampleChars: 120,
+    }]), balanceOnly)
+    expect(s1.events).toHaveLength(1)
+    expect(s1.events[0]).toMatchObject({ code: 'BALANCE', subject: 'session-m1', detail: { lessonsImbalanced: false, negationExceeded: true } })
+    expect(s1.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['negation'])
+
+    // Report sample drops below 100 chars while lessons are ok & balanced -> MUST NOT emit BACK
+    const s2 = stepAssistantEvents(s1.state, snap(T0 + MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 1, negationSufficient: false, negationExceeded: false, negationPer100: 0, sampleChars: 40,
+    }]), balanceOnly)
+    expect(s2.events).toEqual([])
+    expect(s2.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['negation'])
+
+    // Report sample recovers with normal density -> genuine BACK fires once
+    const s3 = stepAssistantEvents(s2.state, snap(T0 + 2 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 1, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 140,
+    }]), balanceOnly)
+    expect(s3.events).toEqual([{ code: 'BACK', of: 'BALANCE', subject: 'session-m1', detail: {} }])
+
+    const s4 = stepAssistantEvents(s3.state, snap(T0 + 3 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 1, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 140,
+    }]), balanceOnly)
+    expect(s4.events).toEqual([])
+  })
+
+  it('tracks both triggering dimensions across state persistence and waits until every triggered dimension has recovery evidence', () => {
+    const s1 = stepAssistantEvents(baselined, snap(T0, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: true, right: 1, wrong: 3, negationSufficient: true, negationExceeded: true, negationPer100: 4.0, sampleChars: 120,
+    }]), balanceOnly)
+    expect(s1.events).toHaveLength(1)
+    expect(s1.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['lessons', 'negation'])
+
+    // State round-trips through parseEngineState, and malformed balanceDims resets to FRESH_STATE
+    const roundTripped = parseEngineState(JSON.parse(JSON.stringify(s1.state)))
+    expect(roundTripped).toEqual(s1.state)
+    expect(parseEngineState({ v: 1, baselined: true, conditions: { 'BALANCE:session-m1': { since: T0, told: 'told', balanceDims: [] } }, cards: {} })).toEqual(FRESH_STATE)
+    expect(parseEngineState({ v: 1, baselined: true, conditions: { 'BALANCE:session-m1': { since: T0, told: 'told', balanceDims: ['bogus'] } }, cards: {} })).toEqual(FRESH_STATE)
+
+    // Lessons recover while negation sample drops below 100 -> still waiting on negation, no BACK
+    const s2 = stepAssistantEvents(roundTripped, snap(T0 + MIN, [{
+      session: 'session-m1', lessonsStatus: 'ok', lessonsImbalanced: false, right: 4, wrong: 3, negationSufficient: false, negationExceeded: false, negationPer100: 0, sampleChars: 30,
+    }]), balanceOnly)
+    expect(s2.events).toEqual([])
+    expect(s2.state.conditions['BALANCE:session-m1']?.balanceDims).toEqual(['negation'])
+
+    // Negation recovers with evidence (even if lessons plugin is unavailable now, since lessons already recovered) -> BACK fires once
+    const s3 = stepAssistantEvents(s2.state, snap(T0 + 2 * MIN, [{
+      session: 'session-m1', lessonsStatus: 'unavailable', lessonsImbalanced: false, negationSufficient: true, negationExceeded: false, negationPer100: 0.5, sampleChars: 150,
+    }]), balanceOnly)
+    expect(s3.events).toEqual([{ code: 'BACK', of: 'BALANCE', subject: 'session-m1', detail: {} }])
   })
 
   it('adopts an already-imbalanced seat on first beat (!baselined) and announces carriedOver after cooldownMin', () => {

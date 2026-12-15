@@ -55,6 +55,8 @@ export const OBSERVER_SUMMARY_INTERVENTIONS = 5
 export interface SeatFacts {
   /** In a turn now; undefined when the session is not loaded here. */
   readonly busy?: boolean
+  /** #931 R3c: the team's configured goal statement, if set. */
+  readonly goal?: string
   readonly openTickets: ReadonlyArray<{ readonly id: string; readonly title: string; readonly stage: unknown }>
   readonly lastReport?: { readonly ticketId: string; readonly state: string; readonly summary: string; readonly at: string }
   readonly queues?: { readonly queued: number; readonly steered: number }
@@ -93,7 +95,7 @@ export function contextSummary(role: string, facts: SeatFacts, lastActivity: num
     role,
     state,
     idleMs: state === 'idle' && lastActivity !== undefined ? Math.max(0, now - lastActivity) : null,
-    goal: null,
+    goal: facts.goal !== undefined ? short(facts.goal) : null,
     openTickets: facts.openTickets.slice(0, OBSERVER_SUMMARY_TICKETS).map(t => ({ id: t.id, title: short(t.title, OBSERVER_SUMMARY_TITLE_CAP), stage: t.stage })),
     openTicketCount: facts.openTickets.length,
     lastReport: facts.lastReport === undefined ? null : { ticketId: facts.lastReport.ticketId, state: facts.lastReport.state, summary: short(facts.lastReport.summary), at: facts.lastReport.at },

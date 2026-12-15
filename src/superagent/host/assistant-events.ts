@@ -15,14 +15,14 @@
  */
 
 /** What can be told, in the order a message lists them. */
-export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'BALANCE'] as const
+export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS', 'BALANCE'] as const
 export type AssistantEventCode = typeof ASSISTANT_EVENT_CODES[number]
 /** BACK: a seat that was stuck is moving again; MOVE: the team that was still is moving again. */
 export type RecoveryCode = 'BACK' | 'MOVE'
 
 const MINUTE = 60_000
 /** Which recovery each event has; CARD has none. */
-const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, BALANCE: 'BACK' }
+const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE', BALANCE: 'BACK' }
 
 export interface EventConfig {
   readonly on: readonly AssistantEventCode[]
@@ -106,6 +106,72 @@ export function restoreAssistantEvents(raw: unknown): AssistantEventsRule | unde
   return typeof rule === 'object' ? rule : undefined
 }
 
+/** #931 R3c: default cadence in minutes before `FOCUS` alerts on missing goal progress. */
+export const TEAM_GOAL_DEFAULT_EVERY_MIN = 30
+/** Maximum goal text length in Unicode code points. */
+export const TEAM_GOAL_TEXT_MAX = 500
+const TEAM_GOAL_NODE_RE = /^[A-Za-z0-9._:/-]{1,120}$/
+const TEAM_GOAL_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+
+/** #931 R3c: the team's static goal statement and cadence for `FOCUS`. Absent by default. */
+export interface TeamGoalRule {
+  readonly text: string
+  /** Optional ygl-trees node id whose latest evidence timestamp is checked on each beat. */
+  readonly node?: string
+  /** Minutes without progress before `FOCUS` fires (integer 1..1440, default 30). */
+  readonly everyMin: number
+  /** Host-stamped ISO time when this goal took effect; never taken from a request. */
+  readonly updatedAt?: string
+}
+
+/**
+ * Parse a `TeamSettings.goal` update. `null` clears it; any `updatedAt` in the request is ignored (stamped by the host).
+ */
+export function parseTeamGoal(raw: unknown): TeamGoalRule | undefined | string {
+  if (raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'goal must be an object or null'
+  const { text, node, everyMin, updatedAt: _stamp, ...unknown } = raw as Record<string, unknown>
+  const extra = Object.keys(unknown)[0]
+  if (extra !== undefined) return `goal.${extra} is not a setting`
+  if (typeof text !== 'string') return 'goal.text must be a non-empty string'
+  const trimmed = text.trim()
+  if (trimmed === '' || [...trimmed].length > TEAM_GOAL_TEXT_MAX || TEAM_GOAL_CONTROL_RE.test(trimmed)) {
+    return `goal.text must be 1 to ${String(TEAM_GOAL_TEXT_MAX)} plain characters`
+  }
+  let cleanNode: string | undefined
+  if (node !== undefined && node !== null && node !== '') {
+    if (typeof node !== 'string' || !TEAM_GOAL_NODE_RE.test(node.trim())) {
+      return 'goal.node must be 1 to 120 plain identifier characters (letters, digits, . _ : / -)'
+    }
+    cleanNode = node.trim()
+  }
+  let cadence = TEAM_GOAL_DEFAULT_EVERY_MIN
+  if (everyMin !== undefined) {
+    if (typeof everyMin !== 'number' || !Number.isInteger(everyMin) || everyMin < 1 || everyMin > MINUTES_MAX) {
+      return `goal.everyMin must be a whole number of minutes from 1 to ${String(MINUTES_MAX)}`
+    }
+    cadence = everyMin
+  }
+  return { text: trimmed, ...(cleanNode !== undefined ? { node: cleanNode } : {}), everyMin: cadence }
+}
+
+/** Stamp `updatedAt` on the host when a goal is first set or changed; keep the existing stamp when unchanged. */
+export function stampTeamGoal(previous: TeamGoalRule | undefined, next: TeamGoalRule | undefined, now: string): TeamGoalRule | undefined {
+  if (next === undefined) return undefined
+  const { updatedAt: _drop, ...plain } = next
+  const same = previous !== undefined && previous.text === plain.text && previous.node === plain.node && previous.everyMin === plain.everyMin
+  const validPrev = same && typeof previous.updatedAt === 'string' && Number.isFinite(Date.parse(previous.updatedAt))
+  return { ...plain, updatedAt: validPrev ? previous.updatedAt : now }
+}
+
+/** Restore a stored `TeamGoalRule` from disk; a corrupt value restores as absent. */
+export function restoreTeamGoal(raw: unknown): TeamGoalRule | undefined {
+  const rule = parseTeamGoal(raw)
+  if (typeof rule !== 'object') return undefined
+  const stamp = raw !== null && typeof raw === 'object' ? (raw as { updatedAt?: unknown }).updatedAt : undefined
+  return typeof stamp === 'string' && Number.isFinite(Date.parse(stamp)) ? { ...rule, updatedAt: stamp } : rule
+}
+
 /** One seat of the team as the host sees it at this beat. Observers and assistants are never listed. */
 export interface SeatSnapshot {
   readonly session: string
@@ -129,6 +195,10 @@ export interface CardSnapshot {
   readonly stale: boolean
 }
 
+/** #931 R3d: the two independent G8 balance dimensions that can trigger `BALANCE`. */
+export const BALANCE_DIMENSIONS = ['lessons', 'negation'] as const
+export type BalanceDimension = typeof BALANCE_DIMENSIONS[number]
+
 /** #931 R3d: one local seat's G8 balance inputs (router, member, or observer itself; never remote or personal-assistant). */
 export interface BalanceSeatSnapshot {
   readonly session: string
@@ -142,6 +212,25 @@ export interface BalanceSeatSnapshot {
   readonly sampleChars: number
 }
 
+/** Explicit status of the optional ygl evidence probe for `FOCUS` (design §2.3 D). */
+export type YglProbeStatus = 'fresh' | 'stale' | 'empty' | 'ygl-skipped'
+
+/** #931 R3c: team goal progress inputs for the `FOCUS` condition on this beat. */
+export interface GoalSnapshot {
+  readonly text: string
+  readonly node?: string
+  readonly everyMin: number
+  /** When the goal took effect (ms); prevents firing immediately on a newly set goal. */
+  readonly updatedAtMs?: number
+  /** Latest `ready` report timestamp (ms) on this team, or null when none exists yet. */
+  readonly lastReadyAtMs: number | null
+  /** Latest ygl evidence timestamp (ms) when probed successfully; null if none or skipped. */
+  readonly yglEvidenceAtMs?: number | null
+  readonly yglStatus: YglProbeStatus
+  /** Short reason when `yglStatus === 'ygl-skipped'`. */
+  readonly yglSkipReason?: string
+}
+
 export interface TeamSnapshot {
   readonly nowMs: number
   readonly seats: readonly SeatSnapshot[]
@@ -150,6 +239,8 @@ export interface TeamSnapshot {
   readonly cards: readonly CardSnapshot[]
   /** Optional G8 balance snapshot per local seat (including observer); absent means BALANCE is not evaluated. */
   readonly balance?: readonly BalanceSeatSnapshot[]
+  /** Present only when `TeamSettings.goal` is configured; absent means `FOCUS` never fires. */
+  readonly goal?: GoalSnapshot
 }
 
 /** What the host keeps between beats. */
@@ -157,8 +248,8 @@ export interface EngineState {
   readonly v: 1
   /** False until one beat has been taken: that beat adopts what is already true without telling it. */
   readonly baselined: boolean
-  /** `since`: when it began to hold (for an adopted one, when it was adopted). `unknownSince`: when it last could not be judged. */
-  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined; readonly unknownSince?: number }>>
+  /** `since`: when it began to hold (for an adopted one, when it was adopted). `unknownSince`: when it last could not be judged. `balanceDims`: triggering dimension(s) awaiting recovery evidence for `BALANCE`. */
+  readonly conditions: Readonly<Record<string, { readonly since: number; readonly told: 'told' | 'adopted' | undefined; readonly unknownSince?: number; readonly balanceDims?: readonly BalanceDimension[] }>>
   /** `adoptedAt`: the card was already there when the listener began, and has not been told yet. */
   readonly cards: Readonly<Record<string, { readonly stale: boolean; readonly waitTold: boolean; readonly adoptedAt?: number }>>
 }
@@ -175,13 +266,23 @@ export function parseEngineState(raw: unknown): EngineState {
   if (raw === null || typeof raw !== 'object') return FRESH_STATE
   const r = raw as Record<string, unknown>
   if (r.v !== 1 || typeof r.baselined !== 'boolean' || r.conditions === null || typeof r.conditions !== 'object' || r.cards === null || typeof r.cards !== 'object') return FRESH_STATE
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number; balanceDims?: readonly BalanceDimension[] }> = {}
   for (const [key, value] of Object.entries(r.conditions as Record<string, unknown>)) {
-    const entry = value as { since?: unknown; told?: unknown; unknownSince?: unknown } | null
+    const entry = value as { since?: unknown; told?: unknown; unknownSince?: unknown; balanceDims?: unknown } | null
     if (entry === null || typeof entry !== 'object' || typeof entry.since !== 'number' || !Number.isFinite(entry.since)) return FRESH_STATE
     if (entry.told !== undefined && entry.told !== 'told' && entry.told !== 'adopted') return FRESH_STATE
     if (entry.unknownSince !== undefined && (typeof entry.unknownSince !== 'number' || !Number.isFinite(entry.unknownSince))) return FRESH_STATE
-    conditions[key] = { since: entry.since, told: entry.told as 'told' | 'adopted' | undefined, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
+    let balanceDims: readonly BalanceDimension[] | undefined
+    if (entry.balanceDims !== undefined) {
+      if (!Array.isArray(entry.balanceDims) || entry.balanceDims.length === 0 || entry.balanceDims.some(dim => !(BALANCE_DIMENSIONS as readonly unknown[]).includes(dim))) return FRESH_STATE
+      balanceDims = BALANCE_DIMENSIONS.filter(dim => (entry.balanceDims as unknown[]).includes(dim))
+    }
+    conditions[key] = {
+      since: entry.since,
+      told: entry.told as 'told' | 'adopted' | undefined,
+      ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}),
+      ...(balanceDims !== undefined ? { balanceDims } : {}),
+    }
   }
   const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   for (const [key, value] of Object.entries(r.cards as Record<string, unknown>)) {
@@ -203,15 +304,54 @@ export interface AssistantEvent {
   readonly detail: Readonly<Record<string, string | number | boolean>>
 }
 
-interface Condition { readonly code: AssistantEventCode; readonly subject?: string; readonly key: string; readonly holdMs: number; readonly detail: Record<string, string | number | boolean> }
+interface Condition { readonly code: AssistantEventCode; readonly subject?: string; readonly key: string; readonly holdMs: number; readonly detail: Record<string, string | number | boolean>; readonly balanceDims?: readonly BalanceDimension[] }
 
 const keyOf = (code: AssistantEventCode, subject?: string): string => subject === undefined ? code : `${code}:${subject}`
+
+function balanceDimRecovered(dim: BalanceDimension, row: BalanceSeatSnapshot | undefined): boolean {
+  if (row === undefined) return false
+  return dim === 'lessons'
+    ? row.lessonsStatus === 'ok' && !row.lessonsImbalanced
+    : row.negationSufficient && !row.negationExceeded
+}
+
+function mergeBalanceDims(
+  prevDims: readonly BalanceDimension[] | undefined,
+  activeDims: readonly BalanceDimension[],
+  row: BalanceSeatSnapshot | undefined,
+): readonly BalanceDimension[] {
+  const keep = new Set<BalanceDimension>(activeDims)
+  for (const dim of prevDims ?? []) {
+    if (!balanceDimRecovered(dim, row)) keep.add(dim)
+  }
+  return BALANCE_DIMENSIONS.filter(dim => keep.has(dim))
+}
+
+function remainingBalanceDims(
+  prevDims: readonly BalanceDimension[] | undefined,
+  row: BalanceSeatSnapshot | undefined,
+): readonly BalanceDimension[] {
+  const target: readonly BalanceDimension[] = prevDims !== undefined && prevDims.length > 0 ? prevDims : BALANCE_DIMENSIONS
+  return target.filter(dim => !balanceDimRecovered(dim, row))
+}
+
+function latestGoalProgressMs(goal: GoalSnapshot): number | undefined {
+  const times: number[] = []
+  if (typeof goal.lastReadyAtMs === 'number' && Number.isFinite(goal.lastReadyAtMs)) times.push(goal.lastReadyAtMs)
+  if (goal.yglStatus !== 'ygl-skipped' && typeof goal.yglEvidenceAtMs === 'number' && Number.isFinite(goal.yglEvidenceAtMs)) times.push(goal.yglEvidenceAtMs)
+  return times.length > 0 ? Math.max(...times) : undefined
+}
+
+const GOAL_DETAIL_MAX = 120
+const shortGoal = (text: string): string => text.length <= GOAL_DETAIL_MAX ? text : `${text.slice(0, GOAL_DETAIL_MAX - 1)}…`
 
 /** The conditions that hold at this beat. */
 function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const out: Condition[] = []
   const on = new Set(cfg.on)
-  const add = (code: AssistantEventCode, holdMs: number, detail: Record<string, string | number | boolean>, subject?: string): void => { if (on.has(code)) out.push({ code, subject, key: keyOf(code, subject), holdMs, detail }) }
+  const add = (code: AssistantEventCode, holdMs: number, detail: Record<string, string | number | boolean>, subject?: string, balanceDims?: readonly BalanceDimension[]): void => {
+    if (on.has(code)) out.push({ code, subject, key: keyOf(code, subject), holdMs, detail, ...(balanceDims !== undefined ? { balanceDims } : {}) })
+  }
   for (const seat of snap.seats) {
     if (seat.loaded && seat.idle === true && seat.openTickets > 0 && seat.lastReport !== 'ready') add('IDLE', cfg.idleMin * MINUTE, { openTickets: seat.openTickets, ...(seat.lastReport !== undefined ? { lastReport: seat.lastReport } : {}) }, seat.session)
     if (seat.role === 'member' && seat.loaded && seat.idle === true && seat.openTickets === 0) add('FREE', cfg.freeMin * MINUTE, {}, seat.session)
@@ -222,10 +362,34 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
   const loaded = snap.seats.filter(seat => seat.loaded)
   if (loaded.length > 0 && loaded.every(seat => seat.idle === true) && snap.seats.every(seat => seat.queued === 0)) add('HALT', cfg.haltMin * MINUTE, { seats: loaded.length })
   if (snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs >= cfg.quietMin * MINUTE) add('QUIET', 0, { quietMinutes: Math.floor((snap.nowMs - snap.lastActivityMs) / MINUTE) })
+  if (snap.goal !== undefined) {
+    const goal = snap.goal
+    const everyMs = goal.everyMin * MINUTE
+    const progressMs = latestGoalProgressMs(goal)
+    const baselineMs = progressMs !== undefined
+      ? (goal.updatedAtMs !== undefined && Number.isFinite(goal.updatedAtMs) ? Math.max(progressMs, goal.updatedAtMs) : progressMs)
+      : (goal.updatedAtMs !== undefined && Number.isFinite(goal.updatedAtMs) ? goal.updatedAtMs : undefined)
+    const overdue = baselineMs === undefined || snap.nowMs - baselineMs >= everyMs
+    if (overdue) {
+      const staleMinutes = baselineMs === undefined ? goal.everyMin : Math.floor((snap.nowMs - baselineMs) / MINUTE)
+      add('FOCUS', 0, {
+        everyMin: goal.everyMin,
+        staleMinutes,
+        goal: shortGoal(goal.text),
+        yglStatus: goal.yglStatus,
+        ...(goal.node !== undefined ? { node: goal.node } : {}),
+        ...(goal.yglStatus === 'ygl-skipped' && goal.yglSkipReason !== undefined && goal.yglSkipReason !== '' ? { yglSkipReason: goal.yglSkipReason } : {}),
+      })
+    }
+  }
   for (const row of snap.balance ?? []) {
     const lessonsBad = row.lessonsStatus === 'ok' && row.lessonsImbalanced
     const negationBad = row.negationSufficient && row.negationExceeded
     if (lessonsBad || negationBad) {
+      const dims: BalanceDimension[] = [
+        ...(lessonsBad ? ['lessons' as const] : []),
+        ...(negationBad ? ['negation' as const] : []),
+      ]
       add('BALANCE', 0, {
         lessonsStatus: row.lessonsStatus,
         lessonsImbalanced: lessonsBad,
@@ -233,7 +397,7 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
         negationPer100: row.negationPer100,
         sampleChars: row.sampleChars,
         ...(row.lessonsStatus === 'ok' && row.right !== undefined && row.wrong !== undefined ? { right: row.right, wrong: row.wrong } : {}),
-      }, row.session)
+      }, row.session, dims)
     }
   }
   return out
@@ -246,7 +410,7 @@ const rank = (event: AssistantEvent): number => ASSISTANT_EVENT_CODES.indexOf((e
  * @returns true: evidence it ended (the seat is loaded and known to be moving or to hold nothing; the team is seen moving);
  * false: it cannot be told (the seat is unloaded, gone, or its state is not known; no activity time).
  */
-function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
+function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig, balanceDims?: readonly BalanceDimension[]): boolean {
   const code = key.split(':')[0] as AssistantEventCode
   const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
   const seat = subject === undefined ? undefined : snap.seats.find(item => item.session === subject)
@@ -260,12 +424,14 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig): boolean {
     case 'HALT': return snap.seats.some(item => item.loaded && item.idle === false)
     case 'QUIET': return snap.lastActivityMs !== undefined && snap.nowMs - snap.lastActivityMs < cfg.quietMin * MINUTE
     case 'CARD': return true
+    case 'FOCUS': {
+      if (snap.goal === undefined) return false
+      const progressMs = latestGoalProgressMs(snap.goal)
+      return progressMs !== undefined && snap.nowMs - progressMs < snap.goal.everyMin * MINUTE
+    }
     case 'BALANCE': {
       const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
-      if (row === undefined) return false
-      if ((row.lessonsStatus === 'ok' && row.lessonsImbalanced) || (row.negationSufficient && row.negationExceeded)) return false
-      // Recovery needs positive evidence from at least one observed dimension; plugin absence + insufficient sample is not recovery.
-      return row.lessonsStatus === 'ok' || row.negationSufficient
+      return remainingBalanceDims(balanceDims, row).length === 0
     }
   }
 }
@@ -288,7 +454,7 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
   const events: AssistantEvent[] = []
   /** Tells an event if it may be told at this beat; false leaves whatever it would have changed as it was. */
   const tell = (event: AssistantEvent): boolean => { if (!allowed(eventKey(event))) return false; events.push(event); return true }
-  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number }> = {}
+  const conditions: Record<string, { since: number; told: 'told' | 'adopted' | undefined; unknownSince?: number; balanceDims?: readonly BalanceDimension[] }> = {}
   const active = conditionsOf(snap, cfg)
   for (const cond of active) {
     const before = prev.conditions[cond.key]
@@ -302,7 +468,12 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
       // Still holding a cooldown after it was adopted: the team was already in this state when the host came up. Tell it once.
       if (tell({ code: cond.code, ...(cond.subject !== undefined ? { subject: cond.subject } : {}), detail: { ...cond.detail, carriedOver: true } })) told = 'told'
     }
-    conditions[cond.key] = { since, told }
+    let balanceDims: readonly BalanceDimension[] | undefined
+    if (cond.code === 'BALANCE') {
+      const row = cond.subject === undefined ? undefined : snap.balance?.find(item => item.session === cond.subject)
+      balanceDims = mergeBalanceDims(before?.balanceDims, cond.balanceDims ?? [], row)
+    }
+    conditions[cond.key] = { since, told, ...(balanceDims !== undefined ? { balanceDims } : {}) }
   }
   const stillActive = new Set(active.map(cond => cond.key))
   for (const [key, entry] of Object.entries(prev.conditions)) {
@@ -310,7 +481,18 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     const code = key.split(':')[0] as AssistantEventCode
     if (entry.told === undefined) continue // not yet told: it starts over if it comes back
     if (!cfg.on.includes(code)) continue
-    if (!recovered(key, snap, cfg)) {
+    // If the owner cleared or rewrote TeamSettings.goal so FOCUS is no longer configured (or has no progress yet), drop it without emitting a spurious MOVE.
+    if (code === 'FOCUS' && (snap.goal === undefined || !recovered(key, snap, cfg))) continue
+    if (code === 'BALANCE') {
+      const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
+      const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
+      const remaining = remainingBalanceDims(entry.balanceDims, row)
+      if (remaining.length > 0) {
+        const unknownSince = entry.unknownSince ?? snap.nowMs
+        if (snap.nowMs - unknownSince < UNKNOWN_FORGET_MS) conditions[key] = { since: entry.since, told: entry.told, unknownSince, balanceDims: remaining }
+        continue
+      }
+    } else if (!recovered(key, snap, cfg, entry.balanceDims)) {
       // No evidence it ended: keep it as it was, so a seat that comes back stuck is not told again, and a flicker is not a recovery.
       const unknownSince = entry.unknownSince ?? snap.nowMs
       if (snap.nowMs - unknownSince < UNKNOWN_FORGET_MS) conditions[key] = { since: entry.since, told: entry.told, unknownSince }
@@ -320,7 +502,14 @@ export function stepAssistantEvents(prev: EngineState, snap: TeamSnapshot, cfg: 
     if (recovery === undefined || entry.told !== 'told') continue
     const subject = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined
     // A recovery that may not be told yet stays as it was, and is told on a beat that has room.
-    if (!tell({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })) conditions[key] = { since: entry.since, told: entry.told, ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}) }
+    if (!tell({ code: recovery, of: code, ...(subject !== undefined ? { subject } : {}), detail: {} })) {
+      conditions[key] = {
+        since: entry.since,
+        told: entry.told,
+        ...(entry.unknownSince !== undefined ? { unknownSince: entry.unknownSince } : {}),
+        ...(entry.balanceDims !== undefined ? { balanceDims: entry.balanceDims } : {}),
+      }
+    }
   }
   const cards: Record<string, { stale: boolean; waitTold: boolean; adoptedAt?: number }> = {}
   if (cfg.on.includes('CARD')) {

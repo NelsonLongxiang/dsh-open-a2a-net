@@ -103,10 +103,10 @@ describe('a call', () => {
     expect(off.order).toEqual([])
   })
 
-  it('a command the scope allows but a2a_user does not have yet is not available', () => {
+  it('api is built in and validates its arguments after writing the audit row', () => {
     const f = fixture(on(['api']))
-    expect(f.call({ command: 'api' })).toMatchObject({ ok: false, code: 'not-available' })
-    expect(f.order).toEqual([])
+    expect(f.call({ command: 'api' })).toMatchObject({ ok: false, code: 'args', command: 'api' })
+    expect(f.order).toEqual(['audit'])
   })
 
   it('writes its audit row before the command runs, and names what was asked but not the arguments', () => {
@@ -172,7 +172,7 @@ describe('help', () => {
     expect(by.get('decide')).toMatchObject({ status: 'not-in-scope', available: true })
     expect(by.get('session prompt')).toMatchObject({ status: 'not-in-scope', available: true })
     expect(by.get('session read')).toMatchObject({ status: 'not-in-scope', available: true })
-    expect(by.get('api')).toMatchObject({ status: 'not-in-scope', available: false })
+    expect(by.get('api')).toMatchObject({ status: 'not-in-scope', available: true })
     expect(by.get('state')).toMatchObject({ status: 'not-in-scope' })
     expect(by.get('issue')).toMatchObject({ status: 'hard-forbidden', available: false })
     expect(by.get('help')).toMatchObject({ status: 'allowed', available: true })

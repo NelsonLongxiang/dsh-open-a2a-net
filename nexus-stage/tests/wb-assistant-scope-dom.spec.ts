@@ -6,7 +6,7 @@ import { createSuperagentPane, type SaState, type SuperagentPaneDeps } from '../
 
 type Json = Record<string, unknown>
 const COMMANDS = ASSISTANT_SCOPE_GROUPS.flatMap(group => group.items.map(item => item.command))
-const WRITES = ['request', 'answer', 'decide', 'session prompt']
+const WRITES = ['request', 'answer', 'decide', 'session prompt', 'api']
 const flush = async (): Promise<void> => { for (let i = 0; i < 12; i++) await Promise.resolve() }
 const view = (scope: Json | null, over: Json = {}) => ({ status: 200, body: { ok: true, scope, active: scope?.enabled === true, commands: COMMANDS.map(command => ({ command, category: 'x' })), ...over } })
 
@@ -80,7 +80,7 @@ describe('what it shows', () => {
       expect(m.section.root.textContent).toContain(group.title)
       for (const item of group.items) expect(m.section.root.textContent).toContain(item.says)
     }
-    expect(ASSISTANT_SCOPE_GROUPS.map(group => group.title)).toEqual(['看团队情况', '读会话', '提需求和留言', '决卡', '往会话发话'])
+    expect(ASSISTANT_SCOPE_GROUPS.map(group => group.title)).toEqual(['看团队情况', '读会话', '提需求和留言', '决卡', '往会话发话', '调用本队接口'])
   })
   it('asks before giving exactly the permissions that write', () => {
     expect(ASSISTANT_SCOPE_GROUPS.flatMap(group => group.items).filter(item => item.confirm !== undefined).map(item => item.command)).toEqual(WRITES)
@@ -188,12 +188,16 @@ describe('saving', () => {
     expect(box(m.section.root, 'state').checked).toBe(false)
     expect(box(m.section.root, 'teams').checked).toBe(true)
   })
-  it('keeps what this page does not show: a command set by other means and its write paths', async () => {
-    const m = mount({ enabled: true, allow: ['api', 'state'], apiWriteAllow: ['/__dsh_a2a/x'] })
+  it('keeps what this page does not show: a command set by other means and api write paths', async () => {
+    const m = mount({ enabled: true, allow: ['future_cmd', 'api', 'state'], apiWriteAllow: ['/__dsh_a2a/x'] })
     await open(m)
     click(box(m.section.root, 'teams'))
     click(saveButton(m.section.root)); await flush()
-    expect(m.saved[0]).toEqual({ enabled: true, allow: ['api', 'teams', 'state'], apiWriteAllow: ['/__dsh_a2a/x'] })
+    expect(m.saved[0]).toEqual({ enabled: true, allow: ['future_cmd', 'teams', 'state', 'api'], apiWriteAllow: ['/__dsh_a2a/x'] })
+    // Unticking api drops apiWriteAllow so the host never rejects a stale write list without api.
+    click(box(m.section.root, 'api'))
+    click(saveButton(m.section.root)); await flush()
+    expect(m.saved[1]).toEqual({ enabled: true, allow: ['future_cmd', 'teams', 'state'] })
   })
   it('turns it all off with the switch, keeping the ticks for next time', async () => {
     const m = mount({ enabled: true, allow: ['state'] })
