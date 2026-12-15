@@ -64,7 +64,7 @@ export class ThreadRoutedEngine extends Engine {
       const policy = this.routingOptions.policy()
       if (!trigger || !thread || !evaluation?.triggerIds.includes(triggerId) || evaluation.triggerIds.length === 1 ||
           policy.version !== evaluation.policyVersion || (outcome.evalId !== undefined && outcome.evalId !== evaluation.id)) {
-        return super.decide(triggerId, outcome)
+        return this.decide(triggerId, outcome)
       }
       const gate = policy.gate(trigger, thread, threadTickets(trigger, this.threadStore))
       if (!gate.admissible) throw new UserError('notAdmissible', { reason: gate.reason })
@@ -73,7 +73,7 @@ export class ThreadRoutedEngine extends Engine {
       thread.evaluating = { ...evaluation, triggerIds: [triggerId], primary: triggerId, actor: trigger.actor,
         strength: gate.strength, basis: gate.basis }
       this.threadStore.threads.save(thread)
-      return super.decide(triggerId, outcome)
+      return this.decide(triggerId, outcome)
     })
   }
 }
