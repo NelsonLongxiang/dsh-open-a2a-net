@@ -34,6 +34,98 @@ export interface ActionOpHelp {
   readonly example?: Record<string, unknown>
 }
 
+const MAX_PARAM_SCHEMA_DEPTH = 16
+
+function isSchemaRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function matchesSchemaType(value: unknown, expected: string): boolean {
+  switch (expected) {
+    case 'string': return typeof value === 'string'
+    case 'boolean': return typeof value === 'boolean'
+    case 'number': return typeof value === 'number' && Number.isFinite(value)
+    case 'integer': return typeof value === 'number' && Number.isInteger(value)
+    case 'array': return Array.isArray(value)
+    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value)
+    case 'null': return value === null
+    default: return true
+  }
+}
+
+function validateSchemaNode(value: unknown, schema: Record<string, unknown>, path: string, depth: number): string | undefined {
+  if (depth > MAX_PARAM_SCHEMA_DEPTH) {
+    return `parameter "${path || 'params'}" exceeds maximum nesting depth`
+  }
+  const typeSpec = schema.type
+  if (typeof typeSpec === 'string') {
+    if (!matchesSchemaType(value, typeSpec)) {
+      return `parameter "${path || 'params'}" must be ${typeSpec}`
+    }
+  } else if (Array.isArray(typeSpec)) {
+    const allowed = typeSpec.filter((t): t is string => typeof t === 'string')
+    if (allowed.length > 0 && !allowed.some(t => matchesSchemaType(value, t))) {
+      return `parameter "${path || 'params'}" must be ${allowed.join(' | ')}`
+    }
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `parameter "${path || 'params'}" must be one of: ${schema.enum.map(String).join(', ')}`
+  }
+  if (Array.isArray(value) && isSchemaRecord(schema.items)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const err = validateSchemaNode(value[i], schema.items, `${path}[${i}]`, depth + 1)
+      if (err !== undefined) return err
+    }
+    return undefined
+  }
+  if (isSchemaRecord(value)) {
+    const props = isSchemaRecord(schema.properties) ? schema.properties : undefined
+    if (Array.isArray(schema.required)) {
+      for (const req of schema.required) {
+        if (typeof req !== 'string') continue
+        if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
+          return `missing required parameter "${path ? `${path}.${req}` : req}"`
+        }
+      }
+    }
+    if (props !== undefined && schema.additionalProperties !== true) {
+      for (const key of Object.keys(value)) {
+        if (!Object.prototype.hasOwnProperty.call(props, key)) {
+          return `unexpected parameter "${path ? `${path}.${key}` : key}"`
+        }
+      }
+    }
+    if (props !== undefined) {
+      for (const key of Object.keys(value)) {
+        const child = value[key]
+        if (child === undefined) continue
+        if (!Object.prototype.hasOwnProperty.call(props, key)) continue
+        const propSchema = props[key]
+        if (isSchemaRecord(propSchema)) {
+          const err = validateSchemaNode(child, propSchema, path ? `${path}.${key}` : key, depth + 1)
+          if (err !== undefined) return err
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate `a2a` action `params` against the enrolled action's declared `requiredParams` and `paramsSchema` (#909 L3).
+ * Runs after authorization (never leaks parameter shapes to unauthorized callers) and before `ActionJournal.recordStart`
+ * (never taints the journal or crashes a legacy handler on missing/mistyped arguments).
+ */
+export function validateActionParams(params: Record<string, unknown>, help: ActionHelpSpec): string | undefined {
+  for (const req of help.requiredParams) {
+    if (!Object.prototype.hasOwnProperty.call(params, req) || params[req] === undefined) {
+      return `missing required parameter "${req}"`
+    }
+  }
+  if (!isSchemaRecord(help.paramsSchema)) return undefined
+  return validateSchemaNode(params, help.paramsSchema, '', 0)
+}
+
 export interface ActionHelpSpec {
   readonly summary: string
   readonly requiredParams: readonly string[]
@@ -373,6 +465,17 @@ export class A2aToolDispatcher {
     const refusal = this.authorizeFn(ctx, entry, parsed.params)
     if (refusal !== undefined) {
       return { ok: false, kind: 'denied', code: 'unauthorized', error: refusal, identity }
+    }
+
+    const paramError = validateActionParams(parsed.params, slot.handler.help)
+    if (paramError !== undefined) {
+      return {
+        ok: false,
+        kind: 'denied',
+        code: 'invalid-params',
+        error: `${paramError}; call a2a with domain="${entry.domain}", action="help", params={"action":"${entry.action}"}`,
+        identity,
+      }
     }
 
     const journalSession = ctx.executorSession ?? ctx.authoritySession
