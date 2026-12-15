@@ -44,6 +44,7 @@ export interface DirectForwardDeps {
   isolated(): boolean
   deposited(handle: string): boolean
   scope(handle: string, team: string): Promise<{ ok: true } | { ok: false; error: string }>
+  scopeHint?: boolean
   candidates(team: string, failures: string[], caller: string): Promise<{ urls: string[]; card(url: string): Promise<A2aPeerCard | undefined> }>
   /** #57 probe: where the held cards say the team is, as a next hop; read-only, never dials. */
   locate?(team: string): { next: string }
@@ -159,7 +160,12 @@ export function createDirectForward(d: DirectForwardDeps) {
     const admitted = receipt !== undefined && over === undefined ? receipt : undefined
     if (admitted !== undefined) d.audit?.('receipt-of-admitted', admitted.taskId, request.team, admitted.kind)
     const scope = admitted !== undefined ? { ok: true as const } : await d.scope(request.caller, qualifiedMember ? request.team : plainTeam)
-    if (!scope.ok) return refuse('target is outside sender scope: ' + scope.error, `ask this host's operator to link ${request.team} here: drag it (or one of its members) into a canvas team on this host`)
+    if (!scope.ok) {
+      const next = d.scopeHint === true
+        ? `ask the operator of this CLI's home host to check that the original CLI (${request.caller}) and the target (${request.team}) share an effective canvas membership for this send`
+        : `ask this host's operator to link ${request.team} here: drag it (or one of its members) into a canvas team on this host`
+      return refuse('target is outside sender scope: ' + scope.error, next)
+    }
     const failures: string[] = []
     const capacityRefusals: CapacityRefusal[] = []
     let capacityCounted = 0
