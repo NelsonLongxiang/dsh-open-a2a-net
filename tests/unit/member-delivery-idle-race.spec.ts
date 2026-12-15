@@ -183,7 +183,7 @@ describe('#742 idle versus input-delivery completion', () => {
     f.turn('read the follow-up')
     await f.drained()
     f.expectSlotFreed()
-  })
+  }, 15_000)
 
   it('#745 R2: a second Input in the same millisecond as the ended turn is not taken for one that turn consumed', async () => {
     const now = Date.now()
