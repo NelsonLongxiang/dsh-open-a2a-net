@@ -9,9 +9,9 @@
  * @module @nelsonlongxiang/dsh-open-a2a-net/joined-store
  */
 
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 
 /**
  * Hard cap on remembered join intents. Ids of deleted sessions linger
@@ -50,6 +50,7 @@ export class JoinedSessions {
    * @param path - persistence file (`<dsh-home>/a2a/joined.json`); empty = no persistence.
    */
   constructor(private readonly path: string) {
+    this.clearInterruptedWrites()
     this.restore()
   }
 
@@ -204,16 +205,30 @@ export class JoinedSessions {
     }
   }
 
+  /** #1408: the sibling temporaries a write leaves when the host dies between writing and renaming them (boot only). */
+  private clearInterruptedWrites(): void {
+    if (this.path === '') return
+    const prefix = `${basename(this.path)}.tmp-`
+    try {
+      for (const name of readdirSync(dirname(this.path))) {
+        if (name.startsWith(prefix)) { try { unlinkSync(join(dirname(this.path), name)) } catch { /* a leftover is harmless */ } }
+      }
+    } catch {
+      // No directory yet: nothing was ever written.
+    }
+  }
+
   /**
    * Persist the intent set (no-op when no path was configured). #1408: the
-   * write goes to a sibling temporary file renamed over the store, so a host
-   * killed mid-write (an out-of-memory abort, a power cut) leaves the old
-   * document or the new one, never a truncated one.
+   * write goes to a sibling temporary file, flushed to disk and renamed over
+   * the store (canvas-store's order), so a host killed mid-write (an
+   * out-of-memory abort, a power cut) leaves the old document or the new one,
+   * never a truncated one.
    */
   private persist(): void {
     if (this.path === '') return
     const body = JSON.stringify({ sessions: [...this.ids] } satisfies JoinedSnapshot)
-    const temp = `${this.path}.${String(process.pid)}.tmp`
+    const temp = `${this.path}.tmp-${randomUUID()}`
     try {
       mkdirSync(dirname(this.path), { recursive: true })
     } catch {
@@ -221,8 +236,13 @@ export class JoinedSessions {
       return
     }
     try {
-      writeFileSync(temp, body, { mode: 0o600 })
+      writeFileSync(temp, body, { mode: 0o600, flag: 'wx' })
+      const fd = openSync(temp, 'r+'); try { fsyncSync(fd) } finally { closeSync(fd) }
       renameSync(temp, this.path)
+      if (process.platform !== 'win32') {
+        // The rename itself reaches the disk with the directory; a failure here leaves the new document in place.
+        try { const dir = openSync(dirname(this.path), 'r'); try { fsyncSync(dir) } finally { closeSync(dir) } } catch { /* best effort */ }
+      }
       return
     } catch {
       try { unlinkSync(temp) } catch { /* nothing was left behind */ }

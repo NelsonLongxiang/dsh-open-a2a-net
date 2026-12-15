@@ -171,6 +171,17 @@ describe('JoinedSessions persistence', () => {
     expect(store.list()).toEqual([])
   })
 
+  it('#1408: clears the temporaries an interrupted write left, and reads the store as it was', () => {
+    const path = storePath()
+    seedFile(path, JSON.stringify({ sessions: ['agent-1'] }))
+    writeFileSync(`${path}.tmp-0000-interrupted`, '{"sessions":["agent-1","agent-2"', 'utf8')
+    writeFileSync(join(path, '..', 'canvas.json.tmp-other'), 'not ours', 'utf8')
+    const store = new JoinedSessions(path)
+    expect(store.list()).toEqual(['agent-1'])
+    expect(store.isCorrupt()).toBe(false)
+    expect(readdirSync(join(path, '..')).sort()).toEqual(['canvas.json.tmp-other', 'joined.json'])
+  })
+
   it('#1408: writes through a renamed temporary file and leaves nothing else behind', () => {
     const path = storePath()
     const store = new JoinedSessions(path)

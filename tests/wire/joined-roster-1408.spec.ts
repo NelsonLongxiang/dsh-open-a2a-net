@@ -50,11 +50,16 @@ function answering(ctx: Context, agent: Agent & { session: { events: unknown[] }
 
 interface Mounted { ctx: Context; agents: FakeAgents; port: number; home: string; dispose: () => Promise<void> }
 
-async function mount(seeds: { joined?: string; canvas?: Array<{ name: string; members: string[] }> }, owner = false, overrides: Partial<Config> = {}): Promise<Mounted> {
+async function mount(seeds: { joined?: string; canvas?: Array<{ name: string; members: string[] }>; archived?: readonly string[] }, owner = false, overrides: Partial<Config> = {}): Promise<Mounted> {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(TimerService)
+  // The workspace registry's archive reading, when the test names archived sessions.
+  if (seeds.archived !== undefined) {
+    const archived = seeds.archived
+    ctx.provide('workspaceRegistry', { get archivedSessionIds(): readonly string[] { return archived } })
+  }
   // The host's browser login, for the owner faces (the fixture sentinel cookie only).
   if (owner) await ctx.plugin(MockGuiConnection)
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
@@ -194,5 +199,35 @@ describe('#1408 joined roster at the host', () => {
     expect(teams).not.toContain('dsh/dddd4444')
     // Published as the running seat it is, not as a cold row.
     expect(card.sessionTeams?.find(row => row.team === 'dsh/eeee5555')?.description ?? '').not.toContain('cold')
+  })
+
+  it('never mounts an archived seat that is joined and running: the card and routes leave it out', async () => {
+    const m = await mount({ archived: ['session-ffff8888'] }, false, { announce: true })
+    mounted.push(m.dispose)
+    const other = makeAgent('session-aaaa7777')
+    const archivedSeat = makeAgent('session-ffff8888')
+    answering(m.ctx, other)
+    answering(m.ctx, archivedSeat)
+    for (const agent of [other, archivedSeat]) {
+      m.agents.agents.push(agent)
+      m.ctx.emit('agent/created', { agent })
+    }
+    // Both intents reach memory after the Agents did (the file reread a route to the other seat makes).
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['session-aaaa7777', 'session-ffff8888'] }), 'utf8')
+    const routed = await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/aaaa7777', message: 'are you there' }, noAgent()) as { ok: boolean }
+    expect(routed.ok).toBe(true)
+    // The card runs the same mount pass on its own: an archived seat stays off it.
+    const card = await (await fetch(`http://127.0.0.1:${String(m.port)}/.well-known/agent-card.json`, { headers: envelopeFor(m.home, m.port, 'dsh') })).json() as { sessionTeams?: Array<{ team: string }> }
+    const teams = (card.sessionTeams ?? []).map(row => row.team)
+    expect(teams).toContain('dsh/aaaa7777')
+    expect(teams).not.toContain('dsh/ffff8888')
+    // A route to it reaches nobody.
+    const toArchived = await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/ffff8888', message: 'still there?' }, noAgent()) as { ok: boolean }
+    expect(toArchived.ok).toBe(false)
+    expect(archivedSeat.steer).not.toHaveBeenCalled()
+    // The state face lists no node for it either, and the intent is kept (archive is closure, not leave).
+    const state = await getState(m.port)
+    expect((state.sessions as Array<{ id: string }>).some(row => row.id === 'session-ffff8888')).toBe(false)
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8')) as { sessions: string[] }).toEqual({ sessions: ['session-aaaa7777', 'session-ffff8888'] })
   })
 })

@@ -124,6 +124,11 @@ tool runtime; the card route `/.well-known/agent-card.json` is registered only w
   state read (a mid-session archive disappears within one state poll), and as a route-time guard. **The join intent is kept** in `joined.json`
   (wiping it on a transient archived reading once left cold sessions that could never wake again); the prune is recorded as `archive-prune` in the
   state face's `registry.teamAudit`.
+- **A corrupt join store holds the canvas prune** (#1408) — `joined.json` is written through a temporary file flushed and renamed over
+  it. If it still reads back corrupt (unparsable, or another shape), every join intent reads as empty, the bytes are kept beside it as
+  `joined.json.corrupt-<hash>`, the state face reports `joinedStore.corrupt: true`, and the canvas member prune is held for the rest of
+  the process, so canvas teams keep their local members. Re-join the seats (or restore the file from the kept copy) and restart the host;
+  the prune resumes from a readable store.
 - **Honest waits** — a synchronous route whose target never answers: for a same-host session target the caller is released at a 180s
   reply-wait deadline with the delivered shape (`TASK_STATE_DELIVERED`) and the receipt contract (the target answers on its own cadence); a remote
   peer reached over the direct route is bound by a 15s transport budget, then the host tries to recover the peer's settled outcome through the task
