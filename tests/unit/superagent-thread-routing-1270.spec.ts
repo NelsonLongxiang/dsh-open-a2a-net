@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { namedTicket, skippedTickets } from '../../src/superagent/host/thread-routing.ts'
+import { memberActor } from '../../src/superagent/host/policy.ts'
 
 async function makeTeam() {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
@@ -57,8 +58,40 @@ async function makeTeam() {
   const got = (id: string, triggerId: string): boolean => ticket(id).inputs.some(i => i.kind === 'trigger' && i.triggerId === triggerId)
   const reopenNotes = (id: string): string[] => ticket(id).inputs.flatMap(i => i.kind === 'note' && i.text.includes('被重开') ? [i.text] : [])
   const subscribers = (thread: string): string[] => h.store.threads.where(t => t.ref.id === thread)[0]!.subscriptions
-  return { h, ticket, open, end, shared, say, got, reopenNotes, subscribers }
+  return { h, routeItem, ticket, open, end, shared, say, got, reopenNotes, subscribers }
 }
+
+it.each([false, true])('#1424 accepts each request from a shared Eval with its own origin and mandate (reverse: %s)', async reverse => {
+  const { h, routeItem, ticket } = await makeTeam()
+  try {
+    const primary = { source: 'workbench', id: 'shared-thread' }
+    const requests = [
+      { id: 'request-a', actor: { source: 'workbench', id: 'owner' }, human: true, scope: 'scope A', thread: 'detail-a', member: 'session-m1' },
+      { id: 'request-b', actor: { source: 'workbench', id: memberActor('session-m2') }, human: false, scope: 'scope B', thread: 'detail-b', member: 'session-m2' },
+    ]
+    for (const [index, request] of requests.entries()) {
+      h.engine.receive({ id: request.id, source: 'workbench', actor: request.actor, human: request.human, addressed: 'direct',
+        threads: [primary, { source: 'workbench', id: request.thread }], text: request.scope, meta: {},
+        at: new Date(Date.UTC(2026, 11, 15, 0, 0, index)).toISOString() })
+    }
+    h.pass()
+    expect(h.engine.candidate('request-a')?.triggers.map(trigger => trigger.id)).toEqual(['request-a', 'request-b'])
+    const ordered = reverse ? requests.toReversed() : requests
+    const results = ordered.map(request => routeItem(h, { trigger_id: request.id, kind: 'accept',
+      title: request.scope, scope: request.scope, reason: 'owner request', member: request.member }))
+    expect(new Set(results.map(result => result.ticket_id)).size).toBe(2)
+    for (const [index, request] of ordered.entries()) {
+      const result = results[index]!
+      expect(result).toMatchObject({ ok: true, trigger_id: request.id, decision: 'accept' })
+      const opened = ticket(result.ticket_id as string)
+      const decision = h.store.decisions.byThread('workbench:shared-thread').find(row => row.id === result.decision_id)
+      expect(opened.origin).toEqual({ triggerId: request.id, triggerIds: [request.id] })
+      expect(opened.mandate).toMatchObject({ actor: request.actor, scope: request.scope })
+      expect(decision).toMatchObject({ threadKey: 'workbench:shared-thread', triggerIds: [request.id], ticketId: opened.id, mandate: opened.mandate })
+      expect(h.store.threads.get('workbench:' + request.thread)?.subscriptions).toEqual([opened.id])
+    }
+  } finally { await h.stop() }
+})
 
 describe('#1270 a Thread several tickets share', () => {
   it('ended A and open B: a new message reaches B, A stays ended and stays subscribed', async () => {

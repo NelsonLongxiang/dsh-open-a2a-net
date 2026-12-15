@@ -4,7 +4,7 @@
  * for the length of one intake the tickets that should not get the message are left out of its Threads' subscriptions.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/thread-routing
  */
-import { Engine, liveTicket, threadKey, type ReceiveResult, type Ticket, type Trigger } from '../upstream/dsh-superagent/src/core/index.ts'
+import { Engine, UserError, liveTicket, threadKey, type Decision, type EngineOptions, type Outcome, type ReceiveResult, type Strength, type Ticket, type Trigger } from '../upstream/dsh-superagent/src/core/index.ts'
 import type { JsonRepositories } from './store.ts'
 
 /** A ticket id, or the start of one long enough to mean that ticket (ids are 32 hex characters). */
@@ -38,11 +38,43 @@ export function skippedTickets(trigger: Pick<Trigger, 'human' | 'threads' | 'tex
   return new Set(tickets.filter(ticket => !liveTicket(ticket)).map(ticket => ticket.id))
 }
 
-/** The engine with #1270's choice of tickets made before each intake, whichever Source the Trigger came from. */
+/** Host routing rules for intake and for decisions that name a specific request. */
 export class ThreadRoutedEngine extends Engine {
-  constructor(options: ConstructorParameters<typeof Engine>[0], private readonly threadStore: JsonRepositories) { super(options) }
+  constructor(private readonly routingOptions: EngineOptions, private readonly threadStore: JsonRepositories) { super(routingOptions) }
+
   override receive(trigger: Trigger): ReceiveResult {
     return this.threadStore.withoutSubscribers(skippedTickets(trigger, this.threadStore), () => super.receive(trigger))
+  }
+
+  /** Route each request under its own authority, even when its assessor saw several together. */
+  requestStrength(triggerId: string): Strength | undefined {
+    const trigger = this.threadStore.triggers.get(triggerId)
+    const thread = trigger && this.threadStore.threads.get(threadKey(trigger.threads[0]!))
+    if (!trigger || !thread) return undefined
+    const gate = this.routingOptions.policy().gate(trigger, thread, threadTickets(trigger, this.threadStore))
+    return gate.admissible ? gate.strength : undefined
+  }
+
+  /** Finish only the addressed Trigger of a shared Eval and put the other Triggers back in order. */
+  decideRequest(triggerId: string, outcome: Outcome): Decision {
+    return this.threadStore.atomic(() => {
+      const trigger = this.threadStore.triggers.get(triggerId)
+      const thread = trigger && this.threadStore.threads.get(threadKey(trigger.threads[0]!))
+      const evaluation = thread?.evaluating
+      const policy = this.routingOptions.policy()
+      if (!trigger || !thread || !evaluation?.triggerIds.includes(triggerId) || evaluation.triggerIds.length === 1 ||
+          policy.version !== evaluation.policyVersion || (outcome.evalId !== undefined && outcome.evalId !== evaluation.id)) {
+        return super.decide(triggerId, outcome)
+      }
+      const gate = policy.gate(trigger, thread, threadTickets(trigger, this.threadStore))
+      if (!gate.admissible) throw new UserError('notAdmissible', { reason: gate.reason })
+      const remaining = evaluation.triggerIds.filter(id => id !== triggerId)
+      thread.pending = [...remaining, ...thread.pending.filter(id => id !== triggerId && !remaining.includes(id))]
+      thread.evaluating = { ...evaluation, triggerIds: [triggerId], primary: triggerId, actor: trigger.actor,
+        strength: gate.strength, basis: gate.basis }
+      this.threadStore.threads.save(thread)
+      return super.decide(triggerId, outcome)
+    })
   }
 }
 
