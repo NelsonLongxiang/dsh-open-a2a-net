@@ -50,8 +50,14 @@ function answering(ctx: Context, agent: Agent & { session: { events: unknown[] }
 
 interface Mounted { ctx: Context; agents: FakeAgents; port: number; home: string; dispose: () => Promise<void> }
 
-async function mount(seeds: { joined?: string; canvas?: Array<{ name: string; members: string[] }>; archived?: readonly string[] }, owner = false, overrides: Partial<Config> = {}): Promise<Mounted> {
+async function mount(
+  seeds: { joined?: string; canvas?: Array<{ name: string; members: string[] }>; archived?: readonly string[] },
+  owner = false,
+  overrides: Partial<Config> = {},
+  sessionController?: { resolveAgent: (id: string) => Promise<{ agent?: Agent; error?: { message?: string } }> },
+): Promise<Mounted> {
   const ctx = new Context()
+  if (sessionController !== undefined) ctx.provide('sessionController', sessionController as never)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(TimerService)
@@ -229,5 +235,58 @@ describe('#1408 joined roster at the host', () => {
     const state = await getState(m.port)
     expect((state.sessions as Array<{ id: string }>).some(row => row.id === 'session-ffff8888')).toBe(false)
     expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8')) as { sessions: string[] }).toEqual({ sessions: ['session-aaaa7777', 'session-ffff8888'] })
+  })
+
+  it('local a2a_route reloads joined.json for a cold seat whose intent returned on disk and wakes it instead of short-circuiting', async () => {
+    const materialized: string[] = []
+    let mountedRef: Mounted | undefined
+    const m = await mount({}, false, {}, {
+      resolveAgent: async (id: string) => {
+        materialized.push(id)
+        const woken = makeAgent(id)
+        answering(mountedRef!.ctx, woken)
+        mountedRef!.agents.agents.push(woken)
+        mountedRef!.ctx.emit('agent/created', { agent: woken })
+        return { agent: woken }
+      },
+    })
+    mountedRef = m
+    mounted.push(m.dispose)
+    // Seat is cold (not in liveRoots) and absent from memory; intent returns in joined.json only.
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['session-c01d9999'] }), 'utf8')
+    const result = await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/c01d9999', message: 'wake from file' }, noAgent()) as { ok: boolean; reply?: string; error?: string }
+    expect(result.error).toBeUndefined()
+    expect(result.ok).toBe(true)
+    expect(result.reply).toContain('seat replied')
+    expect(materialized).toEqual(['session-c01d9999'])
+  })
+
+  it('owner session state reads a live seat whose join intent returned on disk without any prior a2a_route, while unjoined and archived seats stay hidden', async () => {
+    const m = await mount({ archived: ['session-ffff6666'] }, true)
+    mounted.push(m.dispose)
+    const restored = makeAgent('session-eeee6666')
+    const privateSession = makeAgent('session-dddd6666')
+    const archivedSeat = makeAgent('session-ffff6666')
+    for (const agent of [restored, privateSession, archivedSeat]) {
+      m.agents.agents.push(agent)
+      m.ctx.emit('agent/created', { agent })
+    }
+    writeFileSync(join(m.home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ['session-eeee6666', 'session-ffff6666'] }), 'utf8')
+    const ownerState = async (id: string): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const res = await fetch(`http://127.0.0.1:${String(m.port)}/__dsh_a2a/user/session/state?id=${id}`, { headers: mockGuiLogin() })
+      return { status: res.status, body: await res.json() as Record<string, unknown> }
+    }
+    // Directly read without any prior a2a_route call.
+    const live = await ownerState('session-eeee6666')
+    expect(live.status).toBe(200)
+    expect(live.body).toMatchObject({ ok: true, id: 'session-eeee6666', live: true })
+    // Truly unjoined session still stays outside owner network faces.
+    const unjoined = await ownerState('session-dddd6666')
+    expect(unjoined.status).toBe(404)
+    expect(unjoined.body).toMatchObject({ ok: false, code: 'unknown-session' })
+    // Archived seat stays unmounted (never live).
+    const archived = await ownerState('session-ffff6666')
+    expect(archived.status).toBe(200)
+    expect(archived.body).toMatchObject({ ok: true, id: 'session-ffff6666', live: false })
   })
 })

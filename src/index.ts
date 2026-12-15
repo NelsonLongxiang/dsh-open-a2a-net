@@ -1801,8 +1801,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
    */
   function deliverableNode(id: string): Agent | undefined {
     remountRestored()
-    // #1408: a joined seat that is running without its node takes the handover too.
-    if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
+    // #1408: a joined seat that is running without its node takes the handover too (reread joined.json on miss).
+    if (!sessionNodes.has(id) && liveRoots.has(id)) {
+      if (!joinedSessions.has(id)) joinedSessions.reload()
+      syncJoinedLiveRoots(id)
+    }
     return archivedSessionFilter()?.(id) === true ? undefined : sessionNodes.get(id)
   }
 
@@ -2829,7 +2832,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
   const wakeForHandover = createHandoverWake({
     enabled: () => config.superagentWakeColdMembers === true,
-    joined: id => joinedSessions.has(id),
+    joined: id => { if (!joinedSessions.has(id)) joinedSessions.reload(); return joinedSessions.has(id) },
     archived: id => archivedSessionFilter()?.(id) === true,
     live: id => liveRoots.has(id),
     materialize: id => { lastWakeDemandAt = Date.now(); return materializeOnce(id) },
@@ -4921,7 +4924,10 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // cold joined seats, never an unjoined session); a joined seat that runs without its node gets the node on first
     // touch instead of reading as not live.
     const ownerFaceSeat = (id: string): Agent | undefined => {
-      if (!sessionNodes.has(id) && liveRoots.has(id)) syncJoinedLiveRoots(id)
+      if (!sessionNodes.has(id) && liveRoots.has(id)) {
+        if (!joinedSessions.has(id)) joinedSessions.reload()
+        syncJoinedLiveRoots(id)
+      }
       return sessionNodes.get(id)
     }
     const ownerFaceSeats = {
@@ -6153,6 +6159,13 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       || (canvasName !== undefined && (canvasLiveAgent(canvasName, callerNodeId) !== undefined || canvasColdMemberId(canvasName, callerNodeId) !== undefined))
       // #1291: a canvas whose only local member is archived is still this host's to answer, with the archive remedy.
       || (canvasName !== undefined && runsArchived(team, callerNodeId))
+    // #1408: a cold seat whose join intent was restored in joined.json after boot must not be short-circuited
+    // before wakeColdTeam() gets to reload and wake it (parity with /a2a/direct).
+    if (!teamIsLocal && canvasName === undefined && team.startsWith(`${config.team}/`)) {
+      joinedSessions.reload()
+      teamIsLocal = resolveAgentForTeam(team) !== undefined
+        || joinedSessions.list().some(id => `${config.team}/${id8(id)}` === team)
+    }
     // gh#45 CLI mailbox: a delivery targeting a DEPOSITED CLI handle is
     // local by definition — it lands in the deposit's mailbox (the CLI
     // polls while alive; receipts and messages never wake anything).
