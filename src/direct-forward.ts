@@ -137,6 +137,30 @@ class ReceiptBypassCounts {
   }
 }
 const peerDispatchFingerprint=(r:ForwardRequest)=>peerPayloadFingerprint({caller:r.caller,team:r.team,message:JSON.stringify([r.message,r.contextId??'']),noWait:r.noWait})
+
+/**
+ * #57 target-side `remote-ref-cli` admission refusal guidance, authored locally by the home host
+ * from the closed set of exact refusal strings emitted by `callerAdmission` (`src/task-auth.ts`).
+ * Never echoes peer prose: anything outside the exact four causes for `caller` returns `undefined`.
+ */
+export function remoteCliRefusalNext(caller: string, plainTeam: string, error: string): string | undefined {
+  if (error === `remote CLI ${caller} has no operator-established canvas link`) {
+    return plainTeam.includes('/canvas/')
+      ? `ask the target host's operator to add ${caller} to ${plainTeam} with its home host pinned, then retry with a new task id`
+      : `ask the target host's operator to add ${caller} to a canvas team with ${plainTeam} and pin its home host, then retry with a new task id`
+  }
+  if (error === `remote CLI ${caller} home is not pinned`) {
+    return `ask the target host's operator to pin ${caller}'s home host on its canvas membership, then retry with a new task id`
+  }
+  if (error === `remote CLI ${caller} signer does not match pinned home`) {
+    return `send through ${caller}'s pinned home host, or ask the target host's operator to check the pinned home origin for ${caller}`
+  }
+  if (error === `remote CLI ${caller} is offline or home card could not be read`) {
+    return `run \`a2a-net publish\` on ${caller}'s home host and verify the target host can fetch the home host's card, then retry with a new task id`
+  }
+  return undefined
+}
+
 export function createDirectForward(d: DirectForwardDeps) {
   const bypassCounts = new ReceiptBypassCounts()
   return async (request: ForwardRequest): Promise<A2aRouteResult> => {
@@ -169,6 +193,7 @@ export function createDirectForward(d: DirectForwardDeps) {
     const failures: string[] = []
     const capacityRefusals: CapacityRefusal[] = []
     let capacityCounted = 0
+    const remoteCliNexts = new Set<string>()
     const directory = await d.candidates(request.team, failures, request.caller)
     const guard = guardHeader({ ...mintGuard(), hopBudget: DEFAULT_HOP_BUDGET - 1 })
     for (const url of directory.urls) {
@@ -215,12 +240,17 @@ export function createDirectForward(d: DirectForwardDeps) {
         // outcome; like routeTrunk, that is an eligible miss, not an uncertain -32005.
         if (!result.ok && result.refusal) capacityRefusals.push(result.refusal)
         else if (!result.ok && result.capacityRefusals !== undefined) capacityCounted += result.capacityRefusals
+        else if (!result.ok && result.code !== -32002 && result.code !== -32003) {
+          const guidance = remoteCliRefusalNext(request.caller, plainTeam, result.error)
+          if (guidance !== undefined) remoteCliNexts.add(guidance)
+        }
         failures.push(url + ': ' + result.error)
         if (result.code === -32002 || result.code === -32003) return { ...result, task_id: request.taskId }
       }catch{retained=true;return {ok:false,acceptance:'unknown',task_id:request.taskId,error:'original forwarded dispatch or final ledger commit is unresolved; reconcile the original task, do not resend',code:-32000}}finally{release();if(reserved&&!retained)try{d.ledger.releaseDispatch(request.taskId)}catch{/* original persisted reservation remains, never authorizes replay */}}
     }
     const noReceiver = failures.some(f => f.includes('lists no receiving member'))
-    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : undefined
+    const remoteCliNext = capacityRefusals.length === 0 && capacityCounted === 0 && remoteCliNexts.size === 1 ? [...remoteCliNexts][0] : undefined
+    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : remoteCliNext
     return { ok: false, code: -32004, task_id: request.taskId, ...(!dispatchAttempted ? { delivery: 'not-sent' as const } : {}), error: 'forwarding to "' + request.team + '" failed: ' + (failures.join('; ') || 'no eligible peer candidate'), ...(next !== undefined ? { next } : {}), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) }
   }
 }
