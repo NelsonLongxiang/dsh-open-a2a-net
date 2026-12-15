@@ -374,6 +374,163 @@ export function projectTranscriptEvents(events: readonly unknown[], shape: (text
     .map(turn => ({ turn: turn.turn, lines: turn.lines, toolCalls: [...turn.calls.values()] }))
 }
 
+/** Bounded tail result of {@link projectRecentTranscriptEvents} (#990). */
+export interface RecentTranscriptProjection {
+  readonly turns: TranscriptTurn[]
+  readonly totalTurns: number
+  readonly lastActivityAt?: number
+}
+
+const hasNonBlankTextBlock = (blocks: unknown): boolean => {
+  if (!Array.isArray(blocks)) return false
+  for (const seg of blocks as Array<{ type?: string; text?: unknown }>) {
+    if (seg?.type === 'text' && typeof seg.text === 'string' && /\S/.test(seg.text)) return true
+  }
+  return false
+}
+
+/**
+ * #990: bounded tail variant of {@link projectTranscriptEvents}.
+ * Pass 1 walks events without allocating or concatenating message text to count non-empty turns, find the newest
+ * turn's latest line timestamp, and locate the exact event-index slice of the newest `maxTurns` non-empty turns.
+ * Pass 2 materializes only that tail slice (and skips text concatenation entirely when `includeText` is false).
+ */
+export function projectRecentTranscriptEvents(
+  events: readonly unknown[],
+  options: { readonly maxTurns: number; readonly includeText?: boolean; readonly shape?: (text: string) => string },
+): RecentTranscriptProjection {
+  const maxTurns = Math.max(0, Math.floor(options.maxTurns))
+  const includeText = options.includeText !== false
+  const shape = options.shape ?? (text => text)
+
+  // Pass 1: zero-text structural scan matching projectTranscriptEvents's exact turn-opening & non-empty rules.
+  let currentTurn: number | null | undefined
+  let currentStart = -1
+  let currentHasContent = false
+  let currentLastLineTime: number | undefined
+  let totalTurns = 0
+  let lastActivityAt: number | undefined
+  const tailStarts: number[] = []
+  let tailHead = 0
+
+  const recordNonEmptyTurn = (startIdx: number, lastTime: number | undefined): void => {
+    totalTurns += 1
+    lastActivityAt = lastTime
+    if (maxTurns <= 0) return
+    if (tailStarts.length < maxTurns) {
+      tailStarts.push(startIdx)
+    } else {
+      tailStarts[tailHead] = startIdx
+      tailHead = (tailHead + 1) % maxTurns
+    }
+  }
+  const flushCurrent = (): void => {
+    if (currentStart >= 0 && currentHasContent) {
+      recordNonEmptyTurn(currentStart, currentLastLineTime)
+    }
+  }
+  const openTurn = (turn: number | null, idx: number): void => {
+    if (currentStart >= 0 && currentTurn === turn) return
+    flushCurrent()
+    currentTurn = turn
+    currentStart = idx
+    currentHasContent = false
+    currentLastLineTime = undefined
+  }
+
+  for (let i = 0; i < events.length; i += 1) {
+    const record = events[i]
+    if (typeof record !== 'object' || record === null) continue
+    const event = record as { type?: unknown; time?: unknown; data?: unknown }
+    const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>
+    const time = typeof event.time === 'number' ? event.time : undefined
+    const carriedTurn = typeof data.turn === 'number' ? data.turn : null
+    if (event.type === 'turn/start' || event.type === 'turn/end') { openTurn(carriedTurn, i); continue }
+    if (currentStart < 0) openTurn(carriedTurn, i)
+    if (event.type === 'user/message') {
+      if (!hasNonBlankTextBlock(data.content)) continue
+      currentHasContent = true
+      if (time !== undefined) currentLastLineTime = currentLastLineTime === undefined ? time : Math.max(currentLastLineTime, time)
+    } else if (event.type === 'assistant/message') {
+      const message = data.message as { content?: unknown } | undefined
+      if (!hasNonBlankTextBlock(message?.content)) continue
+      currentHasContent = true
+      if (time !== undefined) currentLastLineTime = currentLastLineTime === undefined ? time : Math.max(currentLastLineTime, time)
+    } else if (event.type === 'tool/call') {
+      if (typeof data.callId !== 'string' || typeof data.name !== 'string') continue
+      currentHasContent = true
+    }
+  }
+  flushCurrent()
+
+  if (maxTurns <= 0 || totalTurns === 0 || tailStarts.length === 0) {
+    return { turns: [], totalTurns, ...(lastActivityAt !== undefined ? { lastActivityAt } : {}) }
+  }
+
+  const sliceStart = tailStarts.length < maxTurns ? tailStarts[0]! : tailStarts[tailHead]!
+  // Pass 2: materialize ONLY the tail slice [sliceStart .. events.length).
+  interface Open { turn: number | null; lines: TranscriptTurn['lines'][number][]; calls: Map<string, TranscriptToolCall> }
+  const opened: Open[] = []
+  let current: Open | undefined
+  const openTailTurn = (turn: number | null): Open => {
+    if (current !== undefined && current.turn === turn) return current
+    current = { turn, lines: [], calls: new Map() }
+    opened.push(current)
+    return current
+  }
+  for (let i = sliceStart; i < events.length; i += 1) {
+    const record = events[i]
+    if (typeof record !== 'object' || record === null) continue
+    const event = record as { type?: unknown; time?: unknown; data?: unknown }
+    const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>
+    const time = typeof event.time === 'number' ? event.time : undefined
+    const carriedTurn = typeof data.turn === 'number' ? data.turn : null
+    if (event.type === 'turn/start' || event.type === 'turn/end') { openTailTurn(carriedTurn); continue }
+    const bucket = current ?? openTailTurn(carriedTurn)
+    if (event.type === 'user/message') {
+      const content = Array.isArray(data.content) ? data.content as Array<{ type?: string; text?: unknown }> : []
+      if (!includeText) {
+        if (!hasNonBlankTextBlock(content)) continue
+        const kind = (data.source as { kind?: unknown } | undefined)?.kind
+        const origin: TranscriptOrigin = typeof kind === 'string' && kind !== '' ? { kind } : { kind: 'unknown' }
+        bucket.lines.push({ role: 'user', text: '', origin, ...(time !== undefined ? { time } : {}) })
+        continue
+      }
+      const text = content.filter(seg => seg?.type === 'text' && typeof seg.text === 'string').map(seg => seg.text as string).join(' ')
+      if (text.trim() === '') continue
+      const kind = (data.source as { kind?: unknown } | undefined)?.kind
+      const origin: TranscriptOrigin = typeof kind === 'string' && kind !== '' ? { kind } : { kind: 'unknown' }
+      bucket.lines.push({ role: 'user', text: shape(text), origin, ...(time !== undefined ? { time } : {}) })
+    } else if (event.type === 'assistant/message') {
+      const message = data.message as { content?: Array<{ type?: string; text?: unknown }> } | undefined
+      const content = Array.isArray(message?.content) ? message.content : []
+      if (!includeText) {
+        if (!hasNonBlankTextBlock(content)) continue
+        bucket.lines.push({ role: 'assistant', text: '', origin: { kind: 'model' }, ...(time !== undefined ? { time } : {}) })
+        continue
+      }
+      const text = content.filter(seg => seg?.type === 'text' && typeof seg.text === 'string').map(seg => seg.text as string).join(' ')
+      if (text.trim() === '') continue
+      bucket.lines.push({ role: 'assistant', text: shape(text), origin: { kind: 'model' }, ...(time !== undefined ? { time } : {}) })
+    } else if (event.type === 'tool/call') {
+      if (typeof data.callId !== 'string' || typeof data.name !== 'string') continue
+      bucket.calls.set(data.callId, { callId: data.callId, name: data.name })
+    } else if (event.type === 'tool/result') {
+      const message = data.message as { toolCallId?: unknown; isError?: unknown } | undefined
+      if (typeof message?.toolCallId !== 'string' || message.isError !== true) continue
+      const call = bucket.calls.get(message.toolCallId)
+      if (call === undefined) continue
+      const code = (data.error as { code?: unknown } | undefined)?.code
+      bucket.calls.set(message.toolCallId, { ...call, error: { code: typeof code === 'string' && code !== '' ? code : 'unknown' } })
+    }
+  }
+  const turns = opened
+    .filter(turn => turn.lines.length > 0 || turn.calls.size > 0)
+    .slice(-maxTurns)
+    .map(turn => ({ turn: turn.turn, lines: turn.lines, toolCalls: [...turn.calls.values()] }))
+  return { turns, totalTurns, ...(lastActivityAt !== undefined ? { lastActivityAt } : {}) }
+}
+
 /**
  * Bounded tail reader (#1014): decodes zstd frames (or plain JSONL lines) from the NEWEST end backwards,
  * truncating each entry to `entryCap` immediately during parsing and stopping once `limit` entries are found.
