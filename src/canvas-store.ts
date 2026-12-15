@@ -548,6 +548,19 @@ export class CanvasStore {
     this.clearPairGrant(team, replacement)
     try { this.persist(); return { ok: true } } catch (error) { return { ok: false, error: String(error) } }
   }
+  /** #1408: snapshot membership and suspension state before a two-store leave so a downstream joined.json failure can roll back. */
+  captureRevokeRollback(): { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] } {
+    return {
+      teams: this.teams.map(entry => ({ name: entry.name, members: [...entry.members] })),
+      suspended: this.suspended.map(row => ({ ...row })),
+    }
+  }
+  /** #1408: restore membership and suspension state captured by {@link captureRevokeRollback} and persist it back to disk. */
+  restoreRevokeRollback(snap: { teams: Array<{ name: string; members: string[] }>; suspended: SuspendedCanvasMember[] }): void {
+    this.teams = snap.teams.map(entry => ({ name: entry.name, members: [...entry.members] }))
+    this.suspended = snap.suspended.map(row => ({ ...row }))
+    this.persist()
+  }
   /** Durably revoke canvas consent BEFORE join/agent state is removed. */
   revokeLocal(id: string, ownQualified: string | undefined, inferredBare: string | undefined, reason: SuspendedCanvasMember['reason'], team?: string): boolean {
     if (this.readOnlyReason || this.failedSuspension) throw Error(this.state().error)

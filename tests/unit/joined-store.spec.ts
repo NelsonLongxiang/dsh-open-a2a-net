@@ -275,4 +275,39 @@ describe('JoinedSessions persistence', () => {
     expect(store.reload()).toBe('valid')
     expect(store.list()).toEqual([])
   })
+
+  it('#1408: add fails closed on disk write failure without mutating memory or diverging from a valid snapshot', () => {
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    store.add('agent-1')
+    const changes = vi.fn()
+    store.onChange(changes)
+    writeFault.prefix = path
+    expect(() => store.add('agent-2')).toThrow(/injected unwritable joined\.json/)
+    expect(store.has('agent-2')).toBe(false)
+    expect(store.list()).toEqual(['agent-1'])
+    expect(changes).not.toHaveBeenCalled()
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-1'] })
+    // Reloading the valid snapshot stays completely consistent.
+    expect(store.reload()).toBe('valid')
+    expect(store.list()).toEqual(['agent-1'])
+    // Clearing the fault lets a retried add succeed cleanly.
+    writeFault.prefix = ''
+    store.add('agent-2')
+    expect(store.list()).toEqual(['agent-2', 'agent-1'])
+    expect(changes).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-2', 'agent-1'] })
+  })
+
+  it('#1408: prepareRemove + abort cleans up its staged temporary file without mutating memory or disk', () => {
+    const path = storePath()
+    const store = new JoinedSessions(path)
+    store.add('agent-1')
+    const staged = store.prepareRemove('agent-1')
+    expect(store.has('agent-1')).toBe(true)
+    staged.abort()
+    expect(store.has('agent-1')).toBe(true)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ sessions: ['agent-1'] })
+    expect(readdirSync(join(path, '..'))).toEqual(['joined.json'])
+  })
 })

@@ -10,7 +10,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-const joinedWriteFault = { prefix: '' }
+const joinedWriteFault = { prefix: '', failRenameTarget: '' }
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return {
@@ -19,7 +19,16 @@ vi.mock('node:fs', async (original) => {
       if (joinedWriteFault.prefix !== '' && typeof file === 'string' && file.startsWith(joinedWriteFault.prefix)) {
         throw Object.assign(new Error('injected unwritable joined.json'), { code: 'EACCES' })
       }
+      if (joinedWriteFault.failRenameTarget !== '' && typeof file === 'string' && file === joinedWriteFault.failRenameTarget) {
+        throw Object.assign(new Error('injected unwritable joined.json fallback'), { code: 'EACCES' })
+      }
       return (fs.writeFileSync as (...args: unknown[]) => unknown)(file, ...rest)
+    },
+    renameSync: (oldPath: Parameters<typeof fs.renameSync>[0], newPath: Parameters<typeof fs.renameSync>[1]) => {
+      if (joinedWriteFault.failRenameTarget !== '' && typeof newPath === 'string' && newPath === joinedWriteFault.failRenameTarget) {
+        throw Object.assign(new Error('injected rename failure on joined.json'), { code: 'EACCES' })
+      }
+      return fs.renameSync(oldPath, newPath)
     },
   }
 })
@@ -119,6 +128,7 @@ async function mount(
 const mounted: Array<() => Promise<void>> = []
 afterEach(async () => {
   joinedWriteFault.prefix = ''
+  joinedWriteFault.failRenameTarget = ''
   while (mounted.length > 0) await (mounted.pop() as () => Promise<void>)()
 })
 
@@ -344,7 +354,7 @@ describe('#1408 joined roster at the host', () => {
     expect(seat.steer).toHaveBeenCalledTimes(1)
   })
 
-  it('/__dsh_a2a/leave fails closed with 503 leave-failed when joined.json cannot be persisted, keeping memory and mounted node intact', async () => {
+  it('/__dsh_a2a/leave fails closed with 503 leave-failed when joined.json cannot be persisted, keeping memory, mounted node, and canvas membership intact', async () => {
     const m = await mount({}, true)
     mounted.push(m.dispose)
     const seat = makeAgent('session-fa112222')
@@ -352,25 +362,77 @@ describe('#1408 joined roster at the host', () => {
     m.agents.agents.push(seat)
     m.ctx.emit('agent/created', { agent: seat })
     expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-fa112222' })).status).toBe(200)
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'create', name: 'alpha' })).body).toMatchObject({ ok: true })
+    expect((await postJson(m.port, '/__dsh_a2a/canvas', { action: 'add-member', name: 'alpha', id: 'session-fa112222' })).body).toMatchObject({ ok: true })
+    expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
 
-    // Inject write failure on joined.json: leave must refuse and must not drop memory or sessionNodes.
+    // Path 1: temp-write failure on joined.json (fails before canvas revocation).
     joinedWriteFault.prefix = join(m.home, 'a2a', 'joined.json')
     const failed = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
     expect(failed.status).toBe(503)
     expect(failed.body).toMatchObject({ ok: false, code: 'leave-failed' })
     expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-fa112222'] })
-    const stillLive = await getOwnerState(m.port, 'session-fa112222')
-    expect(stillLive.status).toBe(200)
-    expect(stillLive.body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
-    const stateRow = ((await getState(m.port)).sessions as Array<{ id: string; joined?: boolean }>).find(r => r.id === 'session-fa112222')
-    expect(stateRow?.joined).toBe(true)
+    expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
+    expect((await getOwnerState(m.port, 'session-fa112222')).body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
+    const stateAfterWriteFail = await getState(m.port)
+    expect((stateAfterWriteFail.sessions as Array<{ id: string; joined?: boolean }>).find(r => r.id === 'session-fa112222')?.joined).toBe(true)
+    expect((stateAfterWriteFail.canvas as { teams: Array<{ name: string; members: Array<{ id: string }> }> }).teams.find(t => t.name === 'alpha')?.members.map(r => r.id)).toEqual(['session-fa112222'])
+    expect((stateAfterWriteFail.canvas as { suspendedMembers: unknown[] }).suspendedMembers).toEqual([])
 
-    // Once persistence recovers, retrying the exact same leave succeeds and clears disk + memory.
+    // Path 2: rename + fallback failure on joined.json AFTER revokeCanvasMember ran -> canvas membership rolls back cleanly.
     joinedWriteFault.prefix = ''
+    joinedWriteFault.failRenameTarget = join(m.home, 'a2a', 'joined.json')
+    const failedCommit = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
+    expect(failedCommit.status).toBe(503)
+    expect(failedCommit.body).toMatchObject({ ok: false, code: 'leave-failed' })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-fa112222'] })
+    expect(canvasMembers(m.home)).toEqual(['session-fa112222'])
+    expect((await getOwnerState(m.port, 'session-fa112222')).body).toMatchObject({ ok: true, id: 'session-fa112222', live: true })
+    const stateAfterCommitFail = await getState(m.port)
+    expect((stateAfterCommitFail.canvas as { teams: Array<{ name: string; members: Array<{ id: string }> }> }).teams.find(t => t.name === 'alpha')?.members.map(r => r.id)).toEqual(['session-fa112222'])
+    expect((stateAfterCommitFail.canvas as { suspendedMembers: unknown[] }).suspendedMembers).toEqual([])
+
+    // Once persistence recovers, retrying the exact same leave succeeds and clears disk, memory, and canvas membership.
+    joinedWriteFault.failRenameTarget = ''
     const retried = await postJson(m.port, '/__dsh_a2a/leave', { id: 'session-fa112222' })
     expect(retried).toEqual({ status: 200, body: { id: 'session-fa112222' } })
     expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: [] })
+    expect(canvasMembers(m.home)).toEqual([])
     expect((await getOwnerState(m.port, 'session-fa112222')).status).toBe(404)
+  })
+
+  it('/__dsh_a2a/join fails closed with 503 join-failed when joined.json cannot be persisted over a valid snapshot, and subsequent reads stay consistent', async () => {
+    const m = await mount({}, true)
+    mounted.push(m.dispose)
+    const seatA = makeAgent('session-aaaa9999')
+    const seatB = makeAgent('session-bbbb9999')
+    answering(m.ctx, seatA)
+    answering(m.ctx, seatB)
+    for (const agent of [seatA, seatB]) {
+      m.agents.agents.push(agent)
+      m.ctx.emit('agent/created', { agent })
+    }
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-aaaa9999' })).status).toBe(200)
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-aaaa9999'] })
+
+    // Old valid snapshot exists on disk; joining seatB fails to write joined.json.
+    joinedWriteFault.prefix = join(m.home, 'a2a', 'joined.json')
+    const failedJoin = await postJson(m.port, '/__dsh_a2a/join', { id: 'session-bbbb9999' })
+    expect(failedJoin.status).toBe(503)
+    expect(failedJoin.body).toMatchObject({ ok: false, code: 'join-failed' })
+    // Next read sees seatB consistently unjoined (never reported joined then evicted) and seatA intact.
+    expect((await getOwnerState(m.port, 'session-bbbb9999')).status).toBe(404)
+    expect((await m.ctx.tools.get('a2a_route')!.execute({ team: 'dsh/bbbb9999', message: 'not joined' }, noAgent()) as { ok: boolean }).ok).toBe(false)
+    expect(seatB.steer).not.toHaveBeenCalled()
+    expect((await getOwnerState(m.port, 'session-aaaa9999')).body).toMatchObject({ ok: true, id: 'session-aaaa9999', live: true })
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-aaaa9999'] })
+
+    // Once persistence recovers, retrying join succeeds and subsequent reads see both seats live.
+    joinedWriteFault.prefix = ''
+    expect((await postJson(m.port, '/__dsh_a2a/join', { id: 'session-bbbb9999' })).status).toBe(200)
+    expect(JSON.parse(readFileSync(join(m.home, 'a2a', 'joined.json'), 'utf8'))).toEqual({ sessions: ['session-bbbb9999', 'session-aaaa9999'] })
+    expect((await getOwnerState(m.port, 'session-bbbb9999')).body).toMatchObject({ ok: true, id: 'session-bbbb9999', live: true })
+    expect((await getOwnerState(m.port, 'session-aaaa9999')).body).toMatchObject({ ok: true, id: 'session-aaaa9999', live: true })
   })
 
   it('/__dsh_a2a/leave removes a disk-only join intent that is absent from memory without dropping sibling intents', async () => {
