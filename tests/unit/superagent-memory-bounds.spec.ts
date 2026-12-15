@@ -540,6 +540,177 @@ describe('#990 SuperagentHost in-flight-protected bounded sets, ProgressReceipts
     expect(progress.goneSize()).toBe(2)
   })
 
+  it('converges yglReminded and acknowledgedCardNotices immediately on ticket close after all-active overflow (>2,048) without waiting for new writes', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-990-all-active-'))
+    const host = new SuperagentHost({
+      home,
+      stateDir: join(home, 'superagent'),
+      now: () => new Date(T0).toISOString(),
+      logger: { info: () => undefined, warn: () => undefined },
+      deliverToSession: () => true,
+      sessionName: (id: string) => id,
+      hasTool: () => true,
+      interval: () => () => undefined,
+    } as never)
+
+    const ACTIVE = 2_060
+    const sharedNoticeId = 'card-notice:superseded:card-shared:card-next'
+    const sharedAckKey = `session-m1\0${sharedNoticeId}`
+    const internal = host as unknown as {
+      recordAcknowledgedCardNotice: (k: string) => void
+      acknowledgedCardNotices: Set<string>
+    }
+    const at = new Date(T0).toISOString()
+
+    // Create 2,060 open tickets exceeding BOUNDED_SET_CAP (2,048); tickets 0 and 1 also share one stop-hand notice.
+    host.store.atomic(() => {
+      for (let i = 0; i < ACTIVE; i++) {
+        const inputs = [
+          { id: `card-notice:decided:card-a-${String(i)}:0:t`, kind: 'note', text: 'stop hand', at },
+          ...(i < 2 ? [{ id: sharedNoticeId, kind: 'note', text: 'shared stop hand', at }] : []),
+        ]
+        host.store.tickets.save({
+          id: `tk-active-${String(i)}`, title: `active ${String(i)}`, decisionId: `d-a-${String(i)}`,
+          origin: { triggerId: `tr-a-${String(i)}`, triggerIds: [`tr-a-${String(i)}`] },
+          mandate: { scope: 's', strength: 'explicit', basis: { via: 'direct' }, actor: { source: 'workbench', id: 'owner' } },
+          channels: [],
+          assignments: [{ id: `as-a-${String(i)}`, state: 'running', startedAt: at }],
+          inputs, undelivered: [], createdAt: at, updatedAt: at,
+        } as never)
+      }
+    })
+
+    for (let i = 0; i < ACTIVE; i++) {
+      expect(host.yglReadyRefusal('session-m1', `tk-active-${String(i)}`, 'ready', [])).toMatchObject({ ok: false, code: 'ygl-record' })
+      internal.recordAcknowledgedCardNotice(`session-m1\0card-notice:decided:card-a-${String(i)}:0:t`)
+    }
+    internal.recordAcknowledgedCardNotice(sharedAckKey)
+
+    // Bound contract: max(2,048, activeEntries) — all live entries are preserved while open.
+    expect(host.inMemoryCacheSizes().yglReminded).toBe(ACTIVE)
+    expect(host.inMemoryCacheSizes().acknowledgedCardNotices).toBe(ACTIVE + 1)
+
+    // Closing ticket 0 reclaims its own entries immediately while preserving the shared notice still live on ticket 1.
+    host.stopTicket('tk-active-0', 'done')
+    expect(host.inMemoryCacheSizes().yglReminded).toBe(ACTIVE - 1)
+    expect(host.inMemoryCacheSizes().acknowledgedCardNotices).toBe(ACTIVE)
+    expect(internal.acknowledgedCardNotices.has(sharedAckKey)).toBe(true)
+
+    // Closing ticket 1 reclaims both its own notice and the now-unreferenced shared notice immediately.
+    host.stopTicket('tk-active-1', 'done')
+    expect(host.inMemoryCacheSizes().yglReminded).toBe(ACTIVE - 2)
+    expect(host.inMemoryCacheSizes().acknowledgedCardNotices).toBe(ACTIVE - 2)
+    expect(internal.acknowledgedCardNotices.has(sharedAckKey)).toBe(false)
+
+    // Close all remaining open tickets via real host.stopTicket (batched in one atomic disk flush) with ZERO new reminder/ack writes and ZERO extra pass() calls.
+    host.store.atomic(() => {
+      for (let i = 2; i < ACTIVE; i++) {
+        host.stopTicket(`tk-active-${String(i)}`, 'done')
+      }
+    })
+
+    // Immediate in-place convergence back down below 2,048 (to 0) with no subsequent write needed.
+    expect(host.inMemoryCacheSizes().yglReminded).toBe(0)
+    expect(host.inMemoryCacheSizes().acknowledgedCardNotices).toBe(0)
+
+    await host.stop()
+  })
+
+  it('protects pending handedOver messages across capacity pressure without duplicate delivery and converges without new writes after settlement', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'sa-990-handed-over-'))
+    let deliverCount = 0
+    const host = new SuperagentHost({
+      home,
+      stateDir: join(home, 'superagent'),
+      now: () => new Date(T0).toISOString(),
+      logger: { info: () => undefined, warn: () => undefined },
+      deliverToSession: () => { deliverCount += 1; return { ok: true, messageId: `m-${String(deliverCount)}` } },
+      sessionLoaded: () => true,
+      sessionName: (id: string) => id,
+      interval: () => () => undefined,
+    } as never)
+
+    const at = new Date(T0).toISOString()
+    host.store.atomic(() => {
+      host.store.triggers.save({
+        id: 'tr-ho-1', source: 'workbench', threads: [{ source: 'workbench', id: 'wb-ho-1' }],
+        actor: { source: 'workbench', id: 'member:session-m1' }, human: false, at, text: 'ask', meta: {},
+      } as never)
+      host.store.messages.save({
+        message: {
+          id: 'msg-persist-fail',
+          channel: { source: 'workbench', thread: 'workbench:wb-ho-1', address: { trigger: 'tr-ho-1' } },
+          text: 'reply body',
+          kind: 'reply',
+        },
+        status: 'pending',
+        queuedAt: at,
+      })
+    })
+
+    // First delivery succeeds, but persisting status='sent' throws -> message stays pending & recorded in handedOver.
+    const origAtomic = host.store.atomic.bind(host.store)
+    let failOnce = true
+    host.store.atomic = (<T>(fn: () => T): T => {
+      if (failOnce) { failOnce = false; throw new Error('disk full') }
+      return origAtomic(fn)
+    }) as typeof host.store.atomic
+
+    const internal = host as unknown as {
+      deliverWorkbenchProposerReply: (row: unknown) => void
+      recordHandedOver: (id: string) => void
+      handedOver: Set<string>
+    }
+    internal.deliverWorkbenchProposerReply(host.store.messages.get('msg-persist-fail'))
+    expect(deliverCount).toBe(1)
+    expect(host.store.messages.get('msg-persist-fail')?.status).toBe('pending')
+    expect(internal.handedOver.has('msg-persist-fail')).toBe(true)
+
+    // Restore atomic writes, then press handedOver past 2,048 with settled entries -> pending msg-persist-fail MUST survive!
+    host.store.atomic = origAtomic
+    for (let i = 0; i < 2_500; i++) {
+      internal.recordHandedOver(`msg-settled-${String(i)}`)
+    }
+    expect(host.inMemoryCacheSizes().handedOver).toBeLessThanOrEqual(2_048)
+    expect(internal.handedOver.has('msg-persist-fail')).toBe(true)
+
+    // Next pass settles status='sent' WITHOUT re-delivering (deliverCount remains 1) and removes msg-persist-fail immediately.
+    host.pass()
+    expect(deliverCount).toBe(1)
+    expect(host.store.messages.get('msg-persist-fail')?.status).toBe('sent')
+    expect(internal.handedOver.has('msg-persist-fail')).toBe(false)
+
+    // All-active overflow (>2,048 simultaneously pending in handedOver) -> all drop -> pass() converges <= 2,048 with zero new writes.
+    const OVER = 2_060
+    host.store.atomic(() => {
+      for (let i = 0; i < OVER; i++) {
+        host.store.messages.save({
+          message: {
+            id: `msg-over-${String(i)}`,
+            channel: { source: 'workbench', thread: 'workbench:wb-ho-1', address: { trigger: 'tr-ho-1' } },
+            text: 'pending',
+            kind: 'reply',
+          },
+          status: 'pending',
+          queuedAt: at,
+        })
+      }
+    })
+    for (let i = 0; i < OVER; i++) internal.recordHandedOver(`msg-over-${String(i)}`)
+    expect(host.inMemoryCacheSizes().handedOver).toBe(OVER)
+
+    host.store.atomic(() => {
+      for (let i = 0; i < OVER; i++) {
+        const row = host.store.messages.get(`msg-over-${String(i)}`)!
+        host.store.messages.save({ ...row, status: 'dropped', droppedAt: at, reason: 'withdrawn' })
+      }
+    })
+    host.pass()
+    expect(host.inMemoryCacheSizes().handedOver).toBeLessThanOrEqual(2_048)
+
+    await host.stop()
+  })
+
   it('keeps state.json size, thread count, executor caches, and V8 heap bounded across repeated multi-day waves', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-990-waves-'))
     const stateDir = join(home, 'superagent')
