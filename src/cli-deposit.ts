@@ -295,6 +295,8 @@ export function verifyCliDepositAction(
 
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
+/** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */
+export const CLI_NEXT_SEQ_CAP = 256
 
 export class CliDepositStore {
   private deposits = new Map<string, CliDeposit>()
@@ -351,7 +353,11 @@ export class CliDepositStore {
 
   revoke(handle: string): boolean {
     const had = this.deposits.delete(handle)
-    if (had) this.persist()
+    if (had) {
+      this.dropOrphanedHandle(handle)
+      this.pruneOrphanedNextSeq()
+      this.persist()
+    }
     return had
   }
 
@@ -585,12 +591,46 @@ export class CliDepositStore {
     return tomb
   }
 
+  /** #990: whether an unfinished receipt commit still references `handle`'s mailbox. */
+  private hasPendingReceiptCommit(handle: string): boolean {
+    return this.receiptCommits.some(r => r.phase === 'pending' && r.handle === handle)
+  }
+
+  /** #990: reclaim mailbox and loss counters once a handle leaves `deposits` and has no pending receipt commit. */
+  private dropOrphanedHandle(handle: string): void {
+    if (this.deposits.has(handle) || this.hasPendingReceiptCommit(handle)) return
+    this.mailbox.delete(handle)
+    this.dropped.delete(handle)
+    this.truncated.delete(handle)
+  }
+
+  /**
+   * #990: bound orphaned `nextSeq` entries for handles no longer in `deposits`, `mailbox`, or pending receipt commits.
+   * Rotating `epoch` when any orphaned cursor is dropped guarantees a re-deposited handle never reuses seq=1 under the old epoch.
+   */
+  private pruneOrphanedNextSeq(): void {
+    if (this.nextSeq.size <= CLI_NEXT_SEQ_CAP) return
+    let pruned = false
+    for (const handle of this.nextSeq.keys()) {
+      if (this.nextSeq.size <= CLI_NEXT_SEQ_CAP) break
+      if (this.deposits.has(handle) || this.mailbox.has(handle) || this.hasPendingReceiptCommit(handle)) continue
+      this.nextSeq.delete(handle)
+      pruned = true
+    }
+    if (pruned) this.epoch = newEpoch()
+  }
+
   /** Keep at most TOMBSTONE_CAP offline rows — oldest evictions fall off. */
   private pruneTombstones(): void {
     const tombstones = [...this.deposits.values()].filter(row => row.expiredAt !== undefined)
     if (tombstones.length <= CLI_TOMBSTONE_CAP) return
     tombstones.sort((a, b) => (a.expiredAt ?? 0) - (b.expiredAt ?? 0))
-    for (let i = 0; i < tombstones.length - CLI_TOMBSTONE_CAP; i += 1) this.deposits.delete(tombstones[i]!.handle)
+    for (let i = 0; i < tombstones.length - CLI_TOMBSTONE_CAP; i += 1) {
+      const handle = tombstones[i]!.handle
+      this.deposits.delete(handle)
+      this.dropOrphanedHandle(handle)
+    }
+    this.pruneOrphanedNextSeq()
   }
 
   private persist(): void {

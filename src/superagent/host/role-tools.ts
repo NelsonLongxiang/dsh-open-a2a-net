@@ -313,6 +313,8 @@ export interface RoleToolsDeps {
 
 /** How far up a subagent's parents the role is looked for (upstream climbs 8). */
 const PARENT_DEPTH = 8
+/** #990: upper bound on one-shot short-catalogue warning markers across session churn. */
+export const ROLE_WARNED_SHORT_CAP = 512
 /** #1125 S2: read/report/yield tools that remain callable while a member has an unread decision card stop-hand notice. */
 export const CARD_NOTICE_EXEMPT_TOOLS: ReadonlySet<string> = new Set([
   'a2a_ticket_read',
@@ -458,7 +460,7 @@ export class RoleTools {
     }
     const allow = [...roleTools(role), ...granted, ...(root ? [ROOT_TOOL] : [])].filter(name => { try { return tools.get(name, scope) !== undefined } catch { return false } })
     if (allow.length === 0) return
-    if (this.short(role, allow)) { if (!this.warnedShort.has(id)) { this.warnedShort.add(id); this.d.logger.warn('superagent: %s (%s) does not see %s yet; its tools are made again at its next turn', id, role, roleTools(role).filter(name => TEAM_TOOLS.includes(name) && !allow.includes(name)).join(',')) } } else this.warnedShort.delete(id)
+    if (this.short(role, allow)) { if (!this.warnedShort.has(id)) { this.warnedShort.add(id); while (this.warnedShort.size > ROLE_WARNED_SHORT_CAP) this.warnedShort.delete(this.warnedShort.keys().next().value!); this.d.logger.warn('superagent: %s (%s) does not see %s yet; its tools are made again at its next turn', id, role, roleTools(role).filter(name => TEAM_TOOLS.includes(name) && !allow.includes(name)).join(',')) } } else this.warnedShort.delete(id)
     try { this.applied.set(id, { role, key, allow, dispose: tools.restrict({ allow }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
   }
 
@@ -478,7 +480,15 @@ export class RoleTools {
   }
 
   /** A disposed agent's restriction went with its scope. */
-  forget(sessionId: string): void { this.applied.delete(sessionId) }
+  forget(sessionId: string): void {
+    this.applied.delete(sessionId)
+    this.warnedShort.delete(sessionId)
+  }
+
+  /** #990: read-only sizes of per-session restriction tracking structures. */
+  inMemoryCacheSizes(): { readonly applied: number; readonly warnedShort: number } {
+    return { applied: this.applied.size, warnedShort: this.warnedShort.size }
+  }
 
   /** Session ids whose visible tools are restricted now, with their role (for the state face and tests). */
   list(): Record<string, Role> { return Object.fromEntries([...this.applied].flatMap(([id, { role }]) => role === undefined ? [] : [[id, role]])) }

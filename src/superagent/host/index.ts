@@ -1424,9 +1424,54 @@ export class SuperagentHost {
   /** Legacy unnumbered fallback ONLY when a caller never supplies runtime turn numbers. */
   private readonly unnumberedTurnRuns = new Map<string, { readonly ticketId: string; readonly run: string }>()
 
+  /** #990: upper bound on per-session turn-run tracking and role-fallback warnings across session churn. */
+  private static readonly TURN_RUN_SESSION_CAP = 512
+  private static readonly ROLE_FALLBACK_WARN_CAP = 512
+
+  /** #990: reclaim per-session in-memory turn/warning caches when a session agent is disposed. */
+  forgetSession(sessionId: string): void {
+    this.turnRuns.delete(sessionId)
+    this.openTurns.delete(sessionId)
+    this.stoppingTurns.delete(sessionId)
+    this.unnumberedTurnRuns.delete(sessionId)
+    this.roleFallbackWarned.delete(sessionId)
+    this.executor.forgetMember(sessionId)
+  }
+
+  /** #990: read-only sizes of per-session turn-run and warning caches (diagnostics and memory-bound regressions). */
+  sessionTrackingCacheSizes(): {
+    readonly turnRuns: number
+    readonly openTurns: number
+    readonly stoppingTurns: number
+    readonly unnumberedTurnRuns: number
+    readonly roleFallbackWarned: number
+    readonly executorMember: ReturnType<MemberExecutor['memberCacheSizes']>
+  } {
+    return {
+      turnRuns: this.turnRuns.size,
+      openTurns: this.openTurns.size,
+      stoppingTurns: this.stoppingTurns.size,
+      unnumberedTurnRuns: this.unnumberedTurnRuns.size,
+      roleFallbackWarned: this.roleFallbackWarned.size,
+      executorMember: this.executor.memberCacheSizes(),
+    }
+  }
+
   private turnMapOf(sessionId: string): Map<number, { readonly ticketId: string; readonly run: string }> {
     let map = this.turnRuns.get(sessionId)
-    if (map === undefined) { map = new Map(); this.turnRuns.set(sessionId, map) }
+    if (map === undefined) {
+      map = new Map()
+      this.turnRuns.set(sessionId, map)
+      while (this.turnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        const oldest = this.turnRuns.keys().next().value!
+        this.turnRuns.delete(oldest)
+        this.openTurns.delete(oldest)
+        this.stoppingTurns.delete(oldest)
+      }
+    } else {
+      this.turnRuns.delete(sessionId)
+      this.turnRuns.set(sessionId, map)
+    }
     return map
   }
 
@@ -1444,7 +1489,11 @@ export class SuperagentHost {
     const q = this.stoppingTurns.get(sessionId) ?? []
     q.push(turn)
     if (q.length > 64) q.shift()
+    this.stoppingTurns.delete(sessionId)
     this.stoppingTurns.set(sessionId, q)
+    while (this.stoppingTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+      this.stoppingTurns.delete(this.stoppingTurns.keys().next().value!)
+    }
   }
 
   /** #965 T08: read the host-recognized execution run bound to `sessionId`'s turn (never guesses from session history or crosses turns). */
@@ -1593,7 +1642,11 @@ export class SuperagentHost {
     if (numbered !== undefined) {
       this.unnumberedTurnRuns.delete(sessionId)
       const map = this.turnMapOf(sessionId)
+      this.openTurns.delete(sessionId)
       this.openTurns.set(sessionId, numbered)
+      while (this.openTurns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.openTurns.delete(this.openTurns.keys().next().value!)
+      }
       if (key !== undefined && delivered !== undefined) {
         this.deliveredMessageRuns.delete(key)
         map.set(numbered, delivered)
@@ -1616,7 +1669,11 @@ export class SuperagentHost {
     }
     if (key !== undefined && delivered !== undefined) {
       this.deliveredMessageRuns.delete(key)
+      this.unnumberedTurnRuns.delete(sessionId)
       this.unnumberedTurnRuns.set(sessionId, delivered)
+      while (this.unnumberedTurnRuns.size > SuperagentHost.TURN_RUN_SESSION_CAP) {
+        this.unnumberedTurnRuns.delete(this.unnumberedTurnRuns.keys().next().value!)
+      }
       this.memberEvent(sessionId, 'read', delivered.run)
       return
     }
@@ -2214,6 +2271,9 @@ export class SuperagentHost {
     this.d.onTeamRoleFallback?.(key)
     if (!this.roleFallbackWarned.has(key)) {
       this.roleFallbackWarned.add(key)
+      while (this.roleFallbackWarned.size > SuperagentHost.ROLE_FALLBACK_WARN_CAP) {
+        this.roleFallbackWarned.delete(this.roleFallbackWarned.keys().next().value!)
+      }
       this.d.logger.warn('superagent: team-role prompt is on but its section cannot be relied on for %s: the ticket card keeps its role and rule lines', key === '' ? '(no session)' : key)
     }
     return false

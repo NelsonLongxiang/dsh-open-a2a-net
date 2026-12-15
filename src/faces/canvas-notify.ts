@@ -37,6 +37,8 @@ import type { OriginClaimTarget } from '../origin-claim.ts'
 export const CANVAS_NOTIFY_DEBOUNCE_MS = 400
 /** A peer's pings refresh its card at most this often. */
 export const CANVAS_REFRESH_MIN_GAP_MS = 1_000
+/** #990: upper bound on per-peer refresh timestamps after expired entries are swept. */
+export const CANVAS_REFRESH_TRACK_CAP = 256
 const SEND_TIMEOUT_MS = 5_000
 
 /** The captures this face needs from `apply()`. */
@@ -145,7 +147,15 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
   const lastRefresh = new Map<string, number>()
   const trailing = new Map<string, ReturnType<typeof setTimeout>>()
   const refresh = (url: string): void => {
-    lastRefresh.set(url, Date.now())
+    const now = Date.now()
+    for (const [key, at] of lastRefresh) {
+      if (now - at >= CANVAS_REFRESH_MIN_GAP_MS) lastRefresh.delete(key)
+    }
+    lastRefresh.delete(url)
+    lastRefresh.set(url, now)
+    while (lastRefresh.size > CANVAS_REFRESH_TRACK_CAP) {
+      lastRefresh.delete(lastRefresh.keys().next().value!)
+    }
     void refreshPeerCard(d, url)
   }
   let disposed = false
@@ -153,6 +163,7 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
     disposed = true
     for (const handle of trailing.values()) clearTimeout(handle)
     trailing.clear()
+    lastRefresh.clear()
   }, 'a2a: canvas-changed trailing refreshes')
   ctx.effect(() => webServer.register({
     kind: 'exact',

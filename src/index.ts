@@ -148,7 +148,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { liveRootAgents } from './live-roots.ts'
 import { A2aClient, type A2aFetch, type A2aSchedule, type CardFetchOutcome } from './a2a-client.ts'
 import { MAX_LAYOUT_BODY_BYTES, WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from './transport-caps.ts'
-import type { CardCacheEntry, InFlightRoute, RouteActivityEntry } from './runtime.ts'
+import { BoundedCardCache, CARD_CACHE_CAP, type CardCacheEntry, type InFlightRoute, type RouteActivityEntry } from './runtime.ts'
 import { registerAdminFaces } from './faces/admin.ts'
 import { scopeHints } from './scope-hints.ts'
 import { originClaimUnboundWindowReading, WindowMeasure } from './window-measure.ts'
@@ -743,7 +743,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const nodeStore = new NodeStore(join(home, 'a2a'))
   // Restored live sessions synchronize role tools during apply. Their canvas lookup reads this cache through both
   // localHandleResolver (seeded peers) and remote-member resolution, before the later discovery faces are registered.
-  const cardCache = new Map<string, CardCacheEntry>()
+  const cardCache: Map<string, CardCacheEntry> = new BoundedCardCache({
+    cap: CARD_CACHE_CAP,
+    ttlMs: () => config.cardCacheTtlMs,
+    protectedUrls: () => [...peerStore.list(), ...config.delegates.map(delegate => delegate.url)],
+  })
   // Peer boundary model (docs/design/peer-boundary-model.md) — connection
   // layer. referralLearning off freezes the seed set: referrals are neither
   // learned nor offered. A non-empty peerAllowlist admits a referral only
@@ -3331,7 +3335,11 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       return refusal
     })
     ctx.on('agent/created', ({ agent }) => { superagentRoleTools.sync(agent as unknown as RoleAgent); return undefined })
-    ctx.on('agent/disposed', ({ agent }) => { superagentRoleTools.forget(String(agent.id)) })
+    ctx.on('agent/disposed', ({ agent }) => {
+      const id = String(agent.id)
+      superagentRoleTools.forget(id)
+      for (const team of superagentTeams!.all()) team.forgetSession(id)
+    })
     syncRoleTools()
   }
   /**
@@ -3676,7 +3684,6 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
    * isPending (settled/archived/superseded tasks never double-send), and
    * receipts themselves are never tracked as new debts.
    */
-  const receiptWarnAt = new Map<string, number>()
   const reminderAgents = (): Agent[] => {
     const service=ctx.get('agents');return service ? liveRootAgents(service).filter(a=>archivedSessionFilter()?.(String(a.id))!==true) : []
   }
@@ -6275,7 +6282,11 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, deliveryKey, undefined, handoffDeliveryId === undefined && parseReceipt(message)===null)
         if(acceptance!=='inserted')armReceiptAutosend(target, taskId, callerTeam, message, steerFloor)
         // #139: the caller's outbound row is born with this admission and the member that received it.
-        if (taskIdFromCaller !== undefined && handoffDeliveryId === undefined) localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
+        if (taskIdFromCaller !== undefined && handoffDeliveryId === undefined) {
+          localBirths.delete(taskIdFromCaller)
+          localBirths.set(taskIdFromCaller, localBirthOf(team, callerSession, callerTeam, sessionTeamOf(target), String(target.id)))
+          while (localBirths.size > 1_024) localBirths.delete(localBirths.keys().next().value!)
+        }
         endRoute(flight)
         recordActivity('out', team, 'local', true)
         return {
