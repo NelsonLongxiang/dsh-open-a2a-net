@@ -45,6 +45,8 @@ export interface SuperagentHostDeps {
    * not that a given model step received it: that is the S2a measurement.
    */
   readonly teamRoleResident?: (sessionId: string) => boolean
+  /** #961 S2a: notified whenever `teamRoleInPrompt` is on and a card falls back to keeping its role/rule lines. */
+  readonly onTeamRoleFallback?: (sessionId: string) => void
   /** A local session's workspace directory, where a ticket's prepare command runs (reliability R1). */
   readonly workspaceOf?: (sessionId: string) => string | undefined
   /** Runs a prepare command; tests replace it. */

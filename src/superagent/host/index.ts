@@ -2208,6 +2208,7 @@ export class SuperagentHost {
     if (this.d.teamRoleInPrompt !== true) return false
     if (session !== undefined && this.d.teamRoleResident?.(session) === true) return true
     const key = session ?? ''
+    this.d.onTeamRoleFallback?.(key)
     if (!this.roleFallbackWarned.has(key)) {
       this.roleFallbackWarned.add(key)
       this.d.logger.warn('superagent: team-role prompt is on but its section cannot be relied on for %s: the ticket card keeps its role and rule lines', key === '' ? '(no session)' : key)

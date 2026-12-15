@@ -18,7 +18,9 @@ import {
   TEAM_ROLE_SECTION_ORDER,
   createTeamRolePromptResolver,
   registerTeamRolePrompt,
+  summarizeProviderCacheUsage,
   teamRoleResidentProbe,
+  type TeamRolePromptFault,
   type TeamRolePromptSource,
 } from '../../src/superagent/host/team-role-prompt.ts'
 
@@ -481,5 +483,193 @@ describe('#961 S2: resolver.status', () => {
     expect(resolver.status('m')).toBe('resident')
     current = team({ settings: { canvas: 'c', members: ['m'], observers: ['o'], rules: [], dispatch: '', profiles: {}, repos: {} }, revisions: { team: 2 } })
     expect(resolver.status('m')).toBe('empty')
+  })
+})
+
+describe('#961 S2a: measurement metrics, fault injection, cache eviction, and provider cache rollup', () => {
+  it('exposes Arm A (disabled) and Arm B (enabled) metrics without changing resolver.stats()', () => {
+    let tick = 1_700_000_000_000
+    const off = createTeamRolePromptResolver({ enabled: () => false, teamOfSession: () => makeSource(), now: () => tick })
+    expect(off.resolve(M)).toBe('')
+    expect(off.status(M)).toBe('unavailable')
+    expect(off.stats()).toEqual({ hits: 0, misses: 0 })
+    expect(off.metrics()).toEqual({
+      enabled: false,
+      hits: 0,
+      misses: 0,
+      errors: 0,
+      notAssembled: 0,
+      fallbacks: 0,
+      cacheSize: 0,
+      lastAssembledAt: null,
+    })
+
+    const on = createTeamRolePromptResolver({ enabled: () => true, teamOfSession: () => makeSource(), now: () => (tick += 100) })
+    expect(on.resolve(M)).toContain('your role: Docs engineer')
+    expect(on.stats()).toEqual({ hits: 0, misses: 1 })
+    expect(on.metrics()).toEqual({
+      enabled: true,
+      hits: 0,
+      misses: 1,
+      errors: 0,
+      notAssembled: 0,
+      fallbacks: 0,
+      cacheSize: 1,
+      lastAssembledAt: 1_700_000_000_100,
+    })
+    expect(on.resolve(M)).toContain('your role: Docs engineer')
+    expect(on.stats()).toEqual({ hits: 1, misses: 1 })
+    expect(on.metrics().lastAssembledAt).toBe(1_700_000_000_200)
+    on.clearCache()
+    expect(on.metrics().cacheSize).toBe(0)
+  })
+
+  it('evicts stale cache and increments errors/notAssembled on injected faults and real exceptions, driving SuperagentHost fallback', async () => {
+    let faultMode: TeamRolePromptFault | undefined
+    let shouldThrow = false
+    const warns: string[] = []
+    const resolver = createTeamRolePromptResolver({
+      enabled: () => true,
+      teamOfSession: id => {
+        if (shouldThrow) throw new Error('boom read')
+        return id === R || id === M ? makeSource() : undefined
+      },
+      fault: () => faultMode,
+      warn: m => warns.push(m),
+    })
+
+    // Populate cache first so we can verify neither fault mode nor a real throw ever backfills stale cached text.
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+
+    faultMode = 'read-error'
+    expect(resolver.status(M)).toBe('unavailable')
+    expect(resolver.metrics().errors).toBe(0)
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().errors).toBe(1)
+    expect(resolver.metrics().notAssembled).toBe(0)
+
+    faultMode = undefined
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+
+    faultMode = 'not-assembled'
+    expect(resolver.status(M)).toBe('unavailable')
+    expect(resolver.metrics().notAssembled).toBe(0)
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().notAssembled).toBe(1)
+
+    // Real thrown error also evicts stale cache and counts as error.
+    faultMode = undefined
+    expect(resolver.resolve(M)).toContain('your role: Docs engineer')
+    expect(resolver.metrics().cacheSize).toBe(1)
+    shouldThrow = true
+    expect(resolver.resolve(M)).toBe('')
+    expect(resolver.metrics().cacheSize).toBe(0)
+    expect(resolver.metrics().errors).toBe(2)
+
+    // Wire resolver + onTeamRoleFallback into SuperagentHost under an injected `not-assembled` fault:
+    // ticket cards must keep role/rule lines and increment resolver.metrics().fallbacks.
+    shouldThrow = false
+    faultMode = 'not-assembled'
+    const delivered: Array<{ to: string; text: string }> = []
+    const host = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'sa-role-fallback-')),
+      logger: { info: () => {}, warn: (format: string, ...args: unknown[]) => warns.push([format, ...args.map(String)].join(' ')) },
+      teamRoleInPrompt: true,
+      teamRoleResident: teamRoleResidentProbe(() => resolver),
+      onTeamRoleFallback: () => resolver.recordFallback(),
+      deliverToSession: (id, text) => { delivered.push({ to: id, text }); return true },
+      sessionLoaded: () => true,
+      sessionName: id => (id === M ? 'Alice' : id === R ? 'Router' : undefined),
+      canvasTeam: name => (name === 'ops' ? { local: [R, M], remote: [] } : undefined),
+      canvasNames: () => ['ops'],
+      interval: () => () => {},
+    })
+    const saved = host.saveSettings(
+      {
+        canvas: 'ops',
+        router: R,
+        acceptMode: 'auto',
+        dispatch: 'Route docs work to Alice.',
+        rules: [{ name: 'take-docs', text: 'Accept docs work', enabled: true }],
+        profiles: { [M]: { role: 'Docs engineer', rules: [{ name: 'docs-only', text: 'Only docs repo', enabled: true }] } },
+        repos: { [M]: 'acme/docs' },
+      },
+      () => true,
+      id => (id === R ? 'superagent-router' : 'superagent-member'),
+    )
+    expect(saved).toMatchObject({ ok: true })
+    host.start()
+    try {
+      const req = host.request('update README') as { ok: true; triggerId: string }
+      expect(req.ok).toBe(true)
+      const routed = routeItem(host, {
+        trigger_id: req.triggerId,
+        kind: 'accept',
+        title: 'Update README',
+        scope: 'update README',
+        reason: 'Matches team rule',
+        acknowledgement: 'Accepted',
+        member: M,
+        rules: ['take-docs'],
+      })
+      expect(routed).toMatchObject({ ok: true })
+      await vi.waitFor(() => {
+        expect(delivered.some(d => d.to === M && d.text.startsWith('[superagent assignment]'))).toBe(true)
+      })
+      const routerMessages = delivered.filter(d => d.to === R).map(d => d.text)
+      const memberMessages = delivered.filter(d => d.to === M).map(d => d.text)
+      expect(routerMessages.join('\n')).toContain('Alice · free · repository acme/docs · role: Docs engineer')
+      expect(routerMessages.join('\n')).toContain('Dispatch rules:')
+      expect(memberMessages.join('\n')).toContain('your role: Docs engineer')
+      expect(memberMessages.join('\n')).toContain('your rule docs-only: Only docs repo')
+      expect(resolver.metrics().fallbacks).toBeGreaterThanOrEqual(2)
+      expect(warns.some(w => w.includes('injected not-assembled'))).toBe(true)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('summarizes provider cache usage strictly from assistant/message data.usage without substituting local hits', () => {
+    const withCache = summarizeProviderCacheUsage([
+      [
+        { type: 'user/message', data: { content: [{ type: 'text', text: 'secret prompt text' }] } },
+        { type: 'assistant/message', data: { usage: { inputTokens: 1200, outputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 1000 } } },
+        { type: 'assistant/message', data: { usage: { inputTokens: 1250, outputTokens: 90, cacheReadTokens: 1000, cacheWriteTokens: 200 } } },
+      ],
+      [
+        { type: 'assistant/message', data: { usage: { inputTokens: 500, outputTokens: 40 } } },
+        { type: 'assistant/message', data: { usage: { inputTokens: -1, outputTokens: Number.NaN, cacheReadTokens: 'bad' } } },
+        null,
+      ],
+    ])
+    expect(withCache).toEqual({
+      sessionsScanned: 2,
+      assistantSteps: 4,
+      usageReportedSteps: 3,
+      cacheReportedSteps: 2,
+      inputTokens: 2950,
+      outputTokens: 210,
+      cacheReadTokens: 1000,
+      cacheWriteTokens: 1200,
+    })
+
+    // Provider omits cacheReadTokens -> cacheReportedSteps stays 0 (unverified).
+    const noCacheField = summarizeProviderCacheUsage([
+      [{ type: 'assistant/message', data: { usage: { inputTokens: 400, outputTokens: 50 } } }],
+    ])
+    expect(noCacheField).toEqual({
+      sessionsScanned: 1,
+      assistantSteps: 1,
+      usageReportedSteps: 1,
+      cacheReportedSteps: 0,
+      inputTokens: 400,
+      outputTokens: 50,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    })
   })
 })
