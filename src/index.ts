@@ -209,7 +209,9 @@ import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
 import { locateTeam } from './team-locator.ts'
-import { registerSuperagentFaces } from './faces/superagent.ts'
+import { liveSeatCwds, registerSuperagentFaces, ticketDirTeams } from './faces/superagent.ts'
+import { TICKET_DIR_RETIRE_EVERY_MS, TICKET_DIR_RETIRE_FIRST_MS, scheduleTicketIds, TicketDirRetirer, timerTicketIds } from './superagent/host/ticket-dir-retire.ts'
+import { ticketDirSources, ticketDirsView } from './superagent/host/ticket-dirs.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
 import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
@@ -2561,7 +2563,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -3136,6 +3138,32 @@ export function apply(ctx: Context, bootConfig: Config): void {
     warmPeerCards: () => { for (const url of peerStore.list()) void cachedCardFetch(url).catch(() => undefined) },
   }) : undefined
   teamsHandle = superagentTeams
+  // #1420 slice 2b: a pass over the ticket work directories 10 minutes after start, then hourly. `report` lists what it would
+  // do in the ticket-dirs view and admin state; `act` retires them (ticket-dir-retire.ts).
+  const ticketDirRetirer = superagentTeams === undefined || config.superagentTicketDirRetire === 'off' ? undefined : new TicketDirRetirer({
+    mode: () => config.superagentTicketDirRetire,
+    rows: () => {
+      const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
+      return ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit: Number.MAX_SAFE_INTEGER }).rows
+    },
+    seatCwds: () => liveSeatCwds(sessionNodes),
+    // A DSH schedule (any status) that names a ticket holds its directory, as a system timer does. A schedule service that
+    // is there but cannot be read leaves the pass unable to tell, so nothing is removed or moved.
+    scheduledIds: async () => {
+      const timers = await timerTicketIds()
+      let schedule: { catalog?: () => Promise<unknown> } | undefined
+      try { schedule = ctx.get('schedule' as never) as typeof schedule } catch { return undefined }
+      if (typeof schedule?.catalog !== 'function') return timers
+      try { const items = await schedule.catalog(); return Array.isArray(items) ? new Set([...timers, ...scheduleTicketIds(items)]) : undefined } catch { return undefined }
+    },
+    log: line => logger.info(line),
+  })
+  ctx.effect(() => {
+    if (ticketDirRetirer === undefined) return () => {}
+    const first = ctx.timer.timeout(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_FIRST_MS)
+    const every = ctx.timer.interval(() => { void ticketDirRetirer.pass() }, TICKET_DIR_RETIRE_EVERY_MS)
+    return () => { first(); every() }
+  }, 'a2a: ticket directory retirement')
   // #1408: what the join cap keeps longest. An archived session is closure; a seat that is running, sits on a canvas
   // team or holds a superagent team role is the network the owner built, and it stays. Dead ids go first.
   joinedSessions.setProtected(id => {
@@ -5086,6 +5114,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   if (superagentHost !== undefined && superagentTeams !== undefined) whenWebServerSettled((webServer) => {
     registerSuperagentFaces(webServer, {
       transcriptCache,
+      ...(ticketDirRetirer !== undefined ? { ticketDirRetire: () => ticketDirRetirer.report() } : {}),
       signPeerStatus: (team, member, query, status) => signPeerStatus(team, member, query, status, nodePrivateKey),
       canvasLabel: name => canvasStore.labelOf(name),
       ownerDelegatesPath: join(home, 'a2a', 'owner-delegates.json'),

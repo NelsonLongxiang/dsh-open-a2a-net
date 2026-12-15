@@ -68,6 +68,8 @@ export interface Config {
   readonly superagentTeamRoleInPrompt: boolean
   /** #1308: days ended work stays in a team's superagent state document before it is moved to the per-day archive; 0 keeps all. */
   readonly superagentStateKeepDays: number
+  /** #1420 slice 2b: what the hourly pass over ticket work directories does: off, report (lists what it would do), act. */
+  readonly superagentTicketDirRetire: 'off' | 'report' | 'act'
   /** #990 Slice 1: opt-in periodic in-place reset policy for long-running local member sessions; default off (read-only candidate evaluation in Slice 1). */
   readonly superagentMemberSessionResetEnabled: boolean
   /** #990 Slice 2: opt-in execution switch for eligible member session resets via `@local/dsh-session-inplace-reset >= 0.13.8`; requires `superagentMemberSessionResetEnabled: true`; default off. */
@@ -361,6 +363,13 @@ export const Config: s<Config> = s.object({
   // A keep window under one day is refused by the planner (RETENTION_MIN_MS), which would leave a host warning hourly and
   // doing nothing; 0 is the only way to switch the cut off, and it means off.
   superagentStateKeepDays: s.union([s.const(0), s.number().min(1)]).default(2),
+  /**
+   * #1420 slice 2b: retire each ticket's work directory 24 hours after its ticket ended (docs/design/superagent-ticket-dirs.md).
+   * `report` (default) lists what a pass would do in the ticket-dirs view and admin state and changes nothing; `act` does
+   * it: a clean, pushed worktree is removed, an empty directory deleted, content outside a2a-tickets moved into it, and the
+   * end written into ticket.json. Only on a host that can see its processes (Linux /proc) is anything removed or moved.
+   */
+  superagentTicketDirRetire: s.union([s.const('off'), s.const('report'), s.const('act')]).default('report'),
   // #990 Slice 1/2: opt-in member session in-place reset thresholds and execution switch (both default off).
   superagentMemberSessionResetEnabled: s.boolean().default(false),
   superagentMemberSessionResetExecute: s.boolean().default(false),

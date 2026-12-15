@@ -26,7 +26,8 @@ import { DECISION_PENDING_BY, decisionPendingAudience } from '../superagent/host
 import type { SuperagentHost } from '../superagent/host/index.ts'
 import { parseStateQuery, STATE_SECTIONS } from '../superagent/host/state-query.ts'
 import type { SuperagentTeams } from '../superagent/host/teams.ts'
-import { TICKET_DIRS_LIMIT_DEFAULT, TICKET_DIRS_LIMIT_MAX, ticketDirsView, ticketLedger } from '../superagent/host/ticket-dirs.ts'
+import { TICKET_DIRS_LIMIT_DEFAULT, TICKET_DIRS_LIMIT_MAX, ticketDirSources, ticketDirsView, type TicketDirsView, type TicketDirTeam } from '../superagent/host/ticket-dirs.ts'
+import type { TicketDirRetireReport } from '../superagent/host/ticket-dir-retire.ts'
 import { verifyCard } from '../card.ts'
 import { claimCovers } from '../task-auth.ts'
 import { browserOwnerProof, deliverableScoreProof, keepControlRefusal, needsBrowserOwnerAlone, needsTeamDelegateProof, touchesRules } from '../superagent/host/owner-proof.ts'
@@ -84,6 +85,48 @@ export interface SuperagentFaceDeps {
   readonly linkRequester?: (canvas: string, handle: string, home: unknown) => Promise<{ ok: true; home?: string } | { ok: false; error: string }>
   /** The owner-delegate store (`<dsh-home>/a2a/owner-delegates.json`): the browser owner issues and revokes there. */
   readonly ownerDelegatesPath?: string
+  /** #1420 slice 2b: the last pass over the ticket directories, shown beside the ticket-dirs view (absent when off). */
+  readonly ticketDirRetire?: () => TicketDirRetireReport | undefined
+}
+
+/**
+ * The registry's teams as the ticket-dirs view and the retirer read them (#1420).
+ * @param teams - the registry.
+ * @returns each team's ledger visit, archive and captured workspaces.
+ */
+export function ticketDirTeams(teams: SuperagentTeams): TicketDirTeam[] {
+  return teams.rows().flatMap((row) => {
+    const team = teams.get(row.id)
+    return team === undefined ? [] : [{ id: row.id, forEachTicket: visit => team.store.tickets.forEach(visit), archived: () => team.archivedTickets(), workspaces: () => team.executor.capturedWorkspaces() }]
+  })
+}
+
+/**
+ * Each live seat's working directory, as its session header has it.
+ * @param sessionNodes - the live seats.
+ * @returns their cwds.
+ */
+export function liveSeatCwds(sessionNodes: ReadonlyMap<string, Agent>): string[] {
+  const cwds: string[] = []
+  for (const agent of sessionNodes.values()) {
+    const cwd = (agent.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd
+    if (typeof cwd === 'string') cwds.push(cwd)
+  }
+  return cwds
+}
+
+/** The view with the last retirement pass beside it: per row what the pass decided, and its counts (#1420 slice 2b). */
+function withRetire(view: TicketDirsView, report: TicketDirRetireReport): unknown {
+  const byPath = new Map(report.rows.map(row => [row.path, row]))
+  return {
+    ...view,
+    rows: view.rows.map((row) => {
+      const outcome = byPath.get(row.path)
+      if (outcome === undefined) return row
+      return { ...row, retire: { action: outcome.action, status: outcome.status, ...(outcome.reason !== '' ? { reason: outcome.reason } : {}), ...(outcome.detail !== '' ? { detail: outcome.detail } : {}) } }
+    }),
+    retire: { mode: report.mode, at: report.at, finishedAt: report.finishedAt, processScan: report.processScan, counts: report.counts },
+  }
 }
 
 /**
@@ -347,15 +390,11 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         limit = parsed
       }
       try {
-        const teams = superagentTeams.rows().flatMap((row) => { const team = superagentTeams.get(row.id); return team === undefined ? [] : [{ id: row.id, team }] })
-        const ledger = ticketLedger(teams.map(({ id, team }) => ({ id, forEachTicket: visit => team.store.tickets.forEach(visit), archived: () => team.archivedTickets() })))
-        const roots = new Set<string>()
-        for (const agent of sessionNodes.values()) {
-          const cwd = (agent.session as { header?: { cwd?: unknown } } | undefined)?.header?.cwd
-          if (typeof cwd === 'string') roots.add(cwd)
-        }
-        for (const { team } of teams) for (const workspace of team.executor.capturedWorkspaces()) roots.add(workspace)
-        send(200, ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit }))
+        const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
+        const view = ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit })
+        // #1420 slice 2b: what the last retirement pass decided for each row, and its counts.
+        const report = d.ticketDirRetire?.()
+        send(200, report === undefined ? view : withRetire(view, report))
       } catch {
         send(503, { ok: false, code: 'ticket-dirs-unavailable', error: 'the ticket directories could not be listed; nothing was returned' })
       }
