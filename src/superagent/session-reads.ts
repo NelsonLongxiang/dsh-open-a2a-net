@@ -11,6 +11,23 @@ import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
 
 type TextBlocks = ReadonlyArray<{ type?: string; text?: string }>
 const textOf = (blocks: TextBlocks | undefined): string => (blocks ?? []).filter(block => block.type === 'text').map(block => block.text ?? '').join('\n').trim()
+/** #990: bounded text extraction for turn-end summaries (downstream always clips to 2,000 chars). */
+const MEMBER_TURN_TEXT_CAP = 4_096
+function boundedTextOf(blocks: TextBlocks | undefined, cap = MEMBER_TURN_TEXT_CAP): string {
+  if (blocks === undefined || blocks.length === 0) return ''
+  let out = ''
+  for (const block of blocks) {
+    if (block.type !== 'text' || typeof block.text !== 'string' || block.text === '') continue
+    const piece = out === '' ? block.text.trimStart() : block.text
+    if (piece === '') continue
+    const sep = out === '' ? '' : '\n'
+    const remaining = cap - out.length - sep.length
+    if (remaining <= 0) break
+    out += sep + (piece.length > remaining ? piece.slice(0, remaining) : piece)
+    if (out.length >= cap) break
+  }
+  return out.trim()
+}
 
 /**
  * Design D11: the latest message in the session that is not host context, when a person typed it. `source` is set by the
@@ -60,7 +77,7 @@ export function memberTurnFrom(id: string, events: readonly unknown[], jobs: unk
     const event = events[i] as { type?: string; data?: { message?: { content?: TextBlocks } } } | undefined
     if (event?.type === 'assistant/message') { last = event; break }
   }
-  return { quiet, text: textOf(last?.data?.message?.content) }
+  return { quiet, text: boundedTextOf(last?.data?.message?.content) }
 }
 
 /**
