@@ -251,28 +251,48 @@ describe('#1410 persistent health ignore holds across restarts', () => {
     }
   })
 
-  it('bootstraps active ignore holds once from decisions.json on upgrade when health-holds.json does not exist yet', async () => {
+  it('bootstraps active ignore holds once from decisions.json on upgrade, atomically writes health-holds.json, and keeps holds after deleting decisions.json and restarting', async () => {
     const home = makeHome()
     const clock = { ms: Date.parse('2026-12-15T00:00:00.000Z') }
     const holdsPath = join(home, 'superagent', 'health-holds.json')
+    const decisionsPath = join(home, 'superagent', 'decisions.json')
 
     const run1 = bootTeam({ home, clock, loaded: () => false, local: ['session-r1111111', 'session-b2222222'] })
     run1.tick()
     for (const card of run1.h.decisionCards().filter(c => c.source === 'health')) {
       expect(run1.h.decide(card.id, 'choose', '先忽略 24 小时')).toMatchObject({ ok: true })
     }
+    const expectedUntil = clock.ms + HOLD_IGNORE_MS
     await run1.h.stop()
 
     // Simulate pre-upgrade state: decisions.json has the decided health cards, but health-holds.json does not exist yet.
     rmSync(holdsPath, { force: true })
     expect(existsSync(holdsPath)).toBe(false)
 
+    // First boot after upgrade: immediately bootstraps and atomically persists health-holds.json on start.
     const upgraded = bootTeam({ home, clock, loaded: () => false, local: ['session-r1111111', 'session-b2222222'], saveInitialSettings: false })
     try {
+      expect(existsSync(holdsPath)).toBe(true)
+      const persisted = JSON.parse(readFileSync(holdsPath, 'utf8')) as Array<{ key: string; until: number }>
+      expect(persisted).toHaveLength(2)
+      expect(persisted.every(row => row.until === expectedUntil)).toBe(true)
       upgraded.tick()
       expect(upgraded.h.decisionCards().filter(c => c.source === 'health')).toHaveLength(0)
     } finally {
       await upgraded.h.stop()
+    }
+
+    // Delete old decisions.json completely and restart again: persisted health-holds.json alone keeps the ignore window active.
+    rmSync(decisionsPath, { force: true })
+    expect(existsSync(decisionsPath)).toBe(false)
+    const afterDelete = bootTeam({ home, clock, loaded: () => false, local: ['session-r1111111', 'session-b2222222'], saveInitialSettings: false })
+    try {
+      afterDelete.tick(12 * 3_600_000) // t + 12h15m: still ignored without decisions.json
+      expect(afterDelete.h.decisionCards().filter(c => c.source === 'health')).toHaveLength(0)
+      afterDelete.tick(12 * 3_600_000) // t + 24h15m: expired -> cards return
+      expect(afterDelete.h.decisionCards().filter(c => c.source === 'health')).toHaveLength(2)
+    } finally {
+      await afterDelete.h.stop()
     }
   })
 

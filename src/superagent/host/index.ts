@@ -551,27 +551,39 @@ export class SuperagentHost {
       { persist: { load: () => { const path = join(dir, 'health-dedup.json'); return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as ReceiptUnsettledDedupRow[] : [] },
           save: rows => { const path = join(dir, 'health-dedup.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) } },
         onDuplicate: row => { d.logger.info('superagent: duplicate health alert suppressed (%s, duplicates=%d)', row.dedupKey, row.duplicates) } },
-      // #1410: persist decided/observer-acted health holds (e.g. 先忽略 24 小时) across host restarts; bootstrap once from recent decided health cards on upgrade.
-      { persist: {
-          load: () => {
-            const path = join(dir, 'health-holds.json')
-            if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as HealthHoldRow[]
-            const nowMs = Date.parse(this.now())
-            const byKey = new Map<string, number>()
-            for (const card of this.decisions.list()) {
-              if (card.source !== 'health' || card.by !== 'health' || card.reason === undefined || card.decided === undefined) continue
-              const atMs = Date.parse(card.decided.at)
-              if (!Number.isFinite(atMs)) continue
-              const picked = card.decided.option !== undefined && card.options[card.decided.option] !== undefined ? card.options[card.decided.option]! : card.decided.text
-              const until = atMs + (picked.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS)
-              if (Number.isFinite(nowMs) && until <= nowMs) continue
-              const prev = byKey.get(card.reason)
-              if (prev === undefined || until > prev) byKey.set(card.reason, until)
-            }
-            return [...byKey].map(([key, until]) => ({ key, until }))
-          },
-          save: rows => { const path = join(dir, 'health-holds.json'), temporary = `${path}.tmp-${String(process.pid)}`; mkdirSync(dir, { recursive: true }); writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 }); renameSync(temporary, path) },
-        } },
+      // #1410: persist decided/observer-acted health holds (e.g. 先忽略 24 小时) across host restarts; bootstrap once from recent decided health cards on upgrade and write atomically right away.
+      { persist: (() => {
+          const saveHolds = (rows: ReadonlyArray<HealthHoldRow>): void => {
+            const path = join(dir, 'health-holds.json'), temporary = `${path}.tmp-${String(process.pid)}`
+            mkdirSync(dir, { recursive: true })
+            writeFileSync(temporary, JSON.stringify(rows), { mode: 0o600 })
+            renameSync(temporary, path)
+          }
+          return {
+            load: (): HealthHoldRow[] => {
+              const path = join(dir, 'health-holds.json')
+              if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8')) as HealthHoldRow[]
+              const nowMs = Date.parse(this.now())
+              const byKey = new Map<string, number>()
+              for (const card of this.decisions.list()) {
+                if (card.source !== 'health' || card.by !== 'health' || card.reason === undefined || card.decided === undefined) continue
+                const atMs = Date.parse(card.decided.at)
+                if (!Number.isFinite(atMs)) continue
+                const picked = card.decided.option !== undefined && card.options[card.decided.option] !== undefined ? card.options[card.decided.option]! : card.decided.text
+                const until = atMs + (picked.includes('忽略') ? HOLD_IGNORE_MS : HOLD_OTHER_MS)
+                if (Number.isFinite(nowMs) && until <= nowMs) continue
+                const prev = byKey.get(card.reason)
+                if (prev === undefined || until > prev) byKey.set(card.reason, until)
+              }
+              const rows = [...byKey].map(([key, until]) => ({ key, until }))
+              if (rows.length > 0) {
+                try { saveHolds(rows) } catch { /* memory still holds them */ }
+              }
+              return rows
+            },
+            save: saveHolds,
+          }
+        })() },
     )
     // R7b (workbench-market 18, #880): a member's question goes to the team's loaded observer first.
     this.questionGate = new QuestionGate({
@@ -717,6 +729,7 @@ export class SuperagentHost {
     // Reliability R7: look at the team's health every 15 minutes; a new problem raises one card (the boot grace period
     // keeps health() quiet, so nothing is raised from it either).
     // #761 review: each look stands alone, so a fault in the health look never skips the question look (or the other way round).
+    this.healthReminders.hydrate()
     this.healthTimer = this.d.interval(() => {
       try {
         const problems = this.health()

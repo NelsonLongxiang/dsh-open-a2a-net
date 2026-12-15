@@ -192,6 +192,11 @@ export class HealthReminders {
     private readonly holdStore?: HealthHoldOptions,
   ) {}
 
+  /** Eagerly load persisted observer/dedup/hold state on host start so upgrade-bootstrapped holds are persisted immediately (#1410). */
+  hydrate(): void {
+    this.load()
+  }
+
   /** One look: rebuild the pairing from the open cards, take back what went away, raise cards for what is new. */
   /** Read the kept observer hours, dedup rows, and hold-off windows once; a broken store starts empty rather than failing the look. */
   private load(): void {
