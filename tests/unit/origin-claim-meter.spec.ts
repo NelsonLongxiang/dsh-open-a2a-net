@@ -24,12 +24,26 @@ describe('OriginClaimMeter (#64)', () => {
     expect(meter.reading('dsh', [])).toEqual({
       since: '2026-12-07T00:00:00.000Z',
       sources: [
-        { source: 'bravo', team: 'bravo', verified: false, bound: 0, unbound: 0, noEnvelope: 1, lastAt: '2026-12-07T00:00:01.000Z' },
-        { source: 'http://alpha.example.invalid', team: 'alpha', verified: true, bound: 1, unbound: 2, noEnvelope: 0, lastAt: '2026-12-07T00:00:02.000Z' },
+        { source: 'bravo', team: 'bravo', verified: false, bound: 0, unbound: 0, noEnvelope: 1, lastAt: '2026-12-07T00:00:01.000Z', lastNoEnvelopeAt: '2026-12-07T00:00:01.000Z' },
+        { source: 'http://alpha.example.invalid', team: 'alpha', verified: true, bound: 1, unbound: 2, noEnvelope: 0, lastAt: '2026-12-07T00:00:02.000Z', lastUnboundAt: '2026-12-07T00:00:02.000Z' },
       ],
       uncountable: [],
       dropped: 0,
     })
+  })
+
+  it('keeps lastUnboundAt and lastNoEnvelopeAt distinct from subsequent bound traffic, and omits them for clean bound-only sources', () => {
+    let now = T0
+    const meter = new OriginClaimMeter(() => now)
+    now = T0 + 1_000
+    meter.note({}, 'bound', verified('clean'))
+    meter.note({}, 'unbound', verified('migrated'))
+    now = T0 + 8 * 86_400_000
+    meter.note({}, 'bound', verified('migrated'))
+    expect(meter.reading('dsh', []).sources).toEqual([
+      { source: 'http://clean.example.invalid', team: 'clean', verified: true, bound: 1, unbound: 0, noEnvelope: 0, lastAt: new Date(T0 + 1_000).toISOString() },
+      { source: 'http://migrated.example.invalid', team: 'migrated', verified: true, bound: 1, unbound: 1, noEnvelope: 0, lastAt: new Date(T0 + 8 * 86_400_000).toISOString(), lastUnboundAt: new Date(T0 + 1_000).toISOString() },
+    ])
   })
 
   it('lists apart every host whose team name cannot carry a verifiable envelope: this one, peers by card, claimed senders', () => {
