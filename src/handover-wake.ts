@@ -48,6 +48,8 @@ export interface HandoverWakeDeps {
 
 /** Quiet period after a failed handover wake. */
 export const HANDOVER_WAKE_RETRY_MS = 10 * 60_000
+/** #990: upper bound on failed-wake cooldown entries after expired ones are swept. */
+export const HANDOVER_WAKE_QUIET_CAP = 1024
 
 /**
  * Build the handover wake.
@@ -59,15 +61,28 @@ export function createHandoverWake(d: HandoverWakeDeps): (id: string) => Handove
   const retryAfterMs = d.retryAfterMs ?? HANDOVER_WAKE_RETRY_MS
   const waking = new Set<string>()
   const quietUntil = new Map<string, number>()
+  const recordQuiet = (id: string, at: number): void => {
+    for (const [key, expires] of quietUntil) {
+      if (expires <= at) quietUntil.delete(key)
+    }
+    quietUntil.delete(id)
+    quietUntil.set(id, at + retryAfterMs)
+    while (quietUntil.size > HANDOVER_WAKE_QUIET_CAP) {
+      quietUntil.delete(quietUntil.keys().next().value!)
+    }
+  }
   return (id: string): HandoverWake => {
     try {
       if (!d.enabled()) return 'off'
-      if (!d.joined(id)) return 'not-joined'
-      if (d.archived(id)) return 'archived'
-      if (d.live(id)) return 'live'
+      if (!d.joined(id)) { quietUntil.delete(id); return 'not-joined' }
+      if (d.archived(id)) { quietUntil.delete(id); return 'archived' }
+      if (d.live(id)) { quietUntil.delete(id); return 'live' }
       if (waking.has(id)) return 'waking'
       const until = quietUntil.get(id)
-      if (until !== undefined && until > now()) return 'cooldown'
+      if (until !== undefined) {
+        if (until > now()) return 'cooldown'
+        quietUntil.delete(id)
+      }
       const flight = d.materialize(id)
       if (flight === undefined) return 'no-face'
       waking.add(id)
@@ -77,7 +92,7 @@ export function createHandoverWake(d: HandoverWakeDeps): (id: string) => Handove
         try { d.woken(id) } catch (error) { d.warn(`a2a: seat ${id} woke for a team handover, but the retry did not start: ${String(error)}`) }
       }, (error: unknown) => {
         waking.delete(id)
-        quietUntil.set(id, now() + retryAfterMs)
+        recordQuiet(id, now())
         d.warn(`a2a: seat ${id} could not be woken for a team handover (next try in ${String(Math.round(retryAfterMs / 60_000))} min): ${error instanceof Error ? error.message : String(error)}`)
       })
       return 'started'

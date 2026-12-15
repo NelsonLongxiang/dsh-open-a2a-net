@@ -352,6 +352,9 @@ export interface ApplySchedulingResult {
   readonly audit?: SchedulingAuditEntry
 }
 
+/** #990: upper bound on per-member causal claim caches for inactive/removed members. */
+export const EXECUTOR_MEMBER_CACHE_CAP = 512
+
 export class MemberExecutor implements Executor {
   private bindings: Binding[]
   /** Assignments whose member handed off: still running for the engine, holding no slot until an Input brings them back. */
@@ -691,6 +694,7 @@ export class MemberExecutor implements Executor {
     for (const id of this.chainSent.keys()) if (!live.has(id)) this.chainSent.delete(id)
     for (const id of this.retries.keys()) if (!live.has(id)) this.retries.delete(id)
     for (const id of this.cardInputs.keys()) if (!live.has(id)) this.cardInputs.delete(id)
+    for (const id of this.cardNotes.keys()) if (!live.has(id)) this.cardNotes.delete(id)
     for (const id of this.deferredIdle.keys()) if (!live.has(id)) this.deferredIdle.delete(id)
     for (const id of this.resuming) if (!live.has(id)) this.resuming.delete(id)
     for (const id of this.refused.keys()) if (!live.has(id)) this.refused.delete(id)
@@ -698,6 +702,47 @@ export class MemberExecutor implements Executor {
     for (const [member, at] of this.stopping) {
       if (now - at >= STOPPING_MS) { this.stopping.delete(member); this.stoppedOn.delete(member) }
     }
+    this.pruneMemberCaches()
+  }
+
+  /** #990: bound per-member claim maps once inactive/disposed members push them past EXECUTOR_MEMBER_CACHE_CAP. */
+  private pruneMemberCaches(): void {
+    if (this.claimSeq.size <= EXECUTOR_MEMBER_CACHE_CAP && this.claimedAt.size <= EXECUTOR_MEMBER_CACHE_CAP) return
+    const activeMembers = new Set<string>()
+    for (const b of this.bindings) activeMembers.add(b.member)
+    for (const b of this.parked) activeMembers.add(b.member)
+    for (const a of this.assigning.values()) activeMembers.add(a.binding.member)
+    for (const member of this.claimSeq.keys()) {
+      if (this.claimSeq.size <= EXECUTOR_MEMBER_CACHE_CAP) break
+      if (!activeMembers.has(member)) this.claimSeq.delete(member)
+    }
+    for (const member of this.claimedAt.keys()) {
+      if (this.claimedAt.size <= EXECUTOR_MEMBER_CACHE_CAP) break
+      if (!activeMembers.has(member)) this.claimedAt.delete(member)
+    }
+  }
+
+  /** #990: whether `member` currently holds any bound, parked, or in-flight assigning work. */
+  hasActiveWork(member: string): boolean {
+    if (this.bindings.some(b => b.member === member) || this.parked.some(b => b.member === member)) return true
+    for (const a of this.assigning.values()) if (a.binding.member === member) return true
+    return false
+  }
+
+  /** #990: reclaim per-member in-memory tracking once a session is disposed and holds no active/parked/assigning work. */
+  forgetMember(member: string): void {
+    if (this.hasActiveWork(member)) return
+    this.claimSeq.delete(member)
+    this.claimedAt.delete(member)
+    this.stopping.delete(member)
+    this.stoppedOn.delete(member)
+    this.background.delete(member)
+    this.leaving.delete(member)
+  }
+
+  /** #990: read-only sizes of member-scoped and note-card caches (diagnostics and memory-bound regressions). */
+  memberCacheSizes(): { readonly cardNotes: number; readonly claimSeq: number; readonly claimedAt: number } {
+    return { cardNotes: this.cardNotes.size, claimSeq: this.claimSeq.size, claimedAt: this.claimedAt.size }
   }
 
   /** #990: read-only sizes of per-assignment in-memory caches (diagnostics and memory-bound regression tests). */
@@ -2216,7 +2261,7 @@ export class MemberExecutor implements Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     const binding = this.bindings.find(b => b.assignmentId === assignment.id)
     this.waiting = this.waiting.filter(w => w.assignmentId !== assignment.id)
-    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.beingPrepared.delete(assignment.id); this.refused.delete(assignment.id)
+    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.cardNotes.delete(assignment.id); this.beingPrepared.delete(assignment.id); this.refused.delete(assignment.id)
     const parked = this.parked.find(b => b.assignmentId === assignment.id)
     if (parked !== undefined) {
       // It holds no turn and may be on another ticket by now: nothing to stop. A member removed from the team is told.
@@ -2249,7 +2294,9 @@ export class MemberExecutor implements Executor {
     }
     // A new claim means a new turn: an idle set aside before it no longer describes the member's state (#742).
     this.dropDeferredIdle(member)
+    this.claimSeq.delete(member)
     this.claimSeq.set(member, ++this.causal)
+    this.pruneMemberCaches()
     this.markRead(member)
     // #1142: the member took the last Input card in; what arrived meanwhile goes out now, as one card.
     const binding = this.bindingOf(member)
@@ -2260,7 +2307,9 @@ export class MemberExecutor implements Executor {
   }
 
   private markRead(member: string): void {
+    this.claimedAt.delete(member)
     this.claimedAt.set(member, Date.now())
+    this.pruneMemberCaches()
     const binding = this.bindingOf(member)
     if (binding !== undefined && binding.card === undefined) this.recordRead(binding)
   }
