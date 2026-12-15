@@ -122,6 +122,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #1416: A2A follow-ups queued on an idle session past the grace period. */
   readonly parkedFollowups?: () => readonly import('../parked-followups.ts').ParkedFollowupRow[]
   readonly teamRolePrompt?: () => import('../superagent/host/team-role-prompt.ts').TeamRolePromptStateView | undefined
+  /** wm#474: read-only inspection of host preset ygl mode (local vs market) and per-team router preset/tool state. */
+  readonly superagentYgl?: () => import('../superagent/host/ygl-preset-state.ts').SuperagentYglStateView | undefined
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
@@ -620,6 +622,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // #1416: follow-ups a host exit left queued with no turn to take them; POST /__dsh_a2a/followups/resume wakes one session.
           ...(d.parkedFollowups !== undefined ? { parkedFollowups: d.parkedFollowups().map(row => ({ ...row })) } : {}),
           ...((v => v !== undefined ? { teamRolePrompt: v } : {})(d.teamRolePrompt?.())),
+          ...((v => v !== undefined ? { superagentYgl: v } : {})(d.superagentYgl?.())),
           // S1: flat node registry — local sessions and remote card
           // nodes in one table, zone-qualified team handles as the
           // stable cross-host addresses. Local ids are the session
