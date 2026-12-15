@@ -5,7 +5,7 @@
  * /proc/self/fd/<fd>, macOS a directory by its device and inode as /.vol/<dev>/<ino>. Node on Windows has neither, so
  * there the host makes and writes nothing in a member's workspace (heldDirs() is false).
  */
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync, type Dirent } from 'node:fs'
 
 const OPEN_DIR = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0)
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0
@@ -54,6 +54,25 @@ export class HeldDir {
     } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
   }
 
+  /** The path that names `entry` in this directory, for a step on the entry itself: rename, rmdir and unlink follow no link there. */
+  at(entry: string): string { return `${this.name}/${entry}` }
+
+  /** The entries of this directory. */
+  list(): Dirent[] { return readdirSync(this.name, { withFileTypes: true }) }
+
+  /** The regular file `entry` in this directory, up to `max` bytes; undefined when it is missing, a link, not a file or larger. */
+  read(entry: string, max: number): Buffer | undefined {
+    let fd: number | undefined
+    try {
+      fd = openSync(this.at(entry), constants.O_RDONLY | NOFOLLOW)
+      const st = fstatSync(fd)
+      return st.isFile() && st.size <= max ? readFileSync(fd) : undefined
+    } catch { return undefined } finally { if (fd !== undefined) closeSync(fd) }
+  }
+
+  /** Whether `other` is this very directory. */
+  same(other: HeldDir): boolean { return other.dev === this.dev && other.ino === this.ino }
+
   /** Whether `path` leads to this very directory with no link at its last step (lstat: a link is no directory). */
   isAt(path: string): boolean {
     try {
@@ -63,4 +82,26 @@ export class HeldDir {
   }
 
   close(): void { try { closeSync(this.fd) } catch { /* closed already */ } }
+}
+
+const turn = (): Promise<void> => new Promise(done => setImmediate(done))
+
+/**
+ * Removes everything in the held directory `dir`, never following a link: each level below is held while it is emptied,
+ * then removed by its name; what cannot be held as a directory (a file, or a link: a directory swapped for one meanwhile
+ * included) is removed as itself.
+ * Yields to other work every few hundred entries. Throws when an entry cannot be removed; what was removed stays removed.
+ */
+export async function emptyHeldDir(dir: HeldDir, removed = { count: 0 }): Promise<void> {
+  for (const item of dir.list()) {
+    // A file or a link is removed as itself; anything else (a directory, or a type readdir did not give) is held first.
+    const sub = item.isFile() || item.isSymbolicLink() ? undefined : dir.child(item.name)
+    if (sub === undefined) unlinkSync(dir.at(item.name))
+    else {
+      try { await emptyHeldDir(sub, removed) } finally { sub.close() }
+      rmdirSync(dir.at(item.name))
+    }
+    removed.count += 1
+    if (removed.count % 256 === 0) await turn()
+  }
 }

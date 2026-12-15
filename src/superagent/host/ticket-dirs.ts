@@ -45,6 +45,7 @@ export type TicketDirState = 'open' | 'ended' | 'unknown'
 export interface TicketLedgerEntry {
   readonly state: 'open' | 'ended'
   readonly team: string
+  readonly createdAt?: string
   readonly endedAt?: string
   readonly outcome?: string
 }
@@ -57,6 +58,7 @@ export interface TicketDirRow {
   readonly layout: TicketDirLayout
   readonly state: TicketDirState
   readonly team?: string
+  readonly createdAt?: string
   readonly endedAt?: string
   readonly outcome?: string
 }
@@ -135,11 +137,32 @@ export const readDirEntries: ReadDir = (path) => {
 /** The real filesystem. */
 export const ticketDirsFs: TicketDirsFs = { resolveRoot: resolveTicketDirRoot, list: readDirEntries }
 
+/** What a ticket's ledger row carries besides its id: when it was created, and when and how it ended. */
+export interface ArchivedTicket { readonly createdAt?: string; readonly endedAt?: string; readonly outcome?: string }
+
 /** A team as the ledger reads it: its registry id, a visit over its live tickets, and the ended ids its archive holds. */
 export interface LedgerTeam {
   readonly id: string
-  readonly forEachTicket: (visit: (ticket: { readonly id: string; readonly ended?: { readonly at?: string; readonly outcome?: string } }) => void) => void
-  readonly archived: () => ReadonlyMap<string, { readonly endedAt?: string; readonly outcome?: string }>
+  readonly forEachTicket: (visit: (ticket: { readonly id: string; readonly createdAt?: string; readonly ended?: { readonly at?: string; readonly outcome?: string } }) => void) => void
+  readonly archived: () => ReadonlyMap<string, ArchivedTicket>
+}
+
+/** A team as the view and the retirer read it: its ledger, and the workspaces its executor captured for assignments. */
+export interface TicketDirTeam extends LedgerTeam {
+  readonly workspaces: () => Iterable<string>
+}
+
+/**
+ * Where to look and what the tickets are: every live seat's cwd and every workspace a team's executor captured, and the
+ * local teams' ledger.
+ * @param teams - the registry's teams.
+ * @param seatCwds - the live seats' working directories.
+ * @returns the roots and the ledger, for ticketDirsView.
+ */
+export function ticketDirSources(teams: readonly TicketDirTeam[], seatCwds: Iterable<string>): { readonly roots: Set<string>; readonly ledger: Map<string, TicketLedgerEntry> } {
+  const roots = new Set<string>(seatCwds)
+  for (const team of teams) for (const workspace of team.workspaces()) roots.add(workspace)
+  return { roots, ledger: ticketLedger(teams) }
 }
 
 /**
@@ -154,15 +177,16 @@ export function ticketLedger(teams: Iterable<LedgerTeam>): Map<string, TicketLed
     team.forEachTicket((ticket) => {
       if (ledger.has(ticket.id)) return
       const ended = ticket.ended
+      const created = typeof ticket.createdAt === 'string' ? { createdAt: ticket.createdAt } : {}
       ledger.set(ticket.id, ended === undefined
-        ? { state: 'open', team: team.id }
-        : { state: 'ended', team: team.id, ...(ended.at !== undefined ? { endedAt: ended.at } : {}), ...(ended.outcome !== undefined ? { outcome: ended.outcome } : {}) })
+        ? { state: 'open', team: team.id, ...created }
+        : { state: 'ended', team: team.id, ...created, ...(ended.at !== undefined ? { endedAt: ended.at } : {}), ...(ended.outcome !== undefined ? { outcome: ended.outcome } : {}) })
     })
   }
   for (const team of all) {
     for (const [id, row] of team.archived()) {
       if (ledger.has(id)) continue
-      ledger.set(id, { state: 'ended', team: team.id, ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.outcome !== undefined ? { outcome: row.outcome } : {}) })
+      ledger.set(id, { state: 'ended', team: team.id, ...(row.createdAt !== undefined ? { createdAt: row.createdAt } : {}), ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}), ...(row.outcome !== undefined ? { outcome: row.outcome } : {}) })
     }
   }
   return ledger
@@ -175,7 +199,7 @@ export interface ArchiveCacheEntry {
   readonly size: bigint
   readonly mtimeNs: bigint
   readonly ctimeNs: bigint
-  readonly tickets: ReadonlyMap<string, { readonly endedAt?: string; readonly outcome?: string }>
+  readonly tickets: ReadonlyMap<string, ArchivedTicket>
 }
 /** The parsed files of ONE archive directory, by path. */
 export type ArchiveCache = Map<string, ArchiveCacheEntry>
@@ -192,14 +216,14 @@ const stampOf = (stat: BigIntStats): ArchiveStamp => ({ dev: stat.dev, ino: stat
 const sameStamp = (a: ArchiveStamp, b: ArchiveStamp): boolean =>
   a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
 
-function parseArchiveTickets(text: string): Map<string, { endedAt?: string; outcome?: string }> {
-  const parsed = new Map<string, { endedAt?: string; outcome?: string }>()
+function parseArchiveTickets(text: string): Map<string, ArchivedTicket> {
+  const parsed = new Map<string, ArchivedTicket>()
   for (const line of text.split('\n')) {
     if (!line.startsWith('{"kind":"ticket"')) continue
     try {
-      const row = (JSON.parse(line) as { row?: { id?: unknown; ended?: { at?: unknown; outcome?: unknown } } }).row
+      const row = (JSON.parse(line) as { row?: { id?: unknown; createdAt?: unknown; ended?: { at?: unknown; outcome?: unknown } } }).row
       if (typeof row?.id !== 'string') continue
-      parsed.set(row.id, { ...(typeof row.ended?.at === 'string' ? { endedAt: row.ended.at } : {}), ...(typeof row.ended?.outcome === 'string' ? { outcome: row.ended.outcome } : {}) })
+      parsed.set(row.id, { ...(typeof row.createdAt === 'string' ? { createdAt: row.createdAt } : {}), ...(typeof row.ended?.at === 'string' ? { endedAt: row.ended.at } : {}), ...(typeof row.ended?.outcome === 'string' ? { outcome: row.ended.outcome } : {}) })
     } catch { /* a torn line: skip it */ }
   }
   return parsed
@@ -216,10 +240,10 @@ function parseArchiveTickets(text: string): Map<string, { endedAt?: string; outc
  * @param archiveDir - `<stateDir>/archive`.
  * @param cache - this archive directory's parsed files.
  * @param options - `settledMs` (tests only): see ARCHIVE_SETTLED_MS.
- * @returns ended ticket ids with their end time and outcome when the row has them.
+ * @returns ended ticket ids with their creation time, end time and outcome when the row has them.
  */
-export function archivedTickets(archiveDir: string, cache?: ArchiveCache, options: { readonly settledMs?: number } = {}): Map<string, { endedAt?: string; outcome?: string }> {
-  const out = new Map<string, { endedAt?: string; outcome?: string }>()
+export function archivedTickets(archiveDir: string, cache?: ArchiveCache, options: { readonly settledMs?: number } = {}): Map<string, ArchivedTicket> {
+  const out = new Map<string, ArchivedTicket>()
   let names: string[]
   try { names = readdirSync(archiveDir).filter(name => /^state-.+\.jsonl$/.test(name)).sort() } catch { names = [] }
   const settledNs = BigInt(Math.max(0, Math.floor(options.settledMs ?? ARCHIVE_SETTLED_MS))) * 1_000_000n
@@ -275,6 +299,7 @@ export function ticketDirsView(input: {
     rows.push({
       ticketId, path: join(root, ...parts), root, layout, state: known?.state ?? 'unknown',
       ...(known !== undefined ? { team: known.team } : {}),
+      ...(known?.createdAt !== undefined ? { createdAt: known.createdAt } : {}),
       ...(known?.endedAt !== undefined ? { endedAt: known.endedAt } : {}),
       ...(known?.outcome !== undefined ? { outcome: known.outcome } : {}),
     })

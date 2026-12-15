@@ -20,7 +20,7 @@ import { dirname, join } from 'node:path'
 import { UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
-import { archivedTickets, type ArchiveCache } from './ticket-dirs.ts'
+import { archivedTickets, type ArchiveCache, type ArchivedTicket } from './ticket-dirs.ts'
 import type { MemberSessionResetWorkload } from './member-session-reset.ts'
 import { reopenedNote, ThreadRoutedEngine } from './thread-routing.ts'
 import { A2aSource } from './a2a-source.ts'
@@ -8022,7 +8022,7 @@ export class SuperagentHost {
    * #1420: the tickets that state retention (#1308) moved out of this team's document, read from `archive/state-<day>.jsonl`.
    * Every one of them ended. Read-only. A file is parsed again whenever its identity or change stamps differ (ticket-dirs.ts).
    */
-  archivedTickets(): ReadonlyMap<string, { endedAt?: string; outcome?: string }> {
+  archivedTickets(): ReadonlyMap<string, ArchivedTicket> {
     return archivedTickets(join(this.stateDir, 'archive'), this.archivedTicketCache)
   }
 

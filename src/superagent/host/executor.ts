@@ -2473,7 +2473,7 @@ const MEMBER_A2A_HINT = 'Call a2a with domain and action as named below and all 
 
 /** #1420 A: the folder in a member's workspace that holds each ticket's own directory, by the month the ticket was created. */
 export const TICKET_DIR_FOLDER = 'a2a-tickets'
-const TICKET_DIR_WRITER = 'superagent host (#1420)'
+export const TICKET_DIR_WRITER = 'superagent host (#1420)'
 /** A ticket id that may stand as one path segment (never `.` or `..`); the same rule ticket files read by. */
 const TICKET_DIR_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/
 
