@@ -3,6 +3,7 @@
  * #57 forward counters (#1171) when the TARGET host says no. #1200's refusal case is turned away by the home host before
  * it dispatches; here the forward reaches B.
  * - B refuses the delivery (its member's queue is full): A books no row, so no counter moves, `refused` included.
+ * - `dispatched` counts a forward when A books its row, before any outcome; the three still-owed rows count, the refused one does not.
  * - `refused` counts only a forward A did book and then ended itself (abandon, cancel).
  * - A task B took and later answers with a `rejected` receipt is a settlement, not a refusal.
  */
@@ -23,7 +24,7 @@ afterEach(() => vi.unstubAllGlobals())
 const cliHandle = 'refuse57-cli/8877665544332211'
 const cliKey = generateKeyPairSync('ed25519').privateKey
 const memberSessionId = 'session-57575757ccccdddd'
-const noForwards = { enabled: true, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 }
+const noForwards = { enabled: true, dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 }
 
 const post = async (node: MeshNode, path: string, body: unknown): Promise<any> =>
   await fetch(node.baseUrl + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => await r.json())
@@ -77,7 +78,8 @@ describe('#57 forward counters when the target host says no', () => {
       const state = await nodeState(a)
       expect(taskIds(state.tasks)).toEqual(['gh57-q0', 'gh57-q1', 'gh57-q2'])
       expect(taskIds(state.archived)).toEqual([])
-      expect(state.forward).toEqual(noForwards)
+      // The three booked (still owed) forwards already count as dispatched; the refused fourth added nothing.
+      expect(state.forward).toEqual({ ...noForwards, dispatched: 3 })
     } finally {
       await a.dispose()
       await b.dispose()
@@ -88,12 +90,12 @@ describe('#57 forward counters when the target host says no', () => {
     const { a, b, send } = await setupHosts()
     try {
       for (const id of ['gh57-r0', 'gh57-r1', 'gh57-r2']) { const sent = await send(id); expect(sent.code, sent.out).toBe(0) }
-      expect((await nodeState(a)).forward).toEqual(noForwards)
+      expect((await nodeState(a)).forward).toEqual({ ...noForwards, dispatched: 3 })
 
       expect(await post(a, '/__dsh_a2a/tasks/abandon', { task_id: 'gh57-r0', reason: 'gave up' })).toMatchObject({ outcome: 'cleared' })
-      expect((await nodeState(a)).forward).toEqual({ ...noForwards, refused: 1 })
+      expect((await nodeState(a)).forward).toEqual({ ...noForwards, dispatched: 3, refused: 1 })
       expect(await post(a, '/__dsh_a2a/tasks/cancel', { task_id: 'gh57-r1', reason: 'stop' })).toMatchObject({ outcome: 'cleared' })
-      expect((await nodeState(a)).forward).toEqual({ ...noForwards, refused: 2 })
+      expect((await nodeState(a)).forward).toEqual({ ...noForwards, dispatched: 3, refused: 2 })
 
       const declined = await b.ctx.tools.get('a2a_route')?.execute(
         { team: cliHandle, message: formatReceipt('gh57-r2', 'declined by the member', { outcome: 'rejected' }), async: true },
@@ -103,7 +105,7 @@ describe('#57 forward counters when the target host says no', () => {
       await vi.waitFor(async () => {
         const state = await nodeState(a)
         expect((state.archived as Array<Record<string, unknown>>).find(row => row.taskId === 'gh57-r2')).toMatchObject({ endedBy: 'receipt', outcome: 'rejected', forwarded: true })
-        expect(state.forward).toEqual({ ...noForwards, settled: 1, settledOnChain: 1, refused: 2 })
+        expect(state.forward).toEqual({ ...noForwards, dispatched: 3, settled: 1, settledOnChain: 1, refused: 2 })
       }, { timeout: 10_000 })
       // B forwarded nothing of its own.
       expect((await nodeState(b)).forward).toEqual(noForwards)
