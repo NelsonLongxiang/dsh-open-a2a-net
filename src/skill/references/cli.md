@@ -248,6 +248,10 @@ Files do not go through session messages: use the file channel below, never JPFI
 - The host's state face totals both losses for every handle as
   `cliMailbox: {dropped, truncated}`.
 - `a2a-net inbox` lists the whole mailbox.
+- `a2a-net inbox --task <task_id> --json` returns retained rows whose `task_id`
+  or `receipt_for` equals the given ID. The lookup leaves `inbox.cursor` alone.
+  An empty array means the retained mailbox has no match. Use this one-shot
+  read on its own or with `--json`.
 - A `--sync` route whose reply reached the CLI still gets the target's receipt later. The home keeps it in full but marks it `dup: "sync-answered"`; `inbox` and the hook fold it to one line, and `--json` shows the whole row. Only a reply the target host itself declares final (`reply_final`, sent from 0.6.40) counts — the text of the turn that read the request: a host placeholder such as a flush timeout never does, nor a busy target's other turn, and a target on an older version never sets it, so its receipts arrive unmarked. The mark lives in the home's memory for an hour; after a home restart the receipt arrives unmarked (#298).
 - `inbox --new [--peek]` shows unread mail, oldest first. "Unread" is a local
   cursor (`$A2A_CLI_HOME/inbox.cursor`, tied to the handle) that advances

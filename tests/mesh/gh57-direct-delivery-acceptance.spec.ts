@@ -145,14 +145,29 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
       // #1201 (E1-1): the sync-answered task gets its receipt too, marked a duplicate of the reply the CLI already has,
       // its row settles on-chain, and B no longer owes it.
       await vi.waitFor(async () => {
-        const inbox = await runCli(cliHome, ['inbox', '--json'])
-        const mail = JSON.parse(inbox.stdout) as Array<{ text?: string; dup?: string }>
-        expect(mail.filter(row => String(row.text ?? '').includes(syncTask))).toMatchObject([{ dup: 'sync-answered' }])
+        const inbox = await runCli(cliHome, ['inbox', '--task', syncTask, '--json'])
+        expect(inbox.code, inbox.stderr).toBe(0)
+        expect(JSON.parse(inbox.stdout)).toMatchObject([{ receipt_for: syncTask, dup: 'sync-answered' }])
         const syncRow = ((await nodeState(a)).archived as Array<Record<string, any>>).find(row => row.taskId === syncTask)
         expect(syncRow).toMatchObject({ endedBy: 'receipt', forwarded: true })
         expect(syncRow!.settledBy?.chain_role).toBe('target-member')
         expect(readLedgerRows(b.home).filter(row => row.status === 'pending')).toEqual([])
       }, { timeout: 10_000 })
+
+      const allMail = await runCli(cliHome, ['inbox', '--json'])
+      expect(allMail.code, allMail.stderr).toBe(0)
+      const syncReceipt = (JSON.parse(allMail.stdout) as Array<{ task_id: string; receipt_for?: string }>).find(row => row.receipt_for === syncTask)
+      expect(syncReceipt?.task_id).toEqual(expect.any(String))
+      expect(syncReceipt?.task_id).not.toBe(syncTask)
+      const byTransportId = await runCli(cliHome, ['inbox', '--task', syncReceipt!.task_id, '--json'])
+      expect(byTransportId.code, byTransportId.stderr).toBe(0)
+      expect(JSON.parse(byTransportId.stdout)).toEqual([syncReceipt])
+
+      const missing = await runCli(cliHome, ['inbox', '--task', syncTask.slice(0, -1), '--json'])
+      expect(missing.code, missing.stderr).toBe(0)
+      expect(JSON.parse(missing.stdout)).toEqual([])
+      expect((await runCli(cliHome, ['inbox', '--task', syncTask, '--new'])).code).toBe(2)
+      expect(existsSync(join(cliHome, 'inbox.cursor'))).toBe(false)
     } finally {
       await a.dispose()
       await b.dispose()

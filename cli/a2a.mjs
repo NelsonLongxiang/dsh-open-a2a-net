@@ -81,6 +81,7 @@ route:    async by default (delivered + task id; the receipt comes to 'a2a inbox
           without --exit-class every exit code stays as it was
 
 inbox:    bare 'inbox' lists the whole mailbox (newest first, the host keeps 64; mail it pushed out is counted)
+          --task ID     one read of retained mail matching task_id or receipt_for; leaves the cursor alone
           --new         only mail newer than the local cursor (~/.a2a/inbox.cursor), then advance it
           --peek        with --new: show unread mail without advancing the cursor
           --wait        block until unread mail arrives, print it and exit 0; exit 3 on --timeout
@@ -1894,6 +1895,11 @@ async function publishDeposit({ renew = false } = {}) {
 }
 
 async function cmdInbox() {
+  const taskId = flag('--task')
+  if (taskId !== undefined) {
+    if (flagsOf('--task').length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(taskId)) usage('inbox --task takes one task id printed by route (letters, digits, . _ : -; at most 80)')
+    if (['--after', '--new', '--peek', '--wait', '--hook'].some(has)) usage('inbox --task is a one-shot read; it does not combine with --after, --new, --peek, --wait or --hook')
+  }
   const handle = identity().handle
   const after = flag('--after')
   if (after !== undefined) {
@@ -1962,9 +1968,12 @@ async function cmdInbox() {
     if (!has('--peek')) writeCursor(handle, unread, cursor, box, lost)
     return
   }
-  const mail = box.mail
+  const mail = taskId === undefined ? box.mail : box.mail.filter(row => row?.task_id === taskId || row?.receipt_for === taskId)
   if (Number.isInteger(box.dropped) && box.dropped > 0) console.error(`[inbox] the host has pushed ${String(box.dropped)} older message${box.dropped === 1 ? '' : 's'} out of this mailbox (it keeps the newest 64)`)
-  if (mail.length === 0) { if (!has('--json')) console.log('[inbox] empty'); else console.log('[]'); return }
+  if (mail.length === 0 && !has('--json')) {
+    console.log(taskId === undefined ? '[inbox] empty' : `[inbox] no retained mail for task ${taskId}`)
+    return
+  }
   printMail(mail)
 }
 
