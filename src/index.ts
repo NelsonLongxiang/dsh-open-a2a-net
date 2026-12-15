@@ -177,7 +177,7 @@ import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiri
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
-import { registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
+import { registerTeamRolePrompt, summarizeProviderCacheUsage, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
 import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
@@ -2543,7 +2543,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -2844,6 +2844,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // #1308: the state document's keep window; 0 leaves the document growing as before.
     stateKeepDays: config.superagentStateKeepDays,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
+    onTeamRoleFallback: () => { teamRoleResolver?.recordFallback() },
     structuredConsent, consentGate,
     deliverToSession: (id, text, _meta, options) => { const agent = deliverableNode(id); if (agent === undefined) { wakeForHandover(id); return false } let messageId: string | undefined; followupDelivery.deliver(agent, text, config.team, undefined, undefined, undefined, true, mid => { messageId = mid }, options?.oncePending === true); return messageId !== undefined ? { ok: true, messageId } : true },
     peerTeamAddress: canvas => canvasTeamOf(canvas) + '@' + ownCanvasFingerprint,
@@ -3194,27 +3195,28 @@ export function apply(ctx: Context, bootConfig: Config): void {
       return () => { cancel(); void superagentTeams!.stop() }
     }, 'a2a: superagent engine passes')
     registerSuperagentTools(ctx, id => superagentTeams!.ofSession(id), progressive?.alias)
-    // #961 S1 (R2/R4): opt-in resident system-prompt section for team role & rule definitions (default off).
-    if (config.superagentTeamRoleInPrompt === true) {
-      teamRoleResolver = registerTeamRolePrompt(ctx.systemPrompt, {
-        enabled: () => config.superagentTeamRoleInPrompt === true,
-        teamOfSession: id => {
-          const team = superagentTeams!.ofSession(id)
-          if (team === undefined) return undefined
-          const teamKey = superagentTeams!.idOf(team) ?? ''
-          return {
-            teamKey: teamKey === '' ? 'primary' : teamKey,
-            roleOf: sessionId => team.roleOf(sessionId),
-            displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
-            settings: team.settings,
-            revisions: team.ruleChanges.view().revisions,
-            remoteWorkers: workerRemotes(team.settings),
-            children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
-          }
-        },
-        warn: message => logger.warn(message),
-      }).resolver
-    }
+    // #961 S1/S2a: always instantiate the resolver so Arm A (`false`) and Arm B (`true`) share the same read-only telemetry;
+    // `registerTeamRolePrompt` skips systemPrompt variable/section registration whenever `enabled()` is false.
+    const registeredTeamRolePrompt = registerTeamRolePrompt(ctx.systemPrompt, {
+      enabled: () => config.superagentTeamRoleInPrompt === true,
+      teamOfSession: id => {
+        const team = superagentTeams!.ofSession(id)
+        if (team === undefined) return undefined
+        const teamKey = superagentTeams!.idOf(team) ?? ''
+        return {
+          teamKey: teamKey === '' ? 'primary' : teamKey,
+          roleOf: sessionId => team.roleOf(sessionId),
+          displayName: sessionId => sessionLabel(sessionId) ?? sessionId,
+          settings: team.settings,
+          revisions: team.ruleChanges.view().revisions,
+          remoteWorkers: workerRemotes(team.settings),
+          children: team.settings.canvas !== undefined ? canvasStore.childrenOf(team.settings.canvas) : [],
+        }
+      },
+      warn: message => logger.warn(message),
+    })
+    teamRoleResolver = registeredTeamRolePrompt.resolver
+    ctx.effect(() => () => { registeredTeamRolePrompt.dispose() }, 'a2a: team-role prompt')
     // superagent-builder BS1 / #968 I1–I3: the team builder's inventory and rule templates (read-only).
     const isBuilderSession = (id: string): boolean => superagentTeams!.ofSession(id) === undefined && sessionPresetOf(id) === BUILDER_PRESET
     const builderSessionNameOf = (id: string): string => { const agent = sessionNodes.get(id) ?? liveRoots.get(id); return agent === undefined ? id : nodeMetadataOf(agent).name }

@@ -54,10 +54,48 @@ export interface TeamRolePromptSource {
   readonly children?: ReadonlyArray<{ readonly ref: string; readonly slots: number }>
 }
 
+/** #961 S2a: in-process fault injection modes for testing read-error and not-assembled fallback paths. */
+export type TeamRolePromptFault = 'read-error' | 'not-assembled'
+
+/**
+ * #961 S2a: read-only provider cache usage rollup from live DSH session `assistant/message` events
+ * (`data.usage.{inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens}`). Never substitutes
+ * local resolver hits for provider cache reads: when a provider omits `cacheReadTokens`, `cacheReportedSteps`
+ * stays `0` so S2a marks provider cache measurement unverified rather than guessing.
+ */
+export interface ProviderCacheUsageSummary {
+  readonly sessionsScanned: number
+  readonly assistantSteps: number
+  readonly usageReportedSteps: number
+  readonly cacheReportedSteps: number
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+}
+
+export interface TeamRolePromptMetrics {
+  readonly enabled: boolean
+  readonly hits: number
+  readonly misses: number
+  readonly errors: number
+  readonly notAssembled: number
+  readonly fallbacks: number
+  readonly cacheSize: number
+  readonly lastAssembledAt: number | null
+}
+
+export interface TeamRolePromptStateView extends TeamRolePromptMetrics {
+  readonly providerCache: ProviderCacheUsageSummary
+}
+
 export interface TeamRolePromptDeps {
   readonly enabled: () => boolean
   readonly teamOfSession: (sessionId: string) => TeamRolePromptSource | undefined
   readonly warn?: (message: string) => void
+  /** #961 S2a: optional in-process fault hook for testing read-error and not-assembled fallback paths without mutating live team state. */
+  readonly fault?: (sessionId: string) => TeamRolePromptFault | undefined
+  readonly now?: () => number
 }
 
 /**
@@ -73,6 +111,10 @@ export interface TeamRolePromptResolver {
   readonly status: (sessionId: string | undefined) => TeamRoleSectionStatus
   readonly clearCache: () => void
   readonly stats: () => { readonly hits: number; readonly misses: number }
+  /** #961 S2a: read-only measurement counters for Arm A/B comparison and fallback verification. */
+  readonly metrics: () => TeamRolePromptMetrics
+  /** #961 S2a: record a card-side fallback when `teamRoleInPrompt` is on but the resident section was unavailable. */
+  readonly recordFallback: () => void
 }
 
 /**
@@ -163,14 +205,81 @@ function cacheFingerprint(team: TeamRolePromptSource, sessionId: string, role: '
   })
 }
 
+function nonNegFinite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * #961 S2a: summarize provider token & prefix-cache usage across live in-memory DSH session event snapshots.
+ * Reads only numeric `assistant/message` `data.usage` counters (never prompt text, role prose, or credentials).
+ */
+export function summarizeProviderCacheUsage(sessionEventsList: Iterable<readonly unknown[]>): ProviderCacheUsageSummary {
+  let sessionsScanned = 0
+  let assistantSteps = 0
+  let usageReportedSteps = 0
+  let cacheReportedSteps = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  for (const events of sessionEventsList) {
+    sessionsScanned += 1
+    if (!Array.isArray(events)) continue
+    for (const raw of events) {
+      if (raw === null || typeof raw !== 'object') continue
+      const ev = raw as { type?: unknown; data?: unknown }
+      if (ev.type !== 'assistant/message') continue
+      assistantSteps += 1
+      const data = ev.data !== null && typeof ev.data === 'object' ? (ev.data as { usage?: unknown }) : undefined
+      const usage = data?.usage !== null && typeof data?.usage === 'object' ? (data.usage as Record<string, unknown>) : undefined
+      if (usage === undefined) continue
+      const inp = nonNegFinite(usage.inputTokens)
+      const out = nonNegFinite(usage.outputTokens)
+      const cacheRead = nonNegFinite(usage.cacheReadTokens)
+      const cacheWrite = nonNegFinite(usage.cacheWriteTokens)
+      if (inp !== undefined || out !== undefined || cacheRead !== undefined || cacheWrite !== undefined) usageReportedSteps += 1
+      if (inp !== undefined) inputTokens += inp
+      if (out !== undefined) outputTokens += out
+      if (cacheRead !== undefined) {
+        cacheReportedSteps += 1
+        cacheReadTokens += cacheRead
+      }
+      if (cacheWrite !== undefined) cacheWriteTokens += cacheWrite
+    }
+  }
+  return { sessionsScanned, assistantSteps, usageReportedSteps, cacheReportedSteps, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+}
+
 /** Create a cached, never-throwing resolver for the `a2a_team_role` system-prompt variable (#961 R2). */
 export function createTeamRolePromptResolver(deps: TeamRolePromptDeps): TeamRolePromptResolver {
   const cache = new Map<string, { key: string; text: string }>()
   let hits = 0
   let misses = 0
+  let errors = 0
+  let notAssembled = 0
+  let fallbacks = 0
+  let lastAssembledAt: number | null = null
+  const clock = deps.now ?? Date.now
   const compute = (sessionId: string | undefined, count: boolean): { readonly text: string; readonly status: TeamRoleSectionStatus } => {
     try {
-      if (!deps.enabled() || typeof sessionId !== 'string' || sessionId === '') return { text: '', status: 'unavailable' }
+      if (typeof sessionId !== 'string' || sessionId === '') return { text: '', status: 'unavailable' }
+      if (!deps.enabled()) {
+        cache.delete(sessionId)
+        return { text: '', status: 'unavailable' }
+      }
+      const injected = deps.fault?.(sessionId)
+      if (injected === 'read-error') {
+        cache.delete(sessionId)
+        if (count) errors += 1
+        deps.warn?.(`superagent: team-role prompt render failed: injected ${injected}`)
+        return { text: '', status: 'unavailable' }
+      }
+      if (injected === 'not-assembled') {
+        cache.delete(sessionId)
+        if (count) notAssembled += 1
+        deps.warn?.(`superagent: team-role prompt not assembled for ${sessionId}: injected ${injected}`)
+        return { text: '', status: 'unavailable' }
+      }
       const team = deps.teamOfSession(sessionId)
       if (team === undefined) {
         cache.delete(sessionId)
@@ -185,15 +294,23 @@ export function createTeamRolePromptResolver(deps: TeamRolePromptDeps): TeamRole
       const key = cacheFingerprint(team, sessionId, role)
       const cached = cache.get(sessionId)
       if (cached !== undefined && cached.key === key) {
-        if (count) hits += 1
+        if (count) {
+          hits += 1
+          lastAssembledAt = clock()
+        }
         return { text: cached.text, status: cached.text === '' ? 'empty' : 'resident' }
       }
       if (count) misses += 1
       const text = role === 'router' ? renderRouterBody(team) : renderMemberBody(team, sessionId)
       // A probe renders but never stores: the cache and the counters stay exactly what real prompt assemblies made them.
-      if (count) cache.set(sessionId, { key, text })
+      if (count) {
+        cache.set(sessionId, { key, text })
+        lastAssembledAt = clock()
+      }
       return { text, status: text === '' ? 'empty' : 'resident' }
     } catch (error) {
+      if (typeof sessionId === 'string' && sessionId !== '') cache.delete(sessionId)
+      if (count) errors += 1
       deps.warn?.(`superagent: team-role prompt render failed: ${error instanceof Error ? error.message : String(error)}`)
       return { text: '', status: 'unavailable' }
     }
@@ -204,6 +321,17 @@ export function createTeamRolePromptResolver(deps: TeamRolePromptDeps): TeamRole
     status: sessionId => compute(sessionId, false).status,
     clearCache: () => { cache.clear() },
     stats: () => ({ hits, misses }),
+    metrics: () => ({
+      enabled: deps.enabled(),
+      hits,
+      misses,
+      errors,
+      notAssembled,
+      fallbacks,
+      cacheSize: cache.size,
+      lastAssembledAt,
+    }),
+    recordFallback: () => { fallbacks += 1 },
   }
 }
 

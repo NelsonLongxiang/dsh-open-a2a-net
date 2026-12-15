@@ -115,7 +115,10 @@
 
 - 只存脱敏片段、分段摘要（长度、sha256、来源计数）与对照差异；不得记录真实角色资料或凭据。
 - 不计数、不缓存的观察入口已有：`resolver.status(sessionId)` 返回 `resident` / `empty` / `unavailable`（#1107）。它只回答“此刻能否组装”，不证明某一步已组装，所以硬门仍要取**实际发给模型的提示词**。
-- **UNKNOWN（须由执行片先查，本稿未核）：** ① 取实际请求提示词的入口（宿主是否有可用的请求日志或调试钩子，以及它是否会落真实资料）；② 提供方缓存是否按前缀计：唯一前缀要在试跑里证明读到的 cached tokens 为 0；证明不了，冷组性能格记**未验**，不用空闲等待去补，也不放宽窗口；③ 3080 上是否能做到不触动现役团队；④ 提供方是否回报 cached tokens。
+- **已落地的 S2a 只读观测与回退验证挂钩（默认仍关闭 `superagentTeamRoleInPrompt: false`，未执行任何宿主实测）：**
+  - `GET /__dsh_a2a/state` 在 `superagent: true` 时（A 臂关闭与 B 臂开启均可用，不新增 HTTP 路由、不改变 A 臂系统提示词）附带只读 `teamRolePrompt` 汇总：含解析器 `enabled`、`hits`、`misses`、`errors`、`notAssembled`、`fallbacks`、`cacheSize`、`lastAssembledAt`，以及来自本宿主 `liveRoots` 在线团队会话 `assistant/message` 事件 `data.usage`（`inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`）的 `providerCache` 数值聚合（绝不唤醒冷会话、不读磁盘 transcript、不记录角色文本或凭据；提供方未报 `cacheReadTokens` 时 `cacheReportedSteps` 保持 `0`，不得以本地 `hits` 替代）。
+  - `createTeamRolePromptResolver` 支持进程内失败注入钩子 `fault?: (sessionId) => 'read-error' | 'not-assembled' | undefined` 与 `metrics()` / `recordFallback()`；无论真实异常还是失败注入均立即清除该会话缓存（绝不回填旧缓存），返回空串与 `unavailable`，驱动 `SuperagentHost` 在工单卡上保留角色与规则行并累计 `fallbacks`。
+- **UNKNOWN（须由执行片先查，本稿未核）：** ① 取实际请求提示词的入口（宿主是否有可用的请求日志或调试钩子，以及它是否会落真实资料）；② 提供方缓存是否按前缀计：唯一前缀要在试跑里证明读到的 cached tokens 为 0；证明不了，冷组性能格记**未验**，不用空闲等待去补，也不放宽窗口；③ 3080 上是否能做到不触动现役团队；④ 目标模型提供方在实际 S2a 宿主上是否稳定回报 `data.usage.cacheReadTokens`（DSH 会话事件字段已确认，但各提供方回报情况仍须在试跑中实测）。
 
 ### 待统筹 / 属主决定
 
