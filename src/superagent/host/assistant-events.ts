@@ -15,14 +15,14 @@
  */
 
 /** What can be told, in the order a message lists them. */
-export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS', 'BALANCE'] as const
+export const ASSISTANT_EVENT_CODES = ['IDLE', 'FREE', 'HALT', 'QUIET', 'PILE', 'JAM', 'CARD', 'FOCUS', 'BALANCE', 'SELF'] as const
 export type AssistantEventCode = typeof ASSISTANT_EVENT_CODES[number]
 /** BACK: a seat that was stuck is moving again; MOVE: the team that was still is moving again. */
 export type RecoveryCode = 'BACK' | 'MOVE'
 
 const MINUTE = 60_000
-/** Which recovery each event has; CARD has none. */
-const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE', BALANCE: 'BACK' }
+/** Which recovery each event has; CARD and SELF have none. */
+const RECOVERY: Readonly<Record<AssistantEventCode, RecoveryCode | undefined>> = { IDLE: 'BACK', FREE: 'MOVE', HALT: 'MOVE', QUIET: 'MOVE', PILE: 'BACK', JAM: 'BACK', CARD: undefined, FOCUS: 'MOVE', BALANCE: 'BACK', SELF: undefined }
 
 export interface EventConfig {
   readonly on: readonly AssistantEventCode[]
@@ -231,6 +231,12 @@ export interface GoalSnapshot {
   readonly yglSkipReason?: string
 }
 
+/** #931 R3e: assistant self-scorecard breach summary for the `SELF` event (empty `breaches` when healthy). */
+export interface SelfSnapshot {
+  readonly breaches: readonly string[]
+  readonly summary: string
+}
+
 export interface TeamSnapshot {
   readonly nowMs: number
   readonly seats: readonly SeatSnapshot[]
@@ -241,6 +247,8 @@ export interface TeamSnapshot {
   readonly balance?: readonly BalanceSeatSnapshot[]
   /** Present only when `TeamSettings.goal` is configured; absent means `FOCUS` never fires. */
   readonly goal?: GoalSnapshot
+  /** Optional self-scorecard breach summary for the `SELF` event. */
+  readonly self?: SelfSnapshot
 }
 
 /** What the host keeps between beats. */
@@ -400,6 +408,9 @@ function conditionsOf(snap: TeamSnapshot, cfg: EventConfig): Condition[] {
       }, row.session, dims)
     }
   }
+  if (snap.self !== undefined && snap.self.breaches.length > 0) {
+    add('SELF', 0, { breaches: snap.self.breaches.join(','), count: snap.self.breaches.length, summary: snap.self.summary })
+  }
   return out
 }
 
@@ -433,6 +444,7 @@ function recovered(key: string, snap: TeamSnapshot, cfg: EventConfig, balanceDim
       const row = subject === undefined ? undefined : snap.balance?.find(item => item.session === subject)
       return remainingBalanceDims(balanceDims, row).length === 0
     }
+    case 'SELF': return true
   }
 }
 

@@ -67,8 +67,9 @@ import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
 import { armAssistantScope } from './assistant-scope.ts'
 import { ASSISTANT_EVENTS_BEAT_MS, AssistantEventRunner } from './assistant-events-runner.ts'
-import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type TeamSnapshot } from './assistant-events.ts'
+import { stampTeamGoal, type BalanceSeatSnapshot, type GoalSnapshot, type SeatSnapshot, type SelfSnapshot, type TeamSnapshot } from './assistant-events.ts'
 import { evaluateTeamBalance, type BalanceOptions, type SeatBalanceInput, type TeamBalanceView } from './assistant-balance.ts'
+import { evaluateScorecard, type ScorecardReport, type ScorecardThresholds } from './assistant-scorecard.ts'
 import { assistantAuditMatch, assistantScopeCommands, projectAssistantCall, runAssistantUser, scopeActive } from './assistant-user.ts'
 import type { OwnerDelegateAuditEntry } from './owner-delegate.ts'
 import { promptSeat } from './assistant-session.ts'
@@ -964,7 +965,12 @@ export class SuperagentHost {
       yglStatus: 'ygl-skipped',
       ...(goalRule.node !== undefined && this.d.yglEvidenceProbe === undefined ? { yglSkipReason: 'no-ygl-probe' } : {}),
     }
-    return { nowMs, seats, lastActivityMs, cards, balance, ...(goal !== undefined ? { goal } : {}) }
+    const sc = this.teamScorecard()
+    const self: SelfSnapshot = {
+      breaches: sc.selfCheck.breaches.map(b => b.metric),
+      summary: sc.selfCheck.breaches.map(b => b.summary).join('; '),
+    }
+    return { nowMs, seats, lastActivityMs, cards, balance, ...(goal !== undefined ? { goal } : {}), self }
   }
 
   /**
@@ -1000,6 +1006,118 @@ export class SuperagentHost {
         }
       })
     return evaluateTeamBalance(inputs, options)
+  }
+
+  /**
+   * #931 R3e (J): 7-layer assistant self-scorecard derived from this team's existing ledgers (tickets, decisions, assistant
+   * events, assistant call audit, and optional prompt-templates / verification signals). Readable by this team's observer
+   * (`a2a_ticket_read { kind: "scorecard" }`) and the owner. Never exposes raw report/note text or credentials.
+   */
+  teamScorecard(options?: Partial<ScorecardThresholds>): ScorecardReport {
+    const part = <T>(read: () => T | undefined): T | undefined => { try { return read() } catch { return undefined } }
+    const nowMs = Date.parse(this.now())
+
+    // Layer 1: Results (ready outcomes & recency)
+    let readyCount = 0
+    let lastReadyAtMs: number | null = null
+    const observerSession = this.settings.observers[0] ?? null
+    const observerTexts: Array<{ at: string; text: string }> = []
+    this.store.tickets.forEach(ticket => {
+      for (const assignment of ticket.assignments) {
+        if (assignment.report?.state === 'ready') {
+          readyCount++
+          const atMs = Date.parse(assignment.report.at)
+          if (Number.isFinite(atMs) && (lastReadyAtMs === null || atMs > lastReadyAtMs)) lastReadyAtMs = atMs
+        }
+      }
+      if (observerSession !== null) {
+        const prefix = `${observerSession}:`
+        for (const input of ticket.inputs) {
+          if (input.kind === 'note' && typeof input.text === 'string' && input.text.includes(prefix)) {
+            observerTexts.push({ at: input.at ?? ticket.updatedAt, text: input.text })
+          }
+        }
+      }
+    })
+
+    // Layer 2 & 5: Owner Burden + Observer Decisions (including 24h owner overrides)
+    let ownerDecisionsCount = 0
+    const ownerHandleDurationsMs: number[] = []
+    for (const card of this.decisions.list()) {
+      if (card.decided !== undefined && (card.decided.by === undefined || card.decided.by === 'delegate')) {
+        ownerDecisionsCount++
+        const start = Date.parse(card.at), end = Date.parse(card.decided.at)
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start) ownerHandleDurationsMs.push(end - start)
+      }
+    }
+    const waitingCardsCount = this.decisions.open().length
+
+    const obsHistory = this.decisions.observerHistory()
+    let overriddenWithin24h = 0
+    const byTargetKind: Record<string, number> = {}
+    for (const card of obsHistory) {
+      const dec = card.observerDecision!
+      const kind = dec.target?.kind ?? card.source
+      byTargetKind[kind] = (byTargetKind[kind] ?? 0) + 1
+      if (typeof dec.reason === 'string' && dec.reason.trim() !== '') {
+        observerTexts.push({ at: dec.at, text: dec.reason })
+      }
+      if (dec.correction !== undefined) {
+        const decMs = Date.parse(dec.at), corrMs = Date.parse(dec.correction.at)
+        if (Number.isFinite(decMs) && Number.isFinite(corrMs) && corrMs - decMs <= OBSERVER_DECISION_WINDOW_MS) {
+          overriddenWithin24h++
+        }
+      }
+    }
+
+    // Layer 3: Team Flow
+    const teamFlow = this.eventRunner !== undefined
+      ? this.eventRunner.flowMetrics()
+      : { available: false, freeMinutes: 0, haltMinutes: 0, pileCount: 0, jamCount: 0, openEventsCount: 0, responseDelaysMs: [] }
+
+    // Layer 4: Interventions (by method from assistant call audit + observer decisions)
+    const byMethod: Record<string, number> = {}
+    const auditOut = this.assistantCalls(200)
+    if (auditOut.ok === true && Array.isArray(auditOut.calls)) {
+      for (const row of auditOut.calls as Array<{ command?: unknown }>) {
+        if (typeof row.command === 'string' && row.command !== 'help') {
+          byMethod[row.command] = (byMethod[row.command] ?? 0) + 1
+        }
+      }
+    }
+    if (obsHistory.length > 0 && byMethod.decide === undefined) {
+      byMethod.decide = obsHistory.length
+    }
+    const signals = part(() => this.d.scorecardSignals?.())
+
+    // Layer 7: Self Balance (observer's own lessons & recent notes)
+    const observerNotes = observerSession !== null ? part(() => this.d.seatNotes?.(observerSession)) : undefined
+    const recentTexts = [...observerTexts].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 5).map(r => r.text)
+
+    return evaluateScorecard({
+      nowMs,
+      results: { readyCount, lastReadyAtMs },
+      ownerBurden: { ownerDecisionsCount, waitingCardsCount, ownerHandleDurationsMs },
+      teamFlow,
+      interventions: {
+        byMethod,
+        ...(signals?.reviewedCount !== undefined ? { reviewedCount: signals.reviewedCount } : {}),
+        ...(signals?.adoptedCount !== undefined ? { adoptedCount: signals.adoptedCount } : {}),
+        ...(signals?.interruptedGoodDirectionCount !== undefined ? { interruptedGoodDirectionCount: signals.interruptedGoodDirectionCount } : {}),
+      },
+      decisions: { total: obsHistory.length, overriddenWithin24h, byTargetKind },
+      claimAccuracy: signals !== undefined && (signals.checkedCount !== undefined || signals.falseCompletionCount !== undefined)
+        ? {
+          ...(signals.checkedCount !== undefined ? { checkedCount: signals.checkedCount } : {}),
+          ...(signals.falseCompletionCount !== undefined ? { falseCompletionCount: signals.falseCompletionCount } : {}),
+        }
+        : undefined,
+      selfBalance: {
+        observerSession,
+        ...(observerNotes?.lessons !== undefined ? { lessons: observerNotes.lessons } : {}),
+        recentTexts,
+      },
+    }, options)
   }
 
   stop(): Promise<void> { try { this.decisions.close() } catch (error) { this.d.logger.warn('superagent: decision book not written on stop: %s', String(error)) } this.executor.close(); this.roster.close(); this.disposeTimer?.(); this.disposeTimer = undefined; this.retentionTimer?.(); this.retentionTimer = undefined; this.eventsTimer?.(); this.eventsTimer = undefined; this.healthTimer?.(); this.healthTimer = undefined; this.pushTimer?.(); this.pushTimer = undefined; this.releaseTimer?.(); this.releaseTimer = undefined; this.started = false; return this.a2a.stop() }
