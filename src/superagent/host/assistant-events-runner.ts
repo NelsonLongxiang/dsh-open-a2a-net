@@ -12,6 +12,7 @@
 
 import { createHash } from 'node:crypto'
 import { eventKey, FRESH_STATE, parseEngineState, stepAssistantEvents, type AssistantEvent, type AssistantEventsRule, type EngineState, type TeamSnapshot } from './assistant-events.ts'
+import type { ScorecardFlowInput } from './assistant-scorecard.ts'
 
 /** How often the host takes a beat. */
 export const ASSISTANT_EVENTS_BEAT_MS = 60_000
@@ -32,10 +33,21 @@ export type YglEvidenceProbe = (nodeId: string) => YglEvidenceProbeResult | Prom
 export const eventToken = (id: string): string => `[助理事件 ${id}]`
 const TOKEN = /\[助理事件 ([0-9a-f]{8})\]/g
 
+/** Lightweight bounded flow counters kept by the runner for the R3e scorecard (`teamFlow` layer). */
+export interface RunnerFlowCounters {
+  readonly freeMinutes: number
+  readonly haltMinutes: number
+  readonly pileCount: number
+  readonly jamCount: number
+  readonly responseDelaysMs: readonly number[]
+}
+const EMPTY_FLOW: RunnerFlowCounters = { freeMinutes: 0, haltMinutes: 0, pileCount: 0, jamCount: 0, responseDelaysMs: [] }
+const FLOW_DELAYS_MAX = 200
+
 /** An event the observer was told and has not settled. */
 export interface OpenEvent { readonly id: string; readonly key: string; /** The line it was told with, for the owner's card. */ readonly line: string; readonly toldAt: number; /** The sessions it was told to. */ readonly to: readonly string[] }
 /** What the runner keeps besides the engine's state. */
-interface RunnerKept { readonly open: readonly OpenEvent[]; /** When events were told, within the last hour. */ readonly toldAt: readonly number[]; /** Since when nobody could be told (events wait for it). */ readonly undeliveredSince?: number }
+interface RunnerKept { readonly open: readonly OpenEvent[]; /** When events were told, within the last hour. */ readonly toldAt: readonly number[]; /** Since when nobody could be told (events wait for it). */ readonly undeliveredSince?: number; readonly flow?: RunnerFlowCounters }
 
 export interface RunnerDeps {
   /** The owner's rule; undefined or `enabled: false` is off. */
@@ -121,6 +133,7 @@ const LINE: Record<string, (event: AssistantEvent) => string> = {
     if (e.detail.negationExceeded === true) parts.push(`negation density ${String(e.detail.negationPer100)}/100 chars (${String(e.detail.sampleChars)} chars)`)
     return parts.length > 0 ? parts.join('; ') : 'seat feedback balance needs attention'
   },
+  SELF: e => `self-scorecard below threshold (${String(e.detail.breaches)}): ${String(e.detail.summary)}`,
   BACK: e => `${e.of ?? 'a seat'} is over: the seat is moving again`,
   MOVE: e => `${e.of ?? 'the team'} is over: the team is moving again`,
 }
@@ -172,15 +185,44 @@ export class AssistantEventRunner {
       this.load()
       const named = new Set([...text.matchAll(TOKEN)].map(match => match[1]!))
       if (named.size === 0) return 0
-      const open = this.kept.open.filter(event => !(named.has(event.id) && event.to.includes(session)))
-      const settled = this.kept.open.length - open.length
-      if (settled > 0) { this.kept = { ...this.kept, open }; this.persist() }
+      const settledEvents = this.kept.open.filter(event => named.has(event.id) && event.to.includes(session))
+      const settled = settledEvents.length
+      if (settled > 0) {
+        const open = this.kept.open.filter(event => !(named.has(event.id) && event.to.includes(session)))
+        const nowMs = Date.parse(this.d.now())
+        const prevFlow = this.kept.flow ?? EMPTY_FLOW
+        const addedDelays = Number.isFinite(nowMs)
+          ? settledEvents.map(event => Math.max(0, nowMs - event.toldAt))
+          : []
+        const flow: RunnerFlowCounters = {
+          ...prevFlow,
+          responseDelaysMs: [...prevFlow.responseDelaysMs, ...addedDelays].slice(-FLOW_DELAYS_MAX),
+        }
+        this.kept = { ...this.kept, open, flow }
+        this.persist()
+      }
       return settled
     } catch { return 0 }
   }
 
   /** What is open now (for the host's views and tests). */
   openEvents(): readonly OpenEvent[] { this.load(); return this.kept.open }
+
+  /** #931 R3e: accumulated team-flow counters derived from event beats and settlements. */
+  flowMetrics(): ScorecardFlowInput {
+    this.load()
+    const flow = this.kept.flow ?? EMPTY_FLOW
+    const enabled = this.d.rule()?.enabled === true
+    return {
+      available: enabled || flow.freeMinutes > 0 || flow.haltMinutes > 0 || flow.pileCount > 0 || flow.jamCount > 0 || flow.responseDelaysMs.length > 0 || this.kept.open.length > 0,
+      freeMinutes: flow.freeMinutes,
+      haltMinutes: flow.haltMinutes,
+      pileCount: flow.pileCount,
+      jamCount: flow.jamCount,
+      openEventsCount: this.kept.open.length,
+      responseDelaysMs: flow.responseDelaysMs,
+    }
+  }
 
   private load(): void {
     if (this.state !== undefined) return
@@ -309,6 +351,19 @@ export class AssistantEventRunner {
     let undeliveredSince = this.kept.undeliveredSince
     let toldAt = recent
     let open = waiting
+    const prevFlow = this.kept.flow ?? EMPTY_FLOW
+    const activeKeys = Object.keys(out.state.conditions)
+    const freeBeats = activeKeys.filter(k => k.startsWith('FREE:')).length
+    const haltBeat = activeKeys.includes('HALT') ? 1 : 0
+    const pileAdded = out.events.filter(e => e.code === 'PILE').length
+    const jamAdded = out.events.filter(e => e.code === 'JAM').length
+    const nextFlow: RunnerFlowCounters = {
+      freeMinutes: prevFlow.freeMinutes + freeBeats,
+      haltMinutes: prevFlow.haltMinutes + haltBeat,
+      pileCount: prevFlow.pileCount + pileAdded,
+      jamCount: prevFlow.jamCount + jamAdded,
+      responseDelaysMs: prevFlow.responseDelaysMs,
+    }
     if (out.events.length > 0) {
       const ids = out.events.map((event, i) => idOf(now, i, eventKey(event)))
       const text = renderEvents(out.events, this.d.now(), ids)
@@ -323,7 +378,7 @@ export class AssistantEventRunner {
           try { raised = this.d.escalate({ token: eventToken(ids[0]!), text: summary, why: 'undelivered' }) } catch { raised = false }
           if (raised) undeliveredSince = now
         }
-        this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}) }
+        this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}), ...(this.kept.flow !== undefined ? { flow: this.kept.flow } : {}) }
         this.persist()
         return
       }
@@ -333,7 +388,8 @@ export class AssistantEventRunner {
       open = [...waiting, ...out.events.map((event, i): OpenEvent => ({ id: ids[i]!, key: eventKey(event), line: eventLine(event), toldAt: now, to: reached }))]
       this.state = out.state
     } else { this.state = out.state; undeliveredSince = undefined }
-    this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}) }
+    const keepFlow = nextFlow.freeMinutes > 0 || nextFlow.haltMinutes > 0 || nextFlow.pileCount > 0 || nextFlow.jamCount > 0 || nextFlow.responseDelaysMs.length > 0
+    this.kept = { open, toldAt, ...(undeliveredSince !== undefined ? { undeliveredSince } : {}), ...(keepFlow ? { flow: nextFlow } : {}) }
     this.persist()
   }
 
@@ -343,11 +399,18 @@ export class AssistantEventRunner {
 
 function parseKept(raw: unknown): RunnerKept {
   if (raw === null || typeof raw !== 'object') return { open: [], toldAt: [] }
-  const r = raw as { open?: unknown; toldAt?: unknown; undeliveredSince?: unknown }
+  const r = raw as { open?: unknown; toldAt?: unknown; undeliveredSince?: unknown; flow?: unknown }
   const open = Array.isArray(r.open) ? r.open.filter((event): event is OpenEvent => {
     const e = event as Partial<OpenEvent> | null
     return e !== null && typeof e === 'object' && typeof e.id === 'string' && /^[0-9a-f]{8}$/.test(e.id) && typeof e.key === 'string' && typeof e.line === 'string' && typeof e.toldAt === 'number' && Number.isFinite(e.toldAt) && Array.isArray(e.to) && e.to.every(item => typeof item === 'string')
   }) : []
   const toldAt = Array.isArray(r.toldAt) ? r.toldAt.filter((at): at is number => typeof at === 'number' && Number.isFinite(at)) : []
-  return { open, toldAt, ...(typeof r.undeliveredSince === 'number' && Number.isFinite(r.undeliveredSince) ? { undeliveredSince: r.undeliveredSince } : {}) }
+  let flow: RunnerFlowCounters | undefined
+  if (r.flow !== null && typeof r.flow === 'object') {
+    const f = r.flow as Partial<RunnerFlowCounters>
+    const nonNeg = (v: unknown): number => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0
+    const delays = Array.isArray(f.responseDelaysMs) ? f.responseDelaysMs.filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d >= 0).slice(-FLOW_DELAYS_MAX) : []
+    flow = { freeMinutes: nonNeg(f.freeMinutes), haltMinutes: nonNeg(f.haltMinutes), pileCount: nonNeg(f.pileCount), jamCount: nonNeg(f.jamCount), responseDelaysMs: delays }
+  }
+  return { open, toldAt, ...(typeof r.undeliveredSince === 'number' && Number.isFinite(r.undeliveredSince) ? { undeliveredSince: r.undeliveredSince } : {}), ...(flow !== undefined ? { flow } : {}) }
 }
