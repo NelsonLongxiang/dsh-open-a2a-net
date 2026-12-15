@@ -74,6 +74,8 @@ export interface MemberExecutorDeps {
   readonly outlivesRestart?: (member: string) => boolean
   /** #1268: follow `move-seat` replacements so restarted/queued tickets prefer the replacement session for the same seat. */
   readonly resolveSuccessor?: (member: string) => string | undefined
+  /** #909 §3.4: true only when this member's live scoped registry holds the guarded `a2a-tools/1` root tool. */
+  readonly hasA2aRoot?: (member: string) => boolean
 }
 
 /** Runs a prepare command: whether it exited 0, and the end of what it printed. */
@@ -506,14 +508,14 @@ export class MemberExecutor implements Executor {
    * turn, so a second card would wait behind the turn that takes the assignment, and a ticket that ended in that turn would
    * hand the message back to be routed to it again.
    */
-  private pendingInputLines(ticket: Ticket, assignmentId: string): string[] {
+  private pendingInputLines(ticket: Ticket, assignmentId: string, a2aRoot = false): string[] {
     const waiting = ticket.inputs.filter(input => input.kind !== 'note' && ticket.undelivered.includes(input.id))
     if (waiting.length === 0) { this.cardInputs.delete(assignmentId); return [] }
     this.cardInputs.set(assignmentId, waiting.map(input => input.id))
     // The request itself is in the card already.
     const shown = waiting.filter(input => !(input.kind === 'trigger' && ticket.origin.triggerIds.includes(input.triggerId)))
     if (shown.length === 0) return []
-    return ['messages waiting on this ticket now (part of this assignment: take them in before you report):', ...shown.flatMap(input => inputLines(input, this.d.trigger))]
+    return ['messages waiting on this ticket now (part of this assignment: take them in before you report):', ...shown.flatMap(input => inputLines(input, this.d.trigger, { a2aRoot }))]
   }
 
   /**
@@ -1936,7 +1938,8 @@ export class MemberExecutor implements Executor {
           preparing = this.preparationFor(ticket.id, candidate)
           if (preparing !== undefined) { member = candidate; break }
           tried = candidate
-          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id), ...this.pendingInputLines(ticket, assignment.id)], run, this.decisionCardsOfTicket(ticket.id))
+          const a2aRoot = this.d.hasA2aRoot?.(candidate) === true
+          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id), ...this.pendingInputLines(ticket, assignment.id, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot })
           // Reserve the member before any external effect, but do not claim that the card arrived or the assignment started.
           const binding: Binding = { member: candidate, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run, card: 'sending' }
           const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
@@ -2027,7 +2030,8 @@ export class MemberExecutor implements Executor {
     if (this.closed || this.hasPendingReconcile()) return 'refused'
     const name = now.execution?.name ?? now.id
     const notes = [...(this.d.memberNotes?.(binding.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
-    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId), ...this.pendingInputLines(now, binding.assignmentId)], runOf(binding), this.decisionCardsOfTicket(now.id))
+    const a2aRoot = this.d.hasA2aRoot?.(binding.member) === true
+    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId), ...this.pendingInputLines(now, binding.assignmentId, a2aRoot)], runOf(binding), this.decisionCardsOfTicket(now.id), { a2aRoot })
     const wasDeferred = binding.deferredAssign === true
     delete binding.deferredAssign
     binding.card = 'sending'
@@ -2154,7 +2158,8 @@ export class MemberExecutor implements Executor {
     const sentAt = Date.now()
     // #745 R1/R2: only an actual send takes a causal number; recording already-carded Triggers sends nothing.
     const sentSeq = fresh.length > 0 ? ++this.causal : undefined
-    if (fresh.length > 0 && !(await this.tryDeliver(binding.member, inputsCard(current, fresh, this.d.trigger, runOf(binding)), 'input', ticket.id, runOf(binding)))) {
+    const a2aRoot = this.d.hasA2aRoot?.(binding.member) === true
+    if (fresh.length > 0 && !(await this.tryDeliver(binding.member, inputsCard(current, fresh, this.d.trigger, runOf(binding), { a2aRoot }), 'input', ticket.id, runOf(binding)))) {
       try { engine.deliveryFailed(ticket.id, assignment.id, `member ${binding.member} did not receive the input`) } catch { /* the ticket ended meanwhile */ }
       return 'failed'
     }
@@ -2189,7 +2194,7 @@ export class MemberExecutor implements Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     const binding = this.bindings.find(b => b.assignmentId === assignment.id)
     this.waiting = this.waiting.filter(w => w.assignmentId !== assignment.id)
-    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.beingPrepared.delete(assignment.id)
+    this.retries.delete(assignment.id); this.resuming.delete(assignment.id); this.deferredIdle.delete(assignment.id); this.chainSent.delete(assignment.id); this.assigning.delete(assignment.id); this.inputSentSeq.delete(assignment.id); this.cardInputs.delete(assignment.id); this.beingPrepared.delete(assignment.id); this.refused.delete(assignment.id)
     const parked = this.parked.find(b => b.assignmentId === assignment.id)
     if (parked !== undefined) {
       // It holds no turn and may be on another ticket by now: nothing to stop. A member removed from the team is told.
@@ -2390,6 +2395,8 @@ export class MemberExecutor implements Executor {
         this.bindings = this.bindings.filter(b => b !== binding)
       }
     }
+    // A waiting Assignment whose ticket ended or moved past pending while this host was down is forgotten before save() prunes orphan caches.
+    this.waiting = this.waiting.filter(w => { const t = this.d.ticket(w.ticketId); return t !== undefined && !t.ended && t.assignments.find(a => a.id === w.assignmentId)?.state === 'pending' })
     this.save()
     if (!this.hasPendingReconcile()) queueMicrotask(() => this.launch())
   }
@@ -2419,16 +2426,41 @@ export interface QueuedAssignment {
   readonly refusedAt?: string
 }
 
+interface MemberCardTools {
+  readonly read: string
+  readonly report: string
+  readonly ack: string
+  readonly handback: string
+}
+
+const MEMBER_LEGACY_TOOLS: MemberCardTools = {
+  read: 'a2a_ticket_read',
+  report: 'a2a_ticket_report',
+  ack: 'a2a_ticket_ack',
+  handback: 'a2a_ticket_handback',
+}
+
+const MEMBER_A2A_TOOLS: MemberCardTools = {
+  read: 'a2a ticket/read',
+  report: 'a2a ticket/report',
+  ack: 'a2a ticket/ack',
+  handback: 'a2a ticket/handback',
+}
+
+const MEMBER_A2A_HINT = 'Call a2a with domain and action as named below and all other arguments inside params; a2a with action=help lists what each domain takes.'
+
 /** The first message a member gets for a ticket: what it may do, bounded by its Mandate, and how to report. */
-export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string, decisionCards: readonly string[] = []): string {
+export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string, decisionCards: readonly string[] = [], opts: { readonly a2aRoot?: boolean } = {}): string {
   const origin = trigger(ticket.origin.triggerId)
   const name = ticket.execution?.name ?? ticket.id
+  // #909 §3.4: choose tool names structurally at system instruction lines only; NEVER regex-rewrite user title/scope/request text.
+  const t = opts.a2aRoot === true ? MEMBER_A2A_TOOLS : MEMBER_LEGACY_TOOLS
   return [
     `[superagent assignment] ticket ${ticket.id} «${ticket.title}»`,
     ...(run !== undefined ? [`run: ${run}`] : []),
     `request: trigger ${ticket.origin.triggerId}`,
     ...(repo !== undefined ? [`repository: ${repo} (yours)`] : []),
-    ...(decisionCards.length > 0 ? [`decision cards: ${decisionCards.join(', ')} (inspect current status via a2a_ticket_read kind=card before acting)`] : []),
+    ...(decisionCards.length > 0 ? [`decision cards: ${decisionCards.join(', ')} (inspect current status via ${t.read} kind=card before acting)`] : []),
     ...notes,
     `scope: ${ticket.mandate.scope}`,
     `mandate: ${ticket.mandate.strength} (${ticket.mandate.basis.via}), from ${ticket.mandate.actor.source}:${ticket.mandate.actor.id}`,
@@ -2439,21 +2471,22 @@ export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trig
     '',
     ...(pending.length > 0 ? [...pending, ''] : []),
     `Work in your own workspace, in a directory or worktree named ${name}; in a git checkout, create that worktree at .worktrees/${name} and list .worktrees/ in the checkout's .git/info/exclude, so the checkout stays clean (your sandbox writes only inside your workspace: a path beside the checkout is refused). Stay within the scope; derive what to do from the request yourself.`,
-    `Do not open sessions, subagents, or A2A routes. Report with a2a_ticket_report, naming ticket_id ${ticket.id}. When you hand off (a result, a question, waiting, blocked) you may get another ticket; a later [superagent input] brings this one back:`,
+    ...(opts.a2aRoot === true ? [MEMBER_A2A_HINT] : []),
+    `Do not open sessions, subagents, or A2A routes. Report with ${t.report}, naming ticket_id ${ticket.id}. When you hand off (a result, a question, waiting, blocked) you may get another ticket; a later [superagent input] brings this one back:`,
     '- progress while you work only when something changed for the person; waiting when you wait for a Trigger;',
     '- ready when the result can be reviewed or used. Name a pull request in pull_request: the ticket then stays open until it merges, and review comments come back to you as [superagent input];',
     '- blocked or failed when you cannot go on; dropped when there turns out to be nothing to do;',
     '- question: one concrete question, only for what a person alone can decide. Choose reasonable defaults for routine steps yourself and say in your report which you chose.',
     'Later messages on this ticket arrive as [superagent input], each with its trigger id. Before you act on a person\'s message,',
-    'acknowledge it with a2a_ticket_ack (trigger_id, one or two sentences to them): it becomes yours to handle. A message that asks',
-    'for work beyond this ticket goes back with a2a_ticket_handback. When a report answers a person\'s question, pass its trigger id',
+    `acknowledge it with ${t.ack} (trigger_id, one or two sentences to them): it becomes yours to handle. A message that asks`,
+    `for work beyond this ticket goes back with ${t.handback}. When a report answers a person's question, pass its trigger id`,
     'as answers. A message you neither acknowledge nor answer goes to the router when the ticket ends.',
   ].join('\n')
 }
 
 /** One Input as the member reads it, in an input card or in the assignment card that carries it. */
-function inputLines(input: TicketInput, trigger: MemberExecutorDeps['trigger']): string[] {
-  if (input.kind === 'policy-changed') return policyChangedLines(input.effect)
+function inputLines(input: TicketInput, trigger: MemberExecutorDeps['trigger'], opts: { readonly a2aRoot?: boolean } = {}): string[] {
+  if (input.kind === 'policy-changed') return policyChangedLines(input.effect, opts)
   if (input.kind === 'note') return [noteInputLine(input)]
   if (input.kind !== 'trigger') return [`- ${input.kind}: ${JSON.stringify(input).slice(0, 600)}`]
   const t = trigger(input.triggerId)
@@ -2469,9 +2502,11 @@ function inputLines(input: TicketInput, trigger: MemberExecutorDeps['trigger']):
  * A team-settings change as the member reads it: what changed for the work this ticket was accepted on. It informs (as
  * upstream's policy-changed input does); it neither stops nor widens the ticket — a person stops a ticket.
  * @param effect - the ticket's PolicyEffect.
+ * @param opts - structural rendering options (`a2aRoot` when the member holds guarded `a2a-tools/1`).
  * @returns card lines.
  */
-export function policyChangedLines(effect: PolicyEffect | undefined): string[] {
+export function policyChangedLines(effect: PolicyEffect | undefined, opts: { readonly a2aRoot?: boolean } = {}): string[] {
+  const report = opts.a2aRoot === true ? MEMBER_A2A_TOOLS.report : MEMBER_LEGACY_TOOLS.report
   const lines = ['- the team settings changed for this ticket:']
   for (const rule of effect?.rules ?? []) {
     lines.push(rule.change === 'disabled'
@@ -2480,13 +2515,15 @@ export function policyChangedLines(effect: PolicyEffect | undefined): string[] {
   }
   if (effect?.proactive === false) lines.push('  the team no longer takes agent-started work on its own (accept mode is not auto)')
   if (effect?.requesterAllowed === false) lines.push(`  ${String(effect.requester?.source ?? '?')}:${String(effect.requester?.id ?? '?')}, who asked for this ticket, may no longer start work`)
-  lines.push('  If this changes what you can do on this ticket, say so with a2a_ticket_report.')
+  lines.push(`  If this changes what you can do on this ticket, say so with ${report}.`)
   return lines
 }
 
-export function inputsCard(ticket: Ticket, inputs: readonly TicketInput[], trigger: MemberExecutorDeps['trigger'], run?: string): string {
+export function inputsCard(ticket: Ticket, inputs: readonly TicketInput[], trigger: MemberExecutorDeps['trigger'], run?: string, opts: { readonly a2aRoot?: boolean } = {}): string {
+  const t = opts.a2aRoot === true ? MEMBER_A2A_TOOLS : MEMBER_LEGACY_TOOLS
   const lines = [`[superagent input] ticket ${ticket.id} «${ticket.title}»`, ...(run !== undefined ? [`run: ${run}`] : [])]
-  for (const input of inputs) lines.push(...inputLines(input, trigger))
-  lines.push('Acknowledge a person\'s message with a2a_ticket_ack before acting on it (or a2a_ticket_handback if it is beyond this ticket). Report with a2a_ticket_report when this changes what the person must know.')
+  for (const input of inputs) lines.push(...inputLines(input, trigger, opts))
+  if (opts.a2aRoot === true) lines.push(MEMBER_A2A_HINT)
+  lines.push(`Acknowledge a person's message with ${t.ack} before acting on it (or ${t.handback} if it is beyond this ticket). Report with ${t.report} when this changes what the person must know.`)
   return lines.join('\n')
 }

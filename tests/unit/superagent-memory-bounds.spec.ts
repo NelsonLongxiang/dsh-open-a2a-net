@@ -3,14 +3,19 @@
  * #990: memory & collection upper-bound regression suite.
  *
  * Verifies the concrete unbounded structures found by V8 heap snapshot diffs (S0 -> S1 -> S2) on a long-running
- * multi-member SuperagentHost stay strictly bounded:
- *   1. `MemberExecutor` per-assignment caches (`inputSentSeq`, `chainSent`, `retries`, `cardInputs`, `deferredIdle`,
- *      `resuming`, `refused`) drop to 0 after normal ticket completion (including `deliverAgain` races).
- *   2. `stateRetention` archives & prunes dead one-shot `workbench:*` / `a2a:*` threads alongside old tickets/triggers/
- *      decisions/outbox, while preserving busy, recent, subscribed, or referenced threads fail-closed.
- *   3. `SuperagentHost` tracking sets (`yglReminded`, `acknowledgedCardNotices`, `handedOver`) and `ProgressReceipts.gone`
- *      stay strictly below their FIFO caps even after thousands of unique entries.
- *   4. Steady-state multi-wave host runs with periodic retention stay bounded in both persisted state size and V8 heap.
+ * multi-member SuperagentHost stay strictly bounded WITHOUT losing in-flight state:
+ *   1. `stateRetention` archives & prunes dead threads alongside old tickets/triggers/decisions/outbox, preserving
+ *      busy, recent (`lastAt ?? createdAt`), unparseable, subscribed, and referenced (including non-pending outbox
+ *      and `trigger.channel.thread`) threads; proves threads-only plans rewrite disk (`markMutated(2)`) and that
+ *      pruned threads re-hydrate cleanly on new triggers (lifecycle equivalence).
+ *   2. `MemberExecutor` per-assignment caches (`inputSentSeq`, `chainSent`, `retries`, `cardInputs`, `deferredIdle`,
+ *      `resuming`, `refused`) drop to 0 after normal completion (including `deliverAgain` -> `binding===undefined`
+ *      races, transient retries, and refused deliveries), while preserving active in-flight entries across `save()`
+ *      for `bindings`, `parked`, `waiting`, `unbound`, `assigning`, `delivering`, and `beingPrepared`.
+ *   3. `SuperagentHost` tracking sets (`yglReminded`, `acknowledgedCardNotices`, `handedOver`) enforce their FIFO cap
+ *      by evicting ONLY ended/settled entries and NEVER evicting live in-flight state; `ProgressReceipts.gone` is
+ *      pushed past `PROGRESS_RECORD_CAP` (500) and stays bounded at 500.
+ *   4. Multi-wave host runs with periodic retention keep persisted state size, thread counts, and V8 heap bounded.
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
@@ -29,7 +34,7 @@ const DAY = 86_400_000
 const T0 = Date.parse('2026-12-15T00:00:00.000Z')
 const ago = (days: number): string => new Date(T0 - days * DAY).toISOString()
 
-describe('#990 dead-thread retention in planStateRetention & applyStateRetention', () => {
+describe('#990 dead-thread retention in planStateRetention, store.prune & lifecycle equivalence', () => {
   const mkTicket = (id: string, endedDays?: number, extra: Record<string, unknown> = {}) => ({
     id, title: id, decisionId: `d-${id}`, mandate: {}, channels: [], assignments: [], inputs: [], undelivered: [],
     createdAt: ago(10),
@@ -49,9 +54,10 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
     ...extra,
   }) as never
 
-  const mkTrigger = (id: string, daysAgo: number, threadId: string) => ({
-    id, source: 'workbench', threads: [{ source: 'workbench', id: threadId }],
+  const mkTrigger = (id: string, daysAgo: number, threadId: string, extra: Record<string, unknown> = {}) => ({
+    id, source: 'workbench', threads: threadId === '' ? [] : [{ source: 'workbench', id: threadId }],
     actor: { source: 'workbench', id: 'owner' }, human: true, at: ago(daysAgo), text: 'req', meta: {},
+    ...extra,
   }) as unknown as Trigger
 
   const mkDecision = (id: string, daysAgo: number, threadKey: string, ticketId?: string) => ({
@@ -66,7 +72,7 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
     ...(status === 'sent' ? { sentAt: ago(daysAgo) } : {}),
   })
 
-  it('prunes old dead one-shot threads while keeping busy, recent, unparseable, subscribed, and referenced threads', () => {
+  it('prunes old dead threads while keeping busy, recent (lastAt overrides old createdAt), outbox-referenced, channel-thread-referenced, and subscribed threads', () => {
     const input: RetentionInput = {
       tickets: [
         mkTicket('tk-gone', 5),
@@ -75,6 +81,8 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
       ],
       triggers: [
         mkTrigger('tr-recent', 1, 'th-recent-trigger'),
+        // Kept trigger whose `threads` is empty and only `channel.thread` references the thread (kills T10)
+        mkTrigger('tr-chan-only', 1, '', { channel: { source: 'workbench', thread: 'workbench:th-chan-only', address: {} } }),
         mkTrigger('tr-old', 5, 'th-dead'),
       ],
       dispositions: [],
@@ -84,18 +92,24 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
       ],
       outbox: [
         mkOutbox('msg-pending', 'pending', 5, 'workbench:th-kept-outbox'),
+        // Recent non-pending outbox row (not in pendingText/keptTicketText) referencing a thread (kills T8)
+        mkOutbox('msg-recent-sent', 'sent', 1, 'workbench:th-sent-outbox'),
         mkOutbox('msg-old', 'sent', 5, 'workbench:th-dead', 'tk-gone'),
       ],
       threads: [
         mkThread('workbench:th-dead', 5, { subscriptions: ['tk-gone'] }),
         mkThread('workbench:th-recent', 1),
+        // Created 10 days ago, but lastAt was 1 day ago: must stay because `lastAt ?? createdAt` is recent (kills T3)
+        mkThread('workbench:th-old-created-recent-last', 10, { lastAt: ago(1) }),
         mkThread('workbench:th-busy-pending', 5, { pending: ['tr-wait'] }),
         mkThread('workbench:th-busy-eval', 5, { evaluating: { triggerIds: ['tr-eval'], primary: 'tr-eval', at: ago(5) } }),
         mkThread('workbench:th-subscribed', 5, { subscriptions: ['tk-open'] }),
         mkThread('workbench:th-context', 5, { context: ['tk-open'] }),
         mkThread('workbench:th-kept-dec', 5),
         mkThread('workbench:th-recent-trigger', 5),
+        mkThread('workbench:th-chan-only', 5),
         mkThread('workbench:th-kept-outbox', 5),
+        mkThread('workbench:th-sent-outbox', 5),
         mkThread('workbench:th-mentioned', 5),
         mkThread('workbench:th-bad-date', 5, { lastAt: 'not-a-date', createdAt: 'not-a-date' }),
       ],
@@ -104,6 +118,45 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
     const plan = planStateRetention(input, { now: T0, keepMs: 2 * DAY })
     expect(plan.threads).toEqual(['workbench:th-dead'])
     expect(retentionCounts(plan).threads).toBe(1)
+  })
+
+  it('persists a threads-only prune to disk (kills T13/T15) and re-hydrates a pruned thread cleanly on new activity (lifecycle equivalence)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sa-990-thread-only-'))
+    const statePath = join(root, 'state.json')
+    const threadId = 'wb-00000000-0000-4000-8000-000000000001'
+    const threadKey = `workbench:${threadId}`
+    const store = new JsonRepositories(statePath)
+    store.atomic(() => {
+      store.threads.save(mkThread(threadKey, 5))
+    })
+
+    // Threads-only retention plan (zero tickets/triggers/decisions/outbox) MUST still archive, markMutated(2), and rewrite disk
+    const res = applyStateRetention(store, { root, now: T0, keepDays: 2 })
+    expect(res).toMatchObject({ pruned: true, tickets: 0, triggers: 0, decisions: 0, outbox: 0, threads: 1 })
+    expect(store.threads.list()).toEqual([])
+
+    const reloaded = new JsonRepositories(statePath)
+    expect(reloaded.loadError).toBeUndefined()
+    expect(reloaded.threads.list()).toEqual([])
+
+    // Lifecycle equivalence: a new request arriving on the exact same thread key after pruning seamlessly recreates it
+    const host = new SuperagentHost({
+      home: root,
+      stateDir: root,
+      now: () => new Date(T0 + 1000).toISOString(),
+      logger: { info: () => undefined, warn: () => undefined },
+      deliverToSession: () => true,
+      sessionName: (id: string) => id,
+      canvasTeam: () => ({ local: ['session-r', 'session-m1'], remote: [] }),
+      interval: () => () => undefined,
+    } as never)
+    try {
+      const filed = host.request('follow-up after prune', threadId)
+      expect(filed.ok).toBe(true)
+      expect(host.store.threads.get(threadKey)).toBeDefined()
+    } finally {
+      await host.stop()
+    }
   })
 
   it('archives pruned threads into state-<day>.jsonl and keeps state.json thread count bounded across hundreds of cycles', () => {
@@ -136,17 +189,35 @@ describe('#990 dead-thread retention in planStateRetention & applyStateRetention
     expect(archivedThreads).toHaveLength(300)
     expect(archivedThreads[0]?.row.key).toBe('workbench:wb-old-0')
 
-    // Idempotent second run removes nothing
     const second = applyStateRetention(store, { root, now: T0, keepDays: 2 })
     expect(second).toMatchObject({ pruned: false, tickets: 0, threads: 0, reason: 'nothing-to-prune' })
   })
 })
 
-describe('#990 MemberExecutor per-assignment in-memory cache bounds', () => {
-  it('clears inputSentSeq, chainSent, and per-assignment maps after normal completion (no linear leak over 250 tickets)', async () => {
+describe('#990 MemberExecutor per-assignment cache cleanup & in-flight preservation', () => {
+  const makeTicket = (tid: string, aid: string, i: number, noteId?: string): Ticket => ({
+    id: tid,
+    title: `T${String(i)}`,
+    decisionId: `d-${String(i)}`,
+    origin: { triggerId: `tr-${String(i)}`, triggerIds: [`tr-${String(i)}`] },
+    mandate: {
+      scope: 's',
+      strength: 'explicit',
+      basis: { via: 'direct' },
+      actor: { source: 'workbench', id: 'owner' },
+    } as never,
+    channels: [],
+    assignments: [{ id: aid, state: 'running', startedAt: new Date(T0 + i * 1000).toISOString() } as never],
+    inputs: noteId ? [{ id: noteId, kind: 'note', text: 'extra context', at: new Date(T0 + i * 1000).toISOString() }] : [],
+    undelivered: noteId ? [noteId] : [],
+    createdAt: new Date(T0 + i * 1000).toISOString(),
+    updatedAt: new Date(T0 + i * 1000).toISOString(),
+  } as unknown as Ticket)
+
+  it('clears inputSentSeq, chainSent (including deliver early-return race C10/C14), retries (C11), and refused (C12) after completion', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sa-990-exec-'))
     const tickets = new Map<string, Ticket>()
-    let tickCount = 0
+    let deliverImpl: (member: string, text: string, kind: 'assign' | 'input' | 'stop', ticketId: string) => boolean | Promise<boolean> = () => true
     const engine = {
       deliveryFailed: () => undefined,
       inputsDelivered: (ticketId: string, _assignmentId: string, inputIds: string[]) => {
@@ -154,12 +225,17 @@ describe('#990 MemberExecutor per-assignment in-memory cache bounds', () => {
         if (t) t.undelivered = t.undelivered.filter(id => !inputIds.includes(id))
       },
       report: () => undefined,
+      assignmentStarted: (ticketId: string, assignmentId: string) => {
+        const t = tickets.get(ticketId)
+        const a = t?.assignments.find(item => item.id === assignmentId)
+        if (a) a.state = 'running' as never
+      },
     }
     const exec = new MemberExecutor({
       path: join(dir, 'executor.json'),
       members: () => ['session-m1', 'session-m2'],
       repoOf: () => undefined,
-      deliver: () => true,
+      deliver: (m, txt, kind, tid) => deliverImpl(m, txt, kind, tid),
       engine: () => engine as never,
       reportFor: () => undefined,
       ticket: id => tickets.get(id),
@@ -167,59 +243,201 @@ describe('#990 MemberExecutor per-assignment in-memory cache bounds', () => {
       logger: { info: () => undefined, warn: () => undefined },
     })
 
-    for (let i = 0; i < 250; i++) {
-      tickCount++
-      const tid = `tk-${String(tickCount)}`
-      const aid = `as-${String(tickCount)}`
-      const noteId = `note-${String(tickCount)}`
-      const member = i % 2 === 0 ? 'session-m1' : 'session-m2'
-      const tk: Ticket = {
-        id: tid,
-        title: `T${String(tickCount)}`,
-        decisionId: `d-${String(tickCount)}`,
-        origin: { triggerId: `tr-${String(tickCount)}`, triggerIds: [`tr-${String(tickCount)}`] },
-        mandate: { scope: 's' } as never,
-        channels: [],
-        assignments: [{ id: aid, state: 'running', startedAt: new Date(T0 + i * 1000).toISOString() } as never],
-        inputs: [{ id: noteId, kind: 'note', text: 'extra context', at: new Date(T0 + i * 1000).toISOString() }],
-        undelivered: [noteId],
-        createdAt: new Date(T0 + i * 1000).toISOString(),
-        updatedAt: new Date(T0 + i * 1000).toISOString(),
-      } as unknown as Ticket
-      tickets.set(tid, tk)
+    // 1. Direct C14/C10 test: deferred first deliver() holds `delivering`, second deliver() sets `deliverAgain`,
+    //    first resolves setting `chainSent` and queueing the next deliver() microtask, then binding leaves `bindings`
+    //    WITHOUT save() so ONLY the early-return `this.chainSent.delete(assignment.id)` in deliver() clears it!
+    let releaseDeliver!: (ok: boolean) => void
+    deliverImpl = (_m, _t, kind) => kind === 'input' ? new Promise<boolean>(r => { releaseDeliver = r }) : true
+    const tkRace = makeTicket('tk-race', 'as-race', 1, 'n-race-1')
+    tickets.set(tkRace.id, tkRace)
+    exec.rebindRunning(tkRace, tkRace.assignments[0]!, 'session-m1', 'active')
+    exec.deliver(tkRace, tkRace.assignments[0]!)
+    await Promise.resolve()
+    // Queue second pass while first is in-flight -> sets deliverAgain
+    exec.deliver(tkRace, tkRace.assignments[0]!)
+    await Promise.resolve()
+    // Complete first pass (sets chainSent and schedules microtask)
+    releaseDeliver(true)
+    await Promise.resolve()
+    await Promise.resolve()
+    // Simulate binding disappearing right before queued deliver() microtask runs (without calling save())
+    ;(exec as unknown as { bindings: unknown[] }).bindings = []
+    await new Promise(r => setTimeout(r, 10))
+    expect(exec.inMemoryCacheSizes().chainSent).toBe(0)
+    // Now recover() cleans inputSentSeq for ended tk-race
+    tkRace.assignments[0]!.state = 'ended' as never
+    tkRace.ended = { at: new Date(T0 + 2000).toISOString(), by: 'host', outcome: 'completed' } as never
+    exec.recover()
+    expect(exec.inMemoryCacheSizes().inputSentSeq).toBe(0)
 
-      exec.rebindRunning(tk, tk.assignments[0]!, member, 'active')
-      // Deliver an input (populates inputSentSeq & chainSent)
+    // 2. C11 test: populate `retries` via transient memberError, then complete -> retries cleared to 0
+    deliverImpl = () => true
+    const tkRetry = makeTicket('tk-retry', 'as-retry', 2)
+    tickets.set(tkRetry.id, tkRetry)
+    exec.rebindRunning(tkRetry, tkRetry.assignments[0]!, 'session-m1', 'active')
+    exec.memberError('session-m1', new Error('ECONNRESET'))
+    expect(exec.inMemoryCacheSizes().retries).toBe(1)
+    tkRetry.assignments[0]!.state = 'ended' as never
+    tkRetry.ended = { at: new Date(T0 + 3000).toISOString(), by: 'host', outcome: 'completed' } as never
+    exec.recover()
+    expect(exec.inMemoryCacheSizes().retries).toBe(0)
+
+    // 3. C12 test: populate `refused` via refused launch delivery, then end ticket -> refused cleared to 0
+    deliverImpl = () => false
+    const tkRefused = makeTicket('tk-refused', 'as-refused', 3)
+    tkRefused.assignments[0]!.state = 'pending' as never
+    tickets.set(tkRefused.id, tkRefused)
+    exec.start(tkRefused, tkRefused.assignments[0]!)
+    await new Promise(r => setTimeout(r, 15))
+    expect(exec.inMemoryCacheSizes().refused).toBe(1)
+    tkRefused.assignments[0]!.state = 'ended' as never
+    tkRefused.ended = { at: new Date(T0 + 4000).toISOString(), by: 'host', outcome: 'completed' } as never
+    exec.recover()
+    expect(exec.inMemoryCacheSizes().refused).toBe(0)
+
+    // 4. Bulk 120 completed tickets with inputs -> every per-assignment cache returns to 0
+    deliverImpl = () => true
+    for (let i = 10; i < 130; i++) {
+      const tk = makeTicket(`tk-${String(i)}`, `as-${String(i)}`, i, `note-${String(i)}`)
+      tickets.set(tk.id, tk)
+      exec.rebindRunning(tk, tk.assignments[0]!, i % 2 === 0 ? 'session-m1' : 'session-m2', 'active')
       exec.deliver(tk, tk.assignments[0]!)
       await new Promise(r => setTimeout(r, 0))
-      await new Promise(r => setTimeout(r, 0))
-      // Queue another delivery right before completing (reproduces the deliverAgain -> binding===undefined chainSent race)
-      tk.inputs.push({ id: `${noteId}-2`, kind: 'note', text: 'late note', at: new Date(T0 + i * 1000).toISOString() })
-      tk.undelivered.push(`${noteId}-2`)
-      exec.deliver(tk, tk.assignments[0]!)
-
-      // Complete normally (not stop!)
       tk.assignments[0]!.state = 'ended' as never
       tk.ended = { at: new Date(T0 + i * 1000 + 500).toISOString(), by: 'host', outcome: 'completed' } as never
       exec.recover()
-      await new Promise(r => setTimeout(r, 0))
     }
-
-    const sizes = exec.inMemoryCacheSizes()
-    expect(sizes).toEqual({
-      inputSentSeq: 0,
-      chainSent: 0,
-      retries: 0,
-      cardInputs: 0,
-      deferredIdle: 0,
-      resuming: 0,
-      refused: 0,
+    expect(exec.inMemoryCacheSizes()).toEqual({
+      inputSentSeq: 0, chainSent: 0, retries: 0, cardInputs: 0, deferredIdle: 0, resuming: 0, refused: 0,
     })
+  })
+
+  it('preserves in-flight caches across save() for parked (C3), waiting (C4), unbound (C5), assigning (C6), delivering (C7), and beingPrepared (C8)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sa-990-inflight-'))
+    const tickets = new Map<string, Ticket>()
+    let releaseAssign!: (ok: boolean) => void
+    let releaseDeliver!: (ok: boolean) => void
+    let releasePrepare!: (res: { ok: boolean; output: string }) => void
+    let refuseAssignFor: string | undefined
+    const engine = {
+      deliveryFailed: () => undefined,
+      inputsDelivered: (ticketId: string, _assignmentId: string, inputIds: string[]) => {
+        const t = tickets.get(ticketId)
+        if (t) t.undelivered = t.undelivered.filter(id => !inputIds.includes(id))
+      },
+      report: () => undefined,
+      assignmentStarted: (ticketId: string, assignmentId: string) => {
+        const t = tickets.get(ticketId)
+        const a = t?.assignments.find(item => item.id === assignmentId)
+        if (a) a.state = 'running' as never
+      },
+    }
+    let prepareEnabled = false
+    const exec = new MemberExecutor({
+      path: join(dir, 'executor.json'),
+      members: () => ['session-m1', 'session-m2', 'session-m3', 'session-m4', 'session-m5'],
+      repoOf: () => undefined,
+      workspaceOf: () => dir,
+      prepare: () => (prepareEnabled ? { command: 'echo ok', timeoutMs: 5_000 } : undefined),
+      runPrepare: () => new Promise(r => { releasePrepare = r }),
+      deliver: (_m, _t, kind, tid) => {
+        if (kind === 'assign' && tid === refuseAssignFor) return false
+        if (kind === 'assign' && tid === 'tk-assigning') return new Promise<boolean>(r => { releaseAssign = r })
+        if (kind === 'input' && tid === 'tk-delivering') return new Promise<boolean>(r => { releaseDeliver = r })
+        return true
+      },
+      engine: () => engine as never,
+      reportFor: () => undefined,
+      ticket: id => tickets.get(id),
+      trigger: () => undefined,
+      logger: { info: () => undefined, warn: () => undefined },
+    })
+
+    // C8: beingPrepared (in-flight prepare command) — start first so prepareEnabled can be turned off before C4/C6
+    prepareEnabled = true
+    const tkPrep = makeTicket('tk-prep', 'as-prep', 6)
+    tkPrep.assignments[0]!.state = 'pending' as never
+    tickets.set(tkPrep.id, tkPrep)
+    exec.start(tkPrep, tkPrep.assignments[0]!)
+    await new Promise(r => setTimeout(r, 10))
+    prepareEnabled = false
+    ;(exec as unknown as { cardInputs: Map<string, string[]> }).cardInputs.set('as-prep', ['in-1'])
+
+    // C3: parked assignment with inputSentSeq
+    const tkParked = makeTicket('tk-parked', 'as-parked', 1, 'n-p')
+    tickets.set(tkParked.id, tkParked)
+    exec.rebindRunning(tkParked, tkParked.assignments[0]!, 'session-m2', 'parked')
+    ;(exec as unknown as { inputSentSeq: Map<string, number> }).inputSentSeq.set('as-parked', 101)
+
+    // C4: waiting assignment with `refused` reason (`delivery-refused`)
+    refuseAssignFor = 'tk-waiting'
+    const tkWaiting = makeTicket('tk-waiting', 'as-waiting', 2)
+    tkWaiting.assignments[0]!.state = 'pending' as never
+    tickets.set(tkWaiting.id, tkWaiting)
+    exec.start(tkWaiting, tkWaiting.assignments[0]!)
+    await new Promise(r => setTimeout(r, 15))
+    expect(exec.queued().find(q => q.ticketId === 'tk-waiting')?.reason).toBe('delivery-refused')
+
+    // C5: unbound assignment with preserved cache
+    const tkUnbound = makeTicket('tk-unbound', 'as-unbound', 3)
+    tkUnbound.assignments[0]!.report = { state: 'blocked', summary: 'waiting on owner', at: new Date(T0).toISOString() } as never
+    tickets.set(tkUnbound.id, tkUnbound)
+    exec.rebindRunning(tkUnbound, tkUnbound.assignments[0]!, 'session-m3', 'active')
+    ;(exec as unknown as { inputSentSeq: Map<string, number> }).inputSentSeq.set('as-unbound', 102)
+    const unboundRes = exec.unbindBlocked({ ticketId: tkUnbound.id, actor: 'owner', reason: 'blocked', at: new Date(T0).toISOString() })
+    expect(unboundRes.ok).toBe(true)
+    ;(exec as unknown as { inputSentSeq: Map<string, number> }).inputSentSeq.set('as-unbound', 103)
+
+    // C6: assigning (in-flight assign card delivery; keep refuseAssignFor='tk-waiting' so C4 stays refused)
+    const tkAssigning = makeTicket('tk-assigning', 'as-assigning', 4)
+    tkAssigning.assignments[0]!.state = 'pending' as never
+    tickets.set(tkAssigning.id, tkAssigning)
+    exec.start(tkAssigning, tkAssigning.assignments[0]!)
+    await new Promise(r => setTimeout(r, 15))
+    ;(exec as unknown as { retries: Map<string, number> }).retries.set('as-assigning', 1)
+
+    // C7: delivering (in-flight input delivery)
+    const tkDelivering = makeTicket('tk-delivering', 'as-delivering', 5, 'n-d')
+    tickets.set(tkDelivering.id, tkDelivering)
+    exec.rebindRunning(tkDelivering, tkDelivering.assignments[0]!, 'session-m4', 'active')
+    exec.deliver(tkDelivering, tkDelivering.assignments[0]!)
+    await new Promise(r => setTimeout(r, 10))
+    ;(exec as unknown as { chainSent: Map<string, number> }).chainSent.set('as-delivering', 55)
+
+    // Drop bindings for assigning/delivering/beingPrepared to verify each in-flight set independently protects its caches (C6/C7/C8)
+    const internal = exec as unknown as { bindings: Array<{ assignmentId: string }> }
+    internal.bindings = internal.bindings.filter(b => b.assignmentId !== 'as-assigning' && b.assignmentId !== 'as-delivering' && b.assignmentId !== 'as-prep')
+
+    // Trigger a real save() via an unrelated ticket — EVERY in-flight entry (C3–C8) MUST survive!
+    const tkOther = makeTicket('tk-other', 'as-other', 7)
+    tickets.set(tkOther.id, tkOther)
+    exec.rebindRunning(tkOther, tkOther.assignments[0]!, 'session-m5', 'parked')
+
+    const maps = exec as unknown as {
+      inputSentSeq: Map<string, number>
+      refused: Map<string, unknown>
+      retries: Map<string, number>
+      chainSent: Map<string, number>
+      cardInputs: Map<string, string[]>
+    }
+    expect(maps.inputSentSeq.get('as-parked')).toBe(101)
+    expect(maps.refused.has('as-waiting')).toBe(true)
+    expect(exec.queued().find(q => q.ticketId === 'tk-waiting')?.reason).toBe('delivery-refused')
+    expect(maps.inputSentSeq.get('as-unbound')).toBe(103)
+    expect(maps.retries.get('as-assigning')).toBe(1)
+    expect(maps.chainSent.get('as-delivering')).toBe(55)
+    expect(maps.cardInputs.get('as-prep')).toEqual(['in-1'])
+
+    // Cleanly settle deferred promises
+    releaseAssign(true)
+    releaseDeliver(true)
+    releasePrepare({ ok: true, output: 'ok' })
+    await new Promise(r => setTimeout(r, 10))
   })
 })
 
-describe('#990 SuperagentHost & ProgressReceipts bounded in-memory sets and steady-state heap ceiling', () => {
-  it('caps yglReminded, acknowledgedCardNotices, and ProgressReceipts.gone under high churn', async () => {
+describe('#990 SuperagentHost in-flight-protected bounded sets, ProgressReceipts.gone cap & multi-wave heap ceiling', () => {
+  it('bounds yglReminded without ever evicting an open in-flight ticket awaiting re-report, bounds acknowledgedCardNotices (H3), and presses ProgressReceipts.gone to PROGRESS_RECORD_CAP=500 (P1)', async () => {
     const home = mkdtempSync(join(tmpdir(), 'sa-990-sets-'))
     const host = new SuperagentHost({
       home,
@@ -232,26 +450,54 @@ describe('#990 SuperagentHost & ProgressReceipts bounded in-memory sets and stea
       interval: () => () => undefined,
     } as never)
 
-    // Drive 2,600 unique ticket reminders through yglReadyRefusal -> must stay <= 2,048
+    // Seed one LIVE open ticket that receives its one-time ygl reminder
+    host.store.atomic(() => {
+      host.store.tickets.save({
+        id: 'tk-open-ygl', title: 'open work', decisionId: 'd-ygl',
+        origin: { triggerId: 'tr-ygl', triggerIds: ['tr-ygl'] }, mandate: {}, channels: [],
+        assignments: [{ id: 'as-ygl', state: 'running', startedAt: new Date(T0).toISOString() }],
+        inputs: [{ id: 'card-notice:decided:card-live:0:2026-12-15T00:00:00Z', kind: 'note', text: 'stop hand', at: new Date(T0).toISOString() }],
+        undelivered: [], createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0).toISOString(),
+      } as never)
+    })
+    expect(host.yglReadyRefusal('session-m1', 'tk-open-ygl', 'ready', [])).toMatchObject({ ok: false, code: 'ygl-record' })
+
+    // Drive 2,600 ended/historical ticket reminders -> cap enforced at 2,048 AND live ticket tk-open-ygl is NEVER evicted!
     for (let i = 0; i < 2_600; i++) {
-      host.yglReadyRefusal('session-m1', `tk-ygl-${String(i)}`, 'ready', [])
+      host.yglReadyRefusal('session-m1', `tk-ended-ygl-${String(i)}`, 'ready', [])
     }
     expect(host.inMemoryCacheSizes().yglReminded).toBeLessThanOrEqual(2_048)
+    // Second ready report on the live in-flight ticket MUST pass (undefined = no repeat ygl-record refusal!)
+    expect(host.yglReadyRefusal('session-m1', 'tk-open-ygl', 'ready', [])).toBeUndefined()
 
-    // ProgressReceipts.gone stays bounded and drops ended tasks on prune
+    // H3: press acknowledgedCardNotices past 2,048 while preserving live open ticket's notice
+    const recordAck = (host as unknown as { recordAcknowledgedCardNotice: (k: string) => void; acknowledgedCardNotices: Set<string> })
+    const liveAckKey = 'session-m1\0card-notice:decided:card-live:0:2026-12-15T00:00:00Z'
+    recordAck.recordAcknowledgedCardNotice(liveAckKey)
+    for (let i = 0; i < 2_300; i++) {
+      recordAck.recordAcknowledgedCardNotice(`session-m1\0card-notice:decided:card-old-${String(i)}:0:2026-12-15T00:00:00Z`)
+    }
+    expect(host.inMemoryCacheSizes().acknowledgedCardNotices).toBeLessThanOrEqual(2_048)
+    expect(recordAck.acknowledgedCardNotices.has(liveAckKey)).toBe(true)
+
+    // P1: press ProgressReceipts.gone past PROGRESS_RECORD_CAP (500) with 520 live open tasks returning 'gone'
     const store = new JsonRepositories('')
-    let currentTicketId = 'tk-open-0'
     store.atomic(() => {
-      store.triggers.save({
-        id: 'tr-a2a-0', source: 'a2a', threads: [{ source: 'a2a', id: 'th-0' }],
-        actor: { source: 'a2a', id: 'peer' }, human: false, at: new Date(T0).toISOString(), text: 'work',
-        channel: { source: 'a2a', thread: 'a2a:th-0', address: { task: 'task-gone-0' } }, meta: {},
-      } as never)
-      store.tickets.save({
-        id: currentTicketId, title: 'work', decisionId: 'd-0', origin: { triggerId: 'tr-a2a-0', triggerIds: ['tr-a2a-0'] },
-        mandate: {}, channels: [], assignments: [{ id: 'a-0', state: 'running', startedAt: new Date(T0).toISOString() }],
-        inputs: [], undelivered: [], createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0).toISOString(),
-      } as never)
+      for (let i = 0; i < 520; i++) {
+        const tid = `tk-g-${String(i)}`
+        const trId = `tr-g-${String(i)}`
+        const task = `task-gone-${String(i)}`
+        store.triggers.save({
+          id: trId, source: 'a2a', threads: [{ source: 'a2a', id: `th-g-${String(i)}` }],
+          actor: { source: 'a2a', id: 'peer' }, human: false, at: new Date(T0).toISOString(), text: 'work',
+          channel: { source: 'a2a', thread: `a2a:th-g-${String(i)}`, address: { task } }, meta: {},
+        } as never)
+        store.tickets.save({
+          id: tid, title: 'work', decisionId: `d-g-${String(i)}`, origin: { triggerId: trId, triggerIds: [trId] },
+          mandate: {}, channels: [], assignments: [{ id: `a-g-${String(i)}`, state: 'running', startedAt: new Date(T0).toISOString() }],
+          inputs: [], undelivered: [], createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0).toISOString(),
+        } as never)
+      }
     })
     const progress = new ProgressReceipts({
       store,
@@ -266,29 +512,32 @@ describe('#990 SuperagentHost & ProgressReceipts bounded in-memory sets and stea
       logger: { info: () => undefined, warn: () => undefined },
     })
     progress.tick()
-    await new Promise(r => setTimeout(r, 15))
-    expect(progress.goneSize()).toBe(1)
+    await new Promise(r => setTimeout(r, 40))
+    // Must cap exactly at PROGRESS_RECORD_CAP (500), never growing to 520 (kills P1)
+    expect(progress.goneSize()).toBe(500)
 
-    // Once the ticket ends and another tick runs (or next open ticket gets gone), ended tasks leave `gone`
+    // Ending all tickets except the last one and running tick() prunes all ended tasks from `gone`
     store.atomic(() => {
-      const t0 = store.tickets.get(currentTicketId)!
-      t0.ended = { at: new Date(T0 + 1000).toISOString(), by: 'host', outcome: 'completed' } as never
-      store.tickets.save(t0)
+      for (let i = 0; i < 519; i++) {
+        const tk = store.tickets.get(`tk-g-${String(i)}`)!
+        tk.ended = { at: new Date(T0 + 1000).toISOString(), by: 'host', outcome: 'completed' } as never
+        store.tickets.save(tk)
+      }
+      // Add one fresh open task so tick() runs prune()
       store.triggers.save({
-        id: 'tr-a2a-1', source: 'a2a', threads: [{ source: 'a2a', id: 'th-1' }],
-        actor: { source: 'a2a', id: 'peer' }, human: false, at: new Date(T0 + 2000).toISOString(), text: 'work2',
-        channel: { source: 'a2a', thread: 'a2a:th-1', address: { task: 'task-gone-1' } }, meta: {},
+        id: 'tr-g-fresh', source: 'a2a', threads: [{ source: 'a2a', id: 'th-g-fresh' }],
+        actor: { source: 'a2a', id: 'peer' }, human: false, at: new Date(T0 + 2000).toISOString(), text: 'fresh',
+        channel: { source: 'a2a', thread: 'a2a:th-g-fresh', address: { task: 'task-gone-fresh' } }, meta: {},
       } as never)
       store.tickets.save({
-        id: 'tk-open-1', title: 'work2', decisionId: 'd-1', origin: { triggerId: 'tr-a2a-1', triggerIds: ['tr-a2a-1'] },
-        mandate: {}, channels: [], assignments: [{ id: 'a-1', state: 'running', startedAt: new Date(T0 + 2000).toISOString() }],
+        id: 'tk-g-fresh', title: 'fresh', decisionId: 'd-g-fresh', origin: { triggerId: 'tr-g-fresh', triggerIds: ['tr-g-fresh'] },
+        mandate: {}, channels: [], assignments: [{ id: 'a-g-fresh', state: 'running', startedAt: new Date(T0 + 2000).toISOString() }],
         inputs: [], undelivered: [], createdAt: new Date(T0 + 2000).toISOString(), updatedAt: new Date(T0 + 2000).toISOString(),
       } as never)
     })
     progress.tick()
-    await new Promise(r => setTimeout(r, 15))
-    // Ended task-gone-0 pruned, only live task-gone-1 remains
-    expect(progress.goneSize()).toBe(1)
+    await new Promise(r => setTimeout(r, 20))
+    expect(progress.goneSize()).toBe(2)
   })
 
   it('keeps state.json size, thread count, executor caches, and V8 heap bounded across repeated multi-day waves', async () => {
@@ -346,29 +595,23 @@ describe('#990 SuperagentHost & ProgressReceipts bounded in-memory sets and stea
       const retentionTimer = timers.find(t => t.ms === 3_600_000)
       expect(retentionTimer).toBeDefined()
 
-      // Wave 1 (Day 0), then advance 3 days & prune -> baseline steady state
       runWave(1, 200)
       nowMs += 3 * DAY
       retentionTimer!.fn()
-      const wave1Threads = host.store.threads.list().length
       const wave1StateBytes = statSync(join(stateDir, 'state.json')).size
-      expect(wave1Threads).toBe(0)
+      expect(host.store.threads.list().length).toBe(0)
       expect(host.store.tickets.list().length).toBe(0)
       expect(existsSync(join(stateDir, 'archive'))).toBe(true)
 
       const heapBefore = process.memoryUsage().heapUsed
-
-      // Waves 2, 3, 4 (600 more full cycles across 9 simulated days)
       for (let w = 2; w <= 4; w++) {
         runWave(w, 200)
         nowMs += 3 * DAY
         retentionTimer!.fn()
       }
-
       const heapAfter = process.memoryUsage().heapUsed
       const wave4StateBytes = statSync(join(stateDir, 'state.json')).size
 
-      // All state tables stay strictly bounded at 0 after retention (including dead threads!)
       const retained = host.store.retentionInput()
       expect(retained.threads.length).toBe(0)
       expect(retained.tickets.length).toBe(0)
@@ -376,7 +619,6 @@ describe('#990 SuperagentHost & ProgressReceipts bounded in-memory sets and stea
       expect(retained.decisions.length).toBe(0)
       expect(retained.outbox.length).toBe(0)
       expect(wave4StateBytes).toBe(wave1StateBytes)
-      // Heap upper bound: 600 completed+pruned cycles must not add > 32 MiB net live heap
       expect(heapAfter - heapBefore).toBeLessThan(32 * 1024 * 1024)
     } finally {
       await host.stop()

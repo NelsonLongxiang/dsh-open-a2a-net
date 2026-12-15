@@ -297,6 +297,7 @@ export interface RoleToolsDeps {
   readonly assistantMcpServersOf?: (sessionId: string) => readonly string[]
   /** The ticket the owner stopped under this member's running turn, while that turn has not ended. */
   readonly haltedOf?: (sessionId: string) => string | undefined
+  readonly isLocalReceiptNote?: (agent: RoleAgent, args: unknown) => boolean
   /** #1125 S2: unacknowledged decision card stop-hand notice on an open ticket held by this member. */
   readonly cardNoticeOf?: (sessionId: string) => { readonly ticketId: string; readonly cardId: string; readonly notice: string } | undefined
   /** A grantable tool was refused: the host may raise a request and say so in the refusal (T3). */
@@ -384,8 +385,11 @@ export class RoleTools {
     if (cardNotice !== undefined && !TRANSPORT.has(name) && !CARD_NOTICE_EXEMPT_TOOLS.has(name)) {
       return `[superagent] ${cardNotice.notice} (${name} is refused until you inspect card ${cardNotice.cardId} via a2a_ticket_read kind=card or report dropped/blocked/failed via a2a_ticket_report)`
     }
+    const blocked = this.d.blockedOf?.(held.session) ?? []
+    // This bounded legacy call can only hand over a local note for the recorded requester.
+    if (held.role === 'member' && name === 'a2a_route' && agent !== undefined && !blocked.includes(name) && this.d.isLocalReceiptNote?.(agent, args) === true) return undefined
     const allowedMcp = held.role === 'assistant' ? (this.d.assistantMcpServersOf?.(held.session) ?? []) : []
-    const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], this.d.blockedOf?.(held.session) ?? [], allowedMcp)
+    const refusal = roleToolRefusal(held.role, name, args, this.d.grantedOf?.(held.session) ?? [], blocked, allowedMcp)
     // T6: a member's refusal is the boundary or the owner's block, which a card would only ask about again.
     if (refusal === undefined || held.role !== 'router' || !grantableTool(held.role, name)) return refusal
     const asked = this.d.onRefused?.(held.session, held.role, name)

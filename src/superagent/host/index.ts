@@ -61,6 +61,7 @@ import { resolveActionIdentity } from './action-identity.ts'
 import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type CredentialCardBinding } from './tool-dispatch.ts'
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
+import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
@@ -433,6 +434,7 @@ export class SuperagentHost {
       ticket: id => this.store.tickets.get(id), trigger: id => this.store.triggers.get(id), logger: d.logger,
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
       resolveSuccessor: member => this.named?.successorOf(member),
+      hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -717,10 +719,46 @@ export class SuperagentHost {
    */
   private static readonly BOUNDED_SET_CAP = 2_048
 
-  private static addBounded(set: Set<string>, key: string): void {
+  /**
+   * #990: keep `set` bounded to `BOUNDED_SET_CAP` without ever evicting live in-flight entries (`isLive(entry) === true`).
+   * Only ended/settled/pruned entries are evicted when the cap is exceeded; active in-flight state is always preserved.
+   */
+  private static addBoundedProtectingLive(set: Set<string>, key: string, isLive: (entry: string) => boolean): void {
     set.delete(key)
     set.add(key)
-    if (set.size > SuperagentHost.BOUNDED_SET_CAP) set.delete(set.keys().next().value!)
+    if (set.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    for (const candidate of set) {
+      if (set.size <= SuperagentHost.BOUNDED_SET_CAP) break
+      if (!isLive(candidate)) set.delete(candidate)
+    }
+  }
+
+  private recordYglReminded(ticketId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.yglReminded, ticketId, id => {
+      const ticket = this.store.tickets.get(id)
+      return ticket !== undefined && ticket.ended === undefined
+    })
+  }
+
+  private recordAcknowledgedCardNotice(key: string): void {
+    this.acknowledgedCardNotices.delete(key)
+    this.acknowledgedCardNotices.add(key)
+    if (this.acknowledgedCardNotices.size <= SuperagentHost.BOUNDED_SET_CAP) return
+    const openNoticeIds = new Set<string>()
+    this.store.tickets.forEach(ticket => {
+      if (ticket.ended !== undefined) return
+      for (const input of ticket.inputs) if (input.kind === 'note' && input.id.startsWith('card-notice:')) openNoticeIds.add(input.id)
+    })
+    for (const entry of this.acknowledgedCardNotices) {
+      if (this.acknowledgedCardNotices.size <= SuperagentHost.BOUNDED_SET_CAP) break
+      const sep = entry.indexOf('\0')
+      const noticeId = sep >= 0 ? entry.slice(sep + 1) : entry
+      if (!openNoticeIds.has(noticeId)) this.acknowledgedCardNotices.delete(entry)
+    }
+  }
+
+  private recordHandedOver(messageId: string): void {
+    SuperagentHost.addBoundedProtectingLive(this.handedOver, messageId, id => this.store.messages.get(id)?.status === 'pending')
   }
 
   /** #990: read-only sizes of bounded in-memory tracking sets/maps (diagnostics and memory-bound regression tests). */
@@ -3155,7 +3193,7 @@ export class SuperagentHost {
             && Object.prototype.hasOwnProperty.call(ackedBy, session)
             && typeof (ackedBy as Record<string, unknown>)[session] === 'string'
         })()
-        SuperagentHost.addBounded(this.acknowledgedCardNotices, `${session}\0${input.id}`)
+        this.recordAcknowledgedCardNotice(`${session}\0${input.id}`)
         if (!alreadyPersisted) matched.push(input.id)
       }
       if (matched.length > 0) pendingToPersist.push({ ticketId: ticket.id, noticeIds: matched })
@@ -3936,7 +3974,7 @@ export class SuperagentHost {
    */
   yglReadyRefusal(member: string, ticketId: string, state: string, ids: readonly string[]): { ok: false; code: string; error: string } | undefined {
     if (state !== 'ready' || ids.length > 0 || (this.d.hasTool?.(member, YGL_WRITE) !== true && this.d.hasTool?.(member, YGL_TREES) !== true) || this.yglReminded.has(ticketId)) return undefined
-    SuperagentHost.addBounded(this.yglReminded, ticketId)
+    this.recordYglReminded(ticketId)
     return { ok: false, code: 'ygl-record', error: 'Before ready, record what this ticket found in ygl-trees: evidence and claims with mcp__ygl__write (or mcp__ygl__trees), and kb add what the next session should reuse. Then report ready again with the ids in ygl. If nothing here is worth keeping, report ready again and say why in summary; this reminder comes only once.' }
   }
 
@@ -5990,6 +6028,40 @@ export class SuperagentHost {
     return { ok: false, code: 'not-yours', error: `ticket ${ticketId} is not assigned to this session (any more), and nothing was changed. ${held.length > 0 ? `Your tickets: ${held.join(', ')}. Copy the id exactly; if that was an old ticket, stop working on it.` : 'You hold no ticket now: stop working on it and do not report on it again.'}` }
   }
 
+  /**
+   * #125 S7 (owner ruling 2026-12-14): a session's formal `[A2A receipt]` to another session never settles off-chain.
+   * The team router carries it instead, as a note that settles nothing: the router hands a result or a question to the
+   * person from its own session, and the dispatcher's owed row stays owed until the router's receipt channel answers it.
+   * A member session may relay only its own text; a session outside the team gets the same refusal as the route it
+   * replaced. Nothing is written when the router cannot be reached — the caller is told why.
+   */
+  relaySessionReceipt(session: string, requester: string, text: string): { ok: true; delivered: true } | { ok: false; code: 'router-unavailable' | 'router-acceptance-unknown' | 'not-team-session'; error: string } {
+    if (this.toolRoleOf(session) !== 'member') {
+      this.noteRefusal('superagent-receipt-relay', { caller: session })
+      return { ok: false, code: 'not-team-session', error: 'this session belongs to no team on this host, so there is no router to carry its formal receipt' }
+    }
+    const router = this.settingsValue.router
+    if (router === undefined || router === '') {
+      this.noteRefusal('superagent-receipt-relay', { caller: session })
+      return { ok: false, code: 'router-unavailable', error: 'the team has no router session, so there is no receipt channel to carry this formal receipt' }
+    }
+    let out: ReturnType<SuperagentHostDeps['deliverToSession']>
+    try {
+      out = this.d.deliverToSession(router, `[superagent receipt note] from ${session} for ${requester} · the original task stays owed. Review the quoted outcome and use the team's existing receipt channel if it belongs to your team.\n${clip(text, 4_000)}`)
+    } catch (error) {
+      const acceptanceUnknown = error instanceof FollowupAcceptanceUnknown
+      this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
+      return acceptanceUnknown
+        ? { ok: false, code: 'router-acceptance-unknown', error: 'the team router acceptance is unknown and the receipt note may already be in its inbox' }
+        : { ok: false, code: 'router-unavailable', error: 'the team router could not accept the receipt note through its session delivery channel' }
+    }
+    if (typeof out === 'boolean' ? !out : !out.ok) {
+      this.noteRefusal('superagent-receipt-relay', { caller: session, target: router })
+      return { ok: false, code: 'router-unavailable', error: `the team router ${router} is not reachable, so the formal receipt was not carried` }
+    }
+    return { ok: true, delivered: true }
+  }
+
   /** The router hears a report in its own session, so it can hand a result or a question to the person. */
   private relayReport(ticketId: string, state: string, summary: string, held = false): void {
     const router = this.settingsValue.router, ticket = this.store.tickets.get(ticketId)
@@ -6087,7 +6159,7 @@ export class SuperagentHost {
         text,
       }).then(out => {
         if (out?.ok === true) {
-          SuperagentHost.addBounded(this.handedOver, row.message.id)
+          this.recordHandedOver(row.message.id)
           this.recordReplySent(row.message.id)
           return
         }
@@ -6103,7 +6175,7 @@ export class SuperagentHost {
       // #1252: the real host answers `{ ok, messageId }` for a session that took the text, not `true`.
       const out = this.d.deliverToSession(proposer.target, text, undefined, { oncePending: true })
       if (!(typeof out === 'boolean' ? out : out.ok)) return
-      SuperagentHost.addBounded(this.handedOver, row.message.id)
+      this.recordHandedOver(row.message.id)
       this.recordReplySent(row.message.id)
     } catch (error) {
       this.d.logger.warn('superagent: workbench reply %s to %s failed; remains pending: %s', row.message.id, proposer.target, String(error))
@@ -6397,7 +6469,7 @@ export class SuperagentHost {
       if (entry.delivered || entry.candidate.triggers.some(t => this.splits.cleanupTrigger(t.id))) continue
       const open = this.store.tickets.open()
       const requeued = new Set(entry.candidate.triggers.filter(t => this.store.triggers.disposition(t.id)?.requeued === true).map(t => t.id))
-      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')]))) return
+      if (!this.d.deliverToSession(router, candidateCard(entry.candidate, this.settingsValue, open, requeued, [...this.teamCardLines(), ...this.named.cardLines(entry.candidate.triggers.map(t => t.id)), ...this.yglRouterLines(router), ...this.promptCardLines('communication')], { a2aRoot: this.d.hasTool?.(router, A2A_ROOT_TOOL_NAME) === true }))) return
       entry.delivered = true
       try { this.engine.candidateDelivered(evalId) } catch (error) { this.d.logger.warn('superagent: candidate %s delivered but not recorded: %s', evalId, String(error)) }
     }
