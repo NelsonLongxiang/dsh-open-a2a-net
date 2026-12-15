@@ -3,9 +3,6 @@
  * #eb6d20df: the receipt-protected gate (owed receipts + retained deliveries vs TASK_CAP 64) is its own limit, apart
  * from deliveryCapacity (512). The state route lists what holds each slot, and a refusal names the gate and its numbers.
  */
-import { mkdtempSync } from '../temp-dirs.ts'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { describe, expect, it } from 'vitest'
 import { TaskLedger } from '../../src/task-ledger.ts'
 import { deliveryFingerprint, TASK_DELIVERY_RETENTION_MS } from '../../src/task-delivery.ts'
@@ -14,7 +11,8 @@ import { createQueueGuard } from '../../src/queue-guard.ts'
 const SESSION = 'session-aaaaaaaa11112222'
 function full(n = 64) {
   const clock = { now: Date.parse('2026-11-22T19:00:00.000Z') }
-  const ledger = new TaskLedger(join(mkdtempSync(join(tmpdir(), 'receipt-cap-')), 'tasks.json'), { now: () => clock.now })
+  // The capacity checks use live rows and the injected clock. Persistence is tested separately.
+  const ledger = new TaskLedger('', { now: () => clock.now })
   for (let i = 0; i < n; i++) {
     const taskId = 'orphan-' + String(i).padStart(2, '0')
     ledger.reserveDelivery({ version: 1, taskId, messageId: 'msg-' + i, sessionId: SESSION, fingerprint: deliveryFingerprint(SESSION, 'work ' + i), taskExpected: true, createdAt: clock.now + i, state: 'reserved' })
