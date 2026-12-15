@@ -18,9 +18,14 @@
  *  - `<root>/<id>` is layout `root`;
  *  - `<root>/.worktrees/<id>` and `<root>/<child>/.worktrees/<id>` are layout `worktree`;
  *  - `<root>/a2a-tickets/<yyyy-mm>/<id>` is layout `ticket-dir`, the folder that slice 2 gives new tickets.
+ *
+ * It never follows a symbolic link. A root that is itself a link is refused; the root's parents are the host's own layout
+ * and are resolved once. Everything below the root is read through its canonical path, and a directory is listed only
+ * when that path has no link anywhere along it and is still the same directory after the read. A linked child does not
+ * count as a directory.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/ticket-dirs
  */
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync, statSync, type BigIntStats } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 /** A ticket id as the engine mints it: 32 lowercase hex digits. */
@@ -56,10 +61,14 @@ export interface TicketDirRow {
   readonly outcome?: string
 }
 
+/** Why a root was not listed: it is itself a symbolic link (never followed), or it is gone, not a directory or not permitted. */
+export type TicketDirRootRefusal = 'symbolic-link' | 'unreadable'
+
 export interface TicketDirRoot {
   readonly path: string
-  /** False when the root could not be listed (gone, or no permission). It then counts nothing. */
+  /** False when the root was not listed. It then counts nothing, and `reason` says why. */
   readonly readable: boolean
+  readonly reason?: TicketDirRootRefusal
   /** Child directories directly under the root. */
   readonly entries: number
   /** Ticket directories this root contributed, in every layout. */
@@ -85,11 +94,46 @@ export interface TicketDirsView {
 
 /** One child of a listed directory. */
 export interface DirEntry { readonly name: string; readonly directory: boolean }
-/** Lists a directory's children; throws when it cannot. Tests inject an in-memory tree. */
+/** Lists a directory's children; throws when it cannot. */
 export type ReadDir = (path: string) => readonly DirEntry[]
 
-/** The filesystem reader. A symlink counts as not a directory, so the scan never follows one. */
-export const readDirEntries: ReadDir = path => readdirSync(path, { withFileTypes: true }).map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+/** How the scan reaches the filesystem. Tests inject an in-memory tree. */
+export interface TicketDirsFs {
+  /** Where to list a root from: its canonical path, unless the root is itself a symbolic link or is not a readable directory. */
+  readonly resolveRoot: (root: string) => { readonly ok: true; readonly path: string } | { readonly ok: false; readonly reason: TicketDirRootRefusal }
+  /** Lists a directory below a resolved root, by its canonical path. */
+  readonly list: ReadDir
+}
+
+/** A root as the filesystem has it. The root's own last part must not be a link; the parents above it are resolved. */
+export const resolveTicketDirRoot: TicketDirsFs['resolveRoot'] = (root) => {
+  try {
+    const stat = lstatSync(root)
+    if (stat.isSymbolicLink()) return { ok: false, reason: 'symbolic-link' }
+    if (!stat.isDirectory()) return { ok: false, reason: 'unreadable' }
+    return { ok: true, path: realpathSync(root) }
+  } catch {
+    return { ok: false, reason: 'unreadable' }
+  }
+}
+
+/**
+ * The filesystem reader. It lists `path` only when the path is canonical (its real path is itself, so no symbolic link
+ * lies anywhere along it), its last part is a directory and not a link, and it is the same directory (device and inode)
+ * after the read as before it, so a swap during the read is refused. A linked child counts as not a directory.
+ */
+export const readDirEntries: ReadDir = (path) => {
+  const before = lstatSync(path, { bigint: true })
+  if (!before.isDirectory()) throw new Error('not a directory')
+  if (realpathSync(path) !== path) throw new Error('a symbolic link lies along the path')
+  const entries = readdirSync(path, { withFileTypes: true })
+  const after = lstatSync(path, { bigint: true })
+  if (!after.isDirectory() || after.dev !== before.dev || after.ino !== before.ino) throw new Error('the directory changed while it was read')
+  return entries.map(entry => ({ name: entry.name, directory: entry.isDirectory() }))
+}
+
+/** The real filesystem. */
+export const ticketDirsFs: TicketDirsFs = { resolveRoot: resolveTicketDirRoot, list: readDirEntries }
 
 /** A team as the ledger reads it: its registry id, a visit over its live tickets, and the ended ids its archive holds. */
 export interface LedgerTeam {
@@ -124,49 +168,90 @@ export function ticketLedger(teams: Iterable<LedgerTeam>): Map<string, TicketLed
   return ledger
 }
 
-/** A parsed archive file, kept while its size is unchanged (the runner only appends). */
-export type ArchiveCache = Map<string, { readonly size: number; readonly tickets: ReadonlyMap<string, { readonly endedAt?: string; readonly outcome?: string }> }>
+/** What the cache keeps of one parsed archive file: the file's identity and change stamps when it was parsed, and its tickets. */
+export interface ArchiveCacheEntry {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly tickets: ReadonlyMap<string, { readonly endedAt?: string; readonly outcome?: string }>
+}
+/** The parsed files of ONE archive directory, by path. */
+export type ArchiveCache = Map<string, ArchiveCacheEntry>
+
+/**
+ * How old a file's last change must be before its parse is kept. A change inside the same timestamp tick (a jiffy on
+ * Linux, about 16 ms on Windows) leaves every stamp as it was, so a younger file is parsed again on the next read, the way
+ * git treats a racily clean index entry. Any later change then lands on a later tick and shows.
+ */
+export const ARCHIVE_SETTLED_MS = 2000
+
+type ArchiveStamp = Omit<ArchiveCacheEntry, 'tickets'>
+const stampOf = (stat: BigIntStats): ArchiveStamp => ({ dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs })
+const sameStamp = (a: ArchiveStamp, b: ArchiveStamp): boolean =>
+  a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+
+function parseArchiveTickets(text: string): Map<string, { endedAt?: string; outcome?: string }> {
+  const parsed = new Map<string, { endedAt?: string; outcome?: string }>()
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('{"kind":"ticket"')) continue
+    try {
+      const row = (JSON.parse(line) as { row?: { id?: unknown; ended?: { at?: unknown; outcome?: unknown } } }).row
+      if (typeof row?.id !== 'string') continue
+      parsed.set(row.id, { ...(typeof row.ended?.at === 'string' ? { endedAt: row.ended.at } : {}), ...(typeof row.ended?.outcome === 'string' ? { outcome: row.ended.outcome } : {}) })
+    } catch { /* a torn line: skip it */ }
+  }
+  return parsed
+}
 
 /**
  * The tickets a team's state-retention archive holds: `<stateDir>/archive/state-<day>.jsonl`, lines `{kind:'ticket', row}`
  * (state-retention-runner.ts). A line that does not parse is skipped. A missing archive is an empty map.
+ *
+ * With a cache, a file's parse is reused only while the file keeps its identity (device, inode) and its change stamps
+ * (size, modification and change time, in nanoseconds). So a file rewritten in place, truncated and grown back to the
+ * same size, or replaced under the same name (rotation) is parsed again. A parse is kept only when the file did not
+ * change while it was read and its last change is at least `settledMs` old. A file that is no longer listed leaves the cache.
  * @param archiveDir - `<stateDir>/archive`.
- * @param cache - parsed files by path, reused while a file's size is unchanged.
+ * @param cache - this archive directory's parsed files.
+ * @param options - `settledMs` (tests only): see ARCHIVE_SETTLED_MS.
  * @returns ended ticket ids with their end time and outcome when the row has them.
  */
-export function archivedTickets(archiveDir: string, cache?: ArchiveCache): Map<string, { endedAt?: string; outcome?: string }> {
+export function archivedTickets(archiveDir: string, cache?: ArchiveCache, options: { readonly settledMs?: number } = {}): Map<string, { endedAt?: string; outcome?: string }> {
   const out = new Map<string, { endedAt?: string; outcome?: string }>()
   let names: string[]
-  try { names = readdirSync(archiveDir).filter(name => /^state-.+\.jsonl$/.test(name)).sort() } catch { return out }
+  try { names = readdirSync(archiveDir).filter(name => /^state-.+\.jsonl$/.test(name)).sort() } catch { names = [] }
+  const settledNs = BigInt(Math.max(0, Math.floor(options.settledMs ?? ARCHIVE_SETTLED_MS))) * 1_000_000n
+  const listed = new Set<string>()
   for (const name of names) {
     const path = join(archiveDir, name)
-    let size: number
-    try { size = statSync(path).size } catch { continue }
+    listed.add(path)
+    let stamp: ArchiveStamp
+    try { stamp = stampOf(statSync(path, { bigint: true })) } catch { continue }
     const hit = cache?.get(path)
-    let tickets = hit !== undefined && hit.size === size ? hit.tickets : undefined
-    if (tickets === undefined) {
-      const parsed = new Map<string, { endedAt?: string; outcome?: string }>()
-      let text: string
-      try { text = readFileSync(path, 'utf8') } catch { continue }
-      for (const line of text.split('\n')) {
-        if (!line.startsWith('{"kind":"ticket"')) continue
-        try {
-          const row = (JSON.parse(line) as { row?: { id?: unknown; ended?: { at?: unknown; outcome?: unknown } } }).row
-          if (typeof row?.id !== 'string') continue
-          parsed.set(row.id, { ...(typeof row.ended?.at === 'string' ? { endedAt: row.ended.at } : {}), ...(typeof row.ended?.outcome === 'string' ? { outcome: row.ended.outcome } : {}) })
-        } catch { /* a torn line: skip it */ }
-      }
-      tickets = parsed
-      cache?.set(path, { size, tickets })
+    if (hit !== undefined && sameStamp(hit, stamp)) {
+      for (const [id, row] of hit.tickets) out.set(id, row)
+      continue
     }
+    cache?.delete(path)
+    let text: string
+    try { text = readFileSync(path, 'utf8') } catch { continue }
+    const tickets = parseArchiveTickets(text)
     for (const [id, row] of tickets) out.set(id, row)
+    if (cache === undefined) continue
+    let after: ArchiveStamp
+    try { after = stampOf(statSync(path, { bigint: true })) } catch { continue }
+    const lastChangeNs = stamp.mtimeNs > stamp.ctimeNs ? stamp.mtimeNs : stamp.ctimeNs
+    if (sameStamp(after, stamp) && BigInt(Date.now()) * 1_000_000n - lastChangeNs >= settledNs) cache.set(path, { ...stamp, tickets })
   }
+  if (cache !== undefined) for (const path of [...cache.keys()]) if (!listed.has(path)) cache.delete(path)
   return out
 }
 
 /**
  * List the ticket directories under the given roots and classify each against the ledger. Read-only: names only.
- * @param input - the roots to look under, the ledger, the time to stamp, the row limit and (in tests) the reader.
+ * @param input - the roots to look under, the ledger, the time to stamp, the row limit and (in tests) the filesystem.
  * @returns the view: every root with what it held, counts over all rows, and the rows sorted by path up to the limit.
  */
 export function ticketDirsView(input: {
@@ -174,51 +259,59 @@ export function ticketDirsView(input: {
   readonly ledger: ReadonlyMap<string, TicketLedgerEntry>
   readonly now: string
   readonly limit: number
-  readonly readDir?: ReadDir
+  readonly fs?: TicketDirsFs
 }): TicketDirsView {
-  const readDir = input.readDir ?? readDirEntries
-  const list = (path: string): readonly DirEntry[] | undefined => { try { return readDir(path) } catch { return undefined } }
+  const fs = input.fs ?? ticketDirsFs
+  const list = (path: string): readonly DirEntry[] | undefined => { try { return fs.list(path) } catch { return undefined } }
+  /** By canonical path, so a directory reached from two roots is listed once. */
   const seen = new Set<string>()
   const rows: TicketDirRow[] = []
-  const add = (root: string, path: string, ticketId: string, layout: TicketDirLayout): void => {
-    if (seen.has(path)) return
-    seen.add(path)
+  // `parts` lie below the root: read under `base`, the root's canonical path, and shown under the root as given.
+  const add = (root: string, base: string, parts: readonly string[], ticketId: string, layout: TicketDirLayout): void => {
+    const real = join(base, ...parts)
+    if (seen.has(real)) return
+    seen.add(real)
     const known = input.ledger.get(ticketId)
     rows.push({
-      ticketId, path, root, layout, state: known?.state ?? 'unknown',
+      ticketId, path: join(root, ...parts), root, layout, state: known?.state ?? 'unknown',
       ...(known !== undefined ? { team: known.team } : {}),
       ...(known?.endedAt !== undefined ? { endedAt: known.endedAt } : {}),
       ...(known?.outcome !== undefined ? { outcome: known.outcome } : {}),
     })
   }
-  const worktrees = (root: string, checkout: string): void => {
-    for (const entry of list(join(checkout, '.worktrees')) ?? []) {
-      if (entry.directory && TICKET_DIR_NAME.test(entry.name)) add(root, join(checkout, '.worktrees', entry.name), entry.name, 'worktree')
+  const worktrees = (root: string, base: string, checkout: readonly string[]): void => {
+    for (const entry of list(join(base, ...checkout, '.worktrees')) ?? []) {
+      if (entry.directory && TICKET_DIR_NAME.test(entry.name)) add(root, base, [...checkout, '.worktrees', entry.name], entry.name, 'worktree')
     }
   }
   const roots: TicketDirRoot[] = []
   const wanted = [...new Set([...input.roots].filter(root => root !== '' && isAbsolute(root)))]
   for (const root of wanted) {
-    const entries = list(root)
-    if (entries === undefined) { roots.push({ path: root, readable: false, entries: 0, ticketDirs: 0 }); continue }
+    const resolved = fs.resolveRoot(root)
+    const entries = resolved.ok ? list(resolved.path) : undefined
+    if (!resolved.ok || entries === undefined) {
+      roots.push({ path: root, readable: false, reason: resolved.ok ? 'unreadable' : resolved.reason, entries: 0, ticketDirs: 0 })
+      continue
+    }
+    const base = resolved.path
     const before = rows.length
     let directories = 0
     for (const entry of entries) {
       if (!entry.directory) continue
       directories += 1
-      if (TICKET_DIR_NAME.test(entry.name)) { add(root, join(root, entry.name), entry.name, 'root'); continue }
-      if (entry.name === '.worktrees') { worktrees(root, root); continue }
+      if (TICKET_DIR_NAME.test(entry.name)) { add(root, base, [entry.name], entry.name, 'root'); continue }
+      if (entry.name === '.worktrees') { worktrees(root, base, []); continue }
       if (entry.name === TICKET_DIRS_FOLDER) {
-        for (const month of list(join(root, entry.name)) ?? []) {
+        for (const month of list(join(base, entry.name)) ?? []) {
           if (!month.directory || !MONTH_DIR.test(month.name)) continue
-          for (const ticket of list(join(root, entry.name, month.name)) ?? []) {
-            if (ticket.directory && TICKET_DIR_NAME.test(ticket.name)) add(root, join(root, entry.name, month.name, ticket.name), ticket.name, 'ticket-dir')
+          for (const ticket of list(join(base, entry.name, month.name)) ?? []) {
+            if (ticket.directory && TICKET_DIR_NAME.test(ticket.name)) add(root, base, [entry.name, month.name, ticket.name], ticket.name, 'ticket-dir')
           }
         }
         continue
       }
       if (entry.name.startsWith('.')) continue
-      worktrees(root, join(root, entry.name))
+      worktrees(root, base, [entry.name])
     }
     roots.push({ path: root, readable: true, entries: directories, ticketDirs: rows.length - before })
   }

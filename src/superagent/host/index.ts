@@ -1651,7 +1651,7 @@ export class SuperagentHost {
   private piEventLog: PiEvents | undefined
   /** The team's state directory (executor.json, pi-events.json, …). */
   private readonly stateDir: string
-  /** #1420: parsed retention archive files, by path, reused while a file's size is unchanged. */
+  /** #1420: parsed retention archive files, by path, reused while a file keeps its identity and change stamps. */
   private readonly archivedTicketCache: ArchiveCache = new Map()
   private piEvents(): PiEvents { return this.piEventLog ??= new PiEvents(join(this.stateDir, 'pi-events.json')) }
   /** Pi facts whose effect ran in this process (seat, run, event): never run again here, whatever the journal managed to write. */
@@ -8019,7 +8019,7 @@ export class SuperagentHost {
 
   /**
    * #1420: the tickets that state retention (#1308) moved out of this team's document, read from `archive/state-<day>.jsonl`.
-   * Every one of them ended. Read-only. A file is parsed again only when its size changes.
+   * Every one of them ended. Read-only. A file is parsed again whenever its identity or change stamps differ (ticket-dirs.ts).
    */
   archivedTickets(): ReadonlyMap<string, { endedAt?: string; outcome?: string }> {
     return archivedTickets(join(this.stateDir, 'archive'), this.archivedTicketCache)
