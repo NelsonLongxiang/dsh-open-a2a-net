@@ -116,8 +116,9 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly liveRoots: Map<string, Agent>
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
-  readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled'; attempted: number; woken: number; failed: Array<{ id: string; error: string }> }
-  readonly reconcileStatus: { state: 'off' | 'idle' | 'draining'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }> }
+  readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
+  readonly reconcileStatus: { state: 'off' | 'idle' | 'draining' | 'paused:memory-budget'; lastTickAt: number; lastChecked: number; woken: number; rows: Array<{ id: string; error: string; attempts: number; nextRetryAt: number; needsRepair: boolean }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
+  readonly wakeGuard?: () => import('../wake-guard.ts').WakeGuardSnapshot
   readonly id8: (id: string) => string
   readonly sessionLabelOf: (agent: Agent) => string
   readonly sessionTeamOf: (agent: Agent) => string
@@ -606,11 +607,12 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           // F-observability: the boot prewarm's lifecycle — a dead or
           // skipped prewarm is the root shape behind "cold rows pile up
           // after restart" and must be readable, not a console rumor.
-          prewarm: { ...prewarmStatus, failed: [...prewarmStatus.failed] },
+          prewarm: { ...prewarmStatus, failed: [...prewarmStatus.failed], ...(prewarmStatus.skipped !== undefined ? { skipped: [...prewarmStatus.skipped] } : {}) },
           // F8 observability: reconciliation cadence, wake outcomes,
           // and per-row failure reasons with backoff and the parked
           // needs-repair state — the cold row's "why am I still cold".
-          reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows] },
+          reconcile: { ...reconcileStatus, rows: [...reconcileStatus.rows], ...(reconcileStatus.skipped !== undefined ? { skipped: [...reconcileStatus.skipped] } : {}) },
+          ...(d.wakeGuard !== undefined ? { wakeGuard: d.wakeGuard() } : {}),
           // S1: flat node registry — local sessions and remote card
           // nodes in one table, zone-qualified team handles as the
           // stable cross-host addresses. Local ids are the session
