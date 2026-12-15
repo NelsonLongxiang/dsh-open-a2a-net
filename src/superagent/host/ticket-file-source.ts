@@ -43,8 +43,10 @@ export function readTicketFileSources(workspace: string, ticketId: string, paths
     const parts = relative(cwd, abs).split(sep)
     const first = parts[0]!
     let project: string, base: string | undefined
-    if (first === TICKET_DIR_FOLDER && MONTH.test(parts[1] ?? '') && parts[2] === ticketId && parts.length > 3) {
-      // #1420 A: the ticket's own directory in the workspace, whichever repository the ticket names.
+    if (first === TICKET_DIR_FOLDER && MONTH.test(parts[1] ?? '') && parts.length > 3) {
+      // #1420 A: a ticket's directory in the workspace. This ticket's own is read whichever repository the ticket names;
+      // another ticket's is not this one's to share.
+      if (parts[2] !== ticketId) throw new TicketFileSourceError('source-ticket-mismatch')
       project = base = join(cwd, TICKET_DIR_FOLDER, parts[1]!, ticketId)
     } else {
       const rootedProject = marker(cwd)

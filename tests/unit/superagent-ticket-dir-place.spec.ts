@@ -7,11 +7,12 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { assignmentCard, makeTicketDir, ticketDirRelative, TICKET_DIR_FOLDER, type PrepareRunner } from '../../src/superagent/host/executor.ts'
 import { readTicketFileSources, TICKET_DIR_FOLDER as READ_FOLDER } from '../../src/superagent/host/ticket-file-source.ts'
+import { heldDirs } from '../../src/superagent/host/held-dir.ts'
 
 const ID = '0123456789abcdef0123456789abcdef'
 const ticket = { id: ID, createdAt: '2026-12-15T08:00:00.000Z' }
 const ws = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'sa-tdir-')))
-const card = (opts: { ticketDir?: string } = {}): string => assignmentCard({ ...ticket, title: 'x', origin: { triggerId: 'tr' }, mandate: { scope: 's', strength: 'explicit', basis: { via: 'v' }, actor: { source: 'workbench', id: 'owner' } } } as never, () => undefined, undefined, [], [], undefined, [], opts)
+const card = (opts: { ticketDir?: string } = {}, id = ID): string => assignmentCard({ ...ticket, id, title: 'x', origin: { triggerId: 'tr' }, mandate: { scope: 's', strength: 'explicit', basis: { via: 'v' }, actor: { source: 'workbench', id: 'owner' } } } as never, () => undefined, undefined, [], [], undefined, [], opts)
 
 describe('the ticket directory', () => {
   it('lies under a2a-tickets by the month the ticket was created, the folder the file reader knows', () => {
@@ -49,10 +50,19 @@ describe('the ticket directory', () => {
 describe('the assignment card', () => {
   it('names the directory the host made, or the same path in the member\'s own workspace, and keeps git work in .worktrees', () => {
     expect(card({ ticketDir: `/w/a2a-tickets/2026-12/${ID}` })).toContain(`This ticket's directory is /w/a2a-tickets/2026-12/${ID}: keep its files there.`)
-    const remote = card()
+    const remote = card({ ticketDir: ticketDirRelative(ticket) })
     expect(remote).toContain(`This ticket's directory is a2a-tickets/2026-12/${ID} in your workspace (make it if it is missing): keep its files there.`)
     expect(remote).toContain(`create a worktree at .worktrees/${ID} in the checkout instead and list .worktrees/ in the checkout's .git/info/exclude`)
     expect(remote).toContain("Earlier tickets' directories are under a2a-tickets/<yyyy-mm>/<ticket id>/.")
+  })
+  it('names no directory where there is none to name, and none for an id that cannot stand as one path segment', () => {
+    const none = card()
+    expect(none).not.toContain("This ticket's directory is")
+    expect(none).toContain(`Work in your own workspace. For git work, create a worktree at .worktrees/${ID} in the checkout and list .worktrees/`)
+    for (const id of ['..', '.', 'a/b', '../x', '']) {
+      expect(ticketDirRelative({ id, createdAt: ticket.createdAt }), id).toBeUndefined()
+      expect(card({ ticketDir: ticketDirRelative({ id, createdAt: ticket.createdAt }) }, id), id).not.toContain("This ticket's directory is")
+    }
   })
 })
 
@@ -110,6 +120,35 @@ describe('a local member\'s ticket', () => {
     expect(m.cards()[0]).toContain(`This ticket's directory is ${m.dirOf(id)}: keep its files there.`)
     await m.h.stop()
   }, 20_000)
+  it('still gets its card when a file stands where the directory would go: the card names no directory, the prepare command none', async () => {
+    for (const settings of [{}, { prepare: { command: 'p' } }]) {
+      const run = vi.fn<PrepareRunner>(async () => ({ ok: true, output: '' }))
+      const m = await team(settings, run)
+      writeFileSync(join(m.root, 'session-a', 'a2a-tickets'), 'not a directory')
+      m.open('写文档')
+      await vi.waitFor(() => { expect(m.cards()).toHaveLength(1) }, WAIT)
+      expect(m.cards()[0]).toContain('Work in your own workspace. For git work, create a worktree at .worktrees/')
+      expect(m.cards()[0]).not.toContain("This ticket's directory is")
+      if ('prepare' in settings) expect(run).toHaveBeenCalledWith('p', join(m.root, 'session-a'), expect.objectContaining({ SUPERAGENT_TICKET_DIR: '' }), expect.any(Number))
+      expect(readFileSync(join(m.root, 'session-a', 'a2a-tickets'), 'utf8')).toBe('not a directory')
+      await m.h.stop()
+    }
+  }, 40_000)
+  it.runIf(heldDirs())('where the host holds no directory open (Windows), is told to make the directory itself; the prepare command gets none', async () => {
+    const platform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      const run = vi.fn<PrepareRunner>(async () => ({ ok: true, output: '' }))
+      const m = await team({ prepare: { command: 'p' } }, run)
+      const id = m.open('写文档')
+      await vi.waitFor(() => { expect(m.cards()).toHaveLength(1) }, WAIT)
+      const month = m.h.store.tickets.get(id)!.createdAt.slice(0, 7)
+      expect(m.cards()[0]).toContain(`This ticket's directory is a2a-tickets/${month}/${id} in your workspace (make it if it is missing): keep its files there.`)
+      expect(run).toHaveBeenCalledWith('p', join(m.root, 'session-a'), expect.objectContaining({ SUPERAGENT_TICKET_DIR: '' }), expect.any(Number))
+      expect(readdirSync(join(m.root, 'session-a'))).toEqual([])
+      await m.h.stop()
+    } finally { Object.defineProperty(process, 'platform', { value: platform }) }
+  }, 20_000)
 })
 
 describe('ticket files from the ticket directory', () => {
@@ -125,6 +164,7 @@ describe('ticket files from the ticket directory', () => {
     writeFileSync(join(w, 'secret.md'), 's'); symlinkSync(join(w, 'secret.md'), join(dir, 'link.md'))
     mkdirSync(join(w, 'a2a-tickets', 'not-a-month', ID), { recursive: true }); writeFileSync(join(w, 'a2a-tickets', 'not-a-month', ID, 'x.md'), 'x')
     for (const p of [join(other, 'x.md'), join(dir, '.hidden', 'h.md'), join(dir, 'link.md'), join(w, 'a2a-tickets', 'not-a-month', ID, 'x.md')]) expect(() => readTicketFileSources(w, ID, [p])).toThrow()
+    expect(() => readTicketFileSources(w, ID, [join(other, 'x.md')])).toThrow('source-ticket-mismatch') // another ticket's directory, not this one's to share
   })
   it('are not read through a linked month folder', () => {
     const outside = ws()

@@ -17,10 +17,11 @@
  * ran what and where each ticket belongs.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/executor
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
+import { HeldDir, heldDirs } from './held-dir.ts'
 import { noteCardLine, noteInputLine, proxyOfTrigger, proxySignature, type NoteAuthor } from './note-author.ts'
 import { ticketStage, waitsForPerson, type Assignment, type Engine, type Executor, type PolicyEffect, type Ticket, type TicketInput } from '../upstream/dsh-superagent/src/core/index.ts'
 
@@ -753,15 +754,18 @@ export class MemberExecutor implements Executor {
   workspaceFor(member: string, ticketId: string): string | undefined { const b = this.bindingFor(member, ticketId); return b ? this.assignmentWorkspaces[b.assignmentId + ':' + b.member] : undefined }
   private captureWorkspace(assignmentId: string, member: string): void { const cwd = this.d.workspaceOf?.(member); if (typeof cwd === 'string' && isAbsolute(cwd)) { try { this.assignmentWorkspaces[assignmentId + ':' + member] = realpathSync(cwd) } catch { /* unknown source scope stays closed */ } } }
   /**
-   * #1420 A: the ticket directory a member is told to use. A local member's is made in its workspace before the card goes
-   * out; a remote member, or a workspace where it cannot be made, gets the same path relative to its own workspace.
+   * #1420 A: the ticket directory a member is told to use, if any. A local member's is made in its workspace
+   * before the card goes out and named only once made: where it cannot be (a link or a file in the way, no workspace),
+   * the card names none rather than that path. A remote member, and any member where the host holds no directory open
+   * (Windows), is told the path in its own workspace, to make itself under its own sandbox. An id that cannot stand as
+   * a path segment gets none.
    */
-  private ticketDirFor(ticket: Ticket, member: string): string {
-    if (!member.startsWith('session-')) return ticketDirRelative(ticket)
+  private ticketDirFor(ticket: Ticket, member: string): string | undefined {
+    if (!member.startsWith('session-') || !heldDirs()) return ticketDirRelative(ticket)
     const workspace = this.d.workspaceOf?.(member)
     const made = makeTicketDir(workspace, ticket, member, this.d.team)
-    if (made === undefined && typeof workspace === 'string' && workspace !== '') this.d.logger.warn('superagent: ticket %s directory not made in the workspace of %s', ticket.id, member)
-    return made ?? ticketDirRelative(ticket)
+    if (made === undefined && typeof workspace === 'string' && workspace !== '') this.d.logger.warn('superagent: ticket %s directory not made in the workspace of %s; its card names none', ticket.id, member)
+    return made
   }
   /** Every binding (for the workbench). */
   list(): readonly Binding[] { return [...this.bindings, ...this.parked] }
@@ -2109,7 +2113,8 @@ export class MemberExecutor implements Executor {
     if (ticket === undefined) return
     if (preparing === 'no-workspace') { fail(`prepare command not run: member ${member} has no workspace directory`); return }
     const name = ticket.execution?.name ?? ticket.id
-    const ticketDir = makeTicketDir(preparing.cwd, ticket, member, this.d.team) ?? join(preparing.cwd, ...ticketDirRelative(ticket).split('/'))
+    // #1420 A: the directory the host made, or '' where it made none: never a path it did not make and check.
+    const ticketDir = makeTicketDir(preparing.cwd, ticket, member, this.d.team) ?? ''
     const env = { SUPERAGENT_TICKET_ID: ticket.id, SUPERAGENT_TICKET_NAME: name, SUPERAGENT_TICKET_DIR: ticketDir, SUPERAGENT_REPO: this.ticketRepos[ticket.id] ?? '', SUPERAGENT_MEMBER: member }
     const result = await (this.d.runPrepare ?? defaultPrepare)(preparing.command, preparing.cwd, env, preparing.timeoutMs)
     if (this.closed) return
@@ -2472,8 +2477,12 @@ const TICKET_DIR_WRITER = 'superagent host (#1420)'
 /** A ticket id that may stand as one path segment (never `.` or `..`); the same rule ticket files read by. */
 const TICKET_DIR_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/
 
-/** #1420 A: a ticket's own directory, relative to the member's workspace: a2a-tickets/<yyyy-mm it was created>/<ticket id>. */
-export function ticketDirRelative(ticket: Pick<Ticket, 'id' | 'createdAt'>): string {
+/**
+ * #1420 A: a ticket's own directory, relative to the member's workspace: a2a-tickets/<yyyy-mm it was created>/<ticket id>;
+ * undefined for an id that cannot stand as one path segment. Every path to a ticket's directory is built here.
+ */
+export function ticketDirRelative(ticket: Pick<Ticket, 'id' | 'createdAt'>): string | undefined {
+  if (!TICKET_DIR_ID.test(ticket.id)) return undefined
   const created = typeof ticket.createdAt === 'string' && /^\d{4}-\d{2}/.test(ticket.createdAt) ? ticket.createdAt : new Date().toISOString()
   return `${TICKET_DIR_FOLDER}/${created.slice(0, 7)}/${ticket.id}`
 }
@@ -2481,37 +2490,38 @@ export function ticketDirRelative(ticket: Pick<Ticket, 'id' | 'createdAt'>): str
 /**
  * #1420 A: make a local member's ticket directory, with a ticket.json that names the ticket, the team ('' is the primary
  * team, as the stock sweep writes it), the member and when it was created (never its title). Returns the absolute path,
- * or undefined when the workspace is unknown or not a directory, or when a link or a file stands on the way under it,
- * or when the directory made does not resolve to its place under the workspace (a level swapped for a link meanwhile):
- * nothing is written through a link and no such path is handed out. What is already there stays as it is.
+ * or undefined when the workspace is unknown or not a directory, when a link or a file stands on the way under it, when
+ * the host cannot hold a directory open here (held-dir.ts), or when the path no longer leads to what was made. Each
+ * level is made in the one held before it and ticket.json in the last, so nothing is made or written outside the
+ * workspace whatever a level is swapped for meanwhile; the path is handed out only after it is checked to lead there.
+ * What is already there stays as it is.
  */
 export function makeTicketDir(workspace: string | undefined, ticket: Pick<Ticket, 'id' | 'createdAt'>, member: string, team = ''): string | undefined {
-  if (typeof workspace !== 'string' || !isAbsolute(workspace) || !TICKET_DIR_ID.test(ticket.id)) return undefined
+  const relative = ticketDirRelative(ticket)
+  if (relative === undefined || typeof workspace !== 'string' || !isAbsolute(workspace)) return undefined
+  const parts = relative.split('/')
+  let real: string
+  try { real = realpathSync(workspace) } catch { return undefined } // the workspace's own path may go through links: the host's layout
+  const root = HeldDir.open(real)
+  if (root === undefined) return undefined
+  const held = [root]
   try {
-    if (!statSync(workspace).isDirectory()) return undefined
-    const parts = ticketDirRelative(ticket).split('/')
-    let at = workspace
     for (const part of parts) {
-      at = join(at, part)
-      const st = lstatSync(at, { throwIfNoEntry: false })
-      if (st === undefined) { mkdirSync(at); continue } // one level at a time: a link raced in at this level makes mkdir fail
-      if (st.isSymbolicLink() || !st.isDirectory()) return undefined
+      const next = held.at(-1)!.child(part, true)
+      if (next === undefined) return undefined
+      held.push(next)
     }
-    // A level checked above and swapped for a link before the next mkdir would have taken the rest elsewhere: the made
-    // directory must resolve to where it was meant to be before anything is written in it or its path handed out. The
-    // workspace's own path may go through links (the host's layout); below it, none.
-    if (realpathSync(at) !== join(realpathSync(workspace), ...parts)) return undefined
     const manifest = { ticketId: ticket.id, team, member, createdAt: ticket.createdAt, writtenBy: TICKET_DIR_WRITER }
-    try { writeFileSync(join(at, 'ticket.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx' }) } catch { /* already there, or not writable: the directory still serves */ }
-    return at
-  } catch { return undefined }
+    held.at(-1)!.create('ticket.json', JSON.stringify(manifest, null, 2) + '\n') // false: already there, or not writable; the directory still serves
+    return held.every((dir, i) => dir.isAt(join(real, ...parts.slice(0, i)))) ? join(workspace, ...parts) : undefined
+  } finally { for (const dir of held) dir.close() }
 }
 
 /** The first message a member gets for a ticket: what it may do, bounded by its Mandate, and how to report. */
 export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trigger'], repo?: string, notes: readonly string[] = [], pending: readonly string[] = [], run?: string, decisionCards: readonly string[] = [], opts: { readonly a2aRoot?: boolean; readonly ticketDir?: string } = {}): string {
   const origin = trigger(ticket.origin.triggerId)
   const name = ticket.execution?.name ?? ticket.id
-  const ticketDir = opts.ticketDir ?? ticketDirRelative(ticket)
+  const ticketDir = opts.ticketDir
   // #909 §3.4: choose tool names structurally at system instruction lines only; NEVER regex-rewrite user title/scope/request text.
   const t = opts.a2aRoot === true ? MEMBER_A2A_TOOLS : MEMBER_LEGACY_TOOLS
   return [
@@ -2529,7 +2539,7 @@ export function assignmentCard(ticket: Ticket, trigger: MemberExecutorDeps['trig
     origin === undefined ? '(the original message is not readable)' : origin.text,
     '',
     ...(pending.length > 0 ? [...pending, ''] : []),
-    `Work in your own workspace. This ticket's directory is ${ticketDir}${isAbsolute(ticketDir) ? '' : ' in your workspace (make it if it is missing)'}: keep its files there. For git work, create a worktree at .worktrees/${name} in the checkout instead and list .worktrees/ in the checkout's .git/info/exclude, so the checkout stays clean (your sandbox writes only inside your workspace: a path beside the checkout is refused). Earlier tickets' directories are under ${TICKET_DIR_FOLDER}/<yyyy-mm>/<ticket id>/. Stay within the scope; derive what to do from the request yourself.`,
+    `Work in your own workspace.${ticketDir === undefined ? '' : ` This ticket's directory is ${ticketDir}${isAbsolute(ticketDir) ? '' : ' in your workspace (make it if it is missing)'}: keep its files there.`} For git work, create a worktree at .worktrees/${name} in the checkout${ticketDir === undefined ? '' : ' instead'} and list .worktrees/ in the checkout's .git/info/exclude, so the checkout stays clean (your sandbox writes only inside your workspace: a path beside the checkout is refused). Earlier tickets' directories are under ${TICKET_DIR_FOLDER}/<yyyy-mm>/<ticket id>/. Stay within the scope; derive what to do from the request yourself.`,
     ...(opts.a2aRoot === true ? [MEMBER_A2A_HINT] : []),
     `Do not open sessions, subagents, or A2A routes. Report with ${t.report}, naming ticket_id ${ticket.id}. When you hand off (a result, a question, waiting, blocked) you may get another ticket; a later [superagent input] brings this one back:`,
     '- progress while you work only when something changed for the person; waiting when you wait for a Trigger;',
