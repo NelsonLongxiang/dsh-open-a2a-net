@@ -121,6 +121,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { FollowupDelivery } from './followup-delivery.ts'
+import { ParkedFollowups, resumeParkedFollowups } from './parked-followups.ts'
 
 // The a2a relay producer's own message-source kind: upstream 0.1.7 removed the
 // shared catch-all 'plugin' kind, so producers declare their own. Historical
@@ -1379,6 +1380,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
     wakeCoordinator.enqueue(id, path, priority)
+  // #1416: follow-ups a host exit left queued on an idle session, with no turn to take them.
+  const parkedFollowups = new ParkedFollowups(() => config.parkedFollowupGraceMs)
 
   /**
    * Why a cold-team wake produced no flight — the failure shapes the
@@ -2489,7 +2492,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -4718,6 +4721,63 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         })
       }),
     }), 'a2a: task cancel route')
+
+    // #1416: wake a session whose next-turn queue holds parked A2A follow-ups, so its driver takes
+    // them in order. Loads a cold session first through the wake coordinator (its guards apply).
+    // Delivery is the operator's call: nothing wakes such a session on its own.
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/__dsh_a2a/followups/resume',
+      handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
+        readJsonBody(req, res, (body) => {
+          const answer = (status: number, payload: Record<string, JsonValue>): void => {
+            const text = JSON.stringify(payload)
+            res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) })
+            res.end(text)
+          }
+          const fields = body as Record<string, unknown>
+          const id = typeof fields.session === 'string' ? fields.session.trim() : ''
+          if (id === '') {
+            answer(400, { ok: false, code: 'followups-resume-input', error: 'session is required: a full local session id', next: hostControlRouteRefusalNext('followups-resume-input') })
+            return
+          }
+          if (archivedSessionFilter()?.(id) === true) {
+            answer(409, { ok: false, code: 'followups-resume-archived', error: 'the session is archived', next: hostControlRouteRefusalNext('followups-resume-archived') })
+            return
+          }
+          void (async () => {
+            let agent = liveRoots.get(id)
+            if (agent === undefined) {
+              const flight = materializeOnce(id)
+              if (flight === undefined) {
+                answer(409, { ok: false, code: 'followups-resume-not-loaded', error: 'the host has no wake face to load the session', next: hostControlRouteRefusalNext('followups-resume-not-loaded') })
+                return
+              }
+              try {
+                agent = await flight
+              } catch (error) {
+                answer(409, { ok: false, code: 'followups-resume-not-loaded', error: error instanceof Error ? error.message : String(error), next: hostControlRouteRefusalNext('followups-resume-not-loaded') })
+                return
+              }
+            }
+            const outcome = resumeParkedFollowups(agent, () => { markLineage(agent, 'relay') })
+            if (!outcome.ok && outcome.code === 'running') {
+              answer(409, { ok: false, code: 'followups-resume-running', error: outcome.error, next: hostControlRouteRefusalNext('followups-resume-running') })
+              return
+            }
+            if (!outcome.ok) {
+              answer(500, { ok: false, code: 'followups-resume-failed', error: outcome.error, next: hostControlRouteRefusalNext('followups-resume-failed') })
+              return
+            }
+            if (outcome.woken) logger.info('a2a: woke %s for %d parked follow-up(s)', id8(id), outcome.parked.length)
+            answer(200, { ok: true, session: id, woken: outcome.woken, parked: [...outcome.parked] })
+          })().catch((error: unknown) => {
+            if (!res.headersSent) answer(500, { ok: false, code: 'followups-resume-failed', error: error instanceof Error ? error.message : String(error), next: hostControlRouteRefusalNext('followups-resume-failed') })
+            else if (!res.writableEnded) res.end()
+          })
+        })
+      }),
+    }), 'a2a: parked follow-up resume route')
 
     // Quick dispatch (0.6.9, design docs/design/quick-dispatch-l3.md): a
     // human at the workbench sends one message to a team without opening a

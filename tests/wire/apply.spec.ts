@@ -2654,6 +2654,7 @@ describe('a2a plugin module surface', () => {
       wakeOverLimitPolicy: 'skip',
       wakeMaxConcurrent: 0,
       wakeMemoryBudgetMiB: 0,
+      parkedFollowupGraceMs: 60_000,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',
       seatNames: {},

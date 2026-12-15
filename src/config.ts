@@ -248,6 +248,11 @@ export interface Config {
    * When `process.memoryUsage().rss >= wakeMemoryBudgetMiB * 1024 * 1024`, new wakes are deferred/refused instead of risking OOM.
    */
   readonly wakeMemoryBudgetMiB: number
+  /**
+   * #1416: how long an A2A follow-up must stay queued on an idle session before the state face lists it under
+   * `parkedFollowups` (a host exit or Agent disposal leaves such an entry with no turn to take it).
+   */
+  readonly parkedFollowupGraceMs: number
   /** Human-owned stable display labels keyed by full local session id; never a routing identity. */
   readonly seatNames: Record<string, unknown>
   /**
@@ -376,6 +381,7 @@ export const Config: s<Config> = s.object({
   wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
   wakeMaxConcurrent: s.number().min(0).default(0),
   wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(0),
+  parkedFollowupGraceMs: s.number().min(0).default(60_000),
   seatNames: s.dict(s.any()).default({}),
   /**
    * S3 (phase-2 default, owner ruling 2026-09-01): route dispatch checks
