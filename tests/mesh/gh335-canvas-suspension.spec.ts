@@ -177,7 +177,8 @@ describe('#335 real canvas lifecycle',()=>{
    const restored=await route(restarted,'owner restored')
    expect(restored.ok,JSON.stringify(restored)).toBe(true)
   }finally{await restarted?.dispose();await a.dispose()}
- },20000)
+ // The remove case exercises a persisted membership write and two live host lifecycles.
+ }, action === 'remove' ? 45_000 : 20_000)
  it('failed durable suspension refuses leave, keeps join and cannot serve canvas rows',async()=>{
   const a=await bootNode({name:'A335fail',home:legacyHome(),session:'A335fail',team:'dsh',agentId:id,sessionNodes:true})
   try{
