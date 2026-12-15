@@ -1237,6 +1237,7 @@ export class SuperagentHost {
       observerTeam: id => this.isObserver(id) ? team : undefined,
       seat: id => { const role = this.toolRoleOf(id); return role === undefined || this.peerRemote(id) ? undefined : { team, role } },
       turnsOf: id => { try { return this.d.sessionTurns?.(id) } catch { return undefined } },
+      ...(this.d.sessionRecentTurns !== undefined ? { recentTurnsOf: (id: string, opts: { readonly maxTurns: number; readonly includeText: boolean }) => { try { return this.d.sessionRecentTurns?.(id, opts) } catch { return undefined } } } : {}),
       factsOf: id => this.seatFacts(id),
       restricted: id => this.d.restricted?.(id) === true,
       now: () => Date.parse(this.now()),

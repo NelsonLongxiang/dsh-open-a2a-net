@@ -115,6 +115,7 @@ export type ColdWake =
   | { readonly kind: 'flight'; readonly flight: Promise<Agent> }
   | { readonly kind: 'no-face' }
   | { readonly kind: 'archived' }
+  | { readonly kind: 'blocked'; readonly reason: import('../wake-guard.ts').WakeBlockReason; readonly detail: string }
   | { readonly kind: 'no-match' }
 
 /** routeIntoAgent's settled answer (mirrors index.ts's local union). */
@@ -1499,7 +1500,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
                   }
                 }
                 if (wake?.kind === 'no-match' && verifiedHandoff === undefined) { await forwardMiss(noColdMatchText(team)); return }
-                refuseNoWait(wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), false)
+                refuseNoWait(wake?.kind === 'blocked' ? wake.detail : wake?.kind === 'no-face' ? noWakeFaceText(team) : wake?.kind === 'archived' ? archivedColdMatchText(team) : noColdMatchText(team), false)
               }
               await standardMiss()
             }
