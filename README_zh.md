@@ -188,6 +188,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `announce` | `false` | 发布本节点 agent 卡片供 peer 发现。 |
 | `isolated` | `false` | 不向任何对端发请求：取卡、目录扫描、路由、远端日志读取、canvas 变更推送、舰队 canvas-op 中继一律拒绝（gh#193）。`a2a/peers.json` 不动，被拒的请求也不给对端扣分；入站面照常应答；state 面显示 `isolated: true`。供测试与验收主机使用。 |
 | `forwardDirect` | `true` | 从 0.6.38 起默认开启，本机目标未找到时，允许替已验签且在线的本地CLI转发一跳；仍检查发送作用域和跳数预算。A 链接 B 接收成员，B 链接 CLI 并钉住 A；对端不会再转发；显式设 `forwardDirect: false` 恢复 CLI 仅投本机。 |
+| `forwardDirectScopeHint` | `false` | 作用域拒绝 CLI 转发时，提示 home 运维核对原 CLI 与目标是否处于同一有效画布范围。 |
 | `receiptBypassProgressMax` | `20` | 每个欠单任务最多有多少条进度回执可作为「已准入任务的回执」免发送方 team-scope（其余边界固定：确认一次、每个 attention 问题一次且不超过 `receiptBypassAttentionMax` 个、只认回执本身、只发往记录的回执目标、只在欠单期间）；超出的按 team-scope 判并记告警。`0` 有效，表示进度回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
 | `receiptBypassProgressIntervalMs` | `60000` | 同一任务两条这类进度回执的最小间隔；更近的按 team-scope 判并记告警。`0` 有效，表示不限间隔（仍受条数约束）；只有非有限或负值才按默认。极大的有限值等于首条之后不再放行进度。 |
 | `receiptBypassAttentionMax` | `20` | 每个欠单任务最多有多少个不同的 attention 问题可作为「已准入任务的回执」免发送方 team-scope；已放行的问题重发是同一条回执。超出的按 team-scope 判并记告警。`0` 有效，表示 attention 回执一条都不免检；只有非有限或负值才按默认。极大的有限值等于不限。 |
@@ -214,7 +215,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakePrewarmQuietMs` | `5000` | 前台静默窗口：窗口内有唤醒/路由需求（或有出站路由在途）则推迟下一步预热；`0` 关闭时间窗，但有出站路由在途时仍会让路。对账循环（`wakeReconcile`）也按此窗口让路，每轮最多让路 5 次。 |
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
 | `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
-| `wakeExcludeSessions` | `[]` | #990 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过；为空时默认行为不变。 |
+| `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
 | `wakeMaxLogMiB` | `0` | #990 允许唤醒的最大会话历史日志体积（MiB，`0` 表示关闭，默认行为不变）。最新 `session.*.jsonl[.zstd]` 超过该阈值时按 `wakeOverLimitPolicy` 处理。 |
 | `wakeOverLimitPolicy` | `'skip'` | #990 日志超过 `wakeMaxLogMiB` 时的策略：`'skip'` 在启动预热、对账与按需路由唤醒中一律跳过/拒绝；`'defer'` 在启动预热与对账中延后大日志席位（优先唤醒正常席位），按需路由唤醒在不超过 `wakeMemoryBudgetMiB` 且串行排队时可按需唤醒。 |
 | `wakeMaxConcurrent` | `0` | #990 跨全部唤醒路径（启动预热、对账、按需路由唤醒）的可选全局并发唤醒上限；`0`（默认）保持原有按会话 ID 合并、不同 ID 并行的默认行为，设为 `1` 可一次只唤醒一席且前台路由优先。 |
