@@ -47,6 +47,7 @@ export const HIGH_RISK_SEND_ACTION_HELP: Readonly<Record<HighRiskSendKey, Action
         message: str,
         context_id: str,
         async: bool,
+        handoff_task_id: str,
       },
       required: ['team', 'message'],
     },

@@ -31,7 +31,7 @@ export const TICKET_ACTION_HELP: Readonly<Record<TicketPilotAction, ActionHelpSp
     requiredParams: ['kind'],
     paramsSchema: { type: 'object', required: ['kind'], properties: { kind: str, ticket_id: str, card_id: str, task_id: str, session_id: str, since: str, source: str, limit: { type: 'number' }, view: str, turns: { type: 'number' } } },
     sideEffects: 'none',
-    roleNotes: { member: 'kind mine | ticket | card | outbound_result.', observer: 'Also kind team | decisions | context (session_id, view turns|errors, turns 1..20) | health | library | templates | interventions.' },
+    roleNotes: { member: 'kind mine | ticket | card | outbound_result.', observer: 'Also kind team | decisions | context (session_id, view turns|errors, turns 1..20) | health | balance | scorecard | library | templates | interventions.' },
     example: { kind: 'mine' },
   }),
   report: Object.freeze({

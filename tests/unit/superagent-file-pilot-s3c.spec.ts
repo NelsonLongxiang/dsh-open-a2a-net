@@ -129,8 +129,9 @@ describe('#909 S3c role parity, owner blocks, and manifest peerContent', () => {
     expect(seen).toEqual(expected)
 
     for (const [d, a] of FILE_PILOT_ACTIONS) {
-      const key = `${d}/${a}`
-      const outcome = await dispatcher.dispatch(ctx(role), { domain: d, action: a, params: {} })
+      const key = `${d}/${a}` as FilePilotKey
+      const params = FILE_ACTION_HELP[key].example ?? {}
+      const outcome = await dispatcher.dispatch(ctx(role), { domain: d, action: a, params })
       if (expected.includes(key)) {
         expect(outcome.ok, `${String(role)} ${key}`).toBe(true)
       } else {
