@@ -121,7 +121,7 @@ function readLedgerRows(home: string): Array<Record<string, any>> {
 const nodeState = async (node: MeshNode): Promise<any> =>
   await fetch(node.baseUrl + '/__dsh_a2a/state').then(async r => await r.json())
 
-const noForwards = { enabled: true, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 }
+const noForwards = { enabled: true, dispatched: 0, settled: 0, settledOnChain: 0, settledOffChain: 0, refused: 0 }
 
 describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)', () => {
   it('routes sync and async to a remote canvas via owner-host link only under default forwardDirect + enforce and settles receipts in CLI inbox', async () => {
@@ -207,7 +207,7 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
       const forwarded = 'direct-gh57-count-01'
       const out = await runCli(cliHome, ['route', 'beta/canvas/ops', '--task', forwarded, 'count this one'])
       expect(out.code, out.stderr).toBe(0)
-      await vi.waitFor(async () => expect((await nodeState(a)).forward).toEqual({ ...noForwards, settled: 1, settledOnChain: 1 }), { timeout: 10_000 })
+      await vi.waitFor(async () => expect((await nodeState(a)).forward).toEqual({ ...noForwards, dispatched: 1, settled: 1, settledOnChain: 1 }), { timeout: 10_000 })
       // The receiving host forwarded nothing.
       expect((await nodeState(b)).forward).toEqual(noForwards)
 
@@ -228,7 +228,7 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
         expect(row).toMatchObject({ outcome: 'completed' })
         expect(row!.forwarded).toBeUndefined()
       }, { timeout: 10_000 })
-      expect((await nodeState(a)).forward).toEqual({ ...noForwards, settled: 1, settledOnChain: 1 })
+      expect((await nodeState(a)).forward).toEqual({ ...noForwards, dispatched: 1, settled: 1, settledOnChain: 1 })
     } finally {
       await a.dispose()
       await b.dispose()

@@ -9,7 +9,7 @@ import { LayoutStore } from '../../src/layout-store.ts'
 import { CANVAS_MEMBER_CAP, CanvasStore } from '../../src/canvas-store.ts'
 
 type Handler = (req: unknown, res: unknown) => void
-const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'cli-signature-invalid', 'cli-signature-required', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
+const CODES = ['canvas-action', 'canvas-add-member', 'canvas-add-unsaved', 'canvas-cli-member', 'canvas-confirm', 'canvas-exists', 'canvas-failed', 'canvas-home-lookup', 'canvas-member-input', 'canvas-name', 'canvas-remove', 'canvas-remove-failed', 'canvas-remove-member', 'canvas-root', 'canvas-suspended', 'cli-publish', 'cli-signature-invalid', 'cli-signature-required', 'fleet-failed', 'fleet-input', 'fleet-member', 'fleet-peer-http', 'fleet-peer-not-json', 'fleet-peer-untracked', 'join-failed', 'join-session', 'label', 'layout-action', 'layout-document', 'leave-failed', 'no-team', 'read-only']
 const STORE_CODES = ['no-team', 'read-only']
 
 function mount(over: Record<string, unknown> = {}) {
@@ -64,10 +64,35 @@ describe('#282 S1 admin refusals carry one next step', () => {
     expect(await mount().call('/__dsh_a2a/join', { id: 'session-none' })).toEqual({ status: 404, body: { code: 'join-session', error: 'no live session with that id', next: adminRefusalNext('join-session') } })
   })
 
+  it('join that cannot persist joined.json: 503 join-failed and sessionNodes does not mount the node', async () => {
+    const liveRoots = new Map([['session-a', { id: 'session-a' }]])
+    const sessionNodes = new Map()
+    const mountSessionNode = vi.fn((agent: { id: string }) => { sessionNodes.set(agent.id, agent) })
+    const face = mount({
+      liveRoots,
+      sessionNodes,
+      mountSessionNode,
+      joinedSessions: { has: () => false, add: () => { throw new Error('EACCES: read-only') }, remove: () => {} },
+    })
+    expect(await face.call('/__dsh_a2a/join', { id: 'session-a' })).toEqual({ status: 503, body: refusal('join-failed', 'Error: EACCES: read-only') })
+    expect(mountSessionNode).not.toHaveBeenCalled()
+    expect(sessionNodes.has('session-a')).toBe(false)
+  })
+
   it('leave that cannot revoke: 503, the thrown text, and the session stays joined', async () => {
     const face = mount({ revokeCanvasMember: () => { throw new Error('disk full') } })
     expect(await face.call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 503, body: refusal('leave-failed', 'Error: disk full') })
     expect(face.left).not.toHaveBeenCalled()
+  })
+
+  it('leave that cannot persist joined.json: 503 leave-failed and sessionNodes keeps the mounted node', async () => {
+    const sessionNodes = new Map([['session-a', { id: 'session-a' }]])
+    const face = mount({
+      sessionNodes,
+      joinedSessions: { has: () => true, add: () => {}, remove: () => { throw new Error('EACCES: read-only') } },
+    })
+    expect(await face.call('/__dsh_a2a/leave', { id: 'session-a' })).toEqual({ status: 503, body: refusal('leave-failed', 'Error: EACCES: read-only') })
+    expect(sessionNodes.has('session-a')).toBe(true)
   })
 
   it('a leave that works carries neither code nor next', async () => {

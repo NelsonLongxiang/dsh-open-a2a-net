@@ -17,7 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync
 import { readObserverContext, type ObserverContextAudit, type SeatFacts } from './observer-context.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { type Engine, UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
+import { UserError, key, reasonText, ticketStage, waitsForPerson, type Assessor, type Assignment, type Candidate, type OutboundMessage, type Outbox, type Reason, type Ticket, type TicketInput, type Trigger, type ReceiveResult } from '../upstream/dsh-superagent/src/core/index.ts'
 import { JsonRepositories, type StoredMessage } from './store.ts'
 import { applyStateRetention } from './state-retention-runner.ts'
 import { archivedTickets, type ArchiveCache, type ArchivedTicket } from './ticket-dirs.ts'
@@ -308,7 +308,7 @@ function stringsOf(value: unknown, depth = 0, out: string[] = []): string[] {
 
 export class SuperagentHost {
   readonly store: JsonRepositories
-  readonly engine: Engine
+  readonly engine: ThreadRoutedEngine
   private readonly outbox: Outbox
   private settingsValue: TeamSettings
   private readonly settingsPath: string

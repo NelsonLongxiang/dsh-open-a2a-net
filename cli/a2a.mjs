@@ -2533,7 +2533,7 @@ async function main() {
     if (s.settlement != null) console.log(`settlement: mode=${String(s.settlement.mode)} refusalsTotal=${String(s.settlement.refusalsTotal)} offChain=${String(s.settlement.offChain)}`)
     if (s.settlement?.enforceRefused) console.log(`enforce refused: ${String(s.settlement.enforceRefused.reason)}; blockers=${JSON.stringify(s.settlement.enforceRefused.blockers)}`)
     // #57 probe: an older host has no forward block — print nothing rather than a made-up zero.
-    if (s.forward != null) console.log(`forward: ${s.forward.enabled === false ? 'off' : 'on'} settled ${String(s.forward.settled)} (on-chain ${String(s.forward.settledOnChain)}) refused ${String(s.forward.refused)}`)
+    if (s.forward != null) console.log(`forward: ${s.forward.enabled === false ? 'off' : 'on'} dispatched ${String(s.forward.dispatched ?? 0)} settled ${String(s.forward.settled)} (on-chain ${String(s.forward.settledOnChain)}) refused ${String(s.forward.refused)}`)
     return
   }
   if (cmd === 'status') {

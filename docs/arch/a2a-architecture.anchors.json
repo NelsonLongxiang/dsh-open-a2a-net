@@ -3,9 +3,9 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "1f09ccc9ffc99c4eb97d5e9a93f3720f946ecbad92aa09d32d662440f54997d4",
-    "src/faces/admin.ts": "2719babb625155daf009ee2fc94ad345d80ce654983412afc9abef90e8a87268",
-    "src/canvas-store.ts": "7f7edc194f0612e50e73ef731900ae43758d393fde61c91a0d2489be7aba41af",
+    "src/index.ts": "d1d166a66e5f486377b15188b5ea725a62b403fdb62b52e2ac59d71b31c23fd6",
+    "src/faces/admin.ts": "7310611b3300297a3378021f86233dfb25a9cd209b9645ac8b8d6ccf1032a4b6",
+    "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "a181ad1962997da75422236b9e3a78fdcf98f70a0494dabea211c1a1823ac5be",
     "nexus-stage/src/workbench.ts": "807fdf1ac5f4433430e01a69b34f8a70d49cabcb296deaec35c85ea2cefc5d9b",
@@ -14,7 +14,7 @@
     "nexus-stage/src/planning-search.ts": "d6f8b1a54ec36a047454163e6d32b43a124a1965fbbdda7d58fae34f37c2a7eb",
     "nexus-stage/src/planning-card-text.ts": "f54fd2e6238c27e9f4470fd37b5b2f6964da87e6e27a2eba152e9636d48c7690",
     "nexus-stage/src/planning-fit.ts": "cbda0255062632bd412deb2131c7a01e1e16ab9c72d2a70a32c362e108f8c07a",
-    "src/task-ledger.ts": "e516ec2a004690e70736711216b4ae80a306d6491264e3fa4afcae7313d4a46f",
+    "src/task-ledger.ts": "8b0ab08a1f190be4be82cd0438f361884914ccea000b8e82d0fec4287a3067f6",
     "nexus-stage/src/world.ts": "429b26ef1b3578f2d8f2158dbc96f9144da2d050c9db026946f1dcefd1815152",
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
@@ -63,13 +63,13 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4308",
+      "ref": "src/index.ts:4325",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2043",
+      "ref": "src/index.ts:2059",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:2635",
+      "ref": "src/index.ts:2651",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -135,19 +135,19 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:676",
+      "ref": "src/faces/admin.ts:677",
       "expect": "path: '/__dsh_a2a/join',"
     },
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:226",
+      "ref": "src/faces/admin.ts:227",
       "expect": "path: '/__dsh_a2a/state',"
     },
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:4894",
+      "ref": "src/index.ts:4911",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -189,7 +189,7 @@
     {
       "page": "p1-arch",
       "cell": "d7",
-      "ref": "src/faces/admin.ts:416",
+      "ref": "src/faces/admin.ts:417",
       "expect": "activity: recentActivity.slice(),"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6177",
+      "ref": "src/index.ts:6199",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,49 +267,49 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5321",
+      "ref": "src/index.ts:5343",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1437",
+      "ref": "src/index.ts:1461",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3912",
+      "ref": "src/index.ts:3929",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3922",
+      "ref": "src/index.ts:3939",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1437",
+      "ref": "src/index.ts:1461",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/admin.ts:177",
+      "ref": "src/faces/admin.ts:178",
       "expect": "export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void {"
     },
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2541",
+      "ref": "src/index.ts:2557",
       "expect": "registerAdminFaces(webServer, {"
     },
     {
       "page": "p1-arch",
       "cell": "d10",
-      "ref": "src/task-ledger.ts:990",
+      "ref": "src/task-ledger.ts:996",
       "expect": "private trimOwed(): void {"
     },
     {
