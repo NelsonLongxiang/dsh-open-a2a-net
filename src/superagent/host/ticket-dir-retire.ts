@@ -14,7 +14,8 @@
  *  - note-end: a directory in `a2a-tickets` with content stays where it is; its ticket.json gets the end time and outcome.
  *  - keep, with the reason, for everything else.
  *
- * Directories are deleted in those two classes only. Still in use, any of: a DSH schedule or a system timer names the
+ * Directories are deleted in those two classes only; from those that stay, slice 2c (ticket-dir-purge.ts) removes what is
+ * rebuilt on demand and the ticket's tmp/ scratch, in the same pass and before the retirement acts. Still in use, any of: a DSH schedule or a system timer names the
  * ticket (crontab, systemd units), a live seat works in the directory, something under it changed within 24 hours
  * (rebuildable output and .git left out), or a process names the ticket (its cwd, an open file or its command line: Linux
  * /proc). A host that cannot see its processes, or could not read its schedules, removes and moves nothing: there only
@@ -36,6 +37,8 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { TICKET_DIR_WRITER } from './executor.ts'
 import { emptyHeldDir, HeldDir, heldDirs } from './held-dir.ts'
+// Types only: ticket-dir-purge.ts builds on this module, and its step comes in through TicketDirRetirerDeps.purge.
+import type { TicketDirPurgeMode, TicketDirPurger, TicketDirPurgeReport, TicketDirPurgeRow } from './ticket-dir-purge.ts'
 import { TICKET_DIRS_FOLDER, type TicketDirLayout, type TicketDirRow } from './ticket-dirs.ts'
 
 /** off: no pass. report: a pass lists what it would do. act: a pass does it. */
@@ -154,7 +157,7 @@ async function absoluteGitTie(path: string, isDirectory: boolean): Promise<boole
   } catch { return false }
 }
 
-interface Walk {
+export interface Walk {
   /** The newest mtime in the directory, itself included. */
   readonly newest: number
   /** The walk stopped at the cap. */
@@ -166,7 +169,7 @@ interface Walk {
 }
 
 /** Walks a directory by lstat, never following a link, leaving out UNWALKED entries and what lies under them. */
-async function walk(dir: string): Promise<Walk> {
+export async function walk(dir: string): Promise<Walk> {
   let newest = (await lstat(dir)).mtimeMs, seen = 0, selfLinks = 0, nested = 0
   const stack = [dir]
   while (stack.length > 0) {
@@ -300,7 +303,7 @@ export function scheduleTicketIds(items: readonly unknown[]): Set<string> {
 }
 
 /** The row's directory by its canonical path, when that is where the row says it is: no link anywhere under its root. */
-async function placed(row: TicketDirRow): Promise<{ readonly path: string; readonly root: string } | undefined> {
+export async function placed(row: TicketDirRow): Promise<{ readonly path: string; readonly root: string } | undefined> {
   const rel = relative(row.root, row.path)
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
   try {
@@ -356,7 +359,7 @@ export interface TicketDirLook {
 }
 
 /** Why something still holds a ticket's directory, '' when nothing does. `removing`: also what a removal or a move needs. */
-function holder(ticketId: string, path: string, look: TicketDirLook, removing: boolean): string {
+export function holder(ticketId: string, path: string, look: TicketDirLook, removing: boolean): string {
   if (look.scheduledIds?.has(ticketId) === true) return 'referenced'
   if (look.seatCwds.some(cwd => within(cwd, path))) return 'seat-cwd'
   if (!removing) return ''
@@ -446,7 +449,7 @@ const endOf = (row: TicketDirRow): Record<string, string> => ({ endedAt: row.end
 const json = (value: unknown): string => JSON.stringify(value, null, 2) + '\n'
 
 /** Holds `root` and each of `parts` below it, never following a link (made first when `make`); undefined, with all closed, when one cannot be held. */
-function holdChain(root: string, parts: readonly string[], make = false): HeldDir[] | undefined {
+export function holdChain(root: string, parts: readonly string[], make = false): HeldDir[] | undefined {
   const first = HeldDir.open(root)
   if (first === undefined) return undefined
   const held = [first]
@@ -458,7 +461,7 @@ function holdChain(root: string, parts: readonly string[], make = false): HeldDi
   return held
 }
 /** Whether the canonical path still leads, level by level, to the directories held. */
-const stillAt = (root: string, parts: readonly string[], held: readonly HeldDir[]): boolean => held.every((dir, i) => dir.isAt(join(root, ...parts.slice(0, i))))
+export const stillAt = (root: string, parts: readonly string[], held: readonly HeldDir[]): boolean => held.every((dir, i) => dir.isAt(join(root, ...parts.slice(0, i))))
 
 /** A worktree's entry in its repository (entryPath), from the .git file read through the worktree held. */
 function adminEntry(dir: HeldDir, wt: string, root: string, gitDir: string): { readonly path: string; readonly parts: readonly string[]; readonly name: string } | undefined {
@@ -579,6 +582,8 @@ export interface TicketDirRetireReport {
   readonly processScan: boolean
   readonly counts: TicketDirRetireCounts
   readonly rows: readonly TicketDirOutcome[]
+  /** #1420 slice 2c: what the purge listed or removed (ticket-dir-purge.ts); absent when it is off. */
+  readonly purge?: TicketDirPurgeReport
 }
 
 /** What admin state shows: the three numbers of the design's end state, from the last pass. */
@@ -590,6 +595,19 @@ export interface TicketDirRetireState {
   readonly blocked?: number
   /** Directories retired since 00:00 UTC (removed, deleted, moved or noted), counted since the host started. */
   readonly retiredToday: number
+  /** #1420 slice 2c; absent when the purge is off. */
+  readonly purge?: TicketDirPurgeState
+}
+
+/** The purge's part of admin state. */
+export interface TicketDirPurgeState {
+  readonly mode: TicketDirPurgeMode
+  /** From the last pass: targets a `report` pass would remove. */
+  readonly planned?: number
+  /** Targets removed since 00:00 UTC, counted since the host started. */
+  readonly purgedToday: number
+  /** What those removals freed on disk, in bytes. */
+  readonly freedBytesToday: number
 }
 
 function tally(outcomes: readonly TicketDirOutcome[]): TicketDirRetireCounts {
@@ -619,6 +637,8 @@ export interface TicketDirRetirerDeps {
   readonly git?: TicketDirGit
   readonly now?: () => number
   readonly log?: (line: string) => void
+  /** #1420 slice 2c: the purge step (ticket-dir-purge.ts ticketDirPurger); absent: no purge. */
+  readonly purge?: TicketDirPurger
 }
 
 const turn = (): Promise<void> => new Promise(done => setImmediate(done))
@@ -629,6 +649,8 @@ export class TicketDirRetirer {
   private last: TicketDirRetireReport | undefined
   private day = ''
   private retired = 0
+  private purged = 0
+  private freed = 0
 
   constructor(private readonly d: TicketDirRetirerDeps) {}
 
@@ -655,6 +677,14 @@ export class TicketDirRetirer {
       mode: this.d.mode(),
       ...(last !== undefined ? { lastPassAt: last.finishedAt, directories: last.counts.total, blocked: last.counts.blocked } : {}),
       retiredToday: this.day === today ? this.retired : 0,
+      ...(this.d.purge !== undefined ? {
+        purge: {
+          mode: this.d.purge.mode(),
+          ...(last?.purge !== undefined ? { planned: last.purge.counts.planned } : {}),
+          purgedToday: this.day === today ? this.purged : 0,
+          freedBytesToday: this.day === today ? this.freed : 0,
+        },
+      } : {}),
     }
   }
 
@@ -681,9 +711,30 @@ export class TicketDirRetirer {
       decisions.push(await judgeTicketDir(row, judging, taken))
       await turn()
     }
-    let outcomes: TicketDirOutcome[]
     // Windows: the host changes nothing in a workspace (held-dir.ts), so an `act` pass there only reports.
     const acting = mode === 'act' && heldDirs()
+    // #1420 slice 2c: what may go from the directories this pass leaves where they are (ticket-dir-purge.ts).
+    const purger = this.d.purge
+    const purgeMode = purger?.mode() ?? 'off'
+    const purgeRows: TicketDirPurgeRow[] = []
+    if (purger !== undefined && purgeMode !== 'off') {
+      for (const [index, row] of rows.entries()) {
+        purgeRows.push(await purger.judge(row, decisions[index] as TicketDirDecision, judging, acting))
+        await turn()
+      }
+    }
+    const purging = purger !== undefined && purgeMode === 'act' && heldDirs()
+    // The purge goes first: a note-end after it still acts, while its write before the purge would hold the directory a day.
+    if (purger !== undefined && purging && purgeRows.some(judged => judged.targets.some(target => target.status === 'planned'))) {
+      const fresh = await look()
+      const pacing = purger.pacing()
+      for (const [index, judged] of purgeRows.entries()) {
+        if (!judged.targets.some(target => target.status === 'planned')) continue
+        purgeRows[index] = await purger.act(rows[index] as TicketDirRow, judged, fresh, pacing)
+        await turn()
+      }
+    }
+    let outcomes: TicketDirOutcome[]
     if (acting && decisions.some(decision => decision.action !== 'keep')) {
       const acting = await look()
       outcomes = []
@@ -696,14 +747,22 @@ export class TicketDirRetirer {
     }
     const finished = now()
     const day = new Date(finished).toISOString().slice(0, 10)
-    if (day !== this.day) { this.day = day; this.retired = 0 }
+    if (day !== this.day) { this.day = day; this.retired = 0; this.purged = 0; this.freed = 0 }
     const counts = tally(outcomes)
     this.retired += counts.done
-    const report: TicketDirRetireReport = { mode: acting ? 'act' : 'report', at: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), processScan: judging.processIds !== undefined, counts, rows: outcomes }
+    const purge: TicketDirPurgeReport | undefined = purger === undefined || purgeMode === 'off' ? undefined : { mode: purging ? 'act' : 'report', counts: purger.tally(purgeRows), rows: purgeRows }
+    if (purge !== undefined) { this.purged += purge.counts.done; this.freed += purge.counts.freedBytes }
+    const report: TicketDirRetireReport = { mode: acting ? 'act' : 'report', at: new Date(started).toISOString(), finishedAt: new Date(finished).toISOString(), processScan: judging.processIds !== undefined, counts, rows: outcomes, ...(purge !== undefined ? { purge } : {}) }
     this.last = report
     this.d.log?.(acting
       ? `superagent: ticket directories (act): ${String(counts.total)} listed, ${String(counts.done)} retired, ${String(counts.skipped)} skipped, ${String(counts.failed)} failed, ${String(counts.blocked)} blocked`
       : `superagent: ticket directories (report${mode === 'act' ? ': this host cannot hold directories open' : ''}): ${String(counts.total)} listed, ${String(counts.planned)} to retire, ${String(counts.blocked)} blocked`)
+    if (purge !== undefined) {
+      const c = purge.counts
+      this.d.log?.(purging
+        ? `superagent: ticket directories, purge (act): ${String(c.done)} removed, ${String(c.skipped)} skipped, ${String(c.failed)} failed; ${String(c.removedEntries)} entries, ${String(Math.round(c.freedBytes / 1_048_576))} MiB freed`
+        : `superagent: ticket directories, purge (report${purgeMode === 'act' ? ': this host cannot hold directories open' : ''}): ${String(c.planned)} to remove in ${String(c.directories)} directories`)
+    }
     return report
   }
 }

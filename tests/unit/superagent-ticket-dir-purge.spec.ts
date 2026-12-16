@@ -1,0 +1,391 @@
+// @vitest-environment node
+/**
+ * #1420 slice 2c (docs/design/superagent-ticket-dirs.md): 24 hours after its ticket ended, a ticket's work directory loses
+ * its rebuildable middleware and the scratch in its own tmp/, on the conditions of a removal in slice 2b. Documents, data,
+ * evidence, other tickets' directories, repositories and anything git tracks stay. Real directories and git.
+ */
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { actOnTicketDirPurge, judgeTicketDirPurge, purgePacing, tallyPurge, ticketDirPurger, type TicketDirPurgeRow } from '../../src/superagent/host/ticket-dir-purge.ts'
+import { judgeTicketDir, runGit, TicketDirRetirer, type TicketDirDecision, type TicketDirLook } from '../../src/superagent/host/ticket-dir-retire.ts'
+import { ticketDirsView, type TicketDirLayout, type TicketDirRow, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
+
+const HOUR = 3_600_000
+const DAY = 24 * HOUR
+const T0 = Date.now()
+/** Every pass below looks three days after the files were written: past the 24-hour windows. */
+const LATER = T0 + 3 * DAY
+const ENDED = new Date(T0 - HOUR).toISOString()
+const CREATED = '2026-11-20T08:00:00.000Z'
+
+const newId = (): string => randomBytes(16).toString('hex')
+const dir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)))
+const git = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+const look = (over: Partial<TicketDirLook> = {}): TicketDirLook => ({ now: LATER, processIds: new Set(), scheduledIds: new Set(), seatCwds: [], git: runGit, ...over })
+const row = (root: string, path: string, layout: TicketDirLayout, ticketId: string, over: Partial<TicketDirRow> = {}): TicketDirRow =>
+  ({ ticketId, path, root, layout, state: 'ended', team: '', createdAt: CREATED, endedAt: ENDED, outcome: 'done', ...over })
+const keep = (r: TicketDirRow, reason = 'clone'): TicketDirDecision => ({ ticketId: r.ticketId, path: r.path, layout: r.layout, action: 'keep', reason })
+const ended = (endedAt = ENDED): TicketLedgerEntry => ({ state: 'ended', team: '', createdAt: CREATED, endedAt, outcome: 'done' })
+
+type Tree = Record<string, string | { link: string } | null>
+/** Writes `tree` under `base`: a file's text, a link's target, or null for a directory. */
+function make(base: string, tree: Tree): void {
+  for (const [rel, what] of Object.entries(tree)) {
+    const path = join(base, rel)
+    mkdirSync(dirname(path), { recursive: true })
+    if (what === null) mkdirSync(path, { recursive: true })
+    else if (typeof what === 'string') writeFileSync(path, what)
+    else symlinkSync(what.link, path)
+  }
+}
+const there = (base: string, rel: string): boolean => { try { lstatSync(join(base, rel)); return true } catch { return false } }
+/** Sets the times of `path` and of everything under it, links as themselves, to `at`. */
+function age(path: string, at: Date): void {
+  if (lstatSync(path).isDirectory()) for (const name of readdirSync(path)) age(join(path, name), at)
+  lutimesSync(path, at, at)
+}
+
+/** A ticket's directory in a2a-tickets: middleware, a tmp/ of scratch and of what it keeps, and what the purge never takes. */
+function ticketDir(root: string, id: string, other = newId()): string {
+  const path = join(root, 'a2a-tickets', '2026-11', id)
+  const outside = join(root, 'outside')
+  make(root, { 'outside/keep.bin': 'outside\n' })
+  make(path, {
+    'notes.md': 'work\n',
+    'node_modules/pkg/index.js': 'x\n',
+    'node_modules/pkg/node_modules/dep/index.js': 'y\n',
+    'node_modules/.bin/tool': { link: join(outside, 'keep.bin') },
+    'app/.venv/bin/python': 'py\n',
+    'app/src/__pycache__/m.pyc': 'pyc\n',
+    'reports/node_modules/kept.js': 'evidence\n',
+    [`${other}/node_modules/other.js`]: 'another ticket\n',
+    'build/node_modules/out.js': 'built\n',
+    'lib/node_modules': { link: outside },
+    'tmp/scratch.log': 'scratch\n',
+    'tmp/data.csv': 'a,b\n',
+    'tmp/run.db-wal': 'wal\n',
+    'tmp/cache/blob.bin': 'blob\n',
+    'tmp/evidence/shot.bin': 'evidence\n',
+    'tmp/交付/x.bin': 'deliverable\n',
+    'tmp/reports': { link: outside },
+    'tmp/out.lnk': { link: join(outside, 'keep.bin') },
+    'tmp/clone/.git/HEAD': 'ref: refs/heads/main\n',
+    'tmp/clone/x.tmp': 'in a repository\n',
+    'tmp/node_modules/z.js': 'z\n',
+  })
+  return path
+}
+/** What the purge removes from ticketDir, and what it leaves there. */
+const GONE = ['node_modules', 'app/.venv', 'app/src/__pycache__', 'tmp/node_modules', 'tmp/scratch.log', 'tmp/cache', 'tmp/out.lnk']
+const LEFT = ['notes.md', 'app/src', 'reports/node_modules/kept.js', 'build/node_modules/out.js', 'lib/node_modules', 'tmp', 'tmp/data.csv', 'tmp/run.db-wal', 'tmp/evidence/shot.bin', 'tmp/交付/x.bin', 'tmp/reports', 'tmp/clone/x.tmp', 'tmp/clone/.git/HEAD']
+/** Entries those removals take: node_modules 8, .venv 3, __pycache__ 2, tmp/node_modules 2, from tmp/ 4. */
+const REMOVED = 19
+
+const planned = (judged: TicketDirPurgeRow): string[] => judged.targets.filter(t => t.status === 'planned').map(t => `${t.class}:${t.path}`).sort()
+
+describe('purging an ended ticket\'s work directory', () => {
+  it('leaves a directory it is not to look at: open, unknown, no end, within 24 hours, held, unseen, retiring or changed', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = ticketDir(root, id)
+    const r = row(root, path, 'ticket-dir', id)
+    const reason = async (over: Partial<TicketDirRow>, l: Partial<TicketDirLook> = {}, decision = keep(r), acting = false): Promise<string> =>
+      (await judgeTicketDirPurge({ ...r, ...over }, decision, look(l), acting)).reason
+    expect(await reason({ state: 'open', endedAt: undefined })).toBe('open')
+    expect(await reason({ state: 'unknown', endedAt: undefined })).toBe('unknown')
+    expect(await reason({ endedAt: undefined })).toBe('end-unknown')
+    expect(await reason({ endedAt: 'not a time' })).toBe('end-unknown')
+    expect(await reason({ endedAt: new Date(LATER - 23 * HOUR).toISOString() })).toBe('grace')
+    expect(await reason({ endedAt: new Date(LATER - 25 * HOUR).toISOString() })).toBe('')
+    expect(await reason({}, { scheduledIds: new Set([id]) })).toBe('referenced')
+    expect(await reason({}, { seatCwds: [join(path, 'app')] })).toBe('seat-cwd')
+    expect(await reason({}, { processIds: new Set([id]) })).toBe('in-use')
+    expect(await reason({}, { processIds: undefined })).toBe('process-scan-unavailable')
+    expect(await reason({}, { scheduledIds: undefined })).toBe('schedules-unreadable')
+    expect(await reason({}, {}, keep(r, 'ticket-json-foreign'))).toBe('ticket-json-foreign')
+    // A directory the retirement removes, deletes or moves this pass is left to it; one it only lists is not.
+    for (const action of ['move', 'remove-worktree', 'delete-empty'] as const) {
+      expect(await reason({}, {}, { ...keep(r), action, reason: '' }, true)).toBe('retiring')
+      expect(await reason({}, {}, { ...keep(r), action, reason: '' }, false)).toBe('')
+    }
+    expect(await reason({}, {}, { ...keep(r), action: 'note-end', reason: '' }, true)).toBe('')
+    // A change within 24 hours anywhere but in middleware and .git holds the whole directory.
+    utimesSync(join(path, 'tmp', 'evidence', 'shot.bin'), new Date(LATER - HOUR), new Date(LATER - HOUR))
+    expect(await reason({})).toBe('recent-write')
+    // Not the canonical path: a link on the way.
+    symlinkSync(path, join(root, 'via-link'))
+    expect(await reason({ path: join(root, 'via-link') })).toBe('not-canonical')
+    // Nothing to take.
+    const bare = newId(), barePath = join(root, bare)
+    make(barePath, { 'notes.md': 'work\n' })
+    expect((await judgeTicketDirPurge(row(root, barePath, 'root', bare), keep(r), look(), false)).reason).toBe('nothing-to-purge')
+  })
+
+  it('lists the outermost middleware and the ticket\'s tmp/, and nothing under evidence, other tickets, build output or links', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = ticketDir(root, id)
+    const r = row(root, path, 'ticket-dir', id)
+    const judged = await judgeTicketDirPurge(r, await judgeTicketDir(r, look()), look(), true)
+    expect(judged.reason).toBe('')
+    expect(planned(judged)).toEqual([
+      `middleware:${join(path, 'app', '.venv')}`, `middleware:${join(path, 'app', 'src', '__pycache__')}`,
+      `middleware:${join(path, 'node_modules')}`, `middleware:${join(path, 'tmp', 'node_modules')}`, `tmp:${join(path, 'tmp')}`,
+    ])
+    expect(judged.targets.every(t => t.repo === '' && t.removedEntries === 0 && t.freedBytes === 0)).toBe(true)
+    // Judging changes nothing.
+    for (const rel of [...GONE, ...LEFT]) expect(there(path, rel), rel).toBe(true)
+  })
+
+  it('removes them through held directories, keeps what tmp/ keeps, and never follows a link', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), other = newId(), path = ticketDir(root, id, other)
+    const r = row(root, path, 'ticket-dir', id)
+    const judged = await judgeTicketDirPurge(r, keep(r, 'noted'), look(), true)
+    const pauses: number[] = []
+    const pacing = purgePacing({ pauseEvery: 5, pause: async () => { pauses.push(pacing.left) } })
+    const acted = await actOnTicketDirPurge(r, judged, look(), pacing)
+    expect(acted.targets.map(t => [t.class, t.status, t.detail])).toEqual(expect.arrayContaining([['middleware', 'done', ''], ['tmp', 'done', '']]))
+    expect(acted.targets.every(t => t.status === 'done')).toBe(true)
+    for (const rel of GONE) expect(there(path, rel), rel).toBe(false)
+    for (const rel of LEFT) expect(there(path, rel), rel).toBe(true)
+    expect(there(path, `${other}/node_modules/other.js`)).toBe(true)
+    // Links were removed as links: what they named is untouched.
+    expect(readFileSync(join(root, 'outside', 'keep.bin'), 'utf8')).toBe('outside\n')
+    const counts = tallyPurge([acted])
+    expect(counts).toMatchObject({ directories: 1, done: 5, planned: 0, skipped: 0, failed: 0, removedEntries: REMOVED })
+    expect(counts.freedBytes).toBeGreaterThan(0)
+    expect(acted.targets.find(t => t.class === 'tmp')?.removedEntries).toBe(4)
+    expect(acted.targets.find(t => t.path === join(path, 'node_modules'))?.removedEntries).toBe(8)
+    // A pause after every five entries, the budget counted down as it went.
+    expect(pauses).toHaveLength(Math.floor(REMOVED / 5))
+    expect(pacing.left).toBe(200_000 - REMOVED)
+    // A second pass finds nothing more to take.
+    const again = await judgeTicketDirPurge(r, keep(r, 'noted'), look({ now: LATER + 2 * DAY }), true)
+    expect(again.targets.map(t => [t.class, t.status, t.detail])).toEqual([['tmp', 'kept', 'nothing-to-remove']])
+  })
+
+  it('keeps what git tracks, a tmp/ that is a repository, and middleware changed within 24 hours', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    make(path, { 'README.md': 'readme\n', 'vendor/node_modules/pinned.js': 'tracked\n', 'node_modules/x.js': 'ignored\n', '.gitignore': 'node_modules/\n', 'tmp/fixture.bin': 'tracked\n' })
+    git(path, 'init', '-q')
+    git(path, 'add', '-f', 'README.md', '.gitignore', 'vendor', 'tmp')
+    git(path, 'commit', '-q', '-m', 'init')
+    make(path, { 'tmp/scratch.bin': 'untracked\n', '.cache/x.bin': 'cache\n' })
+    const r = row(root, path, 'root', id)
+    utimesSync(join(path, '.cache'), new Date(LATER - HOUR), new Date(LATER - HOUR))
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    const byPath = Object.fromEntries(judged.targets.map(t => [t.path, [t.status, t.detail, t.repo]]))
+    expect(byPath).toEqual({
+      [join(path, 'node_modules')]: ['planned', '', path],
+      [join(path, 'vendor', 'node_modules')]: ['kept', 'tracked', path],
+      [join(path, '.cache')]: ['kept', 'recent-write', path],
+      [join(path, 'tmp')]: ['kept', 'tracked', path],
+    })
+    expect(tallyPurge([judged])).toMatchObject({ planned: 1 })
+    expect(tallyPurge([judged]).kept).toEqual({ tracked: 2 })
+    // Checked again when it comes to it: changed since, or tracked since.
+    const nodeModules = async (): Promise<unknown> => (await actOnTicketDirPurge(r, judged, look(), purgePacing())).targets.find(t => t.path === join(path, 'node_modules'))
+    utimesSync(join(path, 'node_modules'), new Date(LATER - HOUR), new Date(LATER - HOUR))
+    expect(await nodeModules()).toMatchObject({ status: 'skipped', detail: 'recent-write' })
+    utimesSync(join(path, 'node_modules'), new Date(T0), new Date(T0))
+    git(path, 'add', '-f', 'node_modules/x.js')
+    expect(await nodeModules()).toMatchObject({ status: 'skipped', detail: 'tracked' })
+    git(path, 'rm', '-q', '--cached', 'node_modules/x.js')
+    // Swapped for another directory after it was held, before it is emptied: neither is touched.
+    const swap = async (args: readonly string[], cwd: string): Promise<string> => {
+      if (there(path, 'node_modules/x.js')) { renameSync(join(path, 'node_modules'), join(path, 'nm-held')); make(path, { 'node_modules/new.js': 'new\n' }) }
+      return runGit(args, cwd)
+    }
+    expect((await actOnTicketDirPurge(r, judged, look({ git: swap }), purgePacing())).targets.find(t => t.path === join(path, 'node_modules'))).toMatchObject({ status: 'skipped', detail: 'not-canonical' })
+    expect([there(path, 'nm-held/x.js'), there(path, 'node_modules/new.js')]).toEqual([true, true])
+    renameSync(join(path, 'node_modules'), join(path, 'nm-new'))
+    renameSync(join(path, 'nm-held'), join(path, 'node_modules'))
+    expect(await nodeModules()).toMatchObject({ status: 'done', removedEntries: 2 })
+    expect([there(path, 'node_modules'), there(path, 'vendor/node_modules/pinned.js'), there(path, '.cache/x.bin'), there(path, 'tmp/scratch.bin')]).toEqual([false, true, true, true])
+    // A name git would read as pathspec magic is taken as written: `:!x` names that directory, not all but `x`.
+    make(path, { ':!x/node_modules/x.js': 'x\n' })
+    const magic = await judgeTicketDirPurge(r, keep(r), look(), true)
+    expect(magic.targets.find(t => t.path === join(path, ':!x', 'node_modules'))).toMatchObject({ status: 'planned' })
+    // A git that fails keeps the target.
+    make(path, { 'node_modules/y.js': 'again\n' })
+    const failing = await judgeTicketDirPurge(r, keep(r), look({ git: async () => { throw new Error('git') } }), true)
+    expect(failing.targets.find(t => t.path === join(path, 'node_modules'))).toMatchObject({ status: 'kept', detail: 'git-error' })
+    // tmp/ holding .git is a repository: kept whole.
+    const id2 = newId(), path2 = join(root, id2)
+    make(path2, { 'tmp/.git/HEAD': 'ref: refs/heads/main\n', 'tmp/x.bin': 'x\n' })
+    const repo = await judgeTicketDirPurge(row(root, path2, 'root', id2), keep(r), look(), true)
+    expect(repo.targets).toMatchObject([{ class: 'tmp', status: 'kept', detail: 'tmp-is-a-repository' }])
+  })
+
+  it('checks again before it removes, and skips what changed since it judged', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = ticketDir(root, id)
+    const r = row(root, path, 'ticket-dir', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    const skippedAll = (out: TicketDirPurgeRow, detail: string): void => {
+      expect(out.targets.map(t => [t.status, t.detail])).toEqual(judged.targets.map(() => ['skipped', detail]))
+      for (const rel of GONE) expect(there(path, rel), rel).toBe(true)
+    }
+    skippedAll(await actOnTicketDirPurge(r, judged, look({ processIds: new Set([id]) }), purgePacing()), 'in-use')
+    skippedAll(await actOnTicketDirPurge(r, judged, look({ processIds: undefined }), purgePacing()), 'process-scan-unavailable')
+    skippedAll(await actOnTicketDirPurge(r, judged, look(), purgePacing({ left: 0 })), 'budget')
+    // Once a pass has spent its budget it looks no further: not even at what holds the directory.
+    skippedAll(await actOnTicketDirPurge(r, judged, look({ processIds: new Set([id]) }), purgePacing({ left: 0 })), 'budget')
+    const platform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try { skippedAll(await actOnTicketDirPurge(r, judged, look(), purgePacing()), 'no-held-dirs') } finally { Object.defineProperty(process, 'platform', { value: platform }) }
+    utimesSync(join(path, 'notes.md'), new Date(LATER - HOUR), new Date(LATER - HOUR))
+    skippedAll(await actOnTicketDirPurge(r, judged, look(), purgePacing()), 'recent-write')
+    utimesSync(join(path, 'notes.md'), new Date(T0), new Date(T0))
+    // node_modules swapped for a link to a directory outside: the link is not followed, and what it names stays.
+    const elsewhere = join(root, 'elsewhere')
+    renameSync(join(path, 'node_modules'), elsewhere)
+    symlinkSync(elsewhere, join(path, 'node_modules'))
+    // tmp/ that became a repository is left whole.
+    make(path, { 'tmp/.git/HEAD': 'ref: refs/heads/main\n' })
+    const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
+    const byPath = Object.fromEntries(acted.targets.map(t => [t.path, [t.status, t.detail]]))
+    expect(byPath[join(path, 'node_modules')]).toEqual(['skipped', 'not-canonical'])
+    expect(byPath[join(path, 'tmp')]).toEqual(['skipped', 'tmp-is-a-repository'])
+    expect(byPath[join(path, 'app', '.venv')]).toEqual(['done', ''])
+    expect(existsSync(join(elsewhere, 'pkg', 'index.js')) && there(path, 'tmp/scratch.log')).toBe(true)
+    // A target the judgement did not make is refused whatever it names.
+    const forged: TicketDirPurgeRow = { ...judged, targets: [
+      { class: 'middleware', path: join(path, 'reports', 'node_modules'), repo: '', status: 'planned', detail: '', removedEntries: 0, freedBytes: 0 },
+      { class: 'middleware', path: join(path, 'notes.md'), repo: '', status: 'planned', detail: '', removedEntries: 0, freedBytes: 0 },
+      { class: 'tmp', path: join(path, 'app'), repo: '', status: 'planned', detail: '', removedEntries: 0, freedBytes: 0 },
+      { class: 'middleware', path: join(root, 'outside'), repo: '', status: 'planned', detail: '', removedEntries: 0, freedBytes: 0 },
+    ] }
+    const refused = await actOnTicketDirPurge(r, forged, look(), purgePacing())
+    expect(refused.targets.map(t => [t.status, t.detail])).toEqual([['skipped', 'not a target'], ['skipped', 'not a target'], ['skipped', 'not a target'], ['skipped', 'not a target']])
+    expect([there(path, 'reports/node_modules/kept.js'), there(path, 'notes.md'), there(path, 'app/src'), there(root, 'outside/keep.bin')]).toEqual([true, true, true, true])
+  })
+
+  it('starts no target once a pass has removed its budget, and finishes the one it started', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = ticketDir(root, id)
+    const r = row(root, path, 'ticket-dir', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    const pacing = purgePacing({ left: 2, pause: async () => {} })
+    const acted = await actOnTicketDirPurge(r, judged, look(), pacing)
+    const done = acted.targets.filter(t => t.status === 'done')
+    expect(done).toHaveLength(1)
+    expect(done[0]?.class).toBe('middleware')
+    expect(there(path, done[0]!.path.slice(path.length + 1))).toBe(false)
+    expect(acted.targets.filter(t => t.status === 'skipped').map(t => t.detail)).toEqual(['budget', 'budget', 'budget', 'budget'])
+    expect(pacing.left).toBe(2 - done[0]!.removedEntries)
+  })
+
+  it('leaves the middleware in tmp/ to its own rules', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    make(path, { 'tmp/node_modules/z.js': 'z\n', 'tmp/scratch.log': 'scratch\n' })
+    utimesSync(join(path, 'tmp', 'node_modules'), new Date(LATER - HOUR), new Date(LATER - HOUR))
+    const r = row(root, path, 'root', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    expect(judged.targets.map(t => [t.class, t.status, t.detail])).toEqual([['middleware', 'kept', 'recent-write'], ['tmp', 'planned', '']])
+    const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
+    expect(acted.targets.find(t => t.class === 'tmp')).toMatchObject({ status: 'done', removedEntries: 1 })
+    expect([there(path, 'tmp/scratch.log'), there(path, 'tmp/node_modules/z.js')]).toEqual([false, true])
+  })
+
+  it('counts what it frees, a file also linked from elsewhere left out', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    make(root, { 'store/big.bin': 'x'.repeat(1 << 20) })
+    make(path, { 'node_modules/own.bin': 'y'.repeat(64 << 10) })
+    linkSync(join(root, 'store', 'big.bin'), join(path, 'node_modules', 'linked.bin'))
+    const r = row(root, path, 'root', id)
+    const acted = await actOnTicketDirPurge(r, await judgeTicketDirPurge(r, keep(r), look(), true), look(), purgePacing())
+    const target = acted.targets.find(t => t.class === 'middleware')
+    expect(target).toMatchObject({ status: 'done', removedEntries: 3 })
+    expect(target!.freedBytes).toBeGreaterThanOrEqual(64 << 10)
+    expect(target!.freedBytes).toBeLessThan(1 << 20)
+    expect(lstatSync(join(root, 'store', 'big.bin'))).toMatchObject({ nlink: 1, size: 1 << 20 })
+  })
+})
+
+describe('the purge in the retirement pass', () => {
+  /** Four directories: one in a2a-tickets whose end is noted this pass, one at the root the pass moves, an open one, and
+   *  one at the root held by a process. */
+  function setup(endedAt = ENDED): { root: string; ids: Record<'noted' | 'moved' | 'open' | 'held', string>; ledger: Map<string, TicketLedgerEntry> } {
+    const root = dir('sa-purge-pass-')
+    const ids = { noted: newId(), moved: newId(), open: newId(), held: newId() }
+    ticketDir(root, ids.noted)
+    for (const name of ['moved', 'open', 'held'] as const) make(join(root, ids[name]), { 'notes.md': 'work\n', 'node_modules/x.js': 'x\n', 'tmp/scratch.log': 'scratch\n' })
+    const ledger = new Map<string, TicketLedgerEntry>(Object.entries(ids).map(([name, id]) => [id, name === 'open' ? { state: 'open', team: '' } : ended(endedAt)]))
+    return { root, ids, ledger }
+  }
+
+  it('reports, then removes before the retirement acts, and leaves what the retirement moves to it', async () => {
+    // On the clock: the files are three days old and the tickets ended two days ago, so what a pass writes is new.
+    const endedAt = new Date(T0 - 2 * DAY).toISOString()
+    const { root, ids, ledger } = setup(endedAt)
+    age(root, new Date(T0 - 3 * DAY))
+    let retire: 'off' | 'report' | 'act' = 'report', purge: 'off' | 'report' | 'act' = 'off'
+    const lines: string[] = []
+    const retirer = new TicketDirRetirer({
+      mode: () => retire,
+      rows: () => ticketDirsView({ roots: [root], ledger, now: new Date().toISOString(), limit: 5000 }).rows,
+      seatCwds: () => [],
+      processIds: async () => new Set([ids.held]),
+      scheduledIds: async () => new Set(),
+      log: line => lines.push(line),
+      purge: ticketDirPurger(() => purge),
+    })
+    expect((await retirer.pass())?.purge).toBeUndefined()
+    expect(retirer.state().purge).toMatchObject({ mode: 'off', purgedToday: 0, freedBytesToday: 0 })
+    purge = 'report'
+    const listed = await retirer.pass()
+    // The retirement only lists, so the directory it would move is the purge's too.
+    expect(listed?.purge?.counts).toMatchObject({ directories: 2, planned: 7, done: 0 })
+    expect(listed?.purge?.counts.kept).toEqual({ 'in-use': 1 })
+    expect(lines.at(-1)).toBe('superagent: ticket directories, purge (report): 7 to remove in 2 directories')
+    expect(retirer.state().purge).toMatchObject({ mode: 'report', planned: 7, purgedToday: 0 })
+    expect(there(join(root, ids.moved), 'node_modules')).toBe(true)
+    retire = 'act'
+    purge = 'act'
+    const acted = await retirer.pass()
+    const byId = Object.fromEntries((acted?.purge?.rows ?? []).map(r => [r.ticketId, r]))
+    expect(byId[ids.moved]?.reason).toBe('retiring')
+    expect(byId[ids.open]?.reason).toBe('open')
+    expect(byId[ids.held]?.reason).toBe('in-use')
+    expect(acted?.purge?.counts).toMatchObject({ directories: 1, done: 5, skipped: 0, failed: 0, removedEntries: REMOVED })
+    // The purge went first, and the end was still noted in the same pass.
+    const noted = join(root, 'a2a-tickets', '2026-11', ids.noted)
+    for (const rel of GONE) expect(there(noted, rel), rel).toBe(false)
+    expect(JSON.parse(readFileSync(join(noted, 'ticket.json'), 'utf8'))).toMatchObject({ ticketId: ids.noted, endedAt })
+    // The moved directory went whole, middleware and all, for the next pass.
+    expect(there(join(root, 'a2a-tickets', '2026-11', ids.moved), 'node_modules/x.js')).toBe(true)
+    expect(there(join(root, ids.held), 'node_modules/x.js') && there(join(root, ids.open), 'tmp/scratch.log')).toBe(true)
+    expect(acted?.counts).toMatchObject({ done: 2 })
+    const state = retirer.state().purge
+    expect(state).toMatchObject({ mode: 'act', planned: 0, purgedToday: 5 })
+    expect(state?.freedBytesToday).toBeGreaterThan(0)
+    expect(lines.at(-1)).toMatch(/^superagent: ticket directories, purge \(act\): 5 removed, 0 skipped, 0 failed; 19 entries, \d+ MiB freed$/)
+    expect(lines.join('\n')).not.toContain(root)
+  }, 60_000)
+
+  it('only reports where the host cannot hold a directory open (Windows), and needs the retirement pass', async () => {
+    const { root, ids, ledger } = setup()
+    const lines: string[] = []
+    const deps = {
+      rows: () => ticketDirsView({ roots: [root], ledger, now: new Date().toISOString(), limit: 5000 }).rows,
+      seatCwds: () => [], processIds: async () => new Set<string>(), scheduledIds: async () => new Set<string>(), now: () => LATER, log: (line: string) => lines.push(line),
+      purge: ticketDirPurger(() => 'act'),
+    }
+    expect(await new TicketDirRetirer({ ...deps, mode: () => 'off' }).pass()).toBeUndefined()
+    const platform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    let report
+    try { report = await new TicketDirRetirer({ ...deps, mode: () => 'act' }).pass() } finally { Object.defineProperty(process, 'platform', { value: platform }) }
+    expect(report?.purge).toMatchObject({ mode: 'report', counts: { done: 0, planned: 9 } })
+    expect(lines.at(-1)).toBe('superagent: ticket directories, purge (report: this host cannot hold directories open): 9 to remove in 3 directories')
+    expect(there(join(root, ids.moved), 'node_modules/x.js') && there(join(root, 'a2a-tickets', '2026-11', ids.noted), 'tmp/scratch.log')).toBe(true)
+  }, 60_000)
+})
