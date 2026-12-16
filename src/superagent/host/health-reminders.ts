@@ -104,6 +104,8 @@ export const problemKey = (problem: HealthProblem): string => problem.code === '
   ? `${problem.code}:${problem.ticketId ?? ''}:${receiptUnsettledTask(problem)}`
   : problem.code === 'origin-claim-unbound-window-hit'
   ? problem.code
+  : problem.code === 'host-package-version-mismatch'
+  ? `${problem.code}:${problem.reason ?? ''}`
   : `${problem.code}:${problem.session ?? problem.ticketId ?? problem.title ?? ''}`
 
 /** Why queued tickets wait, as a person reads it (field report 2026-11-19). */
@@ -150,6 +152,7 @@ export const problemText = (problem: HealthProblem): string =>
   : problem.code === 'reply-undelivered' ? `给 ${whoOf(problem)} 的 ${String(problem.count ?? 1)} 条请求回复尚未送达${problem.title !== undefined ? `（含「${problem.title}」）` : ''}，会话未加载或远端未接收，系统会继续重试`
   : problem.code === 'decision-push-refused' ? `决策卡 ${problem.title ?? ''} 没有推到市场：${problem.detail ?? ''}；市场上这张卡会停在原来的状态，请在本机工作台上处理`
   : problem.code === 'origin-claim-unbound-window-hit' ? `OriginClaim 未绑定过渡窗（originClaimUnboundWindow）已命中 ${String(problem.count ?? 1)} 次${problem.detail !== undefined ? `（${problem.detail}）` : ''}；关窗前请定位并清理仍走 v1 未绑定签名的调用方`
+  : problem.code === 'host-package-version-mismatch' ? `全局宿主包 ${problem.title ?? '@deepseek-ai/dsh'} 磁盘版本与运行中宿主不一致（${problem.detail ?? ''}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本`
   : problem.code === 'router-turn-failed' ? `总工会话 ${whoOf(problem)} 上一回合失败（${problem.detail ?? '未知原因'}），需求在等它判断；常见原因是模型额度用完或服务中断`
   : problem.code === 'mcp-no-seat' ? `团队 MCP 服务器 ${problem.title ?? ''} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌`
   : problem.code === 'mcp-token-unavailable' ? `团队 MCP 服务器 ${problem.title ?? ''} 换不到席位令牌，成员对它的调用会失败：${problem.detail ?? ''}`

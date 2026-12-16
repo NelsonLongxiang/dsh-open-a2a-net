@@ -219,6 +219,7 @@ import { restrictDirToCurrentUser } from './windows-private-dir.ts'
 import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
 import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
 import { registerNodeOpsFace } from './faces/node-ops.ts'
+import { captureRunningHost, checkHostPackageDrift } from './superagent/host/host-package-drift.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
@@ -724,6 +725,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // from fetched cards join a bounded, quality-scored store persisted under
   // the same home as the node key.
   const home = config.dshHome === '' ? resolveDshHome() : resolveDshHome(config.dshHome)
+  // #1442: freeze the running `@deepseek-ai/dsh` host version once at boot; every status/health read compares it read-only against disk.
+  const runningHostSnapshot = captureRunningHost()
+  const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
   // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
   const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
   if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
@@ -2588,6 +2592,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         originClaimWindowMeasure: () => windowMeasure.view(),
         toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
+        hostPackageDrift: readHostPackageDrift,
         originClaimSources: () => originClaimSources(),
         memberSessionReset: readMemberSessionReset,
         get unboundInboundCount() { return unboundInboundCount },
@@ -2921,6 +2926,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     yglCapabilities,
     originClaimSources: () => originClaimSources(),
     originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
+    hostPackageDrift: readHostPackageDrift,
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -5108,7 +5114,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     })
   })
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
-  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops') }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
+  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every

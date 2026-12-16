@@ -101,6 +101,8 @@ export interface SuperagentHostDeps {
   readonly originClaimSources?: () => import('../../origin-claim-meter.ts').OriginClaimReading
   /** #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter & health reading written into state and health(). */
   readonly originClaimUnboundWindow?: () => import('../../window-measure.ts').OriginClaimUnboundWindowReading
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  readonly hostPackageDrift?: () => import('./host-package-drift.ts').HostPackageDriftReading
   /** The task ledger's state of a request the team identity received (owner ruling 2026-11-18: one book for receipts owed). */
   readonly receiptLedger?: (task: string) => import('./receipts.ts').LedgerOwed
   /** Where a request this team sent stands in the same book: still owed, dead-lettered, archived, or unknown. Archived and dead ones raise no `receipt-unsettled` health problem. */

@@ -43,6 +43,7 @@ import {NarrowOutboundRecovery} from './narrow-outbound.ts'
 import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
+import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
@@ -8115,6 +8116,15 @@ export class SuperagentHost {
     if (unboundWindow !== undefined && !unboundWindow.health.ok) {
       out.push({ code: 'origin-claim-unbound-window-hit', count: unboundWindow.health.count, detail: unboundWindow.health.detail })
     }
+    const hostPkg = this.d.hostPackageDrift?.()
+    if (hostPkg !== undefined && hostPkg.drift && hostPkg.runningVersion !== null && hostPkg.diskVersion !== null) {
+      out.push({
+        code: 'host-package-version-mismatch',
+        title: hostPkg.package,
+        reason: `${hostPkg.runningVersion}->${hostPkg.diskVersion}`,
+        detail: hostPackageDriftDetail(hostPkg),
+      })
+    }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.
@@ -8288,6 +8298,8 @@ export class SuperagentHost {
     if (wanted?.has('originClaim') === true && this.d.originClaimSources !== undefined) put('originClaim', () => this.d.originClaimSources!())
     // #64 step 2 pre-close: unified `originClaimUnboundWindow` hit counter, persisted zero-streak, and health reading.
     if (this.d.originClaimUnboundWindow !== undefined) put('originClaimUnboundWindow', () => this.d.originClaimUnboundWindow!())
+    // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+    if (this.d.hostPackageDrift !== undefined) put('hostPackage', () => this.d.hostPackageDrift!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()

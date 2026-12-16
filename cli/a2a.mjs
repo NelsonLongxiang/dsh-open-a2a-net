@@ -896,7 +896,20 @@ async function cmdUserNode(words) {
   // #936: preserve false; an older/malformed reply is unknown, never a clean declaration.
   const shownBoolean = value => typeof value === 'boolean' ? String(value) : 'UNKNOWN'
   const installSummary = out => op === 'install' ? `; declaration.updated=${shownBoolean(out.declaration?.updated)}` : ''
-  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
+  const hostTag = s => {
+    const h = s.hostPackage
+    if (h === undefined || h === null || typeof h !== 'object') return ''
+    if (h.drift === true) return `  host ${String(h.runningVersion ?? '?')}(!disk=${String(h.diskVersion ?? '?')})`
+    if (h.status === 'ok' && typeof h.runningVersion === 'string') return `  host ${h.runningVersion}`
+    return ''
+  }
+  const hostDriftNote = s => {
+    const h = s.hostPackage
+    if (h?.drift !== true) return undefined
+    const reinstall = typeof h.reinstallCommand === 'string' && h.reinstallCommand !== '' ? ` (reinstall: ${h.reinstallCommand})` : ''
+    return `  [host-drift] ${String(h.package ?? '@deepseek-ai/dsh')} running=${String(h.runningVersion ?? '?')} disk=${String(h.diskVersion ?? '?')}${reinstall}`
+  }
+  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${hostTag(s)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
   const waitRestarted = async (pid) => {
     const until = Date.now() + Number(flag('--timeout') ?? '120') * 1000
     while (Date.now() < until) {
@@ -912,11 +925,23 @@ async function cmdUserNode(words) {
     const after = await waitRestarted(before.pid)
     if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
     console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
+    const note = hostDriftNote(after)
+    if (note !== undefined) console.log(note)
   }
   if (op === 'status') {
     const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
     for (const base of bases) {
-      try { const s = await userCall('GET', PATH, undefined, base); if (has('--json')) { console.log(JSON.stringify({ home: base, ...s })); continue } console.log(s.ok === true ? line(base, s) : `${base}  ${String(s.error ?? s.code ?? 'no node-ops route (older plugin)')}`) } catch (error) { console.log(`${base}  unreachable: ${String(error?.message ?? error)}`) }
+      try {
+        const s = await userCall('GET', PATH, undefined, base)
+        if (has('--json')) { console.log(JSON.stringify({ home: base, ...s })); continue }
+        if (s.ok === true) {
+          console.log(line(base, s))
+          const note = hostDriftNote(s)
+          if (note !== undefined) console.log(note)
+        } else {
+          console.log(`${base}  ${String(s.error ?? s.code ?? 'no node-ops route (older plugin)')}`)
+        }
+      } catch (error) { console.log(`${base}  unreachable: ${String(error?.message ?? error)}`) }
     }
     return
   }
