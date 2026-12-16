@@ -18,11 +18,13 @@
  *    itself stays. Not when git tracks something in it, or it is a repository.
  *
  * Everything is removed through directories held open from the root down (held-dir.ts), never along a path, and every
- * condition is checked again just before, against a fresh look at processes and schedules. A pass pauses PURGE_PAUSE_MS
- * after every PURGE_PAUSE_EVERY entries it removes, so a backlog does not take the disk from the node's other work, and
- * starts no target once it has removed PURGE_ENTRY_BUDGET: the rest waits for the next pass. A target it starts it
- * finishes, since one left half removed would look changed within 24 hours and wait a day. Where the host cannot hold a
- * directory open (Windows), a pass only reports. What is read: names, types, times and sizes, and what git tracks.
+ * condition is checked again just before, against a fresh look at processes and schedules. A pass lets the host's other
+ * work run every PURGE_YIELD_EVERY entries it removes and pauses PURGE_PAUSE_MS after every PURGE_PAUSE_EVERY, so a
+ * backlog takes neither the event loop nor the disk from the node's other work, and starts no target once it has removed
+ * PURGE_ENTRY_BUDGET: the rest waits for the next pass. A target it starts it finishes, since one left half removed would
+ * look changed within 24 hours and wait a day. A directory judged with nothing to remove is judged again a day later, not
+ * every pass: what lands in it meanwhile has to stay unchanged 24 hours before it may go anyway. Where the host cannot hold
+ * a directory open (Windows), a pass only reports. What is read: names, types, times and sizes, and what git tracks.
  * Nothing is read from a file.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/ticket-dir-purge
  */
@@ -59,6 +61,10 @@ export const PURGE_ENTRY_BUDGET = 200_000
 export const PURGE_PAUSE_EVERY = 1_000
 /** ...of this long, so the node's other work gets the disk. */
 export const PURGE_PAUSE_MS = 100
+/** The host's other work runs after every this many entries removed. */
+export const PURGE_YIELD_EVERY = 256
+/** A directory judged with nothing to remove is judged again after this long. */
+export const PURGE_RECHECK_MS = TICKET_DIR_QUIET_MS
 
 const extOf = (name: string): string => { const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : '' }
 /** Whether tmp/ keeps a file (or a link) of this name. */
@@ -225,6 +231,7 @@ async function removed(pacing: TicketDirPurgePacing, done: { entries: number; by
   pacing.left -= 1
   pacing.sincePause += 1
   if (pacing.sincePause >= pacing.pauseEvery) { pacing.sincePause = 0; await pacing.pause() }
+  else if (pacing.sincePause % PURGE_YIELD_EVERY === 0) await new Promise(done => setImmediate(done))
 }
 
 /** Removes everything in the held directory `dir`, never following a link (held-dir.ts emptyHeldDir, counted and paced). */
@@ -360,7 +367,7 @@ export interface TicketDirPurgeReport {
 }
 
 /** Why a directory or a target is left, when that needs nobody: left to the retirement, settled for now, or nothing to do. */
-const SETTLED = new Set(['retiring', 'open', 'unknown', 'grace', 'recent-write', 'nothing-to-purge', 'nothing-to-remove'])
+const SETTLED = new Set(['retiring', 'open', 'unknown', 'grace', 'recent-write', 'nothing-to-purge', 'nothing-to-remove', 'checked'])
 
 /** A pass's purge counts. */
 export function tallyPurge(rows: readonly TicketDirPurgeRow[]): TicketDirPurgeCounts {
@@ -395,11 +402,22 @@ export interface TicketDirPurger {
 }
 
 /**
- * The purge step a retirement pass runs.
+ * The purge step a retirement pass runs. A directory judged with nothing to remove (nothing found, or every target kept)
+ * is not judged again for PURGE_RECHECK_MS: its row says `checked`. Each judgement walks the whole directory, and an
+ * ended ticket's directory seldom changes.
  * @param mode - the setting, read at each pass.
  * @param pacing - a pass's budget and pauses (tests).
  * @returns the step.
  */
 export function ticketDirPurger(mode: () => TicketDirPurgeMode, pacing: () => TicketDirPurgePacing = () => purgePacing()): TicketDirPurger {
-  return { mode, judge: judgeTicketDirPurge, act: actOnTicketDirPurge, pacing, tally: tallyPurge }
+  /** Directory path to when it was last judged with nothing to remove. */
+  const settled = new Map<string, number>()
+  const judge = async (row: TicketDirRow, retire: TicketDirDecision, look: TicketDirLook, acting: boolean): Promise<TicketDirPurgeRow> => {
+    const at = settled.get(row.path)
+    if (at !== undefined && look.now - at < PURGE_RECHECK_MS) return { ticketId: row.ticketId, path: row.path, reason: 'checked', targets: [] }
+    const judged = await judgeTicketDirPurge(row, retire, look, acting)
+    if (judged.reason === 'nothing-to-purge' || (judged.reason === '' && judged.targets.every(t => t.status === 'kept'))) settled.set(row.path, look.now)
+    return judged
+  }
+  return { mode, judge, act: actOnTicketDirPurge, pacing, tally: tallyPurge }
 }

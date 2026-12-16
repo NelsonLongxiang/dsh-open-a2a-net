@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { actOnTicketDirPurge, judgeTicketDirPurge, purgePacing, tallyPurge, ticketDirPurger, type TicketDirPurgeRow } from '../../src/superagent/host/ticket-dir-purge.ts'
+import { actOnTicketDirPurge, judgeTicketDirPurge, PURGE_RECHECK_MS, purgePacing, tallyPurge, ticketDirPurger, type TicketDirPurgeRow } from '../../src/superagent/host/ticket-dir-purge.ts'
 import { judgeTicketDir, runGit, TicketDirRetirer, type TicketDirDecision, type TicketDirLook } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { ticketDirsView, type TicketDirLayout, type TicketDirRow, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
 
@@ -292,6 +292,51 @@ describe('purging an ended ticket\'s work directory', () => {
     const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
     expect(acted.targets.find(t => t.class === 'tmp')).toMatchObject({ status: 'done', removedEntries: 1 })
     expect([there(path, 'tmp/scratch.log'), there(path, 'tmp/node_modules/z.js')]).toEqual([false, true])
+  })
+
+  it('lets the host\'s other work run while it removes', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    const files: Tree = {}
+    for (let i = 0; i < 600; i += 1) files[`node_modules/f${String(i)}.js`] = 'x\n'
+    make(path, { 'README.md': 'readme\n', '.gitignore': 'node_modules/\n', ...files })
+    git(path, 'init', '-q')
+    git(path, 'add', 'README.md', '.gitignore')
+    git(path, 'commit', '-q', '-m', 'init')
+    const r = row(root, path, 'root', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    const pacing = purgePacing({ pause: async () => {} })
+    // The last git call before the removal starts schedules a callback; it runs once the removal lets other work in.
+    let seen: number | undefined
+    const watch = async (args: readonly string[], cwd: string): Promise<string> => {
+      const out = await runGit(args, cwd)
+      setImmediate(() => { seen ??= 200_000 - pacing.left })
+      return out
+    }
+    const acted = await actOnTicketDirPurge(r, judged, look({ git: watch }), pacing)
+    expect(acted.targets).toMatchObject([{ class: 'middleware', status: 'done', removedEntries: 601 }])
+    expect(seen).toBe(256)
+  })
+
+  it('judges a directory with nothing to remove again only a day later', async () => {
+    const root = dir('sa-purge-')
+    const bare = newId(), barePath = join(root, bare), full = newId(), fullPath = join(root, full)
+    make(barePath, { 'notes.md': 'work\n', 'tmp/data.csv': 'a,b\n' })
+    make(fullPath, { 'notes.md': 'work\n', 'node_modules/x.js': 'x\n' })
+    const step = ticketDirPurger(() => 'report')
+    const b = row(root, barePath, 'root', bare), f = row(root, fullPath, 'root', full)
+    const reasons = async (now: number): Promise<string[]> => [
+      (await step.judge(b, keep(b), look({ now }), false)).reason,
+      (await step.judge(f, keep(f), look({ now }), false)).reason,
+    ]
+    expect(await step.judge(b, keep(b), look(), false)).toMatchObject({ reason: '', targets: [{ class: 'tmp', status: 'kept', detail: 'nothing-to-remove' }] })
+    expect(await step.judge(f, keep(f), look(), false)).toMatchObject({ reason: '', targets: [{ class: 'middleware', status: 'planned' }] })
+    // Nothing to remove: not walked again within the day. Something to remove: judged every pass.
+    expect(await reasons(LATER + HOUR)).toEqual(['checked', ''])
+    expect(await reasons(LATER + PURGE_RECHECK_MS - 1)).toEqual(['checked', ''])
+    make(barePath, { 'tmp/scratch.log': 'scratch\n' })
+    expect(await reasons(LATER + PURGE_RECHECK_MS)).toEqual(['', ''])
+    expect(tallyPurge([{ ticketId: bare, path: barePath, reason: 'checked', targets: [] }]).kept).toEqual({})
   })
 
   it('counts what it frees, a file also linked from elsewhere left out', async () => {
