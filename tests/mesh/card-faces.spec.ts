@@ -91,7 +91,7 @@ describe('G1 card faces: minimal for anonymous, full for named', () => {
     expect(enveloped.teamMemberships).toBeUndefined()
     // A well-formed envelope with a BAD signature fails closed to minimal.
     const forged: Record<string, string> = { ...envelopeFor(home, port, 'g1-zone') }
-    forged['X-A2A-Caller-Sig'] = Buffer.from('forged').toString('base64')
+    forged['X-A2A-Caller-Sig2'] = Buffer.from('forged').toString('base64')
     const badSig = await getCard(port, forged)
     expect(badSig.sessionTeams).toBeUndefined()
     // A stale ts (outside ±5min) fails closed too.

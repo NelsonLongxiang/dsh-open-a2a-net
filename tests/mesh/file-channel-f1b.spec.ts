@@ -6,7 +6,7 @@
  * pinned by F2's two-node test. Every refusal is visible and none says whether the blob exists.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { createHash, generateKeyPairSync, type KeyObject } from 'node:crypto'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
@@ -23,10 +23,8 @@ const sha = (b: Uint8Array | string): string => createHash('sha256').update(b).d
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
 
-const sign = (key: Parameters<typeof edSign>[2], caller: string, url: string): Record<string, string> => {
-  const ts = Date.now()
-  return { 'X-A2A-Caller': caller, 'X-A2A-Caller-Url': url, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify([caller, url, ts])), key).toString('base64') }
-}
+const sign = (key: KeyObject, caller: string, url: string, targetBase: string): Record<string, string> =>
+  signOriginClaim({ url: `${targetBase}/a2a/blob`, method: 'GET' }, { caller, callerUrl: url, privateKey: key, unbound: false, now: Date.now() })
 
 async function hostWithCli(extra: Record<string, unknown> = {}): Promise<{ a: MeshNode; key: ReturnType<typeof generateKeyPairSync>['privateKey']; face: string }> {
   const a = await bootNode({ name: 'A', session: 'mesh-files', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome(), ...extra })
@@ -52,7 +50,7 @@ describe('#91 F1b — stage face and pull face', () => {
       const staged = await stage(a, '一月数据', HANDLE)
       expect(staged.status).toBe(200)
       expect(staged.body).toEqual(expect.objectContaining({ ok: true, sha256: sha('一月数据'), name: '月报.xlsx' }))
-      const r = await pull(a, sha('一月数据'), HANDLE, sign(key, 'ops-cli', face))
+      const r = await pull(a, sha('一月数据'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))
       expect(r.status).toBe(200)
       expect(r.headers.get('x-a2a-blob-sha256')).toBe(sha('一月数据'))
       expect(decodeURIComponent(r.headers.get('x-a2a-blob-name') ?? '')).toBe('月报.xlsx')
@@ -67,18 +65,18 @@ describe('#91 F1b — stage face and pull face', () => {
       const h = sha('x')
       const code = async (r: Response): Promise<[number, unknown]> => [r.status, ((await r.json()) as { code?: unknown }).code]
       const why = async (r: Response): Promise<string> => String(((await r.json()) as { error?: unknown }).error)
-      expect(await why(await pull(a, h, '', sign(key, 'ops-cli', face)))).toBe('caller_session is required')
+      expect(await why(await pull(a, h, '', sign(key, 'ops-cli', face, a.baseUrl)))).toBe('caller_session is required')
       expect(await why(await pull(a, h, HANDLE, {}))).toMatch(/^OriginClaim verification failed \(absent\)/)
       expect(await code(await pull(a, h, HANDLE, {}))).toEqual([403, 'untrusted-origin'])
       // Signed by the CLI, but naming another caller: not proven.
-      expect(await code(await pull(a, h, 'dsh/aaaa1111', sign(key, 'ops-cli', face)))).toEqual([403, 'untrusted-origin'])
+      expect(await code(await pull(a, h, 'dsh/aaaa1111', sign(key, 'ops-cli', face, a.baseUrl)))).toEqual([403, 'untrusted-origin'])
       // Proven, but not the grant's target; and a blob that does not exist: the same refusal.
-      expect(await code(await pull(a, h, HANDLE, sign(key, 'ops-cli', face)))).toEqual([403, 'not-granted'])
-      expect(await code(await pull(a, sha('never staged'), HANDLE, sign(key, 'ops-cli', face)))).toEqual([403, 'not-granted'])
+      expect(await code(await pull(a, h, HANDLE, sign(key, 'ops-cli', face, a.baseUrl)))).toEqual([403, 'not-granted'])
+      expect(await code(await pull(a, sha('never staged'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl)))).toEqual([403, 'not-granted'])
       // Another key over the CLI face: the signature fails.
       const other = generateKeyPairSync('ed25519').privateKey
       await stage(a, 'mine', HANDLE)
-      expect(await code(await pull(a, sha('mine'), HANDLE, sign(other, 'ops-cli', face)))).toEqual([403, 'untrusted-origin'])
+      expect(await code(await pull(a, sha('mine'), HANDLE, sign(other, 'ops-cli', face, a.baseUrl)))).toEqual([403, 'untrusted-origin'])
     } finally { await a.dispose() }
   }, 60_000)
 
@@ -86,8 +84,8 @@ describe('#91 F1b — stage face and pull face', () => {
     const { a, key, face } = await hostWithCli()
     try {
       await stage(a, 'often', HANDLE)
-      for (let i = 0; i < BLOB_PULLS_PER_MINUTE; i++) expect((await pull(a, sha('often'), HANDLE, sign(key, 'ops-cli', face))).status).toBe(200)
-      const over = await pull(a, sha('often'), HANDLE, sign(key, 'ops-cli', face))
+      for (let i = 0; i < BLOB_PULLS_PER_MINUTE; i++) expect((await pull(a, sha('often'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))).status).toBe(200)
+      const over = await pull(a, sha('often'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))
       expect(over.status).toBe(429)
       expect(((await over.json()) as { code?: unknown }).code).toBe('rate-limited')
     } finally { await a.dispose() }
@@ -98,18 +96,18 @@ describe('#91 F1b — stage face and pull face', () => {
     try {
       // A grant to H/victim is not H's to pull.
       await stage(a, '受害者的', `${HANDLE}/victim`)
-      const child = await pull(a, sha('受害者的'), `${HANDLE}/victim`, sign(key, 'ops-cli', face))
+      const child = await pull(a, sha('受害者的'), `${HANDLE}/victim`, sign(key, 'ops-cli', face, a.baseUrl))
       expect(child.status).toBe(403)
       expect(((await child.json()) as { code?: unknown }).code).toBe('untrusted-origin')
       // Nor as H itself: the handle is no zone, so a grant to H/victim does not cover H.
-      const asSelf = await pull(a, sha('受害者的'), HANDLE, sign(key, 'ops-cli', face))
+      const asSelf = await pull(a, sha('受害者的'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))
       expect(asSelf.status).toBe(403)
       expect(((await asSelf.json()) as { code?: unknown }).code).toBe('not-granted')
       // H's own grant: 16 pulls, then a renamed caller_session is no fresh budget (it does not even prove).
       await stage(a, '自己的', HANDLE)
-      for (let i = 0; i < BLOB_PULLS_PER_MINUTE; i++) expect((await pull(a, sha('自己的'), HANDLE, sign(key, 'ops-cli', face))).status).toBe(200)
-      expect((await pull(a, sha('自己的'), HANDLE, sign(key, 'ops-cli', face))).status).toBe(429)
-      for (let i = 0; i < 3; i++) expect((await pull(a, sha('自己的'), `${HANDLE}/rotate-${String(i)}`, sign(key, 'ops-cli', face))).status).toBe(403)
+      for (let i = 0; i < BLOB_PULLS_PER_MINUTE; i++) expect((await pull(a, sha('自己的'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))).status).toBe(200)
+      expect((await pull(a, sha('自己的'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))).status).toBe(429)
+      for (let i = 0; i < 3; i++) expect((await pull(a, sha('自己的'), `${HANDLE}/rotate-${String(i)}`, sign(key, 'ops-cli', face, a.baseUrl))).status).toBe(403)
     } finally { await a.dispose() }
   }, 60_000)
 
@@ -119,7 +117,7 @@ describe('#91 F1b — stage face and pull face', () => {
       await stage(a, '原件', HANDLE)
       expect(readdirSync(join(a.home, 'a2a', 'blobs'))).toContain(sha('原件'))
       writeFileSync(join(a.home, 'a2a', 'blobs', sha('原件')), '篡改')
-      const r = await pull(a, sha('原件'), HANDLE, sign(key, 'ops-cli', face))
+      const r = await pull(a, sha('原件'), HANDLE, sign(key, 'ops-cli', face, a.baseUrl))
       expect(r.status).toBe(410)
       expect(((await r.json()) as { code?: unknown }).code).toBe('gone')
     } finally { await a.dispose() }

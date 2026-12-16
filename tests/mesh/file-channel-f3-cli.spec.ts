@@ -75,8 +75,10 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
     await new Promise<void>(resolve => sink.listen(0, '127.0.0.1', resolve))
     const alias = 'http://127.0.0.1:' + String((sink.address() as AddressInfo).port)
     const key = 'alias-test-key'
-    const a = await bootNode({ name: 'alias-home', session: 'alias-home', team: 'dsh', sessionNodes: true, apiKey: key,
-      ...(source === 'ownerHost' ? { originClaimUrl: alias } : { originClaimAudiences: [alias] }) })
+    const homePort = await reservePort()
+    const homeUrl = 'http://127.0.0.1:' + String(homePort)
+    const a = await bootNode({ name: 'alias-home', session: 'alias-home', team: 'dsh', port: homePort, sessionNodes: true, apiKey: key,
+      ...(source === 'ownerHost' ? { originClaimUrl: alias, originClaimAudiences: [homeUrl] } : { originClaimAudiences: [alias] }) })
     const control = async (path: string, body: unknown) => await fetch(a.baseUrl + path, { method: 'POST', headers: { 'X-API-Key': key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json())
     try {
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-alias-cli-'))

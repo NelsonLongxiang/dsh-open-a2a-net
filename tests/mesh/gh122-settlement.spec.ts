@@ -6,9 +6,10 @@
  * the row owed and never writes the forged line as /a2a/query's answer.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import { bootNode, reservePort, signedCliDepositAction, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { peerPayloadFingerprint } from '../../src/idempotency-store.ts'
 
 const TARGET = 'dsh/01234567'
@@ -35,9 +36,8 @@ async function forgedReceiptHost(settlementAuth: 'observe' | 'enforce') {
   const envelope = (i: number): Record<string, string> => {
     const handle = ids[i]!
     const url = `${a.baseUrl}/a2a/cli/${encodeURIComponent(handle)}`
-    const ts = Date.now()
     const name = handle.split('/')[0]!
-    return { 'X-A2A-Caller': name, 'X-A2A-Caller-Url': url, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify([name, url, ts])), keys[i]!).toString('base64') }
+    return signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: name, callerUrl: url, privateKey: keys[i]!, unbound: false, now: Date.now() })
   }
   // The real task: ops-cli asks the session to work.
   const task = { team: TARGET, message: 'real work', caller_session: ids[0], wait: false, task_id: 'direct-gh122000001' }

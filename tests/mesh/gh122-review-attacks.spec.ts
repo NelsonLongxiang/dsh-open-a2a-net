@@ -10,6 +10,7 @@ import { generateKeyPairSync, sign as edSign } from 'node:crypto'
 import { createServer } from 'node:http'
 import { bootNode, postJson, reservePort, runContext, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 
 const validationControl=vi.hoisted(()=>({mode:'normal'}))
 vi.mock('../../src/origin-claim.ts',async original=>{const actual=await original<typeof import('../../src/origin-claim.ts')>();return {...actual,verifyOriginClaim:async(req:any,deps:any)=>{
@@ -57,7 +58,10 @@ async function depositCli(A: MeshNode, handle: string) {
   const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)
   expect((await (await postJson(A.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card: JSON.stringify(card) })).json() as never).ok).toBe(true)
   // The claim URL may name ANY origin (cliDepositClaim reads only the /a2a/cli/<handle> path).
-  const envelope = (origin: string): Record<string, string> => { const url = `${origin}/a2a/cli/${encodeURIComponent(handle)}`; const ts = Date.now(); return { 'X-A2A-Caller': name, 'X-A2A-Caller-Url': url, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify([name, url, ts])), key).toString('base64') } }
+  const envelope = (origin: string): Record<string, string> => {
+    const url = `${origin}/a2a/cli/${encodeURIComponent(handle)}`
+    return signOriginClaim({ url: `${A.baseUrl}/a2a/direct`, method: 'POST' }, { caller: name, callerUrl: url, privateKey: key, unbound: false, now: Date.now() })
+  }
   return envelope
 }
 
@@ -91,7 +95,7 @@ describe('#114 S4 review of PR #140: off-chain settlement under enforce stays re
   }, 90_000)
 
   it.each(['normal','delayed','failed'])('P1-3: inbound validation completes before delivery (%s)', async mode => {
-    const { A, B } = await canvasPair('enforce')
+    const { A, B } = await canvasPair('enforce', { originClaimUnboundWindow: true })
     const imp = await impostorCard('dsh')
     try {
       silence(B)
@@ -117,7 +121,7 @@ describe('#114 S4 review of PR #140: off-chain settlement under enforce stays re
       const { createPrivateKey } = await import('node:crypto')
       const { readFileSync } = await import('node:fs')
       const bKey = createPrivateKey(readFileSync(`${B.home}/a2a/node-key.pem`, 'utf8'))
-      const sign = (): Record<string, string> => { const ts = Date.now(); return { 'X-A2A-Caller': 'dsh', 'X-A2A-Caller-Url': B.baseUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify(['dsh', B.baseUrl, ts])), bKey).toString('base64') } }
+      const sign = (): Record<string, string> => signOriginClaim({ url: `${A.baseUrl}/a2a/direct`, method: 'POST' }, { caller: 'dsh', callerUrl: B.baseUrl, privateKey: bKey, unbound: false, now: Date.now() })
       await directPost(A.baseUrl, { team: 'dsh/aaaaaaaa', message: `[A2A receipt] task ${String(t.task_id)} c says done\n{"outcome":"completed","onBehalfOf":"dsh/bbbbbbbb"}`, caller_session: 'dsh/cccccccc', wait: false, task_id: 'direct-n1000002' }, sign())
       expect((await rowOf(A, String(t.task_id)))?.status).toBe('pending')
     } finally { await A.dispose(); await B.dispose() }

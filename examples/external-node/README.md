@@ -15,9 +15,9 @@ exports. `node index.mjs` runs against an embedded mock peer.
    Sign the **audience-bound** form (and the body-bound one when there is a
    body). The old form, `JSON.stringify([caller, callerUrl, ts])` alone, names
    no receiver: a host that has closed its unbound window refuses it with
-   `unbound-closed`. A host may close that window today
-   (`originClaimUnboundWindow: false`), and the default is planned to follow
-   (#64), so a node that signs only the old form needs this change.
+   `unbound-closed`. That window is closed by default since #64 step 2
+   (`originClaimUnboundWindow: false`), so a node that signs only the old form
+   needs this change.
 4. **Transport + schedule seams** — thin adapters over `fetch` and
    `setTimeout` (the client takes them as constructor options).
 

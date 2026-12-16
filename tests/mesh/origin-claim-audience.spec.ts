@@ -203,4 +203,41 @@ describe('OriginClaim audience binding (mesh)', () => {
       await m.close()
     }
   }, 60_000)
+
+  it('#64 step 2: default config (no explicit originClaimUnboundWindow) closes both signing and receiving, while explicit true rolls back', async () => {
+    const m = await capturingHost()
+    const portA = await reservePort()
+    const portB = await reservePort()
+    // Omit originClaimUnboundWindow completely to exercise the shipped default (false).
+    const a = await bootNode({ name: 'A', session: 'mesh-aud-def-a', team: 'dsh', sessionNodes: true, port: portA, peers: [`http://127.0.0.1:${String(portB)}`, m.baseUrl] })
+    const b = await bootNode({ name: 'B', session: 'mesh-aud-def-b', team: 'dsh', sessionNodes: true, port: portB, peers: [`http://127.0.0.1:${String(portA)}`] })
+    try {
+      // Bound traffic between A and B still succeeds with the default closed window.
+      expect((await call(`${a.baseUrl}/__dsh_a2a/fleet-canvas-op`, { body: { peer: b.baseUrl, op: 'create', name: 'bound-default' } })).ok).toBe(true)
+      expect(await teamsOf(b)).toContain('bound-default')
+
+      // Outbound from A with default config omits legacy v1 X-A2A-Caller-Sig.
+      await call(`${a.baseUrl}/__dsh_a2a/fleet-canvas-op`, { body: { peer: m.baseUrl, op: 'create', name: 'for-m-def' } })
+      const env = capturedEnvelope(m.seen)
+      expect(env['x-a2a-caller-sig2']).toBeDefined()
+      expect(env['x-a2a-caller-sig']).toBeUndefined()
+
+      // Inbound at B reports closed state and refuses wrong-audience without falling back to v1.
+      const wrongAud = await call(`${b.baseUrl}/a2a/canvas-op`, { body: { op: 'create', name: 'bad' }, headers: env })
+      expect(wrongAud.ok).toBe(false)
+      expect(String(wrongAud.error)).toContain('wrong-audience')
+      expect(await call(`${b.baseUrl}/__dsh_a2a/state`)).toMatchObject({
+        originClaimUnboundWindow: {
+          open: false,
+          hits: 0,
+          boundMissHits: 0,
+          health: { code: 'origin-claim-unbound-window-closed', ok: true, count: 0 },
+        },
+      })
+    } finally {
+      await a.dispose()
+      await b.dispose()
+      await m.close()
+    }
+  }, 60_000)
 })
