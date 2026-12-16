@@ -6,7 +6,8 @@
  * conversation back from both sides — newest first, paged, read-only.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -54,9 +55,8 @@ describe('superagent p1: thread <context_id> (real host)', () => {
       // The peer CLI writes to the reader over the wire face, as the CLI does.
       const peerSend = async (message: string, taskId: string, contextId: string) => {
         const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(PEER)}`
-        const ts = Date.now()
-        const sig = edSign(undefined, Buffer.from(JSON.stringify(['thread-peer', callerUrl, ts])), peerKey).toString('base64')
-        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': 'thread-peer', 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig }, body: JSON.stringify({ team: HANDLE, message, caller_session: PEER, wait: false, task_id: taskId, context_id: contextId }) }).then(res => res.json() as Promise<{ delivered?: boolean; context_id?: string }>)
+        const headers = signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: 'thread-peer', callerUrl, privateKey: peerKey, unbound: false, now: Date.now() })
+        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ team: HANDLE, message, caller_session: PEER, wait: false, task_id: taskId, context_id: contextId }) }).then(res => res.json() as Promise<{ delivered?: boolean; context_id?: string }>)
         expect(r.delivered, JSON.stringify(r)).toBe(true)
         expect(r.context_id).toBe(contextId)
       }

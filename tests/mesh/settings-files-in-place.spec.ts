@@ -144,7 +144,7 @@ describe('changed settings files reach a running plugin', () => {
   })
 
   it('an address a caller dialled is not reported as missing once it is listed', async () => {
-    const b = await boot('B', 'beta')
+    const b = await boot('B', 'beta', { originClaimUnboundWindow: true })
     const a = await boot('A', 'alpha', { peers: [b.baseUrl] })
     await b.configure({ peers: [a.baseUrl] })
     const reported = async (): Promise<unknown> => {

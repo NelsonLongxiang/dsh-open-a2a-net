@@ -1,8 +1,8 @@
 // @vitest-environment node
 /**
- * #64 step 2 pre-close: `originClaimUnboundWindow` hit counter, persisted zero-streak evidence,
+ * #64 step 2: `originClaimUnboundWindow` hit counter, persisted zero-streak evidence,
  * and health reading across `WindowMeasure`, `/__dsh_a2a/state`, and `SuperagentHost` state/health
- * (aligned with #1279 `decision-push-refused` style; default `originClaimUnboundWindow: true` unchanged).
+ * (aligned with #1279 `decision-push-refused` style; default flipped to `originClaimUnboundWindow: false`).
  */
 import { describe, expect, it } from 'vitest'
 import { writeFileSync } from 'node:fs'
@@ -23,10 +23,14 @@ const DAY_MS = 86_400_000
 const at = (iso: string): number => Date.parse(iso)
 
 describe('#64 originClaimUnboundWindow hit counter and health reading', () => {
-  it('keeps ConfigSchema default originClaimUnboundWindow = true (does not flip window prematurely)', () => {
+  it('defaults both originClaimWindow and originClaimUnboundWindow to false (#64 step 2) while explicit true reopens for rollback', () => {
     const defaults = ConfigSchema({} as never)
-    expect(defaults.originClaimUnboundWindow).toBe(true)
     expect(defaults.originClaimWindow).toBe(false)
+    expect(defaults.originClaimUnboundWindow).toBe(false)
+
+    const reopened = ConfigSchema({ originClaimUnboundWindow: true } as never)
+    expect(reopened.originClaimUnboundWindow).toBe(true)
+    expect(reopened.originClaimWindow).toBe(false)
   })
 
   it('produces clean zero-hit evidence over 7+ consecutive UTC days and never double-counts boundMiss or hides hits across restarts', () => {

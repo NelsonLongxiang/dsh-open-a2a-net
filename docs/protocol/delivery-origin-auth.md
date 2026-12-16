@@ -9,9 +9,10 @@
 > (two cache forms) was superseded by the M2 third-round ruling, the
 > "linked" basis is the three bases of `callerLinkedToThisHost`, and there
 > is no `/a2a/cancel` route. The transition window is closed by default
-> since #64 step 1 (`originClaimWindow: false`; `true` reopens it); the
-> unbound window (`originClaimUnboundWindow`) is still open pending its
-> 7-day measure.
+> since #64 step 1 (`originClaimWindow: false`; `true` reopens it), and
+> the unbound window is also closed by default since #64 step 2
+> (`originClaimUnboundWindow: false`; set `true` to reopen temporarily
+> during rollout or rollback).
 >
 > **Audience binding (§2.1, adopted — owner ruling 2026-11-01):** the envelope gains a bound form that names the target origin,
 > method and path; the code moved to `src/origin-claim.ts`. This revisits
@@ -136,7 +137,7 @@ form of §2.2 when it sends a body): a node that signs only
 Node built-ins only; the node also has to serve its card at
 `<callerUrl>/.well-known/agent-card.json`.
 
-**Unbound window** (`originClaimUnboundWindow`, default `true`):
+**Unbound window** (`originClaimUnboundWindow`, default `false` since #64 step 2; set `true` to reopen temporarily):
 
 | | window open | window closed |
 |---|---|---|
@@ -330,7 +331,8 @@ document's machinery.
 - No nonce ring, no receiver-side state (ruling refinement). The bound
   form (§2.1) keeps this: it binds the audience instead of remembering what
   was seen.
-- `originClaimUnboundWindow` (default `true`) and `originClaimAudiences`
+- `originClaimUnboundWindow` (default `false`; set `true` to reopen
+  temporarily) and `originClaimAudiences`
   (default `[]`): see §2.1.
 
 ## 8. Acceptance criteria

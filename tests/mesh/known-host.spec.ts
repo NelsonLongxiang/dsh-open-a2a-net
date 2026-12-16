@@ -218,6 +218,7 @@ describe('a host that this one knows', () => {
   it('gets a log only under its own name and for this very request', async () => {
     const from = await other(), market = await other({ team: 'market' }), { at: [url] } = await host([from.url, market.url]), log = `${url!}/a2a/log?caller_session=dsh&id=${ID}`
     expect((await from.ask(log)).text).toContain(SAID)
-    for (const answer of [await market.ask(log), await from.ask(log, undefined, true)]) expect(JSON.parse(answer.text)).toMatchObject({ ok: false, error: expect.stringContaining('does not prove "dsh" for this request') })
+    expect(JSON.parse((await market.ask(log)).text)).toMatchObject({ ok: false, error: expect.stringContaining('does not prove "dsh" for this request') })
+    expect(JSON.parse((await from.ask(log, undefined, true)).text)).toMatchObject({ ok: false, error: expect.stringContaining('unbound-closed') })
   }, 40_000)
 })

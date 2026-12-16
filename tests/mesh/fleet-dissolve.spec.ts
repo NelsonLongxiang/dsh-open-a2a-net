@@ -10,12 +10,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { bootNode, bootWithRetry, reservePorts, type MeshNode } from './harness.ts'
-
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
 })
@@ -45,28 +45,24 @@ const mirrored = async (node: MeshNode, peer: string): Promise<string[]> =>
 /** A signed peer whose card does not seed A back: tracked by A, NOT linked.
  *  It keeps the envelope A stamps on its card reads (every outbound request
  *  carries one). */
-async function unlinkedPeer(): Promise<{ server: Server; baseUrl: string; envelope: () => Record<string, string>; seen: () => Record<string, string> | undefined }> {
-  const { privateKey } = generateKeyPairSync('ed25519')
+async function unlinkedPeer(): Promise<{ server: Server; baseUrl: string; envelope: (targetUrl: string) => Record<string, string>; seen: () => Record<string, string> | undefined }> {  const { privateKey } = generateKeyPairSync('ed25519')
   const card = signCard({ name: 'M', session: 'm-session', team: 'dsh', capabilities: {}, expiresAt: Date.now() + 3_600_000 } as never, privateKey)
   let seen: Record<string, string> | undefined
   const server = createServer((req, res) => {
-    if (req.url === '/.well-known/agent-card.json' && req.headers['x-a2a-caller-sig'] !== undefined) {
-      seen = Object.fromEntries(['x-a2a-caller', 'x-a2a-caller-url', 'x-a2a-caller-ts', 'x-a2a-caller-sig'].map(h => [h, String(req.headers[h])]))
+    if (req.url === '/.well-known/agent-card.json' && (req.headers['x-a2a-caller-sig2'] !== undefined || req.headers['x-a2a-caller-sig'] !== undefined)) {
+      seen = Object.fromEntries(
+        ['x-a2a-caller', 'x-a2a-caller-url', 'x-a2a-caller-ts', 'x-a2a-caller-aud', 'x-a2a-caller-sig2', 'x-a2a-caller-sig']
+          .filter(h => req.headers[h] !== undefined)
+          .map(h => [h, String(req.headers[h])]),
+      )
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(req.url === '/.well-known/agent-card.json' ? JSON.stringify({ ...card, peers: [] }) : '{"ok":true}')
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()))
   const base = url((server.address() as AddressInfo).port)
-  const envelope = (): Record<string, string> => {
-    const ts = Date.now()
-    return {
-      'X-A2A-Caller': 'dsh',
-      'X-A2A-Caller-Url': base,
-      'X-A2A-Caller-Ts': String(ts),
-      'X-A2A-Caller-Sig': sign(undefined, Buffer.from(JSON.stringify(['dsh', base, ts]), 'utf8'), privateKey).toString('base64'),
-    }
-  }
+  const envelope = (targetUrl: string): Record<string, string> =>
+    signOriginClaim({ url: targetUrl, method: 'POST' }, { caller: 'dsh', callerUrl: base, privateKey, unbound: false, now: Date.now() })
   return { server, baseUrl: base, envelope, seen: () => seen }
 }
 
@@ -125,19 +121,19 @@ describe('fleet dissolve: a linked peer dissolves a team it does not own', () =>
       const bare = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'remove', name: '私有队' })
       expect(bare.ok).toBe(false)
       expect(String(bare.error)).toContain('untrusted-origin')
-      const unlinked = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'remove', name: '私有队' }, m.envelope())
+      const unlinked = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'remove', name: '私有队' }, m.envelope(`${a.baseUrl}/a2a/canvas-op`))
       expect(unlinked.ok).toBe(false)
       expect(String(unlinked.error)).toMatch(/not linked/)
       // A reads M's card (any tracked peer, linked or not) and stamps its
-      // envelope on that read. The claim binds no target, so M can replay it
-      // at A — where it names A itself.
+      // audience-bound envelope on that read. Replaying it at A fails closed
+      // (wrong-audience when unbound window is closed, or replayed self envelope).
       ownSession(a, 'session-cccccccc55556666')
       await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-cccccccc55556666' })
       for (let i = 0; i < 20 && m.seen() === undefined; i += 1) { await sweep(a); await new Promise(r => setTimeout(r, 100)) }
       expect(m.seen()?.['x-a2a-caller-url']).toBe(a.baseUrl)
       const replayed = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'remove', name: '私有队' }, m.seen()!)
       expect(replayed.ok).toBe(false)
-      expect(String(replayed.error)).toMatch(/replayed self envelope/)
+      expect(String(replayed.error)).toMatch(/wrong-audience|replayed self envelope/)
       expect(await ownTeams(a)).toContain('私有队')
     } finally {
       await a.dispose()
