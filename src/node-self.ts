@@ -50,6 +50,7 @@ import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { MUTABLE_SECTIONS, QUOTA, type NodeResult, type NodeStore, type PromptVersion } from './node-store.ts'
+import type { IndexedEvents } from './session-events.ts'
 
 export const SELF_UPDATE_DAILY_MAX = 8
 /** Queued writes awaiting a human, across all nodes. */
@@ -163,7 +164,7 @@ export const peerContentMeta = (name: string) => (_args: unknown, value: unknown
  * `a2a-relay` source — remote deliveries are relayed by this host with a fixed source shape, so a
  * remote caller cannot set that field). A session with no person's input at all is not local either.
  */
-export function sessionSource(events: readonly unknown[], others: SessionLookups = { tainted: () => false, local: () => false }): { local: true } | { local: false; via: string; evidence: boolean } {
+export function sessionSource(events: IndexedEvents, others: SessionLookups = { tainted: () => false, local: () => false }): { local: true } | { local: false; via: string; evidence: boolean } {
   let inputs = 0
   // gh#198: a top-level A2A call whose persisted result says (host-written meta, not an error) that it
   // carried nothing from outside this host is not evidence. A run_code sub-dispatch has no meta, and an
@@ -537,7 +538,7 @@ export interface SelfUpdateDeps {
   /** The persisted session taint (marked at remote deliveries). */
   readonly taint: SessionTaint
   /** The calling session's event log (the taint's fail-closed backstop). */
-  readonly events: (agent: unknown) => readonly unknown[]
+  readonly events: (agent: unknown) => IndexedEvents
   /** Whether an id is a session of this host the plugin knows (for messages naming another session). */
   readonly localSession?: (session: string) => boolean
   /** #909 S4a (B1): optional durable ActionJournal for verifying `a2a` root calls across native/PTC/fork histories. */

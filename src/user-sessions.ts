@@ -14,6 +14,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_ID_SHAPE } from './session-log-page.ts'
+import type { IndexedEvents } from './session-events.ts'
 import type { OnBehalfOf } from './superagent/host/owner-delegate-scope.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -150,9 +151,9 @@ export function seatQueuesOf(agent: unknown): { queued: number; steered: number 
 }
 
 /** The reason kind of the newest finished turn in a session's events. */
-export function lastTurnReason(events: readonly unknown[]): string | undefined {
+export function lastTurnReason(events: IndexedEvents): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i] as { type?: unknown; data?: { reason?: { kind?: unknown } } } | null | undefined
+    const event = events.at(i) as { type?: unknown; data?: { reason?: { kind?: unknown } } } | null | undefined
     if (event?.type === 'turn/end') return typeof event.data?.reason?.kind === 'string' ? event.data.reason.kind : undefined
   }
   return undefined

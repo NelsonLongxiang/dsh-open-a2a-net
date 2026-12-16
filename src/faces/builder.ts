@@ -13,6 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IndexedEvents } from '../session-events.ts'
 import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
 import { builderBodyAction, scopeRefusal } from '../superagent/host/owner-delegate-scope.ts'
 import { builderSessions, orgInventory, type DiffContext, type DiffTeamState, type InventoryInput } from '../superagent/host/builder-tools.ts'
@@ -113,7 +114,7 @@ export interface BuilderRequestFaceDeps {
   readonly store: BuilderRequestStore
   readonly isBuilder: (sessionId: string) => boolean
   readonly deliver: (sessionId: string, message: UserMessage) => { ok: true } | { ok: false; status: number; code: string; error: string }
-  readonly eventsOf: (sessionId: string) => readonly unknown[]
+  readonly eventsOf: (sessionId: string) => IndexedEvents
   readonly statusOf: (sessionId: string) => 'running' | 'idle' | 'offline'
 }
 

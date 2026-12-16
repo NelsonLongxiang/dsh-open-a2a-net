@@ -8,6 +8,7 @@ import { isAbsolute, resolve } from 'node:path'
 import { readFileSync, statSync } from 'node:fs'
 import { isScheduledPrompt, NEUTRAL_SOURCES } from '../node-self.ts'
 import { BLOB_FILE_MAX, formatFileRef, type BlobStore } from '../blob-store.ts'
+import type { IndexedEvents } from '../session-events.ts'
 
 type TextBlocks = ReadonlyArray<{ type?: string; text?: string }>
 const textOf = (blocks: TextBlocks | undefined): string => (blocks ?? []).filter(block => block.type === 'text').map(block => block.text ?? '').join('\n').trim()
@@ -37,10 +38,10 @@ function boundedTextOf(blocks: TextBlocks | undefined, cap = MEMBER_TURN_TEXT_CA
  * @param events - the session's events, oldest first.
  * @returns the person's message, or undefined when the latest such message was not a person's.
  */
-export function personMessageFrom(events: readonly unknown[]): { id: string; atMs: number; text: string } | undefined {
+export function personMessageFrom(events: IndexedEvents): { id: string; atMs: number; text: string } | undefined {
   let passedScheduled = false
   for (let i = events.length - 1; i >= 0; i -= 1) {
-    const e = events[i] as { type?: string; time?: number; data?: { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: TextBlocks } } | undefined
+    const e = events.at(i) as { type?: string; time?: number; data?: { id?: unknown; source?: { kind?: unknown; rpcId?: unknown }; content?: TextBlocks } } | undefined
     if (passedScheduled && (e?.type === 'turn/start' || e?.type === 'turn/end')) return undefined
     if (e?.type !== 'user/message') continue
     if (isScheduledPrompt(e.data?.source)) { passedScheduled = true; continue }
@@ -65,7 +66,7 @@ export function personMessageFrom(events: readonly unknown[]): { id: string; atM
  * @returns the turn's state. A registry that cannot be read counts as background work still running (not quiet): the
  * turn end is kept, and the executor's background limit settles it later, instead of the idle being lost to a throw.
  */
-export function memberTurnFrom(id: string, events: readonly unknown[], jobs: unknown, warn?: (message: string) => void): { quiet: boolean; text: string } {
+export function memberTurnFrom(id: string, events: IndexedEvents, jobs: unknown, warn?: (message: string) => void): { quiet: boolean; text: string } {
   const list = (jobs as { list?: (caller: string) => readonly { owner?: string; status: string }[] } | undefined)?.list
   let quiet: boolean
   try { quiet = !(list?.call(jobs, id) ?? []).some(job => job.owner === id && (job.status === 'running' || job.status === 'stopping')) } catch (error) {
@@ -74,7 +75,7 @@ export function memberTurnFrom(id: string, events: readonly unknown[], jobs: unk
   }
   let last: { data?: { message?: { content?: TextBlocks } } } | undefined
   for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i] as { type?: string; data?: { message?: { content?: TextBlocks } } } | undefined
+    const event = events.at(i) as { type?: string; data?: { message?: { content?: TextBlocks } } } | undefined
     if (event?.type === 'assistant/message') { last = event; break }
   }
   return { quiet, text: boundedTextOf(last?.data?.message?.content) }

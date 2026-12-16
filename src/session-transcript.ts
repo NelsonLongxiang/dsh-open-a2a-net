@@ -22,6 +22,7 @@
  */
 import { closeSync, openSync, readSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
+import type { IndexedEvents } from './session-events.ts'
 
 /** One human-readable transcript entry. */
 export interface TranscriptEntry {
@@ -326,7 +327,7 @@ export function projectTranscriptProvenance(logText: string, shape: (text: strin
 }
 
 /** {@link projectTranscriptProvenance} over events already parsed, such as a loaded session's own (#931 R1d). */
-export function projectTranscriptEvents(events: readonly unknown[], shape: (text: string) => string = text => text): TranscriptTurn[] {
+export function projectTranscriptEvents(events: IndexedEvents, shape: (text: string) => string = text => text): TranscriptTurn[] {
   interface Open { turn: number | null; lines: TranscriptTurn['lines'][number][]; calls: Map<string, TranscriptToolCall> }
   const opened: Open[] = []
   let current: Open | undefined
@@ -396,7 +397,7 @@ const hasNonBlankTextBlock = (blocks: unknown): boolean => {
  * Pass 2 materializes only that tail slice (and skips text concatenation entirely when `includeText` is false).
  */
 export function projectRecentTranscriptEvents(
-  events: readonly unknown[],
+  events: IndexedEvents,
   options: { readonly maxTurns: number; readonly includeText?: boolean; readonly shape?: (text: string) => string },
 ): RecentTranscriptProjection {
   const maxTurns = Math.max(0, Math.floor(options.maxTurns))
@@ -439,7 +440,7 @@ export function projectRecentTranscriptEvents(
   }
 
   for (let i = 0; i < events.length; i += 1) {
-    const record = events[i]
+    const record = events.at(i)
     if (typeof record !== 'object' || record === null) continue
     const event = record as { type?: unknown; time?: unknown; data?: unknown }
     const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>
@@ -479,7 +480,7 @@ export function projectRecentTranscriptEvents(
     return current
   }
   for (let i = sliceStart; i < events.length; i += 1) {
-    const record = events[i]
+    const record = events.at(i)
     if (typeof record !== 'object' || record === null) continue
     const event = record as { type?: unknown; time?: unknown; data?: unknown }
     const data = (typeof event.data === 'object' && event.data !== null ? event.data : {}) as Record<string, unknown>

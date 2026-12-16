@@ -15,6 +15,7 @@
 import type { AssembleContext, SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { clip } from './cards.ts'
 import { cleanName } from './health-reminders.ts'
+import type { IndexedEvents } from '../../session-events.ts'
 
 export const TEAM_ROLE_SECTION_NAME = 'a2a:team-role'
 export const TEAM_ROLE_SECTION_ORDER = 8900
@@ -209,45 +210,124 @@ function nonNegFinite(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
+interface UsageCounters {
+  assistantSteps: number
+  usageReportedSteps: number
+  cacheReportedSteps: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+}
+
+function foldProviderCacheUsageEvent(acc: UsageCounters, raw: unknown): void {
+  if (raw === null || typeof raw !== 'object') return
+  const ev = raw as { type?: unknown; data?: unknown }
+  if (ev.type !== 'assistant/message') return
+  acc.assistantSteps += 1
+  const data = ev.data !== null && typeof ev.data === 'object' ? (ev.data as { usage?: unknown }) : undefined
+  const usage = data?.usage !== null && typeof data?.usage === 'object' ? (data.usage as Record<string, unknown>) : undefined
+  if (usage === undefined) return
+  const inp = nonNegFinite(usage.inputTokens)
+  const out = nonNegFinite(usage.outputTokens)
+  const cacheRead = nonNegFinite(usage.cacheReadTokens)
+  const cacheWrite = nonNegFinite(usage.cacheWriteTokens)
+  if (inp !== undefined || out !== undefined || cacheRead !== undefined || cacheWrite !== undefined) acc.usageReportedSteps += 1
+  if (inp !== undefined) acc.inputTokens += inp
+  if (out !== undefined) acc.outputTokens += out
+  if (cacheRead !== undefined) {
+    acc.cacheReportedSteps += 1
+    acc.cacheReadTokens += cacheRead
+  }
+  if (cacheWrite !== undefined) acc.cacheWriteTokens += cacheWrite
+}
+
 /**
- * #961 S2a: summarize provider token & prefix-cache usage across live in-memory DSH session event snapshots.
+ * #961 S2a: summarize provider token & prefix-cache usage across live in-memory DSH session events.
  * Reads only numeric `assistant/message` `data.usage` counters (never prompt text, role prose, or credentials).
  */
-export function summarizeProviderCacheUsage(sessionEventsList: Iterable<readonly unknown[]>): ProviderCacheUsageSummary {
+export function summarizeProviderCacheUsage(sessionEventsList: Iterable<IndexedEvents>): ProviderCacheUsageSummary {
   let sessionsScanned = 0
-  let assistantSteps = 0
-  let usageReportedSteps = 0
-  let cacheReportedSteps = 0
-  let inputTokens = 0
-  let outputTokens = 0
-  let cacheReadTokens = 0
-  let cacheWriteTokens = 0
+  const acc: UsageCounters = {
+    assistantSteps: 0,
+    usageReportedSteps: 0,
+    cacheReportedSteps: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  }
   for (const events of sessionEventsList) {
     sessionsScanned += 1
-    if (!Array.isArray(events)) continue
-    for (const raw of events) {
-      if (raw === null || typeof raw !== 'object') continue
-      const ev = raw as { type?: unknown; data?: unknown }
-      if (ev.type !== 'assistant/message') continue
-      assistantSteps += 1
-      const data = ev.data !== null && typeof ev.data === 'object' ? (ev.data as { usage?: unknown }) : undefined
-      const usage = data?.usage !== null && typeof data?.usage === 'object' ? (data.usage as Record<string, unknown>) : undefined
-      if (usage === undefined) continue
-      const inp = nonNegFinite(usage.inputTokens)
-      const out = nonNegFinite(usage.outputTokens)
-      const cacheRead = nonNegFinite(usage.cacheReadTokens)
-      const cacheWrite = nonNegFinite(usage.cacheWriteTokens)
-      if (inp !== undefined || out !== undefined || cacheRead !== undefined || cacheWrite !== undefined) usageReportedSteps += 1
-      if (inp !== undefined) inputTokens += inp
-      if (out !== undefined) outputTokens += out
-      if (cacheRead !== undefined) {
-        cacheReportedSteps += 1
-        cacheReadTokens += cacheRead
-      }
-      if (cacheWrite !== undefined) cacheWriteTokens += cacheWrite
-    }
+    if (events === null || events === undefined || typeof events.length !== 'number' || typeof events.at !== 'function') continue
+    for (let i = 0; i < events.length; i += 1) foldProviderCacheUsageEvent(acc, events.at(i))
   }
-  return { sessionsScanned, assistantSteps, usageReportedSteps, cacheReportedSteps, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+  return { sessionsScanned, ...acc }
+}
+
+/** #990: incremental per-session watermarked tracker so `/state` polls never re-scan old session history. */
+export interface ProviderCacheUsageTracker {
+  summarize(sessions: Iterable<{ readonly key: object; readonly events: IndexedEvents }>): ProviderCacheUsageSummary
+}
+
+interface SessionProviderCacheWatermark extends UsageCounters {
+  nextSeq: number
+  lastEvent: unknown
+}
+
+/**
+ * Create a WeakMap-watermarked incremental provider-cache usage summarizer (#990).
+ * Each live session folds only events appended since the previous poll (O(1) when idle),
+ * resets automatically if a log shrinks or its watermark anchor event changes, and releases
+ * memory automatically when the session object is garbage-collected.
+ */
+export function createProviderCacheUsageTracker(): ProviderCacheUsageTracker {
+  const watermarks = new WeakMap<object, SessionProviderCacheWatermark>()
+  return {
+    summarize(sessions) {
+      let sessionsScanned = 0
+      const total: UsageCounters = {
+        assistantSteps: 0,
+        usageReportedSteps: 0,
+        cacheReportedSteps: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      }
+      for (const { key, events } of sessions) {
+        sessionsScanned += 1
+        if (events === null || events === undefined || typeof events.length !== 'number' || typeof events.at !== 'function') continue
+        const len = events.length
+        let wm = watermarks.get(key)
+        if (wm === undefined || len < wm.nextSeq || (wm.nextSeq > 0 && events.at(wm.nextSeq - 1) !== wm.lastEvent)) {
+          wm = {
+            nextSeq: 0,
+            lastEvent: undefined,
+            assistantSteps: 0,
+            usageReportedSteps: 0,
+            cacheReportedSteps: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          }
+          watermarks.set(key, wm)
+        }
+        for (let i = wm.nextSeq; i < len; i += 1) foldProviderCacheUsageEvent(wm, events.at(i))
+        wm.nextSeq = len
+        wm.lastEvent = len > 0 ? events.at(len - 1) : undefined
+        total.assistantSteps += wm.assistantSteps
+        total.usageReportedSteps += wm.usageReportedSteps
+        total.cacheReportedSteps += wm.cacheReportedSteps
+        total.inputTokens += wm.inputTokens
+        total.outputTokens += wm.outputTokens
+        total.cacheReadTokens += wm.cacheReadTokens
+        total.cacheWriteTokens += wm.cacheWriteTokens
+      }
+      return { sessionsScanned, ...total }
+    },
+  }
 }
 
 /** Create a cached, never-throwing resolver for the `a2a_team_role` system-prompt variable (#961 R2). */
