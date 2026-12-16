@@ -11,6 +11,12 @@
 
 ### 升级注意（含破坏性变化）
 
+- **`originClaimUnboundWindow` 默认改为 `false`（#64 第二步，待全舰队 `READY` 取证与属主拍板后随版发布）**：宿主现在默认只签发、只接受绑定受众的 OriginClaim 信封（v2 `X-A2A-Caller-Aud` + `X-A2A-Caller-Sig2`，带正文 POST 附 v3 `X-A2A-Caller-Sig3`），不再默认附带旧版 v1 `X-A2A-Caller-Sig`；入站仅带 v1 的请求按 `unbound-closed` 拒绝，受众不匹配的绑定信封按 `wrong-audience` 拒绝。
+  - **谁会受影响**：仍仅签发 v1 的旧版节点，或经反代/Tailscale/端口映射拨号但目标宿主未把该拨号 origin 写入 `originClaimAudiences` 的对端。
+  - **零代码回退办法**：
+    1. 若报错为 `wrong-audience`（原 `boundMissInbound` 场景），优先在目标宿主配置中把调用方实际拨号的 origin 补入 `originClaimAudiences: [...]`（支持热重载），无需重新开窗；
+    2. 若确有未升级旧节点需要临时放行，在受影响宿主配置中显式写入 `originClaimUnboundWindow: true` 并重启，立即恢复双签 v1+v2 与接收 v1，无需改代码或回滚包版本；
+    3. 全舰队异常时可直接 `a2a-net user node rollback --restart` 回退至升级前备份包。
 - **作废记录区分浏览器与代理令牌，降级会丢后者（#1210，#1212）**：`tasks.json` 里回执容量的作废记录现在如实写 `by: 'owner-browser'` 或 `by: 'owner-delegate'`（带 `delegateId`）。降级到不含本改动的旧版本后，旧版本在下次写 `tasks.json` 时会丢掉 `by: 'owner-delegate'` 的记录；属主代理审计文件不受影响。此前的记录不回填，不论当时走哪条路都写着 `owner-browser`。
 - **名册队整套删除（#282）**：0.8.1-preview.27 起名册不能再新增，已有名册当时说明「本版仍然认」。现在 `a2a/teams.json` 与配置键 `teamJoinAllowlist` 不再参与任何判定。
   - **谁会受影响**：只靠共享名册互通、又没有同在一个画布团队的会话。

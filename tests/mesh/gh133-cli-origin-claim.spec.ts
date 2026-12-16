@@ -8,13 +8,14 @@
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { spawn } from 'node:child_process'
-import { createPrivateKey, generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync, type KeyObject } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bootNode, reservePort, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
 const HANDLE = 'ops-cli/a1b2c3d4e5f60718'
@@ -40,10 +41,8 @@ const post = async (url: string, body: unknown, headers: Record<string, string> 
   await globalThis.fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
     .then(async r => ({ status: r.status, body: await r.json().catch(() => ({})) as Record<string, any> }))
 
-const sign = (key: Parameters<typeof edSign>[2], caller: string, url: string): Record<string, string> => {
-  const ts = Date.now()
-  return { 'X-A2A-Caller': caller, 'X-A2A-Caller-Url': url, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': edSign(undefined, Buffer.from(JSON.stringify([caller, url, ts])), key).toString('base64') }
-}
+const sign = (key: KeyObject, caller: string, url: string, targetUrl: string, method = 'POST'): Record<string, string> =>
+  signOriginClaim({ url: targetUrl, method }, { caller, callerUrl: url, privateKey: key, unbound: false, now: Date.now() })
 
 describe('gh#133 CLI OriginClaim (real host)', () => {
   it('the real CLI\'s route is recorded as origin-claim and does not count as legacy', async () => {
@@ -84,13 +83,14 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       const deliver = async (headers: Record<string, string>, taskId: string) =>
         (await post(`${a.baseUrl}/a2a/direct`, { team: TARGET, message: 'x', caller_session: HANDLE, wait: false, task_id: taskId }, headers)).body
 
+      const directUrl = `${a.baseUrl}/a2a/direct`
       // The deposited key over its own face: verified.
-      expect((await deliver(sign(privateKey, 'ops-cli', face), 'direct-gh133-ok')).delivered).toBe(true)
+      expect((await deliver(sign(privateKey, 'ops-cli', face, directUrl), 'direct-gh133-ok')).delivered).toBe(true)
       // Another key over the same face: the served card is the deposited one, so the signature fails.
       const other = generateKeyPairSync('ed25519').privateKey
-      expect(String((await deliver(sign(other, 'ops-cli', face), 'direct-gh133-k')).error)).toMatch(/OriginClaim verification failed \(bad-sig\)/)
+      expect(String((await deliver(sign(other, 'ops-cli', face, directUrl), 'direct-gh133-k')).error)).toMatch(/OriginClaim verification failed \(bad-sig\)/)
       // A name that is not the handle's own: not derivable.
-      expect(String((await deliver(sign(privateKey, 'someone', face), 'direct-gh133-n')).error)).toMatch(/\(not-derivable\)/)
+      expect(String((await deliver(sign(privateKey, 'someone', face, directUrl), 'direct-gh133-n')).error)).toMatch(/\(not-derivable\)/)
       // Another origin's look-alike face serving a card for the same handle under ANOTHER key: the host never
       // fetches it — the deposited card decides, so the other key's signature fails.
       const lookalike = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, other)
@@ -98,12 +98,12 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       await new Promise<void>(resolve => mirror.listen(0, '127.0.0.1', () => resolve()))
       try {
         const foreignFace = `http://127.0.0.1:${String((mirror.address() as { port: number }).port)}/a2a/cli/${encodeURIComponent(HANDLE)}`
-        expect(String((await deliver(sign(other, 'ops-cli', foreignFace), 'direct-gh133-o')).error)).toMatch(/\(bad-sig\)/)
+        expect(String((await deliver(sign(other, 'ops-cli', foreignFace, directUrl), 'direct-gh133-o')).error)).toMatch(/\(bad-sig\)/)
       } finally {
         mirror.close()
       }
       // The canvas face does not accept CLI derivation (only delivery does).
-      const op = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'create', name: 'x' }, sign(privateKey, 'ops-cli', face))
+      const op = await post(`${a.baseUrl}/a2a/canvas-op`, { op: 'create', name: 'x' }, sign(privateKey, 'ops-cli', face, `${a.baseUrl}/a2a/canvas-op`))
       expect(String(op.body.error)).toMatch(/OriginClaim verification failed \(not-derivable\)/)
     } finally {
       await a.dispose()
@@ -128,7 +128,8 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
       }
       // P1-a: A signs over its own face but names B as caller_session: delivered (B is deposited), never proven as B.
       const faceA = `${a.baseUrl}/a2a/cli/${encodeURIComponent(handleA)}`
-      const namesake = await post(`${a.baseUrl}/a2a/direct`, { team: TARGET, message: 'as B', caller_session: handleB, wait: false, task_id: 'direct-gh133-ns' }, sign(keyA, 'ops-cli', faceA))
+      const directUrl = `${a.baseUrl}/a2a/direct`
+      const namesake = await post(directUrl, { team: TARGET, message: 'as B', caller_session: handleB, wait: false, task_id: 'direct-gh133-ns' }, sign(keyA, 'ops-cli', faceA, directUrl))
       expect(namesake.body.delivered, JSON.stringify(namesake.body)).toBe(true)
       expect((await rows()).find(t => t.taskId === 'direct-gh133-ns')?.auth).toMatchObject({ caller: handleB, proof: 'claim-mismatch', claim: { caller: handleA } })
 
@@ -141,12 +142,13 @@ describe('gh#133 CLI OriginClaim (real host)', () => {
 
       // P1-c: a home address the host cannot dial back (a proxy behind a cookie, a tailnet IP): still origin-claim.
       const unreachable = `http://127.0.0.1:1/behind/a/proxy/a2a/cli/${encodeURIComponent(handleA)}`
-      const far = await post(`${a.baseUrl}/a2a/direct`, { team: TARGET, message: 'via proxy', caller_session: handleA, wait: false, task_id: 'direct-gh133-px' }, sign(keyA, 'ops-cli', unreachable))
+      const far = await post(directUrl, { team: TARGET, message: 'via proxy', caller_session: handleA, wait: false, task_id: 'direct-gh133-px' }, sign(keyA, 'ops-cli', unreachable, directUrl))
       expect(far.body.delivered, JSON.stringify(far.body)).toBe(true)
       expect((await rows()).find(t => t.taskId === 'direct-gh133-px')?.auth).toMatchObject({ caller: handleA, proof: 'cli-identity', claim: { caller: handleA } })
 
       // The log face no longer accepts CLI derivation (least privilege: the CLI never reads it).
-      const log = await globalThis.fetch(`${a.baseUrl}/a2a/log?id=session-0123456789abcdef&caller_session=${encodeURIComponent(handleA)}`, { headers: sign(keyA, 'ops-cli', faceA) })
+      const logUrl = `${a.baseUrl}/a2a/log?id=session-0123456789abcdef&caller_session=${encodeURIComponent(handleA)}`
+      const log = await globalThis.fetch(logUrl, { headers: sign(keyA, 'ops-cli', faceA, logUrl, 'GET') })
         .then(async r => await r.json() as Record<string, any>)
       expect(log.ok).toBe(false)
       expect(String(log.error)).toMatch(/OriginClaim verification failed \(not-derivable\)/)

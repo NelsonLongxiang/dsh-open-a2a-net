@@ -190,6 +190,8 @@ function collectOriginClaimAnchors() {
     { name: 'window-config', ok: /originClaimWindow/.test(src) ? 1 : 0, detail: 'M1 窗口态配置' },
     // #64 step 1 (owner ruling 2026-11-17): the 「窗口已关」 anchor — the schema ships the envelope-absent window closed.
     { name: 'window-closed', ok: /originClaimWindow:\s*s\.boolean\(\)\.default\(false\)/.test(readFileSync(join(REPO, 'src/config.ts'), 'utf8')) ? 1 : 0, detail: '#64 第一步：无信封窗口默认关（originClaimWindow 默认 false）' },
+    // #64 step 2: the 「未绑定窗已关」 anchor — the schema ships the unbound v1 window closed.
+    { name: 'unbound-window-closed', ok: /originClaimUnboundWindow:\s*s\.boolean\(\)\.default\(false\)/.test(readFileSync(join(REPO, 'src/config.ts'), 'utf8')) ? 1 : 0, detail: '#64 第二步：未绑定受众窗口默认关（originClaimUnboundWindow 默认 false）' },
     { name: 'fail-closed-minimal', ok: /untrusted-origin/.test(src) ? 1 : 0, detail: '验签败/关窗→untrusted-origin 与最小卡同码' },
   ]
 }

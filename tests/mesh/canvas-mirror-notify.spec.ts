@@ -9,10 +9,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { canvasPingRefusalNext } from '../../src/faces/canvas-notify.ts'
 import { bootNode, reservePort, type MeshNode } from './harness.ts'
 
@@ -47,7 +48,7 @@ async function sweep(node: MeshNode): Promise<void> {
 
 
 /** A signed stand-in peer that records which paths it was POSTed. */
-async function fakePeer(port: number, peers: string[]): Promise<{ server: Server; posts: string[]; envelope: (as?: string) => Record<string, string>; cardReads: () => number }> {
+async function fakePeer(port: number, peers: string[]): Promise<{ server: Server; posts: string[]; envelope: (targetUrl: string, as?: string) => Record<string, string>; cardReads: () => number }> {
   const { privateKey } = generateKeyPairSync('ed25519')
   const base = url(port)
   const card = signCard({ name: 'M', session: 'm-session', team: 'dsh', capabilities: {}, expiresAt: Date.now() + 3_600_000 } as never, privateKey)
@@ -68,15 +69,8 @@ async function fakePeer(port: number, peers: string[]): Promise<{ server: Server
     })
   })
   await new Promise<void>(r => server.listen(port, '127.0.0.1', () => r()))
-  const envelope = (as = base): Record<string, string> => {
-    const ts = Date.now()
-    return {
-      'X-A2A-Caller': 'dsh',
-      'X-A2A-Caller-Url': as,
-      'X-A2A-Caller-Ts': String(ts),
-      'X-A2A-Caller-Sig': sign(undefined, Buffer.from(JSON.stringify(['dsh', as, ts]), 'utf8'), privateKey).toString('base64'),
-    }
-  }
+  const envelope = (targetUrl: string, as = base): Record<string, string> =>
+    signOriginClaim({ url: targetUrl, method: 'POST' }, { caller: 'dsh', callerUrl: as, privateKey, unbound: false, now: Date.now() })
   return { server, posts, envelope, cardReads: () => reads }
 }
 
@@ -138,29 +132,30 @@ describe('canvas single owner + mirror: change notification', () => {
       // No envelope at all: no caller URL, so not a tracked peer.
       expect(await post(`${a.baseUrl}/a2a/canvas-changed`, {})).toEqual({ ok: false, code: 'canvas-ping-peer', error: 'caller is not a tracked peer of this host', next: canvasPingRefusalNext('canvas-ping-peer') })
       // M's URL with a bad signature: tracked, so the claim is checked — and fails.
-      const forged = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, { ...m.envelope(), 'X-A2A-Caller-Sig': Buffer.alloc(64).toString('base64') })
+      const pingUrl = `${a.baseUrl}/a2a/canvas-changed`
+      const forged = await post(pingUrl, {}, { ...m.envelope(pingUrl), 'X-A2A-Caller-Sig2': Buffer.alloc(64).toString('base64') })
       expect(forged.ok).toBe(false)
       expect(String(forged.error)).toMatch(/untrusted-origin/)
       expect(forged).toMatchObject({ code: 'untrusted-origin', next: canvasPingRefusalNext('untrusted-origin') })
 
       // A signed stranger is refused before A fetches anything from it.
       const before = x.cardReads()
-      const stranger = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, x.envelope())
+      const stranger = await post(pingUrl, {}, x.envelope(pingUrl))
       expect(stranger.ok).toBe(false)
       expect(String(stranger.error)).toMatch(/not a tracked peer/)
       expect(x.cardReads()).toBe(before)
 
       // A path under a tracked peer's origin is not that peer: refused, and nothing is fetched there.
       const readsM = m.cardReads()
-      const pathed = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, m.envelope(`${url(pm)}/probe1`))
+      const pathed = await post(pingUrl, {}, m.envelope(pingUrl, `${url(pm)}/probe1`))
       expect(pathed.ok).toBe(false)
       expect(m.cardReads()).toBe(readsM)
 
       // A tracked peer's signed ping is taken (it only makes A re-read M's card).
-      const tracked = await post(`${a.baseUrl}/a2a/canvas-changed`, {}, m.envelope())
+      const tracked = await post(pingUrl, {}, m.envelope(pingUrl))
       expect(tracked).toMatchObject({ ok: true, refreshed: 1, deferred: 0 })
       // …and a second one inside the gap is deferred to a trailing refresh, never dropped.
-      expect(await post(`${a.baseUrl}/a2a/canvas-changed`, {}, m.envelope())).toMatchObject({ ok: true, refreshed: 0, deferred: 1 })
+      expect(await post(pingUrl, {}, m.envelope(pingUrl))).toMatchObject({ ok: true, refreshed: 0, deferred: 1 })
     } finally {
       await a.dispose()
       m.server.close()
