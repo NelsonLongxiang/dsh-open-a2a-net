@@ -4,6 +4,7 @@ import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { TaskRecord } from './task-ledger.ts'
 import { FollowupAcceptanceUnknown, hostEventCount, hostInserted } from './followup-admission.ts'
+import { trySessionEventsView, type SessionEventSource } from './session-events.ts'
 
 export interface ReconciliationScope {
   /** `blocked`: #708's once-per-debt notice for an answered task whose receipt is not yet confirmed delivered. */
@@ -69,16 +70,18 @@ export class ReconciliationInbox {
    */
   noticeState(agent: Agent, messageId: string): 'queued' | 'taken' | 'gone' {
     if (this.pending(agent).some(message => String(message.id) === messageId)) return 'queued'
-    const session = (agent as unknown as { session?: { snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } }).session
-    const events = session?.snapshotEvents?.() ?? session?.events
-    if (!Array.isArray(events)) throw Object.assign(Error('reconciliation requires a readable session history'), { code: 'REMINDER_HISTORY_UNAVAILABLE' })
+    const session = (agent as unknown as { session?: SessionEventSource }).session
+    const events = trySessionEventsView(session)
+    if (events === undefined) throw Object.assign(Error('reconciliation requires a readable session history'), { code: 'REMINDER_HISTORY_UNAVAILABLE' })
     // Only a read counts: the session claimed it or it became a user message. An `agent/inbox/spliced` insertion is only
     // admission to the queue (#709 review) and stays in history after a removal, so it never means taken.
-    const named = (event: unknown): boolean => {
-      const e = event as { type?: string; data?: { id?: unknown; message?: { id?: unknown } } } | undefined
-      return e?.type === 'user/message' && e.data?.id === messageId || e?.type === 'agent/inbox/claimed' && e.data?.message?.id === messageId
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const e = events.at(i) as { type?: string; data?: { id?: unknown; message?: { id?: unknown } } } | undefined
+      if (e?.type === 'user/message' && e.data?.id === messageId || e?.type === 'agent/inbox/claimed' && e.data?.message?.id === messageId) {
+        return 'taken'
+      }
     }
-    return events.some(named) ? 'taken' : 'gone'
+    return 'gone'
   }
   send(agent: Agent, text: string, scope: ReconciliationScope): boolean {
     if (!scope.taskIds.length || scope.taskIds.length > 8 || !scope.requestId) throw Error('invalid reconciliation scope')

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from 'node:path'
 import { MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { NEUTRAL_SOURCES } from '../../node-self.ts'
+import type { IndexedEvents } from '../../session-events.ts'
 import { blueprintDiff, type DiffContext, type DiffTeamState } from './builder-tools.ts'
 import type { StaffingEntry } from './staffing.ts'
 
@@ -319,7 +320,7 @@ const extractText = (blocks: unknown): string => {
  */
 export function buildThreadView(
   thread: BuilderRequestThread,
-  events: readonly unknown[],
+  events: IndexedEvents,
   staffing: readonly StoredStaffingLike[],
   status: 'running' | 'idle' | 'offline',
 ): BuilderThreadView {
@@ -396,9 +397,9 @@ export function buildThreadView(
  * schedule turn, or missing source returns `undefined` so owner-prompted blueprints are never attributed to a prior
  * delegate request thread.
  */
-export function delegateRequestIdFrom(events: readonly unknown[]): string | undefined {
-  for (const event of [...events].reverse()) {
-    const e = event as { type?: unknown; data?: { source?: { kind?: unknown; requestId?: unknown } } } | undefined
+export function delegateRequestIdFrom(events: IndexedEvents): string | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const e = events.at(i) as { type?: unknown; data?: { source?: { kind?: unknown; requestId?: unknown } } } | undefined
     if (e?.type !== 'user/message') continue
     const kind = e.data?.source?.kind
     if (typeof kind === 'string' && NEUTRAL_SOURCES.has(kind)) continue

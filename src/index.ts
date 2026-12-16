@@ -177,7 +177,8 @@ import { createStaffing, staffingTeamRef } from './superagent/host/staffing-wiri
 import type { StaffingExecutor } from './superagent/host/staffing.ts'
 import { TeamMcpTools } from './superagent/host/team-mcp-tools.ts'
 import { missingReceiptReturn, sameReceiptReturn } from './receipt-return-guard.ts'
-import { registerTeamRolePrompt, summarizeProviderCacheUsage, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
+import { createProviderCacheUsageTracker, registerTeamRolePrompt, teamRoleResidentProbe, type TeamRolePromptResolver } from './superagent/host/team-role-prompt.ts'
+import { sessionEventAt, sessionEventCount, sessionEventsView, type IndexedEvents, type SessionEventSource } from './session-events.ts'
 import { browserOwnerProof, configureOwnerDelegates, configureOwnerRefusalAudit, keepControlRefusal, scopedOwnerControl, touchesRules } from './superagent/host/owner-proof.ts'
 import { OwnerRefusalAudit } from './superagent/host/owner-refusal-audit.ts'
 import { createOwnerDelegateVerifier } from './superagent/host/owner-delegate-verifier.ts'
@@ -1910,39 +1911,30 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
   }
 
-  function sessionEventsOf(agent: Agent): readonly (SessionEventLike | undefined)[] {
-    // The cast widens to BOTH faces of the accessor: alpha.4 hosts expose
-    // `snapshotEvents()`, legacy hosts the `.events` array — the ambient
-    // `Session` type names whichever face its own package rev shipped, so
-    // the legacy read below needs the widened member to stay type-honest
-    // without a behavioural change.
-    const session = agent.session as (typeof agent.session & { snapshotEvents?: () => readonly unknown[]; events?: readonly (SessionEventLike | undefined)[] }) | undefined
-    if (session === undefined) return []
-    if (typeof session.snapshotEvents === 'function') {
-      try {
-        const snapshot = session.snapshotEvents()
-        if (Array.isArray(snapshot)) return snapshot as readonly (SessionEventLike | undefined)[]
-      } catch { /* fall through to the legacy accessor */ }
-    }
-    return Array.isArray(session.events) ? (session.events as readonly (SessionEventLike | undefined)[]) : []
+  function sessionEventsOf(agent: Agent): IndexedEvents<SessionEventLike | undefined> {
+    // #990: prefer zero-copy O(1) `seq` + `eventAt` view over full-array `snapshotEvents()`.
+    // Legacy hosts and test mocks without `seq` + `eventAt` fall back to `snapshotEvents()` -> `.events` -> empty.
+    return sessionEventsView<SessionEventLike | undefined>(agent.session as unknown as SessionEventSource | undefined)
   }
 
   /** #990: O(1) zero-copy event count when the host Session exposes `seq`, falling back to `sessionEventsOf`. */
   function sessionEventCountOf(agent: Agent): number {
-    const session = agent.session as { seq?: unknown; snapshotEvents?: () => readonly unknown[]; events?: readonly unknown[] } | undefined
-    if (session === undefined) return 0
-    if (typeof session.seq === 'number' && Number.isSafeInteger(session.seq) && session.seq >= 0) return session.seq
-    return sessionEventsOf(agent).length
+    return sessionEventCount(agent.session as unknown as SessionEventSource | undefined)
   }
 
   /** #990: O(1) zero-copy single-event read when the host Session exposes `eventAt`, falling back to `sessionEventsOf`. */
   function sessionEventAtOf(agent: Agent, index: number): SessionEventLike | undefined {
-    if (index < 0) return undefined
-    const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
-    if (typeof session?.eventAt === 'function') {
-      try { return session.eventAt(index) as SessionEventLike | undefined } catch { /* fall through */ }
+    return sessionEventAt<SessionEventLike>(agent.session as unknown as SessionEventSource | undefined, index)
+  }
+
+  /** #990: zero-copy suffix check without allocating `snapshotEvents()` or `.slice(floor)`. */
+  function hasEventTypeSince(agent: Agent, floor: number, type: string): boolean {
+    const events = sessionEventsOf(agent)
+    const start = Math.max(0, Math.floor(floor))
+    for (let i = start; i < events.length; i += 1) {
+      if (events.at(i)?.type === type) return true
     }
-    return sessionEventsOf(agent)[index]
+    return false
   }
 
   /** #990: collapse whitespace into at most `cap` chars without allocating a full-string regex copy on multi-MB text. */
@@ -2027,14 +2019,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const tail = length > 0 ? sessionEventAtOf(agent, length - 1) : undefined
     const cached = recentActivityCache.get(agent)
     if (cached !== undefined && cached.length === length && cached.tail === tail) return cached.value
-    const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
-    const useDirect = typeof session?.eventAt === 'function'
-    const fallbackEvents = useDirect ? undefined : sessionEventsOf(agent)
-    const effectiveLength = useDirect ? length : fallbackEvents!.length
-    const floor = Math.max(0, effectiveLength - RECENT_ACTIVITY_SCAN_LIMIT)
+    const events = sessionEventsOf(agent)
+    const floor = Math.max(0, events.length - RECENT_ACTIVITY_SCAN_LIMIT)
     let value = 'no activity yet'
-    for (let index = effectiveLength - 1; index >= floor; index -= 1) {
-      const event = useDirect ? sessionEventAtOf(agent, index) : fallbackEvents![index]
+    for (let index = events.length - 1; index >= floor; index -= 1) {
+      const event = events.at(index)
       if (event === undefined) continue
       const blocks = event.type === 'user/message'
         ? (event as { data?: { content?: ReadonlyArray<{ type?: string; text?: string }> } }).data?.content
@@ -2564,7 +2553,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         reminderDiagnostics:()=>({...idleReminders.diagnostics}),
         nudgeEscalations:()=>nudgeObservations.snapshot(),
         ownerConsentWaiting: () => structuredConsent ? consentWaiting(consentGate.list().filter(record => deadConsent(record) === undefined), Date.now(), consentGate.loadError !== undefined) : undefined,
-        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamEvents: Array<readonly unknown[]> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamEvents.push(sessionEventsOf(agent)); return { ...metrics, providerCache: summarizeProviderCacheUsage(teamEvents) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
+        a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
         sessionPresetOf,
@@ -2850,6 +2839,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
   }
   // #961 S2: the resident section's resolver, once registered; a card drops its definitions only while this can render them.
   let teamRoleResolver: TeamRolePromptResolver | undefined
+  // #990: incremental per-session provider-cache counter so /__dsh_a2a/state polls never re-scan old history.
+  const providerCacheTracker = createProviderCacheUsageTracker()
   // #1408: a team handover that finds its seat joined but cold wakes it when the host opted in (superagentWakeColdMembers);
   // the handover still reports refused and the team's retry delivers once the seat is up (woken retries at once).
   const wakeForHandover = createHandoverWake({
@@ -3044,16 +3035,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     seatQueues: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : seatQueuesOf(agent) },
     sessionStopReason: id => {
       const agent = sessionNodes.get(id)
-      if (agent === undefined) return undefined
-      const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
-      if (typeof session?.eventAt === 'function') {
-        for (let i = sessionEventCountOf(agent) - 1; i >= 0; i -= 1) {
-          const ev = sessionEventAtOf(agent, i)
-          if (ev?.type === 'turn/end') return typeof ev.data?.reason?.kind === 'string' ? ev.data.reason.kind : undefined
-        }
-        return undefined
-      }
-      return lastTurnReason(sessionEventsOf(agent))
+      return agent === undefined ? undefined : lastTurnReason(sessionEventsOf(agent))
     },
     seatNotes: id => readSeatNotes(ctx.get('promptTemplates' as never), id),
     memberTurn: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : memberTurnFrom(id, sessionEventsOf(agent), ctx.get('jobs' as never), message => logger.warn(message)) },
@@ -3334,12 +3316,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     teamMcpTools = new TeamMcpTools(ctx, id => superagentTeams!.ofSession(id), () => superagentTeams!.all(), logger)
     // A member's turn ending is the executor's turn-end fact (PR-C1), attributed strictly by runtime turn identity (#965 T08).
     const endedTurnOf = (agent: Agent): number | undefined => {
-      const session = agent.session as unknown as { eventAt?: (seq: number) => unknown } | undefined
-      const useDirect = typeof session?.eventAt === 'function'
-      const fallback = useDirect ? undefined : sessionEventsOf(agent)
-      const len = useDirect ? sessionEventCountOf(agent) : fallback!.length
-      for (let i = len - 1; i >= 0; i -= 1) {
-        const e = (useDirect ? sessionEventAtOf(agent, i) : fallback![i]) as { type?: unknown; data?: { turn?: unknown } } | undefined
+      const events = sessionEventsOf(agent)
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const e = events.at(i) as { type?: unknown; data?: { turn?: unknown } } | undefined
         if (e?.type === 'turn/end' && typeof e.data?.turn === 'number') return e.data.turn
         if (e?.type === 'turn/start') return undefined
       }
@@ -4014,7 +3993,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const key = String(agent.id)
     const waiter: FinalWaiter = {
       answer,purpose,
-      sinceEvents: sessionEventsOf(agent).length,
+      sinceEvents: sessionEventCountOf(agent),
       ...(attribution !== undefined && attribution.taskId !== '' ? { taskId: attribution.taskId, scannedTo: attribution.steerFloor } : {}),
     }
     if(purpose==='receipt'){
@@ -4091,7 +4070,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     return new Promise((resolve) => {
       // #306: synchronous replies use the same reading-turn attribution as automatic receipts.
       // Registering and steering are synchronous, so this is the exact pre-steer floor.
-      const floorAtRegistration = sessionEventsOf(agent).length
+      const floorAtRegistration = sessionEventCountOf(agent)
       let admissionFinished=false
       let earlyReply:{ok:true;reply:string;placeholder?:boolean;ownTurn?:true}|undefined
       const waiter = registerFinalWaiter(agent, (text, placeholder) => {
@@ -4118,7 +4097,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         : `[A2A direct] ${taskId === undefined ? '' : `(task ${taskId}) `}未验证（in-process） ${sanitizeFromClause(from)} (routed to ${team}) sent:`
       const text = `${headerLine}\n\n${message}`
       try {
-        const floor = sessionEventsOf(agent).length
+        const floor = sessionEventCountOf(agent)
         // #693 review F3: the one seam every admitted session delivery passes (wire async and sync, same-host sync).
         keepTaskBody(taskId, agent, caller, message)
         const acceptance=followupRelay(agent, text, caller === '' ? undefined : caller, localFrom, taskId, callerKey, onSteered!==undefined)
@@ -4126,7 +4105,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         if(acceptance==='inserted'){removeFinalWaiter(String(agent.id),waiter);resolve({ok:true,reply:ACCEPTANCE_INSERTED_NOTE,acceptance,placeholder:true});return}
         admissionFinished=true
         if(earlyReply)resolve(earlyReply)
-        if (onSteered !== undefined && sessionEventsOf(agent).slice(floor).some(event => event?.type === 'assistant/message')) queueMicrotask(() => flushFinals(String(agent.id))) // synchronous final may already have emitted idle
+        if (onSteered !== undefined && hasEventTypeSince(agent, floor, 'assistant/message')) queueMicrotask(() => flushFinals(String(agent.id))) // synchronous final may already have emitted idle
       } catch (error) {
         // The waiter was registered above, so the key always holds it; the
         // map-of-arrays stays a plain read.
@@ -4771,7 +4750,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       fromClause,
       sanitizeFromClause,
       armReceiptAutosend,
-      eventCountOf: (agent: Agent) => sessionEventsOf(agent).length,
+      eventCountOf: (agent: Agent) => sessionEventCountOf(agent),
       receiptExpectationOf,
       armAsyncNudge,
       liveAgent,
@@ -6308,7 +6287,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
           : routable ? callerSession : undefined
         const receiptHint = callerTeam === undefined ? '' : `\n\n(When done, route your outcome back with one call — a2a_route { team: "${callerTeam}", message: "[A2A receipt] task ${taskId} <one-line outcome>" }.)`
         // #114 S5: the consumption search starts at the pre-steer log length.
-        const steerFloor = sessionEventsOf(target).length
+        const steerFloor = sessionEventCountOf(target)
         keepTaskBody(taskId, target, callerSession ?? session, message)
         const deliveryKey = handoffDeliveryId ?? taskId
         const acceptance=followupRelay(target, `[A2A direct] (task ${taskId}) 未验证（in-process） ${sanitizeFromClause(callerSession ?? session)} (routed to ${team}) sent:\n\n${message}${receiptHint}`, callerTeam, originAgentId, deliveryKey, undefined, handoffDeliveryId === undefined && parseReceipt(message)===null)
@@ -6673,7 +6652,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const answered: Array<{ entry: FinalWaiter; reply: string; placeholder?: true }> = []
     // Logs that record turn boundaries bound each waiter to its consuming
     // turn; a log without any marker falls back to "this idle ends it".
-    const turnMarked = events.some(event => event?.type === 'turn/start' || event?.type === 'turn/end')
+    const turnMarked = hasTurnMarker(events)
     for (const entry of entries) {
       if (entry.taskId !== undefined) {
         entry.consumedAt ??= consumptionIndex(events, entry.taskId, entry.scannedTo ?? entry.sinceEvents)
@@ -6717,23 +6696,32 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     }
   }
 
+  /** #990: reverse scan finds turn/end at the tail in O(1) on real sessions without allocating a snapshot. */
+  function hasTurnMarker(events: IndexedEvents<SessionEventLike | undefined>): boolean {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const type = events.at(index)?.type
+      if (type === 'turn/start' || type === 'turn/end') return true
+    }
+    return false
+  }
+
   /**
    * #114 S5: the consuming turn's window — from the read at `read` up to its own `turn/end`, never into a
    * following turn (back-to-back turns can run with no idle between); without turn markers, up to now (the
    * idle is the turn's end). Undefined while a marked turn is still open. The receipt waiter and the sync
    * answer's `ownTurn` (#298) both read this one window.
    */
-  function readingTurnReply(events: readonly (SessionEventLike | undefined)[], read: number, turnMarked = events.some(event => event?.type === 'turn/start' || event?.type === 'turn/end')): { reply: string; completed: boolean } | undefined {
+  function readingTurnReply(events: IndexedEvents<SessionEventLike | undefined>, read: number, turnMarked = hasTurnMarker(events)): { reply: string; completed: boolean } | undefined {
     if (!turnMarked) return { reply: latestAssistantText(events, read + 1), completed: true }
     const close = turnEndIndex(events, read + 1)
     if (close === undefined) return undefined
-    return { reply: latestAssistantText(events, read + 1, close), completed: events[close]?.data?.reason?.kind === 'completed' }
+    return { reply: latestAssistantText(events, read + 1, close), completed: events.at(close)?.data?.reason?.kind === 'completed' }
   }
 
   /** #114 S5: the index of the first `turn/end` at or after `from`, or undefined while the turn is open. */
-  function turnEndIndex(events: readonly (SessionEventLike | undefined)[], from: number): number | undefined {
+  function turnEndIndex(events: IndexedEvents<SessionEventLike | undefined>, from: number): number | undefined {
     for (let index = from; index < events.length; index++) {
-      if (events[index]?.type === 'turn/end') return index
+      if (events.at(index)?.type === 'turn/end') return index
     }
     return undefined
   }
@@ -6748,9 +6736,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * @param from - first index not yet searched (starts at the pre-steer log length).
    * @returns the index, or undefined while the steer is still unconsumed.
    */
-  function consumptionIndex(events: readonly (SessionEventLike | undefined)[], taskId: string, from: number): number | undefined {
+  function consumptionIndex(events: IndexedEvents<SessionEventLike | undefined>, taskId: string, from: number): number | undefined {
     for (let index = from; index < events.length; index++) {
-      const event = events[index]
+      const event = events.at(index)
       if (event?.type !== 'user/message') continue
       const first = event.data?.content?.find(block => block.type === 'text' && typeof block.text === 'string')
       if (STEER_HEADER.exec(first?.text ?? '')?.[1] === taskId) return index
@@ -6765,9 +6753,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
    * answers with the last thing it said. '' when no message has text.
    * @param end - exclusive upper bound (default: the whole log).
    */
-  function latestAssistantText(events: readonly (SessionEventLike | undefined)[], floor: number, end: number = events.length): string {
+  function latestAssistantText(events: IndexedEvents<SessionEventLike | undefined>, floor: number, end: number = events.length): string {
     for (let index = end - 1; index >= floor; index--) {
-      const event = events[index]
+      const event = events.at(index)
       if (event === undefined || event.type !== 'assistant/message') continue
       const content = event.data?.message?.content
       if (content === undefined) continue
