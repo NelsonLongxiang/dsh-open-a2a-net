@@ -37,7 +37,8 @@ function runCli(args: string[], env: Record<string, string>): Promise<{ code: nu
 }
 
 /** Forwards every request to `upstream`; the first /a2a/direct reaches it, then its reply is dropped. */
-async function lossyProxy(upstream: string): Promise<{ url: string; server: Server; directs: () => number }> {
+/** `upstream` may be filled in after the proxy listens (port-0 bind): the host must know the proxy's URL before it boots. */
+async function lossyProxy(upstream: string): Promise<{ url: string; server: Server; directs: () => number; pointAt: (target: string) => void }> {
   let directs = 0
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -58,13 +59,14 @@ async function lossyProxy(upstream: string): Promise<{ url: string; server: Serv
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address() as AddressInfo
-  return { url: `http://127.0.0.1:${String(port)}`, server, directs: () => directs }
-}
+  return { url: `http://127.0.0.1:${String(port)}`, server, directs: () => directs, pointAt: (target: string) => { upstream = target } }}
 
 describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
   it('the delivery lands once although the CLI sent it twice', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh112', team: 'dsh', sessionNodes: true })
-    const proxy = await lossyProxy(a.baseUrl)
+    // The CLI dials through the proxy, so its bound claim names the proxy's URL: that origin is one of A's audiences (#1441 closes the unbound window by default).
+    const proxy = await lossyProxy('')
+    const a = await bootNode({ name: 'A', session: 'mesh-gh112', team: 'dsh', sessionNodes: true, originClaimAudiences: [proxy.url] })
+    proxy.pointAt(a.baseUrl)
     try {
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh112-'))
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: proxy.url, A2A_RETRY_BASE_MS: '10' }
@@ -104,8 +106,9 @@ describe('gh#112 CLI resend through a lost reply (end-to-end)', () => {
 
   // #144: Node 24.12 Windows aborts at src/win/async.c:76 after fetch + exit(1); restoring SystemRoot or file stdio does not fix it.
   it.skipIf(process.platform === 'win32' && process.versions.node === '24.12.0')('review P1: a refused async round whose reply was lost is reported as failed, never as delivered', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh112-p1', team: 'dsh', sessionNodes: true })
-    const proxy = await lossyProxy(a.baseUrl)
+    const proxy = await lossyProxy('')
+    const a = await bootNode({ name: 'A', session: 'mesh-gh112-p1', team: 'dsh', sessionNodes: true, originClaimAudiences: [proxy.url] })
+    proxy.pointAt(a.baseUrl)
     try {
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-gh112-p1-'))
       const env = { HOME, A2A_CLI_HOME: HOME, A2A_HOME: proxy.url, A2A_RETRY_BASE_MS: '10' }

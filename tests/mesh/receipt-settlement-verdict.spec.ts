@@ -6,9 +6,10 @@
  * owner's own receipt keeps `settled`. Throwaway keys; loopback host only.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign, type KeyObject } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import { bootNode, postJson, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { formatReceipt } from '../../src/receipt.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -25,9 +26,8 @@ const deposit = async (node: MeshNode, id: Id, owes: boolean) => {
 }
 const send = async (node: MeshNode, from: Id, team: string, taskId: string, message = `work ${taskId}`) => {
   const callerUrl = `${node.baseUrl}/a2a/cli/${encodeURIComponent(handleOf(from))}`
-  const ts = Date.now()
-  const sig = edSign(undefined, Buffer.from(JSON.stringify([from.name, callerUrl, ts])), from.key).toString('base64')
-  const res = await fetch(`${node.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': from.name, 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig },
+  const headers = signOriginClaim({ url: `${node.baseUrl}/a2a/direct`, method: 'POST' }, { caller: from.name, callerUrl, privateKey: from.key, unbound: false, now: Date.now() })
+  const res = await fetch(`${node.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify({ team, message, caller_session: handleOf(from), wait: false, task_id: taskId }) })
   return { status: res.status, body: await res.json() as Record<string, unknown> }
 }

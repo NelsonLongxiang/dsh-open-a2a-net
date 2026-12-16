@@ -133,9 +133,10 @@ export interface Config {
   readonly originClaimWindow: boolean
   /**
    * OriginClaim unbound window (docs/protocol/delivery-origin-auth.md §2.1):
-   * while true (default), this host also signs the legacy unbound form and
-   * accepts a peer's unbound-only envelope (counted as unboundInbound);
-   * closed, it signs and accepts the audience-bound form only.
+   * closed by default since #64 step 2 (false): signs and accepts the
+   * audience-bound form only; unbound-only v1 envelopes reject with
+   * `unbound-closed`. Set `originClaimUnboundWindow: true` to reopen during
+   * rollback (also signs v1 and accepts unbound v1, counted as unboundInbound).
    */
   readonly originClaimUnboundWindow: boolean
   /** #335: preserve unsuspended legacy bare member inference until the owner closes the window. */
@@ -489,11 +490,12 @@ export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Confi
    */
   originClaimWindow: s.boolean().default(false),
   /**
-   * OriginClaim unbound window: also sign/accept the legacy envelope that
-   * names no audience (counted as unboundInbound); closing it leaves the
-   * audience-bound form only. See docs/protocol/delivery-origin-auth.md §2.1.
+   * OriginClaim unbound window: closed by default since #64 step 2 (false) —
+   * signs and accepts the audience-bound form only; unbound-only v1 envelopes
+   * reject with `unbound-closed`. See docs/protocol/delivery-origin-auth.md §2.1.
+   * Rollback without code change: set `originClaimUnboundWindow: true`.
    */
-  originClaimUnboundWindow: s.boolean().default(true),
+  originClaimUnboundWindow: s.boolean().default(false),
   canvasLegacyBareMembers: s.boolean().default(true),
   /** Extra OriginClaim audience origins (port-mapped/proxied hosts). */
   originClaimAudiences: s.array(s.string()).default([]),

@@ -2697,8 +2697,8 @@ describe('a2a plugin module surface', () => {
       referralLearning: true,
       // gh#9+gh#10 OriginClaim window: closed by default since #64 step 1 (2026-11-17).
       originClaimWindow: false,
-      // OriginClaim audience binding: unbound window open, no extra audiences.
-      originClaimUnboundWindow: true,
+      // #64 step 2: OriginClaim unbound window closed by default; no extra audiences.
+      originClaimUnboundWindow: false,
       canvasLegacyBareMembers: true,
       originClaimAudiences: [],
       linkKeys: {},

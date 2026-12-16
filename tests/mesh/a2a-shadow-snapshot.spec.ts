@@ -8,7 +8,8 @@
  * host runs on loopback only.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -54,9 +55,8 @@ describe('superagent p2: shadow collector on a real host overflow', () => {
         const s = senders[Math.floor(sent / 15)]!
         sent += 1
         const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(s.handle)}`
-        const ts = Date.now()
-        const sig = edSign(undefined, Buffer.from(JSON.stringify([s.name, callerUrl, ts])), s.key).toString('base64')
-        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': s.name, 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig }, body: JSON.stringify({ team: SOURCE.handle, message: `mail ${String(sent)} SECRET-BODY`, caller_session: s.handle, wait: false }) }).then(res => res.json() as Promise<{ delivered?: boolean }>)
+        const headers = signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: s.name, callerUrl, privateKey: s.key, unbound: false, now: Date.now() })
+        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ team: SOURCE.handle, message: `mail ${String(sent)} SECRET-BODY`, caller_session: s.handle, wait: false }) }).then(res => res.json() as Promise<{ delivered?: boolean }>)
         expect(r.delivered, JSON.stringify(r)).toBe(true)
       }
       const home = join(dir, 'source-home')

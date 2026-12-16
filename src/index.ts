@@ -879,7 +879,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // and an unknown verdict signs as before.
     const stale = ownCardReadAt !== 0 && Date.now() - ownCardReadAt >= Math.max(1, Math.floor(config.cardTtlMs / 4))
     if (foreign !== undefined && stale !== true && callerUrl === ownCardUrl) throw new Error(foreign)
-    return signOriginClaim(target, { caller: config.team, callerUrl, privateKey: nodePrivateKey, unbound: config.originClaimUnboundWindow !== false, now: Date.now() })
+    return signOriginClaim(target, { caller: config.team, callerUrl, privateKey: nodePrivateKey, unbound: config.originClaimUnboundWindow === true, now: Date.now() })
   }
   /**
    * The self-read verdict for our own callerUrl (#1214): a message once a fetch found some OTHER
@@ -4316,7 +4316,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   const originClaimMeter = new OriginClaimMeter()
   const originClaimSources = () => originClaimMeter.reading(config.team, [...cardCache].flatMap(([url, entry]) => entry.card === undefined ? [] : [{ url, team: entry.card.team }]))
   const originClaimUnboundWindowStatus = () => originClaimUnboundWindowReading({
-    open: config.originClaimUnboundWindow !== false,
+    open: config.originClaimUnboundWindow === true,
     hits: unboundInboundCount,
     boundMissHits: boundMissInboundCount,
     window: windowMeasure.view(),
@@ -4382,7 +4382,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       fetch: fetchImpl,
       freshCard: true,
       audiences: [ownCardUrl, ...config.originClaimAudiences ?? []],
-      unboundOpen: config.originClaimUnboundWindow !== false,
+      unboundOpen: config.originClaimUnboundWindow === true,
       onUnbound: () => { unboundInboundCount += 1; windowMeasure.note('unbound') },
       onBoundMiss: noteBoundMiss,
       loopbackArrival: (config.originClaimUrl ?? '') === '',
