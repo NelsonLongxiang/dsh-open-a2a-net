@@ -31,7 +31,7 @@ import { progressState } from './progress.ts'
 import { TeamMcp } from './team-mcp.ts'
 import { ANALYSIS_CAP, credentialCallDigest, credentialTargetDigest, credentialVerdict, overCapPreview, redactedPreview, sendsProtected, type CredentialKind } from './credential-audit.ts'
 import { RosterReports } from './roster.ts'
-import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type TicketPriority } from './executor.ts'
+import { MemberExecutor, runOf, transientError, type DeliveryEvidence, type MemberTurn, type PrepareRunner, type QueuedAssignment, type SlotReleaseRecord, type StaleEndedReason, type TicketPriority } from './executor.ts'
 import { PiEvents } from './pi-events.ts'
 import { ReviewRequests, reviewRoute } from './review-requests.ts'
 import { unsettledText } from './receipt-settlement.ts'
@@ -197,6 +197,8 @@ export const STATE_RETENTION_TICK_MS = 60 * 60_000
 const REFUSALS_KEPT = 50
 /** How long a working ticket may go without any change before the health check names it (reliability R6). */
 export const QUIET_MINUTES = 60
+/** #1438: minimum silence duration (minutes) before a loaded, idle member's running assignment may be ended as stale. */
+export const STALE_ASSIGNMENT_SILENT_MINUTES = QUIET_MINUTES
 
 /** One group of tickets queued past QUIET_MINUTES for the same reason: the member or repository it names, how many, the oldest. */
 /** A queue reason as reads and health report it: a `launching` entry waiting past the quiet time is `launch-stalled` (#744 R1). */
@@ -438,6 +440,7 @@ export class SuperagentHost {
       prepare: () => this.settingsValue.prepare, workspaceOf: member => this.d.workspaceOf?.(member), team: d.decisionTeamId ?? '', maxConcurrent: () => this.settingsValue.maxConcurrent ?? 0, capacity: member => this.childSlots(member) ?? 1, outlivesRestart: isChildTeam,
       resolveSuccessor: member => this.named?.successorOf(member),
       hasA2aRoot: member => this.d.hasTool?.(member, A2A_ROOT_TOOL_NAME) === true,
+      sessionLoaded: member => this.isMemberSessionLoaded(member),
       ...(d.runPrepare !== undefined ? { runPrepare: d.runPrepare } : {}),
     })
     const outbox: Outbox = this.outbox = {
@@ -707,17 +710,24 @@ export class SuperagentHost {
     }
     // Upstream's restart rule: Assignments that were running restart with a recovery note; pending ones launch again.
     this.executor.recover()
-    // #965 T08 Rule B recovery: align any committed supersede records before orphaned-running reconciliation or ticket scheduling.
+    // #965 T08 Rule B / #1438 recovery: align any committed supersede or stale-assignment records before orphaned-running reconciliation or ticket scheduling.
     const supersedeRecovery = this.reconcilePendingSupersedes({ launchPending: false })
+    const staleRecovery = this.reconcilePendingStaleAssignments({ launchPending: false })
     if (!this.executor.hasPendingReconcile()) {
       // #1051: reconcile persisted open `running` assignments that lost their executor binding across restart
       // (either rebind to the known eligible member, or mark deliveryFailed + note so retry can immediately recover).
       this.reconcileOrphanedRunningAssignments()
       for (const ticket of this.store.tickets.open()) {
         const latest = ticket.assignments.at(-1)
-        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.start(ticket, latest)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) {
+          if (staleRecovery.unloadedMembers.length > 0) this.executor.enqueueWaiting(ticket, latest)
+          else this.executor.start(ticket, latest)
+        }
       }
-      if (supersedeRecovery.reconciled > 0) this.executor.launch()
+      if (supersedeRecovery.reconciled > 0 || staleRecovery.reconciled > 0) {
+        const skip = new Set<string>(staleRecovery.unloadedMembers)
+        this.executor.launch(skip.size > 0 ? { skipMembers: skip } : undefined)
+      }
     }
     this.ensureYglProject()
     this.disposeTimer = this.d.interval(() => this.pass(), PASS_MS)
@@ -3195,6 +3205,249 @@ export class SuperagentHost {
       slot: this.executor.slotStateOf(finalRecord.member),
       queue: this.queueOf(newTicketId) ?? null,
       queue_ahead: this.executor.queueAhead(newTicketId) ?? null,
+    }
+  }
+
+  /** #1438: whether a member session is currently loaded (never wakes or loads a dormant session; remote members count as loaded). */
+  private isMemberSessionLoaded(member: string): boolean {
+    if (member.includes('@')) return true
+    if (this.d.sessionLoaded !== undefined) return this.d.sessionLoaded(member)
+    if (this.d.sessionBusy !== undefined) return this.d.sessionBusy(member) !== undefined
+    if (this.d.memberTurn !== undefined) return this.d.memberTurn(member) !== undefined
+    return true
+  }
+
+  /**
+   * #1438: idempotently align every committed stale-assignment record (`committed-pending-reconcile`) with the ticket
+   * store without ending the ticket or waking the member session.
+   */
+  reconcilePendingStaleAssignments(options: { readonly launchPending?: boolean } = {}): { readonly reconciled: number; readonly pending: number; readonly unloadedMembers: readonly string[] } {
+    let reconciled = 0
+    const unloadedMembers = new Set<string>()
+    for (const rec of this.executor.pendingStaleAssignments()) {
+      const endedReason: StaleEndedReason = rec.endedReason === 'superseded' ? 'superseded' : 'stale'
+      const noticeId = `stale-assignment-notice:${rec.operationId}`
+      const noticeText = `[superagent] ${rec.actor} 于 ${rec.at} 结束了停滞/静默指派 ${rec.assignmentId}（成员 ${this.displayName(rec.member)}，run ${rec.run}，endedReason=${endedReason}，原因：${clip(rec.reason, 300)}）。仅结束本次指派并释放执行位，未唤醒成员会话，工单状态另行决定。`
+      try {
+        const liveTicket = this.store.tickets.get(rec.ticketId)
+        if (liveTicket !== undefined && liveTicket.ended === undefined) {
+          this.store.atomic(() => {
+            const live = this.store.tickets.get(rec.ticketId)
+            if (live === undefined || live.ended !== undefined) return
+            let changed = false
+            const assignment = live.assignments.find(a => a.id === rec.assignmentId)
+            if (assignment !== undefined && assignment.state !== 'ended') {
+              assignment.state = 'ended'
+              assignment.endedAt = rec.at
+              assignment.endedReason = endedReason
+              live.updatedAt = rec.at
+              changed = true
+            }
+            if (!live.inputs.some(i => i.id === noticeId)) {
+              live.inputs.push(authoredNote({ id: noticeId, kind: 'note', text: noticeText, at: rec.at }, 'host'))
+              changed = true
+            }
+            if (changed) this.store.tickets.save(live)
+          })
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        this.executor.recordStaleAssignmentReconcileError(rec.operationId, msg)
+        this.d.logger.warn('superagent: stale-assignment alignment for %s pending: %s', rec.operationId, msg)
+        continue
+      }
+      const done = this.executor.markStaleAssignmentCompleted(rec.operationId, this.now())
+      if (!done.ok) {
+        this.d.logger.warn('superagent: stale-assignment completion mark for %s failed: %s', rec.operationId, done.error)
+        continue
+      }
+      if (!this.isMemberSessionLoaded(rec.member)) {
+        unloadedMembers.add(rec.member)
+        this.executor.markDormantUnloaded(rec.member)
+      }
+      reconciled += 1
+    }
+    if (reconciled > 0) {
+      for (const member of this.settings.members) {
+        if (!this.isMemberSessionLoaded(member)) unloadedMembers.add(member)
+      }
+    }
+    const pending = this.executor.pendingStaleAssignments().length
+    if (options.launchPending !== false && pending === 0 && reconciled > 0 && !this.executor.hasPendingReconcile()) {
+      for (const ticket of this.store.tickets.open()) {
+        const latest = ticket.assignments.at(-1)
+        if (latest !== undefined && latest.state === 'pending' && this.executor.list().every(b => b.assignmentId !== latest.id)) this.executor.enqueueWaiting(ticket, latest)
+      }
+      this.executor.launch(unloadedMembers.size > 0 ? { skipMembers: unloadedMembers } : undefined)
+    }
+    return { reconciled, pending, unloadedMembers: [...unloadedMembers] }
+  }
+
+  /**
+   * #1438: owner-only action to end a running assignment whose bound member session is not loaded (dormant) or has been
+   * silent past `STALE_ASSIGNMENT_SILENT_MINUTES` with no active turn. Never wakes or loads the member session, leaves the
+   * ticket's own open/closed fate untouched, frees the execution slot, consumes the run, and writes an auditable record.
+   */
+  endStaleAssignment(input: {
+    readonly operationId: unknown
+    readonly ticketId: unknown
+    readonly run: unknown
+    readonly reason: unknown
+    readonly endedReason?: unknown
+    readonly actor: string
+    readonly approval?: unknown
+  }): Record<string, unknown> {
+    const operationId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
+    if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent end-stale-assignment' }
+    const ticketId = typeof input.ticketId === 'string' ? input.ticketId.trim() : ''
+    if (ticketId === '') return { ok: false, code: 'ticket', error: 'ticket_id is required' }
+    const run = typeof input.run === 'string' ? input.run.trim() : ''
+    if (run === '') return { ok: false, code: 'run-required', error: 'run is required to bind end-stale-assignment to the exact execution generation' }
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : ''
+    if (reason === '') return { ok: false, code: 'reason', error: 'a non-empty reason is required for auditable end-stale-assignment' }
+    let endedReason: StaleEndedReason = 'stale'
+    if (input.endedReason !== undefined) {
+      if (input.endedReason !== 'stale' && input.endedReason !== 'superseded') {
+        return { ok: false, code: 'ended-reason', error: 'ended_reason must be "stale" or "superseded"' }
+      }
+      endedReason = input.endedReason
+    }
+    const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const existing = this.executor.slotReleaseByOperation(operationId)
+    if (existing !== undefined) {
+      if (
+        existing.kind === 'stale-assignment'
+        && existing.ticketId === ticketId
+        && existing.run === run
+        && (existing.endedReason ?? 'stale') === endedReason
+      ) {
+        if (existing.status === 'committed-pending-reconcile') {
+          this.reconcilePendingStaleAssignments()
+        }
+        const refreshed = this.executor.slotReleaseByOperation(operationId) ?? existing
+        return {
+          ok: true,
+          idempotent: true,
+          committed: true,
+          status: refreshed.status,
+          reconciled: refreshed.status === 'completed',
+          ended: false,
+          released_slot: false,
+          ticket_id: ticketId,
+          assignment_id: refreshed.assignmentId,
+          run: refreshed.run,
+          ended_reason: refreshed.endedReason ?? 'stale',
+          member: this.displayName(refreshed.member),
+          member_loaded: this.isMemberSessionLoaded(refreshed.member),
+          record: refreshed,
+          slot: this.executor.slotStateOf(refreshed.member),
+        }
+      }
+      return { ok: false, code: 'operation-conflict', error: `operation_id ${operationId} was already committed for ${existing.kind} on ticket ${existing.ticketId}` }
+    }
+    if (this.executor.hasPendingReconcile()) {
+      return { ok: false, code: 'reconcile-blocked', error: 'an earlier committed slot reconciliation is still pending; align it before starting another' }
+    }
+    const ticket = this.store.tickets.get(ticketId)
+    if (ticket === undefined || ticket.ended !== undefined) {
+      return { ok: false, code: 'ticket-not-open', error: `ticket ${ticketId} is unknown or already ended` }
+    }
+    const found = this.executor.findBindingForTicket(ticketId)
+    if (found === undefined) {
+      const consumed = this.executor.isRunConsumed(run)
+      if (consumed !== undefined) {
+        return { ok: false, code: 'run-already-consumed', error: `run ${run} was already consumed (${consumed.kind})` }
+      }
+      return { ok: false, code: 'not-bound', error: `ticket ${ticketId} has no running assignment binding to end` }
+    }
+    const liveRun = runOf(found.binding)
+    if (run !== liveRun) {
+      return { ok: false, code: 'stale-run', error: `expected run ${run} does not match live run ${liveRun} of ticket ${ticketId}` }
+    }
+    const liveConsumed = this.executor.isRunConsumed(liveRun)
+    if (liveConsumed !== undefined) {
+      return { ok: false, code: 'run-already-consumed', error: `run ${liveRun} of ticket ${ticketId} was already consumed (${liveConsumed.kind})` }
+    }
+    const assignment = ticket.assignments.find(a => a.id === found.binding.assignmentId)
+    if (assignment === undefined || assignment.state === 'ended') {
+      return { ok: false, code: 'assignment-not-running', error: `assignment ${found.binding.assignmentId} of ticket ${ticketId} is already ended` }
+    }
+    if (found.binding.card !== undefined || found.binding.deferredAssign === true) {
+      return { ok: false, code: 'assignment-in-flight', error: 'assignment card is still in flight, deferred, or awaiting reconciliation' }
+    }
+    if (this.deliverables.hasPendingTicket(ticketId)) {
+      return { ok: false, code: 'delivery-unconfirmed', error: 'ticket has an unconfirmed deliverable intent; reconcile before ending the assignment' }
+    }
+    const member = found.binding.member
+    const memberLoaded = this.isMemberSessionLoaded(member)
+    if (memberLoaded) {
+      const busy = this.d.sessionBusy?.(member)
+      if (busy === true || this.openTurns.has(member) || (this.stoppingTurns.get(member)?.length ?? 0) > 0) {
+        return { ok: false, code: 'active-turn', error: `member ${this.displayName(member)} is loaded with an active turn; stale assignment cannot be ended` }
+      }
+      const turn = this.d.memberTurn !== undefined ? this.turnOf(member) : undefined
+      if ((this.d.memberTurn !== undefined && turn === undefined) || (busy === undefined && turn === undefined)) {
+        return { ok: false, code: 'turn-state-unknown', error: `member ${this.displayName(member)} turn state is unknown; stale assignment cannot be ended` }
+      }
+      if ((turn !== undefined && !turn.quiet) || this.executor.hasBackground(member)) {
+        return { ok: false, code: 'background-jobs-active', error: `member ${this.displayName(member)} still has background jobs running; stale assignment cannot be ended` }
+      }
+      const hostActivityTimes = [
+        assignment.startedAt,
+        assignment.deliveredAt,
+        assignment.idleAt,
+        assignment.report?.at,
+        ticket.updatedAt,
+      ].map(v => (typeof v === 'string' ? Date.parse(v) : Number.NaN)).filter(ms => Number.isFinite(ms))
+      const activityTimes = hostActivityTimes.length > 0
+        ? hostActivityTimes
+        : [Date.parse(found.binding.at)].filter(ms => Number.isFinite(ms))
+      const lastActivityMs = activityTimes.length > 0 ? Math.max(...activityTimes) : Number.NaN
+      const nowMs = Date.parse(this.now())
+      const silentMs = Number.isFinite(lastActivityMs) && Number.isFinite(nowMs) ? nowMs - lastActivityMs : -1
+      if (silentMs < STALE_ASSIGNMENT_SILENT_MINUTES * 60_000) {
+        const silentMin = Math.max(0, Math.floor(silentMs / 60_000))
+        return { ok: false, code: 'not-stale', error: `member ${this.displayName(member)} is loaded and has been silent for ${silentMin}m (threshold ${STALE_ASSIGNMENT_SILENT_MINUTES}m)` }
+      }
+    }
+    const applied = this.executor.applyEndStaleAssignment({
+      operationId,
+      ticketId,
+      run,
+      reason: clip(reason, 1_000),
+      endedReason,
+      actor: input.actor,
+      ...(approval !== undefined ? { approval } : {}),
+      memberLoaded,
+      at: this.now(),
+    })
+    if (!applied.ok) return applied
+    if (!memberLoaded) {
+      this.openTurns.delete(member)
+      this.stoppingTurns.delete(member)
+      this.unnumberedTurnRuns.delete(member)
+      this.turnRuns.delete(member)
+    }
+    this.reconcilePendingStaleAssignments()
+    const finalRecord = this.executor.slotReleaseByOperation(operationId) ?? applied.record
+    const aligned = finalRecord.status === 'completed'
+    return {
+      ok: true,
+      committed: true,
+      status: finalRecord.status,
+      reconciled: aligned,
+      ...(aligned ? {} : { retry_reconcile: true }),
+      ended: true,
+      idempotent: false,
+      released_slot: applied.releasedSlot,
+      ticket_id: ticketId,
+      assignment_id: finalRecord.assignmentId,
+      run: finalRecord.run,
+      ended_reason: finalRecord.endedReason ?? endedReason,
+      member: this.displayName(finalRecord.member),
+      member_loaded: memberLoaded,
+      record: finalRecord,
+      slot: this.executor.slotStateOf(finalRecord.member),
     }
   }
 

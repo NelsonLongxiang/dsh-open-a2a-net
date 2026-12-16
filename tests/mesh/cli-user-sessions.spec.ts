@@ -302,6 +302,46 @@ describe('#1265 user ticket unbind-blocked', () => {
   })
 })
 
+describe('#1438 user ticket end-stale-assignment', () => {
+  const id = 'ticket-dormant'
+  const args = [id, '--team', 'ops', '--operation-id', 'op-stale-1', '--run', 'run-7', '--reason', 'member session unloaded']
+  const body = { action: 'end-stale-assignment', teamId: 'ops', ticket_id: id, run: 'run-7', operation_id: 'op-stale-1', reason: 'member session unloaded' }
+  const confirmed = { ok: true, committed: true, reconciled: true, ended: true, ended_reason: 'stale', ticket_id: id, record: { operationId: 'op-stale-1', kind: 'stale-assignment' } }
+  it('sends the host payload with owner delegate + control key and prints the confirmed result', async () => {
+    answer.body = confirmed
+    const r = await run('user', 'ticket', 'end-stale-assignment', ...args)
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.url).toBe('/__dsh_a2a/superagent')
+    expect(JSON.parse(seen[0]!.body)).toEqual(body)
+    expect(r.out).toContain(`${id}  stale assignment ended (stale)`)
+  })
+  it('passes --ended-reason, --approval and --json, and marks idempotent and pending replies', async () => {
+    answer.body = { ...confirmed, ended_reason: 'superseded', idempotent: true, reconciled: false }
+    const json = await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'superseded', '--approval', 'card-11', '--json')
+    expect(json.code).toBe(0)
+    expect(JSON.parse(seen[0]!.body)).toEqual({ ...body, ended_reason: 'superseded', approval: 'card-11' })
+    expect(JSON.parse(json.out)).toMatchObject({ ok: true, idempotent: true, reconciled: false })
+    const txt = await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'superseded')
+    expect(txt.out).toContain('alignment pending')
+    expect(txt.out).toContain('already recorded')
+  })
+  it('refuses unconfirmed replies and host refusals, and catches missing or bad flags locally', async () => {
+    answer.body = { ok: false, code: 'stale-run', error: 'run mismatch' }
+    const refused = await run('user', 'ticket', 'end-stale-assignment', ...args, '--json')
+    expect(refused.code).toBe(1)
+    expect(JSON.parse(refused.out)).toMatchObject({ ok: false, code: 'stale-run' })
+    answer.body = { ok: true, committed: true, ticket_id: 'other', record: { operationId: 'op-stale-1' } }
+    const unconfirmed = await run('user', 'ticket', 'end-stale-assignment', ...args, '--json')
+    expect(unconfirmed.code).toBe(1)
+    expect(JSON.parse(unconfirmed.out)).toMatchObject({ ok: false, code: 'end-stale-assignment-unconfirmed' })
+    seen = []
+    expect((await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'invalid')).code).toBe(2)
+    expect((await run('user', 'ticket', 'end-stale-assignment', id, '--team', 'ops', '--run', 'run-7', '--reason', 'r')).code).toBe(2)
+    expect(seen).toEqual([])
+  })
+})
+
 describe('#965 user ticket supersede', () => {
   const id = 'ticket-old'
   const args = [id, '--team', 'ops', '--replacement', 'ticket-new', '--operation-id', 'op-2', '--run', 'run-9', '--shared-ref', 'owner/repo#7', '--reason', 'replaced']
@@ -430,6 +470,7 @@ describe('user session prompt', () => {
     expect(r.out + r.err).toContain('user ticket release-slot --team ID <ticket id>')
     expect(r.out + r.err).toContain('user ticket supersede --team ID <old ticket id>')
     expect(r.out + r.err).toContain('user ticket unbind-blocked --team ID <ticket id> [--note TEXT]')
+    expect(r.out + r.err).toContain('user ticket end-stale-assignment --team ID <ticket id> --operation-id ID --run RUN --reason TEXT')
   })
   it('the help names skip as a delivery score, like the command itself does (#1244)', async () => {
     const r = await run('help')

@@ -646,6 +646,34 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
               const out = sa.unbindBlocked({ ticketId: fields.ticket_id, reason: fields.reason, actor, ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}) })
               if (out.ok === true && out.unbound === true) sa.pass()
               send(200, out)
+            } else if (fields.action === 'end-stale-assignment') {
+              // #1438: end a dormant/stale running assignment without waking its member session — browser owner or full owner delegate only.
+              let connection: unknown
+              try { connection = ctx.get('connection') } catch { /* inactive provider: browserOwnerProof fails closed */ }
+              const proof = browserOwnerProof(connection, req, { deferAudit: true })
+              if (!proof.ok) { send(proof.status, proof); return }
+              if (proof.delegate !== undefined) {
+                if (!proof.commit({ action: 'ticket.end-stale-assignment', ticket_id: typeof fields.ticket_id === 'string' ? fields.ticket_id : '', operation_id: fields.operation_id })) {
+                  send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' })
+                  return
+                }
+              }
+              const actor = proof.delegate === undefined
+                ? 'browser-owner'
+                : proof.onBehalfOf !== undefined
+                  ? `delegate:${proof.delegate.id} (${proof.onBehalfOf.id})`
+                  : `delegate:${proof.delegate.id}`
+              const out = sa.endStaleAssignment({
+                operationId: fields.operation_id,
+                ticketId: fields.ticket_id,
+                run: fields.run,
+                reason: fields.reason,
+                ...(Object.hasOwn(fields, 'ended_reason') ? { endedReason: fields.ended_reason } : {}),
+                actor,
+                ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+              })
+              if (out.ok === true && out.reconciled === true && out.member_loaded === true) sa.pass()
+              send(200, out)
             } else if (fields.action === 'stop' || fields.action === 'retry') {
               let ticketId = typeof fields.ticket_id === 'string' ? fields.ticket_id : ''
               if (fields.action === 'stop' && (typeof fields.reason !== 'string' || fields.reason.trim() === '')) {
@@ -680,7 +708,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 : sa.retryTicket(ticketId)
               sa.pass()
               send(200, { ok: true, ticket })
-            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, unbind-blocked, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
+            } else send(200, { ok: false, error: 'action must be settings, request, answer, serve, move-seat, admit-root, priority, release-slot, supersede, unbind-blocked, end-stale-assignment, stop, retry, cast-withdraw, outbound-reconcile, outbound-retry or reevaluate' })
           } catch (error) { send(200, { ok: false, code: 'internal-error', error: error instanceof Error ? error.message : String(error) }) }
         }, 64_000)
       }),
