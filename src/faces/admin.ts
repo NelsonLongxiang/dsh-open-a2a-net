@@ -17,6 +17,7 @@
  */
 import type { ScopeHint } from '../scope-hints.ts'
 import type { OriginClaimUnboundWindowReading, WindowMeasureView } from '../window-measure.ts'
+import type { HostPackageDriftReading } from '../superagent/host/host-package-drift.ts'
 import type { MemberSessionResetReading } from '../superagent/host/member-session-reset.ts'
 import type { OriginClaimReading } from '../origin-claim-meter.ts'
 import { isRootAction, rootAction, type CanvasRootDeps } from '../canvas-root.ts'
@@ -154,6 +155,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly toolCallCounts?: () => import('../tool-call-counts.ts').ToolCallCountsView & { readonly progressiveDisclosureEnabled: boolean }
   /** #64 step 2 pre-close: unified hit counter & health reading for `originClaimUnboundWindow`. */
   readonly originClaimUnboundWindow?: () => OriginClaimUnboundWindowReading
+  /** #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk. */
+  readonly hostPackageDrift?: () => HostPackageDriftReading
   /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
   readonly originClaimSources?: () => OriginClaimReading
   /** #990 Slice 1: read-only member session in-place reset candidate evaluation & capability probe. */
@@ -593,6 +596,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.originClaimWindowMeasure !== undefined ? { originClaimWindow: d.originClaimWindowMeasure() } : {}),
           // #64 step 2 pre-close: unified hit counter and health reading for closing originClaimUnboundWindow.
           ...(d.originClaimUnboundWindow !== undefined ? { originClaimUnboundWindow: d.originClaimUnboundWindow() } : {}),
+          // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
+          ...(d.hostPackageDrift !== undefined ? { hostPackage: d.hostPackageDrift() } : {}),
           // #64: who sends which form, and the hosts whose names keep them out of every count.
           ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset (never breaks /state).

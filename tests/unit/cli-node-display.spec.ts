@@ -107,4 +107,36 @@ describe('#936 ordinary CLI declaration display', () => {
     expect(out.stdout).toContain('1.0.0 → 1.0.1 (backup fixture-backup); restart to load it')
     expect(out.stdout).not.toContain('declaration.updated=')
   })
+  it('#1442 status shows aligned host version cleanly and warns with both versions and reinstall command on hostPackage drift', () => {
+    const okReply = {
+      ...status,
+      declaration: { drift: false },
+      hostPackage: { ok: true, status: 'ok', drift: false, package: '@deepseek-ai/dsh', runningVersion: '0.2.2-rc.5', diskVersion: '0.2.2-rc.5', packageManager: 'npm' },
+    }
+    const aligned = run(['user', 'node', 'status'], [okReply])
+    expect(aligned.code).toBe(0)
+    expect(aligned.stdout).toContain('host 0.2.2-rc.5')
+    expect(aligned.stdout).not.toContain('[host-drift]')
+
+    const driftedReply = {
+      ...status,
+      declaration: { drift: false },
+      hostPackage: {
+        ok: false,
+        status: 'mismatch',
+        drift: true,
+        package: '@deepseek-ai/dsh',
+        runningVersion: '0.2.2-rc.5',
+        diskVersion: '0.3.0-rc.3',
+        diskPath: '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+        packageManager: 'npm',
+        reinstallCommand: 'npm install -g @deepseek-ai/dsh@0.2.2-rc.5',
+      },
+    }
+    const drifted = run(['user', 'node', 'status'], [driftedReply])
+    expect(drifted.code).toBe(0)
+    expect(drifted.stdout).toContain('host 0.2.2-rc.5(!disk=0.3.0-rc.3)')
+    expect(drifted.stdout).toContain('[host-drift] @deepseek-ai/dsh running=0.2.2-rc.5 disk=0.3.0-rc.3 (reinstall: npm install -g @deepseek-ai/dsh@0.2.2-rc.5)')
+    expect(JSON.parse(run(['user', 'node', 'status', '--json'], [driftedReply]).stdout).hostPackage).toEqual(driftedReply.hostPackage)
+  })
 })
