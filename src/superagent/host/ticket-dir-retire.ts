@@ -317,7 +317,7 @@ export async function placed(row: TicketDirRow): Promise<{ readonly path: string
   } catch { return undefined }
 }
 
-type ManifestState = { readonly state: 'missing' } | { readonly state: 'foreign' } | { readonly state: 'open' | 'noted'; readonly manifest: Readonly<Record<string, unknown>> }
+export type ManifestState = { readonly state: 'missing' } | { readonly state: 'foreign' } | { readonly state: 'open' | 'noted'; readonly manifest: Readonly<Record<string, unknown>> }
 /** What a ticket.json's text says; undefined text (a link, not a file, too large) is not one the host can read. */
 function parseManifest(text: string | undefined, ticketId: string): ManifestState {
   if (text === undefined) return { state: 'foreign' }
@@ -330,7 +330,7 @@ function parseManifest(text: string | undefined, ticketId: string): ManifestStat
   } catch { return { state: 'foreign' } }
 }
 /** What a ticket directory's ticket.json says: none, not this ticket's (or not one the host can read), or this ticket's with or without its end. */
-async function manifestOf(dir: string, ticketId: string): Promise<ManifestState> {
+export async function manifestOf(dir: string, ticketId: string): Promise<ManifestState> {
   const file = join(dir, MANIFEST)
   let st
   try { st = await lstat(file) } catch { return { state: 'missing' } }
@@ -338,7 +338,7 @@ async function manifestOf(dir: string, ticketId: string): Promise<ManifestState>
   try { return parseManifest(await readFile(file, 'utf8'), ticketId) } catch { return { state: 'foreign' } }
 }
 /** The same, read through the directory held. */
-const manifestIn = (dir: HeldDir, ticketId: string): ManifestState =>
+export const manifestIn = (dir: HeldDir, ticketId: string): ManifestState =>
   dir.list().some(item => item.name === MANIFEST) ? parseManifest(dir.read(MANIFEST, MANIFEST_MAX_BYTES)?.toString('utf8'), ticketId) : { state: 'missing' }
 /** kindOf, through the directory held. */
 function kindIn(dir: HeldDir): DirKind {

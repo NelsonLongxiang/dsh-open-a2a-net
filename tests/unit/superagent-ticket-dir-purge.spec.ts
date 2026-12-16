@@ -6,11 +6,12 @@
  */
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { type Dirent, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
+import { HeldDir } from '../../src/superagent/host/held-dir.ts'
 import { actOnTicketDirPurge, judgeTicketDirPurge, PURGE_RECHECK_MS, purgePacing, tallyPurge, ticketDirPurger, type TicketDirPurgeRow } from '../../src/superagent/host/ticket-dir-purge.ts'
 import { judgeTicketDir, runGit, TicketDirRetirer, type TicketDirDecision, type TicketDirLook } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { ticketDirsView, type TicketDirLayout, type TicketDirRow, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
@@ -106,7 +107,11 @@ describe('purging an ended ticket\'s work directory', () => {
     expect(await reason({}, { processIds: new Set([id]) })).toBe('in-use')
     expect(await reason({}, { processIds: undefined })).toBe('process-scan-unavailable')
     expect(await reason({}, { scheduledIds: undefined })).toBe('schedules-unreadable')
-    expect(await reason({}, {}, keep(r, 'ticket-json-foreign'))).toBe('ticket-json-foreign')
+    // A ticket.json naming another ticket: not this ticket's directory, whatever the retirement made of it.
+    writeFileSync(join(path, 'ticket.json'), JSON.stringify({ ticketId: newId() }))
+    expect(await reason({})).toBe('ticket-json-foreign')
+    writeFileSync(join(path, 'ticket.json'), JSON.stringify({ ticketId: id }))
+    expect(await reason({})).toBe('')
     // A directory the retirement removes, deletes or moves this pass is left to it; one it only lists is not.
     for (const action of ['move', 'remove-worktree', 'delete-empty'] as const) {
       expect(await reason({}, {}, { ...keep(r), action, reason: '' }, true)).toBe('retiring')
@@ -281,6 +286,78 @@ describe('purging an ended ticket\'s work directory', () => {
     expect(pacing.left).toBe(2 - done[0]!.removedEntries)
   })
 
+  it('keeps what changed within 24 hours anywhere in tmp/, build output there included', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    make(path, { 'tmp/out/fresh.bin': 'fresh\n', 'tmp/out/old.bin': 'old\n', 'tmp/dist/old.js': 'old\n', 'tmp/build/old.log': 'old\n', 'tmp/coverage/later.bin': 'later\n' })
+    // Five minutes old: a file in tmp/out, and tmp/dist itself. The directory's own check leaves build output out.
+    const recent = new Date(LATER - 5 * 60_000)
+    utimesSync(join(path, 'tmp', 'out', 'fresh.bin'), recent, recent)
+    utimesSync(join(path, 'tmp', 'dist'), recent, recent)
+    const r = row(root, path, 'root', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    expect(judged.targets).toMatchObject([{ class: 'tmp', status: 'planned' }])
+    // Changed after the judgement: looked at again when it comes to it.
+    utimesSync(join(path, 'tmp', 'coverage', 'later.bin'), recent, recent)
+    const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
+    expect(acted.targets).toMatchObject([{ class: 'tmp', status: 'done', removedEntries: 3 }])
+    expect(['tmp/out/fresh.bin', 'tmp/out/old.bin', 'tmp/dist/old.js', 'tmp/build/old.log', 'tmp/build', 'tmp/coverage/later.bin'].map(rel => there(path, rel)))
+      .toEqual([true, false, true, false, false, true])
+    // Only what changed lately: nothing to take.
+    const id2 = newId(), path2 = join(root, id2)
+    make(path2, { 'tmp/out/fresh.bin': 'fresh\n' })
+    utimesSync(join(path2, 'tmp', 'out', 'fresh.bin'), recent, recent)
+    const r2 = row(root, path2, 'root', id2)
+    expect((await judgeTicketDirPurge(r2, keep(r2), look(), true)).targets).toMatchObject([{ class: 'tmp', status: 'kept', detail: 'nothing-to-remove' }])
+  })
+
+  it('leaves a directory whose ticket.json names another ticket or cannot be read, in any layout, and reads it again before removing', async () => {
+    const root = dir('sa-purge-')
+    const other = newId()
+    const clone = newId(), clonePath = join(root, 'a2a-tickets', '2026-11', clone)
+    make(clonePath, { 'tmp/scratch.log': 'scratch\n', 'ticket.json': JSON.stringify({ ticketId: other }) })
+    git(clonePath, 'init', '-q')
+    const wt = newId(), wtPath = join(root, 'repo', '.worktrees', wt)
+    make(wtPath, { 'tmp/scratch.log': 'scratch\n', 'ticket.json': JSON.stringify({ ticketId: other }) })
+    const linked = newId(), linkedPath = join(root, linked)
+    make(root, { 'elsewhere.json': JSON.stringify({ ticketId: linked }) })
+    make(linkedPath, { 'tmp/scratch.log': 'scratch\n', 'ticket.json': { link: join(root, 'elsewhere.json') } })
+    for (const [path, layout, id] of [[clonePath, 'ticket-dir', clone], [wtPath, 'worktree', wt], [linkedPath, 'root', linked]] as const) {
+      const r = row(root, path, layout, id)
+      expect((await judgeTicketDirPurge(r, keep(r, 'clone'), look(), true)).reason, layout).toBe('ticket-json-foreign')
+      expect(there(path, 'tmp/scratch.log')).toBe(true)
+    }
+    // This ticket's ticket.json, made another's after the judgement: read again through the directory held.
+    const own = newId(), ownPath = join(root, 'a2a-tickets', '2026-11', own)
+    make(ownPath, { 'tmp/scratch.log': 'scratch\n', 'node_modules/x.js': 'x\n', 'ticket.json': JSON.stringify({ ticketId: own }) })
+    const r = row(root, ownPath, 'ticket-dir', own)
+    const judged = await judgeTicketDirPurge(r, keep(r, 'noted'), look(), true)
+    expect(planned(judged)).toHaveLength(2)
+    writeFileSync(join(ownPath, 'ticket.json'), JSON.stringify({ ticketId: other }))
+    const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
+    expect(acted.targets.map(t => [t.status, t.detail])).toEqual([['skipped', 'ticket-json-foreign'], ['skipped', 'ticket-json-foreign']])
+    expect(there(ownPath, 'tmp/scratch.log') && there(ownPath, 'node_modules/x.js')).toBe(true)
+  })
+
+  it('judges each entry of tmp/ by its own lstat, whatever type the directory listing gives', async () => {
+    const root = dir('sa-purge-')
+    const id = newId(), path = join(root, id)
+    make(root, { 'outside/keep.bin': 'outside\n' })
+    make(path, { 'tmp/evidence': { link: join(root, 'outside') }, 'tmp/交付': { link: join(root, 'outside') }, 'tmp/reports/r.bin': 'report\n', 'tmp/old.log': 'old\n', 'tmp/sub/x.bin': 'x\n' })
+    const r = row(root, path, 'root', id)
+    const judged = await judgeTicketDirPurge(r, keep(r), look(), true)
+    // A listing with no types, as a file system that answers DT_UNKNOWN would give, were the types not looked up.
+    const list = HeldDir.prototype.list
+    const untyped = vi.spyOn(HeldDir.prototype, 'list').mockImplementation(function (this: HeldDir): Dirent[] {
+      return list.call(this).map(entry => Object.assign(Object.create(entry) as Dirent, { isDirectory: () => false, isFile: () => false, isSymbolicLink: () => false }))
+    })
+    let acted: TicketDirPurgeRow
+    try { acted = await actOnTicketDirPurge(r, judged, look(), purgePacing()) } finally { untyped.mockRestore() }
+    expect(acted.targets).toMatchObject([{ class: 'tmp', status: 'done', removedEntries: 3 }])
+    expect(['tmp/evidence', 'tmp/交付', 'tmp/reports/r.bin', 'tmp/old.log', 'tmp/sub'].map(rel => there(path, rel))).toEqual([true, true, true, false, false])
+    expect(readFileSync(join(root, 'outside', 'keep.bin'), 'utf8')).toBe('outside\n')
+  })
+
   it('leaves the middleware in tmp/ to its own rules', async () => {
     const root = dir('sa-purge-')
     const id = newId(), path = join(root, id)
@@ -292,6 +369,19 @@ describe('purging an ended ticket\'s work directory', () => {
     const acted = await actOnTicketDirPurge(r, judged, look(), purgePacing())
     expect(acted.targets.find(t => t.class === 'tmp')).toMatchObject({ status: 'done', removedEntries: 1 })
     expect([there(path, 'tmp/scratch.log'), there(path, 'tmp/node_modules/z.js')]).toEqual([false, true])
+    // Unchanged a day and more, but kept by its own rule (git cannot say whether it tracks it): tmp/ leaves it too.
+    const id2 = newId(), path2 = join(root, id2)
+    make(path2, { 'README.md': 'readme\n', 'tmp/node_modules/z.js': 'z\n', 'tmp/scratch.log': 'scratch\n' })
+    git(path2, 'init', '-q')
+    git(path2, 'add', 'README.md')
+    git(path2, 'commit', '-q', '-m', 'init')
+    const r2 = row(root, path2, 'root', id2)
+    const gitFails = look({ git: async (args, cwd) => { if (args.some(arg => arg.includes('node_modules'))) throw new Error('git'); return runGit(args, cwd) } })
+    const judged2 = await judgeTicketDirPurge(r2, keep(r2), gitFails, true)
+    expect(judged2.targets.map(t => [t.class, t.status, t.detail])).toEqual([['middleware', 'kept', 'git-error'], ['tmp', 'planned', '']])
+    const acted2 = await actOnTicketDirPurge(r2, judged2, gitFails, purgePacing())
+    expect(acted2.targets.find(t => t.class === 'tmp')).toMatchObject({ status: 'done', removedEntries: 1 })
+    expect([there(path2, 'tmp/scratch.log'), there(path2, 'tmp/node_modules/z.js')]).toEqual([false, true])
   })
 
   it('lets the host\'s other work run while it removes', async () => {

@@ -6,16 +6,19 @@
  * It runs in the retirement pass (ticket-dir-retire.ts), on the directories that pass leaves where they are, and only where
  * a removal could act there too: the ticket ended at least 24 hours ago, nothing under the directory changed within 24
  * hours (rebuildable output and .git left out), no DSH schedule, system timer, live seat or process names the ticket, and
- * the host can see its processes and read its schedules. Two kinds of target:
+ * the host can see its processes and read its schedules. A ticket.json naming another ticket, or one the host cannot read,
+ * leaves the directory alone, whatever its layout. Two kinds of target:
  *
  *  - middleware: each outermost directory named in PURGE_MIDDLEWARE (installed packages, virtual environments, caches) in
  *    the ticket's directory, unless git tracks something in it or it changed within 24 hours. The search for them does not
  *    go into .git, rebuildable output, another ticket's directory (32 hex digits), a directory named like evidence or
  *    reports (KEEP_DIR), or a link.
  *  - tmp: the ticket's own tmp/ keeps documents, data, images, archives and a database's side files (KEEP_EXT, DB_SIDE),
- *    directories named like evidence or reports, another ticket's directory, any directory holding a .git, and links named
- *    like those files or directories. The rest goes, links as themselves, with the directories it leaves empty; tmp/
- *    itself stays. Not when git tracks something in it, or it is a repository.
+ *    directories named like evidence or reports, another ticket's directory, any directory holding a .git, links named
+ *    like those files or directories, and every entry changed within 24 hours: build output there (dist, out, ...) is not
+ *    in the directory's own check, so each entry's own time is looked at. Each entry is judged by its own lstat. The rest
+ *    goes, links as themselves, with the directories it leaves empty; tmp/ itself stays. Not when git tracks something in
+ *    it, or it is a repository.
  *
  * Everything is removed through directories held open from the root down (held-dir.ts), never along a path, and every
  * condition is checked again just before, against a fresh look at processes and schedules. A pass lets the host's other
@@ -24,8 +27,8 @@
  * PURGE_ENTRY_BUDGET: the rest waits for the next pass. A target it starts it finishes, since one left half removed would
  * look changed within 24 hours and wait a day. A directory judged with nothing to remove is judged again a day later, not
  * every pass: what lands in it meanwhile has to stay unchanged 24 hours before it may go anyway. Where the host cannot hold
- * a directory open (Windows), a pass only reports. What is read: names, types, times and sizes, and what git tracks.
- * Nothing is read from a file.
+ * a directory open (Windows), a pass only reports. What is read: names, types, times and sizes, what git tracks, and
+ * ticket.json. Nothing else is read from a file.
  * @module @nelsonlongxiang/dsh-open-a2a-net/superagent/host/ticket-dir-purge
  */
 import type { Dirent, Stats } from 'node:fs'
@@ -33,7 +36,7 @@ import { lstatSync, rmdirSync, unlinkSync } from 'node:fs'
 import { lstat, readdir } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { type HeldDir, heldDirs } from './held-dir.ts'
-import { holdChain, holder, placed, stillAt, TICKET_DIR_GRACE_MS, TICKET_DIR_QUIET_MS, TICKET_DIR_WALK_CAP, walk, type TicketDirDecision, type TicketDirGit, type TicketDirLook } from './ticket-dir-retire.ts'
+import { holdChain, holder, manifestIn, manifestOf, placed, stillAt, TICKET_DIR_GRACE_MS, TICKET_DIR_QUIET_MS, TICKET_DIR_WALK_CAP, walk, type TicketDirDecision, type TicketDirGit, type TicketDirLook } from './ticket-dir-retire.ts'
 import type { TicketDirRow } from './ticket-dirs.ts'
 
 /** off: nothing is looked at. report: a pass lists what it would remove. act: it removes it. */
@@ -72,6 +75,10 @@ const keepFile = (name: string): boolean => KEEP_EXT.has(extOf(name)) || DB_SIDE
 /** Whether a directory of this name is kept whole: another ticket's, or one named like evidence or reports. */
 const keepDir = (name: string): boolean => HEX32.test(name) || KEEP_DIR.test(name)
 const holdsGit = async (dir: string): Promise<boolean> => lstat(join(dir, '.git')).then(() => true, () => false)
+/** Whether tmp/ keeps an entry, by its own lstat: changed within 24 hours, middleware (its own target), or named to stay. */
+const keptInTmp = (name: string, st: Stats, now: number): boolean =>
+  now - st.mtimeMs < TICKET_DIR_QUIET_MS
+  || (st.isDirectory() ? PURGE_MIDDLEWARE.has(name) || keepDir(name) : st.isSymbolicLink() ? keepFile(name) || keepDir(name) : keepFile(name))
 
 export interface TicketDirPurgeTarget {
   readonly class: TicketDirPurgeClass
@@ -139,27 +146,26 @@ async function middlewareIn(dir: string): Promise<{ readonly found: readonly { r
   return { found, cut: false }
 }
 
-/** How many entries tmp/ would lose (thinHeld, counting only); `cut` when the walk passed the cap. */
-async function tmpCount(tmp: string): Promise<{ readonly entries: number; readonly cut: boolean }> {
+/** How many entries tmp/ would lose as it stands at `now` (thinHeld, counting only); `cut` when the walk passed the cap. */
+async function tmpCount(tmp: string, now: number): Promise<{ readonly entries: number; readonly cut: boolean }> {
   let entries = 0, seen = 0, cut = false
   /** Whether `dir` would be left empty. */
   const visit = async (dir: string): Promise<boolean> => {
-    let items: Dirent[]
-    try { items = await readdir(dir, { withFileTypes: true }) } catch { return false }
+    let names: string[]
+    try { names = await readdir(dir) } catch { return false }
     let left = 0
-    for (const item of items) {
+    for (const name of names) {
       seen += 1
       if (seen > TICKET_DIR_WALK_CAP) { cut = true; return false }
-      if (item.isDirectory()) {
-        const path = join(dir, item.name)
-        if (PURGE_MIDDLEWARE.has(item.name) || keepDir(item.name) || await holdsGit(path)) left += 1
-        else if (await visit(path)) entries += 1
-        else left += 1
-        if (cut) return false
-        continue
-      }
-      if (keepFile(item.name) || (item.isSymbolicLink() && KEEP_DIR.test(item.name))) left += 1
-      else entries += 1
+      const path = join(dir, name)
+      const st = await lstat(path).catch(() => undefined)
+      if (st === undefined) continue
+      if (keptInTmp(name, st, now)) left += 1
+      else if (!st.isDirectory()) entries += 1
+      else if (await holdsGit(path)) left += 1
+      else if (await visit(path)) entries += 1
+      else left += 1
+      if (cut) return false
     }
     return left === 0
   }
@@ -182,14 +188,14 @@ const target = (klass: TicketDirPurgeClass, path: string, repo: string, detail: 
 export async function judgeTicketDirPurge(row: TicketDirRow, retire: TicketDirDecision, look: TicketDirLook, acting: boolean): Promise<TicketDirPurgeRow> {
   const none = (reason: string): TicketDirPurgeRow => ({ ticketId: row.ticketId, path: row.path, reason, targets: [] })
   if (acting && retire.action !== 'keep' && retire.action !== 'note-end') return none('retiring')
-  // A ticket.json naming another ticket, or one the host cannot read: the directory may not be this ticket's.
-  if (retire.reason === 'ticket-json-foreign') return none('ticket-json-foreign')
   if (row.state !== 'ended') return none(row.state)
   const endedAt = row.endedAt === undefined ? Number.NaN : Date.parse(row.endedAt)
   if (!Number.isFinite(endedAt)) return none('end-unknown')
   if (look.now - endedAt < TICKET_DIR_GRACE_MS) return none('grace')
   const where = await placed(row)
   if (where === undefined) return none('not-canonical')
+  // A ticket.json naming another ticket, or one the host cannot read, in any layout: the directory may not be this ticket's.
+  if ((await manifestOf(where.path, row.ticketId)).state === 'foreign') return none('ticket-json-foreign')
   const held = holder(row.ticketId, where.path, look, true)
   if (held !== '') return none(held)
   const change = await walk(where.path).catch(() => undefined)
@@ -215,7 +221,7 @@ export async function judgeTicketDirPurge(row: TicketDirRow, retire: TicketDirDe
       if (await holdsGit(tmp)) detail = 'tmp-is-a-repository'
       else if (await tracked(repo, tmp, look.git)) detail = 'tracked'
       else {
-        const count = await tmpCount(tmp)
+        const count = await tmpCount(tmp, look.now)
         detail = count.cut ? 'walk-cut' : count.entries === 0 ? 'nothing-to-remove' : ''
       }
     } catch { detail = 'git-error' }
@@ -251,31 +257,28 @@ async function emptyHeld(dir: HeldDir, pacing: TicketDirPurgePacing, done: { ent
   }
 }
 
-/** Removes from the held tmp/ `dir` what it does not keep (see the module comment); true when `dir` is left empty. */
-async function thinHeld(dir: HeldDir, pacing: TicketDirPurgePacing, done: { entries: number; bytes: number }): Promise<boolean> {
+/** Removes from the held tmp/ `dir` what it does not keep at `now` (see the module comment); true when `dir` is left empty.
+ *  Each entry is judged by its own lstat, never by the type readdir reports. */
+async function thinHeld(dir: HeldDir, now: number, pacing: TicketDirPurgePacing, done: { entries: number; bytes: number }): Promise<boolean> {
   let left = 0
-  for (const item of dir.list()) {
-    if (item.isDirectory()) {
-      if (PURGE_MIDDLEWARE.has(item.name) || keepDir(item.name)) { left += 1; continue }
-      // Swapped for a link or a file since it was listed: left.
-      const sub = dir.child(item.name)
-      if (sub === undefined) { left += 1; continue }
-      let empty = false
-      try {
-        if (!sub.list().some(entry => entry.name === '.git')) empty = await thinHeld(sub, pacing, done)
-      } finally { sub.close() }
-      if (!empty) { left += 1; continue }
-      const st = lstatSync(dir.at(item.name), { throwIfNoEntry: false })
-      rmdirSync(dir.at(item.name))
+  for (const { name } of dir.list()) {
+    const st = lstatSync(dir.at(name), { throwIfNoEntry: false })
+    if (st === undefined) continue
+    if (keptInTmp(name, st, now)) { left += 1; continue }
+    if (!st.isDirectory()) {
+      unlinkSync(dir.at(name))
       await removed(pacing, done, st)
       continue
     }
-    if (keepFile(item.name) || (item.isSymbolicLink() && KEEP_DIR.test(item.name))) { left += 1; continue }
-    const st = lstatSync(dir.at(item.name), { throwIfNoEntry: false })
-    if (st === undefined) continue
-    // A directory put in its place since it was listed is left: it is looked at in the next pass.
-    if (st.isDirectory()) { left += 1; continue }
-    unlinkSync(dir.at(item.name))
+    // Swapped for a link or a file since the lstat: left.
+    const sub = dir.child(name)
+    if (sub === undefined) { left += 1; continue }
+    let empty = false
+    try {
+      if (!sub.list().some(entry => entry.name === '.git')) empty = await thinHeld(sub, now, pacing, done)
+    } finally { sub.close() }
+    if (!empty) { left += 1; continue }
+    rmdirSync(dir.at(name))
     await removed(pacing, done, st)
   }
   return left === 0
@@ -310,13 +313,13 @@ export async function actOnTicketDirPurge(row: TicketDirRow, judged: TicketDirPu
   for (const t of order) {
     if (t.status !== 'planned') out.push(t)
     else if (pacing.left <= 0) out.push({ ...t, status: 'skipped', detail: 'budget' })
-    else out.push(await actOnTarget(t, where, look, pacing))
+    else out.push(await actOnTarget(t, row.ticketId, where, look, pacing))
   }
   return { ...judged, targets: out }
 }
 
 /** One target of a directory that passed its checks (actOnTicketDirPurge). */
-async function actOnTarget(t: TicketDirPurgeTarget, where: { readonly path: string; readonly root: string }, look: TicketDirLook, pacing: TicketDirPurgePacing): Promise<TicketDirPurgeTarget> {
+async function actOnTarget(t: TicketDirPurgeTarget, ticketId: string, where: { readonly path: string; readonly root: string }, look: TicketDirLook, pacing: TicketDirPurgePacing): Promise<TicketDirPurgeTarget> {
   const skip = (detail: string): TicketDirPurgeTarget => ({ ...t, status: 'skipped', detail })
   const rel = relative(where.path, t.path)
   const inside = rel.split(sep)
@@ -330,12 +333,15 @@ async function actOnTarget(t: TicketDirPurgeTarget, where: { readonly path: stri
   const result = (status: TicketDirPurgeStatus, detail = ''): TicketDirPurgeTarget => ({ ...t, status, detail, removedEntries: done.entries, freedBytes: done.bytes })
   try {
     const dir = chain.at(-1) as HeldDir, parent = chain.at(-2) as HeldDir
+    // The ticket's own directory, as held on the way down: its ticket.json read again, never along a path.
+    const ticketDir = chain[relative(where.root, where.path).split(sep).length] as HeldDir
+    if (manifestIn(ticketDir, ticketId).state === 'foreign') return skip('ticket-json-foreign')
     if (t.class === 'tmp' && dir.list().some(entry => entry.name === '.git')) return skip('tmp-is-a-repository')
     try { if (await tracked(t.repo, t.path, look.git)) return skip('tracked') } catch { return skip('git-error') }
     if (t.class === 'middleware' && look.now - (lstatSync(parent.at(name), { throwIfNoEntry: false })?.mtimeMs ?? look.now) < TICKET_DIR_QUIET_MS) return skip('recent-write')
     if (!stillAt(where.root, parts, chain)) return skip('not-canonical')
     try {
-      if (t.class === 'tmp') await thinHeld(dir, pacing, done)
+      if (t.class === 'tmp') await thinHeld(dir, look.now, pacing, done)
       else {
         await emptyHeld(dir, pacing, done)
         const st = lstatSync(parent.at(name), { throwIfNoEntry: false })
