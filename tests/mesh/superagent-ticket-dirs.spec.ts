@@ -10,6 +10,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
+import type { TicketDirRetireReport } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { MockGuiConnection } from './harness.ts'
 
@@ -24,7 +25,7 @@ afterEach(async () => {
 
 const OPEN = 'a'.repeat(32), ENDED = 'b'.repeat(32), ARCHIVED = 'c'.repeat(32), STRAY = 'd'.repeat(32), WORKTREE = 'e'.repeat(32)
 
-async function fixture() {
+async function fixture(extra: Partial<SuperagentFaceDeps> = {}) {
   const ws = mkdtempSync(join(tmpdir(), 'a2a-ticket-dirs-route-'))
   dirs.push(ws)
   for (const name of [OPEN, ENDED, ARCHIVED, STRAY, 'project']) mkdirSync(join(ws, name))
@@ -54,6 +55,7 @@ async function fixture() {
     readJsonBody: (req: IncomingMessage, _res: ServerResponse, use: (body: Record<string, unknown>) => void) => {
       let body = ''; req.on('data', part => { body += String(part) }); req.on('end', () => use(JSON.parse(body)))
     },
+    ...extra,
   } as unknown as SuperagentFaceDeps
   registerSuperagentFaces(ctx.webServer, deps)
   const send = (path: string, body?: Record<string, unknown>, headers: Record<string, string> = {}) => new Promise<{ status: number; text: string; data: any }>((resolve, reject) => {
@@ -119,6 +121,53 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
     expect(cut.status).toBe(200)
     expect(cut.data.rows).toHaveLength(2)
     expect(cut.data).toMatchObject({ truncated: true, counts: { total: 5 } })
+  })
+
+  it('puts the last retirement pass beside each row: what it decided and what its purge took (#1420 slices 2b, 2c)', async () => {
+    let ws = ''
+    const report = (): TicketDirRetireReport => ({
+      mode: 'act', at: '2026-12-16T00:00:00.000Z', finishedAt: '2026-12-16T00:00:01.000Z', processScan: true,
+      counts: { total: 2, planned: 0, done: 1, skipped: 0, failed: 0, blocked: 0, byAction: { 'note-end': 1 }, kept: {} },
+      rows: [
+        { ticketId: ENDED, path: join(ws, ENDED), layout: 'root', action: 'note-end', reason: '', status: 'done', detail: '' },
+        { ticketId: OPEN, path: join(ws, OPEN), layout: 'root', action: 'keep', reason: 'open', status: 'kept', detail: '' },
+      ],
+      purge: {
+        mode: 'act',
+        counts: { directories: 1, planned: 0, done: 1, skipped: 0, failed: 0, kept: { tracked: 1 }, removedEntries: 9, freedBytes: 4096 },
+        rows: [
+          { ticketId: ENDED, path: join(ws, ENDED), reason: '', targets: [
+            { class: 'middleware', path: join(ws, ENDED, 'node_modules'), repo: '', status: 'done', detail: '', removedEntries: 9, freedBytes: 4096 },
+            { class: 'tmp', path: join(ws, ENDED, 'tmp'), repo: join(ws, ENDED), status: 'kept', detail: 'tracked', removedEntries: 0, freedBytes: 0 },
+          ] },
+          { ticketId: OPEN, path: join(ws, OPEN), reason: 'open', targets: [] },
+        ],
+      },
+    })
+    const f = await fixture({ ticketDirRetire: report })
+    ws = f.ws
+    const reply = await f.send(PATH)
+    expect(reply.status).toBe(200)
+    const byId = Object.fromEntries((reply.data.rows as { ticketId: string }[]).map(row => [row.ticketId, row]))
+    expect(byId[ENDED]).toMatchObject({
+      retire: { action: 'note-end', status: 'done' },
+      purge: { targets: [
+        { class: 'middleware', path: join(ws, ENDED, 'node_modules'), status: 'done', removedEntries: 9, freedBytes: 4096 },
+        { class: 'tmp', path: join(ws, ENDED, 'tmp'), status: 'kept', detail: 'tracked' },
+      ] },
+    })
+    expect(byId[ENDED].purge.targets[1]).not.toHaveProperty('removedEntries')
+    expect(byId[OPEN]).toMatchObject({ retire: { action: 'keep', status: 'kept', reason: 'open' }, purge: { reason: 'open' } })
+    expect(byId[STRAY]).not.toHaveProperty('retire')
+    expect(byId[STRAY]).not.toHaveProperty('purge')
+    expect(reply.data.retire).toMatchObject({ mode: 'act', processScan: true, counts: { done: 1 } })
+    expect(reply.data.purge).toEqual({ mode: 'act', counts: { directories: 1, planned: 0, done: 1, skipped: 0, failed: 0, kept: { tracked: 1 }, removedEntries: 9, freedBytes: 4096 } })
+    // Without the purge, no purge is shown.
+    const g = await fixture({ ticketDirRetire: () => ({ ...report(), purge: undefined }) })
+    ws = g.ws
+    const bare = await g.send(PATH)
+    expect(bare.data).not.toHaveProperty('purge')
+    expect((bare.data.rows as Record<string, unknown>[]).some(row => 'purge' in row)).toBe(false)
   })
 
   it('answers 503 without the failure text when the tickets cannot be read', async () => {

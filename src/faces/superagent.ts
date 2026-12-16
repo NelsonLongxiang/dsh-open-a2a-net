@@ -115,17 +115,24 @@ export function liveSeatCwds(sessionNodes: ReadonlyMap<string, Agent>): string[]
   return cwds
 }
 
-/** The view with the last retirement pass beside it: per row what the pass decided, and its counts (#1420 slice 2b). */
+/** The view with the last retirement pass beside it: per row what the pass decided, and its counts (#1420 slice 2b); with
+ *  the purge on, per row what it would remove or removed, and its counts (slice 2c). */
 function withRetire(view: TicketDirsView, report: TicketDirRetireReport): unknown {
   const byPath = new Map(report.rows.map(row => [row.path, row]))
+  const purged = new Map((report.purge?.rows ?? []).map(row => [row.path, row]))
   return {
     ...view,
     rows: view.rows.map((row) => {
-      const outcome = byPath.get(row.path)
-      if (outcome === undefined) return row
-      return { ...row, retire: { action: outcome.action, status: outcome.status, ...(outcome.reason !== '' ? { reason: outcome.reason } : {}), ...(outcome.detail !== '' ? { detail: outcome.detail } : {}) } }
+      const outcome = byPath.get(row.path), purge = purged.get(row.path)
+      if (outcome === undefined && purge === undefined) return row
+      return {
+        ...row,
+        ...(outcome !== undefined ? { retire: { action: outcome.action, status: outcome.status, ...(outcome.reason !== '' ? { reason: outcome.reason } : {}), ...(outcome.detail !== '' ? { detail: outcome.detail } : {}) } } : {}),
+        ...(purge !== undefined ? { purge: purge.reason !== '' ? { reason: purge.reason } : { targets: purge.targets.map(t => ({ class: t.class, path: t.path, status: t.status, ...(t.detail !== '' ? { detail: t.detail } : {}), ...(t.removedEntries > 0 ? { removedEntries: t.removedEntries, freedBytes: t.freedBytes } : {}) })) } } : {}),
+      }
     }),
     retire: { mode: report.mode, at: report.at, finishedAt: report.finishedAt, processScan: report.processScan, counts: report.counts },
+    ...(report.purge !== undefined ? { purge: { mode: report.purge.mode, counts: report.purge.counts } } : {}),
   }
 }
 
@@ -392,7 +399,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       try {
         const { roots, ledger } = ticketDirSources(ticketDirTeams(superagentTeams), liveSeatCwds(sessionNodes))
         const view = ticketDirsView({ roots, ledger, now: new Date().toISOString(), limit })
-        // #1420 slice 2b: what the last retirement pass decided for each row, and its counts.
+        // #1420 slices 2b and 2c: what the last retirement pass decided for each row, what its purge took, and their counts.
         const report = d.ticketDirRetire?.()
         send(200, report === undefined ? view : withRetire(view, report))
       } catch {

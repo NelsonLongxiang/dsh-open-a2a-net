@@ -211,6 +211,7 @@ import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
 import { locateTeam } from './team-locator.ts'
 import { liveSeatCwds, registerSuperagentFaces, ticketDirTeams } from './faces/superagent.ts'
 import { TICKET_DIR_RETIRE_EVERY_MS, TICKET_DIR_RETIRE_FIRST_MS, scheduleTicketIds, TicketDirRetirer, timerTicketIds } from './superagent/host/ticket-dir-retire.ts'
+import { ticketDirPurger } from './superagent/host/ticket-dir-purge.ts'
 import { ticketDirSources, ticketDirsView } from './superagent/host/ticket-dirs.ts'
 import {RequestRecoveryStore} from './request-recovery.ts'
 import { restrictDirToCurrentUser } from './windows-private-dir.ts'
@@ -3157,6 +3158,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
       try { const items = await schedule.catalog(); return Array.isArray(items) ? new Set([...timers, ...scheduleTicketIds(items)]) : undefined } catch { return undefined }
     },
     log: line => logger.info(line),
+    // #1420 slice 2c: in the same pass, rebuildable middleware and the tmp/ scratch of ended tickets (ticket-dir-purge.ts).
+    ...(config.superagentTicketDirPurge !== 'off' ? { purge: ticketDirPurger(() => config.superagentTicketDirPurge) } : {}),
   })
   ctx.effect(() => {
     if (ticketDirRetirer === undefined) return () => {}
