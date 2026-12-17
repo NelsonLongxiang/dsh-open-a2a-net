@@ -144,6 +144,8 @@ export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOption
   } catch {
     return UNAVAILABLE
   }
+  // Callers may pass unsorted or duplicate scope rows: the reading is canonical regardless.
+  scopes = [...new Set(scopes.map(({ unit }) => unit))].sort().map((unit) => ({ unit }))
   const byScope = new Map<string, ProcRow[]>()
   for (const p of procs) {
     const unit = scopeOf(p.cgroup)
@@ -188,14 +190,22 @@ export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOption
  * A reader with a short TTL, because one `state()` call consults both `health()` and the state section.
  * `platform` defaults to the real one; `linux` forces the real path for tests, any other value short-circuits.
  */
-export function createOrphanSubprocessReader(options: { readonly ttlMs?: number; readonly now?: () => number; readonly platform?: NodeJS.Platform } = {}): () => OrphanSubprocessReading {
+export function createOrphanSubprocessReader(options: {
+  readonly ttlMs?: number
+  readonly now?: () => number
+  /** `linux` forces the real path; any other value short-circuits. Default: the real platform. */
+  readonly platform?: NodeJS.Platform
+  /** The underlying read. Injected by tests, so no test touches the real systemctl or /proc. */
+  readonly read?: () => OrphanSubprocessReading
+} = {}): () => OrphanSubprocessReading {
   const ttl = options.ttlMs ?? CACHE_TTL_MS
   const now = options.now ?? (() => Date.now())
+  const read = options.read ?? (() => checkOrphanSubprocessScopes({ platform: options.platform ?? process.platform }))
   let cached: { at: number; reading: OrphanSubprocessReading } | undefined
   return () => {
     const at = now()
     if (cached === undefined || at - cached.at >= ttl) {
-      cached = { at, reading: checkOrphanSubprocessScopes({ platform: options.platform ?? process.platform }) }
+      cached = { at, reading: read() }
     }
     return cached.reading
   }

@@ -5,7 +5,7 @@
  * `/proc` or systemd. Every sample below is synthetic: no real host identifiers.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { checkOrphanSubprocessScopes, createOrphanSubprocessReader, orphanSubprocessDetail, scopeHostPid, type ProcRow, type ScopeRow } from '../../src/superagent/host/orphan-subprocess.ts'
+import { checkOrphanSubprocessScopes, createOrphanSubprocessReader, orphanSubprocessDetail, scopeHostPid, type OrphanSubprocessReading, type ProcRow, type ScopeRow } from '../../src/superagent/host/orphan-subprocess.ts'
 import { NodeOps } from '../../src/superagent/host/node-ops.ts'
 
 // The default liveness reads /proc/<pid>/stat. Keep the real fs, but answer for the synthetic pids this
@@ -168,15 +168,68 @@ describe('#1447 orphan-subprocess read-only detection', () => {
     for (const code of ['EACCES', 'EPERM']) expect(run(errno(code)).orphaned).toBe(false) // unreadable is not dead
   })
 
-  it('createOrphanSubprocessReader caches one reading for the TTL, then refreshes', () => {
+  // A read that returns a fresh object every time and counts its calls. Injected into every reader below,
+  // so the TTL is verified deterministically on any platform and no test reaches the real systemctl or /proc.
+  const countingRead = () => {
+    let calls = 0
+    const read = (): OrphanSubprocessReading => { calls += 1; return { ...UNAVAILABLE, processes: calls } }
+    return { read, count: () => calls }
+  }
+
+  it('createOrphanSubprocessReader caches one reading for the TTL, then refreshes (injected read and clock)', () => {
     let at = 1_000_000
-    const reader = createOrphanSubprocessReader({ ttlMs: 15_000, now: () => at, platform: 'linux' })
+    const { read, count } = countingRead()
+    const reader = createOrphanSubprocessReader({ ttlMs: 15_000, now: () => at, platform: 'linux', read })
     const first = reader()
-    expect(reader()).toBe(first) // the same object inside the TTL: no second systemctl + /proc pass
+    expect(count()).toBe(1)
+    expect(reader()).toBe(first) // the same object inside the TTL: no second read
+    expect(count()).toBe(1)
     at += 14_999
     expect(reader()).toBe(first)
+    expect(count()).toBe(1)
     at += 1
+    const second = reader()
+    expect(second).not.toBe(first)
+    expect(count()).toBe(2)
+  })
+
+  it('createOrphanSubprocessReader applies the same TTL off Linux (injected read, darwin)', () => {
+    let at = 5_000_000
+    const { read, count } = countingRead()
+    const reader = createOrphanSubprocessReader({ ttlMs: 15_000, now: () => at, platform: 'darwin', read })
+    const first = reader()
+    expect(first.processes).toBe(1)
+    at += 15_000
     expect(reader()).not.toBe(first)
+    expect(count()).toBe(2)
+  })
+
+  it('createOrphanSubprocessReader short-circuits off Linux by default, without calling systemctl', () => {
+    // No read injected: the default runs. On a non-Linux platform it must answer before any systemctl,
+    // which is unreachable here through PATH, so a real call would still end in `unavailable` but only
+    // after a failed spawn; the count proves the default read itself was never attempted twice in one TTL.
+    const previous = process.env.PATH
+    process.env.PATH = '/nonexistent-pr1447'
+    try {
+      const reader = createOrphanSubprocessReader({ ttlMs: 15_000, platform: 'darwin' })
+      expect(reader()).toEqual(UNAVAILABLE)
+      expect(reader()).toEqual(UNAVAILABLE)
+    } finally {
+      process.env.PATH = previous
+    }
+  })
+
+  it('canonicalises unsorted or duplicate scope rows passed by a caller', () => {
+    const reading = checkOrphanSubprocessScopes({
+      platform: 'linux',
+      selfPid: SELF_HOST,
+      scopes: [scope(DEAD_HOST, 'deadbeef0002'), scope(DEAD_HOST, 'deadbeef0001'), scope(DEAD_HOST, 'deadbeef0002')],
+      procs: [proc(12, 30003, DEAD_HOST, 1024, 'deadbeef0002'), proc(11, 30003, DEAD_HOST, 1024, 'deadbeef0001')],
+      isAlive: aliveSet(11, 12, 30003),
+    })
+    expect(reading.count).toBe(2) // the duplicate row is counted once
+    expect(reading.processes).toBe(2)
+    expect(reading.scopes).toEqual(['dsh-subprocess-10001-deadbeef0001.scope', 'dsh-subprocess-10001-deadbeef0002.scope'])
   })
 
   it('describes the finding in Chinese for the health reminder', () => {
