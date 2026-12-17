@@ -18,12 +18,6 @@
       "@deepseek-ai/schemastery": [
         "../deepseek-harness/vendor/schemastery/lib/types/index.d.ts"
       ],
-      "@deepseek-ai/dsh-client-runtime": [
-        "../deepseek-harness/packages/client/runtime/lib/types/index.d.ts"
-      ],
-      "@deepseek-ai/dsh-client-runtime/client": [
-        "../deepseek-harness/packages/client/runtime/lib/types/client/index.d.ts"
-      ],
       "@deepseek-ai/dsh-client-locale/client": [
         "../deepseek-harness/packages/client/locale/lib/types/client/index.d.ts"
       ],
