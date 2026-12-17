@@ -2265,9 +2265,13 @@ async function cmdFileSend() {
         method: 'POST', headers: { 'Content-Type': 'application/octet-stream', ...keyHeaders() }, body: readFileSync(path),
       })
     }
-    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
     const out = await replyOf(res)
-    if (out.ok !== true) die(`[file send] ${path}: ${String(out.error ?? 'refused')} — a host without the file channel answers 404/405: upgrade it${nextLine('file send', out)}`)
+    if (hasStructuredRefusal(out)) die(`[file send] ${path}: ${String(out.reason ?? out.error ?? 'refused')}${nextLine('file send', out)}`)
+    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
+    if (out.ok !== true) {
+      const hint = res.status === 404 || res.status === 405 ? ' — upgrade the home host to a version with the file channel' : ''
+      die(`[file send] ${path}: ${String(out.error ?? 'refused')}${hint}`)
+    }
     files.push({ sha256: out.sha256, size: out.size, name: out.name, from })
   }
   const note = flag('--note')

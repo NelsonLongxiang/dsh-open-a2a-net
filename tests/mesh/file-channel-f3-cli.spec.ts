@@ -108,6 +108,34 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
     } finally { await a.dispose(); sink.closeAllConnections(); await new Promise<void>(resolve => sink.close(() => resolve())) }
   }, 30_000)
 
+  it.each([403, 409])('#282 file send prints the host next step once on HTTP %i', async status => {
+    const requests: string[] = []
+    const server = createServer((req, res) => {
+      requests.push(req.url ?? '')
+      req.resume()
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, code: 'stage-refused', reason: 'staging refused', next: 'Choose a different recipient.' }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const dir = mkdtempSync(join(tmpdir(), 'a2a-stage-refusal-'))
+    const path = join(dir, 'example.txt')
+    writeFileSync(path, 'sample')
+    const env = { HOME: dir, A2A_CLI_HOME: dir, A2A_HOME: 'http://127.0.0.1:' + String((server.address() as AddressInfo).port) }
+    try {
+      expect((await runCli(['init', 'ops-cli', '--uuid', 'a1b2c3d4e5f60718'], env)).code).toBe(0)
+      const result = await runCli(['file', 'send', path, 'dsh/01234567'], env)
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('staging refused')
+      expect(result.stderr.match(/next:/g)).toHaveLength(1)
+      expect(result.stderr).toContain('[file send] next: Choose a different recipient.')
+      expect(result.stderr).not.toContain('upgrade')
+      expect(requests).toEqual(['/a2a/blob-stage'])
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
   it('send stages and routes one message of references; fetch pulls it back from the home host, checked and saved', async () => {
     const a = await bootNode({ name: 'A', session: 'mesh-f3', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
     try {
