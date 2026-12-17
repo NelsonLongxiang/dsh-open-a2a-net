@@ -171,11 +171,11 @@ F1 不依赖 F2，可以先合入。F2 依赖 #218。F3 依赖 F1 和 F2。
 
 提前在备用宿主建立专用 CLI 户口。为它分配独立的 `A2A_CLI_HOME`，在该 CLI 配置下执行 `a2a-net init <备用名> --home <备用 URL>` 和 `a2a-net publish --home <备用 URL>`。为备用宿主选配它自己的 API key 和 pocket token（如需），并单独维护 4 小时登记期限。按 [E1 前检](#e1-现场验收清单按需执行) 为备用 CLI 句柄及其 home 配好两端作用域与准入。
 
-1. 主 home 失联后，选择备用 CLI 配置。执行 `a2a-net whoami --home <备用 URL> --json`，核对返回的句柄、home 和户口在线状态。
+1. 主 home 失联后，人工选择备用 CLI 配置，同时指定备用 `A2A_CLI_HOME` 和 `--home`。用 `a2a-net whoami --home <备用 URL> --json` 核对返回的句柄、home 及 `ONLINE` 状态。若备用 home 也不可达，停止发送，记录报错中的宿主地址，联系宿主运维恢复访问，再运行 `whoami`。
 2. 对**新的任务**使用新任务号，执行 `a2a-net route <远端队> --home <备用 URL> --sync --task <新任务号> <消息>`。回执在备用 CLI 配置下用 `a2a-net inbox --home <备用 URL> --task <新任务号> --json` 查收。对账使用备用宿主的转发行。
 3. 原 home 上已有任务或发送结果不明时，等它恢复后，用原 CLI 配置和原任务号对账。每台 home 独立去重、记账和收回执。跨 home 重发可能会让目标处理两次。
 
-隔离 mesh 覆盖主地址拒连、备用 CLI 显式选定、远端答复、备用信箱及链上结算。生产启用备用户口由两端运维负责。
+隔离 mesh 覆盖主 `route` 拒连且目标无投递、备用 CLI 在线及新任务仅投递一次、双 home 均不可达时的提示、远端答复、备用信箱及链上结算。生产启用备用户口由两端运维负责。
 
 ## 7. 更新（#282 S3，2026-11-04）
 
