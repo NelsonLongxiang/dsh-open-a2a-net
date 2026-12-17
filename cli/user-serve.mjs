@@ -530,6 +530,33 @@ export async function startUserServe(options) {
     writeJson(res, upstreamRes.status, safePayload)
   })
 
+  const openSockets = new Set()
+  const activeRequestsPerSocket = new WeakMap()
+  let serverClosing = false
+  server.on('connection', (socket) => {
+    if (serverClosing) {
+      socket.destroy()
+      return
+    }
+    openSockets.add(socket)
+    activeRequestsPerSocket.set(socket, 0)
+    socket.on('close', () => { openSockets.delete(socket) })
+  })
+  server.prependListener('request', (req, res) => {
+    const socket = req.socket
+    activeRequestsPerSocket.set(socket, (activeRequestsPerSocket.get(socket) ?? 0) + 1)
+    let settled = false
+    const onSettled = () => {
+      if (settled) return
+      settled = true
+      const remaining = Math.max(0, (activeRequestsPerSocket.get(socket) ?? 1) - 1)
+      activeRequestsPerSocket.set(socket, remaining)
+      if (serverClosing && remaining === 0 && !socket.destroyed) socket.end()
+    }
+    res.once('finish', onSettled)
+    res.once('close', onSettled)
+  })
+
   await new Promise((resolve, reject) => {
     const onError = (err) => { server.off('listening', onListening); reject(err) }
     const onListening = () => { server.off('error', onError); resolve() }
@@ -543,14 +570,27 @@ export async function startUserServe(options) {
   const boundHost = typeof addr === 'object' && addr !== null ? addr.address : '127.0.0.1'
   const url = `http://${boundHost}:${String(boundPort)}`
 
-  const close = async () => {
-    eventPool.close()
-    const closing = new Promise((resolve) => server.close(() => resolve()))
-    server.closeIdleConnections?.()
-    await closing
-    try {
-      if (readFileSync(options.tokenFile, 'utf8').trim() === bearer) rmSync(options.tokenFile, { force: true })
-    } catch { /* already gone */ }
+  let closePromise = null
+  const close = () => {
+    if (closePromise !== null) return closePromise
+    closePromise = (async () => {
+      serverClosing = true
+      eventPool.close()
+      const closing = new Promise((resolve) => server.close(() => resolve()))
+      server.closeIdleConnections?.()
+      // Node's closeIdleConnections() skips freshly accepted pre-request sockets (e.g. undici
+      // keep-alive replacement sockets opened after an SSE abort), which otherwise stall
+      // server.close() for the client's 4 s keep-alive timeout. Destroy zero-request sockets
+      // immediately while letting in-flight responses finish and end cleanly via onSettled.
+      for (const socket of openSockets) {
+        if ((activeRequestsPerSocket.get(socket) ?? 0) === 0 && !socket.destroyed) socket.destroy()
+      }
+      await closing
+      try {
+        if (readFileSync(options.tokenFile, 'utf8').trim() === bearer) rmSync(options.tokenFile, { force: true })
+      } catch { /* already gone */ }
+    })()
+    return closePromise
   }
 
   return { url, port: boundPort, host: boundHost, instance, tokenFile: options.tokenFile, server, close }
