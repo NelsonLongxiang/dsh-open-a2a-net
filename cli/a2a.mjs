@@ -909,7 +909,24 @@ async function cmdUserNode(words) {
     const reinstall = typeof h.reinstallCommand === 'string' && h.reinstallCommand !== '' ? ` (reinstall: ${h.reinstallCommand})` : ''
     return `  [host-drift] ${String(h.package ?? '@deepseek-ai/dsh')} running=${String(h.runningVersion ?? '?')} disk=${String(h.diskVersion ?? '?')}${reinstall}`
   }
-  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${hostTag(s)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
+  const sessionLogTag = s => {
+    const l = s.sessionLogs
+    if (l === undefined || l === null || typeof l !== 'object') return ''
+    const total = typeof l.totalLogMiB === 'number' ? `${l.totalLogMiB.toFixed(1)}MiB` : '?'
+    const over = typeof l.oversizedCount === 'number' && l.oversizedCount > 0 ? `(!${String(l.oversizedCount)}>${String(l.warnMiB ?? '?')}MiB)` : ''
+    const totalOver = l.totalOversized === true && typeof l.loadedLogMiB === 'number' ? `(!loaded=${l.loadedLogMiB.toFixed(1)}>=${String(l.totalWarnMiB ?? '?')}MiB)` : ''
+    const rss = typeof l.rssMiB === 'number' ? ` rss=${l.rssMiB.toFixed(0)}MiB` : ''
+    return `  logs=${total}${over}${totalOver}${rss}`
+  }
+  const sessionLogNote = s => {
+    const l = s.sessionLogs
+    if (l === undefined || l === null || typeof l !== 'object' || (!(l.oversizedCount > 0) && l.totalOversized !== true)) return undefined
+    const source = Array.isArray(l.oversized) && l.oversized.length > 0 ? l.oversized : (Array.isArray(l.topLoaded) ? l.topLoaded : [])
+    const list = source.slice(0, 3).map(e => `${String(e.id ?? '').slice(0, 8)}:${String(e.sizeMiB)}MiB${e.wakeBlocked === true ? '(wake-blocked)' : e.wakeDeferred === true ? '(wake-deferred)' : e.loaded === true ? '(loaded)' : '(cold)'}`).join(', ')
+    const loadedPart = typeof l.loadedLogMiB === 'number' ? `, loaded=${String(l.loadedLogMiB)} MiB${l.totalOversized === true ? `(>=${String(l.totalWarnMiB)} MiB)` : ''}` : ''
+    return `  [session-logs] ${String(l.oversizedCount)} oversized (>=${String(l.warnMiB)} MiB)${loadedPart}, total=${String(l.totalLogMiB)} MiB, rss=${String(l.rssMiB)} MiB, heap=${String(l.heapUsedMiB)} MiB${list ? ` [${list}]` : ''}`
+  }
+  const line = (base, s) => `${base}  ${String(s.version)}  pid ${String(s.pid)}  up since ${String(s.startedAt)}  ${String(s.platform)} node ${String(s.node)}${hostTag(s)}${sessionLogTag(s)}${s.installed ? '' : '  (source checkout: no install)'}${s.busy ? '  BUSY' : ''}  backups ${String((s.backups ?? []).map(b => b.version).join(',') || '-')}  drift=${shownBoolean(s.declaration?.drift)}`
   const waitRestarted = async (pid) => {
     const until = Date.now() + Number(flag('--timeout') ?? '120') * 1000
     while (Date.now() < until) {
@@ -938,6 +955,8 @@ async function cmdUserNode(words) {
           console.log(line(base, s))
           const note = hostDriftNote(s)
           if (note !== undefined) console.log(note)
+          const logNote = sessionLogNote(s)
+          if (logNote !== undefined) console.log(logNote)
         } else {
           console.log(`${base}  ${String(s.error ?? s.code ?? 'no node-ops route (older plugin)')}`)
         }

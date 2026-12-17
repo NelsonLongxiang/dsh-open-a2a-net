@@ -2650,6 +2650,8 @@ describe('a2a plugin module surface', () => {
       wakeReconcileBackoffBaseMs: 5_000,
       wakeReconcileMaxBackoffMs: 600_000,
       wakeExcludeSessions: [],
+      sessionLogWarnMiB: 50,
+      sessionLogTotalWarnMiB: 100,
       wakeMaxLogMiB: 0,
       wakeOverLimitPolicy: 'skip',
       wakeMaxConcurrent: 0,

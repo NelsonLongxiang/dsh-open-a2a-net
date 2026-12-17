@@ -44,6 +44,7 @@ import { RuleChanges, memberScope, type RuleScope } from './rule-changes.ts'
 import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { hostPackageDriftDetail } from './host-package-drift.ts'
+import { sessionLogHealthProblems } from './session-log-health.ts'
 import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
@@ -8052,10 +8053,15 @@ export class SuperagentHost {
     if (loaded === undefined || !this.teamBound()) return out
     const { router, members } = this.settings
     const excluded = (id: string): boolean => this.d.sessionWakeExcluded?.(id) === true
+    // #990: evaluate oversized session logs before raising `not-loaded` alerts so sessions intentionally blocked
+    // by `wakeMaxLogMiB` report `session-log-oversized` instead of advising operators to open an OOM-sized session.
+    const sessionLogSnapshot = (() => { try { return this.d.sessionLogHealth?.() } catch { return undefined } })()
+    const sessionLogEval = sessionLogHealthProblems({ router, members, loaded, excluded, snapshot: sessionLogSnapshot })
     if (this.d.bootSettled?.() !== false) {
-      if (router !== undefined && !loaded(router) && !excluded(router)) out.push({ code: 'router-not-loaded', session: router })
-      for (const member of members) if (!loaded(member) && !excluded(member)) out.push({ code: 'member-not-loaded', session: member })
+      if (router !== undefined && !loaded(router) && !excluded(router) && !sessionLogEval.suppressNotLoaded.has(router)) out.push({ code: 'router-not-loaded', session: router })
+      for (const member of members) if (!loaded(member) && !excluded(member) && !sessionLogEval.suppressNotLoaded.has(member)) out.push({ code: 'member-not-loaded', session: member })
     }
+    out.push(...sessionLogEval.problems)
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
     out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
@@ -8300,6 +8306,8 @@ export class SuperagentHost {
     if (this.d.originClaimUnboundWindow !== undefined) put('originClaimUnboundWindow', () => this.d.originClaimUnboundWindow!())
     // #1442: read-only check comparing the running `@deepseek-ai/dsh` host against the global package on disk.
     if (this.d.hostPackageDrift !== undefined) put('hostPackage', () => this.d.hostPackageDrift!())
+    // #990: read-only session log size health reading (`statSync` metadata only).
+    if (this.d.sessionLogHealth !== undefined) put('sessionLogs', () => this.d.sessionLogHealth!().reading)
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()
