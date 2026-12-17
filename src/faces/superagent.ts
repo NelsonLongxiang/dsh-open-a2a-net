@@ -43,6 +43,7 @@ import type { StaffingExecutor, StaffingChange } from '../superagent/host/staffi
 import type { SidebarSends } from '../sidebar-sends.ts'
 import type { TranscriptCache } from '../session-log-page.ts'
 import { readPeerStatusQuery, type PeerStatusQuery } from '../superagent/host/peer-channel.ts'
+import { registerFace } from './route-policy.ts'
 
 /** What the superagent faces need from the host's closure. */
 export interface SuperagentFaceDeps {
@@ -353,7 +354,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     if (!proof.commit({})) { send(503, { ok: false, code: 'owner-delegate', error: '属主代理的审计记录写不进去，未执行操作。' }); return undefined }
     return { proxy: { name: proof.delegate.name, ...(proof.onBehalfOf !== undefined ? { onBehalfOf: proof.onBehalfOf.name } : {}) } }
   }
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/superagent/diagnostics',
     handler: controlRoute((req, res) => {
@@ -376,7 +377,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }
     }),
   }), 'a2a: owner aggregate diagnostics')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/superagent/ticket-dirs',
     handler: controlRoute((req, res) => {
@@ -411,7 +412,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     // superagent design v4, PR-B: the owner's workbench face of the engine (owner control route only).
     // GET: the engine state; POST: settings (router, allowed senders, Sources, pause), request (the workbench Source),
     // stop / retry a ticket (upstream's people commands).
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -717,7 +718,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     // PR-C2: the two host-to-host faces. Each takes a signed, body-bound OriginClaim and judges the signer's card key against
     // the key the owner pinned: the team host's key on a member host, the member host's key on the team host.
     const signedFace = (path: string, judge: (body: Record<string, unknown>, claim: { caller: string; key: string; cli: boolean }) => Record<string, unknown> | Promise<Record<string, unknown>>, label: string, acceptCli = false): void => {
-      ctx.effect(() => webServer.register({
+      ctx.effect(() => registerFace(webServer, {
         kind: 'exact',
         path,
         handler: (req: IncomingMessage, res: ServerResponse) => {
@@ -794,7 +795,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
 
   {
     // Delivery ledger: the control gate reads; only a live request-bound owner capability scores.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact', path: '/__dsh_a2a/superagent/deliverables',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => { const payload = JSON.stringify(superagentRefusal(status, value)); res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }); res.end(payload) }
@@ -834,7 +835,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     }), 'a2a: delivery ledger face')
 
     // Decision cards: what waits for the owner, and their decision (C3, C5).
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/decisions',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -935,7 +936,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         })
       }),
     }), 'a2a: superagent decisions face')
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact', path: '/__dsh_a2a/superagent/peer-channels',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
         const send = (status: number, value: unknown): void => {
@@ -952,7 +953,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }),
     }), 'a2a: owner peer channel administration')
     // C8: a file on a card, for the owner. Only files a card names, only while the file channel still holds them (24 h).
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/decisions/file',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1047,7 +1048,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
 
   {
     // The models a team's roles may run (owner 2026-11-10): DSH's own catalog, proxied; the page falls back to free text.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/models',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1063,7 +1064,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     // agreement needs the owner's GUI login (a team session has a shell here, and loopback proves nothing; design D10).
     if (d.staffing !== undefined) {
       const staffing = d.staffing
-      ctx.effect(() => webServer.register({
+      ctx.effect(() => registerFace(webServer, {
         kind: 'exact',
         path: '/__dsh_a2a/superagent/staffing',
         handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1087,7 +1088,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         }),
       }), 'a2a: superagent staffing face')
     }
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/members',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1102,7 +1103,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
     }), 'a2a: superagent members face')
     // #931 5f: the assistant scope for the owner's settings page. The owner's own browser only: a control key or a delegate is
     // refused, and the page leaves the setting out for it. Asking is not an attempt to write, so a refusal here is not kept.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/assistant-scope',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1118,7 +1119,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
       }),
     }), 'a2a: superagent assistant scope face')
     // #931 R2c: this team's `a2a_user` calls (when, seat, command, what it named, a digest of the arguments), newest first. Only this team's rows.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/assistant-calls',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1138,7 +1139,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
         send(200, asked.assistantCalls(limit))
       }),
     }), 'a2a: superagent assistant calls face')
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/superagent/teams',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1200,7 +1201,7 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
       return { token: out.token, id: out.record.id, scope: out.record.scope }
     }
     const sweepPairings = (): void => { pairings.sweep() }
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1270,7 +1271,7 @@ export function registerOwnerDelegateFaces(webServer: WebServer, d: Pick<Superag
     // #933: a terminal starts a pairing and polls for its answer. Open by nature (the terminal has no credential yet); the
     // limits are in OwnerPairings: few pending, ten minutes, a per-address start budget, the owner matching the code, and a
     // secret only the terminal holds. Answers are never cached; the token appears only in the one approved poll.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/owner-delegates/pair',
       handler: (req: IncomingMessage, res: ServerResponse) => {

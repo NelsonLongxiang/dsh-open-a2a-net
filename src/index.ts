@@ -259,6 +259,7 @@ import { Config, isWakeExcludedSession, legacyTeamScopeKeys } from './config.ts'
 import { ambiguousCanvasNext, canvasOwnerFingerprint, splitCanvasOwner, homeCanvasTeam } from './canvas-id.ts'
 import { forwardReceiptBasis, teamReceiptBasis } from './direct-forward.ts'
 import { NudgeObservability } from './nudge-observability.ts'
+import { registerFace } from './faces/route-policy.ts'
 export { Config }
 export type { DelegateConfig } from './config.ts'
 
@@ -522,6 +523,15 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // remote client: a forwarding header says the real caller is elsewhere, so loopback trust does not apply —
     // otherwise the workbench shell would hand the apiKey to anyone on the internet. Forging one only denies trust.
     if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined || req.headers['x-real-ip'] !== undefined) return false
+    // Pocket rewrites Host to the upstream loopback authority and always adds
+    // Origin and Sec-Fetch-Site: same-origin, even for CLI requests. Treat
+    // that shape as ineligible for socket-only trust. Browser owner proof
+    // and the configured key are evaluated separately.
+    if (config.rejectProxiedLoopbackControl === true) {
+      if (req.headers.origin !== undefined && req.headers['sec-fetch-site'] === 'same-origin') return false
+      const host = req.headers.host
+      if (host !== undefined && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false
+    }
     const remote = req.socket.remoteAddress
     return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
   }
@@ -2683,7 +2693,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       const refresh = ctx.timer.interval(() => {
         currentCard = signCard(cardCore(), privateKey)
       }, Math.max(1, Math.floor(config.cardTtlMs / 4)))
-      ctx.effect(() => webServer.register({
+      ctx.effect(() => registerFace(webServer, {
         kind: 'exact',
         path: '/.well-known/agent-card.json',
         // gh#9+gh#10: the FULL card now requires a VERIFIED OriginClaim
@@ -4820,7 +4830,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // its task whether or not this node exposes joinable sessions. Rides the
     // standard control guard; structured outcome vocabulary
     // {cleared|already-terminal|unknown}; idempotent; never throws.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/tasks/abandon',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4843,7 +4853,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // it pointed at a live local target, steer a stop notice so a running
     // turn wraps up instead of burning budget on an orphaned task. Standard
     // control guard; total outcome vocabulary like the abandon sibling.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/tasks/cancel',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4878,7 +4888,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // #1416: wake a session whose next-turn queue holds parked A2A follow-ups, so its driver takes
     // them in order. Loads a cold session first through the wake coordinator (its guards apply).
     // Delivery is the operator's call: nothing wakes such a session on its own.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/followups/resume',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -4943,7 +4953,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // this face returns. Guards: the standard control-plane trust (same
     // origin / loopback / apiKey), a 4000-char message cap, and a 5s
     // per-client window — a human cannot click faster than that.
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/__dsh_a2a/dispatch',
       handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {

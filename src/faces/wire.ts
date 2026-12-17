@@ -44,6 +44,7 @@ import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
 import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
 import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
+import { registerFace } from './route-policy.ts'
 
 /**
  * #282 S1 (peer wire face): one concrete next step for each refusal the peer routes give
@@ -350,7 +351,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
   // (callerUrl + /.well-known/agent-card.json). Expired or unknown
   // handles 404 (auto-deregistered — the identity is dead until
   // re-publish).
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'prefix',
     path: '/a2a/cli',
     handler: (req: IncomingMessage, res: ServerResponse) => {
@@ -381,7 +382,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
   // authorization, the envelope proves the key, and every op lands in the
   // activity ring + host log for audit. Unlinked or unsigned callers get
   // a refusal, never a mutation.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/canvas-op',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -488,7 +489,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
   // claims a task, or writes state — the only side effects are the
   // activity-ring record and the admission path's background
   // directory learn.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/log',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -598,7 +599,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
   // gate's "verdict before steer" has its mirror in "a query executes
   // nothing". Malformed fields degrade to unknown-task rather than
   // guessing; an unparseable body answers 400 like /a2a/direct.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/query',
     handler: (req: IncomingMessage, res: ServerResponse) => {
@@ -700,7 +701,7 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
     },
   }), 'a2a: query endpoint')
 
-    ctx.effect(() => webServer.register({
+    ctx.effect(() => registerFace(webServer, {
       kind: 'exact',
       path: '/a2a/direct',
       handler: async (req: IncomingMessage, res: ServerResponse) => {

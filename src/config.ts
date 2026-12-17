@@ -22,6 +22,8 @@ export interface DelegateConfig {
 export interface Config {
   /** `X-API-Key` value sent on peer requests and required by the control routes; empty disables the header. */
   readonly apiKey: string
+  /** Exclude proxy-shaped requests from socket-only control trust. */
+  readonly rejectProxiedLoopbackControl?: boolean
   /**
    * This node's caller label. `''` (the default) derives `dsh-host-<8 hex>`
    * from a per-home node id created on first use, so two deployments mounting
@@ -355,6 +357,7 @@ type ParsedConfig = Omit<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>
 // The outer intersection retains undeclared legacy keys as the original object schema did.
 export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Config>(s.object({
   apiKey: s.string().default(''),
+  rejectProxiedLoopbackControl: s.boolean().default(false),
   session: s.string().default(''),
   team: s.string().default('dsh'),
   /** S4 fix ③: host-side (agent-less) routing calls — audit them (default) or refuse outright. */

@@ -55,6 +55,7 @@ import { ARCHIVE_CAP, archivedEndedBy, type TaskLedger } from '../task-ledger.ts
 import { MAX_LAYOUT_BODY_BYTES } from '../transport-caps.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
 import { queuedFor } from '../queue-guard.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Remote-team rows cached for the state face (see refreshRemoteRows). */
 export type RemoteRowsCache = { at: number; rows: { memberRef?: string; team: string; name: string; origin?: string; via?: string; workspace?: string; legacy?: boolean; unreachable?: boolean; teams?: readonly string[] }[] } | undefined
@@ -231,7 +232,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     pruneArchivedJoins,
     pruneCanvasMemberships,
   } = d
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/state',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -688,7 +689,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })()
     }),
   }), 'a2a: session-node state route')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/join',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -713,7 +714,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
       })
     }),
   }), 'a2a: session-node join route')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/leave',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -762,7 +763,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // gh#45 CLI 户口 control face (loopback/key gated like every write):
   // publish (deposit a signed CLI card, ≤4h by ruling), revoke, list,
   // and mailbox readout — the CLI polls this while alive.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/cli-deposit',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -821,7 +822,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // REMOTE peer's canvas team. The node key never leaves the server —
   // the relay stamps the OriginClaim envelope and forwards to the
   // peer's /a2a/canvas-op face; the peer's link gate authorizes.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/fleet-canvas-op',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -914,7 +915,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     if (!proof.ok) { sendOwnerJson(res, proof.status, { ...proof, next: ownerSettingsRefusalNext(proof.code) }); return undefined }
     return proof
   }
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/owner-settings',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1020,7 +1021,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // put on the network by gesture — no routing backdoor over unjoined
   // sessions.
   const canvasNameReserved = reservedCanvasName
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/canvas',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1113,7 +1114,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // Layout face (contract v2): whole-document GET + save/reset for the
   // stage's spatial presentation state. Validated/clamped server-side by
   // LayoutStore so a buggy client cannot poison persisted geometry.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/canvas-layout',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1148,7 +1149,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
   // The dsh-a2a-nexus stage: Three.js infinite-canvas topology viewer.
   // Serves the built Vite tree from assets/nexusDist with a traversal-
   // guarded file map (same discipline as canvas-stage).
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'prefix',
     path: '/__dsh_a2a_nexus',
     handler: (req: IncomingMessage, res: ServerResponse) => {

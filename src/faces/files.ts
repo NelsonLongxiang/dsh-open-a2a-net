@@ -32,6 +32,7 @@ import { isRootOriginUrl } from '../origin-claim.ts'
 import { claimCovers } from '../task-auth.ts'
 import { splitQualifiedMember } from '../canvas-member.ts'
 import type { OriginClaimResult } from './wire.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Pulls per proven signer (host zone or CLI handle) in a sliding minute (design §8; the FloodGuard figure). */
 export const BLOB_PULLS_PER_MINUTE = 16
@@ -130,7 +131,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     return true
   }
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -168,7 +169,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     },
   }), 'a2a: file-channel pull face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/blob',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -199,7 +200,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     }),
   }), 'a2a: file-channel stage face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob-stage',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
@@ -238,7 +239,7 @@ export function registerFileFaces(webServer: WebServer, d: FileFaceDeps): void {
     },
   }), 'a2a: file-channel signed stage face')
 
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/blob-grants',
     handler: async (req: IncomingMessage, res: ServerResponse) => {

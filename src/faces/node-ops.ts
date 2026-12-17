@@ -12,6 +12,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import type { NodeOps } from '../superagent/host/node-ops.ts'
+import { registerFace } from './route-policy.ts'
 
 /**
  * #282 S1: one next step for each refusal of this face, keyed by the refusal's `code` (and, for the four `input` refusals,
@@ -104,7 +105,7 @@ export async function loopbackRestart(port: number): Promise<Record<string, unkn
  */
 export function registerNodeOpsFace(server: WebServer, d: NodeOpsFaceDeps): void {
   const restart = d.restart ?? loopbackRestart
-  d.ctx.effect(() => server.register({
+  d.ctx.effect(() => registerFace(server, {
     kind: 'exact',
     path: '/__dsh_a2a/node-ops',
     handler: d.controlRoute((req, res) => {
