@@ -5,7 +5,7 @@ export const STATE_SECTIONS = [
   'health', 'ygl', 'settings', 'canvasProblem', 'servesProblem', 'canvases', 'policyVersion', 'ruleChanges', 'a2a', 'refusals',
   'credentialAudit', 'mcp', 'memberTools', 'settingsHistory', 'casts', 'modelResults', 'pullRequestProblem', 'githubIssuesProblem',
   'replyRetries', 'deliverables', 'deliverablesReady', 'deliverableConflicts', 'reviews', 'outbound', 'executor', 'serves', 'error',
-  'storeMeter', 'originClaim', 'originClaimUnboundWindow', 'hostPackage', 'sessionLogs', 'threads', 'tickets',
+  'storeMeter', 'originClaim', 'originClaimUnboundWindow', 'hostPackage', 'sessionLogs', 'orphanSubprocess', 'threads', 'tickets',
 ] as const
 /** `summaryMax` accepts whole numbers in this range. */
 export const STATE_SUMMARY_MAX = { min: 20, max: 20_000 } as const

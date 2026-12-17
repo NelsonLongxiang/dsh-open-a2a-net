@@ -160,6 +160,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly hostPackageDrift?: () => HostPackageDriftReading
   /** #990: read-only session log size & RSS health summary (`statSync` metadata only). */
   readonly sessionLogHealth?: () => SessionLogHealthReading
+  /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. */
+  readonly orphanSubprocess?: () => import('../superagent/host/orphan-subprocess.ts').OrphanSubprocessReading
   /** #64: inbound OriginClaim forms by source since this process started (origin-claim-meter.ts). */
   readonly originClaimSources?: () => OriginClaimReading
   /** #990 Slice 1: read-only member session in-place reset candidate evaluation & capability probe. */
@@ -602,6 +604,8 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           ...(d.hostPackageDrift !== undefined ? { hostPackage: d.hostPackageDrift() } : {}),
           // #990: read-only session log size & RSS health summary (never breaks /state).
           ...(d.sessionLogHealth !== undefined ? { sessionLogs: (() => { try { return d.sessionLogHealth!() } catch { return undefined } })() } : {}),
+          // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone.
+          ...(d.orphanSubprocess !== undefined ? { orphanSubprocess: d.orphanSubprocess() } : {}),
           // #64: who sends which form, and the hosts whose names keep them out of every count.
           ...(d.originClaimSources !== undefined ? { originClaimSources: d.originClaimSources() } : {}),
           // #990 Slice 1: read-only candidate evaluation & capability probe for member session in-place reset (never breaks /state).
