@@ -2649,6 +2649,7 @@ describe('a2a plugin module surface', () => {
   it('materializes every default', () => {
     const resolved = ConfigSchema({} as never)
     expect(resolved).toEqual({
+      rejectProxiedLoopbackControl: false,
       apiKey: '',
       session: '',
       asyncNudgeDelayMs: 120_000,
