@@ -220,10 +220,10 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
 | `sessionLogWarnMiB` | `50` | #990 只读单会话压缩日志体积告警阈值（MiB，`0` 表示关闭）。未归档且活跃/已加载的团队总工/成员会话达到该阈值（或因 `wakeMaxLogMiB` 的 `skip`/`defer` 策略阻止/延后自动唤醒）时在 Superagent 健康体检、提醒卡与横幅上报 `session-log-oversized`（并抑制误导性的 `not-loaded`「打开即可」提醒），同时在 `NodeOps.status()`、`a2a-net user node status` 与 `/__dsh_a2a/state` 的 `sessionLogs` 中展示（仅 `statSync` 元数据，不读日志正文；已归档或超过 7 天未写入的冷会话不误报）。 |
 | `sessionLogTotalWarnMiB` | `100` | #990 只读已加载会话压缩日志总量告警阈值（MiB，`0` 表示关闭）。当宿主上全部已加载会话的压缩日志合计达到该阈值时上报 `session-log-total-oversized`（兜住多个中型长活会话叠加推高堆内存、但单会话未达 `sessionLogWarnMiB` 的场景）。 |
-| `wakeMaxLogMiB` | `0` | #990 允许唤醒的最大会话历史日志体积（MiB，`0` 表示关闭，默认行为不变）。最新 `session.*.jsonl[.zstd]` 超过该阈值时按 `wakeOverLimitPolicy` 处理。 |
-| `wakeOverLimitPolicy` | `'skip'` | #990 日志超过 `wakeMaxLogMiB` 时的策略：`'skip'` 在启动预热、对账与按需路由唤醒中一律跳过/拒绝；`'defer'` 在启动预热与对账中延后大日志席位（优先唤醒正常席位），按需路由唤醒在不超过 `wakeMemoryBudgetMiB` 且串行排队时可按需唤醒。 |
-| `wakeMaxConcurrent` | `0` | #990 跨全部唤醒路径（启动预热、对账、按需路由唤醒）的可选全局并发唤醒上限；`0`（默认）保持原有按会话 ID 合并、不同 ID 并行的默认行为，设为 `1` 可一次只唤醒一席且前台路由优先。 |
-| `wakeMemoryBudgetMiB` | `0` | #990 发起唤醒前的宿主 RSS 内存预算上限（MiB，`0` 表示关闭，默认行为不变）。当 `process.memoryUsage().rss` 达到该上限时暂缓/拒绝新唤醒以避免 OOM。 |
+| `wakeMaxLogMiB` | `50` | 会话磁盘日志体积上限（MiB）。超过上限时适用 `wakeOverLimitPolicy`。设为 `0` 关闭体积检查。 |
+| `wakeOverLimitPolicy` | `'queue'` | 超限席位的后台唤醒留在队列，等日志降到上限以内，其他席位可继续唤醒。路由请求会收到拒绝原因和手动打开步骤。`'skip'` 会跳过超限唤醒，显式配置 `wakeMaxLogMiB` 而未配置策略时仍使用此策略。显式设为 `'defer'` 时延后预热及对账唤醒，按需路由仍可在 RSS 预算内唤醒。 |
+| `wakeMaxConcurrent` | `1` | 插件同时发起的唤醒数，前台优先。设为 `0` 可取消不同会话间的并发限制。 |
+| `wakeMemoryBudgetMiB` | `主机内存的 40%` | 发起唤醒前检查宿主 RSS，预算以 MiB 向下取整，最少 1 MiB。默认队列策略下，后台唤醒等待 RSS 下降，路由请求收到拒绝和恢复步骤。设为 `0` 关闭检查。`/__dsh_a2a/state` 的 `wakeGuard.queuedBlocked` 和 `recentBlocked` 显示原因。 |
 | `parkedFollowupGraceMs` | `60000` | #1416。A2A 跟进在空闲会话的队列里停留超过这个时长后，`GET /__dsh_a2a/state` 会把它列进 `parkedFollowups`（会话、消息 id、有任务号时附任务号、本机首次看到的时间）。宿主只在跟进入队那一刻唤醒会话；宿主退出或 Agent 被释放时正在排队的条目会一直停在队里，没有回合处理，要等别的输入唤醒该会话。控制路由 `POST /__dsh_a2a/followups/resume`（请求体 `{"session":"<完整会话 id>"}`）唤醒该会话，冷会话先经唤醒准入载入，再按队列顺序处理。不会自动唤醒：搁置的条目可能已经过时，是否投递由运维决定。 |
 | `seatNames` | `{}` | 按完整本机会话 id（`session-…` 形式，至多 1024 条）保存的人工席位展示名（≤64 字）；拒绝 Cc/Cf 控制/格式字符、行段分隔符、无可见内容的名字，以及形似路由地址的名字（如 `dsh/66abc2cf`、`zone/canvas/x`）。启动配置逐条丢弃非法项并警告，不拖垮插件；属主写入仍整次校验。工作台主人设置中选择会话、输入并显式保存；留空保存清除。即时用于卡面、whoami、CLI teams 和画布，不改标题、句柄或准入；A2A 模型工具携带命名字段会被拒。 |
 | `teamScope` | `true` | 团队范围的一个开关（属主 2026-11-18；两个按半拆分的旧键 `teamScopeRouting` / `teamScopeInfo` 已随 #282 T1 移除，配置中若仍保留则启动时忽略并记录一条警告、宿主照常启动，唯一生效的是 `teamScope`）：路由检查调用方与目标是否同队（S3，未声明任何团队的会话没有网络），`a2a_teams` / `a2a_status` / `a2a_probe` 只在已加入团队范围内作答（S5）。`false` 两者一起放开。属主面板改后立即生效。 |

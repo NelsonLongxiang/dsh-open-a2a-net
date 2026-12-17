@@ -5,7 +5,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, truncateSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -15,7 +15,7 @@ import TimerService from '@deepseek-ai/cordis-plugin-timer'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { apply, type Config } from '../../src/index.ts'
+import { apply, Config as ConfigSchema, type Config } from '../../src/index.ts'
 import {
   WakeBlockedError,
   WakeCoordinator,
@@ -52,11 +52,14 @@ function writeJoined(home: string, ids: string[]): void {
   writeFileSync(join(home, 'a2a', 'joined.json'), JSON.stringify({ sessions: ids }))
 }
 
-function writeSessionLog(home: string, sessionId: string, bytes: number, zstd = false): void {
+function writeSessionLog(home: string, sessionId: string, bytes: number, zstd = false): string {
   const dir = join(home, 'sessions', 'bucket-a', sessionId)
   mkdirSync(dir, { recursive: true })
   const name = zstd ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl'
-  writeFileSync(join(dir, name), Buffer.alloc(bytes, 0x61))
+  const file = join(dir, name)
+  writeFileSync(file, '')
+  truncateSync(file, bytes)
+  return file
 }
 
 function makeConfig(home: string, overrides: Partial<Config> = {}): Config {
@@ -124,9 +127,9 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(isSessionWakeExcluded(id, ['2d98'])).toBe(false)
   })
 
-  it('enforces exclude, memory budget, and skip vs defer log-size policies with unchanged defaults', () => {
+  it('enforces exclude, memory budget, and skip vs defer log-size policies and disabled checks', () => {
     const id = '2d98ac34-1111-4222-8333-444444444444'
-    // Defaults off: even a 317 MiB log and 7.5 GiB RSS are admitted (default behavior unchanged).
+    // No guard configured at the primitive boundary: a 317 MiB log and 7.5 GiB RSS are admitted.
     expect(checkWakeAdmission({ sessionId: id, path: 'boot', config: {}, logSizeBytes: 317 * MIB, rssBytes: 7_500 * MIB })).toEqual({ allow: true, logSizeBytes: 317 * MIB })
 
     // Exclude blocks all three paths.
@@ -159,7 +162,7 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
       .toMatchObject({ allow: false, reason: 'memory-budget', action: 'defer' })
   })
 
-  it('preserves default parallel wakes across distinct session ids when maxConcurrent is 0 (unlimited) while keeping same-id single-flight', async () => {
+  it('preserves parallel wakes across distinct session ids when maxConcurrent is 0 (unlimited) while keeping same-id single-flight', async () => {
     const started: string[] = []
     let active = 0
     let peak = 0
@@ -194,7 +197,7 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     coord.dispose()
   })
 
-  it('skips readLogSizeBytes completely under default config (maxLogMiB=0) across 1,000 admission checks and wakes', async () => {
+  it('skips readLogSizeBytes completely when explicitly disabled (maxLogMiB=0) across 1,000 admission checks and wakes', async () => {
     let maxLogMiB = 0
     let excludeSessions: string[] = []
     const readLogSizeBytes = vi.fn(() => 200 * MIB)
@@ -223,6 +226,29 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     expect(coord.check('session-checked', 'route')).toMatchObject({ allow: false, reason: 'log-too-large' })
     expect(readLogSizeBytes).toHaveBeenCalledTimes(1)
     coord.dispose()
+  })
+
+  it('queues an initial RSS denial for background wake while refusing immediate route demand', async () => {
+    let rssBytes = 500 * MIB
+    const startMaterialize = vi.fn(async (id: string) => id)
+    const coordinator = new WakeCoordinator({
+      config: () => ({ overLimitPolicy: 'queue', maxConcurrent: 1, memoryBudgetMiB: 500 }),
+      readRssBytes: () => rssBytes,
+      readLogSizeBytes: () => undefined,
+      startMaterialize,
+    })
+    try {
+      const background = coordinator.enqueue('background', 'reconcile', 'background')!
+      expect(coordinator.snapshot()).toMatchObject({ queuedBlocked: [{ id: 'background', reason: 'memory-budget' }] })
+      await expect(coordinator.enqueue('route', 'route', 'foreground')).rejects.toMatchObject({ reason: 'memory-budget' })
+      expect(startMaterialize).not.toHaveBeenCalled()
+      rssBytes -= MIB
+      coordinator.poke()
+      await expect(background).resolves.toBe('background')
+      expect(coordinator.snapshot()).toMatchObject({ queued: 0, queuedBlocked: [] })
+    } finally {
+      coordinator.dispose()
+    }
   })
 
   it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and holds queued wakes on memory budget until RSS recovers', async () => {
@@ -299,6 +325,90 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
 })
 
 describe('#990 wake-guard integration across boot prewarm, reconcile, and on-demand route wake', () => {
+  it('keeps explicit wake limits and prior policies, including zero', () => {
+    expect(ConfigSchema()).toMatchObject({ wakeMaxLogMiB: 50, wakeOverLimitPolicy: 'queue' })
+    expect(ConfigSchema({ teamScopeInfo: false } as never)).toMatchObject({ teamScopeInfo: false })
+    for (const wakeMaxLogMiB of [0, 50, 80]) {
+      expect(ConfigSchema({ wakeMaxLogMiB })).toMatchObject({ wakeMaxLogMiB, wakeOverLimitPolicy: 'skip' })
+    }
+    for (const wakeOverLimitPolicy of ['skip', 'defer'] as const) {
+      for (const guards of [
+        { wakeMaxLogMiB: 0, wakeMaxConcurrent: 0, wakeMemoryBudgetMiB: 0 },
+        { wakeMaxLogMiB: 80, wakeMaxConcurrent: 2, wakeMemoryBudgetMiB: 300 },
+      ]) {
+        const overrides = { ...guards, wakeOverLimitPolicy }
+        expect(ConfigSchema(overrides)).toMatchObject(overrides)
+      }
+    }
+  })
+
+  it('holds an oversized seat without blocking normal wakes and routes after an explicit host open', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-default-'))
+    const hugeId = 'eeeeeeee-0000-4000-8000-000000000041'
+    const smallId = 'aaaaaaaa-0000-4000-8000-000000000042'
+    const rotatedId = 'bbbbbbbb-0000-4000-8000-000000000043'
+    writeJoined(home, [hugeId, smallId, rotatedId])
+    writeSessionLog(home, hugeId, 51 * MIB, true)
+    const rotatedLog = writeSessionLog(home, rotatedId, 51 * MIB, true)
+    writeSessionLog(home, smallId, 50 * MIB)
+    const host = await createHost(home, {
+      ...ConfigSchema({}),
+      dshHome: home,
+      wakeJoinedOnBoot: true,
+      wakePrewarmDelayMs: 0,
+      wakeBootStaggerMs: 0,
+      wakeReconcile: false,
+      teamScope: false,
+      originClaimWindow: true,
+    })
+    const openAgent = (id: string) => {
+      const agent = fakeAgent(id)
+      host.agents.map.set(id, agent)
+      host.ctx.emit('agent/created', { agent })
+      return agent
+    }
+    const resolveAgent = vi.fn(async (id: string) => ({ agent: openAgent(id) }))
+    host.ctx.provide('sessionController', { resolveAgent } as never)
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => 0) as never)
+    const state = async () => (await fetch(`${host.url}/__dsh_a2a/state`)).json()
+    const route = async () => (await fetch(`${host.url}/a2a/direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ team: 'dsh/eeeeeeee', message: 'ping', wait: false, caller: 'ext/12345678' }),
+    })).json() as Promise<{ error?: string }>
+
+    try {
+      host.start()
+      await vi.waitFor(async () => {
+        expect(await state()).toMatchObject({ wakeGuard: {
+          maxLogMiB: 50, maxConcurrent: 1, queuedIds: [hugeId, rotatedId],
+          queuedBlocked: [
+            { id: hugeId, reason: 'log-too-large', action: 'defer' },
+            { id: rotatedId, reason: 'log-too-large', action: 'defer' },
+          ],
+        } })
+        expect(resolveAgent.mock.calls).toEqual([[smallId]])
+      })
+      const refused = await route()
+      expect(refused.error).toContain('wakeMaxLogMiB')
+      expect(refused.error).toContain('open the target from DSH Sessions')
+      expect(refused.error).toContain('retry the route once the session is live')
+      expect(await state()).toMatchObject({ wakeGuard: { recentBlocked: expect.arrayContaining([
+        expect.objectContaining({ id: hugeId, path: 'route', reason: 'log-too-large' }),
+      ]) } })
+      expect(resolveAgent.mock.calls).toEqual([[smallId]])
+      openAgent(hugeId)
+      expect((await route()).error).toBeUndefined()
+      truncateSync(rotatedLog, 50 * MIB)
+      await vi.waitFor(async () => {
+        expect(await state()).toMatchObject({ wakeGuard: { queued: 0, queuedBlocked: [] } })
+        expect(resolveAgent.mock.calls).toEqual([[smallId], [rotatedId]])
+      }, { timeout: 7_000 })
+    } finally {
+      await host.dispose()
+    }
+  }, 12_000)
+
   it('boot prewarm skips excluded and oversized sessions while waking normal ones, and pauses on RSS memory budget', async () => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-wake-boot-'))
     const excludedId = '2d98ac34-0000-4000-8000-000000000001'

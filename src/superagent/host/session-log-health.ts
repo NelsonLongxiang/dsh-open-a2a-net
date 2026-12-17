@@ -118,7 +118,7 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
   const warnMiB = positiveMiB(input.warnMiB)
   const totalWarnMiB = positiveMiB(input.totalWarnMiB ?? DEFAULT_SESSION_LOG_TOTAL_WARN_MIB)
   const wakeMaxLogMiB = positiveMiB(input.wakeMaxLogMiB)
-  const wakeOverLimitPolicy: WakeOverLimitPolicy = input.wakeOverLimitPolicy === 'defer' ? 'defer' : 'skip'
+  const wakeOverLimitPolicy = input.wakeOverLimitPolicy
   const warnBytes = warnMiB > 0 ? warnMiB * MIB : Number.POSITIVE_INFINITY
   const totalWarnBytes = totalWarnMiB > 0 ? totalWarnMiB * MIB : Number.POSITIVE_INFINITY
   const wakeMaxBytes = wakeMaxLogMiB > 0 ? wakeMaxLogMiB * MIB : Number.POSITIVE_INFINITY
@@ -149,7 +149,7 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
     const archived = input.isArchived?.(raw.id) === true
     const overWakeCap = !loaded && !excluded && !archived && wakeMaxLogMiB > 0 && sizeBytes > wakeMaxBytes
     const wakeBlocked = overWakeCap && wakeOverLimitPolicy === 'skip'
-    const wakeDeferred = overWakeCap && wakeOverLimitPolicy === 'defer'
+    const wakeDeferred = overWakeCap && wakeOverLimitPolicy !== 'skip'
     const staleCold = !loaded && !wakeBlocked && !wakeDeferred && (archived || (mtimeMs !== undefined && staleColdMs > 0 && nowMs - mtimeMs >= staleColdMs))
     const meetsSingleWarn = warnMiB > 0 && sizeBytes >= warnBytes && (loaded || (!archived && !staleCold))
     const oversized = meetsSingleWarn || wakeBlocked || wakeDeferred
@@ -219,7 +219,7 @@ export function evaluateSessionLogHealth(input: SessionLogHealthInput): SessionL
 /** Human-readable detail for one `session-log-oversized` health problem (no internal paths or secrets). */
 export function sessionLogOversizedDetail(
   entry: SessionLogEntry,
-  reading: Pick<SessionLogHealthReading, 'warnMiB' | 'wakeMaxLogMiB'>,
+  reading: Pick<SessionLogHealthReading, 'warnMiB' | 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>,
   reason: SessionLogOversizedReason,
 ): string {
   const size = `${entry.sizeMiB.toFixed(1)} MiB`
@@ -228,7 +228,7 @@ export function sessionLogOversizedDetail(
     return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（skip），已阻止自动加载；请勿直接打开，请先原地轮换或新建交接会话`
   }
   if (reason === 'wake-deferred') {
-    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（defer），已延后自动加载；请勿直接打开，建议先原地轮换或新建交接会话后再唤醒`
+    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（${reading.wakeOverLimitPolicy}），已延后自动加载；请勿直接打开，建议先原地轮换或新建交接会话后再唤醒`
   }
   if (reason === 'loaded') {
     return `压缩日志 ${size}（预估堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB 且当前常驻内存；建议空闲时通过原地重置/轮换或交接新会话释放堆占用`

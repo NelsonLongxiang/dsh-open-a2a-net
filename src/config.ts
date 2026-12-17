@@ -1,8 +1,12 @@
 /** The plugin row's configuration: the `Config` interface and its Schemastery schema (moved out of index.ts, #77). */
+import { totalmem } from 'node:os'
 import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
+import type { WakeOverLimitPolicy } from './wake-guard.ts'
+
+const defaultWakeMemoryBudgetMiB = Math.max(1, Math.floor(totalmem() * 0.4 / (1024 * 1024)))
 
 /** One signed zone delegation published on this node's agent card. */
 export interface DelegateConfig {
@@ -251,23 +255,16 @@ export interface Config {
    */
   readonly sessionLogTotalWarnMiB: number
   /**
-   * #990: maximum on-disk session log size in MiB allowed for automatic/route wake (`0` = disabled, default unchanged).
-   * Sessions whose newest `session.*.jsonl[.zstd]` exceeds this threshold are skipped or deferred per `wakeOverLimitPolicy`.
+   * #990: maximum on-disk session log size in MiB for automatic/route wake (default 50, 0 disables).
+   * Larger logs are handled per wakeOverLimitPolicy.
    */
   readonly wakeMaxLogMiB: number
-  /**
-   * #990: policy when a session's log exceeds `wakeMaxLogMiB` (`'skip'` default: refuse/skip across boot, reconcile, and route;
-   * `'defer'`: defer behind normal-sized sessions during boot/reconcile and allow serialized on-demand wake while within `wakeMemoryBudgetMiB`).
-   */
-  readonly wakeOverLimitPolicy: 'skip' | 'defer'
-  /**
-   * #990: global cap on simultaneous session materializations (`sessionController.resolveAgent`) across all wake paths.
-   * Default `0` (unlimited — preserves original per-id single-flight parallelism across distinct sessions); set `1` to
-   * wake at most one session at a time with foreground route priority.
-   */
+  /** #990: oversized log policy. Queue holds background wakes until admission recovers and refuses immediate routing. */
+  readonly wakeOverLimitPolicy: WakeOverLimitPolicy
+  /** #990: simultaneous session materializations across all wake paths (default 1, 0 means unlimited). */
   readonly wakeMaxConcurrent: number
   /**
-   * #990: host RSS memory ceiling in MiB for launching session wakes (`0` = disabled, default unchanged).
+   * #990: host RSS ceiling in MiB for launching wakes (default 40% of host RAM, 0 disables).
    * When `process.memoryUsage().rss >= wakeMemoryBudgetMiB * 1024 * 1024`, new wakes are deferred/refused instead of risking OOM.
    */
   readonly wakeMemoryBudgetMiB: number
@@ -351,8 +348,12 @@ export interface Config {
   readonly taskStaleTtlMs: number
 }
 
+type ParsedConfig = Omit<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>
+  & Partial<Pick<Config, 'wakeMaxLogMiB' | 'wakeOverLimitPolicy'>>
+
 /** Schemastery configuration for the A2A client plugin row. */
-export const Config: s<Config> = s.object({
+// The outer intersection retains undeclared legacy keys as the original object schema did.
+export const Config: s<Config> = s.intersect([s.transform<s<ParsedConfig>, Config>(s.object({
   apiKey: s.string().default(''),
   session: s.string().default(''),
   team: s.string().default('dsh'),
@@ -419,10 +420,10 @@ export const Config: s<Config> = s.object({
   wakeExcludeSessions: s.array(s.string()).default([]),
   sessionLogWarnMiB: s.union([s.const(0), s.number().min(1)]).default(50),
   sessionLogTotalWarnMiB: s.union([s.const(0), s.number().min(1)]).default(100),
-  wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]).default(0),
-  wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
-  wakeMaxConcurrent: s.number().min(0).default(0),
-  wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(0),
+  wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]),
+  wakeOverLimitPolicy: s.union([s.const('queue'), s.const('skip'), s.const('defer')]),
+  wakeMaxConcurrent: s.number().min(0).default(1),
+  wakeMemoryBudgetMiB: s.union([s.const(0), s.number().min(1)]).default(defaultWakeMemoryBudgetMiB),
   parkedFollowupGraceMs: s.number().min(0).default(60_000),
   seatNames: s.dict(s.any()).default({}),
   /**
@@ -513,7 +514,12 @@ export const Config: s<Config> = s.object({
   flushTimeoutMs: s.number().default(300_000),
   routeTimeoutMs: s.number().default(1_800_000),
   taskStaleTtlMs: s.number().default(TASK_STALE_TTL_MS),
-})
+}), config => ({
+  ...config,
+  wakeMaxLogMiB: config.wakeMaxLogMiB ?? 50,
+  // A configured log cap with no policy historically meant skip.
+  wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? (config.wakeMaxLogMiB == null ? 'queue' : 'skip'),
+}), true)]).default({})
 
 /**
  * #282 T1: names the deprecated per-half scope keys still present in a raw
