@@ -124,6 +124,13 @@ Files do not go through session messages: use the file channel below, never JPFI
 
 ## Sending
 
+- `a2a-net route --check <team> [--json]` runs a read-only H-side forward
+  preflight signed by this CLI identity (`POST /__dsh_a2a/cli-deposit` with
+  `action: "forward-check"`). It sends no message, writes no ledger row, and
+  returns only this CLI's verdict (`ok`, `localMatch`, `willForward`, per-gate
+  `checks`, and an actionable `next` when blocked) without exposing any peer
+  list or peer URLs. Exit 0 when local or forwardable; exit 1 when a prerequisite
+  is missing or refused.
 - `a2a-net route <team> <message…>` delivers a round with a signed
   OriginClaim envelope to the HOME host's `/a2a/direct`. It is async by
   default: the receipt comes back to `a2a-net inbox`.

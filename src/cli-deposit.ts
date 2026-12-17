@@ -293,6 +293,34 @@ export function verifyCliDepositAction(
   }
 }
 
+/**
+ * #57 S1: the bytes a CLI identity signs to run a read-only forward preflight on its home host.
+ * Domain-separated from admission/inbox/revoke; the CLI builds the identical array (`cli/a2a.mjs`).
+ */
+export const forwardCheckQueryPayload = (handle: string, team: string, ts: number, audience?: string): string =>
+  audience === undefined
+    ? JSON.stringify(['a2a-forward-check', handle, team, ts])
+    : JSON.stringify(['a2a-forward-check/2', handle, team, ts, audience])
+
+/**
+ * Whether a `cli-deposit` `forward-check` query is signed by `handle`'s deposited key (live or offline tombstone),
+ * fresh within `ADMISSION_QUERY_WINDOW_MS`, over the exact query fields.
+ */
+export function verifyForwardCheckQuery(
+  publicKeySpkiBase64: string | undefined,
+  q: { handle: string; team: string; ts: number; sig: string; audience?: string },
+  now: number,
+): boolean {
+  if (publicKeySpkiBase64 === undefined || publicKeySpkiBase64 === '' || q.handle === '' || q.team === '' || !Number.isFinite(q.ts) || Math.abs(now - q.ts) > ADMISSION_QUERY_WINDOW_MS || q.sig === '') return false
+  if (q.audience !== undefined && q.audience === '') return false
+  try {
+    const publicKey = createPublicKey({ key: Buffer.from(publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' })
+    return verify(null, Buffer.from(forwardCheckQueryPayload(q.handle, q.team, q.ts, q.audience)), publicKey, Buffer.from(q.sig, 'base64'))
+  } catch {
+    return false
+  }
+}
+
 export const MAILBOX_CAP = 64
 export const MAILBOX_TEXT_CAP = 4000
 /** #990: cap on orphaned `nextSeq` cursors kept after their deposit and mailbox are gone. */

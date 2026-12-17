@@ -50,7 +50,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
-对齐面:   whoami · teams [query] · route <team> <msg…> [--sync] [--context ID] [--task ID] · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
@@ -72,6 +72,7 @@ pocket:   $A2A_POCKET_TOKEN (or $A2A_TOKEN) rides as the dsh_pocket_token cookie
 message:  everything after <team> that is not a flag; put a message that starts with '-' after '--'
 route:    async by default (delivered + task id; the receipt comes to 'a2a inbox');
           --sync waits for the target's reply and prints it; --context ID continues that conversation
+          --check runs a read-only H-side forward preflight for <team> (sends nothing, writes no ledger row, exits 0 when ready or 1 when blocked)
           every route carries a task id born here; a transport failure is retried up to 3 times with
           the SAME id, and --task ID resends an earlier one — the host runs one task id at most once
 --json:   teams / tasks / probe / route / report / inbox print the raw rows instead of the table
@@ -125,7 +126,7 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
 const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -2515,6 +2516,65 @@ async function main() {
     return
   }
   if (cmd === 'route') {
+    if (has('--check')) {
+      const [team, ...extra] = positionals()
+      if (team === undefined || team === '' || extra.length > 0) usage('usage: a2a route --check <team> [--json]')
+      if (has('--sync') || has('--task') || has('--context')) usage('route --check is read-only and does not take --sync, --task, or --context')
+      const id = identity()
+      const ts = Date.now()
+      const audience = claimAudienceOverride() ?? claimTarget(home())?.audience
+      const signedPayload = audience === undefined
+        ? ['a2a-forward-check', id.handle, team, ts]
+        : ['a2a-forward-check/2', id.handle, team, ts, audience]
+      const sig = edSign(null, Buffer.from(JSON.stringify(signedPayload)), createPrivateKey(id.privateKeyPem)).toString('base64')
+      const res = await homeFetch(`${home()}/__dsh_a2a/cli-deposit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...keyHeaders() },
+        body: JSON.stringify({ action: 'forward-check', handle: id.handle, team, ts, sig, ...(audience !== undefined ? { audience } : {}) }),
+      })
+      const out = await replyOf(res)
+      if (res.status === 401 || res.status === 403) {
+        if (hasStructuredRefusal(out)) {
+          const refusal = {
+            ok: false,
+            ...(typeof out.code === 'string' && out.code !== '' ? { code: out.code } : {}),
+            error: String(out.error ?? 'refused'),
+            next: out.next.trim(),
+          }
+          if (has('--json')) { console.log(JSON.stringify(refusal, null, 2)); process.exitCode = 1; return }
+          die(`[route --check] refused: ${refusal.error}${nextLine('route --check', refusal)}`)
+        }
+        die(keyHint(res.status))
+      }
+      if (res.status !== 200 || out?.checked !== true) {
+        // Older hosts without `forward-check` fall into the default `cli-deposit` branch and return HTTP 200 `{ ok: true, deposits: [...] }`.
+        // Never echo raw host bodies when a valid preflight structure is absent: emit only a fixed CLI-constructed upgrade hint.
+        const unsupported = {
+          ok: false,
+          checked: false,
+          code: 'forward-check-unsupported',
+          error: `${home()} did not return a forward-check report (HTTP ${String(res.status)})`,
+          next: 'Upgrade the home host to a build supporting cli-deposit action "forward-check" (#57 S1), then retry a2a route --check.',
+        }
+        if (has('--json')) { console.log(JSON.stringify(unsupported, null, 2)); process.exitCode = 1; return }
+        die(`[route --check] ${unsupported.error} — upgrade host (#57 S1)\n[route --check] next: ${unsupported.next}`)
+      }
+      if (has('--json')) {
+        console.log(JSON.stringify(out, null, 2))
+        if (out.ok !== true) process.exitCode = 1
+        return
+      }
+      const mode = out.ok === true ? (out.localMatch === true ? 'local' : 'forward') : 'blocked'
+      console.log(`[route --check] ${String(out.team)} · ${mode} (caller ${String(out.handle)})`)
+      for (const check of Array.isArray(out.checks) ? out.checks : []) {
+        console.log(`  ${check.ok === true ? '✓' : '✗'} ${String(check.id)}${typeof check.detail === 'string' && check.detail !== '' ? ` — ${check.detail}` : ''}`)
+      }
+      if (out.ok !== true) {
+        if (typeof out.next === 'string' && out.next.trim() !== '') console.error(`[route --check] next: ${out.next.trim()}`)
+        process.exitCode = 1
+      }
+      return
+    }
     const [team, ...words] = positionals()
     const message = words.join(' ')
     if (team === undefined || message === '') usage('usage: a2a route <team> <message…>')

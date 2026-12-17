@@ -53,7 +53,7 @@ import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReaso
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
-import { createDirectForward, ForwardBirths, receiptBypassLimitsFrom } from './direct-forward.ts'
+import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
 import { retiredRosterWarnings } from './retired-roster.ts'
 import { PeerStore } from './peer-store.ts'
 import { SelfReferralFilter } from './self-suppress.ts'
@@ -82,7 +82,7 @@ import { createFloodGuard, fileChannelAdvice } from './flood-guard.ts'
 import { createQueueGuard, queueFullRefusal, QUEUE_FULL_NEXT, WIRE_ERROR_QUEUE_FULL } from './queue-guard.ts'
 import { resolveZone, type ZoneCardFetch } from './zone.ts'
 import { registerA2aNetworkSkill } from './skill-registration.ts'
-import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimForeignCard, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
+import { isRootOriginUrl, sameMountedUrl, originClaimTeamWarning, originClaimForeignCard, requestAudiences, signOriginClaim, verifyOriginClaim as verifyOriginClaimOf, type CliDepositCard, type OriginClaimTarget, type OriginClaimVerdict } from './origin-claim.ts'
 import { allOwnClaimUrls, cardListsOwnClaim, claimUrlForTarget, isOwnClaimCaller, normalizeOriginClaimByPeer, originClaimByPeerWarning, ownClaimUrlsForPeer } from './origin-claim-by-peer.ts'
 import { AuthObserver, type AffectedEntry } from './auth-observer.ts'
 import { claimCovers, allowlistVersion, authorizationRef, buildAuthorization, type SettlementRefusal, callerAdmission, localCandidateAdmission, canonicalAllowlist, judgeSettlement, type Settler, joinedFaceAdmission, refusalOf, sameZoneAdmission, type Admission, type AdmissionRecords, type AllowlistInputs, type PeerOrgEntry, type RemoteCliProof, recheckRemoteCliAuthorization, recheckCallerAdmission } from './task-auth.ts'
@@ -2618,6 +2618,46 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const verdict = recheckCallerAdmission(linkRecheckRecords, caller, handle, local)
           // Owner ruling 2026-11-14 (option B): a linked host's session that asked a superagent team still counts as linked.
           return verdict.ok || local ? verdict : superagentIntakeRecheck(caller, handle, task) ?? verdict
+        },
+        forwardPreflight: async (req, handle, team, audience) => {
+          const audOrigin = audience === undefined ? undefined : originOf(audience)
+          const localCliProof = audOrigin === undefined
+            ? true
+            : audOrigin !== '' && requestAudiences(req, [ownCardUrl, ...config.originClaimAudiences ?? []], (config.originClaimUrl ?? '') === '').has(audOrigin)
+          const localTargetAvailable = (target: string): boolean => {
+            const qualified = splitQualifiedMember(target)
+            const split = qualified === undefined ? splitCanvasOwner(target) : undefined
+            const ownerFp = qualified?.fingerprint ?? split?.owner
+            if (ownerFp !== undefined && ownerFp !== ownCanvasFingerprint) return false
+            const plain = qualified?.handle ?? split!.team
+            if (cliDeposits.get(plain) !== undefined) return true
+            if (resolveAgentForTeam(plain) !== undefined) return true
+            const isArchived = archivedSessionFilter()
+            if (joinedSessions.list().some(id => `${config.team}/${id8(id)}` === plain && isArchived?.(id) !== true)) return true
+            if (plain === config.team && ([...sessionNodes.values()].some(a => isArchived?.(String(a.id)) !== true) || joinedSessions.list().some(id => isArchived?.(id) !== true))) return true
+            const canvasName = parseCanvasTeamName(plain)
+            if (canvasName !== undefined && canvasStore.hasTeam(canvasName)) {
+              if (canvasLiveAgent(canvasName) !== undefined) return true
+              const resolve = localHandleResolver()
+              return canvasStore.membersOf(canvasName).some(ref => {
+                const id = resolve(ref)
+                return id !== undefined && joinedSessions.has(id) && isArchived?.(id) !== true
+              })
+            }
+            return false
+          }
+          return await preflightDirectForward({
+            enabled: () => config.forwardDirect === true,
+            isolated: () => config.isolated,
+            deposited: h => cliDeposits.get(h) !== undefined,
+            localMatch: localTargetAvailable,
+            scope: (h, t) => ownerTeamScope ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, h, h, t), h, t) : Promise.resolve({ ok: true as const }),
+            scopeHint: config.forwardDirectScopeHint,
+            candidates: async (t, failures, c) => {
+              const fetch = memoizedCardFetch()
+              return { urls: await directoryPeerCandidates(fetch, t, failures, { id: c, handle: c }), card: fetch }
+            },
+          }, { team, caller: handle, localCliProof })
         },
         // Production feedback 2026-11-14: the owner board's one-click suggestions for peer sessions that share a peer canvas
         // with local sessions but are declared nowhere here (kept cards that missed their last read give no hint).

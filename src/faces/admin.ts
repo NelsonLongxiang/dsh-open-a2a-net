@@ -37,7 +37,8 @@ import { reminderView } from '../reconciliation-state.ts'
 import { CanvasStore, canvasNameReserved as reservedCanvasName, isRemoteMemberRef, validRemoteMemberRef, legacyBareMember } from '../canvas-store.ts'
 import { qualifiedCanvasId } from '../canvas-id.ts'
 import { refreshPeerCard, registerCanvasNotify, type CanvasNotifyDeps } from './canvas-notify.ts'
-import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, type CliDepositStore } from '../cli-deposit.ts'
+import { CLI_HANDLE_RE, cliDepositPublicKey, verifyAdmissionQuery, verifyCliDepositAction, verifyForwardCheckQuery, type CliDepositStore } from '../cli-deposit.ts'
+import type { ForwardPreflightResult } from '../direct-forward.ts'
 import type { Admission } from '../task-auth.ts'
 import type { ExposureStore } from '../exposure-store.ts'
 import type { IdempotencyStore } from '../idempotency-store.ts'
@@ -83,6 +84,8 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly cliDeposits: CliDepositStore
   /** superagent p1-mail-admission (M-2): the admission `caller` would get delivering to a deposited handle now. */
   readonly admissionRecheck: (caller: string, handle: string, local: boolean, task?: string) => Admission
+  /** #57 S1: read-only H-side forward preflight for one verified CLI identity and one target team. */
+  readonly forwardPreflight?: (req: IncomingMessage, handle: string, team: string, audience?: string) => Promise<ForwardPreflightResult>
   readonly canvasStore: CanvasStore
   readonly canvasMemberForWrite: (ref: string, peer?: unknown) => Promise<{ ok: true; member: string; ownerKey?: string } | { ok: false; error: string }>
   /** Design v5 R3/R4: why the superagent team refuses this member on this canvas, if it does (absent: no team). */
@@ -767,8 +770,9 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
     kind: 'exact',
     path: '/__dsh_a2a/cli-deposit',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
-      readJsonBody(req, res, (body) => {
+      readJsonBody(req, res, async (body) => {
         const action = (body as { action?: unknown }).action
+        let status = 200
         let payload: string
         if (action === 'publish') {
           const card = typeof (body as { card?: unknown }).card === 'string' ? (body as { card: string }).card : ''
@@ -795,25 +799,50 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             const verdict = d.admissionRecheck(caller, handle, ingress === 'local', task)
             payload = JSON.stringify({ ok: true, admitted: verdict.ok, ...(verdict.ok ? { rule: verdict.rule } : {}) })
           }
-        } else if (action === 'revoke' || action === 'inbox') {
-          const q = body as { handle?: unknown; after_seq?: unknown; ts?: unknown; sig?: unknown }
+        } else if (action === 'revoke' || action === 'inbox' || action === 'forward-check') {
+          const q = body as { handle?: unknown; after_seq?: unknown; team?: unknown; audience?: unknown; ts?: unknown; sig?: unknown }
           const handle = typeof q.handle === 'string' ? q.handle : ''
           const after = action === 'inbox' ? q.after_seq : undefined
           const afterSeq = typeof after === 'number' && Number.isInteger(after) && after >= 0 ? after : undefined
+          const team = action === 'forward-check' && typeof q.team === 'string' ? q.team.trim() : ''
+          const audience = action === 'forward-check' && typeof q.audience === 'string' ? q.audience : undefined
+          const badAudience = action === 'forward-check' && q.audience !== undefined && (typeof q.audience !== 'string' || q.audience === '')
           if (typeof q.ts !== 'number' || !Number.isFinite(q.ts) || typeof q.sig !== 'string' || q.sig === '') {
+            if (action === 'forward-check') status = 403
             payload = JSON.stringify({ ok: false, code: 'cli-signature-required', error: `cli-deposit ${action} requires a handle signature — upgrade your a2a-net CLI`, next: adminRefusalNext('cli-signature-required') })
+          } else if (action === 'forward-check' && (team === '' || team.length > 256 || badAudience)) {
+            status = 400
+            payload = JSON.stringify({ ok: false, code: 'cli-forward-check-input', error: 'cli-deposit forward-check requires a non-empty team (at most 256 chars)' })
           } else {
             const badAfter = after !== undefined && afterSeq === undefined
             const key = cliDepositPublicKey(cliDeposits, handle)
-            const signed = !badAfter && handle !== '' && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now())
-            payload = JSON.stringify(signed
-              ? (action === 'revoke' ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...cliDeposits.readMailbox(handle, afterSeq) })
-              : { ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${action} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
+            const signed = handle !== '' && (action === 'forward-check'
+              ? verifyForwardCheckQuery(key, { handle, team, ts: q.ts, sig: q.sig, ...(audience !== undefined ? { audience } : {}) }, Date.now())
+              : !badAfter && verifyCliDepositAction(key, { action, handle, ts: q.ts, sig: q.sig, ...(afterSeq !== undefined ? { afterSeq } : {}) }, Date.now()))
+            if (!signed) {
+              if (action === 'forward-check') status = 403
+              payload = JSON.stringify({ ok: false, code: 'cli-signature-invalid', error: `cli-deposit ${action} handle signature verification failed`, next: adminRefusalNext('cli-signature-invalid') })
+            } else if (action === 'forward-check') {
+              if (d.forwardPreflight === undefined) {
+                status = 501
+                payload = JSON.stringify({ ok: false, code: 'cli-forward-check-unavailable', error: 'forward preflight is unavailable on this host' })
+              } else {
+                try {
+                  const report = await d.forwardPreflight(req, handle, team, audience)
+                  payload = JSON.stringify({ checked: true, ...report })
+                } catch {
+                  status = 500
+                  payload = JSON.stringify({ ok: false, code: 'cli-forward-check-failed', error: 'forward preflight failed' })
+                }
+              }
+            } else {
+              payload = JSON.stringify(action === 'revoke' ? { ok: cliDeposits.revoke(handle) } : { ok: true, ...cliDeposits.readMailbox(handle, afterSeq) })
+            }
           }
         } else {
           payload = JSON.stringify({ ok: true, deposits: cliDeposits.list().map(row => ({ handle: row.handle, name: row.name, depositedAt: row.depositedAt, expiresAt: row.expiresAt })) })
         }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
         res.end(payload)
       })
     }),
