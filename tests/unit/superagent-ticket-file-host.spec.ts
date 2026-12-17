@@ -188,7 +188,7 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       const { ticket_id: ticketId } = routeItem(f.h, item)
       expect(ticketId).toEqual(expect.any(String))
       const assign = vi.spyOn(f.h, 'assignTicket')
-      expect(await f.call('superagent_assign', router, { ticket_id: ticketId, member: receiver, delivery_from: null })).toMatchObject(refused)
+      await expect(f.call('superagent_assign', router, { ticket_id: ticketId, member: receiver, delivery_from: null })).rejects.toThrow(/delivery_from.*must be a string/)
       expect(assign).not.toHaveBeenCalled()
     } finally { await f.h.stop() }
   })

@@ -486,7 +486,6 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       const deliveryFrom = args.delivery_from
-      if (deliveryFrom !== undefined && typeof deliveryFrom !== 'string') return { ...deliveryFromTypeRefusal }
       const ticketId = String(args.ticket_id ?? ''), member = String(args.member ?? '')
       const result = deliveryFrom?.trim() ? h.ticketFileHost.assign(ticketId, member, deliveryFrom) : h.assignTicket(ticketId, member)
       return json(result) as Record<string, JsonValue>
