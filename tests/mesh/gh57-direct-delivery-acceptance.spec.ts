@@ -31,9 +31,9 @@ const memberSessionId = 'session-57575757aaaabbbb'
 const post = async (node: MeshNode, path: string, body: unknown): Promise<any> =>
   await fetch(node.baseUrl + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async r => await r.json())
 
-async function runCli(cliHome: string, args: string[]) {
+async function runCli(cliHome: string, args: string[], extraEnv: Record<string, string> = {}) {
   return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome, { A2A_RETRY_BASE_MS: '10' }) })
+    const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome, { A2A_RETRY_BASE_MS: '10', ...extraEnv }) })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -48,9 +48,10 @@ async function setupHosts(opts: {
   readonly forwardDirectScopeHint?: boolean
   readonly admitCliOnB?: boolean
   readonly shareScopeOnA?: boolean
+  readonly withStandby?: boolean
 } = {}) {
-  const portA = await reservePort()
-  const portB = await reservePort()
+  const ports = await reservePorts(opts.withStandby ? 3 : 2)
+  const [portA, portB, portS] = ports
   const common = {
     sessionNodes: true,
     teamScope: true,
@@ -62,7 +63,11 @@ async function setupHosts(opts: {
     name: 'A', session: 'gh57-home', team: 'alpha', port: portA, peers: [`http://127.0.0.1:${String(portB)}`], ...common,
     ...(opts.forwardDirectScopeHint === undefined ? {} : { forwardDirectScopeHint: opts.forwardDirectScopeHint }),
   })
-  const b = await bootNode({ name: 'B', session: 'gh57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: [a.baseUrl], ...common })
+  const bPeers = [a.baseUrl, ...(portS !== undefined ? [`http://127.0.0.1:${String(portS)}`] : [])]
+  const b = await bootNode({ name: 'B', session: 'gh57-target', team: 'beta', agentId: memberSessionId, port: portB, peers: bPeers, ...common })
+  const s = portS !== undefined
+    ? await bootNode({ name: 'S', session: 'gh57-standby', team: 'gamma', port: portS, peers: [b.baseUrl], ...common })
+    : undefined
 
   const cliHome = mkdtempSync(join(tmpdir(), 'gh57-cli-'))
   writeFileSync(
@@ -108,7 +113,7 @@ async function setupHosts(opts: {
       b.ctx.emit('agent/status', { agent, status: 'idle' })
     }, 150)
   }
-  return { a, b, cliHome }
+  return { a, b, cliHome, s }
 }
 
 function readLedgerRows(home: string): Array<Record<string, any>> {
@@ -395,6 +400,134 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
     } finally {
       await a.dispose()
       await b.dispose()
+    }
+  }, 30_000)
+
+  it('#57 S2A: blocks mistaken cross-home --task resend after primary failure and allows a fresh --task on standby', async () => {
+    const { a: standby, b: target, cliHome: standbyProfile } = await setupHosts()
+    const primary = await bootNode({ name: 'P', session: 'gh57-primary-down', team: 'gamma', port: 0, peers: [target.baseUrl], sessionNodes: true, teamScope: true, cardCacheTtlMs: 0 })
+    const primaryUrl = primary.baseUrl
+    await primary.dispose()
+    const primaryProfile = mkdtempSync(join(tmpdir(), 'gh57-s2a-primary-'))
+    try {
+      expect((await runCli(primaryProfile, ['init', 's2a-primary', '--home', primaryUrl])).code).toBe(0)
+      const originalTask = 'direct-gh57-guard01'
+      const failedPrimary = await runCli(primaryProfile, ['route', 'beta/canvas/ops', '--home', primaryUrl, '--task', originalTask, 'sent when primary down'])
+      expect(failedPrimary.code).toBe(1)
+      expect(existsSync(join(primaryProfile, 'task-origins.jsonl'))).toBe(true)
+
+      // Switching to standby with A2A_CLI_STANDBY_HOMES pointing at primary blocks reusing the original --task before any HTTP call.
+      const blocked = await runCli(
+        standbyProfile,
+        ['route', 'beta/canvas/ops', '--home', standby.baseUrl, '--task', originalTask, '--json', '--exit-class', 'mistaken resend'],
+        { A2A_CLI_STANDBY_HOMES: primaryProfile },
+      )
+      expect(blocked.code).toBe(4)
+      expect(JSON.parse(blocked.stdout)).toMatchObject({
+        ok: false,
+        delivered: false,
+        code: 'cross-home-task-resend',
+        class: 'gone',
+        task_id: originalTask,
+        prior_home: primaryUrl,
+        current_home: standby.baseUrl,
+      })
+      expect(target.steered).toHaveLength(0)
+      expect((await nodeState(standby)).forward).toEqual(noForwards)
+
+      // Fresh --task on standby delivers once and settles on-chain into standby's inbox.
+      const freshTask = 'direct-gh57-guard02'
+      const ok = await runCli(
+        standbyProfile,
+        ['route', 'beta/canvas/ops', '--home', standby.baseUrl, '--sync', '--task', freshTask, 'fresh task on standby'],
+        { A2A_CLI_STANDBY_HOMES: primaryProfile },
+      )
+      expect(ok.code, ok.stderr).toBe(0)
+      expect(ok.stdout).toContain('gh57 cross-host reply from B')
+      await vi.waitFor(async () => {
+        const inbox = await runCli(standbyProfile, ['inbox', '--home', standby.baseUrl, '--task', freshTask, '--json'])
+        expect(inbox.code, inbox.stderr).toBe(0)
+        expect(JSON.parse(inbox.stdout)).toMatchObject([{ receipt_for: freshTask }])
+      }, { timeout: 10_000 })
+      expect(target.steered).toHaveLength(1)
+    } finally {
+      await standby.dispose()
+      await target.dispose()
+    }
+  }, 30_000)
+
+  it('#57 S2B: whoami --standby --check-team patrols primary + standby read-only and detects primary outage', async () => {
+    const { a: primary, b: target, cliHome: primaryProfile, s } = await setupHosts({ withStandby: true })
+    const standby = s!
+    let primaryDisposed = false
+    try {
+      const standbyProfile = mkdtempSync(join(tmpdir(), 'gh57-s2b-standby-'))
+      const standbyHandle = 'standby57-cli/8877665544332211'
+      const standbyKey = generateKeyPairSync('ed25519').privateKey
+      writeFileSync(
+        join(standbyProfile, 'cli.json'),
+        JSON.stringify({
+          name: 'standby57-cli',
+          uuid: '8877665544332211',
+          handle: standbyHandle,
+          home: standby.baseUrl,
+          privateKeyPem: standbyKey.export({ type: 'pkcs8', format: 'pem' }),
+        }),
+        { mode: 0o600 },
+      )
+      const standbyCard = JSON.stringify(signCard({
+        name: 'standby57-cli',
+        session: 'cli-gh57-standby',
+        team: standbyHandle,
+        capabilities: { route: true, async: true },
+        expiresAt: Date.now() + 172_800_000,
+      }, standbyKey))
+      expect((await post(standby, '/__dsh_a2a/cli-deposit', { action: 'publish', card: standbyCard })).ok).toBe(true)
+      expect((await post(target, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: standbyHandle, home: standby.baseUrl })).ok).toBe(true)
+      await post(standby, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: standbyHandle })
+      await post(standby, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: 'beta/canvas/ops' })
+
+      // Both primary and standby are online and pass S1 forward-check with zero ledger rows / deliveries.
+      const healthy = await runCli(primaryProfile, ['whoami', '--standby', standbyProfile, '--check-team', 'beta/canvas/ops', '--require-standby', '--json'])
+      expect(healthy.code, healthy.stdout + healthy.stderr).toBe(0)
+      const healthyJson = JSON.parse(healthy.stdout)
+      expect(healthyJson).toMatchObject({
+        ok: true,
+        checkTeam: 'beta/canvas/ops',
+        primary: { status: 'online', handle: cliHandle, home: primary.baseUrl, forwardCheck: { checked: true, ok: true, willForward: true } },
+        summary: { total: 2, online: 2, expiring: 0, offline: 0, authRequired: 0, unreachable: 0, invalidConfig: 0 },
+      })
+      expect(healthyJson.standbys[0]).toMatchObject({
+        status: 'online',
+        handle: standbyHandle,
+        home: standby.baseUrl,
+        forwardCheck: { checked: true, ok: true, willForward: true },
+      })
+      expect(target.steered).toHaveLength(0)
+      expect(readLedgerRows(primary.home)).toEqual([])
+      expect(readLedgerRows(standby.home)).toEqual([])
+      expect(readLedgerRows(target.home)).toEqual([])
+
+      // Take primary offline -> default exits 0 (standby still ready), --require-standby exits 1.
+      await primary.dispose()
+      primaryDisposed = true
+
+      const degradedDefault = await runCli(primaryProfile, ['whoami', '--standby', standbyProfile, '--check-team', 'beta/canvas/ops', '--json'])
+      expect(degradedDefault.code, degradedDefault.stderr).toBe(0)
+      expect(JSON.parse(degradedDefault.stdout)).toMatchObject({
+        ok: true,
+        primary: { status: 'unreachable', home: primary.baseUrl },
+        summary: { total: 2, online: 1, unreachable: 1 },
+      })
+
+      const degradedStrict = await runCli(primaryProfile, ['whoami', '--standby', standbyProfile, '--check-team', 'beta/canvas/ops', '--require-standby', '--json'])
+      expect(degradedStrict.code).toBe(1)
+      expect(JSON.parse(degradedStrict.stdout).ok).toBe(false)
+      expect(target.steered).toHaveLength(0)
+    } finally {
+      if (!primaryDisposed) await primary.dispose()
+      await standby.dispose()
+      await target.dispose()
     }
   }, 30_000)
 })

@@ -80,6 +80,21 @@ A team session must not initialize/borrow that identity, read its key, impersona
   in its directory as "cli — deposited identity (no wake; mailbox)".
 - `whoami` / `status` show ONLINE with the hours left, OFFLINE, or UNKNOWN
   when the deposit face cannot be read (e.g. a host build without it).
+- `a2a-net whoami --standby [<dir>[,<dir>…]] [--warn-minutes N] [--require-standby] [--check-team <team>] [--json]`
+  runs a read-only patrol across the primary `$A2A_CLI_HOME` and one or more
+  standby profile directories (falling back to comma-separated
+  `$A2A_CLI_STANDBY_HOMES` when `--standby` omits explicit paths). Default
+  online patrol reads only public `{ name, handle, home }` fields from each
+  `cli.json` (never another directory's private key) and never forwards the
+  primary `$A2A_KEY` / `$A2A_POCKET_TOKEN` to a different-origin standby host
+  (`auth-required` instead of false `offline`). Each entry reports `online`,
+  `expiring` (below `--warn-minutes`, default `30`), `offline`,
+  `auth-required`, `unreachable`, or `invalid-config`. Exit 0 when the primary
+  or any standby is `online` (or with `--require-standby`, when both the
+  primary and at least one standby are `online`). With `--check-team <team>`,
+  each online/expiring profile also signs its own read-only S1 `forward-check`
+  to its own home host (older hosts without `forward-check` report
+  `code: "forward-check-unsupported"` without echoing raw deposit lists).
 - A host build that predates gh#45 has no deposit face: publish gets HTTP
   405 with an empty body. The fix is a host upgrade, not a retry.
 - `a2a-net revoke` deregisters early.
@@ -130,7 +145,17 @@ Files do not go through session messages: use the file channel below, never JPFI
   returns only this CLI's verdict (`ok`, `localMatch`, `willForward`, per-gate
   `checks`, and an actionable `next` when blocked) without exposing any peer
   list or peer URLs. Exit 0 when local or forwardable; exit 1 when a prerequisite
-  is missing or refused.
+  is missing (or when the host predates `forward-check`).
+- Cross-home `--task` resend guard (`#57` S2): before every direct send
+  (`route`, `file send`, `receipt`), the CLI records `{ task_id, home, handle }`
+  in `$A2A_CLI_HOME/task-origins.jsonl` (mode `0600`, single-generation
+  rotation at 256 KiB; no message body or credentials). When `--task <id>` is
+  passed explicitly, the CLI scans `$A2A_CLI_HOME` and comma-separated
+  `$A2A_CLI_STANDBY_HOMES` (`task-origins*.jsonl` plus legacy `sent*.jsonl`)
+  before any HTTP request: resending the same `--task` from the same normalized
+  home and handle stays allowed (gh#112), whereas a different home or handle is
+  refused fail-closed with zero HTTP traffic (`code: "cross-home-task-resend"`,
+  `class: "gone"`, exit `1` or exit `4` under `--json --exit-class`).
 - `a2a-net route <team> <message…>` delivers a round with a signed
   OriginClaim envelope to the HOME host's `/a2a/direct`. It is async by
   default: the receipt comes back to `a2a-net inbox`.

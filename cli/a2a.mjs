@@ -26,7 +26,7 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as edSig
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 
 // The identity home: A2A_CLI_HOME overrides the base directory (the
 // testability anchor — os.homedir() reads USERPROFILE on Windows, so a
@@ -42,6 +42,10 @@ const SENT_LOG = join(IDENTITY_DIR, 'sent.jsonl')
 const SENT_LOG_PREV = join(IDENTITY_DIR, 'sent.1.jsonl')
 const SENT_LOG_CAP = 1024 * 1024
 const SENT_TEXT_CAP = 4000
+// #57 S2A: lightweight per-home task origin index (written before HTTP send so timeouts/5xx/contextless sends are still guarded).
+const TASK_ORIGINS_LOG = join(IDENTITY_DIR, 'task-origins.jsonl')
+const TASK_ORIGINS_PREV = join(IDENTITY_DIR, 'task-origins.1.jsonl')
+const TASK_ORIGINS_CAP = 256 * 1024
 const DEFAULT_HOME = 'http://127.0.0.1:3080'
 const DEFAULT_SKILL_ROOTS = [join(homedir(), '.agents', 'skills')]
 
@@ -50,7 +54,7 @@ const USAGE = `a2a-net CLI — aligned with the plugin's model tools ('a2a tools
 usage: a2a <command> [args] [--home URL] [--key <apiKey>] [--json]
 
 户口制:   init <name> [--uuid 16hex] [--force] · publish [--owes] [--declare progressReceipts,directedSeats,reworkReturns,teamRoster] · inbox [--new|--wait|--hook] · thread <context_id> · receipt <task_id> <result…> · admission <caller> [--local] · revoke
-对齐面:   whoami · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
+对齐面:   whoami [--standby [DIR[,DIR…]] [--warn-minutes N] [--require-standby] [--check-team TEAM]] · teams [query] · route <team> (<msg…> [--sync] [--context ID] [--task ID] | --check) · status · tasks [--readiness | --task ID] · probe · tell-host <msg…> [--task ID]
 CLI 专有: skills [name] [--json] [--root DIR] · tools (this alignment table) · doctor [--peer URL] · help · version (also --version)
 独立节点: serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]   (the network layer without a DSH instance)
 文件通道: file send <path…> <team> [--note TEXT] · file fetch <ref> [--out DIR] · file grants · file revoke <sha256> <to>   (#91: bytes never ride a message)
@@ -125,8 +129,8 @@ admission: admission <caller> [--local] [--json]   how <caller> would be admitte
 /** The capabilities a CLI identity may declare on its card (superagent-root-team S5). */
 // piSeat: docs/design/superagent-pi-platform.md P1 — this identity is a Pi seat (it may join a superagent team as a member).
 const DECLARABLE = ['progressReceipts', 'teamRoster', 'directedSeats', 'reworkReturns', 'piSeat']
-const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate'])
-const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
+const VALUE_FLAGS = new Set(['--expect', '--peer', '--when', '--expires-hours', '--only', '--summary-max', '--feedback', '--poll-ms', '--declare', '--note', '--out', '--home', '--key', '--uuid', '--root', '--timeout', '--interval', '--max-retries', '--focus', '--context', '--task', '--after', '--limit', '--before', '--chars', '--request-id', '--reason', '--to', '--outcome', '--by', '--by-name', '--by-team', '--by-role', '--by-seat-id', '--artifacts', '--question-id', '--question-version', '--qv', '--options', '--default', '--progress', '--state', '--ahead', '--tickets', '--ticket', '--question', '--answers', '--pull-request', '--trigger', '--text', '--dir', '--recommended', '--level', '--member', '--approval', '--event', '--run', '--name', '--days', '--dsh-home', '--team', '--option', '--file', '--file-ref', '--data', '--token-file', '--port', '--builder', '--scene', '--plan', '--operation-id', '--assignment', '--pr', '--head', '--base', '--tree', '--verdict', '--replacement', '--shared-ref', '--ended-reason', '--delegate', '--warn-minutes', '--check-team'])
+const SWITCHES = new Set(['--open-only', '--summary', '--json', '--wake', '--force', '--help', '-h', '--new', '--peek', '--wait', '--hook', '--renew', '--sync', '--check', '--standby', '--require-standby', '--attention', '--acknowledged', '--owes', '--local', '--exit-class', '--pi-seat', '--transient', '--approve', '--withdraw', '--confirm-current', '--restart', '--all', '--force-deps', '--steer', '--queue', '--clear', '--clear-member', '--cleanup', '--readiness'])
 
 
 /** A hook must never break the session it runs in: in --hook mode every failure is silent. */
@@ -180,6 +184,7 @@ function parseArgs(argv) {
       continue
     }
     if (SWITCHES.has(arg)) { flags.set(arg, true); continue }
+    if (name === '--standby' && eq > 0 && name !== arg) { pushFlag(name, arg.slice(eq + 1)); continue }
     if (arg.startsWith('-') && arg.length > 1) usage(`unknown flag ${arg} — a message that starts with '-' goes after '--'`)
     positional.push(arg)
   }
@@ -597,6 +602,346 @@ function sentIn(handle, contextId) {
     }
   }
   return rows
+}
+
+// ── #57 S2: cross-home --task resend guard + primary/standby read-only patrol ──
+function normalizeOrigin(url) {
+  if (typeof url !== 'string' || url.trim() === '') return undefined
+  const trimmed = url.trim().replace(/\/+$/, '')
+  try {
+    const parsedUrl = new URL(trimmed)
+    if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') return parsedUrl.origin.toLowerCase()
+  } catch { /* fall back to trimmed string */ }
+  return trimmed.toLowerCase()
+}
+
+function parseStandbyDirList(values) {
+  const dirs = []
+  const seen = new Set()
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed === '') continue
+      const key = resolve(trimmed)
+      if (seen.has(key)) continue
+      seen.add(key)
+      dirs.push(trimmed)
+    }
+  }
+  return dirs
+}
+
+function envStandbyDirs() {
+  const raw = envValue('A2A_CLI_STANDBY_HOMES')
+  return raw === undefined ? [] : parseStandbyDirList([raw])
+}
+
+/** Read only public identity fields from `<dir>/cli.json`; never reads or retains `privateKeyPem`. */
+function readPublicIdentity(dir) {
+  const file = join(dir, 'cli.json')
+  if (!existsSync(file)) return { ok: false, error: `missing ${file}` }
+  let raw
+  try { raw = JSON.parse(readFileSync(file, 'utf8')) } catch { return { ok: false, error: `${file} is not valid JSON` } }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, error: `${file} is not a JSON object` }
+  const handle = typeof raw.handle === 'string' && raw.handle.trim() !== '' ? raw.handle.trim() : undefined
+  const name = typeof raw.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : undefined
+  const savedHome = typeof raw.home === 'string' && raw.home.trim() !== '' ? raw.home.trim().replace(/\/$/, '') : undefined
+  if (handle === undefined) return { ok: false, error: `${file} has no handle` }
+  return { ok: true, name, handle, home: savedHome }
+}
+
+/** Read the signing key strictly from `<dir>/cli.json` (used only for that directory's own home when `--check-team` is requested). */
+function readSigningIdentity(dir) {
+  const file = join(dir, 'cli.json')
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    if (raw === null || typeof raw !== 'object' || typeof raw.handle !== 'string' || raw.handle.trim() === '' || typeof raw.privateKeyPem !== 'string' || raw.privateKeyPem.trim() === '') {
+      return undefined
+    }
+    return { handle: raw.handle.trim(), privateKeyPem: raw.privateKeyPem }
+  } catch {
+    return undefined
+  }
+}
+
+/** Record `<task_id, home, handle>` before sending so 5xx/timeout/contextless sends are still guarded on standby failover. */
+function recordTaskOrigin(verb, body) {
+  const taskId = typeof body?.task_id === 'string' ? body.task_id : ''
+  const handle = typeof body?.caller_session === 'string' ? body.caller_session : ''
+  if (taskId === '' || handle === '') return
+  const currentHome = normalizeOrigin(home()) ?? home()
+  const row = { task_id: taskId, home: currentHome, handle, verb, at: Date.now() }
+  try {
+    mkdirSync(IDENTITY_DIR, { recursive: true })
+    if ((statSync(TASK_ORIGINS_LOG, { throwIfNoEntry: false })?.size ?? 0) > TASK_ORIGINS_CAP) {
+      try { renameSync(TASK_ORIGINS_LOG, TASK_ORIGINS_PREV) } catch (error) { if (error?.code !== 'ENOENT') throw error }
+    }
+    appendFileSync(TASK_ORIGINS_LOG, `${JSON.stringify(row)}\n`, { mode: 0o600 })
+  } catch (error) {
+    console.error(`[${verb}] task-origins journal not written (${String(error?.code ?? error)}) — the send itself proceeds`)
+  }
+}
+
+/** Scan current IDENTITY_DIR and A2A_CLI_STANDBY_HOMES for an earlier origin of `taskId` under a different home or handle. */
+function findCrossHomeTaskOrigin(taskId, currentHomeOrigin, currentHandle) {
+  const dirs = parseStandbyDirList([IDENTITY_DIR, ...envStandbyDirs()])
+  const conflict = (priorHome, priorHandle, dir, source) => {
+    const homeMismatch = priorHome !== undefined && priorHome !== currentHomeOrigin
+    const handleMismatch = priorHandle !== undefined && priorHandle !== currentHandle
+    if (!homeMismatch && !handleMismatch) return undefined
+    return { priorHome: priorHome ?? 'unknown', priorHandle: priorHandle ?? 'unknown', dir, source }
+  }
+  for (const dir of dirs) {
+    for (const file of [join(dir, 'task-origins.jsonl'), join(dir, 'task-origins.1.jsonl')]) {
+      let lines = []
+      try { lines = readFileSync(file, 'utf8').split('\n') } catch { continue }
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]
+        if (line === '') continue
+        try {
+          const r = JSON.parse(line)
+          if (r?.task_id !== taskId) continue
+          const hit = conflict(normalizeOrigin(r.home), typeof r.handle === 'string' && r.handle !== '' ? r.handle : undefined, dir, 'task-origins')
+          if (hit !== undefined) return hit
+        } catch { /* ignore torn line */ }
+      }
+    }
+    // Legacy compatibility: older CLIs only wrote sent.jsonl (without `home`), so fall back to that directory's public cli.json home.
+    let fallbackHome
+    let fallbackLoaded = false
+    for (const file of [join(dir, 'sent.jsonl'), join(dir, 'sent.1.jsonl')]) {
+      let lines = []
+      try { lines = readFileSync(file, 'utf8').split('\n') } catch { continue }
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const line = lines[i]
+        if (line === '') continue
+        try {
+          const r = JSON.parse(line)
+          if (r?.task_id !== taskId) continue
+          let priorHome = normalizeOrigin(r.home)
+          if (priorHome === undefined) {
+            if (!fallbackLoaded) {
+              fallbackLoaded = true
+              const pub = readPublicIdentity(dir)
+              fallbackHome = pub.ok ? normalizeOrigin(pub.home) : undefined
+            }
+            priorHome = fallbackHome
+          }
+          const priorHandle = typeof r.handle === 'string' && r.handle !== '' ? r.handle : undefined
+          const hit = conflict(priorHome, priorHandle, dir, 'sent')
+          if (hit !== undefined) return hit
+        } catch { /* ignore torn line */ }
+      }
+    }
+  }
+  return undefined
+}
+
+/** Fail closed before any HTTP send when `--task` matches an earlier send from a different home or handle. Returns true when blocked. */
+function guardCrossHomeTaskResend(verb, body) {
+  if (!has('--task')) return false
+  const taskId = typeof body?.task_id === 'string' ? body.task_id : ''
+  const currentHandle = typeof body?.caller_session === 'string' ? body.caller_session : ''
+  const currentHome = normalizeOrigin(home()) ?? home()
+  if (taskId === '' || currentHandle === '') return false
+  const prior = findCrossHomeTaskOrigin(taskId, currentHome, currentHandle)
+  if (prior === undefined) return false
+  const next = `Reconcile on the original home (${prior.priorHome}, handle ${prior.priorHandle}) with 'a2a tasks --task ${taskId}' / 'a2a inbox --task ${taskId}', or drop --task / pick a fresh --task id to send a new task from this home.`
+  const payload = {
+    ok: false,
+    delivered: false,
+    code: 'cross-home-task-resend',
+    class: 'gone',
+    task_id: taskId,
+    current_home: currentHome,
+    current_handle: currentHandle,
+    prior_home: prior.priorHome,
+    prior_handle: prior.priorHandle,
+    error: `task ${taskId} was previously sent via ${prior.priorHome} (${prior.priorHandle}); resending the same --task via ${currentHome} (${currentHandle}) risks duplicate execution across ledgers`,
+    next,
+  }
+  if (has('--json')) {
+    console.log(JSON.stringify(payload, null, 2))
+    process.exitCode = exitClass() ? CLASS_EXIT.gone : 1
+    return true
+  }
+  die(`[${verb}] ${payload.error}\n[${verb}] next: ${payload.next}`)
+  return true
+}
+
+/** Shared S1 forward-check requester (used by `route --check` and `whoami --standby --check-team`). Never echoes raw old-host bodies. */
+async function requestForwardCheck(hostBase, id, team, opts = {}) {
+  const base = String(hostBase).replace(/\/$/, '')
+  const ts = Date.now()
+  const audience = opts.audience !== undefined
+    ? opts.audience
+    : (opts.useEnvAudience !== false ? (claimAudienceOverride() ?? claimTarget(base)?.audience) : claimTarget(base)?.audience)
+  const signedPayload = audience === undefined
+    ? ['a2a-forward-check', id.handle, team, ts]
+    : ['a2a-forward-check/2', id.handle, team, ts, audience]
+  const sig = edSign(null, Buffer.from(JSON.stringify(signedPayload)), createPrivateKey(id.privateKeyPem)).toString('base64')
+  const res = await homeFetch(`${base}/__dsh_a2a/cli-deposit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers ?? {}) },
+    body: JSON.stringify({ action: 'forward-check', handle: id.handle, team, ts, sig, ...(audience !== undefined ? { audience } : {}) }),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  })
+  const out = await replyOf(res)
+  if (res.status === 401 || res.status === 403) {
+    if (hasStructuredRefusal(out)) {
+      return {
+        kind: 'refusal',
+        status: res.status,
+        body: {
+          ok: false,
+          ...(typeof out.code === 'string' && out.code !== '' ? { code: out.code } : {}),
+          error: String(out.error ?? 'refused'),
+          next: out.next.trim(),
+        },
+      }
+    }
+    return { kind: 'auth', status: res.status }
+  }
+  if (res.status !== 200 || out?.checked !== true) {
+    // Older hosts without `forward-check` fall into the default `cli-deposit` branch and return HTTP 200 `{ ok: true, deposits: [...] }`.
+    // Never echo raw host bodies when a valid preflight structure is absent: emit only a fixed CLI-constructed upgrade hint.
+    return {
+      kind: 'unsupported',
+      status: res.status,
+      body: {
+        ok: false,
+        checked: false,
+        code: 'forward-check-unsupported',
+        error: `${base} did not return a forward-check report (HTTP ${String(res.status)})`,
+        next: 'Upgrade the home host to a build supporting cli-deposit action "forward-check" (#57 S1), then retry a2a route --check.',
+      },
+    }
+  }
+  return { kind: 'ok', status: res.status, body: out }
+}
+
+/** Only send process API key / pocket cookie to hosts sharing the primary origin (cross-origin credential isolation). */
+function headersForStandbyHost(targetUrl, primaryOrigin) {
+  const targetOrigin = normalizeOrigin(targetUrl)
+  return targetOrigin !== undefined && primaryOrigin !== undefined && targetOrigin === primaryOrigin ? keyHeaders() : {}
+}
+
+async function probeStandbyEntry(role, dir, primaryOrigin, warnMinutes, checkTeam, homeOverride) {
+  const pub = readPublicIdentity(dir)
+  if (!pub.ok) {
+    return { role, dir, handle: null, home: homeOverride ?? null, status: 'invalid-config', error: pub.error }
+  }
+  const targetHome = (homeOverride ?? pub.home)?.replace(/\/$/, '')
+  if (targetHome === undefined || claimTarget(targetHome) === undefined) {
+    return { role, dir, handle: pub.handle, home: targetHome ?? null, status: 'invalid-config', error: `${join(dir, 'cli.json')} has no valid http(s) home URL` }
+  }
+  const sameOrigin = primaryOrigin !== undefined && normalizeOrigin(targetHome) === primaryOrigin
+  const headers = headersForStandbyHost(targetHome, primaryOrigin)
+  let res
+  try {
+    res = await homeFetch(`${targetHome}/__dsh_a2a/cli-deposit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ action: 'list' }),
+      signal: AbortSignal.timeout(5_000),
+    })
+  } catch (error) {
+    return { role, dir, handle: pub.handle, home: targetHome, status: 'unreachable', error: String(error?.cause?.message ?? error?.message ?? error) }
+  }
+  if (res.status === 401 || res.status === 403) {
+    return { role, dir, handle: pub.handle, home: targetHome, status: 'auth-required', httpStatus: res.status, error: `host ${targetHome} answered ${String(res.status)}` }
+  }
+  const list = await replyOf(res)
+  if (res.status !== 200 || !Array.isArray(list.deposits)) {
+    return { role, dir, handle: pub.handle, home: targetHome, status: 'unreachable', httpStatus: res.status, error: String(list.error ?? `HTTP ${String(res.status)}`) }
+  }
+  const mine = list.deposits.find(d => d.handle === pub.handle)
+  if (mine === undefined || typeof mine.expiresAt !== 'number' || mine.expiresAt <= Date.now()) {
+    return { role, dir, handle: pub.handle, home: targetHome, status: 'offline', deposit: 'OFFLINE' }
+  }
+  const remainingMs = mine.expiresAt - Date.now()
+  const leftHours = Number((remainingMs / 3_600_000).toFixed(2))
+  const minutesLeft = Math.floor(remainingMs / 60_000)
+  const status = remainingMs < warnMinutes * 60_000 ? 'expiring' : 'online'
+  const entry = {
+    role, dir, handle: pub.handle, home: targetHome, status,
+    expiresAt: mine.expiresAt, hoursLeft: leftHours, minutesLeft,
+    deposit: `ONLINE, ${hoursLeft(mine.expiresAt)}h left`,
+    ...(status === 'expiring' ? { next: `Renew deposit with: A2A_CLI_HOME=${JSON.stringify(dir)} a2a-net publish --renew` } : {}),
+  }
+  if (checkTeam !== undefined) {
+    const signing = readSigningIdentity(dir)
+    if (signing === undefined) {
+      entry.forwardCheck = { ok: false, checked: false, code: 'missing-private-key', error: `${join(dir, 'cli.json')} has no privateKeyPem for forward-check` }
+    } else {
+      try {
+        const fc = await requestForwardCheck(targetHome, signing, checkTeam, {
+          headers,
+          signal: AbortSignal.timeout(5_000),
+          useEnvAudience: sameOrigin,
+        })
+        entry.forwardCheck = fc.kind === 'auth'
+          ? { ok: false, checked: false, code: 'auth-required', error: `host ${targetHome} answered ${String(fc.status)}` }
+          : fc.body
+      } catch (error) {
+        entry.forwardCheck = { ok: false, checked: false, code: 'forward-check-unreachable', error: String(error?.cause?.message ?? error?.message ?? error) }
+      }
+    }
+  }
+  return entry
+}
+
+async function cmdWhoamiStandby() {
+  const warnRaw = flag('--warn-minutes')
+  const warnMinutes = warnRaw === undefined ? 30 : Number(warnRaw)
+  if (warnRaw !== undefined && (!/^\d+$/.test(warnRaw) || !Number.isSafeInteger(warnMinutes))) {
+    usage(`--warn-minutes takes a non-negative integer (got "${String(warnRaw)}")`)
+  }
+  const checkTeam = flag('--check-team')
+  if (checkTeam !== undefined && checkTeam.trim() === '') usage('--check-team takes a non-empty team name')
+  const explicitStandby = parseStandbyDirList([...flagsOf('--standby'), ...positionals()])
+  const standbyDirs = explicitStandby.length > 0 ? explicitStandby : envStandbyDirs()
+  if (standbyDirs.length === 0) {
+    usage('usage: a2a whoami --standby <dir>[,<dir>…] [--warn-minutes N] [--require-standby] [--check-team TEAM] [--json]  (or set A2A_CLI_STANDBY_HOMES)')
+  }
+  const primaryPub = readPublicIdentity(IDENTITY_DIR)
+  const primaryHomeOverride = String(flag('--home') ?? envValue('A2A_HOME') ?? (primaryPub.ok ? primaryPub.home : undefined) ?? DEFAULT_HOME).replace(/\/$/, '')
+  const primaryOrigin = normalizeOrigin(primaryHomeOverride)
+  const [primary, ...standbys] = await Promise.all([
+    probeStandbyEntry('primary', IDENTITY_DIR, primaryOrigin, warnMinutes, checkTeam, primaryHomeOverride),
+    ...standbyDirs.map(dir => probeStandbyEntry('standby', dir, primaryOrigin, warnMinutes, checkTeam, undefined)),
+  ])
+  const all = [primary, ...standbys]
+  const count = (s) => all.filter(e => e.status === s).length
+  const summary = {
+    total: all.length,
+    online: count('online'),
+    expiring: count('expiring'),
+    offline: count('offline'),
+    authRequired: count('auth-required'),
+    unreachable: count('unreachable'),
+    invalidConfig: count('invalid-config'),
+  }
+  const healthy = (entry) => entry.status === 'online' && (checkTeam === undefined || entry.forwardCheck?.ok === true)
+  const ok = has('--require-standby') ? (healthy(primary) && standbys.some(healthy)) : all.some(healthy)
+  const report = { ok, warnMinutes, ...(checkTeam !== undefined ? { checkTeam } : {}), primary, standbys, summary }
+  if (has('--json')) {
+    console.log(JSON.stringify(report, null, 2))
+    if (!ok) process.exitCode = 1
+    return
+  }
+  for (const entry of all) {
+    const left = typeof entry.hoursLeft === 'number' ? ` (${entry.hoursLeft.toFixed(2)}h left)` : ''
+    const fcTag = entry.forwardCheck !== undefined
+      ? ` · forward-check(${checkTeam})=${entry.forwardCheck.ok === true ? 'ok' : String(entry.forwardCheck.code ?? 'blocked')}`
+      : ''
+    const detail = entry.error !== undefined ? ` — ${entry.error}` : ''
+    console.log(`${entry.role.padEnd(8)} ${entry.status.padEnd(14)} ${String(entry.handle ?? '(none)').padEnd(28)} ${String(entry.home ?? '(no home)')}${left}${fcTag}${detail}`)
+    if (typeof entry.next === 'string') console.log(`         next: ${entry.next}`)
+  }
+  console.log(`[whoami --standby] ${ok ? 'ok' : 'degraded'} · online=${String(summary.online)} expiring=${String(summary.expiring)} offline=${String(summary.offline)} auth=${String(summary.authRequired)} unreachable=${String(summary.unreachable)} invalid=${String(summary.invalidConfig)} (warn<${String(warnMinutes)}m)`)
+  if (!ok) process.exitCode = 1
 }
 
 /** `thread` order, newest first: by time, then mailbox before journal, then seq / task id. */
@@ -2390,6 +2735,8 @@ function sendClass(out, prior) {
 
 async function sendDirect(verb, body) {
   if (exitClass() && !has('--json')) usage(`${verb}: --exit-class needs --json (the class it exits with is the one --json prints)`)
+  if (guardCrossHomeTaskResend(verb, body)) return
+  recordTaskOrigin(verb, body)
   const { res } = await postDirect(body)
   // Exhausted 5xx resends: the outcome is unknown, not "not delivered" (the hint above names the safe resend).
   if (res.status >= 500 && !has('--json')) die(`[${verb}] not confirmed (HTTP ${String(res.status)}) — the task may have landed; use the --task resend above`)
@@ -2475,7 +2822,6 @@ function stateCanvasTeams(s) {
   }
   return rows
 }
-
 async function main() {
   if (cmd === 'serve') {
     const { serve } = await import('./serve.mjs')
@@ -2520,45 +2866,17 @@ async function main() {
       const [team, ...extra] = positionals()
       if (team === undefined || team === '' || extra.length > 0) usage('usage: a2a route --check <team> [--json]')
       if (has('--sync') || has('--task') || has('--context')) usage('route --check is read-only and does not take --sync, --task, or --context')
-      const id = identity()
-      const ts = Date.now()
-      const audience = claimAudienceOverride() ?? claimTarget(home())?.audience
-      const signedPayload = audience === undefined
-        ? ['a2a-forward-check', id.handle, team, ts]
-        : ['a2a-forward-check/2', id.handle, team, ts, audience]
-      const sig = edSign(null, Buffer.from(JSON.stringify(signedPayload)), createPrivateKey(id.privateKeyPem)).toString('base64')
-      const res = await homeFetch(`${home()}/__dsh_a2a/cli-deposit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...keyHeaders() },
-        body: JSON.stringify({ action: 'forward-check', handle: id.handle, team, ts, sig, ...(audience !== undefined ? { audience } : {}) }),
-      })
-      const out = await replyOf(res)
-      if (res.status === 401 || res.status === 403) {
-        if (hasStructuredRefusal(out)) {
-          const refusal = {
-            ok: false,
-            ...(typeof out.code === 'string' && out.code !== '' ? { code: out.code } : {}),
-            error: String(out.error ?? 'refused'),
-            next: out.next.trim(),
-          }
-          if (has('--json')) { console.log(JSON.stringify(refusal, null, 2)); process.exitCode = 1; return }
-          die(`[route --check] refused: ${refusal.error}${nextLine('route --check', refusal)}`)
-        }
-        die(keyHint(res.status))
+      const result = await requestForwardCheck(home(), identity(), team, { headers: keyHeaders() })
+      if (result.kind === 'auth') die(keyHint(result.status))
+      if (result.kind === 'refusal') {
+        if (has('--json')) { console.log(JSON.stringify(result.body, null, 2)); process.exitCode = 1; return }
+        die(`[route --check] refused: ${result.body.error}${nextLine('route --check', result.body)}`)
       }
-      if (res.status !== 200 || out?.checked !== true) {
-        // Older hosts without `forward-check` fall into the default `cli-deposit` branch and return HTTP 200 `{ ok: true, deposits: [...] }`.
-        // Never echo raw host bodies when a valid preflight structure is absent: emit only a fixed CLI-constructed upgrade hint.
-        const unsupported = {
-          ok: false,
-          checked: false,
-          code: 'forward-check-unsupported',
-          error: `${home()} did not return a forward-check report (HTTP ${String(res.status)})`,
-          next: 'Upgrade the home host to a build supporting cli-deposit action "forward-check" (#57 S1), then retry a2a route --check.',
-        }
-        if (has('--json')) { console.log(JSON.stringify(unsupported, null, 2)); process.exitCode = 1; return }
-        die(`[route --check] ${unsupported.error} — upgrade host (#57 S1)\n[route --check] next: ${unsupported.next}`)
+      if (result.kind === 'unsupported') {
+        if (has('--json')) { console.log(JSON.stringify(result.body, null, 2)); process.exitCode = 1; return }
+        die(`[route --check] ${result.body.error} — upgrade host (#57 S1)\n[route --check] next: ${result.body.next}`)
       }
+      const out = result.body
       if (has('--json')) {
         console.log(JSON.stringify(out, null, 2))
         if (out.ok !== true) process.exitCode = 1
@@ -2597,6 +2915,10 @@ async function main() {
   if (cmd === 'skills') { cmdSkills(); return }
   if (cmd === 'tools') { printAlignment(); return }
   if (cmd === 'whoami') {
+    if (has('--standby')) { await cmdWhoamiStandby(); return }
+    if (flag('--warn-minutes') !== undefined || has('--require-standby') || flag('--check-team') !== undefined) {
+      usage('whoami: --warn-minutes, --require-standby, and --check-team require --standby')
+    }
     const id = identity()
     const list = await control({ action: 'list' })
     const s = await state(true)
