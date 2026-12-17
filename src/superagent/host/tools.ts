@@ -17,6 +17,7 @@ import { grantableTool, memberBoundary, roleTools } from './role-tools.ts'
 import { parseDecision } from './decisions.ts'
 import { type DescriptionAlias, isRootGrantRefusedName } from './tool-manifest.ts'
 import { COMPLETED_WITHOUT_TICKET } from './receipts.ts'
+import { FILE_DELIVERY_RECIPIENT_REFUSAL } from './ticket-file-host.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -40,14 +41,16 @@ interface RouteItem {
   ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown; delivery_from?: unknown; decision_cards?: unknown
 }
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
+const deliveryFromTypeRefusal = { ok: false, code: 'file-delivery-arguments', error: 'Pass an existing delivery id as a string or omit delivery_from for work without attachments.' } as const
 
 /** One routing item, decided on its own: a refused item never stops the others (upstream docs/002). */
 export function routeItem(host: SuperagentHost, item: RouteItem): Record<string, JsonValue> {
   const triggerId = str(item.trigger_id)
   const kind = str(item.kind)
   if (triggerId === undefined) return { ok: false, code: 'missing', error: 'trigger_id is required' }
+  if (item.delivery_from !== undefined && typeof item.delivery_from !== 'string') return { ...deliveryFromTypeRefusal }
   const deliveryFrom = str(item.delivery_from)
-  if (item.delivery_from !== undefined && (kind !== 'accept' || deliveryFrom === undefined)) return { ok: false, code: 'file-delivery-arguments' }
+  if (deliveryFrom !== undefined && kind !== 'accept') return { ok: false, code: 'file-delivery-arguments', error: 'Only accept can carry an existing delivery. Omit delivery_from and retry this routing item.' }
   if (item.decision_cards !== undefined && kind !== 'accept' && kind !== 'attach') {
     return { ok: false, trigger_id: triggerId, code: 'decision_cards', error: 'decision_cards is only valid on accept or attach' }
   }
@@ -74,7 +77,7 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const memberName = named === undefined ? str(item.member) : undefined
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
     const deliveryReceiver = member ?? named
-    if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-recipient' }
+    if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ...FILE_DELIVERY_RECIPIENT_REFUSAL }
     let outcome: Outcome
     if (kind === 'accept' && host.engine.requestStrength(triggerId) === 'inferred' && host.settings.acceptMode !== 'auto') {
       // Upstream accept mode `observe`: a positive assessment of an inferred candidate is recorded as an ignore that says
@@ -476,13 +479,17 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   ctx.tools.register(defineTool({
     name: 'superagent_assign',
     description: alias('superagent_assign', 'Team router only: give a ticket to another member. A ticket that has not started yet (stage working / queued) can be given to any member at any time, e.g. when it waits for a busy member (superagent_read shows what it waits for under queue). A running ticket moves only when its member left or reported it cannot go on.'),
-    parameters: { ticket_id: { type: 'string', required: true }, member: { type: 'string', required: true, description: 'The member\'s name or id.' }, delivery_from: { type: 'string', description: 'Optional existing #983 delivery id. Dispatch carries the same references only when this local member is the already approved receiver; no new file grant or audience.' } },
+    parameters: { ticket_id: { type: 'string', required: true }, member: { type: 'string', required: true, description: 'The member\'s name or id.' }, delivery_from: { type: 'string', description: 'Omit for an assignment without attachments. An existing #983 delivery id carries the same references only to its already approved local receiver.' } },
     output: { ...anyProps, render: (_args, value) => said('superagent assign', value) },
     presentCall: args => ({ card: 'generic', title: `superagent assign ${String(args.ticket_id)}`, kind: 'other', rawInput: args }),
     execute: async (args: { ticket_id: string; member: string; delivery_from?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
-      return json(args.delivery_from === undefined ? h.assignTicket(String(args.ticket_id ?? ''), String(args.member ?? '')) : h.ticketFileHost.assign(String(args.ticket_id ?? ''), String(args.member ?? ''), args.delivery_from)) as Record<string, JsonValue>
+      const deliveryFrom = args.delivery_from
+      if (deliveryFrom !== undefined && typeof deliveryFrom !== 'string') return { ...deliveryFromTypeRefusal }
+      const ticketId = String(args.ticket_id ?? ''), member = String(args.member ?? '')
+      const result = deliveryFrom?.trim() ? h.ticketFileHost.assign(ticketId, member, deliveryFrom) : h.assignTicket(ticketId, member)
+      return json(result) as Record<string, JsonValue>
     },
   }))
 
