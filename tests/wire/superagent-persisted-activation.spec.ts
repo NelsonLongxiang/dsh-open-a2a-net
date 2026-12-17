@@ -50,7 +50,7 @@ async function persistedHome(remote: boolean, waiting = false) {
     host.start()
     const request = host.request('synthetic waiting task') as { triggerId: string }
     const accepted = routeItem(host, { trigger_id: request.triggerId, kind: 'accept', title: 'synthetic waiting task', scope: 'fixture', reason: 'owner asked' }) as { ticket_id: string }
-    await vi.waitFor(() => expect(host.executor.bindingOf(MEMBER)?.ticketId).toBe(accepted.ticket_id))
+    await vi.waitFor(() => expect(host.executor.bindingOf(MEMBER)?.ticketId).toBe(accepted.ticket_id), { timeout: 10_000, interval: 10 })
     expect(host.report(MEMBER, { state: 'waiting', summary: 'needs input', question: 'which format?' }, accepted.ticket_id)).toMatchObject({ ok: true })
     // Preserve the active binding, matching the incident; don't synthesize an idle event or finish the task.
   }
@@ -84,7 +84,7 @@ async function activateTwice(home: string, seeds: string[]) {
 describe('persisted superagent activation with already-loaded roots', () => {
   it('local-only canvas and no peer seeds can activate and re-enable', async () => {
     await activateTwice(await persistedHome(false), [])
-  })
+  }, 15_000) // #1458: two full Cordis fiber apply/dispose cycles + key/state disk I/O under concurrent verify load
   it('a configured seed does not read cardCache before initialization during role synchronization', async () => {
     await activateTwice(await persistedHome(false), ['http://127.0.0.1:1'])
   })

@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -41,7 +42,7 @@ async function startMockNode(
     hits,
     close: () => new Promise<void>((resolve) => {
       server.close(() => resolve())
-      server.closeIdleConnections?.()
+      server.closeAllConnections?.()
     }),
   }
 }
@@ -263,10 +264,13 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       // Auth gate + method gate + unknown node gate before any upstream poll.
       const unauth = await fetch(`${daemon.url}/events`)
       expect(unauth.status).toBe(401)
+      await unauth.body?.cancel()
       const wrongMethod = await fetch(`${daemon.url}/events`, { method: 'POST', headers: { Authorization: `Bearer ${bearer}` } })
       expect(wrongMethod.status).toBe(405)
+      await wrongMethod.body?.cancel()
       const unknownNode = await fetch(`${daemon.url}/events?nodes=alpha,ghost`, { headers: { Authorization: `Bearer ${bearer}` } })
       expect(unknownNode.status).toBe(404)
+      await unknownNode.body?.cancel()
       expect(nodeAlpha.hits.length).toBe(0)
       expect(nodeBeta.hits.length).toBe(0)
 
@@ -605,9 +609,25 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       )
       await new Promise(r => setTimeout(r, 30))
 
-      await daemon.close()
+      // Also hold an idle pre-request TCP connection (mimicking undici's replacement pool socket
+      // after SSE aborts). A raw TCP socket never closes on its own, so daemon.close() returning
+      // and idleClosed resolving deterministically proves zero-request sockets are closed (#1458).
+      const idleSocket = createConnection({ host: '127.0.0.1', port: daemon.port })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          idleSocket.once('connect', () => resolve())
+          idleSocket.once('error', reject)
+        })
+        const idleClosed = new Promise<void>(resolve => idleSocket.once('close', () => resolve()))
+
+        await daemon.close()
+        await idleClosed
+      } finally {
+        idleSocket.destroy()
+      }
       const closedPollRes = await pendingLongPoll
       expect(closedPollRes.status).toBe(200)
+      await closedPollRes.body?.cancel()
       sseController.abort()
     } finally {
       await daemon.close().catch(() => {})
@@ -693,14 +713,14 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       expect(s0.snapshot.nodes[0]?.seats.map(s => s.id)).toEqual(['session-alpha-secret'])
 
       alphaStatus = 'running'
-      const s1 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s0.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+      const s1 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s0.cursor)}&timeoutMs=5000`, { headers: auth })).json() as {
         cursor: number; events: Array<{ type: string; session?: string }>
       }
       expect(s1.events.some(e => e.type === 'seat.running' && e.session === 'session-alpha-secret')).toBe(true)
 
       // Upstream revokes delegate (HTTP 403): snapshot must drop stale seats/teams and replay must NOT return old alpha events.
       alphaAuthStatus = 403
-      const s2 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s1.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+      const s2 = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=${String(s1.cursor)}&timeoutMs=5000`, { headers: auth })).json() as {
         cursor: number; reset: boolean; events: Array<{ type: string; code?: string; error?: string }>; snapshot?: { nodes: Array<{ status: string; seats: unknown[]; teams: unknown[] }> }
       }
       expect(JSON.stringify(s2)).not.toContain('session-alpha-secret')
@@ -735,6 +755,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
         `${daemon.url}/nodes/alpha/events?intervalMs=25&heartbeatMs=5000`,
         { ...auth, 'Last-Event-ID': '0' },
         frames => frames.some(f => f.event === 'snapshot'),
+        8_000,
       )
       expect(sseAfter403.raw).not.toContain('session-alpha-secret')
       expect(sseAfter403.raw).not.toContain('SecretAlphaSeat')
@@ -757,7 +778,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
           snapshot: { nodes: Array<{ status: string }> }
         }
         expect(h1.snapshot.nodes[0]?.status).toBe('ok')
-      }, { timeout: 2000, interval: 25 })
+      }, { timeout: 5_000, interval: 25 })
       // Use a second distinct hub (`team=team-alpha-secret&intervalMs=60000`) to verify both aggregate and filtered hubs purge.
       const crossTeam0 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=60000&team=team-alpha-secret`, { headers: auth })).json() as {
         cursor: number; snapshot: { nodes: Array<{ node: string; status: string; seats: Array<{ id: string }> }> }
@@ -771,7 +792,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
           snapshot: { nodes: Array<{ status: string }> }
         }
         expect(h1Denied.snapshot.nodes[0]?.status).toBe('error')
-      }, { timeout: 2000, interval: 25 })
+      }, { timeout: 5_000, interval: 25 })
 
       // Immediately read Hub 2 & Hub 2b (snapshot, old cursor=0 replay, and SSE Last-Event-ID: 0): ZERO stale alpha metadata!
       for (const qs of ['intervalMs=60000', 'intervalMs=60000&team=team-alpha-secret']) {
@@ -804,6 +825,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
         `${daemon.url}/events?intervalMs=60000&heartbeatMs=5000`,
         { ...auth, 'Last-Event-ID': '0' },
         frames => frames.some(f => f.event === 'snapshot' || f.event === 'node.error'),
+        8_000,
       )
       expect(crossAggSse.raw).not.toContain('session-alpha-secret')
       expect(crossAggSse.raw).not.toContain('SecretAlphaSeat')
@@ -812,20 +834,19 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       // a poll with the rotated token (never returning a transient `pending` snapshot).
       alphaAuthStatus = 200
       alphaStatus = 'idle'
-      await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })
-      // Wait for healthy poll to populate `alpha` again, then rotate token while upstream refuses with 401.
-      const healed = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
-        snapshot: { nodes: Array<{ status: string; seats: Array<{ id: string }> }> }
-      }
-      if (healed.snapshot.nodes[0]?.status !== 'ok') {
-        await new Promise(r => setTimeout(r, 40))
-      }
+      // Wait for an observable healthy poll to repopulate `alpha` before rotating credentials (#1458).
+      await vi.waitFor(async () => {
+        const healed = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25`, { headers: auth })).json() as {
+          snapshot: { nodes: Array<{ status: string; seats: Array<{ id: string }> }> }
+        }
+        expect(healed.snapshot.nodes[0]?.status).toBe('ok')
+      }, { timeout: 5_000, interval: 25 })
       alphaAuthStatus = 401
       bookHomes = {
         [nodeAlpha.url]: { name: 'alpha', token: 'tok-alpha-v2-rotated' },
         [nodeBeta.url]: { name: 'beta', token: 'tok-beta-v1' },
       }
-      const afterRotate = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=0&timeoutMs=2000`, { headers: auth })).json() as {
+      const afterRotate = await (await fetch(`${daemon.url}/nodes/alpha/events?mode=poll&intervalMs=25&cursor=0&timeoutMs=5000`, { headers: auth })).json() as {
         reset: boolean; snapshot: { nodes: Array<{ status: string; error?: string; seats: unknown[]; teams: unknown[] }> }
       }
       expect(afterRotate.reset).toBe(true)
@@ -847,7 +868,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       expect(agg0.snapshot.nodes.map(n => n.node)).toEqual(['alpha', 'beta'])
       alphaStatus = 'running'
       betaStatus = 'running'
-      const agg1 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=25&cursor=${String(agg0.cursor)}&timeoutMs=2000`, { headers: auth })).json() as {
+      const agg1 = await (await fetch(`${daemon.url}/events?mode=poll&intervalMs=25&cursor=${String(agg0.cursor)}&timeoutMs=5000`, { headers: auth })).json() as {
         events: Array<{ node: string; type: string }>
       }
       expect(agg1.events.some(e => e.node === 'alpha' && e.type === 'seat.running')).toBe(true)
@@ -869,6 +890,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
         `${daemon.url}/events?intervalMs=25&heartbeatMs=5000`,
         { ...auth, 'Last-Event-ID': '0' },
         frames => frames.some(f => f.event === 'snapshot'),
+        8_000,
       )
       expect(aggSseAfterRemove.raw).not.toContain('session-alpha-secret')
       expect(aggSseAfterRemove.raw).not.toContain('SecretAlphaSeat')
@@ -895,7 +917,7 @@ describe('a2a-net user serve multi-node event stream (#951 S5)', () => {
       await daemon.close()
       await Promise.all([nodeAlpha.close(), slowAlpha.close(), nodeBeta.close()])
     }
-  })
+  }, 15_000) // #1458: multi-hub HTTP/SSE revocation & rotation scenario under concurrent verify CPU load
 
   it('enforces subscriber cap during initial upstream poll and releases slots immediately on disconnect and timeout (#1367 review #3)', async () => {
     const releaseGates: Array<() => void> = []
