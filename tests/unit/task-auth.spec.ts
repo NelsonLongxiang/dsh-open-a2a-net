@@ -29,7 +29,7 @@ function records(w: World = {}): AdmissionRecords {
   const canvas = w.canvas ?? {}
   return {
     zone: ZONE,
-    teamScopeRouting: w.scopeOff !== true,
+    teamScope: w.scopeOff !== true,
     id8: id => id.slice(0, 8),
     canvasTeamOf: name => `${ZONE}/canvas/${name}`,
     joined: () => w.joined ?? [],

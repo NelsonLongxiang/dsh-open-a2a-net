@@ -1,10 +1,10 @@
 /**
- * #282 S4-T0/T1 source guard:
- * T1 (this spec) removed the legacy `teamScopeRouting` / `teamScopeInfo` keys from the schema, so
- * every runtime read under `src/` must go through the single resolution block in `src/index.ts`
- * (`ownerTeamScopeRouting` / `ownerTeamScopeInfo`), and user-facing guidance in `src/tools/info.ts`
- * must point to the unified `teamScope` switch and never name the removed per-half keys.
- * The guard now REJECTS any legacy read coming back (zero tolerance — the fallback is gone).
+ * #282 S4-T0/T1/T4 source guard:
+ * T1 removed the legacy `teamScopeRouting` / `teamScopeInfo` keys from the schema; T4 collapsed the
+ * remaining internal dual-half booleans (`ownerTeamScopeRouting` / `ownerTeamScopeInfo` / `teamScopeRouting`)
+ * into one unified `ownerTeamScope` / `teamScope` boolean across `src/`.
+ * User-facing guidance in `src/tools/info.ts` points to the unified `teamScope` switch and never names
+ * the removed per-half keys. Any legacy read or split runtime identifier is rejected outright.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
@@ -67,5 +67,26 @@ describe('#282 S4-T0: teamScope legacy config reads stay confined to the single 
     expect(info).not.toContain('teamScopeInfo: false')
     expect(info).not.toContain('teamScopeRouting: false')
     expect(info).toContain('teamScope: false')
+  })
+
+  it('T4: no src/ file carries split ownerTeamScopeInfo / ownerTeamScopeRouting or runtime teamScopeRouting identifiers', () => {
+    const allowedLegacyKeyFiles = new Set(['src/config.ts', 'src/owner-settings.ts'])
+    const hits: Array<{ file: string; line: number; text: string }> = []
+    for (const file of walkTs(SRC)) {
+      const rel = relative(ROOT, file).replace(/\\/g, '/')
+      const lines = readFileSync(file, 'utf8').split('\n')
+      lines.forEach((raw, idx) => {
+        const trimmed = raw.trim()
+        if (trimmed.startsWith('//') || trimmed.startsWith('*')) return
+        if (/\b(?:ownerTeamScopeInfo|ownerTeamScopeRouting)\b/.test(raw)) {
+          hits.push({ file: rel, line: idx + 1, text: trimmed })
+          return
+        }
+        if (!allowedLegacyKeyFiles.has(rel) && /\b(?:teamScopeRouting|teamScopeInfo)\b/.test(raw)) {
+          hits.push({ file: rel, line: idx + 1, text: trimmed })
+        }
+      })
+    }
+    expect(hits, `split per-half scope identifiers must stay collapsed to ownerTeamScope / teamScope (#282 T4): ${JSON.stringify(hits)}`).toHaveLength(0)
   })
 })

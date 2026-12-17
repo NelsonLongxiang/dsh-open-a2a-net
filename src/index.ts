@@ -925,19 +925,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // 'fleet' opt-up. D4 (成文): group visibility = strictest member tier;
   // v1 ships no group-level knob by design.
   const exposureStore = new ExposureStore(join(home, 'a2a', 'exposure.json'))
-  // gh#34 owner panel hot-apply state: teamScopeInfo is read at call time, so the panel's write applies WITHOUT a restart;
+  // gh#34 owner panel hot-apply state: ownerTeamScope is read at call time, so the panel's write applies WITHOUT a restart;
   // announce is boot-time publishing (restart pending flag for the UI).
   let ownerSeatNames = loadSeatNames(config.seatNames ?? {}, reason => logger.warn(reason))
   ctx.tools.guard(exec => exec.name.startsWith('a2a_') && exec.arguments !== null && typeof exec.arguments === 'object' && (Object.hasOwn(exec.arguments, 'seatName') || Object.hasOwn(exec.arguments, 'seatNames')) ? 'seatName is human-owned; use the workbench owner settings, not model tools' : undefined)
-  // Truthiness matches the ORIGINAL read site (`if (config.teamScopeInfo)`):
-  // literal compositions without the schema default carry undefined, which
-  // reads as the OPEN plane — `!== false` would silently scope them.
-  // Owner ruling 2026-11-18 (simplify D3): one `teamScope` switch for both halves, hot-applied.
+  // Truthiness matches the original read site: literal compositions without the schema default carry undefined,
+  // which reads as the OPEN plane — `!== false` would silently scope them.
+  // Owner ruling 2026-11-18 (simplify D3) & #282 T1/T4: one `teamScope` switch and one runtime boolean (`ownerTeamScope`).
   // #282 T1: the deprecated per-half keys are gone — a config that still carries them is told so, and they are ignored.
   const legacyScopeKeys = legacyTeamScopeKeys(config)
   if (legacyScopeKeys.length > 0) logger.warn(`a2a: ${legacyScopeKeys.join(' / ')} are no longer supported (removed #282 T1); they are ignored — set teamScope (one switch for routing and information)`)
-  let ownerTeamScopeInfo = config.teamScope === true
-  let ownerTeamScopeRouting = config.teamScope === true
+  let ownerTeamScope = config.teamScope === true
   let ownerAnnounceRestartPending = false
   for (const line of retiredRosterWarnings(config as unknown as Record<string, unknown>, join(home, 'a2a', 'teams.json'))) logger.warn(line)
   // gh#45 CLI 户口: deposited CLI identities (one key, multiple registrations,
@@ -2621,10 +2619,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
         get ownCardUrl() { return ownCardUrl }, ownCanvasFingerprint,
         get ownerSeatNames() { return ownerSeatNames },
         set ownerSeatNames(v) { ownerSeatNames = v },
-        get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
-        set ownerTeamScopeInfo(v) { ownerTeamScopeInfo = v },
-        get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
-        set ownerTeamScopeRouting(v) { ownerTeamScopeRouting = v },
+        get ownerTeamScope() { return ownerTeamScope },
+        set ownerTeamScope(v) { ownerTeamScope = v },
         get ownerAnnounceRestartPending() { return ownerAnnounceRestartPending },
         set ownerAnnounceRestartPending(v) { ownerAnnounceRestartPending = v },
       })
@@ -3811,7 +3807,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       if(record.payer!==session) {
         let initiator=false;try{initiator=ctx.get('agents')?.requireInitiator()===author}catch{/* no initiator */}
         const frozenReturn=row.direction==='inbound'&&row.auth?.proof==='origin-claim'&&row.auth.receipt_target===record.target
-        if(ownerTeamScopeRouting&&!initiator&&!frozenReturn) {
+        if(ownerTeamScope&&!initiator&&!frozenReturn) {
           const scope=await outboundScope(senderScopeRecords,record.authorId,record.authorTeam,record.target)
           if(!scope.ok)return refuse('RECEIPT_AUTHORITY_CHANGED')
         }
@@ -3850,7 +3846,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
         if(online.publicKey!==lane.cliKey)return refuse('RECEIPT_IDENTITY_CHANGED')
       }
       // The original authenticated return home is a receipt-only lane, not a discovery membership grant.
-      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!ownerTeamScopeRouting?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
+      return frozenReturn||peerAdmissionLinkState(lane.url).link==='linked'||!ownerTeamScope?allow():refuse('RECEIPT_AUTHORITY_CHANGED')
     },
     deliver:async(record,reconcile):Promise<ReceiptAttemptResult>=>{
       const fail=(code:string,retry:boolean,unknown=false):ReceiptAttemptResult=>({confirmed:false,code,retry,...(unknown?{unknown:true as const}:{})})
@@ -4218,7 +4214,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   // peer, audience or per-peer claim URL loses the caches and derived state that would keep it alive; loosening needs none.
   const stopHotNet = onHomeA2aWritten(home, overlay => {
     const diff = liveNet.reload(overlay, message => logger.warn(message))
-    if (typeof overlay.teamScope === 'boolean') { ownerTeamScopeInfo = overlay.teamScope; ownerTeamScopeRouting = overlay.teamScope }
+    if (typeof overlay.teamScope === 'boolean') ownerTeamScope = overlay.teamScope
     if (diff.changed.length === 0) return
     if (diff.changed.includes('originClaimByPeer')) {
       originClaimByPeer = normalizeOriginClaimByPeer(config.originClaimByPeer)
@@ -4407,7 +4403,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
   // disagree. Records are read at decision time, never copied.
   const admissionRecords: AdmissionRecords = {
     zone: config.team,
-    get teamScopeRouting() { return ownerTeamScopeRouting },
+    get teamScope() { return ownerTeamScope },
     id8,
     canvasTeamOf,
     joined: () => joinedSessions.list(),
@@ -4584,7 +4580,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     const handle = (session: string): string => `${config.team}/${id8(session)}`
     return {
       zone: config.team,
-      scope: [ownerTeamScopeRouting, config.originClaimWindow === true],
+      scope: [ownerTeamScope, config.originClaimWindow === true],
       joined: joinedSessions.list().map(handle),
       // Local members by their handle (design §2.3), remote refs as they are stored.
       canvas: canvasStore.list().map(name => [canvasTeamOf(name), canvasStore.membersOf(name).map(m => (m.includes('/') ? m : handle(m)))] as const),
@@ -4677,7 +4673,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
 
   whenWebServerSettled((webServer) => {
     registerWireFaces(webServer, {
-      teamScopeRouting: () => ownerTeamScopeRouting,
+      teamScope: () => ownerTeamScope,
       ctx,
       logger,
       config,
@@ -5415,8 +5411,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     // Hot-applied owner settings: getters keep the tools' call-time read live.
     // Passing these by value snapshots the apply-scope lets and silently
     // disables owner-settings hot-apply (teams scoping).
-    get ownerTeamScopeInfo() { return ownerTeamScopeInfo },
-    get ownerTeamScopeRouting() { return ownerTeamScopeRouting },
+    get ownerTeamScope() { return ownerTeamScope },
     teamAuditRing, reportRing, a2aJoinGateRefusal, observeAuthorization,
     settlePeerCard, client, listDirectoryTeams, canvasTeamsOfSession, localHandleResolver, canvasMigrationState,
     SWEEP_CONCURRENCY,
@@ -5653,12 +5648,12 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     try { await listDirectoryTeams(false, true) } catch (error) { return reason + ' — canvas discovery unavailable: ' + String(error) }
     const resolve = localHandleResolver()
     const localId = caller === undefined ? undefined : resolve(caller)
-    const owners = knownCanvasOwners().filter(row => !ownerTeamScopeInfo || (caller !== undefined && cliDeposits.get(caller) !== undefined) || (row.local ? localId !== undefined && row.members.some(ref => ref === localId || resolve(ref) === localId) : (row.scopeMembers ?? row.members).some(ref => { const id = resolve(ref); return id !== undefined && joinedSessions.has(id) })))
+    const owners = knownCanvasOwners().filter(row => !ownerTeamScope || (caller !== undefined && cliDeposits.get(caller) !== undefined) || (row.local ? localId !== undefined && row.members.some(ref => ref === localId || resolve(ref) === localId) : (row.scopeMembers ?? row.members).some(ref => { const id = resolve(ref); return id !== undefined && joinedSessions.has(id) })))
     const missing: string[] = []
     if (caller !== undefined && cliDeposits.get(caller) !== undefined) {
       if (!config.forwardDirect) missing.push('home forwardDirect is off')
       if (config.isolated) missing.push('home is isolated')
-      const scope = ownerTeamScopeRouting ? await outboundScope(senderScopeRecords, caller, caller, split.team) : { ok: true as const }
+      const scope = ownerTeamScope ? await outboundScope(senderScopeRecords, caller, caller, split.team) : { ok: true as const }
       if (!scope.ok) missing.push('sender scope: ' + scope.error)
       for (const owner of owners.filter(row => row.team === split.team && !row.local && (split.owner === undefined || splitCanvasOwner(row.id ?? '').owner === split.owner))) {
         if (!owner.members.includes(caller)) missing.push(owner.owner + ': caller is not an advertised canvas member')
@@ -5671,7 +5666,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
   const forwardDirect = createDirectForward({
     births: forwardingBirths,
     enabled: () => config.forwardDirect === true, isolated: () => config.isolated, deposited: handle => cliDeposits.get(handle) !== undefined,
-    scope: (handle, team) => ownerTeamScopeRouting ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, handle, handle, team), handle, team) : Promise.resolve({ ok: true as const }),
+    scope: (handle, team) => ownerTeamScope ? forwardScope(cardAuthorizedSend, () => outboundScope(senderScopeRecords, handle, handle, team), handle, team) : Promise.resolve({ ok: true as const }),
     scopeHint: config.forwardDirectScopeHint,
     candidates: async (team, failures, caller) => { const fetch = memoizedCardFetch(); return { urls: await directoryPeerCandidates(fetch, team, failures, { id: caller, handle: caller }), card: fetch } },
     locate: team => locateTeam(team, resolutionPeers(), [...cardCache.entries()].map(([url, entry]) => ({ url, card: entry.card }))),
@@ -6006,7 +6001,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // and the initiator face stay exempt, like the join gate; discovery
       // (a2a_teams) stays open so a teamless node can still see what to join.
       let scopedCanvasCaller: { id: string; handle: string } | undefined
-      if (ownerTeamScopeRouting && agent !== undefined) {
+      if (ownerTeamScope && agent !== undefined) {
         const scopeCaller = String(agent.id)
         let initiator = false
         try {

@@ -252,7 +252,7 @@ describe('#856 canvas.requester.add and canvas.requester.remove', () => {
   it('T4 revocation: removing the last link immediately revokes admission and settlement recheck, while another valid canvas link stays intact and keeps its basis/home', async () => {
     const w = world()
     const records = (): AdmissionRecords => ({
-      zone: 'dsh', teamScopeRouting: true, id8: id => id.slice(0, 8), canvasTeamOf: name => `dsh/canvas/${name}`,
+      zone: 'dsh', teamScope: true, id8: id => id.slice(0, 8), canvasTeamOf: name => `dsh/canvas/${name}`,
       memberships: () => [], joined: () => [], canvasNames: () => w.store.list(), canvasTeamsOf: () => [],
       canvasMembersOf: name => w.store.membersOf(name), canvasRemoteMembersOf: name => w.store.remoteMembersOf(name),
       canvasRequestersOf: name => w.store.requestersOf(name), peerOrgs: () => [], liveNodeIds: () => [],

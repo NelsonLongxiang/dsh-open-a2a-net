@@ -79,7 +79,7 @@ describe('admitting a root on another host', () => {
 
 describe('the wire admits a linked root from its home host only', () => {
   const records = (s: CanvasStore): AdmissionRecords => ({
-    zone: 'dsh', teamScopeRouting: true, id8: id => id.slice(0, 8), canvasTeamOf: name => `dsh/canvas/${name}`,
+    zone: 'dsh', teamScope: true, id8: id => id.slice(0, 8), canvasTeamOf: name => `dsh/canvas/${name}`,
     memberships: () => [], joined: () => [], canvasNames: () => ['docs'], canvasTeamsOf: () => [], canvasMembersOf: () => [],
     canvasRemoteMembersOf: name => s.remoteMembersOf(name), canvasRequestersOf: name => s.requestersOf(name), peerOrgs: () => [], liveNodeIds: () => [],
     cliDeposited: () => false, cliHomeOf: handle => s.cliHomeOf(handle),

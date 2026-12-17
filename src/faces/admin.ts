@@ -173,8 +173,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   /** #282 S2: this host's canvas owner fingerprint. */
   readonly ownCanvasFingerprint: string
   ownerSeatNames: Record<string, string>
-  ownerTeamScopeInfo: boolean
-  ownerTeamScopeRouting: boolean
+  ownerTeamScope: boolean
   ownerAnnounceRestartPending: boolean
 }
 
@@ -927,7 +926,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
         sendOwnerJson(res, 200, {
           ok: true,
           seatNames: { ...d.ownerSeatNames },
-          teamScope: d.ownerTeamScopeRouting && d.ownerTeamScopeInfo,
+          teamScope: d.ownerTeamScope,
           announce: config.announce === true,
           announceRestartPending: d.ownerAnnounceRestartPending,
           network: { peers: currentNetworkState().peers },
@@ -994,7 +993,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
           const { restartNeeded } = written
           // Hot-apply the call-time owner keys.
           if (changes.seatNames !== undefined) d.ownerSeatNames = changes.seatNames
-          if (changes.teamScope !== undefined) { d.ownerTeamScopeInfo = changes.teamScope; d.ownerTeamScopeRouting = changes.teamScope }
+          if (changes.teamScope !== undefined) d.ownerTeamScope = changes.teamScope
           if (changes.announce !== undefined && changes.announce !== (config.announce === true)) d.ownerAnnounceRestartPending = true
           if (changes.announce !== undefined && changes.announce === (config.announce === true)) d.ownerAnnounceRestartPending = false
           logger.info(`a2a: owner settings updated (${Object.keys(changes).join(', ')}${restartNeeded ? ' — restart pending' : ''})`)
