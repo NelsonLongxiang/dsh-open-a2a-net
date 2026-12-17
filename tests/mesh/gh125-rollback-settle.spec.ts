@@ -11,7 +11,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign, type KeyObject } from 'node:crypto'
-import { bootNode, postJson, reservePort, signedCliDepositAction, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, postJson, signedCliDepositAction, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
@@ -42,10 +42,8 @@ const mailRow = async (n: MeshNode, id: Id, transport: string) =>
   ((await (await postJson(n.baseUrl, '/__dsh_a2a/cli-deposit', signedCliDepositAction(id.key, 'inbox', handleOf(id)))).json()) as { mail: Array<Record<string, unknown>> }).mail.find(m => m.task_id === transport)
 
 const step = async <X>(label: string, f: () => Promise<X>): Promise<X> => { try { return await f() } catch (e) { throw new Error(`${label}: ${String((e as Error).message)} ${String(((e as { cause?: Error }).cause)?.message ?? '')}`) } }
-const boot = async (settlementAuth: 'observe' | 'enforce', port: number, home: string) => {
-  const n = await bootNode({ name: 'A', session: 'mesh-gh125-rollback', team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, port, home, reply: () => '' })
-  // The restart reuses the port: a keep-alive connection pooled for the stopped host is reset on first use. Read the state
-  // until the new host answers, so the pool drops the stale connection before the test's own requests.
+const boot = async (settlementAuth: 'observe' | 'enforce', home: string) => {
+  const n = await bootNode({ name: 'A', session: 'mesh-gh125-rollback', team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, home, reply: () => '' })
   await vi.waitFor(async () => { expect(await fetch(n.baseUrl + '/__dsh_a2a/state').then(r => r.status)).toBe(200) }, { timeout: 5000, interval: 100 })
   expect((await step('join', () => postJson(n.baseUrl, '/__dsh_a2a/join', { id: String(n.agents.agent!.id) }))).status).toBe(200)
   for (const id of [OPS, EVIL]) await step('deposit ' + id.name, () => deposit(n, id))
@@ -54,9 +52,9 @@ const boot = async (settlementAuth: 'observe' | 'enforce', port: number, home: s
 
 describe('#125: rows enforce left owed, after rolling the host back to observe', () => {
   it('stay owed across the restart, settle by nothing on their own, settle off-chain on a resent receipt, and close by abandon', async () => {
-    const port = await reservePort(), home = tmpHome()
+    const home = tmpHome()
     const T1 = 'direct-r1250001', T2 = 'direct-r1250002'
-    const a = await boot('enforce', port, home)
+    const a = await boot('enforce', home)
     try {
       for (const t of [T1, T2]) expect((await step('send ' + t, () => send(a, OPS, TARGET, t, `real work ${t}`))).delivered).toBe(true)
       // The off-chain settler's receipts are refused under enforce: both rows stay owed, each with a refusal.
@@ -69,7 +67,7 @@ describe('#125: rows enforce left owed, after rolling the host back to observe',
     } finally { await a.dispose() }
 
     // Roll back: the same home, settlementAuth back to observe, a restart.
-    const b = await boot('observe', port, home)
+    const b = await boot('observe', home)
     try {
       expect((await state(b)).settlement).toMatchObject({ mode: 'observe' })
       // 1. Nothing permanent was written on the rows: both are still owed, and nothing settles them by itself.

@@ -9,7 +9,7 @@ import { it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootNode, ghostNode, mockGuiLogin, postJson, reservePort, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, ghostNode, mockGuiLogin, postJson, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { admissionQueryPayload } from '../../src/cli-deposit.ts'
@@ -47,9 +47,7 @@ async function query(a: MeshNode, task?: string) {
 it('B unlinks, then a namesake C is admitted: B\'s task stays not linked, C\'s own task is linked, a taskless query never is', async () => {
   const B = hostCard('host-B'), C = hostCard('host-C')
   const b = await ghostNode(B.card), c = await ghostNode(C.card)
-  const port = await reservePort(), aUrl = 'http://127.0.0.1:' + port
-  B.card.peers = [aUrl]; C.card.peers = [aUrl]
-  const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, port, home: tmpHome(), peers: [b.baseUrl, c.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000 } as never)
+  const a = await bootNode({ name: 'A', session: 'A', team: 'dsh', agentId: owner, home: tmpHome(), peers: [b.baseUrl, c.baseUrl], sessionNodes: true, superagent: true, cardCacheTtlMs: 3600000, remoteRowsTtlMs: 3600000, resolveConfig: (port: number) => { const aUrl = 'http://127.0.0.1:' + port; B.card.peers = [aUrl]; C.card.peers = [aUrl] } } as never)
   try {
     await readyTeam(a)
     expect((await direct(a, b, B.privateKey, 'direct-birth-B')).routed).toBe(true)

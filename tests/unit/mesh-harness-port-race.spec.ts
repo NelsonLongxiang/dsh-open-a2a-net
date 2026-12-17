@@ -4,7 +4,7 @@
  */
 import net from 'node:net'
 import { describe, expect, it } from 'vitest'
-import { bootNode, bootWithRetry, isAddrInUseError, reservePort, reservePorts } from '../mesh/harness.ts'
+import { bootNode, bootWithRetry, craftCard, ghostNode, isAddrInUseError, reservePort, reservePorts } from '../mesh/harness.ts'
 
 function listenOn(port: number): Promise<{ server: net.Server; port: number }> {
   return new Promise((resolve, reject) => {
@@ -81,5 +81,32 @@ describe('#1403 mesh harness port reservation and EADDRINUSE recovery', () => {
     expect(otherAttempts).toBe(1)
     expect(isAddrInUseError(Object.assign(new Error('bind'), { code: 'EADDRINUSE' }))).toBe(true)
     expect(isAddrInUseError(new Error('unrelated'))).toBe(false)
+  })
+
+  it('bootNode resolveConfig and dynamic ghostNode bind port 0 and wire self-origin config without reservePort', async () => {
+    let alias = ''
+    const core = craftCard({ name: 'GhostDyn', session: 'ghost-dyn', team: 'beta', expiresAt: Date.now() + 60_000 }).card
+    const ghost = await ghostNode(() => ({ ...core, peers: alias ? [alias] : [] }))
+    const node = await bootNode({
+      name: 'DynA',
+      session: 'dyn-a',
+      team: 'alpha',
+      sessionNodes: true,
+      peers: [ghost.baseUrl],
+      teamScope: false,
+      resolveConfig: (port) => {
+        alias = `http://localhost:${String(port)}`
+        return { originClaimAudiences: [alias] }
+      },
+    })
+    try {
+      expect(node.port).toBeGreaterThan(0)
+      expect(alias).toBe(`http://localhost:${String(node.port)}`)
+      const ghostCard = await (await fetch(`${ghost.baseUrl}/.well-known/agent-card.json`)).json() as { peers?: string[] }
+      expect(ghostCard.peers).toEqual([alias])
+    } finally {
+      await node.dispose()
+      await ghost.close()
+    }
   })
 })

@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
-import { bootNode, reservePort, signedCliDepositAction, tmpHome } from './harness.ts'
+import { bootNode, signedCliDepositAction, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { peerPayloadFingerprint } from '../../src/idempotency-store.ts'
 
@@ -24,7 +24,7 @@ const post = async (url: string, body: unknown, headers: Record<string, string> 
 
 async function forgedReceiptHost(settlementAuth: 'observe' | 'enforce') {
   // The harness agent replies only to its steer; it never routes a receipt, so the row stays owed until the forgery.
-  const a = await bootNode({ name: 'A', session: `mesh-gh122-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, port: await reservePort(), home: tmpHome(), reply: () => '' })
+  const a = await bootNode({ name: 'A', session: `mesh-gh122-${settlementAuth}`, team: 'dsh', sessionNodes: true, teamScope: true, settlementAuth, home: tmpHome(), reply: () => '' })
   expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).status).toBe(200)
   const ids = ['ops-cli/aaaaaaaaaaaaaaaa', 'evil-cli/bbbbbbbbbbbbbbbb'] as const
   const keys = [generateKeyPairSync('ed25519').privateKey, generateKeyPairSync('ed25519').privateKey]

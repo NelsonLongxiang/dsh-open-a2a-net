@@ -76,7 +76,7 @@ describe('gh#131 a local session named by handle is a local canvas member', () =
   }, 60_000)
 
   it('a handle stored before its session joined reaches the session once it joins', async () => {
-    const a = await bootNode({ name: 'A', home:legacyHome('later',['dsh/cccccccc']), session: 'mesh-131-later', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', home:legacyHome('later',['dsh/cccccccc']), session: 'mesh-131-later', team: 'dsh', sessionNodes: true })
     const id = 'session-cccccccc55556666'
     const steered = ownSession(a, id)
     try {
@@ -101,7 +101,7 @@ describe('gh#131 a local session named by handle is a local canvas member', () =
       await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'add-member', name: 'g', id: shared })
       expect((await post(`${a.baseUrl}/__dsh_a2a/canvas`, { action: 'add-member', name: 'g', id: 'dsh/01234567' })).members).toEqual([shared, 'dsh/01234567'])
       await a.dispose()
-      a2 = await bootNode({ name: 'A', session: 'mesh-131-col-a', team: 'dsh', sessionNodes: true, port: await reservePort(), peers: [url(pb)], home: a.home })
+      a2 = await bootNode({ name: 'A', session: 'mesh-131-col-a', team: 'dsh', sessionNodes: true, peers: [url(pb)], home: a.home })
       await post(`${a2.baseUrl}/__dsh_a2a/join`, { id: shared })
       // Cold cache, a join: the store is never rewritten.
       expect((await post(`${a2.baseUrl}/__dsh_a2a/canvas`, { action: 'add-member', name: 'g', id: shared })).members).toEqual([shared, 'dsh/01234567'])

@@ -29,7 +29,7 @@ const saveDelegates = (cliHome: string, bases: string[]) => {
 
 describe('a2a user window on a real node', () => {
   it('reads the real measure, never calls a young node ZERO, keeps an unreachable node as a row and holds the fleet for an unread listed host', async () => {
-    const a = await bootNode({ name: 'W', session: 'mesh-window-a', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'W', session: 'mesh-window-a', team: 'dsh', sessionNodes: true })
     try {
       const dead = `http://127.0.0.1:${String(await reservePort())}`
       const absent = 'http://127.0.0.1:1'
@@ -78,7 +78,7 @@ describe('a2a user window on a real node', () => {
   })
 
   it('reads a host saved with a trailing slash once, under its saved spelling, even when the owner\'s list spells it without one', async () => {
-    const a = await bootNode({ name: 'S', session: 'mesh-window-slash', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'S', session: 'mesh-window-slash', team: 'dsh', sessionNodes: true })
     try {
       const cliHome = tmpHome()
       saveDelegates(cliHome, [a.baseUrl + '/'])

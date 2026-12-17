@@ -18,7 +18,7 @@ import { createServer, request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, tmpHome, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -50,10 +50,10 @@ async function gauges(n: MeshNode): Promise<Gauges> {
   return { legacyInbound: s.legacyInbound, unboundInbound: s.unboundInbound, boundMissInbound: s.boundMissInbound, rows: [...s.tasks, ...(s.archived ?? [])] }
 }
 
-/** A card-proxy: another port on this machine forwarding verbatim to `port` (the host never lists it). */
-async function proxyTo(port: number): Promise<{ url: string; server: Server }> {
+/** A card-proxy: another port on this machine forwarding verbatim to the upstream port (the host never lists it). */
+async function proxyTo(getPort: () => number): Promise<{ url: string; server: Server }> {
   const server = createServer((req, res) => {
-    const upstream = request({ host: '127.0.0.1', port, method: req.method, path: req.url, headers: req.headers }, (up) => {
+    const upstream = request({ host: '127.0.0.1', port: getPort(), method: req.method, path: req.url, headers: req.headers }, (up) => {
       res.writeHead(up.statusCode ?? 502, up.headers)
       up.pipe(res)
     })
@@ -77,9 +77,9 @@ async function cliOn(n: MeshNode, uuid: string): Promise<{ env: (home: string) =
 
 describe('CLI bound OriginClaim (real host, §2.1)', () => {
   it('window closed: accepted bound at its home; through an unlisted proxy address refused wrong-audience, not resent, fix named', async () => {
-    const port = await reservePort()
-    const proxy = await proxyTo(port)
-    const a = await bootNode({ name: 'A', session: 'mesh-cli-bound-a', team: 'dsh', sessionNodes: true, teamScope: true, port, home: tmpHome(), originClaimUnboundWindow: false })
+    let port = 0
+    const proxy = await proxyTo(() => port)
+    const a = await bootNode({ name: 'A', session: 'mesh-cli-bound-a', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome(), originClaimUnboundWindow: false, resolveConfig: (p) => { port = p } })
     try {
       const cli = await cliOn(a, 'a1b2c3d4e5f60718')
       const before = await gauges(a)
@@ -108,12 +108,12 @@ describe('CLI bound OriginClaim (real host, §2.1)', () => {
   }, 60_000)
 
   it('the proxy address listed in originClaimAudiences verifies bound with the window closed; unlisted with the window open it falls back and counts a bound miss', async () => {
-    const portB = await reservePort()
-    const portC = await reservePort()
-    const proxyB = await proxyTo(portB)
-    const proxyC = await proxyTo(portC)
-    const b = await bootNode({ name: 'B', session: 'mesh-cli-bound-b', team: 'dsh', sessionNodes: true, teamScope: true, port: portB, home: tmpHome(), originClaimUnboundWindow: false, originClaimAudiences: [proxyB.url] })
-    const c = await bootNode({ name: 'C', session: 'mesh-cli-bound-c', team: 'dsh', sessionNodes: true, teamScope: true, port: portC, home: tmpHome(), originClaimUnboundWindow: true })
+    let portB = 0
+    let portC = 0
+    const proxyB = await proxyTo(() => portB)
+    const proxyC = await proxyTo(() => portC)
+    const b = await bootNode({ name: 'B', session: 'mesh-cli-bound-b', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome(), originClaimUnboundWindow: false, originClaimAudiences: [proxyB.url], resolveConfig: (p) => { portB = p } })
+    const c = await bootNode({ name: 'C', session: 'mesh-cli-bound-c', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome(), originClaimUnboundWindow: true, resolveConfig: (p) => { portC = p } })
     try {
       const onB = await cliOn(b, 'b1b2c3d4e5f60718')
       const listed = await runCli(['route', TARGET, 'via a listed proxy', '--task', 'direct-bound000003'], onB.env(proxyB.url))
@@ -148,9 +148,9 @@ describe('CLI bound OriginClaim (real host, §2.1)', () => {
 
   it('a host whose originClaimUrl declares a proxy: a loopback dial is a bound miss; signed for the published origin (A2A_CLAIM_AUDIENCE) it binds', async () => {
     // The superagent team identity's shape: its CLI dials the host on loopback, while the host publishes another origin.
-    const port = await reservePort()
-    const proxy = await proxyTo(port)
-    const d = await bootNode({ name: 'D', session: 'mesh-cli-bound-d', team: 'dsh', sessionNodes: true, teamScope: true, port, home: tmpHome(), originClaimUnboundWindow: true, originClaimUrl: proxy.url } as Parameters<typeof bootNode>[0])
+    let port = 0
+    const proxy = await proxyTo(() => port)
+    const d = await bootNode({ name: 'D', session: 'mesh-cli-bound-d', team: 'dsh', sessionNodes: true, teamScope: true, home: tmpHome(), originClaimUnboundWindow: true, originClaimUrl: proxy.url, resolveConfig: (p) => { port = p } } as Parameters<typeof bootNode>[0])
     try {
       const cli = await cliOn(d, 'd1b2c3d4e5f60718')
       const before = await gauges(d)

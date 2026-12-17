@@ -127,10 +127,10 @@ describe('mesh faults — partition, restart, and recovery', () => {
 
   // Scope-off: This fixture isolates signed-card or network faults without operator team membership.
   it('one node under two loopback spellings collapses to a single tracked peer (learned alias, not seed)', async () => {
-    const portC = await reservePort()
-    const ipSpelling = `http://127.0.0.1:${String(portC)}`
     // cargo listens on all interfaces so both loopback spellings reach it.
-    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', host: '0.0.0.0', port: portC })
+    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', host: '0.0.0.0' })
+    const portC = cargo.port
+    const ipSpelling = `http://127.0.0.1:${String(portC)}`
     // gh#3 (macOS 26.5 arm64): the whole-127/8 loopback assumption is
     // Linux/Windows — macOS lo0 carries only 127.0.0.1, so a 127.0.0.2
     // connect hangs the test. Detect the second loopback address at
@@ -178,13 +178,12 @@ describe('mesh faults — zone delegation across real nodes', () => {
     // exact public key before either node boots.
     const cargoHome = tmpHome()
     const cargoPub = preseedNodeKey(cargoHome)
-    const portC = await reservePort()
-    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', home: cargoHome, port: portC })
+    const cargo = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'cargo', session: 'mesh-cargo', team: 'cargo', home: cargoHome })
     // alpha is the delegating zone: its signed card claims the name 'cargo'
     // resolves at cargo's URL under cargo's bound key.
     const alpha = await bootNode({ ...LEGACY_OPEN_SCOPE,
       name: 'alpha', session: 'mesh-alpha', team: 'alpha',
-      delegates: [{ name: 'cargo', url: `http://127.0.0.1:${String(portC)}`, publicKey: cargoPub }],
+      delegates: [{ name: 'cargo', url: cargo.baseUrl, publicKey: cargoPub }],
     })
     // delta sees ONLY alpha; the name must resolve through the delegation.
     const delta = await bootNode({ ...LEGACY_OPEN_SCOPE, name: 'delta', session: 'mesh-delta', team: 'delta', peers: [alpha.baseUrl] })

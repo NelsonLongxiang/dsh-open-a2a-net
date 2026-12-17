@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { admissionQueryPayload } from '../../src/cli-deposit.ts'
 
@@ -53,7 +53,7 @@ const cli = (home: string, args: string[]) => new Promise<{ code: number | null;
 
 describe('superagent p1-mail-admission', () => {
   it('rows carry the matched rule; the recheck follows the current links; only the identity itself is answered', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-admission', team: 'dsh', agentId: SID, sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-admission', team: 'dsh', agentId: SID, sessionNodes: true })
     try {
       for (const id of [SRC, WRITER]) await deposit(a, id)
       // A deposited CLI caller on this host.

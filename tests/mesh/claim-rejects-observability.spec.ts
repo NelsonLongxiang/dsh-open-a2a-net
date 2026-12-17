@@ -9,12 +9,12 @@ import { createPrivateKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { signOriginClaim } from '../../src/origin-claim.ts'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode } from './harness.ts'
 
 describe('claimRejectsRecent observability', () => {
   it('counts a skewed sender as bad-ts by caller, and nothing for absent or valid envelopes', async () => {
-    const a = await bootNode({ name: 'A', session: 'rej-a', team: 'alpha', port: await reservePort(), sessionNodes: true, cardCacheTtlMs: 0 })
-    const c = await bootNode({ name: 'C', session: 'rej-c', team: 'gamma', port: await reservePort(), sessionNodes: true, cardCacheTtlMs: 0 })
+    const a = await bootNode({ name: 'A', session: 'rej-a', team: 'alpha', sessionNodes: true, cardCacheTtlMs: 0 })
+    const c = await bootNode({ name: 'C', session: 'rej-c', team: 'gamma', sessionNodes: true, cardCacheTtlMs: 0 })
     try {
       // The card face verifies every envelope before any link rule, so it isolates the counter.
       const url = a.baseUrl + '/.well-known/agent-card.json'

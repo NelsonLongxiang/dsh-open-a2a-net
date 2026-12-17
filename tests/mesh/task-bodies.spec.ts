@@ -10,7 +10,7 @@ import { createPrivateKey } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort, runContext, tmpHome } from './harness.ts'
+import { bootNode, runContext, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -31,7 +31,7 @@ const post = async (url: string, body: unknown): Promise<Record<string, any>> =>
 
 describe('inbound task bodies (real CLI, real node)', () => {
   it('the receiving session reads the delivered text by task id; another session cannot', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-tb', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-tb', team: 'dsh', sessionNodes: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).ok).not.toBe(false)
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-tb-'))

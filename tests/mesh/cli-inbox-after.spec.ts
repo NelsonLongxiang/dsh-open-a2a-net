@@ -12,7 +12,7 @@ import { existsSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, cliEnv, reservePort } from './harness.ts'
+import { bootNode, cliEnv } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { MAILBOX_CAP } from '../../src/cli-deposit.ts'
 
@@ -40,7 +40,7 @@ const read = async (home: string, after: string): Promise<AfterRead> => {
 
 describe('superagent p1: inbox --after (real host)', () => {
   it('replays from a caller-kept cursor, reports cap loss, is honest across an epoch, and leaves inbox.cursor alone', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-after', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-after', team: 'dsh', sessionNodes: true })
     try {
       // The flood guard admits 16 fresh tasks per sender per minute, so the overflow below is spread over
       // several deposited senders (15 each); every one of them mails the reader's handle.

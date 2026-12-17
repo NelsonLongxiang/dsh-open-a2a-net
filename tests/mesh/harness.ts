@@ -63,6 +63,8 @@ export interface MeshNodeOptions extends Partial<Config> {
   host?: string
   /** Fixed listen port (pair with {@link reservePort} for mutual seeds). */
   port?: number
+  /** Compute config fields (or wire peer fixtures) once WebServer binds its actual port, before `apply()` runs. */
+  resolveConfig?: (port: number) => Partial<Config> | void
   /** Reuse a home directory (key + peers.json survive restarts). */
   home?: string
   /** This node's agent reply behavior; defaults to `ok from <name>: <message>`. */
@@ -356,10 +358,11 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   const pending: import('@deepseek-ai/dsh-llm').UserMessage[] = []
   ;(agent as any).inbox = {nextTurn:pending,nextStep:[],remove:(id:unknown)=>{const i=pending.findIndex(m=>m.id===id);if(i<0)return false;pending.splice(i,1);return true}}
   agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);activeCtx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
-  const { agentId: _agentId, silent: _silent, ...configOptions } = options
-  void _agentId
-  apply(activeCtx, meshConfig({ ...configOptions, home }))
   const port = (activeCtx as unknown as { webServer: WebServer }).webServer.port
+  const { agentId: _agentId, silent: _silent, resolveConfig, ...configOptions } = options
+  void _agentId
+  const dynamicConfig = resolveConfig?.(port) ?? {}
+  apply(activeCtx, meshConfig({ ...configOptions, ...dynamicConfig, home }))
   return {
     name: options.name,
     session: options.session,
@@ -419,11 +422,11 @@ export interface GhostNode {
   close(): Promise<void>
 }
 
-export async function ghostNode(card: A2aPeerCard, delayMs = 0): Promise<GhostNode> {
+export async function ghostNode(card: A2aPeerCard | (() => A2aPeerCard), delayMs = 0): Promise<GhostNode> {
   const server: Server = createServer(async (req, res) => {
     if (req.url === '/.well-known/agent-card.json') {
       if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs)) // a slow peer (#61 probe verdict)
-      const body = JSON.stringify(card)
+      const body = JSON.stringify(typeof card === 'function' ? card() : card)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
       res.end(body)
       return

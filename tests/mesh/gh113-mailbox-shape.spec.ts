@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { generateKeyPairSync, sign as edSign } from 'node:crypto'
-import { bootNode, reservePort, signedCliDepositAction } from './harness.ts'
+import { bootNode, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
@@ -26,8 +26,7 @@ const json = async (url: string, body?: unknown): Promise<Record<string, any>> =
 
 describe('gh#113 CLI mailbox shape (real host)', () => {
   it('seq, bounds, truncation and the state-face totals', async () => {
-    const port = await reservePort()
-    const a = await bootNode({ name: 'A', session: 'mesh-gh113', team: 'dsh', sessionNodes: true, port })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh113', team: 'dsh', sessionNodes: true })
     try {
       const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)

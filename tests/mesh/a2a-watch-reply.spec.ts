@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, postJson, reservePort, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, postJson, runContext, signedCliDepositAction, type MeshNode } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { KV, pollMailbox, renewDeposit, scope, sendReply, type A2aConfig } from '../../src/superagent/a2a-watch.ts'
 import { key, type Commands, type Health, type OutboundMessage, type SourceContext, type Trigger } from '../../src/superagent/source-types.ts'
@@ -67,7 +67,7 @@ const mail = async (node: MeshNode, id: Id) => (await control(node, signedCliDep
 
 describe('superagent p3: a2a Source replies on a real host', () => {
   it('one receipt settles a linked caller, the next message is a new a2a- task in its context, and an unlinked caller gets nothing', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-p3-reply', team: 'dsh', agentId: SID, sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-p3-reply', team: 'dsh', agentId: SID, sessionNodes: true })
     try {
       for (const id of [SRC, WRITER]) await deposit(a, id)
       const srcHome = cliHome(a, SRC)

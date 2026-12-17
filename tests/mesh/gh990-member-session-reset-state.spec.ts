@@ -4,7 +4,7 @@
  * `memberSessionReset` with default-off config and fail-closed capability probe.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -15,7 +15,6 @@ describe('#990 Slice 1: GET /__dsh_a2a/state memberSessionReset read surface', (
       name: 'ResetState',
       session: 'gh990-state-node',
       team: 'alpha',
-      port: await reservePort(),
       sessionNodes: true,
     })
     try {
@@ -52,7 +51,6 @@ describe('#990 Slice 1: GET /__dsh_a2a/state memberSessionReset read surface', (
       name: 'ResetExecState',
       session: 'gh990-exec-node',
       team: 'alpha',
-      port: await reservePort(),
       sessionNodes: true,
       superagentMemberSessionResetEnabled: true,
       superagentMemberSessionResetExecute: true,

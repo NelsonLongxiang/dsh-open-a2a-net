@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { originClaimHeaders } from '../../examples/external-node/origin-claim.mjs'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -92,25 +93,32 @@ describe('#64 S-a: the external-node example', () => {
   }, 60_000)
 
   it('delivers to a real host whose unbound window is closed, where the old form alone is refused', async () => {
-    const port = await reservePort()
-    const example = `http://127.0.0.1:${String(port)}`
-    const host = await bootNode({ name: 'H', session: 'mesh-ext-example', team: 'dsh', sessionNodes: true, port: await reservePort(), originClaimWindow: false, originClaimUnboundWindow: false, peers: [example] })
+    // Every socket binds port 0: a tiny port-0 front proxy gives `host` a stable peer URL up front while `index.mjs serve`
+    // and `index.mjs` both bind port 0 (zero reservePort TOCTOU window).
+    let upstream = ''
+    const front = createServer(async (req, res) => {
+      if (upstream === '') { res.statusCode = 503; res.end('{}'); return }
+      const r = await fetch(upstream + (req.url ?? '/'))
+      res.statusCode = r.status
+      res.setHeader('Content-Type', r.headers.get('content-type') ?? 'application/json')
+      res.end(await r.text())
+    })
+    await new Promise<void>(resolve => front.listen(0, '127.0.0.1', () => resolve()))
+    const addr = front.address()
+    const example = `http://127.0.0.1:${String(typeof addr === 'object' && addr !== null ? addr.port : 0)}`
+    const host = await bootNode({ name: 'H', session: 'mesh-ext-example', team: 'dsh', sessionNodes: true, originClaimWindow: false, originClaimUnboundWindow: false, peers: [example] })
+    const dir = installed()
+    const keyFile = join(dir, 'node-key.pem')
+    const key = generateKeyPairSync('ed25519').privateKey
+    writeFileSync(keyFile, key.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 })
+    const caller = 'ext-demo/' + createHash('sha256').update(createPublicKey(key).export({ format: 'der', type: 'spki' })).digest('hex').slice(0, 8)
+    const serving = await serve(dir, { A2A_EXAMPLE_KEY: keyFile, A2A_EXAMPLE_PORT: '0', A2A_PEER_URL: host.baseUrl })
     try {
-      // The operator's two steps: the node's URL in peers (above) and its caller handle as a remote canvas member, added
-      // while the node serves its card (`index.mjs serve`), as the README tells it.
-      const dir = installed()
-      const keyFile = join(dir, 'node-key.pem')
-      const key = generateKeyPairSync('ed25519').privateKey
-      writeFileSync(keyFile, key.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 })
-      const caller = 'ext-demo/' + createHash('sha256').update(createPublicKey(key).export({ format: 'der', type: 'spki' })).digest('hex').slice(0, 8)
-      const env = { A2A_EXAMPLE_KEY: keyFile, A2A_EXAMPLE_PORT: String(port), A2A_PEER_URL: host.baseUrl }
-      const serving = await serve(dir, env)
-      try {
-        expect(serving.line).toContain(caller)
-        const added = await fetch(`${host.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'add-member', name: 'ops', id: caller }) })
-        expect(await added.json()).toMatchObject({ ok: true })
-      } finally { await serving.stop() }
-      const out = await run(dir, { ...env, A2A_PEER_TEAM: 'dsh' })
+      upstream = /\[serve\] card at (http:\/\/127\.0\.0\.1:\d+)/.exec(serving.line)![1]!
+      expect(serving.line).toContain(caller)
+      const added = await fetch(`${host.baseUrl}/__dsh_a2a/canvas`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'add-member', name: 'ops', id: caller }) })
+      expect(await added.json()).toMatchObject({ ok: true })
+      const out = await run(dir, { A2A_EXAMPLE_KEY: keyFile, A2A_EXAMPLE_PORT: '0', A2A_EXAMPLE_URL: example, A2A_PEER_URL: host.baseUrl, A2A_PEER_TEAM: 'dsh' })
       expect(out.code, out.stdout + out.stderr).toBe(0)
       for (const line of LINES) expect(out.stdout).toContain(line)
       expect(out.stdout).toContain('[client] peer card verified: dsh')
@@ -124,6 +132,10 @@ describe('#64 S-a: the external-node example', () => {
       const oldOnly = Object.fromEntries(['X-A2A-Caller', 'X-A2A-Caller-Url', 'X-A2A-Caller-Ts', 'X-A2A-Caller-Sig'].map(name => [name, all[name]!]))
       const refused = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...oldOnly }, body })
       expect(JSON.stringify(await refused.json())).toContain('unbound-closed')
-    } finally { await host.dispose() }
+    } finally {
+      await serving.stop()
+      await new Promise<void>(resolve => front.close(() => resolve()))
+      await host.dispose()
+    }
   }, 60_000)
 })

@@ -14,7 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, reservePort } from './harness.ts'
+import { bootNode, cliEnv } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { MAILBOX_CAP } from '../../src/cli-deposit.ts'
 import { KV, pollMailbox, scope } from '../../src/superagent/a2a-watch.ts'
@@ -38,7 +38,7 @@ describe('superagent p2: shadow collector on a real host overflow', () => {
   it('reports exactly the pushed-out seqs as gaps, each covered by the loss page', async () => {
     mkdirSync(join(process.cwd(), 'tmp'), { recursive: true })
     const dir = mkdtempSync(join(process.cwd(), 'tmp', 'p2-shadow-collector-'))
-    const a = await bootNode({ name: 'A', session: 'mesh-shadow-collector', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-shadow-collector', team: 'dsh', sessionNodes: true })
     try {
       // The flood guard admits 16 fresh tasks per sender per minute: spread 73 mails over 5 deposited senders.
       const deposit = async (name: string, handle: string, key: typeof SOURCE.key) => {
