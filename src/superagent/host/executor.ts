@@ -398,11 +398,15 @@ export class MemberExecutor implements Executor {
   private readonly stopping = new Map<string, number>()
   /** The ticket whose stop cancelled each stopping member's turn, for the tool guard's receipt. */
   private readonly stoppedOn = new Map<string, string>()
+  /** #1438 review: force-end holds bound to the cancelled (ticket, run); only that run's idle releases it. */
+  private readonly staleStopping = new Map<string, { readonly ticketId: string; readonly run: string; readonly at: number }>()
 
   /** A member whose ticket the owner stopped mid-turn: its tool calls are refused until that turn ends. */
   haltedBy(member: string): string | undefined {
     const at = this.stopping.get(member)
-    return at !== undefined && Date.now() - at < STOPPING_MS ? this.stoppedOn.get(member) : undefined
+    if (at !== undefined && Date.now() - at < STOPPING_MS) return this.stoppedOn.get(member)
+    const stale = this.staleStopping.get(member)
+    return stale !== undefined && Date.now() - stale.at < STOPPING_MS ? stale.ticketId : undefined
   }
   /** Members idle with shell jobs still running, since when: nothing is decided about their ticket until the jobs end. */
   private readonly background = new Map<string, number>()
@@ -739,6 +743,9 @@ export class MemberExecutor implements Executor {
     for (const [member, at] of this.stopping) {
       if (now - at >= STOPPING_MS) { this.stopping.delete(member); this.stoppedOn.delete(member) }
     }
+    for (const [member, hold] of this.staleStopping) {
+      if (now - hold.at >= STOPPING_MS) this.staleStopping.delete(member)
+    }
     this.pruneMemberCaches()
   }
 
@@ -773,6 +780,7 @@ export class MemberExecutor implements Executor {
     this.claimedAt.delete(member)
     this.stopping.delete(member)
     this.stoppedOn.delete(member)
+    this.staleStopping.delete(member)
     this.background.delete(member)
     this.leaving.delete(member)
   }
@@ -1113,8 +1121,10 @@ export class MemberExecutor implements Executor {
     }
     const stopping = this.stopping.get(member)
     if (stopping !== undefined && Date.now() - stopping >= STOPPING_MS) this.stopping.delete(member)
+    const staleStopping = this.staleStopping.get(member)
+    if (staleStopping !== undefined && Date.now() - staleStopping.at >= STOPPING_MS) this.staleStopping.delete(member)
     const held = this.bindings.filter(b => b.member === member)
-    return !this.closed && !held.some(b => b.card !== undefined || b.deferredAssign === true) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.background.has(member)
+    return !this.closed && !held.some(b => b.card !== undefined || b.deferredAssign === true) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.staleStopping.has(member) && !this.background.has(member)
   }
 
   /** The repository a ticket was accepted for. */
@@ -1923,7 +1933,11 @@ export class MemberExecutor implements Executor {
   }
 
   /** #1438: hold a force-ended member out of the pool until its cancelled turn settles. */
-  markStaleAssignmentStopping(member: string, ticketId: string): void {
+  markStaleAssignmentStopping(member: string, ticketId: string, run?: string): void {
+    if (run !== undefined && run !== '') {
+      this.staleStopping.set(member, { ticketId, run, at: Date.now() })
+      return
+    }
     this.stopping.set(member, Date.now())
     this.stoppedOn.set(member, ticketId)
   }
@@ -2576,9 +2590,14 @@ export class MemberExecutor implements Executor {
     if (this.closed) return
     const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
+      const staleHold = this.staleStopping.get(member)
       if (this.consumedRuns[expectedRun] !== undefined) {
-        // A force-ended assignment cancelled the old turn and already consumed its run; its final idle releases the stopping hold.
-        if (this.stopping.delete(member)) { this.stoppedOn.delete(member); queueMicrotask(() => this.launch()) }
+        // #1438 review: a force-end hold is released only by the exact run it was raised for. A late idle for
+        // an older consumed run of the same member must not release the hold of a newer cancellation.
+        if (staleHold !== undefined && staleHold.run === expectedRun) {
+          this.staleStopping.delete(member)
+          queueMicrotask(() => this.launch())
+        }
         return
       }
       if (active === undefined || runOf(active) !== expectedRun) return
@@ -2586,7 +2605,12 @@ export class MemberExecutor implements Executor {
       return
     }
     this.stoppedOn.delete(member)
-    if (this.stopping.delete(member)) queueMicrotask(() => this.launch())
+    let releasedStale = false
+    if (expectedRun !== undefined && this.staleStopping.get(member)?.run === expectedRun) {
+      this.staleStopping.delete(member)
+      releasedStale = true
+    }
+    if (this.stopping.delete(member) || releasedStale) queueMicrotask(() => this.launch())
     const binding = this.bindingOf(member)
     this.dropDeferredIdle(member)
     if (binding === undefined) { this.background.delete(member); return }

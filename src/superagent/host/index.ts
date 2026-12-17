@@ -3387,13 +3387,19 @@ export class SuperagentHost {
     const member = found.binding.member
     const memberLoaded = this.isMemberSessionLoaded(member)
     let activeTurnToCancel = false
+    let hasActiveTurn = false
     if (memberLoaded) {
       const busy = this.d.sessionBusy?.(member)
       if (busy === true || this.openTurns.has(member) || (this.stoppingTurns.get(member)?.length ?? 0) > 0) {
+        hasActiveTurn = true
         if (!force) {
           return { ok: false, code: 'active-turn', error: `member ${this.displayName(member)} is loaded with an active turn; pass force=true to end the assignment and cancel the active turn` }
         }
-        activeTurnToCancel = true
+        // #1438 review: only cancel when the host itself attributes the current turn to this ticket and run.
+        // A loaded member can be busy with a personal (non-superagent) turn; `activeTurnRunOf` is undefined then
+        // and cancelling would interrupt work that is not this assignment's. Unknown attribution never cancels.
+        const attributedRun = this.activeTurnRunOf(member, ticketId)
+        activeTurnToCancel = attributedRun !== undefined && attributedRun === run
       }
       const turn = this.d.memberTurn !== undefined ? this.turnOf(member) : undefined
       if ((this.d.memberTurn !== undefined && turn === undefined) || (busy === undefined && turn === undefined)) {
@@ -3434,9 +3440,9 @@ export class SuperagentHost {
     })
     if (!applied.ok) return applied
     if (activeTurnToCancel && this.d.cancelTurn?.(member) === true) {
-      this.executor.markStaleAssignmentStopping(member, ticketId)
+      this.executor.markStaleAssignmentStopping(member, ticketId, run)
       this.executor.recordStaleAssignmentCancel(operationId, true)
-    } else if (activeTurnToCancel) {
+    } else if (hasActiveTurn) {
       this.executor.recordStaleAssignmentCancel(operationId, false)
     }
     if (!memberLoaded) {

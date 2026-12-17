@@ -40,7 +40,7 @@ async function makeTeam(opts: {
   const advanceMinutes = (minutes: number) => { nowValue += minutes * 60_000 }
 
   let msgSeq = 0
-  const delivered: Array<{ member: string; text: string; ticketId?: string; kind?: string }> = []
+  const delivered: Array<{ member: string; text: string; ticketId?: string; kind?: string; run?: string; messageId?: string }> = []
   const cancelCalls: string[] = []
   const busyCalls: string[] = []
   const turnCalls: string[] = []
@@ -53,9 +53,10 @@ async function makeTeam(opts: {
     home,
     logger: { info: () => {}, warn: () => {} },
     now,
-    deliverToSession: (member: string, text: string, meta?: { ticketId: string; kind: string }) => {
-      delivered.push({ member, text, ...(meta !== undefined ? { ticketId: meta.ticketId, kind: meta.kind } : {}) })
-      return { ok: true, messageId: `host-msg-${String(++msgSeq)}` }
+    deliverToSession: (member: string, text: string, meta?: { ticketId: string; kind: string; run?: string }) => {
+      const messageId = `host-msg-${String(++msgSeq)}`
+      delivered.push({ member, text, messageId, ...(meta !== undefined ? { ticketId: meta.ticketId, kind: meta.kind, ...(meta.run !== undefined ? { run: meta.run } : {}) } : {}) })
+      return { ok: true, messageId }
     },
     cancelTurn: (member: string) => {
       cancelCalls.push(member)
@@ -102,8 +103,17 @@ async function makeTeam(opts: {
     return h.executor.bindingOf(member)!
   }
 
+  /** Host-issued assignment message claimed into a numbered runtime turn -> binds (session, turn) = run. */
+  const claim = (member: string, ticketId: string, turn: number): string => {
+    const d = delivered.find(x => x.member === member && x.ticketId === ticketId && x.run !== undefined && x.kind !== 'stop')
+    expect(d?.messageId).toBeTruthy()
+    h.memberInboxClaimed(member, d!.messageId, turn)
+    return d!.run!
+  }
+
   return {
     h,
+    claim,
     home,
     delivered,
     cancelCalls,
@@ -606,6 +616,9 @@ describe('#1438 end-stale-assignment', () => {
       const t2 = m.accept('queued-behind-active')
       m.busyMap.set('session-m1', true)
       m.turnMap.set('session-m1', { quiet: true, text: 'running tools' })
+      // The host attributes the active turn (turn 1) to this assignment's run.
+      expect(m.claim('session-m1', t1, 1)).toBe(run)
+      expect(m.h.activeTurnRunOf('session-m1', t1)).toBe(run)
 
       // Without force, the active turn still refuses.
       expect(m.h.endStaleAssignment({
@@ -648,7 +661,7 @@ describe('#1438 end-stale-assignment', () => {
       // The cancelled turn settles with the consumed run: the hold clears and the queued ticket can now bind.
       m.busyMap.set('session-m1', false)
       m.turnMap.set('session-m1', { quiet: true, text: 'cancelled' })
-      m.h.memberEvent('session-m1', 'idle', run)
+      m.h.memberIdle('session-m1', run)
       await m.waitBound('session-m1', t2)
       expect(m.slotsUsed('session-m1')).toBe(1)
     } finally {
@@ -663,12 +676,84 @@ describe('#1438 end-stale-assignment', () => {
       const binding = await m.waitBound('session-m1', ticketId)
       const run = runOf(binding)
       m.busyMap.set('session-m1', true)
+      expect(m.claim('session-m1', ticketId, 1)).toBe(run)
       const out = m.h.endStaleAssignment({
         operationId: 'op-force-no-cancel', ticketId, run, reason: 'end busy assignment', actor: 'browser-owner', force: true,
       })
       expect(out).toMatchObject({ ok: true, ended: true, record: { force: true, cancelRequested: false } })
       expect(m.cancelCalls).toEqual(['session-m1'])
       expect(m.slotsUsed('session-m1')).toBe(0)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('regression 1: a force end does not cancel a loaded member busy with a personal (unattributed) turn', async () => {
+    const m = await makeTeam({ cancelTurnResult: true })
+    try {
+      const ticketId = m.accept('personal-turn-ticket')
+      const binding = await m.waitBound('session-m1', ticketId)
+      const run = runOf(binding)
+      m.busyMap.set('session-m1', true)
+      // The current numbered turn came from a personal (non-superagent) message the host does not recognize:
+      // the turn exists in openTurns but carries no run attribution.
+      m.h.memberInboxClaimed('session-m1', 'personal-msg-7', 7)
+      expect(m.h.activeTurnRunOf('session-m1')).toBeUndefined()
+      const out = m.h.endStaleAssignment({
+        operationId: 'op-personal-turn', ticketId, run, reason: 'end while personal turn active', actor: 'browser-owner', force: true,
+      })
+      expect(out).toMatchObject({ ok: true, ended: true, record: { force: true, cancelRequested: false } })
+      expect(m.cancelCalls).toEqual([])
+      expect(m.slotsUsed('session-m1')).toBe(0)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('regression 2: an idle for an older consumed run does not release the next force-end pause', async () => {
+    const m = await makeTeam({ cancelTurnResult: true, maxConcurrent: 1 })
+    try {
+      const t1 = m.accept('first-force')
+      const b1 = await m.waitBound('session-m1', t1)
+      const run1 = runOf(b1)
+      m.busyMap.set('session-m1', true)
+      m.turnMap.set('session-m1', { quiet: true, text: 'running 1' })
+      expect(m.claim('session-m1', t1, 1)).toBe(run1)
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-older-force', ticketId: t1, run: run1, reason: 'force end first', actor: 'browser-owner', force: true,
+      })).toMatchObject({ ok: true, ended: true, record: { cancelRequested: true } })
+      expect(m.cancelCalls).toEqual(['session-m1'])
+      // First cancelled turn settles with its own run: pause clears and next ticket binds.
+      m.busyMap.set('session-m1', false)
+      m.turnMap.set('session-m1', { quiet: true, text: 'first settled' })
+      m.h.memberIdle('session-m1', run1)
+      const t2 = m.accept('second-force')
+      const b2 = await m.waitBound('session-m1', t2)
+      const run2 = runOf(b2)
+      const t3 = m.accept('third-queued')
+      expect(t3).toBeTruthy()
+
+      // Second assignment runs in turn 2 and gets force-ended too.
+      m.busyMap.set('session-m1', true)
+      m.turnMap.set('session-m1', { quiet: true, text: 'running 2' })
+      expect(m.claim('session-m1', t2, 2)).toBe(run2)
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-newer-force', ticketId: t2, run: run2, reason: 'force end second', actor: 'browser-owner', force: true,
+      })).toMatchObject({ ok: true, ended: true, record: { cancelRequested: true } })
+      expect(m.cancelCalls).toEqual(['session-m1', 'session-m1'])
+
+      // A late idle for the OLDER consumed run must NOT release the newer pause.
+      m.h.memberIdle('session-m1', run1)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(m.ticket(t3).assignments.at(-1)?.state).toBe('pending')
+      expect(m.slotsUsed('session-m1')).toBe(0)
+
+      // The newer turn's own idle releases it and the queued ticket binds.
+      m.busyMap.set('session-m1', false)
+      m.turnMap.set('session-m1', { quiet: true, text: 'second settled' })
+      m.h.memberIdle('session-m1', run2)
+      await m.waitBound('session-m1', t3)
+      expect(m.slotsUsed('session-m1')).toBe(1)
     } finally {
       await m.h.stop()
     }
