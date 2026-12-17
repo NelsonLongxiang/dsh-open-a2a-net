@@ -155,22 +155,102 @@ describe('#282 fileRefusalNext catalog', () => {
     }
   })
 
-  it('unauthorized guidance names the home host key for this CLI, never a linked peer key', () => {
-    const next = fileRefusalNext('unauthorized')
-    expect(next).toContain('home host apiKey')
-    expect(next).toContain('A2A_KEY')
-    expect(next).toContain('--key')
-    expect(next.toLowerCase()).not.toContain('linked peer')
+  // CLI-only wording: the word "CLI", its key variables and its commands. No generic text may carry them.
+  const CLI_ONLY = [/\bCLI\b/, /A2A_KEY/, /--key/, /a2a-net file (grants|revoke)/, /same identity/]
+
+  it('unauthorized and full guidance depends on the caller: CLI wording only for the signed stage face', () => {
+    for (const code of ['unauthorized', 'full'] as const) {
+      const generic = fileRefusalNext(code)
+      const cli = fileRefusalNext(code, 'cli')
+      expect(cli, code).not.toBe(generic)
+      for (const re of CLI_ONLY) expect(generic, code + ' generic matches ' + String(re)).not.toMatch(re)
+    }
+    // What each caller should actually do.
+    expect(fileRefusalNext('unauthorized')).toContain('linked peer key')
+    expect(fileRefusalNext('full')).toContain('a2a_file_grants')
+    expect(fileRefusalNext('full')).toContain('a2a_file_revoke')
+    expect(fileRefusalNext('unauthorized', 'cli')).toContain('home host apiKey')
+    expect(fileRefusalNext('full', 'cli')).toContain('a2a-net file revoke <sha256> <to>')
   })
 
-  it('capacity guidance frees this identity\'s own grants through the CLI first', () => {
-    const next = fileRefusalNext('full')
+  it('the caller argument changes only unauthorized and full', () => {
+    // Every other entry answers the same text whatever the caller, so passing 'cli' can never leak CLI wording
+    // into the pull face, the session tools or the control face. (untrusted-origin's text predates this change and
+    // already names both callers; it is asserted unchanged, not re-worded here.)
+    for (const code of codes.filter(c => c !== 'unauthorized' && c !== 'full')) {
+      expect(fileRefusalNext(code, 'cli'), code).toBe(fileRefusalNext(code))
+    }
+  })
+
+  it('the CLI-only wording is the one the signed stage face answers', () => {
+    const next = fileRefusalNext('full', 'cli')
     expect(next).toContain('a2a-net file grants --json')
-    expect(next).toContain('a2a-net file revoke <sha256> --to <target>')
+    expect(next).toContain('a2a-net file revoke <sha256> <to>')
     expect(next).toContain('same identity')
     expect(next).toContain('operator')
     expect(next.toLowerCase()).not.toContain('a2a_file_grants')
     expect(next.toLowerCase()).not.toContain('a2a_file_revoke')
+  })
+
+  /** Stage distinct one-byte blobs until the store answers `full`. */
+  function fillStore(store: BlobStore): void {
+    for (let i = 0; i < 300; i++) {
+      if (!store.stage(Buffer.from([i & 0xff, i >> 8, 1]), { name: 'f' + String(i), to: 'peer/1', by: 'filler' }).ok) return
+    }
+    throw new Error('store never reported full')
+  }
+
+  it('GET /a2a/blob 401 (a session pulling cross-host with a link key) keeps the generic key guidance', async () => {
+    // The key gate is the pull face's first check; a session that presents no acceptable key is refused here.
+    const h = faceHarness({ peerKeyAdmits: async () => false })
+    const pull = h.routes.get('/a2a/blob')!
+    const res = await invokeFace(pull, { method: 'GET', url: '/a2a/blob?sha256=' + sha('x') })
+    expect(res.status).toBe(401)
+    const next = String(res.json().next)
+    expect(next).toBe(fileRefusalNext('unauthorized'))
+    expect(next).toContain('linked peer key')
+    for (const re of CLI_ONLY) expect(next).not.toMatch(re)
+  })
+
+  it('the control face /__dsh_a2a/blob at capacity directs the caller to the host operator', async () => {
+    const h = faceHarness()
+    fillStore(h.blobStore)
+    const res = await invokeFace(h.routes.get('/__dsh_a2a/blob')!, { method: 'POST', url: '/__dsh_a2a/blob?to=peer&name=x.bin', body: 'hi' })
+    expect(res.status).toBe(507)
+    const next = String(res.json().next)
+    expect(next).toContain('host operator')
+    expect(next).toContain('wait for grants to expire')
+    expect(next).not.toContain('a2a_file_grants')
+    for (const re of CLI_ONLY) expect(next).not.toMatch(re)
+  })
+
+  it('a2a_file_send at capacity (grants held by the agent) points at the session tools, not the CLI', async () => {
+    const h = toolHarness()
+    fillStore(h.store)
+    writeFileSync(join(h.ws, 'x.txt'), 'hi')
+    const out = await h.run('a2a_file_send', { paths: ['x.txt'], team: 'peer/1' }) as { ok: boolean; code?: string; next?: string }
+    expect(out).toMatchObject({ ok: false, code: 'full', grants: 'rolled-back' })
+    expect(out.next).toBe(fileRefusalNext('full'))
+    expect(String(out.next)).toContain('a2a_file_grants')
+    for (const re of CLI_ONLY) expect(String(out.next)).not.toMatch(re)
+  })
+
+  it('the signed stage face /a2a/blob-stage answers the CLI wording', async () => {
+    const h = faceHarness()
+    const stage = h.routes.get('/a2a/blob-stage')!
+    // 401: the key gate refuses this caller (the harness stubs the real gate, which is covered by the key gate's own specs).
+    const refused = faceHarness({ peerKeyAdmits: async () => false }).routes.get('/a2a/blob-stage')!
+    const keyed = await invokeFace(refused, { method: 'POST', url: '/a2a/blob-stage', body: JSON.stringify({ to: 'peer/1', name: 'a.txt' }) + '\nhi' })
+    expect(keyed.status).toBe(401)
+    expect(keyed.json().next).toBe(fileRefusalNext('unauthorized', 'cli'))
+    expect(String(keyed.json().next)).toContain('home host apiKey')
+    // 507: the store is full.
+    fillStore(h.blobStore)
+    const claim = JSON.stringify({ to: 'peer/1', name: 'a.txt', task_id: 't1' }) + '\n'
+    const full = await invokeFace(stage, { method: 'POST', url: '/a2a/blob-stage', body: claim + 'hi', headers: { 'x-api-key': 'secret', 'x-a2a-caller': 'peer' } })
+    expect(full.status).toBe(507)
+    expect(full.json().next).toBe(fileRefusalNext('full', 'cli'))
+    expect(String(full.json().next)).toContain('a2a-net file revoke <sha256> <to>')
   })
 
   it('not-granted guidance never leaks existence or expiry', () => {
