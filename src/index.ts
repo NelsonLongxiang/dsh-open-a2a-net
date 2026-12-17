@@ -523,6 +523,13 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // remote client: a forwarding header says the real caller is elsewhere, so loopback trust does not apply —
     // otherwise the workbench shell would hand the apiKey to anyone on the internet. Forging one only denies trust.
     if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined || req.headers['x-real-ip'] !== undefined) return false
+    // Pocket rewrites Host to the upstream loopback authority and always adds
+    // Origin and Sec-Fetch-Site: same-origin, even for CLI requests. Treat
+    // that shape as ineligible for socket-only trust. Browser owner proof
+    // and the configured key are evaluated separately.
+    if (req.headers.origin !== undefined && req.headers['sec-fetch-site'] === 'same-origin') return false
+    const host = req.headers.host
+    if (host !== undefined && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false
     const remote = req.socket.remoteAddress
     return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
   }
