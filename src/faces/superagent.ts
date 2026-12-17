@@ -671,6 +671,7 @@ export function registerSuperagentFaces(webServer: WebServer, d: SuperagentFaceD
                 ...(Object.hasOwn(fields, 'ended_reason') ? { endedReason: fields.ended_reason } : {}),
                 actor,
                 ...(Object.hasOwn(fields, 'approval') ? { approval: fields.approval } : {}),
+                ...(fields.force === true ? { force: true } : {}),
               })
               if (out.ok === true && out.reconciled === true && out.member_loaded === true) sa.pass()
               send(200, out)

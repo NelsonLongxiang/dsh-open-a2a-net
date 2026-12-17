@@ -208,6 +208,10 @@ export interface SlotReleaseRecord {
   readonly reason: string
   readonly approval?: string
   readonly endedReason?: StaleEndedReason
+  /** #1438: owner explicitly forced ending an assignment whose member still had an active turn. */
+  readonly force?: boolean
+  /** Whether the host accepted cancelling the member's active turn at commit time. */
+  readonly cancelRequested?: boolean
   readonly evidence?: DeliveryEvidence
   readonly supersededBy?: {
     readonly ticketId: string
@@ -326,6 +330,8 @@ export interface EndStaleAssignmentInput {
   readonly actor: string
   readonly approval?: string
   readonly memberLoaded: boolean
+  /** #1438: end an active turn as well (the host cancels the in-memory turn after commit). */
+  readonly force?: boolean
   readonly at: string
 }
 
@@ -1871,6 +1877,7 @@ export class MemberExecutor implements Executor {
       actor: input.actor,
       reason: input.reason,
       endedReason: input.endedReason,
+      ...(input.force === true ? { force: true } : {}),
       ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
     }
     this.slotReleases.push(record)
@@ -1903,6 +1910,23 @@ export class MemberExecutor implements Executor {
 
   /** #1438: mark a member as dormant/unloaded after recovery reconciliation so launch() does not wake it until loaded. */
   markDormantUnloaded(member: string): void { this.dormantUnloaded.add(member) }
+
+  /** #1438: persist whether the active-turn cancellation was accepted before alignment completes. */
+  recordStaleAssignmentCancel(operationId: string, cancelRequested: boolean): SlotReleaseRecord | undefined {
+    const idx = this.slotReleases.findIndex(r => r.operationId === operationId && r.kind === 'stale-assignment')
+    if (idx < 0) return undefined
+    const prev = this.slotReleases[idx]!
+    const next: SlotReleaseRecord = { ...prev, cancelRequested }
+    this.slotReleases[idx] = next
+    try { this.save() } catch { /* keep in-memory value; the release itself is already durable */ }
+    return next
+  }
+
+  /** #1438: hold a force-ended member out of the pool until its cancelled turn settles. */
+  markStaleAssignmentStopping(member: string, ticketId: string): void {
+    this.stopping.set(member, Date.now())
+    this.stoppedOn.set(member, ticketId)
+  }
 
   /** #1438: mark a committed stale-assignment record `completed` once ticket-store alignment has persisted. */
   markStaleAssignmentCompleted(operationId: string, at: string): { readonly ok: true; readonly record: SlotReleaseRecord } | { readonly ok: false; readonly error: string } {
@@ -2552,7 +2576,12 @@ export class MemberExecutor implements Executor {
     if (this.closed) return
     const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
-      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+      if (this.consumedRuns[expectedRun] !== undefined) {
+        // A force-ended assignment cancelled the old turn and already consumed its run; its final idle releases the stopping hold.
+        if (this.stopping.delete(member)) { this.stoppedOn.delete(member); queueMicrotask(() => this.launch()) }
+        return
+      }
+      if (active === undefined || runOf(active) !== expectedRun) return
     } else if (this.requiresRunAttribution(member, active?.ticketId)) {
       return
     }

@@ -28,6 +28,7 @@ async function makeTeam(opts: {
   sessionLoaded?: (member: string) => boolean
   sessionBusy?: (member: string) => boolean | undefined
   memberTurn?: (member: string) => { quiet: boolean; text: string } | undefined
+  cancelTurnResult?: boolean
 } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
@@ -58,7 +59,7 @@ async function makeTeam(opts: {
     },
     cancelTurn: (member: string) => {
       cancelCalls.push(member)
-      return false
+      return opts.cancelTurnResult ?? false
     },
     interval: () => () => {},
     sessionLoaded: (id: string) => (opts.sessionLoaded ? opts.sessionLoaded(id) : (loadedMap.get(id) ?? false)),
@@ -580,9 +581,9 @@ describe('#1438 end-stale-assignment', () => {
       expect(m.slotsUsed('session-m1')).toBe(0)
 
       // Browser owner succeeds directly too.
-      expect(post({ action: 'end-stale-assignment', operation_id: 'op-http-2', ticket_id: t2, run: runOf(b2), reason: 'dormant via browser', ended_reason: 'superseded' }, { cookie: 'owner=ok' })).toMatchObject({
+      expect(post({ action: 'end-stale-assignment', operation_id: 'op-http-2', ticket_id: t2, run: runOf(b2), reason: 'dormant via browser', ended_reason: 'superseded', force: true }, { cookie: 'owner=ok' })).toMatchObject({
         status: 200,
-        body: { ok: true, ended: true, released_slot: true, record: { kind: 'stale-assignment', actor: 'browser-owner', endedReason: 'superseded' } },
+        body: { ok: true, ended: true, released_slot: true, record: { kind: 'stale-assignment', actor: 'browser-owner', endedReason: 'superseded', force: true } },
       })
       expect(m.slotsUsed('session-m2')).toBe(0)
 
@@ -592,6 +593,83 @@ describe('#1438 end-stale-assignment', () => {
     } finally {
       configureOwnerDelegates(undefined)
       configureOwnerRefusalAudit(undefined)
+      await m.h.stop()
+    }
+  })
+
+  it('owner force=true ends a running assignment with an active turn, cancels the turn, and holds the slot until the old turn idles', async () => {
+    const m = await makeTeam({ cancelTurnResult: true })
+    try {
+      const t1 = m.accept('active-running-ticket')
+      const b1 = await m.waitBound('session-m1', t1)
+      const run = runOf(b1)
+      const t2 = m.accept('queued-behind-active')
+      m.busyMap.set('session-m1', true)
+      m.turnMap.set('session-m1', { quiet: true, text: 'running tools' })
+
+      // Without force, the active turn still refuses.
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-active-no-force', ticketId: t1, run, reason: 'must not end without force', actor: 'browser-owner',
+      })).toMatchObject({ ok: false, code: 'active-turn' })
+      expect(m.slotsUsed('session-m1')).toBe(1)
+      expect(m.cancelCalls).toEqual([])
+
+      // Wrong run is refused with stale-run even with force.
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-active-wrong-run', ticketId: t1, run: 'wrong-run', reason: 'wrong run', actor: 'browser-owner', force: true,
+      })).toMatchObject({ ok: false, code: 'stale-run' })
+
+      const out = m.h.endStaleAssignment({
+        operationId: 'op-active-force', ticketId: t1, run, reason: 'owner ends the running assignment', actor: 'browser-owner', force: true,
+      })
+      expect(out).toMatchObject({
+        ok: true, ended: true, released_slot: true, reconciled: true,
+        ended_reason: 'stale', member_loaded: true,
+        record: { kind: 'stale-assignment', operationId: 'op-active-force', force: true, cancelRequested: true },
+      })
+      expect(m.cancelCalls).toEqual(['session-m1'])
+      expect(m.slotsUsed('session-m1')).toBe(0)
+      expect(m.ticket(t1).assignments.at(-1)).toMatchObject({ state: 'ended', endedReason: 'stale' })
+      // The old turn has not emitted idle yet: the queued ticket must not start on m1 until it does.
+      m.h.pass()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(m.ticket(t2).assignments.at(-1)?.state).toBe('pending')
+      expect(m.slotsUsed('session-m1')).toBe(0)
+
+      // Same operationId + force=true is idempotent; reusing operationId without force is a conflict.
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-active-force', ticketId: t1, run, reason: 'owner ends the running assignment', actor: 'browser-owner', force: true,
+      })).toMatchObject({ ok: true, idempotent: true, record: { operationId: 'op-active-force' } })
+      expect(m.cancelCalls).toEqual(['session-m1'])
+      expect(m.h.endStaleAssignment({
+        operationId: 'op-active-force', ticketId: t1, run, reason: 'owner ends the running assignment', actor: 'browser-owner',
+      })).toMatchObject({ ok: false, code: 'operation-conflict' })
+
+      // The cancelled turn settles with the consumed run: the hold clears and the queued ticket can now bind.
+      m.busyMap.set('session-m1', false)
+      m.turnMap.set('session-m1', { quiet: true, text: 'cancelled' })
+      m.h.memberEvent('session-m1', 'idle', run)
+      await m.waitBound('session-m1', t2)
+      expect(m.slotsUsed('session-m1')).toBe(1)
+    } finally {
+      await m.h.stop()
+    }
+  })
+
+  it('owner force=true on a loaded busy member records cancelRequested=false when the host cannot cancel the turn', async () => {
+    const m = await makeTeam({ cancelTurnResult: false })
+    try {
+      const ticketId = m.accept('busy-no-cancel')
+      const binding = await m.waitBound('session-m1', ticketId)
+      const run = runOf(binding)
+      m.busyMap.set('session-m1', true)
+      const out = m.h.endStaleAssignment({
+        operationId: 'op-force-no-cancel', ticketId, run, reason: 'end busy assignment', actor: 'browser-owner', force: true,
+      })
+      expect(out).toMatchObject({ ok: true, ended: true, record: { force: true, cancelRequested: false } })
+      expect(m.cancelCalls).toEqual(['session-m1'])
+      expect(m.slotsUsed('session-m1')).toBe(0)
+    } finally {
       await m.h.stop()
     }
   })
