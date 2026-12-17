@@ -2266,8 +2266,11 @@ async function cmdFileSend() {
       })
     }
     const out = await replyOf(res)
-    if (hasStructuredRefusal(out)) die(`[file send] ${path}: ${String(out.reason ?? out.error ?? 'refused')}${nextLine('file send', out)}`)
-    if (res.status === 401 || res.status === 403) die(keyHint(res.status))
+    const keyed = res.status === 401 || res.status === 403
+    // A keyed refusal keeps the CLI's own key guidance beside the host's reason, so the caller sets the HOME host's
+    // key on this CLI rather than a linked peer key, which this stage face refuses from a CLI identity.
+    if (hasStructuredRefusal(out)) die(`[file send] ${path}: ${String(out.reason ?? out.error ?? 'refused')}${keyed ? ` — ${keyHint(res.status)}` : ''}${nextLine('file send', out)}`)
+    if (keyed) die(keyHint(res.status))
     if (out.ok !== true) {
       const hint = res.status === 404 || res.status === 405 ? ' — upgrade the home host to a version with the file channel' : ''
       die(`[file send] ${path}: ${String(out.error ?? 'refused')}${hint}`)

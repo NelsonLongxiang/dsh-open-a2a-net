@@ -155,6 +155,24 @@ describe('#282 fileRefusalNext catalog', () => {
     }
   })
 
+  it('unauthorized guidance names the home host key for this CLI, never a linked peer key', () => {
+    const next = fileRefusalNext('unauthorized')
+    expect(next).toContain('home host apiKey')
+    expect(next).toContain('A2A_KEY')
+    expect(next).toContain('--key')
+    expect(next.toLowerCase()).not.toContain('linked peer')
+  })
+
+  it('capacity guidance frees this identity\'s own grants through the CLI first', () => {
+    const next = fileRefusalNext('full')
+    expect(next).toContain('a2a-net file grants --json')
+    expect(next).toContain('a2a-net file revoke <sha256> --to <target>')
+    expect(next).toContain('same identity')
+    expect(next).toContain('operator')
+    expect(next.toLowerCase()).not.toContain('a2a_file_grants')
+    expect(next.toLowerCase()).not.toContain('a2a_file_revoke')
+  })
+
   it('not-granted guidance never leaks existence or expiry', () => {
     const next = fileRefusalNext('not-granted').toLowerCase()
     expect(next).not.toContain('expired')

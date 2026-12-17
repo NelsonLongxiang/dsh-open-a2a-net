@@ -44,13 +44,15 @@ const PULL_CALLERS_MAX = 1024
  */
 export function fileRefusalNext(code: string): string {
   switch (code) {
-    case 'unauthorized': return 'pass this host apiKey or a linked peer key in X-API-Key'
+    // A linked peer key is accepted only with a non-CLI origin claim, so a CLI caller cannot use it here.
+    case 'unauthorized': return 'configure this CLI with the home host apiKey (A2A_KEY or --key) and retry'
     case 'untrusted-origin': return 'retry with a signed, audience-bound OriginClaim (for CLI stage/grants, run `a2a-net publish` on your home host first)'
     case 'not-granted': return 'ask the sender to run a2a_file_send / `a2a-net file send` targeting your handle or canvas team'
     case 'rate-limited': return 'wait up to 60 seconds before retrying this file pull'
     case 'gone': return 'ask the sender to re-stage the file and send a fresh reference'
     case 'too-large': return `split or compress the file to at most ${String(BLOB_FILE_MAX)} bytes and retry`
-    case 'full': return 'free blob store space by revoking unused grants via a2a_file_grants / a2a_file_revoke (or wait for expired grants to clear)'
+    // Grants raised by this face belong to the caller's own identity, which `file grants` / `file revoke` reach.
+    case 'full': return 'run `a2a-net file grants --json` with this same identity, revoke unused grants with `a2a-net file revoke <sha256> --to <target>`; operator grants from the control face must be revoked by that operator, or wait for expiry'
     case 'not-found': return 'check the file path or run a2a_file_grants / `a2a-net file grants` to verify a live grant exists'
     case 'bad-ref': return 'copy the exact "[A2A file] v1 sha256=… size=… name=… from=<origin>" or "[A2A file] v1 local …" line from the sender\'s message'
     case 'no-workspace': return 'open or attach a session workspace (or pass an absolute path) and retry'
