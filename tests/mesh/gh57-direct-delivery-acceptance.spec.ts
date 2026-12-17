@@ -331,4 +331,70 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
       await b.dispose()
     }
   }, 20_000)
+
+  it('#57 S1: route --check verifies H-side prerequisites read-only without sending, writing ledgers, or leaking peer URLs', async () => {
+    const { a, b, cliHome } = await setupHosts({ shareScopeOnA: false, admitCliOnB: false })
+    try {
+      // Usage check: incompatible send flags are rejected before contacting the host.
+      const badFlags = await runCli(cliHome, ['route', '--check', 'beta/canvas/ops', '--sync'])
+      expect(badFlags.code).toBe(2)
+
+      // 1. Missing sender scope on A -> exit 1, structured report, zero peer URL leakage, zero messages/ledger rows.
+      const blocked = await runCli(cliHome, ['route', '--check', 'beta/canvas/ops', '--json'])
+      expect(blocked.code).toBe(1)
+      const blockedJson = JSON.parse(blocked.stdout)
+      expect(blockedJson).toMatchObject({
+        checked: true,
+        ok: false,
+        handle: cliHandle,
+        team: 'beta/canvas/ops',
+        localMatch: false,
+        willForward: false,
+        reason: expect.stringContaining('target is outside sender scope'),
+        next: expect.stringContaining('beta/canvas/ops'),
+      })
+      expect(blocked.stdout + blocked.stderr).not.toContain(b.baseUrl)
+      expect(b.steered).toHaveLength(0)
+      expect(readLedgerRows(a.home)).toEqual([])
+      expect(readLedgerRows(b.home)).toEqual([])
+      expect((await nodeState(a)).forward).toEqual(noForwards)
+
+      // 2. Link CLI on B -> exit 0, willForward=true, STILL zero peer URL leakage & zero messages/ledger rows.
+      const addedB = await post(b, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: cliHandle, home: a.baseUrl })
+      expect(addedB.ok, JSON.stringify(addedB)).toBe(true)
+      const ready = await runCli(cliHome, ['route', '--check', 'beta/canvas/ops', '--json'])
+      expect(ready.code, ready.stderr).toBe(0)
+      const readyJson = JSON.parse(ready.stdout)
+      expect(readyJson).toMatchObject({
+        checked: true,
+        ok: true,
+        handle: cliHandle,
+        team: 'beta/canvas/ops',
+        localMatch: false,
+        willForward: true,
+      })
+      expect(ready.stdout + ready.stderr).not.toContain(b.baseUrl)
+      expect(b.steered).toHaveLength(0)
+      expect(readLedgerRows(a.home)).toEqual([])
+      expect(readLedgerRows(b.home)).toEqual([])
+      expect((await nodeState(a)).forward).toEqual(noForwards)
+
+      // 3. Local target on A -> exit 0, localMatch=true, willForward=false.
+      const local = await runCli(cliHome, ['route', '--check', cliHandle, '--json'])
+      expect(local.code, local.stderr).toBe(0)
+      expect(JSON.parse(local.stdout)).toMatchObject({
+        checked: true,
+        ok: true,
+        handle: cliHandle,
+        team: cliHandle,
+        localMatch: true,
+        willForward: false,
+      })
+      expect(b.steered).toHaveLength(0)
+      expect(readLedgerRows(a.home)).toEqual([])
+    } finally {
+      await a.dispose()
+      await b.dispose()
+    }
+  }, 30_000)
 })

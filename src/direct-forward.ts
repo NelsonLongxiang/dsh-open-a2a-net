@@ -161,18 +161,151 @@ export function remoteCliRefusalNext(caller: string, plainTeam: string, error: s
   return undefined
 }
 
+const FORWARD_OFF_WHY = 'forwardDirect is off'
+const FORWARD_OFF_NEXT = 'ask this host\'s operator to set forwardDirect: true (the default since 0.6.38)'
+const ISOLATED_WHY = 'host is isolated'
+const ISOLATED_NEXT = 'this host forwards nothing while isolated; deposit the CLI on another home host'
+const LOCAL_PROOF_WHY = 'caller has no bound CLI signature on this host (unsigned, signed by another identity, or an OriginClaim bound to an origin this host does not list); renewing the deposit does not change this'
+const LOCAL_PROOF_NEXT = 'dial an address this host lists as its own (its card URL), or ask its operator to add the dialled origin to originClaimAudiences; `a2a-net status` names the miss'
+const DEPOSIT_WHY = 'caller is not an online local CLI deposit'
+const PUBLISH_NEXT = 'run `a2a-net publish` to renew this CLI deposit on its home host, then send again with a new task id'
+const scopeRefusalNext = (caller: string, team: string, scopeHint?: boolean): string =>
+  scopeHint === true
+    ? `ask the operator of this CLI's home host to check that the original CLI (${caller}) and the target (${team}) share an effective canvas membership for this send`
+    : `ask this host's operator to link ${team} here: drag it (or one of its members) into a canvas team on this host`
+const noReceiverNext = (plainTeam: string): string =>
+  `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle`
+
+export interface ForwardPreflightCheck {
+  readonly id: 'local' | 'forwardDirect' | 'isolated' | 'localCliProof' | 'deposit' | 'senderScope' | 'candidate'
+  readonly ok: boolean
+  readonly detail?: string
+}
+
+export interface ForwardPreflightResult {
+  readonly ok: boolean
+  readonly handle: string
+  readonly team: string
+  readonly localMatch: boolean
+  readonly willForward: boolean
+  readonly checks: readonly ForwardPreflightCheck[]
+  readonly reason?: string
+  readonly next?: string
+}
+
+export interface ForwardPreflightRequest {
+  readonly team: string
+  readonly caller: string
+  readonly localCliProof: boolean
+}
+
+/**
+ * #57 S1 read-only forward preflight dependencies.
+ * Deliberately excludes dispatch, ledger, births and activity so preflight cannot send messages or mutate ledger state.
+ */
+export interface ForwardPreflightDeps {
+  enabled(): boolean
+  isolated(): boolean
+  deposited(handle: string): boolean
+  localMatch?(team: string): boolean
+  scope(handle: string, team: string): Promise<{ ok: true } | { ok: false; error: string }>
+  scopeHint?: boolean
+  candidates(team: string, failures: string[], caller: string): Promise<{ urls: string[]; card(url: string): Promise<A2aPeerCard | undefined> }>
+}
+
+/**
+ * #57 S1: read-only H-side preflight for one CLI identity targeting `request.team`.
+ * Shares the exact gate semantics with `createDirectForward`, sends no messages, writes no ledger rows,
+ * and never exposes peer URLs or peer lists in its response.
+ */
+export async function preflightDirectForward(d: ForwardPreflightDeps, request: ForwardPreflightRequest): Promise<ForwardPreflightResult> {
+  const checks: ForwardPreflightCheck[] = []
+  const fail = (
+    id: ForwardPreflightCheck['id'],
+    why: string,
+    next?: string,
+    localMatch = false,
+  ): ForwardPreflightResult => {
+    checks.push({ id, ok: false, detail: why })
+    return {
+      ok: false,
+      handle: request.caller,
+      team: request.team,
+      localMatch,
+      willForward: false,
+      checks,
+      reason: localMatch ? why : 'not forwarded: ' + why,
+      ...(next !== undefined ? { next } : {}),
+    }
+  }
+
+  if (d.localMatch?.(request.team) === true) {
+    checks.push({ id: 'local', ok: true, detail: 'target is served locally on this host' })
+    if (!request.localCliProof) return fail('localCliProof', LOCAL_PROOF_WHY, LOCAL_PROOF_NEXT, true)
+    checks.push({ id: 'localCliProof', ok: true })
+    if (!d.deposited(request.caller)) return fail('deposit', DEPOSIT_WHY, PUBLISH_NEXT, true)
+    checks.push({ id: 'deposit', ok: true })
+    return { ok: true, handle: request.caller, team: request.team, localMatch: true, willForward: false, checks }
+  }
+
+  if (!d.enabled()) return fail('forwardDirect', FORWARD_OFF_WHY, FORWARD_OFF_NEXT)
+  checks.push({ id: 'forwardDirect', ok: true })
+
+  if (d.isolated()) return fail('isolated', ISOLATED_WHY, ISOLATED_NEXT)
+  checks.push({ id: 'isolated', ok: true })
+
+  if (!request.localCliProof) return fail('localCliProof', LOCAL_PROOF_WHY, LOCAL_PROOF_NEXT)
+  checks.push({ id: 'localCliProof', ok: true })
+
+  if (!d.deposited(request.caller)) return fail('deposit', DEPOSIT_WHY, PUBLISH_NEXT)
+  checks.push({ id: 'deposit', ok: true })
+
+  const qualifiedMember = splitQualifiedMember(request.team)
+  const plainTeam = qualifiedMember?.handle ?? splitCanvasOwner(request.team).team
+  const scope = await d.scope(request.caller, qualifiedMember ? request.team : plainTeam)
+  if (!scope.ok) return fail('senderScope', 'target is outside sender scope: ' + scope.error, scopeRefusalNext(request.caller, request.team, d.scopeHint))
+  checks.push({ id: 'senderScope', ok: true })
+
+  const failures: string[] = []
+  const directory = await d.candidates(request.team, failures, request.caller)
+  if (failures.some(f => f.startsWith('ambiguous: '))) {
+    return fail('candidate', 'ambiguous target owners', ambiguousCanvasNext(request.team))
+  }
+  if (failures.some(f => f.includes('ambiguous member owners'))) {
+    return fail('candidate', 'ambiguous member owners', 'ambiguous member owners; select an owner-qualified handle')
+  }
+  if (directory.urls.length === 0) {
+    return fail('candidate', 'no eligible peer candidate', `no eligible linked peer lists ${request.team}; check the name with \`a2a-net teams\``)
+  }
+  if (plainTeam.includes('/canvas/')) {
+    let hasReceiver = false
+    for (const url of directory.urls) {
+      const peerCard = await directory.card(url)
+      const receivers = peerCard?.canvasOrg?.find(row => row.team === plainTeam)?.members.filter(member => member !== request.caller)
+      if (receivers !== undefined && receivers.length > 0) {
+        hasReceiver = true
+        break
+      }
+    }
+    if (!hasReceiver) {
+      return fail('candidate', 'canvas lists no receiving member', noReceiverNext(plainTeam))
+    }
+  }
+  checks.push({ id: 'candidate', ok: true })
+  return { ok: true, handle: request.caller, team: request.team, localMatch: false, willForward: true, checks }
+}
+
 export function createDirectForward(d: DirectForwardDeps) {
   const bypassCounts = new ReceiptBypassCounts()
   return async (request: ForwardRequest): Promise<A2aRouteResult> => {
     let dispatchAttempted = false
     const refuse = (why: string, next?: string): A2aRouteResult => ({ ok: false, code: -32000, task_id: request.taskId, ...(!dispatchAttempted ? { delivery: 'not-sent' as const } : {}), error: 'not forwarded: ' + why, ...(next !== undefined ? { next } : {}) })
-    const publish = 'run `a2a-net publish` to renew this CLI deposit on its home host, then send again with a new task id'
-    if (!d.enabled()) return refuse('forwardDirect is off', 'ask this host\'s operator to set forwardDirect: true (the default since 0.6.38)')
-    if (d.isolated()) return refuse('host is isolated', 'this host forwards nothing while isolated; deposit the CLI on another home host')
+    if (!d.enabled()) return refuse(FORWARD_OFF_WHY, FORWARD_OFF_NEXT)
+    if (d.isolated()) return refuse(ISOLATED_WHY, ISOLATED_NEXT)
     if (request.guarded) return refuse('an inbound X-A2A-Guard is present; already forwarded')
     // Two different causes, two different repairs: a renewal cannot bind a signature, and a binding cannot renew a deposit.
-    if (!request.localCliProof) return refuse('caller has no bound CLI signature on this host (unsigned, signed by another identity, or an OriginClaim bound to an origin this host does not list); renewing the deposit does not change this', 'dial an address this host lists as its own (its card URL), or ask its operator to add the dialled origin to originClaimAudiences; `a2a-net status` names the miss')
-    if (!d.deposited(request.caller)) return refuse('caller is not an online local CLI deposit', publish)
+    if (!request.localCliProof) return refuse(LOCAL_PROOF_WHY, LOCAL_PROOF_NEXT)
+    if (!d.deposited(request.caller)) return refuse(DEPOSIT_WHY, PUBLISH_NEXT)
     // #282 S2: candidates honour an owner-qualified id; scope, the peer, the receivers and the ledger see the plain team.
     const qualifiedMember = splitQualifiedMember(request.team)
     const plainTeam = qualifiedMember?.handle ?? splitCanvasOwner(request.team).team
@@ -185,10 +318,7 @@ export function createDirectForward(d: DirectForwardDeps) {
     if (admitted !== undefined) d.audit?.('receipt-of-admitted', admitted.taskId, request.team, admitted.kind)
     const scope = admitted !== undefined ? { ok: true as const } : await d.scope(request.caller, qualifiedMember ? request.team : plainTeam)
     if (!scope.ok) {
-      const next = d.scopeHint === true
-        ? `ask the operator of this CLI's home host to check that the original CLI (${request.caller}) and the target (${request.team}) share an effective canvas membership for this send`
-        : `ask this host's operator to link ${request.team} here: drag it (or one of its members) into a canvas team on this host`
-      return refuse('target is outside sender scope: ' + scope.error, next)
+      return refuse('target is outside sender scope: ' + scope.error, scopeRefusalNext(request.caller, request.team, d.scopeHint))
     }
     const failures: string[] = []
     const capacityRefusals: CapacityRefusal[] = []
@@ -197,7 +327,7 @@ export function createDirectForward(d: DirectForwardDeps) {
     const directory = await d.candidates(request.team, failures, request.caller)
     const guard = guardHeader({ ...mintGuard(), hopBudget: DEFAULT_HOP_BUDGET - 1 })
     for (const url of directory.urls) {
-      if (!d.deposited(request.caller)) return refuse('local CLI deposit expired before dispatch', publish)
+      if (!d.deposited(request.caller)) return refuse('local CLI deposit expired before dispatch', PUBLISH_NEXT)
       const peerCard = await directory.card(url)
       const receivers = plainTeam.includes('/canvas/') ? peerCard?.canvasOrg?.find(row => row.team === plainTeam)?.members.filter(member => member !== request.caller) : undefined
       if (plainTeam.includes('/canvas/')) {
@@ -250,7 +380,7 @@ export function createDirectForward(d: DirectForwardDeps) {
     }
     const noReceiver = failures.some(f => f.includes('lists no receiving member'))
     const remoteCliNext = capacityRefusals.length === 0 && capacityCounted === 0 && remoteCliNexts.size === 1 ? [...remoteCliNexts][0] : undefined
-    const next = noReceiver ? `the owner's canvas ${plainTeam} lists no member besides you; ask its owner to add one, or route to a member's own handle` : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : remoteCliNext
+    const next = noReceiver ? noReceiverNext(plainTeam) : failures.some(f => f.startsWith('ambiguous: ')) ? ambiguousCanvasNext(request.team) : failures.length === 0 ? (d.locate?.(request.team).next ?? `no linked peer lists ${request.team}; check the name with \`a2a-net teams\``) : remoteCliNext
     return { ok: false, code: -32004, task_id: request.taskId, ...(!dispatchAttempted ? { delivery: 'not-sent' as const } : {}), error: 'forwarding to "' + request.team + '" failed: ' + (failures.join('; ') || 'no eligible peer candidate'), ...(next !== undefined ? { next } : {}), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) }
   }
 }
