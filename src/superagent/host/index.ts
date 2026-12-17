@@ -3299,6 +3299,7 @@ export class SuperagentHost {
     readonly endedReason?: unknown
     readonly actor: string
     readonly approval?: unknown
+    readonly force?: unknown
   }): Record<string, unknown> {
     const operationId = typeof input.operationId === 'string' ? input.operationId.trim() : ''
     if (operationId === '') return { ok: false, code: 'operation-id', error: 'operation_id is required for idempotent end-stale-assignment' }
@@ -3316,6 +3317,7 @@ export class SuperagentHost {
       endedReason = input.endedReason
     }
     const approval = typeof input.approval === 'string' && input.approval.trim() !== '' ? clip(input.approval.trim(), 200) : undefined
+    const force = input.force === true
     const existing = this.executor.slotReleaseByOperation(operationId)
     if (existing !== undefined) {
       if (
@@ -3323,6 +3325,7 @@ export class SuperagentHost {
         && existing.ticketId === ticketId
         && existing.run === run
         && (existing.endedReason ?? 'stale') === endedReason
+        && (existing.force === true) === force
       ) {
         if (existing.status === 'committed-pending-reconcile') {
           this.reconcilePendingStaleAssignments()
@@ -3383,10 +3386,20 @@ export class SuperagentHost {
     }
     const member = found.binding.member
     const memberLoaded = this.isMemberSessionLoaded(member)
+    let activeTurnToCancel = false
+    let hasActiveTurn = false
     if (memberLoaded) {
       const busy = this.d.sessionBusy?.(member)
       if (busy === true || this.openTurns.has(member) || (this.stoppingTurns.get(member)?.length ?? 0) > 0) {
-        return { ok: false, code: 'active-turn', error: `member ${this.displayName(member)} is loaded with an active turn; stale assignment cannot be ended` }
+        hasActiveTurn = true
+        if (!force) {
+          return { ok: false, code: 'active-turn', error: `member ${this.displayName(member)} is loaded with an active turn; pass force=true to end the assignment and cancel the active turn` }
+        }
+        // #1438 review: only cancel when the host itself attributes the current turn to this ticket and run.
+        // A loaded member can be busy with a personal (non-superagent) turn; `activeTurnRunOf` is undefined then
+        // and cancelling would interrupt work that is not this assignment's. Unknown attribution never cancels.
+        const attributedRun = this.activeTurnRunOf(member, ticketId)
+        activeTurnToCancel = attributedRun !== undefined && attributedRun === run
       }
       const turn = this.d.memberTurn !== undefined ? this.turnOf(member) : undefined
       if ((this.d.memberTurn !== undefined && turn === undefined) || (busy === undefined && turn === undefined)) {
@@ -3408,7 +3421,7 @@ export class SuperagentHost {
       const lastActivityMs = activityTimes.length > 0 ? Math.max(...activityTimes) : Number.NaN
       const nowMs = Date.parse(this.now())
       const silentMs = Number.isFinite(lastActivityMs) && Number.isFinite(nowMs) ? nowMs - lastActivityMs : -1
-      if (silentMs < STALE_ASSIGNMENT_SILENT_MINUTES * 60_000) {
+      if (!force && silentMs < STALE_ASSIGNMENT_SILENT_MINUTES * 60_000) {
         const silentMin = Math.max(0, Math.floor(silentMs / 60_000))
         return { ok: false, code: 'not-stale', error: `member ${this.displayName(member)} is loaded and has been silent for ${silentMin}m (threshold ${STALE_ASSIGNMENT_SILENT_MINUTES}m)` }
       }
@@ -3422,9 +3435,16 @@ export class SuperagentHost {
       actor: input.actor,
       ...(approval !== undefined ? { approval } : {}),
       memberLoaded,
+      ...(force ? { force: true } : {}),
       at: this.now(),
     })
     if (!applied.ok) return applied
+    if (activeTurnToCancel && this.d.cancelTurn?.(member) === true) {
+      this.executor.markStaleAssignmentStopping(member, ticketId, run)
+      this.executor.recordStaleAssignmentCancel(operationId, true)
+    } else if (hasActiveTurn) {
+      this.executor.recordStaleAssignmentCancel(operationId, false)
+    }
     if (!memberLoaded) {
       this.openTurns.delete(member)
       this.stoppingTurns.delete(member)

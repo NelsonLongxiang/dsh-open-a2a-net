@@ -318,9 +318,9 @@ describe('#1438 user ticket end-stale-assignment', () => {
   })
   it('passes --ended-reason, --approval and --json, and marks idempotent and pending replies', async () => {
     answer.body = { ...confirmed, ended_reason: 'superseded', idempotent: true, reconciled: false }
-    const json = await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'superseded', '--approval', 'card-11', '--json')
+    const json = await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'superseded', '--approval', 'card-11', '--force', '--json')
     expect(json.code).toBe(0)
-    expect(JSON.parse(seen[0]!.body)).toEqual({ ...body, ended_reason: 'superseded', approval: 'card-11' })
+    expect(JSON.parse(seen[0]!.body)).toEqual({ ...body, ended_reason: 'superseded', approval: 'card-11', force: true })
     expect(JSON.parse(json.out)).toMatchObject({ ok: true, idempotent: true, reconciled: false })
     const txt = await run('user', 'ticket', 'end-stale-assignment', ...args, '--ended-reason', 'superseded')
     expect(txt.out).toContain('alignment pending')

@@ -208,6 +208,10 @@ export interface SlotReleaseRecord {
   readonly reason: string
   readonly approval?: string
   readonly endedReason?: StaleEndedReason
+  /** #1438: owner explicitly forced ending an assignment whose member still had an active turn. */
+  readonly force?: boolean
+  /** Whether the host accepted cancelling the member's active turn at commit time. */
+  readonly cancelRequested?: boolean
   readonly evidence?: DeliveryEvidence
   readonly supersededBy?: {
     readonly ticketId: string
@@ -326,6 +330,8 @@ export interface EndStaleAssignmentInput {
   readonly actor: string
   readonly approval?: string
   readonly memberLoaded: boolean
+  /** #1438: end an active turn as well (the host cancels the in-memory turn after commit). */
+  readonly force?: boolean
   readonly at: string
 }
 
@@ -392,11 +398,15 @@ export class MemberExecutor implements Executor {
   private readonly stopping = new Map<string, number>()
   /** The ticket whose stop cancelled each stopping member's turn, for the tool guard's receipt. */
   private readonly stoppedOn = new Map<string, string>()
+  /** #1438 review: force-end holds bound to the cancelled (ticket, run); only that run's idle releases it. */
+  private readonly staleStopping = new Map<string, { readonly ticketId: string; readonly run: string; readonly at: number }>()
 
   /** A member whose ticket the owner stopped mid-turn: its tool calls are refused until that turn ends. */
   haltedBy(member: string): string | undefined {
     const at = this.stopping.get(member)
-    return at !== undefined && Date.now() - at < STOPPING_MS ? this.stoppedOn.get(member) : undefined
+    if (at !== undefined && Date.now() - at < STOPPING_MS) return this.stoppedOn.get(member)
+    const stale = this.staleStopping.get(member)
+    return stale !== undefined && Date.now() - stale.at < STOPPING_MS ? stale.ticketId : undefined
   }
   /** Members idle with shell jobs still running, since when: nothing is decided about their ticket until the jobs end. */
   private readonly background = new Map<string, number>()
@@ -733,6 +743,9 @@ export class MemberExecutor implements Executor {
     for (const [member, at] of this.stopping) {
       if (now - at >= STOPPING_MS) { this.stopping.delete(member); this.stoppedOn.delete(member) }
     }
+    for (const [member, hold] of this.staleStopping) {
+      if (now - hold.at >= STOPPING_MS) this.staleStopping.delete(member)
+    }
     this.pruneMemberCaches()
   }
 
@@ -767,6 +780,7 @@ export class MemberExecutor implements Executor {
     this.claimedAt.delete(member)
     this.stopping.delete(member)
     this.stoppedOn.delete(member)
+    this.staleStopping.delete(member)
     this.background.delete(member)
     this.leaving.delete(member)
   }
@@ -1107,8 +1121,10 @@ export class MemberExecutor implements Executor {
     }
     const stopping = this.stopping.get(member)
     if (stopping !== undefined && Date.now() - stopping >= STOPPING_MS) this.stopping.delete(member)
+    const staleStopping = this.staleStopping.get(member)
+    if (staleStopping !== undefined && Date.now() - staleStopping.at >= STOPPING_MS) this.staleStopping.delete(member)
     const held = this.bindings.filter(b => b.member === member)
-    return !this.closed && !held.some(b => b.card !== undefined || b.deferredAssign === true) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.background.has(member)
+    return !this.closed && !held.some(b => b.card !== undefined || b.deferredAssign === true) && held.length < (this.d.capacity?.(member) ?? 1) && !this.stopping.has(member) && !this.staleStopping.has(member) && !this.background.has(member)
   }
 
   /** The repository a ticket was accepted for. */
@@ -1871,6 +1887,7 @@ export class MemberExecutor implements Executor {
       actor: input.actor,
       reason: input.reason,
       endedReason: input.endedReason,
+      ...(input.force === true ? { force: true } : {}),
       ...(input.approval !== undefined && input.approval !== '' ? { approval: input.approval } : {}),
     }
     this.slotReleases.push(record)
@@ -1903,6 +1920,27 @@ export class MemberExecutor implements Executor {
 
   /** #1438: mark a member as dormant/unloaded after recovery reconciliation so launch() does not wake it until loaded. */
   markDormantUnloaded(member: string): void { this.dormantUnloaded.add(member) }
+
+  /** #1438: persist whether the active-turn cancellation was accepted before alignment completes. */
+  recordStaleAssignmentCancel(operationId: string, cancelRequested: boolean): SlotReleaseRecord | undefined {
+    const idx = this.slotReleases.findIndex(r => r.operationId === operationId && r.kind === 'stale-assignment')
+    if (idx < 0) return undefined
+    const prev = this.slotReleases[idx]!
+    const next: SlotReleaseRecord = { ...prev, cancelRequested }
+    this.slotReleases[idx] = next
+    try { this.save() } catch { /* keep in-memory value; the release itself is already durable */ }
+    return next
+  }
+
+  /** #1438: hold a force-ended member out of the pool until its cancelled turn settles. */
+  markStaleAssignmentStopping(member: string, ticketId: string, run?: string): void {
+    if (run !== undefined && run !== '') {
+      this.staleStopping.set(member, { ticketId, run, at: Date.now() })
+      return
+    }
+    this.stopping.set(member, Date.now())
+    this.stoppedOn.set(member, ticketId)
+  }
 
   /** #1438: mark a committed stale-assignment record `completed` once ticket-store alignment has persisted. */
   markStaleAssignmentCompleted(operationId: string, at: string): { readonly ok: true; readonly record: SlotReleaseRecord } | { readonly ok: false; readonly error: string } {
@@ -2552,12 +2590,27 @@ export class MemberExecutor implements Executor {
     if (this.closed) return
     const active = this.bindingOf(member)
     if (expectedRun !== undefined) {
-      if (this.consumedRuns[expectedRun] !== undefined || active === undefined || runOf(active) !== expectedRun) return
+      const staleHold = this.staleStopping.get(member)
+      if (this.consumedRuns[expectedRun] !== undefined) {
+        // #1438 review: a force-end hold is released only by the exact run it was raised for. A late idle for
+        // an older consumed run of the same member must not release the hold of a newer cancellation.
+        if (staleHold !== undefined && staleHold.run === expectedRun) {
+          this.staleStopping.delete(member)
+          queueMicrotask(() => this.launch())
+        }
+        return
+      }
+      if (active === undefined || runOf(active) !== expectedRun) return
     } else if (this.requiresRunAttribution(member, active?.ticketId)) {
       return
     }
     this.stoppedOn.delete(member)
-    if (this.stopping.delete(member)) queueMicrotask(() => this.launch())
+    let releasedStale = false
+    if (expectedRun !== undefined && this.staleStopping.get(member)?.run === expectedRun) {
+      this.staleStopping.delete(member)
+      releasedStale = true
+    }
+    if (this.stopping.delete(member) || releasedStale) queueMicrotask(() => this.launch())
     const binding = this.bindingOf(member)
     this.dropDeferredIdle(member)
     if (binding === undefined) { this.background.delete(member); return }
