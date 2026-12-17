@@ -1,5 +1,5 @@
 /**
- * #1447: Read-only detection of `dsh-subprocess-<hostPid>-*.scope` units whose parent host is gone.
+ * #1447: Read-only detection of `dsh-subprocess-<hostPid>-<id>.scope` units whose parent host is gone.
  *
  * When a DSH host process exits before its `run_code` workers do, the workers survive inside their
  * own user-level systemd scopes: they are re-parented to the user manager, stay asleep, and keep
@@ -15,6 +15,12 @@ import { execFileSync } from 'node:child_process'
 
 /** The scope a `run_code` worker lives in: `dsh-subprocess-<hostPid>-<id>.scope`. */
 export const SUBPROCESS_SCOPE_PREFIX = 'dsh-subprocess-'
+
+/** Same bound as upstream `dsh-subprocess-local/src/linux-scope.ts`, so a hung user bus cannot block the host. */
+const SYSTEMCTL_TIMEOUT_MS = 5_000
+
+/** A reading is reused for this long: one `state()` call reads health and the state section. */
+const CACHE_TTL_MS = 15_000
 
 /** Max scope names reported in detail; the count is always exact. */
 const MAX_REPORTED = 50
@@ -57,33 +63,47 @@ export interface CheckOrphanSubprocessOptions {
   readonly procs?: readonly ProcRow[]
   /** The pid of *this* host; its own scopes are never orphans. Default: `process.pid`. */
   readonly selfPid?: number
-  /** Whether a pid is a live process (guards against pid reuse). Default: `/proc/<pid>` exists. */
+  /** Whether a pid is a live process. Default: `/proc/<pid>` exists or the pid is signalable. */
   readonly isAlive?: (pid: number) => boolean
+  /** Platform. Default: `process.platform`; anything but `linux` short-circuits to `unavailable`. */
+  readonly platform?: NodeJS.Platform
 }
 
-/** The host pid encoded in a scope unit name, or undefined when it is not a subprocess scope. */
+/** Exactly the unit name upstream `unitStem('dsh-subprocess')` produces: pid without a leading zero, 12 hex chars. */
+const SCOPE_UNIT = /^dsh-subprocess-([1-9]\d*)-([0-9a-f]{12})\.scope$/
+
+/** The host pid encoded in a scope unit name, or undefined when the name is not a subprocess scope. */
 export function scopeHostPid(unit: string): string | undefined {
-  if (!unit.startsWith(SUBPROCESS_SCOPE_PREFIX)) return undefined
-  const rest = unit.slice(SUBPROCESS_SCOPE_PREFIX.length).replace(/\.scope$/, '')
-  const dash = rest.indexOf('-')
-  if (dash <= 0) return undefined
-  const pid = rest.slice(0, dash)
-  return /^\d+$/.test(pid) ? pid : undefined
+  return SCOPE_UNIT.exec(unit)?.[1]
+}
+
+/** A cgroup path segment; the scope must stand alone between separators so `my-dsh-subprocess-…` never matches. */
+const scopeOf = (cgroup: string): string | undefined => {
+  const m = /(?:^|\/)(dsh-subprocess-[1-9]\d*-[0-9a-f]{12}\.scope)(?:\/|$)/.exec(cgroup)
+  return m?.[1]
 }
 
 const UNAVAILABLE: OrphanSubprocessReading = Object.freeze({
   ok: true, status: 'unavailable', orphaned: false, count: 0, hostPids: [], scopes: [], processes: 0, swapBytes: null,
 })
 
+/** Default liveness: ENOENT means gone; a permission error means *alive but not ours to inspect*, never dead. */
+const defaultIsAlive = (pid: number): boolean => {
+  try { readFileSync('/proc/' + pid + '/stat', 'utf8'); return true }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    return true // EACCES, hidepid, EPERM…: assume alive, so a live host is never misreported as dead
+  }
+}
+
 const readDefaultScopes = (): ScopeRow[] => {
-  const out = execFileSync('systemctl', ['--user', 'list-units', '--type=scope', '--all', '--no-legend', '--plain'], { encoding: 'utf8' })
-  const rows: ScopeRow[] = []
+  const out = execFileSync('systemctl', ['--user', 'list-units', '--type=scope', '--all', '--no-legend', '--plain'], { encoding: 'utf8', timeout: SYSTEMCTL_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'] })
+  const units = new Set<string>()
   for (const line of out.split('\n')) {
     const unit = line.trim().split(/\s+/)[0]
-    if (unit === undefined) continue
-    if (unit.startsWith(SUBPROCESS_SCOPE_PREFIX) && unit.endsWith('.scope')) rows.push({ unit })
+    if (unit !== undefined && SCOPE_UNIT.test(unit)) units.add(unit)
   }
-  return rows
+  return [...units].sort().map((unit) => ({ unit }))
 }
 
 const readDefaultProcs = (): ProcRow[] => {
@@ -103,27 +123,19 @@ const readDefaultProcs = (): ProcRow[] => {
   return rows
 }
 
-/** The scope unit a process lives in, taken from its cgroup line. */
-const scopeOf = (cgroup: string): string | undefined => {
-  const at = cgroup.indexOf(SUBPROCESS_SCOPE_PREFIX)
-  if (at < 0) return undefined
-  const rest = cgroup.slice(at)
-  const end = rest.indexOf('.scope')
-  return end < 0 ? undefined : rest.slice(0, end + '.scope'.length)
-}
-
 /**
  * Find `dsh-subprocess-<hostPid>-*.scope` units whose parent host is gone.
  *
  * A scope is orphaned when all three hold: it is not this host's own, at least one live process
- * still sits in it, and its host pid is neither a live process nor the live parent of any member.
+ * still sits in it, and its host pid is not a live process. Policy on pid reuse is conservative:
+ * any live process with that pid (the real host, or an unrelated one that reused it) clears the
+ * scope — a missed leftover is preferred to a false report against a running host.
  * Strictly read-only; never throws and never modifies state.
  */
 export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOptions = {}): OrphanSubprocessReading {
+  if ((options.platform ?? process.platform) !== 'linux') return UNAVAILABLE
   const selfPid = options.selfPid ?? process.pid
-  const isAlive = options.isAlive ?? ((pid: number) => {
-    try { readFileSync('/proc/' + pid + '/stat', 'utf8'); return true } catch { return false }
-  })
+  const isAlive = options.isAlive ?? defaultIsAlive
   let scopes: readonly ScopeRow[]
   let procs: readonly ProcRow[]
   try {
@@ -150,8 +162,8 @@ export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOption
     if (host === undefined || Number(host) === selfPid) continue
     const members = (byScope.get(unit) ?? []).filter((p) => isAlive(p.pid))
     if (members.length === 0) continue
+    // Conservative on pid reuse: a live process with the host pid clears the scope, whoever it is.
     if (isAlive(Number(host))) continue
-    if (members.some((p) => String(p.ppid) === host && isAlive(p.ppid))) continue
     orphaned.push(unit)
     hostPids.add(host)
     processes += members.length
@@ -160,7 +172,6 @@ export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOption
       else swap += p.swapKb * 1024
     }
   }
-  orphaned.sort()
   return {
     ok: orphaned.length === 0,
     status: orphaned.length === 0 ? 'ok' : 'orphans',
@@ -170,6 +181,23 @@ export function checkOrphanSubprocessScopes(options: CheckOrphanSubprocessOption
     scopes: orphaned.slice(0, MAX_REPORTED),
     processes,
     swapBytes: swapKnown ? swap : null,
+  }
+}
+
+/**
+ * A reader with a short TTL, because one `state()` call consults both `health()` and the state section.
+ * `platform` defaults to the real one; `linux` forces the real path for tests, any other value short-circuits.
+ */
+export function createOrphanSubprocessReader(options: { readonly ttlMs?: number; readonly now?: () => number; readonly platform?: NodeJS.Platform } = {}): () => OrphanSubprocessReading {
+  const ttl = options.ttlMs ?? CACHE_TTL_MS
+  const now = options.now ?? (() => Date.now())
+  let cached: { at: number; reading: OrphanSubprocessReading } | undefined
+  return () => {
+    const at = now()
+    if (cached === undefined || at - cached.at >= ttl) {
+      cached = { at, reading: checkOrphanSubprocessScopes({ platform: options.platform ?? process.platform }) }
+    }
+    return cached.reading
   }
 }
 

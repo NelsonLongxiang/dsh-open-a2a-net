@@ -221,7 +221,7 @@ import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
 import { registerNodeOpsFace } from './faces/node-ops.ts'
 import { captureRunningHost, checkHostPackageDrift } from './superagent/host/host-package-drift.ts'
 import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
-import { checkOrphanSubprocessScopes } from './superagent/host/orphan-subprocess.ts'
+import { createOrphanSubprocessReader } from './superagent/host/orphan-subprocess.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
@@ -731,7 +731,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const runningHostSnapshot = captureRunningHost()
   const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
   // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone; reported, never cleaned.
-  const readOrphanSubprocess = () => checkOrphanSubprocessScopes()
+  const readOrphanSubprocess = createOrphanSubprocessReader()
   // #731: Windows ignores the 0600 every journal here is created with; give the a2a directory an owner-only ACL.
   const a2aDirPrivacy = restrictDirToCurrentUser(join(home, 'a2a'))
   if (a2aDirPrivacy.mode === 'windows-acl' && !a2aDirPrivacy.ok) logger.warn('a2a: could not restrict the a2a directory to the current user (%s); its journals keep the inherited ACL', a2aDirPrivacy.error)
