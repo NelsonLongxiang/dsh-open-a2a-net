@@ -28,7 +28,7 @@ GUI 开会话）与 L2（深链开对端 GUI）连同接收面一并撤除——
 草稿与结果行跨 3s poll 存活；`deps.dispatchQuick` 缺省时整块隐藏（优雅降级）。
 
 后端实现是**共享主干**而非复制：`routeTrunk(args, agent, signal)` 承载 a2a_route 工具与
-dispatch 路由的同一套闸与派发序（agent-less 审计 → join gate → teamScopeRouting →
+dispatch 路由的同一套闸与派发序（agent-less 审计 → join gate → teamScope →
 caller 解析 → 本机派发 → canvas 远端缝 → 目录派发 → routeVerdict）。宿主面
 （agent === undefined）caller label 回落裸节点队——「能发即能收」不变量（0.5.57 修复 #1
 同族）。*[2026-10-27 注：gh#36 起，有活跃（live）的已入网会话时，caller 改用该会话的 `${zone}/${id8}` 句柄，回执路由回该会话，属主能在它的对话抽屉里看到回复；没有活跃会话时才回落裸节点队。]*`async: true` 固定（fire-and-forget 语义），成功即返回 taskId。
@@ -55,7 +55,7 @@ caller 解析 → 本机派发 → canvas 远端缝 → 目录派发 → routeVe
 
 ## 不做的事（维持）
 
-- 不绕过 teamScopeRouting / allowlist 之外的任何既有准入——派发主干与 a2a_route 完全同路。
+- 不绕过 teamScope 之外的任何既有准入——派发主干与 a2a_route 完全同路。
 - 不在远端节点上做任何本地唤醒（与 0.6.6 远端成员语义一致）。
 - HTTP 等待上限 20s（`AbortSignal.timeout`），远低于 routeTimeoutMs——本面要的是送达
   确认，不是答案。
