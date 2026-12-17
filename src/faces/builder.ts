@@ -32,6 +32,7 @@ import type { StaffingEntry } from '../superagent/host/staffing.ts'
 import type { BuilderBlueprintCardState } from '../superagent/host/blueprint-audit.ts'
 import { buildPlanView, isValidBuilderPlanId } from '../superagent/host/builder-plan.ts'
 import { parseHypotheticalAuthorization, previewStandingAuthorization } from '../superagent/host/standing-preview.ts'
+import { registerFace } from './route-policy.ts'
 
 const BUILDER_BODY_MAX_BYTES = 100_000
 
@@ -156,7 +157,7 @@ interface BuilderFaceDeps {
  * @param d - what the face needs.
  */
 export function registerBuilderFace(server: WebServer, d: BuilderFaceDeps): void {
-  d.ctx.effect(() => server.register({
+  d.ctx.effect(() => registerFace(server, {
     kind: 'exact',
     path: '/__dsh_a2a/superagent/builder',
     handler: d.controlRoute((req, res) => {

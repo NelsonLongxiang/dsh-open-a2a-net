@@ -49,6 +49,7 @@ import { OWNER_DELEGATE_HEADER } from '../superagent/host/owner-delegate.ts'
 import { browserOwnerProof } from '../superagent/host/owner-proof.ts'
 import { applyNetworkOp, blueprintHttpUrl, type NetworkSettings } from '../superagent/host/staffing.ts'
 import type { A2aPeerCard } from '../types.ts'
+import { registerFace } from './route-policy.ts'
 
 const PAIR_FETCH_TIMEOUT_MS = 10_000
 const FINGERPRINT_HEX = /^[0-9a-f]{64}$/
@@ -530,7 +531,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     return { ok: true, peer: added.peer }
   }
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/pair',
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -1100,7 +1101,7 @@ export function registerPairFaces(webServer: WebServer, d: PairFaceDeps): void {
     }),
   }), 'a2a: host pairing control face')
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/pair/propose',
     handler: async (req: IncomingMessage, res: ServerResponse) => {

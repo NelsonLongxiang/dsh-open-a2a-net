@@ -22,6 +22,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { DoctorMissRow } from '../net-doctor.ts'
 import type { OriginClaimResult } from './wire.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Checks per source address in a sliding minute, and how many addresses the limiter remembers. */
 export const LINK_CHECKS_PER_MINUTE = 30
@@ -82,7 +83,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
   // One answer for every refusal that is not a rate limit: a probe learns neither that the face exists for it nor which gate failed.
   const notFound = (res: ServerResponse): void => json(res, 404, { ok: false, error: 'not found' })
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/net-doctor',
     handler: d.controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -95,7 +96,7 @@ export function registerNetDoctorFaces(webServer: WebServer, d: NetDoctorFaceDep
     }),
   }), 'a2a: net doctor face')
 
-  ctx_effect(d.ctx, () => webServer.register({
+  ctx_effect(d.ctx, () => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/link-check',
     handler: async (req: IncomingMessage, res: ServerResponse) => {

@@ -20,6 +20,7 @@ import type { NodeErrorCode, NodeResult, NodeStore } from '../node-store.ts'
 import type { NodeBinder, NodeBindings } from '../node-bind.ts'
 import type { NodeTasks } from '../node-tasks.ts'
 import type { NodeReviewQueue } from '../node-self.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Identity bodies carry layers of up to 3000 CJK characters; the 10 KiB control default is too small. */
 export const NODE_BODY_MAX_BYTES = 32_000
@@ -207,7 +208,7 @@ export function registerNodeFaces(webServer: WebServer, d: NodeFaceDeps): void {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text), 'Cache-Control': 'no-store' })
     res.end(text)
   }
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/nodes',
     handler: (req: IncomingMessage, res: ServerResponse) => {

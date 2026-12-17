@@ -11,6 +11,7 @@ import type { Config } from '../index.ts'
 import type { PeerStore } from '../peer-store.ts'
 import type { A2aPeerCard } from '../types.ts'
 import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_MAX_LIMIT } from '../session-transcript.ts'
+import { registerFace } from './route-policy.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -81,7 +82,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
   // Without an id the same face lists readable sessions (newest activity
   // first, capped) so the workbench directory can offer log rows even when
   // the network directory shows none. Caps mirror session-transcript.ts.
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/session-log',
     handler: controlRoute((req: IncomingMessage, res: ServerResponse) => {
@@ -123,7 +124,7 @@ export function registerSessionLogFaces(webServer: WebServer, d: SessionLogFaceD
   // URL already in the peer store — the proxy never fetches an
   // arbitrary address. The caller label we present is config.team (this
   // node's own zone handle, the same host face quick-dispatch uses).
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/remote-session-log',
     handler: controlRoute(async (req: IncomingMessage, res: ServerResponse) => {

@@ -32,6 +32,7 @@ import type { CanvasStore } from '../canvas-store.ts'
 import type { PeerStore } from '../peer-store.ts'
 import type { CardCacheEntry } from '../runtime.ts'
 import type { OriginClaimTarget } from '../origin-claim.ts'
+import { registerFace } from './route-policy.ts'
 
 /** Coalesce a burst of store writes (a drag that adds three members) into one ping. */
 export const CANVAS_NOTIFY_DEBOUNCE_MS = 400
@@ -165,7 +166,7 @@ export function registerCanvasNotify(webServer: WebServer, d: CanvasNotifyDeps):
     trailing.clear()
     lastRefresh.clear()
   }, 'a2a: canvas-changed trailing refreshes')
-  ctx.effect(() => webServer.register({
+  ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/a2a/canvas-changed',
     handler: (req: IncomingMessage, res: ServerResponse) => {

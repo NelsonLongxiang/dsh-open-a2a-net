@@ -12,6 +12,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { browserOwnerProof, keepControlRefusal } from '../superagent/host/owner-proof.ts'
 import { isConsentKind, type ConsentDecision, type ConsentRecord, type StructuredConsentGate } from '../superagent/host/consent-gate.ts'
+import { registerFace } from './route-policy.ts'
 
 const CONSENT_BODY_MAX_BYTES = 16_384
 /** #282 S1: map a consent-face refusal code to one concrete next step the caller can take. */
@@ -63,7 +64,7 @@ export interface ConsentFaceDeps {
 }
 
 export function registerConsentFace(server: WebServer, d: ConsentFaceDeps): void {
-  d.ctx.effect(() => server.register({
+  d.ctx.effect(() => registerFace(server, {
     kind: 'exact',
     path: '/__dsh_a2a/superagent/consent',
     handler: d.controlRoute((req, res) => {

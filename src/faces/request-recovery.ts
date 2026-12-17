@@ -4,6 +4,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type {IncomingMessage,ServerResponse} from 'node:http'
 import {browserOwnerProof} from '../superagent/host/owner-proof.ts'
 import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
+import { registerFace } from './route-policy.ts'
 interface RecoveryFaceDeps {
  ctx:Context
  controlRoute:(fn:(req:IncomingMessage,res:ServerResponse)=>void)=>(req:IncomingMessage,res:ServerResponse)=>void
@@ -48,7 +49,7 @@ export function grantRefusalCode(error:unknown):'grant-final'|'grant-admitted'|'
  return 'grant-unavailable'
 }
 export function registerRequestRecoveryFace(server:WebServer,d:RecoveryFaceDeps):void {
- d.ctx.effect(()=>server.register({kind:'exact',path:'/__dsh_a2a/request-recovery',handler:d.controlRoute((req,res)=>{
+ d.ctx.effect(()=>registerFace(server, {kind:'exact',path:'/__dsh_a2a/request-recovery',handler:d.controlRoute((req,res)=>{
   const send=(status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value))}
   if(req.method!=='POST'){send(405,refuse('method','POST owner reconciliation only'));return}
   let connection:unknown;try{connection=d.ctx.get('connection')}catch{}
