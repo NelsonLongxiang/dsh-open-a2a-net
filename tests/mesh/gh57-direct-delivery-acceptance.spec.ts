@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { signCard } from '../../src/card.ts'
-import { bootNode, cliEnv, reservePort, runContext, type MeshNode } from './harness.ts'
+import { bootNode, cliEnv, reservePort, reservePorts, runContext, type MeshNode } from './harness.ts'
 
 beforeEach(() => vi.stubGlobal('WebSocket', function noSocket() { throw Error('no socket') }))
 afterEach(() => vi.unstubAllGlobals())
@@ -33,7 +33,7 @@ const post = async (node: MeshNode, path: string, body: unknown): Promise<any> =
 
 async function runCli(cliHome: string, args: string[]) {
   return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome) })
+    const child = spawn(process.execPath, [join(process.cwd(), 'cli/a2a.mjs'), ...args], { env: cliEnv(cliHome, { A2A_RETRY_BASE_MS: '10' }) })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -181,6 +181,63 @@ describe('#57 E2 cross-host direct delivery acceptance (shipped CLI, Option A)',
     } finally {
       await a.dispose()
       await b.dispose()
+    }
+  }, 30_000)
+
+  it('routes a new task and settles on the standby home when the operator selects its separate CLI identity', async () => {
+    const { a: standby, b: target, cliHome: standbyProfile } = await setupHosts()
+    const primaryProfile = mkdtempSync(join(tmpdir(), 'gh57-primary-cli-'))
+    const primaryUrl = 'http://127.0.0.1:' + String(await reservePort())
+    try {
+      const init = await runCli(primaryProfile, ['init', 'primary57-cli', '--home', primaryUrl])
+      expect(init.code, init.stderr).toBe(0)
+      const primaryTask = 'direct-gh57-primary-unreachable'
+      const primary = await runCli(primaryProfile, ['route', 'beta/canvas/ops', '--home', primaryUrl, '--sync', '--task', primaryTask, 'send via primary'])
+      expect(primary.code).toBe(1)
+      expect(primary.stderr).toContain('cannot reach host ' + primaryUrl)
+      expect(primary.stderr).toContain('A2A_CLI_HOME="<standby-profile>" a2a-net whoami --home "<standby-url>" --json')
+      expect(primary.stderr).toContain('using the original CLI identity and home')
+      expect(target.steered).toHaveLength(0)
+      expect((await nodeState(standby)).forward).toEqual(noForwards)
+
+      const standbyStatus = await runCli(standbyProfile, ['whoami', '--home', standby.baseUrl, '--json'])
+      expect(standbyStatus.code, standbyStatus.stderr).toBe(0)
+      expect(JSON.parse(standbyStatus.stdout)).toMatchObject({
+        handle: cliHandle, host: standby.baseUrl, deposit: expect.stringMatching(/^ONLINE, /),
+      })
+      const task = 'direct-gh57-standby-01'
+      const out = await runCli(standbyProfile, ['route', 'beta/canvas/ops', '--home', standby.baseUrl, '--sync', '--task', task, 'new task via standby'])
+      expect(out.code, out.stderr).toBe(0)
+      expect(out.stdout).toContain('gh57 cross-host reply from B')
+      await vi.waitFor(async () => {
+        const inbox = await runCli(standbyProfile, ['inbox', '--home', standby.baseUrl, '--task', task, '--json'])
+        expect(inbox.code, inbox.stderr).toBe(0)
+        expect(JSON.parse(inbox.stdout)).toMatchObject([{ receipt_for: task }])
+        const rows = (await nodeState(standby)).archived as Array<Record<string, any>>
+        expect(rows.find(row => row.taskId === task)).toMatchObject({
+          endedBy: 'receipt', forwarded: true, sender: { kind: 'cli', id: cliHandle }, settledBy: { chain_role: 'target-member' },
+        })
+      }, { timeout: 10_000 })
+      expect(target.steered).toHaveLength(1)
+    } finally {
+      await standby.dispose()
+      await target.dispose()
+    }
+  }, 30_000)
+
+  it('names the recovery steps when both explicitly selected homes are unreachable', async () => {
+    const ports = await reservePorts(2)
+    for (const [index, port] of ports.entries()) {
+      const url = 'http://127.0.0.1:' + String(port)
+      const profile = mkdtempSync(join(tmpdir(), 'gh57-offline-cli-'))
+      const init = await runCli(profile, ['init', `offline57-cli-${index}`, '--home', url])
+      expect(init.code, init.stderr).toBe(0)
+      const out = await runCli(profile, ['whoami', '--home', url, '--json'])
+      expect(out.code).toBe(1)
+      expect(out.stdout).toBe('')
+      expect(out.stderr).toContain('cannot reach host ' + url)
+      expect(out.stderr).toContain('A2A_CLI_HOME="<standby-profile>" a2a-net whoami --home "<standby-url>" --json')
+      expect(out.stderr).toContain('If the standby is also unreachable, stop and ask the host operator to restore access.')
     }
   }, 30_000)
 

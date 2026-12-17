@@ -2142,9 +2142,9 @@ function boundMissHint(reason, url) {
   return undefined
 }
 
-/** Resends ran out: the task may or may not have landed, and the same id is the safe way to try again. */
+/** Resends ran out: the task may have landed. Retry with the same id, identity and home. */
 function notConfirmed(body, attempt) {
-  console.error(`[${String(body.task_id)}] not confirmed after ${String(attempt + 1)} attempt${attempt === 0 ? '' : 's'} — resend safely with: --task ${String(body.task_id)}${body.wait === true ? ' --sync' : ''}`)
+  console.error(`[${String(body.task_id)}] not confirmed after ${String(attempt + 1)} attempt${attempt === 0 ? '' : 's'} — using the original CLI identity and home, resend safely with: --task ${String(body.task_id)}${body.wait === true ? ' --sync' : ''}`)
 }
 
 /**
@@ -2716,6 +2716,10 @@ void main().catch(error => {
   const code = error?.cause?.code
   if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EHOSTUNREACH' || code === 'ETIMEDOUT') {
     console.error(`cannot reach host ${home()} (${String(code)}) — is DSH running there? set --home or $A2A_HOME`)
+    if (cmd === 'route' || cmd === 'whoami') {
+      console.error('For a new task, check a separately enrolled standby: A2A_CLI_HOME="<standby-profile>" a2a-net whoami --home "<standby-url>" --json')
+      console.error('If the standby is also unreachable, stop and ask the host operator to restore access.')
+    }
   } else {
     console.error(String(error))
   }
