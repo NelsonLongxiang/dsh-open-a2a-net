@@ -2535,14 +2535,29 @@ async function main() {
       const out = await replyOf(res)
       if (res.status === 401 || res.status === 403) {
         if (hasStructuredRefusal(out)) {
-          if (has('--json')) { console.log(JSON.stringify(out, null, 2)); process.exitCode = 1; return }
-          die(`[route --check] refused: ${String(out.error)}${nextLine('route --check', out)}`)
+          const refusal = {
+            ok: false,
+            ...(typeof out.code === 'string' && out.code !== '' ? { code: out.code } : {}),
+            error: String(out.error ?? 'refused'),
+            next: out.next.trim(),
+          }
+          if (has('--json')) { console.log(JSON.stringify(refusal, null, 2)); process.exitCode = 1; return }
+          die(`[route --check] refused: ${refusal.error}${nextLine('route --check', refusal)}`)
         }
         die(keyHint(res.status))
       }
       if (res.status !== 200 || out?.checked !== true) {
-        if (has('--json')) { console.log(JSON.stringify(out, null, 2)); process.exitCode = 1; return }
-        die(`[route --check] ${home()} did not return a forward-check report (HTTP ${String(res.status)}${out?.error ? `: ${String(out.error)}` : ' — upgrade host, #57 S1'})${nextLine('route --check', out)}`)
+        // Older hosts without `forward-check` fall into the default `cli-deposit` branch and return HTTP 200 `{ ok: true, deposits: [...] }`.
+        // Never echo raw host bodies when a valid preflight structure is absent: emit only a fixed CLI-constructed upgrade hint.
+        const unsupported = {
+          ok: false,
+          checked: false,
+          code: 'forward-check-unsupported',
+          error: `${home()} did not return a forward-check report (HTTP ${String(res.status)})`,
+          next: 'Upgrade the home host to a build supporting cli-deposit action "forward-check" (#57 S1), then retry a2a route --check.',
+        }
+        if (has('--json')) { console.log(JSON.stringify(unsupported, null, 2)); process.exitCode = 1; return }
+        die(`[route --check] ${unsupported.error} — upgrade host (#57 S1)\n[route --check] next: ${unsupported.next}`)
       }
       if (has('--json')) {
         console.log(JSON.stringify(out, null, 2))

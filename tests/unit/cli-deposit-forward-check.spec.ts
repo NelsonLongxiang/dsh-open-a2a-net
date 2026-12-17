@@ -3,8 +3,11 @@
  * #57 S1: unit tests for signed `cli-deposit` `forward-check` verification and admin face boundaries.
  */
 import { describe, expect, it, vi } from 'vitest'
+import { spawn } from 'node:child_process'
 import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -173,5 +176,83 @@ describe('#57 S1 cli-deposit forward-check signature and admin face', () => {
     const cli = readFileSync(join(process.cwd(), 'cli/a2a.mjs'), 'utf8')
     expect(cli).toContain("['a2a-forward-check', id.handle, team, ts]")
     expect(cli).toContain("['a2a-forward-check/2', id.handle, team, ts, audience]")
+  })
+
+  it('mixed-version old host returning default cli-deposit deposits never leaks other CLI deposits in --json or text mode', async () => {
+    const leakedHandle = 'victim-cli/deadbeefcafebabe'
+    const leakedName = 'victim-cli-secret-name'
+    const leakedPublishedAt = 1797500000123
+    const leakedExpiresAt = 1797672800456
+    const oldHostPayload = {
+      ok: true,
+      deposits: [
+        {
+          handle: leakedHandle,
+          name: leakedName,
+          publishedAt: leakedPublishedAt,
+          expiresAt: leakedExpiresAt,
+          cardUrl: '/.well-known/agent-card.json',
+        },
+      ],
+    }
+    const server = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        const body = JSON.stringify(oldHostPayload)
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+        res.end(body)
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const hostUrl = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`
+
+    const cliHome = mkdtempSync(join(tmpdir(), 'cli-fwdchk-oldhost-'))
+    const { privateKey } = generateKeyPairSync('ed25519')
+    writeFileSync(join(cliHome, 'cli.json'), JSON.stringify({
+      name: 'caller-cli',
+      uuid: '0123456789abcdef',
+      handle: 'caller-cli/0123456789abcdef',
+      home: hostUrl,
+      privateKeyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }),
+    }), { mode: 0o600 })
+
+    const cliPath = join(process.cwd(), 'cli/a2a.mjs')
+    const runCli = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+      const child = spawn(process.execPath, [cliPath, ...args], {
+        env: { PATH: process.env.PATH ?? '', HOME: cliHome, A2A_CLI_HOME: cliHome, A2A_HOME: hostUrl },
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', chunk => { stdout += String(chunk) })
+      child.stderr.on('data', chunk => { stderr += String(chunk) })
+      child.on('close', code => resolve({ code: code ?? -1, stdout, stderr }))
+    })
+
+    try {
+      const forbidden = ['deposits', leakedHandle, leakedName, String(leakedPublishedAt), String(leakedExpiresAt)]
+
+      const jsonOut = await runCli(['route', '--check', 'beta/canvas/ops', '--json'])
+      expect(jsonOut.code).toBe(1)
+      expect(jsonOut.stderr).toBe('')
+      const parsed = JSON.parse(jsonOut.stdout) as Record<string, unknown>
+      expect(Object.keys(parsed).sort()).toEqual(['checked', 'code', 'error', 'next', 'ok'])
+      expect(parsed).toMatchObject({ ok: false, checked: false, code: 'forward-check-unsupported' })
+      for (const token of forbidden) {
+        expect(jsonOut.stdout).not.toContain(token)
+        expect(jsonOut.stderr).not.toContain(token)
+      }
+
+      const textOut = await runCli(['route', '--check', 'beta/canvas/ops'])
+      expect(textOut.code).toBe(1)
+      expect(textOut.stdout).toBe('')
+      expect(textOut.stderr).toContain('did not return a forward-check report (HTTP 200)')
+      expect(textOut.stderr).toContain('Upgrade the home host')
+      for (const token of forbidden) {
+        expect(textOut.stdout).not.toContain(token)
+        expect(textOut.stderr).not.toContain(token)
+      }
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
   })
 })
