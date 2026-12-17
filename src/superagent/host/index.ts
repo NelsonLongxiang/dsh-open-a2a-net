@@ -45,6 +45,7 @@ import { consentPayloadHash, type ConsentKind } from './consent-gate.ts'
 import { SettingsHistory } from './settings-history.ts'
 import { hostPackageDriftDetail } from './host-package-drift.ts'
 import { sessionLogHealthProblems } from './session-log-health.ts'
+import { orphanSubprocessDetail } from './orphan-subprocess.ts'
 import { recentScoreNotes } from './recent-scores.ts'
 import { DeliverableBook, parseDeliverable, type ReadyDelivery, type DeliverableInput, type DeliverableRow, type DeliveryIntegration, type PendingDelivery } from './deliverables.ts'
 import { HealthReminders, HEALTH_TICK_MS, HOLD_IGNORE_MS, HOLD_OTHER_MS, cleanName, type HealthHoldRow, type HealthProblem, type ReceiptUnsettledDedupRow } from './health-reminders.ts'
@@ -8131,6 +8132,16 @@ export class SuperagentHost {
         detail: hostPackageDriftDetail(hostPkg),
       })
     }
+    // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. Report only; never clean.
+    const orphans = this.d.orphanSubprocess?.()
+    if (orphans !== undefined && orphans.orphaned) {
+      out.push({
+        code: 'orphan-subprocess-scopes',
+        title: orphans.hostPids.join(','),
+        count: orphans.count,
+        detail: orphanSubprocessDetail(orphans),
+      })
+    }
     if (this.settingsValue.idleSweep === true) out.push(...this.idleSweep(now))
     // A short id says nothing to the owner: a problem about a session carries its seat name or title when there is one
     // (owner decision card 2026-11-23). The key stays the session id, so a rename never raises a problem anew.
@@ -8308,6 +8319,8 @@ export class SuperagentHost {
     if (this.d.hostPackageDrift !== undefined) put('hostPackage', () => this.d.hostPackageDrift!())
     // #990: read-only session log size health reading (`statSync` metadata only).
     if (this.d.sessionLogHealth !== undefined) put('sessionLogs', () => this.d.sessionLogHealth!().reading)
+    // #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone.
+    if (this.d.orphanSubprocess !== undefined) put('orphanSubprocess', () => this.d.orphanSubprocess!())
     put('threads', () => {
       // Workbench replies grouped by thread once, instead of a pass over every message for each thread.
       const repliesByThread = new Map<string, StoredMessage[]>()

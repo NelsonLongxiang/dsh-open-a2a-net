@@ -55,6 +55,7 @@ export type A2aNetKey =
   | 'team.healthHostPackageMismatch'
   | 'team.healthSessionLogOversized'
   | 'team.healthSessionLogTotalOversized'
+ | 'team.healthOrphanSubprocess'
   | 'team.healthMcpNoSeat'
   | 'team.healthMcpUnavailable'
   | 'team.healthExtraToolMissingServer'
@@ -163,6 +164,7 @@ export const zh: Record<A2aNetKey, string> = {
   'team.healthHostPackageMismatch': '全局宿主包 {pkg} 磁盘版本与运行中宿主不一致（{detail}），可能导致 run_code 报 bootstrap protocol mismatch；只读检测不会自动回装，请按回装命令对齐版本',
   'team.healthSessionLogOversized': '会话 {session} 日志过大（{detail}），长期加载会推高宿主 V8 堆内存并引发 OOM',
   'team.healthSessionLogTotalOversized': '宿主已加载会话日志总量过高（{detail}），多个中型长活会话叠加会推高宿主 V8 堆内存并引发 OOM',
+  'team.healthOrphanSubprocess': '已退出的宿主 {hosts} 遗留了 {count} 个 run_code 子进程 scope（{detail}）；只读检测不会自动清理，请确认无会话在用后人工处理',
   'team.healthMcpNoSeat': '团队 MCP 服务器 {server} 还用不了：团队里还没有带席位 id 的成员，市场只给名册里的席位发令牌',
   'team.healthMcpUnavailable': '团队 MCP 服务器 {server} 换不到席位令牌，成员对它的调用会失败（详情见团队页健康）',
   'team.healthExtraToolMissingServer': 'extraTools 引用的 MCP 服务器 {server} 没有已注册工具（{detail}）；配置与连接状态未知，请核对 DSH MCP 设置及工具发现状态',
@@ -284,6 +286,7 @@ export const en: Record<A2aNetKey, string> = {
   'team.healthHostPackageMismatch': 'Global host package {pkg} on disk disagrees with the running host ({detail}), which can make run_code fail with bootstrap protocol mismatch; read-only check never auto-reinstalls',
   'team.healthSessionLogOversized': 'Session {session} log is oversized ({detail}); keeping large logs loaded grows V8 heap toward OOM',
   'team.healthSessionLogTotalOversized': 'Combined loaded session logs are oversized ({detail}); multiple medium live sessions together grow V8 heap toward OOM',
+  'team.healthOrphanSubprocess': 'Exited host {hosts} left {count} run_code subprocess scope(s) behind ({detail}); read-only check never cleans up, confirm no session uses them and handle by hand',
   'team.healthMcpNoSeat': 'Team MCP server {server} is not usable yet: no team member has a seat id, and the market issues tokens only to seats in the roster',
   'team.healthMcpUnavailable': 'Team MCP server {server}: no seat token can be had, so members\' calls to it fail (details in the team health)',
   'team.healthExtraToolMissingServer': 'extraTools MCP server {server} has no registered tools ({detail}); configuration and connection state are unknown; check DSH MCP settings and tool discovery',

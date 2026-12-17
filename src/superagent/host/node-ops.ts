@@ -23,6 +23,7 @@ import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFil
 import { declarationStatus, integrityOf, planDeclaration, profileDirOf, type DeclareAs } from './node-declaration.ts'
 import { captureRunningHost, checkHostPackageDrift, type HostPackageDriftReading } from './host-package-drift.ts'
 import type { SessionLogHealthReading } from './session-log-health.ts'
+import { checkOrphanSubprocessScopes, type OrphanSubprocessReading } from './orphan-subprocess.ts'
 import { forEachJsonlTailLine } from './jsonl-tail.ts'
 import { dirname, join, resolve, sep } from 'node:path'
 
@@ -52,6 +53,8 @@ export interface NodeOpsPaths {
   readonly hostPackageDrift?: () => HostPackageDriftReading
   /** #990: read-only session log size & RSS summary (`statSync` only) reported by `NodeOps.status()`. */
   readonly sessionLogHealth?: () => SessionLogHealthReading
+  /** #1447: read-only check for `dsh-subprocess-<pid>-*` scopes whose parent host is gone. */
+  readonly orphanSubprocess?: () => OrphanSubprocessReading
 }
 
 /**
@@ -126,6 +129,7 @@ export function unpackedTreeRefusal(root: string): string | undefined {
 export class NodeOps {
   private busy = false
   private readonly readHostPackageDrift: () => HostPackageDriftReading
+  private readonly readOrphanSubprocess: () => OrphanSubprocessReading
 
   /**
    * @param paths - the running package root and the node-ops directory.
@@ -138,6 +142,7 @@ export class NodeOps {
       const running = captureRunningHost()
       this.readHostPackageDrift = () => checkHostPackageDrift(running)
     }
+    this.readOrphanSubprocess = paths.orphanSubprocess ?? (() => checkOrphanSubprocessScopes())
   }
 
   private get backups(): string { return join(this.paths.dir, 'backups') }
@@ -229,6 +234,7 @@ export class NodeOps {
       busy: this.busy, backups: this.listBackups(), last, declaration: this.declarationWithMarker(version),
       hostPackage: this.readHostPackageDrift(),
       ...(this.paths.sessionLogHealth !== undefined ? { sessionLogs: (() => { try { return this.paths.sessionLogHealth!() } catch { return undefined } })() } : {}),
+      orphanSubprocess: this.readOrphanSubprocess(),
     }
   }
 
