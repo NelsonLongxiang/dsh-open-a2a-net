@@ -105,13 +105,15 @@ describe('#990 CliDepositStore orphaned handle pruning', () => {
 
     // Expire more than CLI_TOMBSTONE_CAP + CLI_NEXT_SEQ_CAP handles, mailing each one.
     const total = CLI_NEXT_SEQ_CAP + CLI_TOMBSTONE_CAP + 12
-    for (let i = 1; i <= total; i++) {
-      const handle = makeHandle(i)
-      expect(store.deposit(signedCliCard(handle, clock + 86_400_000)).ok).toBe(true)
-      store.mail(handle, 'peer/1', `payload-${String(i)}`)
-      clock += CLI_DEPOSIT_TTL_MS + 10
-      expect(store.get(handle)).toBeUndefined()
-    }
+    store.batch(() => {
+      for (let i = 1; i <= total; i++) {
+        const handle = makeHandle(i)
+        expect(store.deposit(signedCliCard(handle, clock + 86_400_000)).ok).toBe(true)
+        store.mail(handle, 'peer/1', `payload-${String(i)}`)
+        clock += CLI_DEPOSIT_TTL_MS + 10
+        expect(store.get(handle)).toBeUndefined()
+      }
+    })
 
     const persisted = JSON.parse(readFileSync(file, 'utf8')) as {
       deposits: unknown[]

@@ -11,11 +11,14 @@ import { tarFiles, compareReviewerManifest } from '../../scripts/release-file-ma
 import { fixtureTar } from '../fixtures/fixture-tar.mjs'
 const repo = process.cwd()
 const hash = (b: Buffer, a: string) => createHash(a).update(b).digest('hex')
+// Read-only candidate facts are identical across every fixture; resolve them once instead of spawning git twice per case.
+const candidateSha=spawnSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).stdout.trim()
+const candidatePkg=JSON.parse(spawnSync('git',['show',candidateSha+':package.json'],{cwd:repo,encoding:'utf8'}).stdout)
 function fixture(badPath = false) {
  const dir=mkdtempSync(join(tmpdir(),'release-audit-'))
  mkdirSync(join(dir,'package'));mkdirSync(join(dir,'mirror-readback'))
- const sha=spawnSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).stdout.trim()
- const pkg=JSON.parse(spawnSync('git',['show',sha+':package.json'],{cwd:repo,encoding:'utf8'}).stdout)
+ const sha=candidateSha
+ const pkg=candidatePkg
  writeFileSync(join(dir,'package/package.json'),JSON.stringify(pkg))
  if(badPath){mkdirSync(join(dir,'package/__pycache__'));writeFileSync(join(dir,'package/__pycache__/x.pyc'),'bad')}
  const tar=fixtureTar(['-czf','release.tgz','package'],{cwd:dir,encoding:'utf8'})

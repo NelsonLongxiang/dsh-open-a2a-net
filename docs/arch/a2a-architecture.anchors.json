@@ -7,7 +7,7 @@
     "src/faces/admin.ts": "6ac5115a545e45804438a3f21336aeab21a8080c1ac8b683cbc423ac529f0713",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
-    "src/cli-deposit.ts": "f4aae7a18ee7f9f6f5ac2da4ca68d438f08257a2e881e41cc74d6264fd31e22a",
+    "src/cli-deposit.ts": "5e01e3077385fb54be50241516f0273dad3b180d9ca8ae62ae3b1de851afb80e",
     "nexus-stage/src/workbench.ts": "807fdf1ac5f4433430e01a69b34f8a70d49cabcb296deaec35c85ea2cefc5d9b",
     "nexus-stage/src/federation.ts": "077c68417f38ea157d405a80322e4c08e94d97ce7ce7d76856cb32c63b96dae7",
     "nexus-stage/src/planning-relayout.ts": "7ce77ba2bc95fcbee62af752f22969b726511d8988133e74123a5e04a7a6a571",

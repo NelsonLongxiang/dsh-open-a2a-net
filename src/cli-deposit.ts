@@ -310,10 +310,35 @@ export class CliDepositStore {
   private receiptCommits:ReceiptMailboxCommit[]=[]
   private receiptCommitsCorrupt=false
   private now: () => number
+  /** >0 while inside batch(): mutations coalesce into one synchronous commit at batch exit. */
+  private batchDepth = 0
+  private batchDirty = false
 
   constructor(private readonly path: string, options?: { now?: () => number }) {
     this.now = options?.now ?? (() => Date.now())
     this.restore()
+  }
+
+  /**
+   * Run a synchronous sequence of deposit/mail/revoke/sweep mutations with one atomic commit on exit.
+   * Single calls outside batch() keep their immediate synchronous commit contract; receipt-journal writes stay immediate.
+   */
+  batch<T>(fn: () => T): T {
+    this.batchDepth += 1
+    try {
+      return fn()
+    } finally {
+      this.batchDepth -= 1
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false
+        this.persist()
+      }
+    }
+  }
+
+  private requestPersist(): void {
+    if (this.batchDepth > 0) this.batchDirty = true
+    else this.persist()
   }
 
   /** Deposit (or refresh) one CLI card. TTL is clamped to the 4h ruling. */
@@ -347,7 +372,7 @@ export class CliDepositStore {
     const row: CliDeposit = { handle, name, cardJson, depositedAt: at, expiresAt: at + ttl }
     this.deposits.set(handle, row)
     this.pruneTombstones()
-    this.persist()
+    this.requestPersist()
     return { ok: true, handle, expiresAt: row.expiresAt }
   }
 
@@ -356,7 +381,7 @@ export class CliDepositStore {
     if (had) {
       this.dropOrphanedHandle(handle)
       this.pruneOrphanedNextSeq()
-      this.persist()
+      this.requestPersist()
     }
     return had
   }
@@ -446,7 +471,7 @@ export class CliDepositStore {
     // gh#113: the cap still holds, but what it pushes out is counted, not lost silently.
     if (list.length > MAILBOX_CAP) this.dropped.set(handle, (this.dropped.get(handle) ?? 0) + list.length - MAILBOX_CAP)
     this.mailbox.set(handle, list.slice(0, MAILBOX_CAP))
-    this.persist()
+    this.requestPersist()
     return list.slice(MAILBOX_CAP)
   }
 
@@ -577,18 +602,27 @@ export class CliDepositStore {
 
   private sweep(): void {
     const now = this.now()
+    let dirty = false
     for (const [handle, row] of this.deposits) {
-      if (row.expiresAt <= now && row.expiredAt === undefined) this.markExpired(row)
+      if (row.expiresAt <= now && row.expiredAt === undefined) {
+        this.markExpired(row, false)
+        dirty = true
+      }
     }
+    if (dirty) this.pruneAndPersist()
   }
 
-  /** Mark one row expired (tombstone) and persist. */
-  private markExpired(row: CliDeposit): CliDeposit {
+  /** Mark one row expired (tombstone) and persist unless the caller batches the sweep. */
+  private markExpired(row: CliDeposit, persist = true): CliDeposit {
     const tomb: CliDeposit = { ...row, expiredAt: this.now() }
     this.deposits.set(tomb.handle, tomb)
-    this.pruneTombstones()
-    this.persist()
+    if (persist) this.pruneAndPersist()
     return tomb
+  }
+
+  private pruneAndPersist(): void {
+    this.pruneTombstones()
+    this.requestPersist()
   }
 
   /** #990: whether an unfinished receipt commit still references `handle`'s mailbox. */
