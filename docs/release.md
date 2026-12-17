@@ -11,6 +11,16 @@
 
 ### 升级注意（含破坏性变化）
 
+- **冷唤醒保护默认启用（#990）**。未配置的 `wakeMaxConcurrent` 从 `0`（不限并发）变为 `1`，`wakeMaxLogMiB` 从 `0`（不限制日志大小）变为 `50` MiB，并默认采用 `wakeOverLimitPolicy: queue`。超过日志上限的席位在后台排队，路由唤醒会直接拒绝并给出恢复步骤。未配置的 `wakeMemoryBudgetMiB` 从 `0`（不限制 RSS）变为主机物理内存的 40%（向下取整到 MiB，最低 1 MiB）。宿主进程 RSS 达到该上限时暂停发起新的唤醒。
+  - 显式值（包括 `0`）仍优先。只配置了一部分键的节点会采用其余键的新默认值。例如，仅配置 `wakeMaxLogMiB` 的节点仍保留自己的日志上限，但会采用并发 `1` 和 40% RSS 上限。显式设置 `wakeMaxLogMiB` 且未写 `wakeOverLimitPolicy` 时，仍按 `skip` 处理。
+  - 如需恢复原来的三个无上限默认值，在插件配置中一次性设置以下三项并重新加载配置。
+
+    ```yaml
+    wakeMaxLogMiB: 0
+    wakeMaxConcurrent: 0
+    wakeMemoryBudgetMiB: 0
+    ```
+
 - **删除空的 `./invariant` 伴生导出（#1451）**：默认 `cordis.patch.yml` 从未挂载该空注册插件；若有自定义组合显式挂载了 `@nelsonlongxiang/dsh-open-a2a-net/invariant`，升级前请移除该挂载项，否则会报导出不存在。客户端入口类型改为窄化的本地结构，兼容 DSH `0.2.2-rc.5` 与 `0.3.0-rc.3`，不改 PTC 协议。
 
 - **作废记录区分浏览器与代理令牌，降级会丢后者（#1210，#1212）**：`tasks.json` 里回执容量的作废记录现在如实写 `by: 'owner-browser'` 或 `by: 'owner-delegate'`（带 `delegateId`）。降级到不含本改动的旧版本后，旧版本在下次写 `tasks.json` 时会丢掉 `by: 'owner-delegate'` 的记录；属主代理审计文件不受影响。此前的记录不回填，不论当时走哪条路都写着 `owner-browser`。

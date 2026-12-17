@@ -9,6 +9,7 @@ import { mkdtempSync, cleanupBeforeTempDirs } from '../temp-dirs.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
+import { totalmem } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -2652,10 +2653,10 @@ describe('a2a plugin module surface', () => {
       wakeExcludeSessions: [],
       sessionLogWarnMiB: 50,
       sessionLogTotalWarnMiB: 100,
-      wakeMaxLogMiB: 0,
-      wakeOverLimitPolicy: 'skip',
-      wakeMaxConcurrent: 0,
-      wakeMemoryBudgetMiB: 0,
+      wakeMaxLogMiB: 50,
+      wakeOverLimitPolicy: 'queue',
+      wakeMaxConcurrent: 1,
+      wakeMemoryBudgetMiB: Math.max(1, Math.floor(totalmem() * 0.4 / (1024 * 1024))),
       parkedFollowupGraceMs: 60_000,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',

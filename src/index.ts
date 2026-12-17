@@ -49,7 +49,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -1392,14 +1392,17 @@ export function apply(ctx: Context, bootConfig: Config): void {
     maxConcurrent: config.wakeMaxConcurrent ?? 0,
     memoryBudgetMiB: config.wakeMemoryBudgetMiB ?? 0,
   })
-  // Global wake coordinator (#990): per-id single-flight + optional global concurrency cap (`0` = unlimited default,
-  // preserving original parallel wakes across distinct ids; `1` = serialize one session at a time) + foreground
-  // priority + RSS memory budget (holding queued wakes until RSS recovers).
+  // Global wake coordinator (#990): per-id single-flight, a shared concurrency cap, and foreground priority.
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
     readLogSizeBytes: sessionLogSizeBytes,
-    startMaterialize: materialize,
+    startMaterialize: id => {
+      const live = liveRoots.get(id)
+      return live === undefined ? materialize(id) : Promise.resolve(live)
+    },
+    canStartQueued: (id, path) => archivedSessionFilter()?.(id) !== true
+      && (path === 'route' || (joinedSessions.has(id) && !liveRoots.has(id))),
   })
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
@@ -1500,7 +1503,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
       if (!admission.allow) {
         wakeCoordinator.recordBlocked(id, 'route', admission)
         logger.warn(`a2a: route wake blocked for ${id8(id)} (${admission.reason}): ${admission.detail}`)
-        return { kind: 'blocked', reason: admission.reason, detail: admission.detail }
+        return { kind: 'blocked', reason: admission.reason, detail: wakeRefusalText(admission.reason, admission.detail) }
       }
     } else {
       // Canvas teams wake their first admissible cold joined member (preferring normal-sized members over
@@ -1530,7 +1533,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         if (firstBlocked !== undefined) {
           wakeCoordinator.recordBlocked(firstBlocked.id, 'route', firstBlocked.admission)
           logger.warn(`a2a: route wake blocked for ${id8(firstBlocked.id)} (${firstBlocked.admission.reason}): ${firstBlocked.admission.detail}`)
-          return { kind: 'blocked', reason: firstBlocked.admission.reason, detail: firstBlocked.admission.detail }
+          return { kind: 'blocked', reason: firstBlocked.admission.reason, detail: wakeRefusalText(firstBlocked.admission.reason, firstBlocked.admission.detail) }
         }
         return runsArchived(team, skipId) ? { kind: 'archived' } : { kind: 'no-match' }
       }
@@ -2170,6 +2173,19 @@ export function apply(ctx: Context, bootConfig: Config): void {
         )
       reconcileFailures.set(id, { attempts, nextRetryAt: Date.now() + backoff, error, needsRepair })
     }
+    const parkBackgroundWake = (id: string, path: 'boot' | 'reconcile'): void => {
+      // The pass can continue to inspect the other seats while the coordinator holds this one.
+      if (wakeCoordinator.hasInFlight(id)) return
+      void materializeOnce(id, path, 'background')?.then(() => {
+        reconcileFailures.delete(id)
+        if (path === 'boot') prewarmStatus.woken += 1
+        else reconcileStatus.woken += 1
+      }).catch(error => {
+        if (ctx.fiber.uid === null || liveRoots.has(id) || !joinedSessions.has(id) || archivedSessionFilter()?.(id) === true) return
+        if (!(error instanceof WakeBlockedError)) recordWakeFailure(id, String(error).slice(0, 200))
+        logger.warn(`a2a: queued ${path} wake of ${id8(id)} failed: ${String(error)}`)
+      })
+    }
     let reconcileCancelled = false
     ctx.effect(() => () => {
       reconcileCancelled = true
@@ -2217,6 +2233,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const admission = wakeCoordinator.check(candidate, 'reconcile')
         if (!admission.allow) {
           skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
+          if (admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
           if (admission.reason === 'memory-budget') {
             memoryBudgetBlocked ??= { id: candidate, admission }
           }
@@ -2246,7 +2263,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         .map(([rowId, row]) => ({ id: rowId, error: row.error, attempts: row.attempts, nextRetryAt: row.nextRetryAt, needsRepair: row.needsRepair }))
       reconcileStatus.skipped = skippedNow
       if (memoryBudgetBlocked !== undefined && due.length === 0) {
-        wakeCoordinator.recordBlocked(memoryBudgetBlocked.id, 'reconcile', memoryBudgetBlocked.admission)
+        if (config.wakeOverLimitPolicy !== 'queue') wakeCoordinator.recordBlocked(memoryBudgetBlocked.id, 'reconcile', memoryBudgetBlocked.admission)
         reconcileStatus.state = 'paused:memory-budget'
         logger.warn(`reconcile wake paused: ${memoryBudgetBlocked.admission.detail}`)
         schedule(reconcileTick, interval)
@@ -2354,7 +2371,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         // Per-tick rechecks skip ids another path already woke, archived,
         // or left since queuing; the remount listener joins each node the
         // moment its woken agent publishes, and a failed wake keeps the cold
-        // row and its intent. Wake-on-route and manual opens never queue.
+        // row and its intent. Manual opens use the host's Sessions page.
         prewarmCancelled = false
         const ids = joinedSessions.list()
         prewarmStatus.state = 'draining'
@@ -2378,10 +2395,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const id = ids[index++]!
           const admission = wakeCoordinator.check(id, 'boot')
           if (!admission.allow) {
-            wakeCoordinator.recordBlocked(id, 'boot', admission)
+            const queued = admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue'
+            if (queued) parkBackgroundWake(id, 'boot')
+            else wakeCoordinator.recordBlocked(id, 'boot', admission)
             prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
-            logger.warn(`boot wake of ${id} skipped (${admission.reason}): ${admission.detail}`)
-            if (admission.reason === 'memory-budget') {
+            logger.warn(`boot wake of ${id} ${queued ? 'queued' : 'skipped'} (${admission.reason}): ${admission.detail}`)
+            if (!queued && admission.reason === 'memory-budget') {
               prewarmStatus.state = 'paused:memory-budget'
               return
             }
@@ -4057,7 +4076,9 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (wake.kind === 'flight') {
       return wake.flight.then(
         agent => routeIntoAgentFor(agent, team, message, caller, taskId, proofClause, buildHeader, localFrom, onSteered, callerKey),
-        (error: unknown) => ({ ok: false, error: `waking the session for team "${team}" failed: ${String(error)}` }) as const,
+        (error: unknown) => ({ ok: false, error: error instanceof WakeBlockedError
+          ? wakeRefusalText(error.reason, error.message)
+          : `waking the session for team "${team}" failed: ${String(error)}` }) as const,
       )
     }
     // Only the bare process team falls back to the live (initiator) agent.
@@ -6340,7 +6361,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         recordActivity('out', team, 'local', false)
         if(error instanceof FollowupAcceptanceUnknown)return{ok:false,error:ACCEPTANCE_UNKNOWN_NOTE,acceptance:'unknown',task_id:taskId,code:-32000}
         const refusal=capacityRefusalOf(error);if(refusal)return{ok:false,error:capacityRefusalNote(refusal),refusal,task_id:taskId,code:-32000}
-        return { ok: false, error: `waking or steering the session for team "${team}" failed: ${String(error)}`, code: -32000 }
+        return { ok: false, error: error instanceof WakeBlockedError
+          ? wakeRefusalText(error.reason, error.message)
+          : `waking or steering the session for team "${team}" failed: ${String(error)}`, code: -32000 }
       }
     }
     const wait = routeIntoAgent(team, message, callerSession ?? session, taskId, undefined, undefined, originAgentId)

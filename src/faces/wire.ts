@@ -43,6 +43,7 @@ import { withResponseFields } from '../response-fields.ts'
 import type {RequestRecoveryRuntime} from '../request-recovery-runtime.ts'
 import type {RecoveryBinding,RecoveryClaim} from '../request-recovery.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE, withinRouteBodyCap } from '../transport-caps.ts'
+import { WakeBlockedError, wakeRefusalText } from '../wake-guard.ts'
 
 /**
  * #282 S1 (peer wire face): one concrete next step for each refusal the peer routes give
@@ -1479,7 +1480,9 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
               wakePending = true
               void wake.flight.then(deliver, (error: unknown) => {
                 journalSlot?.()
-                refuseNoWait(`waking the session for team "${team}" failed: ${String(error)}`)
+                refuseNoWait(error instanceof WakeBlockedError
+                  ? wakeRefusalText(error.reason, error.message)
+                  : `waking the session for team "${team}" failed: ${String(error)}`)
               })
               return
             }
