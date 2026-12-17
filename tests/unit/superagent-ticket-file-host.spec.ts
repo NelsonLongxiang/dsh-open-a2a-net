@@ -182,7 +182,7 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       const { triggerId } = f.h.request('Ordinary work with malformed input') as { triggerId: string }
       f.h.pass()
       const item = { trigger_id: triggerId, kind: 'accept', title: 'Ordinary work', scope: 'No files', reason: 'fixture', member: sender }
-      const refused = { ok: false, code: 'file-delivery-arguments', error: expect.stringContaining('omit delivery_from') }
+      const refused = { ok: false, code: 'file-delivery-arguments', error: expect.stringMatching(/omit delivery_from/i) }
       expect(routeItem(f.h, { ...item, delivery_from: null })).toMatchObject(refused)
       expect(routeItem(f.h, { ...item, kind: 'ignore', delivery_from: 'valid-looking-id' })).toMatchObject(refused)
       const { ticket_id: ticketId } = routeItem(f.h, item)
