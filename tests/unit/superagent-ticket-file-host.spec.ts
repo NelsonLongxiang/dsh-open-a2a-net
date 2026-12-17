@@ -146,7 +146,7 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(f.sent.filter(([,text]) => text.startsWith('[superagent ticket file references;'))).toHaveLength(1)
       const request = f.h.request('Consume the approved delivery') as { triggerId:string }; f.h.pass()
       const next = routeItem(f.h,{ trigger_id:request.triggerId,kind:'accept',title:'Artifact consumer',scope:'Read the isolated fixture',reason:'fixture',member:sender }).ticket_id as string
-      expect(await f.call('superagent_assign',router,{ ticket_id:next,member:stranger,delivery_from:d.id })).toMatchObject({ ok:false,code:'file-delivery-recipient' })
+      expect(await f.call('superagent_assign',router,{ ticket_id:next,member:stranger,delivery_from:d.id })).toMatchObject({ ok:false,code:'file-delivery-recipient',error:expect.stringContaining('omit delivery_from and retry') })
       expect(await f.call('superagent_assign',router,{ ticket_id:next,member:receiver,delivery_from:d.id })).toMatchObject({ ok:true,delivery:{ id:d.id } })
       await vi.waitFor(() => expect(f.h.executor.bindingFor(receiver,next)).toBeDefined())
       expect(f.sent.some(([who,text]) => who===receiver && text.startsWith('[superagent assignment]') && text.includes(d.files[0].ref))).toBe(true)
@@ -155,6 +155,44 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'ready',summary:'Synthetic artifact',files:[f.path],file_to:receiver})).toMatchObject({ok:true,delivery:{id:d.id,state:'fetched'},notificationAttempted:false})
     } finally { await f.h.stop() }
   })
+  it.each(['', ' \t\n\u3000'])('accepts and reassigns without attachments for delivery_from=%j', async deliveryFrom => {
+    const f = await team()
+    try {
+      const checkDelivery = vi.spyOn(f.h.ticketFileHost, 'canDispatch')
+      const assignWithDelivery = vi.spyOn(f.h.ticketFileHost, 'assign')
+      const { triggerId } = f.h.request('Ordinary work without attachments') as { triggerId: string }
+      f.h.pass()
+      const item = { trigger_id: triggerId, kind: 'accept', title: 'Ordinary work', scope: 'No files', reason: 'fixture', member: sender }
+      const accepted = await f.call('superagent_route', router, { items: [{ ...item, delivery_from: deliveryFrom }] })
+      expect(accepted).toMatchObject({ ok: true, results: [{ ok: true, ticket_id: expect.any(String) }] })
+      const ticketId = accepted.results[0].ticket_id as string
+      const assigned = await f.call('superagent_assign', router, { ticket_id: ticketId, member: receiver, delivery_from: deliveryFrom })
+      expect(assigned).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(f.h.executor.bindingFor(receiver, ticketId)).toBeDefined())
+      expect(checkDelivery).not.toHaveBeenCalled()
+      expect(assignWithDelivery).not.toHaveBeenCalled()
+      expect(assigned).not.toHaveProperty('delivery')
+      expect(f.store.grantsBy(sender)).toEqual([])
+    } finally { await f.h.stop() }
+  })
+
+  it('refuses malformed delivery selectors before accepting or assigning ordinary work', async () => {
+    const f = await team()
+    try {
+      const { triggerId } = f.h.request('Ordinary work with malformed input') as { triggerId: string }
+      f.h.pass()
+      const item = { trigger_id: triggerId, kind: 'accept', title: 'Ordinary work', scope: 'No files', reason: 'fixture', member: sender }
+      const refused = { ok: false, code: 'file-delivery-arguments', error: expect.stringMatching(/omit delivery_from/i) }
+      expect(routeItem(f.h, { ...item, delivery_from: null })).toMatchObject(refused)
+      expect(routeItem(f.h, { ...item, kind: 'ignore', delivery_from: 'valid-looking-id' })).toMatchObject(refused)
+      const { ticket_id: ticketId } = routeItem(f.h, item)
+      expect(ticketId).toEqual(expect.any(String))
+      const assign = vi.spyOn(f.h, 'assignTicket')
+      await expect(f.call('superagent_assign', router, { ticket_id: ticketId, member: receiver, delivery_from: null })).rejects.toThrow(/delivery_from.*must be a string/)
+      expect(assign).not.toHaveBeenCalled()
+    } finally { await f.h.stop() }
+  })
+
   it('rejects unapproved same-team, foreign target, other held identity, missing scope and non-delivery states before grants', async () => {
     const f = await team()
     try {
@@ -209,7 +247,7 @@ describe('#983 local ordinary report/file_fetch/dispatch contract', () => {
       expect(await f.call('a2a_file_fetch',receiver,{ref:out.delivery.files[0].ref})).toMatchObject({ok:true})
       expect(await f.call('a2a_ticket_report',sender,{ticket_id:f.ticket,state:'progress',summary:'Stale source assignment',files:[f.path],file_to:receiver,delivery_key:'new-after-ready'})).toMatchObject({ok:false,code:'file-delivery-not-granted'})
       const asked=f.h.request('Accept the approved artifact consumer') as {triggerId:string}; f.h.pass()
-      expect(routeItem(f.h,{trigger_id:asked.triggerId,kind:'accept',title:'Wrong receiver',scope:'fixture',reason:'fixture',member:stranger,delivery_from:out.delivery.id})).toMatchObject({ok:false,code:'file-delivery-recipient'})
+      expect(routeItem(f.h,{trigger_id:asked.triggerId,kind:'accept',title:'Wrong receiver',scope:'fixture',reason:'fixture',member:stranger,delivery_from:out.delivery.id})).toMatchObject({ok:false,code:'file-delivery-recipient',error:expect.stringContaining('omit delivery_from and retry')})
       const accepted=routeItem(f.h,{trigger_id:asked.triggerId,kind:'accept',title:'Approved consumer',scope:'fixture',reason:'fixture',member:receiver,delivery_from:out.delivery.id})
       expect(accepted).toMatchObject({ok:true})
       await vi.waitFor(()=>expect(f.h.executor.bindingFor(receiver,accepted.ticket_id as string)).toBeDefined())
