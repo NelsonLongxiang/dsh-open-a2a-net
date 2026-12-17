@@ -55,7 +55,7 @@ caller 解析 → 本机派发 → canvas 远端缝 → 目录派发 → routeVe
 
 ## 不做的事（维持）
 
-- 不绕过 teamScopeRouting / allowlist 之外的任何既有准入——派发主干与 a2a_route 完全同路。
+- 不绕过 teamScope 之外的任何既有准入——派发主干与 a2a_route 完全同路。
 - 不在远端节点上做任何本地唤醒（与 0.6.6 远端成员语义一致）。
 - HTTP 等待上限 20s（`AbortSignal.timeout`），远低于 routeTimeoutMs——本面要的是送达
   确认，不是答案。

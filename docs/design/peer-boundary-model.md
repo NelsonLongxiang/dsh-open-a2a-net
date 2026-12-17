@@ -53,8 +53,10 @@ the anonymous-injection hole (2026-09-02, probed four times live) happened.
 With `teamScope: true` (default), admission depends on the caller’s form.
 
 - **Same-zone session handle (`<zone>/<id8>`)**: the shared-team check uses
-  canvas membership records. When the target is a known session or canvas,
-  the caller must share a team with that target (F5).
+  canvas membership records; a cross-host member of this zone also needs
+  a remote member reference or a bidirectional `canvasOrg` on the peer card.
+  When the target is a known session or canvas, the caller must share a team
+  with that target (F5).
 - **Foreign-zone session handle**: the receiving host checks the canvas remote
   member reference added by its operator. First-contact admission based on the
   caller’s card and its fail-open window were retired in gh#7 (14bcce1).
