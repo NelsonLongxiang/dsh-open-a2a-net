@@ -2495,17 +2495,23 @@ describe('a2a control-route authorization', () => {
 
     it('#1450: Pocket-shaped control requests need a key or authenticated browser owner', async () => {
       const headers = { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin' }
-      const local = await mountWithConnection({}, 'none')
+      for (const config of [{}, { rejectProxiedLoopbackControl: false }]) {
+        const legacy = await mountWithConnection(config, 'none')
+        try {
+          expect(legacy.state(request(headers, '127.0.0.1')).state.status).toBe(200)
+        } finally { await legacy.ctx.fiber.dispose() }
+      }
+      const local = await mountWithConnection({ rejectProxiedLoopbackControl: true }, 'none')
       try {
         expect(local.state(request(headers, '127.0.0.1')).state.status).toBe(403)
         expect(local.route('/__dsh_a2a/join', { ...request(headers, '127.0.0.1'), method: 'POST' }).state.status).toBe(403)
         expect(local.state(request({ host: headers.host }, '127.0.0.1')).state.status).toBe(200)
       } finally { await local.ctx.fiber.dispose() }
-      const keyed = await mountWithConnection({ apiKey: 'fixture-key' }, 'none')
+      const keyed = await mountWithConnection({ apiKey: 'fixture-key', rejectProxiedLoopbackControl: true }, 'none')
       try {
         expect(keyed.state(request({ ...headers, 'x-api-key': 'fixture-key' }, '127.0.0.1')).state.status).toBe(200)
       } finally { await keyed.ctx.fiber.dispose() }
-      const owner = await mountWithConnection()
+      const owner = await mountWithConnection({ rejectProxiedLoopbackControl: true })
       try {
         expect(owner.state(request({ ...proxied().headers, 'x-forwarded-for': undefined } as never, '127.0.0.1')).state.status).toBe(200)
       } finally { await owner.ctx.fiber.dispose() }

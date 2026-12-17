@@ -527,9 +527,11 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // Origin and Sec-Fetch-Site: same-origin, even for CLI requests. Treat
     // that shape as ineligible for socket-only trust. Browser owner proof
     // and the configured key are evaluated separately.
-    if (req.headers.origin !== undefined && req.headers['sec-fetch-site'] === 'same-origin') return false
-    const host = req.headers.host
-    if (host !== undefined && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false
+    if (config.rejectProxiedLoopbackControl === true) {
+      if (req.headers.origin !== undefined && req.headers['sec-fetch-site'] === 'same-origin') return false
+      const host = req.headers.host
+      if (host !== undefined && !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?$/i.test(host)) return false
+    }
     const remote = req.socket.remoteAddress
     return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1'
   }
