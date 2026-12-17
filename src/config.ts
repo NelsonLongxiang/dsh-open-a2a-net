@@ -239,6 +239,12 @@ export interface Config {
    */
   readonly wakeExcludeSessions: string[]
   /**
+   * #990: on-disk compressed session log size warning threshold in MiB (`0` = disabled; default `50`).
+   * Team router/member sessions at or above this threshold raise `session-log-oversized` in Superagent health
+   * and appear in `NodeOps.status()` / `/__dsh_a2a/state` `sessionLogs` without reading log contents.
+   */
+  readonly sessionLogWarnMiB: number
+  /**
    * #990: maximum on-disk session log size in MiB allowed for automatic/route wake (`0` = disabled, default unchanged).
    * Sessions whose newest `session.*.jsonl[.zstd]` exceeds this threshold are skipped or deferred per `wakeOverLimitPolicy`.
    */
@@ -405,6 +411,7 @@ export const Config: s<Config> = s.object({
   wakeReconcileBackoffBaseMs: s.number().default(5_000),
   wakeReconcileMaxBackoffMs: s.number().default(600_000),
   wakeExcludeSessions: s.array(s.string()).default([]),
+  sessionLogWarnMiB: s.union([s.const(0), s.number().min(1)]).default(50),
   wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]).default(0),
   wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
   wakeMaxConcurrent: s.number().min(0).default(0),

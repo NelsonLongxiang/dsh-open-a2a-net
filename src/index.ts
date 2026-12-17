@@ -220,6 +220,7 @@ import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
 import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
 import { registerNodeOpsFace } from './faces/node-ops.ts'
 import { captureRunningHost, checkHostPackageDrift } from './superagent/host/host-package-drift.ts'
+import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
@@ -1402,6 +1403,20 @@ export function apply(ctx: Context, bootConfig: Config): void {
   ctx.effect(() => () => { wakeCoordinator.dispose() }, 'a2a: wake coordinator')
   const materializeOnce = (id: string, path: WakePath = 'route', priority: WakePriority = 'foreground'): Promise<Agent> | undefined =>
     wakeCoordinator.enqueue(id, path, priority)
+  // #990: 30s-cached read-only session log size & RSS health snapshot (`statSync` metadata only, never reads log bodies).
+  const readSessionLogHealth = createCachedSessionLogHealthReader(() => {
+    const mem = process.memoryUsage()
+    return evaluateSessionLogHealth({
+      entries: scanSessionLogList(),
+      isLoaded: id => sessionNodes.has(id) || liveRoots.has(id),
+      isExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
+      warnMiB: config.sessionLogWarnMiB ?? DEFAULT_SESSION_LOG_WARN_MIB,
+      wakeMaxLogMiB: config.wakeMaxLogMiB ?? 0,
+      wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
+      memoryUsage: { rss: readWakeRssBytes(), heapUsed: mem.heapUsed },
+    })
+  })
+  const readSessionLogHealthReading = () => readSessionLogHealth().reading
   // #1416: follow-ups a host exit left queued on an idle session, with no turn to take them.
   const parkedFollowups = new ParkedFollowups(() => config.parkedFollowupGraceMs)
 
@@ -2593,6 +2608,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         toolCallCounts: () => ({ ...toolCallCounts.view(), progressiveDisclosureEnabled: config.superagentProgressiveDisclosure === true }),
         originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
         hostPackageDrift: readHostPackageDrift,
+        sessionLogHealth: readSessionLogHealthReading,
         originClaimSources: () => originClaimSources(),
         memberSessionReset: readMemberSessionReset,
         get unboundInboundCount() { return unboundInboundCount },
@@ -2927,6 +2943,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     originClaimSources: () => originClaimSources(),
     originClaimUnboundWindow: () => originClaimUnboundWindowStatus(),
     hostPackageDrift: readHostPackageDrift,
+    sessionLogHealth: readSessionLogHealth,
     yglReady: yglSettled,
     // Owner ruling 2026-11-18: what the team still owes a requester is read from this one ledger (the team identity publishes
     // with --owes, so each request it receives has an inbound row here); its own memory is only the fallback without a row.
@@ -5114,7 +5131,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     })
   })
   whenWebServerSettled(webServer=>registerRequestRecoveryFace(webServer,{ctx,controlRoute,readJsonBody,recovery:requestRecovery}))
-  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
+  { const root = ownPackageRoot(fileURLToPath(import.meta.url)); if (root !== undefined) { const ops = new NodeOps({ root, dir: join(home, 'a2a', 'node-ops'), hostPackageDrift: readHostPackageDrift, sessionLogHealth: readSessionLogHealthReading }); whenWebServerSettled(webServer => registerNodeOpsFace(webServer, { ctx, controlRoute, readJsonBody, ops })) } }
   whenWebServerSettled(webServer=>registerReceiptCapacityFace(webServer,{ctx,controlRoute,readJsonBody:readJsonBody as never,ledger:taskLedger,logger}))
   const cardCacheInFlight = new Map<string, Promise<A2aPeerCard | undefined>>()
   // #114 S6: the change hooks and the boot observation start only once every

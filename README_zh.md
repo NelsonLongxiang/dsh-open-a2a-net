@@ -218,6 +218,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `wakeBootStaggerMs` | `3000` | 启动预热串行唤醒之间的停顿（压住重启后的日志解码饱和；路由唤醒不排此队）。 |
 | `wakeReconcile` | `true` | 持续的期望态对账：每个 tick 重新推导到期的冷加入意图，每轮唤醒一个（覆盖启动后漂移、唤醒失败、晚挂载的网关）。由 `wakeReconcileIntervalMs`（`60000`）、`wakeReconcileBackoffBaseMs`（`5000`）、`wakeReconcileMaxBackoffMs`（`600000`）调节。 |
 | `wakeExcludeSessions` | `[]` | #990 / #1410 逐席唤醒排除名单（完整会话 ID 或精确 8 位十六进制短 ID）。名单中的席位在 `wakeJoinedOnBoot`、`wakeReconcile` 与按需路由唤醒中一律跳过，且不会触发 Superagent `router-not-loaded` / `member-not-loaded` 健康提醒卡；为空时默认行为不变。 |
+| `sessionLogWarnMiB` | `50` | #990 只读会话压缩日志体积告警阈值（MiB，`0` 表示关闭）。达到该阈值（或因 `wakeMaxLogMiB` 阻止自动唤醒）的团队总工/成员会话会在 Superagent 健康体检、健康提醒卡与横幅中上报 `session-log-oversized`（并抑制误导性的 `not-loaded`「打开即可」提醒），同时在 `NodeOps.status()`、`a2a-net user node status` 与 `/__dsh_a2a/state` 的 `sessionLogs` 中展示（仅 `statSync` 元数据，不读日志正文）。 |
 | `wakeMaxLogMiB` | `0` | #990 允许唤醒的最大会话历史日志体积（MiB，`0` 表示关闭，默认行为不变）。最新 `session.*.jsonl[.zstd]` 超过该阈值时按 `wakeOverLimitPolicy` 处理。 |
 | `wakeOverLimitPolicy` | `'skip'` | #990 日志超过 `wakeMaxLogMiB` 时的策略：`'skip'` 在启动预热、对账与按需路由唤醒中一律跳过/拒绝；`'defer'` 在启动预热与对账中延后大日志席位（优先唤醒正常席位），按需路由唤醒在不超过 `wakeMemoryBudgetMiB` 且串行排队时可按需唤醒。 |
 | `wakeMaxConcurrent` | `0` | #990 跨全部唤醒路径（启动预热、对账、按需路由唤醒）的可选全局并发唤醒上限；`0`（默认）保持原有按会话 ID 合并、不同 ID 并行的默认行为，设为 `1` 可一次只唤醒一席且前台路由优先。 |
