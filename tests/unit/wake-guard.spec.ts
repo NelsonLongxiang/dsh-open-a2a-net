@@ -329,7 +329,10 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     expect(ConfigSchema()).toMatchObject({ wakeMaxLogMiB: 50, wakeOverLimitPolicy: 'queue' })
     expect(ConfigSchema({ teamScopeInfo: false } as never)).toMatchObject({ teamScopeInfo: false })
     for (const wakeMaxLogMiB of [0, 50, 80]) {
-      expect(ConfigSchema({ wakeMaxLogMiB })).toMatchObject({ wakeMaxLogMiB, wakeOverLimitPolicy: 'skip' })
+      expect(ConfigSchema({ wakeMaxLogMiB })).toMatchObject({
+        wakeMaxLogMiB, wakeOverLimitPolicy: 'skip', wakeMaxConcurrent: 1,
+        wakeMemoryBudgetMiB: ConfigSchema().wakeMemoryBudgetMiB,
+      })
     }
     for (const wakeOverLimitPolicy of ['skip', 'defer'] as const) {
       for (const guards of [
@@ -342,7 +345,7 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     }
   })
 
-  it('holds an oversized seat without blocking normal wakes and routes after an explicit host open', async () => {
+  it.each(['boot', 'reconcile'] as const)('%s holds oversized seats while normal wakes and manual routing proceed', async path => {
     const home = mkdtempSync(join(tmpdir(), 'a2a-wake-default-'))
     const hugeId = 'eeeeeeee-0000-4000-8000-000000000041'
     const smallId = 'aaaaaaaa-0000-4000-8000-000000000042'
@@ -354,10 +357,12 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     const host = await createHost(home, {
       ...ConfigSchema({}),
       dshHome: home,
-      wakeJoinedOnBoot: true,
+      wakeJoinedOnBoot: path === 'boot',
       wakePrewarmDelayMs: 0,
+      wakePrewarmQuietMs: 0,
       wakeBootStaggerMs: 0,
-      wakeReconcile: false,
+      wakeReconcile: path === 'reconcile',
+      wakeReconcileIntervalMs: 50,
       teamScope: false,
       originClaimWindow: true,
     })
@@ -383,8 +388,8 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
         expect(await state()).toMatchObject({ wakeGuard: {
           maxLogMiB: 50, maxConcurrent: 1, queuedIds: [hugeId, rotatedId],
           queuedBlocked: [
-            { id: hugeId, reason: 'log-too-large', action: 'defer' },
-            { id: rotatedId, reason: 'log-too-large', action: 'defer' },
+            { id: hugeId, path, reason: 'log-too-large', action: 'defer' },
+            { id: rotatedId, path, reason: 'log-too-large', action: 'defer' },
           ],
         } })
         expect(resolveAgent.mock.calls).toEqual([[smallId]])
@@ -594,6 +599,72 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       expect(peakWakes).toBe(1)
     } finally {
       await host.dispose()
+    }
+  })
+
+  it.each(['rss rises', 'host opens the seat'] as const)('a route already queued for a wake rechecks state when %s', async change => {
+    const home = mkdtempSync(join(tmpdir(), 'a2a-wake-route-recheck-'))
+    const heldId = '11111111-0000-4000-8000-000000000051'
+    const queuedId = '22222222-0000-4000-8000-000000000052'
+    writeJoined(home, [heldId, queuedId])
+    const host = await createHost(home, {
+      wakeOverLimitPolicy: 'queue',
+      wakeMaxConcurrent: 1,
+      wakeMemoryBudgetMiB: 500,
+      teamScope: false,
+      originClaimWindow: true,
+    })
+    let rssBytes = 100 * MIB
+    let releaseWake!: () => void
+    const heldWake = new Promise<void>(resolve => { releaseWake = resolve })
+    const openAgent = (id: string) => {
+      const agent = fakeAgent(id)
+      host.agents.map.set(id, agent)
+      host.ctx.emit('agent/created', { agent })
+      return agent
+    }
+    const resolveAgent = vi.fn(async (id: string) => {
+      if (id === heldId) await heldWake
+      return { agent: openAgent(id) }
+    })
+    host.ctx.provide('sessionController', { resolveAgent } as never)
+    host.ctx.provide('a2aWakeMemoryReader' as never, (() => rssBytes) as never)
+    const postDirect = (id: string) => fetch(`${host.url}/a2a/direct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ team: `dsh/${id.slice(0, 8)}`, message: 'ping', wait: false, caller: 'ext/12345678' }),
+    }).then(r => r.json() as Promise<{ error?: string }>)
+
+    const routes: ReturnType<typeof postDirect>[] = []
+    try {
+      host.start()
+      const first = postDirect(heldId)
+      routes.push(first)
+      await vi.waitFor(() => expect(resolveAgent.mock.calls).toEqual([[heldId]]))
+      const queued = postDirect(queuedId)
+      routes.push(queued)
+      await vi.waitFor(async () => {
+        const state = await (await fetch(`${host.url}/__dsh_a2a/state`)).json()
+        expect(state).toMatchObject({ wakeGuard: { queuedIds: [queuedId] } })
+      })
+      if (change === 'rss rises') rssBytes = 500 * MIB
+      else openAgent(queuedId)
+      releaseWake()
+      const [firstResult, queuedResult] = await Promise.all([first, queued])
+      expect(firstResult.error).toBeUndefined()
+      expect(resolveAgent.mock.calls).toEqual([[heldId]])
+      if (change === 'rss rises') {
+        expect(queuedResult.error).toContain('wakeMemoryBudgetMiB')
+        expect(queuedResult.error).toContain('Let host RSS fall below the budget')
+        expect(queuedResult.error).toContain('open the target from DSH Sessions')
+        expect(queuedResult.error).toContain('Then retry the route once the session is live')
+      } else {
+        expect(queuedResult.error).toBeUndefined()
+      }
+    } finally {
+      releaseWake()
+      await host.dispose()
+      await Promise.allSettled(routes)
     }
   })
 

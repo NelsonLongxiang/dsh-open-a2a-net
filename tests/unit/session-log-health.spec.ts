@@ -138,7 +138,7 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(problemText(problems[0]!)).toContain('f94b3039:41.7MiB')
   })
 
-  it('suppresses not-loaded and cold alerts for archived/stale cold sessions, and covers wakeOverLimitPolicy=defer', () => {
+  it.each(['defer', 'queue'] as const)('reports wake-deferred health under %s and suppresses not-loaded alerts', policy => {
     const nowMs = Date.parse('2026-12-17T00:00:00Z')
     const tenDaysAgo = nowMs - 10 * 24 * 3_600_000
     const snap = evaluateSessionLogHealth({
@@ -152,7 +152,7 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
       warnMiB: 50,
       totalWarnMiB: 100,
       wakeMaxLogMiB: 60,
-      wakeOverLimitPolicy: 'defer',
+      wakeOverLimitPolicy: policy,
       nowMs,
     })
 
@@ -175,8 +175,10 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     const deferredProblem = problems.find(p => p.session === 'deferred-big')
     expect(deferredProblem?.code).toBe('session-log-oversized')
     expect(deferredProblem?.reason).toBe('wake-deferred')
-    expect(problemText(deferredProblem!)).toContain('请勿直接打开')
-    expect(problemText(deferredProblem!)).toContain('defer')
+    expect(problemText(deferredProblem!)).toContain(`（${policy}），已延后自动加载`)
+    expect(problemText(deferredProblem!)).toContain('先原地轮换日志')
+    expect(problemText(deferredProblem!)).toContain('确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开')
+    expect(problemText(deferredProblem!)).toContain('待席位上线后重试路由')
 
     // With wakeMaxLogMiB=0, stale cold logs (>7d untouched) do not emit false-positive cold alerts.
     const snapNoCap = evaluateSessionLogHealth({
@@ -225,7 +227,8 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     ])
     const wakeBlockedText = problemText(problems[0]!)
     expect(problemKey(problems[0]!)).toBe('session-log-oversized:router-big')
-    expect(wakeBlockedText).toContain('请勿直接打开')
+    expect(wakeBlockedText).toContain('（skip），已阻止自动加载')
+    expect(wakeBlockedText).toContain('确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开')
     expect(wakeBlockedText).not.toContain('打开这个会话即可')
   })
 

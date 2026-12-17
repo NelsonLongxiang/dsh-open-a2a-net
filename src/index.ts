@@ -49,7 +49,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -1488,13 +1488,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const members = canvas === undefined ? [] : canvasLocalMembersOf(canvas, true)
     return [...new Set([...joinedSessions.list(), ...sessionNodes.keys()])].some(id => id !== skipId && isArchived(id)
       && (liveRoots.has(id) || sessionNodes.has(id)) && (`${config.team}/${id8(id)}` === team || members.includes(id)))
-  }
-
-  const wakeRefusalText = (reason: WakeBlockReason, detail: string): string => {
-    const retry = 'Then retry the route once the session is live.'
-    if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget before asking the owner to open the target from DSH Sessions. ${retry}`
-    if (reason === 'log-too-large') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
-    return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
   }
 
   const wakeColdTeam = (team: string, skipId?: string): ColdWake => {

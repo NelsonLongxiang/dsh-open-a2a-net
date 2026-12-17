@@ -74,6 +74,14 @@ export class WakeBlockedError extends Error {
   }
 }
 
+/** Recovery guidance shared by all route entrypoints. */
+export function wakeRefusalText(reason: WakeBlockReason, detail: string): string {
+  const retry = 'Then retry the route once the session is live.'
+  if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget before asking the owner to open the target from DSH Sessions. ${retry}`
+  if (reason === 'log-too-large') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
+  return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
+}
+
 const shortId = (sessionId: string): string => sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase()
 const formatMiB = (bytes: number): string => `${(bytes / MIB).toFixed(1)} MiB`
 

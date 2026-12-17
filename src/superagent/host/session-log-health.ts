@@ -224,11 +224,9 @@ export function sessionLogOversizedDetail(
 ): string {
   const size = `${entry.sizeMiB.toFixed(1)} MiB`
   const est = `~${String(entry.estimatedHeapMinMiB)}–${String(entry.estimatedHeapMaxMiB)} MiB（按 5.7×–8×，上沿 ${String(entry.estimatedHeapMaxMiB)} MiB）`
-  if (reason === 'wake-blocked') {
-    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（skip），已阻止自动加载；请勿直接打开，请先原地轮换或新建交接会话`
-  }
-  if (reason === 'wake-deferred') {
-    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（${reading.wakeOverLimitPolicy}），已延后自动加载；请勿直接打开，建议先原地轮换或新建交接会话后再唤醒`
+  if (reason === 'wake-blocked' || reason === 'wake-deferred') {
+    const status = reason === 'wake-blocked' ? '已阻止自动加载' : '已延后自动加载'
+    return `压缩日志 ${size}（预估载入堆占 ${est}）超过自动唤醒上限 wakeMaxLogMiB=${String(reading.wakeMaxLogMiB)} MiB（${reading.wakeOverLimitPolicy}），${status}。建议先原地轮换日志或新建交接会话。确认宿主内存足以完整回放后，也可由属主从 DSH 会话页手动打开，待席位上线后重试路由。`
   }
   if (reason === 'loaded') {
     return `压缩日志 ${size}（预估堆占 ${est}）已达告警阈值 ${String(reading.warnMiB)} MiB 且当前常驻内存；建议空闲时通过原地重置/轮换或交接新会话释放堆占用`
