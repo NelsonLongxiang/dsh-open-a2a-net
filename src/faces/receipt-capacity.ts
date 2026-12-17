@@ -4,6 +4,7 @@ import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type {IncomingMessage,ServerResponse} from 'node:http'
 import {browserOwnerProof} from '../superagent/host/owner-proof.ts'
 import type {TaskLedger} from '../task-ledger.ts'
+import { registerFace } from './route-policy.ts'
 interface ReceiptCapacityFaceDeps {
  ctx:Context
  controlRoute:(fn:(req:IncomingMessage,res:ServerResponse)=>void)=>(req:IncomingMessage,res:ServerResponse)=>void
@@ -33,7 +34,7 @@ export function receiptCapacityRefusalNext(code:string):string {
 }
 const refuse=(code:string,error:string)=>({ok:false,code,error,next:receiptCapacityRefusalNext(code)})
 export function registerReceiptCapacityFace(server:WebServer,d:ReceiptCapacityFaceDeps):void {
- d.ctx.effect(()=>server.register({kind:'exact',path:'/__dsh_a2a/receipt-capacity/void',handler:d.controlRoute((req,res)=>{
+ d.ctx.effect(()=>registerFace(server, {kind:'exact',path:'/__dsh_a2a/receipt-capacity/void',handler:d.controlRoute((req,res)=>{
   const send=(status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value))}
   if(req.method!=='POST'){send(405,refuse('method','POST {task_ids, reason} from the owner browser, or with an unscoped owner delegate token on a request that passes the control guard'));return}
   let connection:unknown;try{connection=d.ctx.get('connection')}catch{}

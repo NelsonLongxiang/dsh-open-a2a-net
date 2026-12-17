@@ -17,6 +17,7 @@ import { bindOwnerCancel, stopOwnerSession } from '../user-session-stop.ts'
 import type { OwnerDelegates } from '../superagent/host/owner-delegate.ts'
 import { TRANSCRIPT_DEFAULT_LIMIT, TRANSCRIPT_ENTRY_TEXT_CAP, TRANSCRIPT_MAX_LIMIT, TRANSCRIPT_PAGE_CHARS_MAX } from '../session-transcript.ts'
 import { listUserSessions, newOwnerAuditRequestId, OWNER_PROMPT_BODY_MAX_BYTES, OWNER_REQUEST_ID, OWNER_REQUEST_ID_HEADER, PromptIdempotency, ownerLiveSeat, ownerSeatState, prepareOwnerPrompt, type PromptAgent, type SeatRole } from '../user-sessions.ts'
+import { registerFace } from './route-policy.ts'
 
 export interface UserSessionFaceDeps {
   readonly ctx: Context
@@ -236,7 +237,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
   }
   const auditRefused = (res: ServerResponse): void => sendJson(res, 503, { ok: false, code: 'audit', error: '审计记录写不进去，未执行操作。' })
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/sessions',
     handler: d.controlRoute((req, res) => {
@@ -265,7 +266,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     d.warn?.(`superagent: session log ${notice.id} is ${String(notice.sizeBytes)} bytes (> ${String(notice.thresholdBytes)} threshold); served via ${notice.mode}`)
   }
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session',
     handler: d.controlRoute((req, res) => {
@@ -309,7 +310,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session read route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/state',
     handler: d.controlRoute((req, res) => {
@@ -325,7 +326,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session state route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/model',
     handler: d.controlRoute((req, res) => {
@@ -340,7 +341,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session model route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/releases',
     handler: d.controlRoute((req, res) => {
@@ -356,7 +357,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session releases route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/release',
     handler: d.controlRoute((req, res) => {
@@ -374,7 +375,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session release route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/stop',
     handler: d.controlRoute((req, res) => {
@@ -415,7 +416,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
     }),
   }), 'a2a: user session stop route')
 
-  d.ctx.effect(() => webServer.register({
+  d.ctx.effect(() => registerFace(webServer, {
     kind: 'exact',
     path: '/__dsh_a2a/user/session/prompt',
     handler: d.controlRoute((req, res) => {

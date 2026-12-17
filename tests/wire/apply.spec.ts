@@ -2493,6 +2493,30 @@ describe('a2a control-route authorization', () => {
       await ctx.fiber.dispose()
     })
 
+    it('#1450: Pocket-shaped control requests need a key or authenticated browser owner', async () => {
+      const headers = { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin' }
+      for (const config of [{}, { rejectProxiedLoopbackControl: false }]) {
+        const legacy = await mountWithConnection(config, 'none')
+        try {
+          expect(legacy.state(request(headers, '127.0.0.1')).state.status).toBe(200)
+        } finally { await legacy.ctx.fiber.dispose() }
+      }
+      const local = await mountWithConnection({ rejectProxiedLoopbackControl: true }, 'none')
+      try {
+        expect(local.state(request(headers, '127.0.0.1')).state.status).toBe(403)
+        expect(local.route('/__dsh_a2a/join', { ...request(headers, '127.0.0.1'), method: 'POST' }).state.status).toBe(403)
+        expect(local.state(request({ host: headers.host }, '127.0.0.1')).state.status).toBe(200)
+      } finally { await local.ctx.fiber.dispose() }
+      const keyed = await mountWithConnection({ apiKey: 'fixture-key', rejectProxiedLoopbackControl: true }, 'none')
+      try {
+        expect(keyed.state(request({ ...headers, 'x-api-key': 'fixture-key' }, '127.0.0.1')).state.status).toBe(200)
+      } finally { await keyed.ctx.fiber.dispose() }
+      const owner = await mountWithConnection({ rejectProxiedLoopbackControl: true })
+      try {
+        expect(owner.state(request({ ...proxied().headers, 'x-forwarded-for': undefined } as never, '127.0.0.1')).state.status).toBe(200)
+      } finally { await owner.ctx.fiber.dispose() }
+    })
+
     it('2. a proxied request the host admits as its browser owner passes', async () => {
       const { ctx, state, admitted } = await mountWithConnection()
       expect(state(proxied()).state.status).toBe(200)
@@ -2625,6 +2649,7 @@ describe('a2a plugin module surface', () => {
   it('materializes every default', () => {
     const resolved = ConfigSchema({} as never)
     expect(resolved).toEqual({
+      rejectProxiedLoopbackControl: false,
       apiKey: '',
       session: '',
       asyncNudgeDelayMs: 120_000,
