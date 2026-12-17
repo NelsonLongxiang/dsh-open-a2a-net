@@ -272,6 +272,7 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `session` | `''` | Caller label; `''` derives a stable `dsh-host-<8hex>` per home. |
 | `agentName` | `'DeepSeek Harness A2A node'` | Human-facing name on the card. |
 | `apiKey` | `''` | `X-API-Key` sent on peer requests (a peer with a `linkKeys` entry gets its link key instead); non-empty also gates the control routes and this host's own peer faces (`/a2a/direct`, `/a2a/log`, `/a2a/blob`; see `linkKeys` for when a link key is accepted). Empty leaves the peer faces open, admitting by caller identity. |
+| `rejectProxiedLoopbackControl` | `false` | When enabled, proxy-shaped requests cannot use socket-only control trust. Set `apiKey` and provision `A2A_KEY` to CLI callers before enabling this per node. |
 | `sessionNodes` | `true` | Expose main sessions as joinable network nodes. |
 | `wakeJoinedOnBoot` | `false` | Prewarm cold joined sessions' agents after mount (needs the session controller wake face — without it the prewarm is skipped and the state face records `skipped:no-wake-face`; with the flag off, cold sessions are still woken on route (wake-on-route) and by the `wakeReconcile` loop, both of which also need the wake face). The prewarm is deferred, foreground-yielding, and cancellable — it never blocks the boot window (see the two knobs below). |
 | `wakePrewarmDelayMs` | `10000` | Idle delay between loader settlement and the first prewarm wake; `0` restores fire-at-settle. |

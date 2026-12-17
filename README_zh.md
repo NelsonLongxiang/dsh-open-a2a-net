@@ -211,6 +211,7 @@ a2a-net pi install                            # 把 a2a-seat 扩展复制到 ~/.
 | `session` | `''` | 调用方标签；`''` 为每个 home 派生稳定的 `dsh-host-<8hex>`。 |
 | `agentName` | `'DeepSeek Harness A2A node'` | 卡片上的人类可读名称。 |
 | `apiKey` | `''` | 发往 peer 的请求携带的 `X-API-Key`（配了 `linkKeys` 的对端改带链路 key）；非空时同时门禁控制路由和本机对端面（`/a2a/direct`、`/a2a/log`、`/a2a/blob`，链路 key 的接受条件见 `linkKeys`）。为空时对端面保持开放姿态，按调用方身份准入。 |
+| `rejectProxiedLoopbackControl` | `false` | 启用后，经代理转发的请求不能仅凭回环套接字访问控制面。逐节点启用前，先配置 `apiKey` 并向 CLI 调用方配发 `A2A_KEY`。 |
 | `sessionNodes` | `true` | 把主会话暴露为可加入的网络节点。 |
 | `wakeJoinedOnBoot` | `false` | 挂载后预热冷加入会话的 agent（需要 session controller 唤醒面，缺失时跳过并在状态面记 `skipped:no-wake-face`；关闭时冷会话仍会被路由时唤醒（wake-on-route）和 `wakeReconcile` 对账唤醒，二者同样需要唤醒面）。预热是延迟启动、前台让路、可取消的——不会阻塞启动窗口（见下方两个参数）。 |
 | `wakePrewarmDelayMs` | `10000` | loader 树就绪到第一次预热唤醒之间的空闲延迟；`0` 恢复就绪即唤醒的旧行为。 |
