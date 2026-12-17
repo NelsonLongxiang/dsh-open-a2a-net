@@ -245,6 +245,12 @@ export interface Config {
    */
   readonly sessionLogWarnMiB: number
   /**
+   * #990: aggregate compressed log warning threshold across all loaded sessions in MiB (`0` = disabled; default `100`).
+   * Catches multi-session accumulation (e.g., 4×35 MiB loaded sessions = ~140 MiB compressed → ~800–1120 MiB V8 heap)
+   * even when no single session crosses `sessionLogWarnMiB`.
+   */
+  readonly sessionLogTotalWarnMiB: number
+  /**
    * #990: maximum on-disk session log size in MiB allowed for automatic/route wake (`0` = disabled, default unchanged).
    * Sessions whose newest `session.*.jsonl[.zstd]` exceeds this threshold are skipped or deferred per `wakeOverLimitPolicy`.
    */
@@ -412,6 +418,7 @@ export const Config: s<Config> = s.object({
   wakeReconcileMaxBackoffMs: s.number().default(600_000),
   wakeExcludeSessions: s.array(s.string()).default([]),
   sessionLogWarnMiB: s.union([s.const(0), s.number().min(1)]).default(50),
+  sessionLogTotalWarnMiB: s.union([s.const(0), s.number().min(1)]).default(100),
   wakeMaxLogMiB: s.union([s.const(0), s.number().min(1)]).default(0),
   wakeOverLimitPolicy: s.union([s.const('skip'), s.const('defer')]).default('skip'),
   wakeMaxConcurrent: s.number().min(0).default(0),

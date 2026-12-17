@@ -220,7 +220,7 @@ import {RequestRecoveryRuntime} from './request-recovery-runtime.ts'
 import {registerRequestRecoveryFace} from './faces/request-recovery.ts'
 import { registerNodeOpsFace } from './faces/node-ops.ts'
 import { captureRunningHost, checkHostPackageDrift } from './superagent/host/host-package-drift.ts'
-import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
+import { createCachedSessionLogHealthReader, DEFAULT_SESSION_LOG_TOTAL_WARN_MIB, DEFAULT_SESSION_LOG_WARN_MIB, evaluateSessionLogHealth } from './superagent/host/session-log-health.ts'
 import { NodeOps, ownPackageRoot } from './superagent/host/node-ops.ts'
 import {registerReceiptCapacityFace} from './faces/receipt-capacity.ts'
 import { SidebarSends } from './sidebar-sends.ts'
@@ -1410,7 +1410,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
       entries: scanSessionLogList(),
       isLoaded: id => sessionNodes.has(id) || liveRoots.has(id),
       isExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
+      isArchived: id => archivedSessionFilter()?.(id) === true,
       warnMiB: config.sessionLogWarnMiB ?? DEFAULT_SESSION_LOG_WARN_MIB,
+      totalWarnMiB: config.sessionLogTotalWarnMiB ?? DEFAULT_SESSION_LOG_TOTAL_WARN_MIB,
       wakeMaxLogMiB: config.wakeMaxLogMiB ?? 0,
       wakeOverLimitPolicy: config.wakeOverLimitPolicy ?? 'skip',
       memoryUsage: { rss: readWakeRssBytes(), heapUsed: mem.heapUsed },

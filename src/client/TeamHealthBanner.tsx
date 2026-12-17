@@ -34,6 +34,7 @@ export function healthLine(row: HealthRow, t: PropsLocale<'a2aNet'>['t']): strin
   if (row.code === 'router-turn-failed') return team + t('team.healthRouterFailed', { session: who, detail: (row.detail ?? '').slice(0, 120) })
   if (row.code === 'host-package-version-mismatch') return team + t('team.healthHostPackageMismatch', { pkg: row.title ?? '@deepseek-ai/dsh', detail: (row.detail ?? '').slice(0, 240) })
   if (row.code === 'session-log-oversized') return team + t('team.healthSessionLogOversized', { session: who, detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })
+  if (row.code === 'session-log-total-oversized') return team + t('team.healthSessionLogTotalOversized', { detail: (row.detail ?? `${String(row.count ?? 0)} MiB`).slice(0, 240) })
   if (row.code === 'mcp-no-seat') return team + t('team.healthMcpNoSeat', { server: row.title ?? '' })
   if (row.code === 'mcp-token-unavailable') return team + t('team.healthMcpUnavailable', { server: row.title ?? '' })
   if (row.code === 'extra-tool-unresolved') {

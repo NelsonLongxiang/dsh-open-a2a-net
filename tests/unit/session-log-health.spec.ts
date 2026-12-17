@@ -91,7 +91,106 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(snap.sizeOf('sess-cold-blocked')?.wakeBlocked).toBe(true)
     expect(snap.sizeOf('sess-cold-excluded')?.wakeBlocked).toBe(false)
     expect(snap.sizeOf('sess-loaded-big')?.wakeBlocked).toBe(false)
-    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMiB).toBe(Math.round(64 * 5.7))
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMinMiB).toBe(Math.round(64 * 5.7))
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMaxMiB).toBe(Math.round(64 * 8))
+    expect(snap.sizeOf('sess-loaded-big')?.estimatedHeapMiB).toBe(Math.round(64 * 8))
+  })
+
+  it('catches .88-profile multi-session accumulation via session-log-total-oversized even when no single session reaches 50 MiB', () => {
+    const nowMs = Date.parse('2026-12-17T00:00:00Z')
+    const snap = evaluateSessionLogHealth({
+      entries: [
+        { id: 'f94b3039-0000-4000-8000-000000000001', sizeBytes: Math.round(41.7 * MIB), mtimeMs: nowMs - 60_000 },
+        { id: '3bfee4b9-0000-4000-8000-000000000002', sizeBytes: Math.round(36.3 * MIB), mtimeMs: nowMs - 60_000 },
+        { id: '593729a1-0000-4000-8000-000000000003', sizeBytes: Math.round(35.2 * MIB), mtimeMs: nowMs - 60_000 },
+        { id: '8ef12279-0000-4000-8000-000000000004', sizeBytes: Math.round(33.6 * MIB), mtimeMs: nowMs - 60_000 },
+      ],
+      isLoaded: () => true,
+      warnMiB: 50,
+      totalWarnMiB: 100,
+      wakeMaxLogMiB: 0,
+      wakeOverLimitPolicy: 'skip',
+      memoryUsage: { rss: 1551 * MIB, heapUsed: 980 * MIB },
+      nowMs,
+    })
+
+    expect(snap.reading.oversizedCount).toBe(0)
+    expect(snap.reading.loadedLogMiB).toBeCloseTo(146.8, 1)
+    expect(snap.reading.loadedEstimatedHeapMinMiB).toBe(Math.round(146.8 * 5.7))
+    expect(snap.reading.loadedEstimatedHeapMaxMiB).toBe(Math.round(146.8 * 8))
+    expect(snap.reading.totalOversized).toBe(true)
+
+    const { problems } = sessionLogHealthProblems({
+      members: [
+        'f94b3039-0000-4000-8000-000000000001',
+        '3bfee4b9-0000-4000-8000-000000000002',
+        '593729a1-0000-4000-8000-000000000003',
+        '8ef12279-0000-4000-8000-000000000004',
+      ],
+      loaded: () => true,
+      excluded: () => false,
+      snapshot: snap,
+    })
+
+    expect(problems.map(p => p.code)).toEqual(['session-log-total-oversized'])
+    expect(problemKey(problems[0]!)).toBe('session-log-total-oversized')
+    expect(problemText(problems[0]!)).toContain('5.7×–8×')
+    expect(problemText(problems[0]!)).toContain('f94b3039:41.7MiB')
+  })
+
+  it('suppresses not-loaded and cold alerts for archived/stale cold sessions, and covers wakeOverLimitPolicy=defer', () => {
+    const nowMs = Date.parse('2026-12-17T00:00:00Z')
+    const tenDaysAgo = nowMs - 10 * 24 * 3_600_000
+    const snap = evaluateSessionLogHealth({
+      entries: [
+        { id: 'archived-big', sizeBytes: 80 * MIB, mtimeMs: nowMs - 60_000 },
+        { id: 'stale-cold-big', sizeBytes: 70 * MIB, mtimeMs: tenDaysAgo },
+        { id: 'deferred-big', sizeBytes: 65 * MIB, mtimeMs: nowMs - 60_000 },
+      ],
+      isLoaded: () => false,
+      isArchived: id => id === 'archived-big',
+      warnMiB: 50,
+      totalWarnMiB: 100,
+      wakeMaxLogMiB: 60,
+      wakeOverLimitPolicy: 'defer',
+      nowMs,
+    })
+
+    expect(snap.sizeOf('archived-big')?.archived).toBe(true)
+    expect(snap.sizeOf('archived-big')?.oversized).toBe(false)
+    expect(snap.sizeOf('deferred-big')?.wakeDeferred).toBe(true)
+    expect(snap.reading.wakeDeferredCount).toBe(2)
+
+    const { problems, suppressNotLoaded } = sessionLogHealthProblems({
+      members: ['archived-big', 'stale-cold-big', 'deferred-big'],
+      loaded: () => false,
+      excluded: () => false,
+      archived: id => id === 'archived-big',
+      snapshot: snap,
+    })
+
+    expect(suppressNotLoaded.has('archived-big')).toBe(true)
+    expect(suppressNotLoaded.has('deferred-big')).toBe(true)
+    expect(problems.some(p => p.session === 'archived-big')).toBe(false)
+    const deferredProblem = problems.find(p => p.session === 'deferred-big')
+    expect(deferredProblem?.code).toBe('session-log-oversized')
+    expect(deferredProblem?.reason).toBe('wake-deferred')
+    expect(problemText(deferredProblem!)).toContain('请勿直接打开')
+    expect(problemText(deferredProblem!)).toContain('defer')
+
+    // With wakeMaxLogMiB=0, stale cold logs (>7d untouched) do not emit false-positive cold alerts.
+    const snapNoCap = evaluateSessionLogHealth({
+      entries: [{ id: 'stale-cold-big', sizeBytes: 70 * MIB, mtimeMs: tenDaysAgo }],
+      isLoaded: () => false,
+      warnMiB: 50,
+      totalWarnMiB: 100,
+      wakeMaxLogMiB: 0,
+      wakeOverLimitPolicy: 'skip',
+      nowMs,
+    })
+    expect(snapNoCap.sizeOf('stale-cold-big')?.staleCold).toBe(true)
+    expect(snapNoCap.reading.oversizedCount).toBe(0)
+    expect(sessionLogHealthProblems({ members: ['stale-cold-big'], loaded: () => false, excluded: () => false, snapshot: snapNoCap }).problems).toHaveLength(0)
   })
 
   it('suppresses not-loaded alerts for wake-blocked sessions and emits session-log-oversized instead', () => {
@@ -154,12 +253,16 @@ describe('#990 session-log-health pure evaluation & alerts', () => {
     expect(calls).toBe(2)
   })
 
-  it('renders session-log-oversized in TeamHealthBanner zh and en locales', () => {
+  it('renders session-log-oversized and session-log-total-oversized in TeamHealthBanner zh and en locales', () => {
     const row = { team: 'ops', code: 'session-log-oversized', session: 'session-12345678', name: 'dev-a', count: 64, detail: '压缩日志 64.0 MiB' }
     expect(healthLine(row, makeT(zh))).toContain('dev-a')
     expect(healthLine(row, makeT(zh))).toContain('64.0 MiB')
     expect(healthLine(row, makeT(en))).toContain('dev-a')
     expect(healthLine(row, makeT(en))).toContain('oversized')
+    const totalRow = { team: 'ops', code: 'session-log-total-oversized', count: 147, detail: '合计 146.8 MiB' }
+    expect(healthLine(totalRow, makeT(zh))).toContain('总量过高')
+    expect(healthLine(totalRow, makeT(zh))).toContain('146.8 MiB')
+    expect(healthLine(totalRow, makeT(en))).toContain('Combined loaded session logs')
   })
 
   it('includes sessionLogs in NodeOps.status() when wired', () => {
