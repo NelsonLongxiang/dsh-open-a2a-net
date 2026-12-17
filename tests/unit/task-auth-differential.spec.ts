@@ -13,7 +13,7 @@ import { callerAdmission, joinedFaceAdmission, refusalOf, sameZoneAdmission, typ
 
 // ---- host-shaped stores ----------------------------------------------------
 interface W {
-  config: { team: string; teamScopeRouting: boolean }
+  config: { team: string; teamScope: boolean }
   joined: string[]
   canvas: { name: string; members: string[] }[]
   cardCache: Map<string, { card?: unknown }>
@@ -119,7 +119,7 @@ function makeOld(w: W) {
     return sameZoneSharedTeamRefusal(callerSession, targetTeam)
   }
   function a2aCallerRefusal(caller: string, targetTeam?: string): string | undefined {
-    if (!config.teamScopeRouting) return undefined
+    if (!config.teamScope) return undefined
     if (caller === '') {
       return 'caller_session is required — anonymous deliveries are refused (S3 phase-3b). Pass caller_session as <zone>/<id8>.'
     }
@@ -153,7 +153,7 @@ function makeRecords(w: W): AdmissionRecords {
   const { config, joinedSessions, canvasStore, canvasTeamOf, cardCache, sessionNodes, cliDeposits } = stores(w)
   return {
     zone: config.team,
-    get teamScopeRouting() { return config.teamScopeRouting },
+    get teamScope() { return config.teamScope },
     id8,
     canvasTeamOf,
     joined: () => joinedSessions.list(),
@@ -208,7 +208,7 @@ function world(): W {
   const sessionNodes = new Map<string, { id: unknown }>()
   for (const id of some(['node-7', 7, 'agent-1', 'dsh/aaaaaaaa'], 0.3)) sessionNodes.set(String(id), { id })
   return {
-    config: { team: 'dsh', teamScopeRouting: rnd() > 0.1 },
+    config: { team: 'dsh', teamScope: rnd() > 0.1 },
     joined, canvas, cardCache, sessionNodes,
     cli: new Set(some(['ops-cli/a1b2c3d4e5f60718', 'someone'], 0.3)),
   }
@@ -226,7 +226,7 @@ describe('gh#114 S1 differential: the replaced closures vs task-auth', () => {
           const a = old.a2aCallerRefusal(caller, target)
           const b = refusalOf(callerAdmission(rec, caller, target))
           // #222 F1 intentionally replaces the generic refusal for a foreign CLI handle; the frozen oracle still pins every other caller.
-          if (caller === 'ops-cli/a1b2c3d4e5f60718' && !w.cli.has(caller) && w.config.teamScopeRouting) {
+          if (caller === 'ops-cli/a1b2c3d4e5f60718' && !w.cli.has(caller) && w.config.teamScope) {
             expect(a).toContain('matches no node fact')
             expect(b).toContain('remote CLI')
           } else if (a !== b) throw new Error(`a2aCaller diverge ${JSON.stringify({ w: { ...w, cardCache: [...w.cardCache], sessionNodes: [...w.sessionNodes], cli: [...w.cli] }, caller, target, a, b })}`)
@@ -250,12 +250,12 @@ describe('gh#114 S1 differential: the replaced closures vs task-auth', () => {
   }, 60_000)
 
   it('reads happen at call time (records object built once, world mutated after)', () => {
-    const w: W = { config: { team: 'dsh', teamScopeRouting: true }, joined: [], canvas: [], cardCache: new Map(), sessionNodes: new Map(), cli: new Set() }
+    const w: W = { config: { team: 'dsh', teamScope: true }, joined: [], canvas: [], cardCache: new Map(), sessionNodes: new Map(), cli: new Set() }
     const rec = makeRecords(w)
     expect(callerAdmission(rec, 'x').ok).toBe(false)
-    w.config.teamScopeRouting = false
+    w.config.teamScope = false
     expect(callerAdmission(rec, 'x')).toMatchObject({ ok: true, rule: 'scope-off' })
-    w.config.teamScopeRouting = true
+    w.config.teamScope = true
     w.sessionNodes.set('n', { id: 'x' })
     expect(callerAdmission(rec, 'x')).toMatchObject({ ok: true, rule: 'node-fact' })
     w.cli.add('y'); expect(callerAdmission(rec, 'y')).toMatchObject({ ok: true, rule: 'cli-deposit' })

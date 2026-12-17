@@ -3,8 +3,8 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "e9997f9a5d52bb9290f93400d6d30ec967b0335ad2e003657e98b46c9ffc143c",
-    "src/faces/admin.ts": "6b179a8ee7d5109d9681d2f72b5743988d93bdc800e7e99c0463943f1355df2b",
+    "src/index.ts": "ed984fec5b545b72a53b9be2ac51d6b787eca88ca9a2df9c1c22e60696efdd82",
+    "src/faces/admin.ts": "ec057c83709a59731fa598dbdab9c524e3ffc98e757a55376647d3b14332ea4d",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
     "src/cli-deposit.ts": "5e01e3077385fb54be50241516f0273dad3b180d9ca8ae62ae3b1de851afb80e",
@@ -19,11 +19,11 @@
     "nexus-stage/src/planning-overlap.ts": "f4e7ecf5af229f6107191f35be2b5a10ebab921b175ba0950f577458dacc5019",
     "src/recursion-guard.ts": "986d3c0c80655b7957e6bccb362b8e5663b744d8169dbac93010354bcb0a4c37",
     "src/flood-guard.ts": "5aa2646647229114617859b0e1f0f5db504a25063a2cc0af833a46547da725df",
-    "src/faces/wire.ts": "ab94168e121d09013cbd2facb7a6f27b29496274dddec5c6629e2f80e533d557",
+    "src/faces/wire.ts": "09f075b7b11a9d854f08ad409379fd85e51396d9e309be2b46d2ca4792af7c4a",
     "src/faces/canvas-notify.ts": "d738622cf92f4103093619508f2e8e1dacb87fbcfa82a1101a9aa6ba1513471b",
-    "src/task-auth.ts": "2bd07f2f96b82e3ff16dc1f10c6233ef85c460547fdc24a8a7c1b714a88f6c7e",
+    "src/task-auth.ts": "e4377d6bb7817ac010e88141a237c28ffbbc281221c795e991b9948c07897136",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
-    "src/tools/info.ts": "f18d639c6c0ce1905bc003c6853530408b5003d37e0fd03d2e9b07320352c689",
+    "src/tools/info.ts": "77a014010ebe699ee20fb6dcbca73e9a874eb8fa04627dc8be0b6b2bd137c966",
     "src/tools/act.ts": "ec69971e7153751630e9fe9b2f86eb836e65112e6eee958304d991f3ad7f75e8",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
@@ -33,13 +33,13 @@
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:223",
+      "ref": "src/tools/info.ts:222",
       "expect": "name: 'a2a_whoami',"
     },
     {
       "page": "p1-arch",
       "cell": "a1",
-      "ref": "src/tools/info.ts:814",
+      "ref": "src/tools/info.ts:813",
       "expect": "name: 'a2a_probe',"
     },
     {
@@ -63,13 +63,13 @@
     {
       "page": "p1-arch",
       "cell": "b3",
-      "ref": "src/index.ts:4340",
+      "ref": "src/index.ts:4336",
       "expect": "function callerLinkedToThisHost(caller: string, callerUrl: string, callerCard: A2aPeerCard | undefined): boolean {"
     },
     {
       "page": "p1-arch",
       "cell": "b4",
-      "ref": "src/index.ts:2075",
+      "ref": "src/index.ts:2073",
       "expect": "function exposureDescription(description: string): string | undefined {"
     },
     {
@@ -105,7 +105,7 @@
     {
       "page": "p1-arch",
       "cell": "c1",
-      "ref": "src/index.ts:2669",
+      "ref": "src/index.ts:2665",
       "expect": "path: '/.well-known/agent-card.json',"
     },
     {
@@ -135,19 +135,19 @@
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:690",
+      "ref": "src/faces/admin.ts:689",
       "expect": "path: '/__dsh_a2a/join',"
     },
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/faces/admin.ts:235",
+      "ref": "src/faces/admin.ts:234",
       "expect": "path: '/__dsh_a2a/state',"
     },
     {
       "page": "p1-arch",
       "cell": "c5",
-      "ref": "src/index.ts:4926",
+      "ref": "src/index.ts:4922",
       "expect": "path: '/__dsh_a2a/dispatch',"
     },
     {
@@ -177,19 +177,19 @@
     {
       "page": "p1-arch",
       "cell": "d5",
-      "ref": "src/index.ts:1012",
+      "ref": "src/index.ts:1010",
       "expect": "const taskLedger = new TaskLedger(join(home, 'a2a', 'tasks.json'), { staleTtlMs: config.taskStaleTtlMs, warn: message => logger.warn(message) })"
     },
     {
       "page": "p1-arch",
       "cell": "d6",
-      "ref": "src/index.ts:1211",
+      "ref": "src/index.ts:1209",
       "expect": "const idempotencyStore = new IdempotencyStore(join(home, 'a2a', 'idempotency.json'))"
     },
     {
       "page": "p1-arch",
       "cell": "d7",
-      "ref": "src/faces/admin.ts:425",
+      "ref": "src/faces/admin.ts:424",
       "expect": "activity: recentActivity.slice(),"
     },
     {
@@ -207,7 +207,7 @@
     {
       "page": "p1-arch",
       "cell": "d9",
-      "ref": "src/index.ts:945",
+      "ref": "src/index.ts:943",
       "expect": "const cliDeposits = new CliDepositStore(join(home, 'a2a', 'cli-deposits.json'))"
     },
     {
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6214",
+      "ref": "src/index.ts:6209",
       "expect": "const callerNodeId = originAgentId"
     },
     {
@@ -267,43 +267,43 @@
     {
       "page": "p1-arch",
       "cell": "f1",
-      "ref": "src/index.ts:5358",
+      "ref": "src/index.ts:5354",
       "expect": "function memoizedCardFetch(): ZoneCardFetch {"
     },
     {
       "page": "p1-arch",
       "cell": "f2",
-      "ref": "src/index.ts:1489",
+      "ref": "src/index.ts:1487",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3944",
+      "ref": "src/index.ts:3940",
       "expect": "const result=await receiptOutbox.send(record.taskId)"
     },
     {
       "page": "p1-arch",
       "cell": "f3",
-      "ref": "src/index.ts:3954",
+      "ref": "src/index.ts:3950",
       "expect": "function armReceiptAutosend(target: Agent, taskId: string, callerTeam: string | undefined, deliveredText: string, steerFloor: number): void {"
     },
     {
       "page": "p1-arch",
       "cell": "f4",
-      "ref": "src/index.ts:1489",
+      "ref": "src/index.ts:1487",
       "expect": "const wakeColdTeam = (team: string, skipId?: string): ColdWake => {"
     },
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/faces/admin.ts:186",
+      "ref": "src/faces/admin.ts:185",
       "expect": "export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void {"
     },
     {
       "page": "p1-arch",
       "cell": "c6",
-      "ref": "src/index.ts:2573",
+      "ref": "src/index.ts:2571",
       "expect": "registerAdminFaces(webServer, {"
     },
     {

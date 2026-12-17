@@ -90,7 +90,7 @@ export interface PeerOrgEntry { readonly team?: unknown; readonly members?: unkn
  */
 export interface AdmissionRecords {
   readonly zone: string
-  readonly teamScopeRouting: boolean
+  readonly teamScope: boolean
   id8(id: string): string
   canvasTeamOf(name: string): string
   joined(): readonly string[]
@@ -258,7 +258,7 @@ export function localCandidateAdmission(r: AdmissionRecords, callerSession: stri
 
 /** Inbound admission for the peer faces (/a2a/direct, /a2a/log): caller_session is the contract. */
 export function callerAdmission(r: AdmissionRecords, caller: string, targetTeam?: string, cliProof?: RemoteCliProof): Admission {
-  if (!r.teamScopeRouting) return admitted('scope-off')
+  if (!r.teamScope) return admitted('scope-off')
   if (caller === '') {
     return refused('caller_session is required — anonymous deliveries are refused (S3 phase-3b). Pass caller_session as <zone>/<id8>.', 'send caller_session as your <zone>/<id8> handle (a2a-net does this for you)')
   }
@@ -301,7 +301,7 @@ export function callerAdmission(r: AdmissionRecords, caller: string, targetTeam?
  */
 export function recheckCallerAdmission(r: AdmissionRecords, caller: string, targetTeam: string, local: boolean): Admission {
   if (local) return localCandidateAdmission(r, caller, targetTeam)
-  if (r.teamScopeRouting && CLI_HANDLE_RE.test(caller) && !r.cliDeposited(caller)) {
+  if (r.teamScope && CLI_HANDLE_RE.test(caller) && !r.cliDeposited(caller)) {
     const basis = remoteCliBasis(r, caller)
     if (basis.length === 0) return refused(`remote CLI ${caller} has no operator-established canvas link`)
     if (r.cliHomeOf?.(caller) === undefined) return refused(`remote CLI ${caller} home is not pinned`)
@@ -312,7 +312,7 @@ export function recheckCallerAdmission(r: AdmissionRecords, caller: string, targ
 
 /** Revalidate only mutable operator authority, not already-verified birth-time identity or liveness. */
 export function recheckRemoteCliAuthorization(r: AdmissionRecords, auth: TaskAuthorization): Admission {
-  if (!r.teamScopeRouting) return admitted('scope-off')
+  if (!r.teamScope) return admitted('scope-off')
   const basis = remoteCliBasis(r, auth.caller)
   if (basis.length === 0) return refused(`remote CLI ${auth.caller} has no operator-established canvas link`)
   const home = r.cliHomeOf?.(auth.caller)
@@ -328,7 +328,7 @@ export function recheckRemoteCliAuthorization(r: AdmissionRecords, auth: TaskAut
  */
 export interface AllowlistInputs {
   readonly zone: string
-  readonly scope: readonly [teamScopeRouting: boolean, originClaimWindow: boolean]
+  readonly scope: readonly [teamScope: boolean, originClaimWindow: boolean]
   readonly joined: readonly string[]
   readonly canvas: readonly (readonly [team: string, members: readonly string[]])[]
   readonly cli: readonly string[]

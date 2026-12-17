@@ -140,8 +140,7 @@ describe('/__dsh_a2a/owner-settings network.peers over real HTTP (#951 S4)', () 
       readJsonBody,
       ownerSeatNames: {},
       ownerAllowlist: [],
-      ownerTeamScopeRouting: true,
-      ownerTeamScopeInfo: true,
+      ownerTeamScope: true,
       ownerAnnounceRestartPending: false,
     }
     const d = new Proxy(state, {

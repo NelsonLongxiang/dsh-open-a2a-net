@@ -100,9 +100,8 @@ export interface InfoToolsDeps {
   // Hot-applied owner settings: the caller passes these as getters over the
   // apply-scope lets, so every call-time read must go through `deps.X` — a
   // destructured copy would freeze the boot value.
-  readonly ownerTeamScopeInfo: boolean
-  /** The routing half of the one `teamScope` switch, read at call time. */
-  readonly ownerTeamScopeRouting: boolean
+  /** Unified `teamScope` switch (owner ruling 2026-11-18 / #282 T4), read at call time. */
+  readonly ownerTeamScope: boolean
   readonly id8: (id: string) => string
   readonly sessionTeamOf: (agent: Agent) => string
   readonly nodeMetadataOf: (agent: Agent) => { name: string; seatName?: string; description: string; workspace?: string }
@@ -313,7 +312,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
             canvasDetails,
             canvasMigration: (() => { const s=deps.canvasMigrationState(); return Object.fromEntries(['canvasLegacyBareMembers','epoch','legacyBareMembers','legacyInferredMembers','legacyInferenceResolutions','legacyCollisionWarnings','suspendedMembersCount'].map(key=>[key,s[key] as JsonValue])) })(),
           },
-          teamScope: deps.ownerTeamScopeRouting && deps.ownerTeamScopeInfo,
+          teamScope: deps.ownerTeamScope,
           ...(refusals.length > 0 ? { lastRefusals: refusals } : {}),
           note: joined
             ? 'join buys presence + being routed to; outbound routing needs no join (initiator face is exempt)'
@@ -397,7 +396,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         // are host-internal facts and always survive. The note keeps the
         // model from reading a scoped listing as an empty fleet.
         let note: string | undefined
-        if (deps.ownerTeamScopeInfo) {
+        if (deps.ownerTeamScope) {
           const joined = joinedTeamScope()
           const resolveLocal = localHandleResolver()
           const remoteBefore = teams.filter(row => row.local !== true).length
@@ -578,7 +577,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
         a2aJoinGateRefusal(exec)
         // S5 open plane: the unscoped snapshot, as before.
         // The owner panel's live value, as a2a_teams reads it (#454): a hot change applies without a restart.
-        if (!deps.ownerTeamScopeInfo) {
+        if (!deps.ownerTeamScope) {
           return {
             ok: true,
             peers: peerStore.list().map(url => ({ url, score: peerStore.score(url) })),
@@ -899,7 +898,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
           return card !== undefined && cardServesJoined(card, joined, resolveLocal)
         }
         if (args.url !== undefined && args.url !== '') {
-          if (deps.ownerTeamScopeInfo && !(await serves(args.url))) {
+          if (deps.ownerTeamScope && !(await serves(args.url))) {
             const stale = cardCache.get(args.url)?.card
             if (stale !== undefined && cardServesJoined(stale, joined, resolveLocal)) {
               // Was serving, now unverifiable fresh — probe and report the
@@ -912,7 +911,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
           }
           return { ok: true, results: await Promise.all([args.url].map(probeOne)) }
         }
-        const targets = deps.ownerTeamScopeInfo
+        const targets = deps.ownerTeamScope
           ? await mapBounded(peerStore.list(), SWEEP_CONCURRENCY, async (url: string) => await serves(url) ? url : undefined).then(rows => rows.filter((url): url is string => url !== undefined))
           : peerStore.list()
         // Promise.all keeps the report in the store's preference order.
