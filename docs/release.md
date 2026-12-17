@@ -11,6 +11,8 @@
 
 ### 升级注意（含破坏性变化）
 
+- **删除空的 `./invariant` 伴生导出（#1451）**：默认 `cordis.patch.yml` 从未挂载该空注册插件；若有自定义组合显式挂载了 `@nelsonlongxiang/dsh-open-a2a-net/invariant`，升级前请移除该挂载项，否则会报导出不存在。客户端入口类型改为窄化的本地结构，兼容 DSH `0.2.2-rc.5` 与 `0.3.0-rc.3`，不改 PTC 协议。
+
 - **作废记录区分浏览器与代理令牌，降级会丢后者（#1210，#1212）**：`tasks.json` 里回执容量的作废记录现在如实写 `by: 'owner-browser'` 或 `by: 'owner-delegate'`（带 `delegateId`）。降级到不含本改动的旧版本后，旧版本在下次写 `tasks.json` 时会丢掉 `by: 'owner-delegate'` 的记录；属主代理审计文件不受影响。此前的记录不回填，不论当时走哪条路都写着 `owner-browser`。
 - **名册队整套删除（#282）**：0.8.1-preview.27 起名册不能再新增，已有名册当时说明「本版仍然认」。现在 `a2a/teams.json` 与配置键 `teamJoinAllowlist` 不再参与任何判定。
   - **谁会受影响**：只靠共享名册互通、又没有同在一个画布团队的会话。

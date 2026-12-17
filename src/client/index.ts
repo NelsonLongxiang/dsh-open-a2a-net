@@ -8,7 +8,7 @@
  * not back after a restart) goes through the standard sessions flow; the
  * host remounts the node when the session loads.
  */
-import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
+import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the locale plugin's Context merge (ctx.locale).
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 // Type-only: pulls ui-sidebar's SlotMap merge so PropsRuntime<
@@ -16,7 +16,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { registerTeamRequest } from './team-request.ts'
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots'
-import { A2aControl } from './A2aControl.tsx'
+import { A2aControl, type A2aControlInjected } from './A2aControl.tsx'
 import { en, zh, type A2aNetKey } from './locales.ts'
 
 export type { A2aControlInjected, A2aControlProps, A2aSessionRow } from './A2aControl.tsx'
@@ -37,10 +37,26 @@ const NS = 'a2aNet'
  * flow used to wake cold rows, and the locale dictionaries. */
 export const inject = ['slots', 'sessions', 'locale']
 
+// The slot registry moved from client-runtime to ui-renderer. Keep this
+// type at the operations injected by both host releases.
+interface A2aBrowserServices {
+  readonly slots: {
+    inject(name: 'sidebar.footer.action', build: () => () => void): () => void
+    register(options: {
+      name: 'sidebar.footer.action'
+      id: string
+      order: number
+      locale: typeof NS
+      inject: () => A2aControlInjected
+    }, component: typeof A2aControl): () => void
+  }
+  readonly sessions: { open(id: SessionIdOf): unknown }
+}
+
 /** Registers the network control's dictionaries and its sidebar seat.
  * @param ctx - Client root context.
  */
-export function apply(ctx: ClientContext): void {
+export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'a2a-net: dictionaries')
   registerTeamRequest(ctx, NS)
 
@@ -51,7 +67,8 @@ export function apply(ctx: ClientContext): void {
     .then(response => (response.ok ? response.json() as Promise<{ nodes?: boolean }> : undefined))
     .then((info) => {
       if (info?.nodes !== true) return
-      ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+      const client = ctx as Context & A2aBrowserServices
+      client.slots.inject('sidebar.footer.action', () => client.slots.register({
         name: 'sidebar.footer.action',
         id: 'a2a',
         order: 10,
@@ -60,7 +77,7 @@ export function apply(ctx: ClientContext): void {
         // session's agent and the a2a host half's persisted intent remounts
         // the node, so the cold row flips live on the next poll.
         inject: () => ({
-          openSession: (id: string) => { ctx.sessions.open(id as SessionIdOf) },
+          openSession: (id: string) => { client.sessions.open(id as SessionIdOf) },
         }),
       }, A2aControl))
     })

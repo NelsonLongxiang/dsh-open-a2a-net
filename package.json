@@ -10,10 +10,6 @@
       "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./invariant": {
-      "types": "./lib/types/invariant.d.ts",
-      "default": "./lib/invariant.js"
-    },
     "./client": {
       "types": "./lib/types/client/index.d.ts",
       "default": "./lib/client.js"
@@ -132,13 +128,11 @@
     "@deepseek-ai/dsh-agent": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-api-session-controller": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-client-locale": ">=0.1.7-alpha.2",
-    "@deepseek-ai/dsh-client-runtime": ">=0.1.1-rc.2",
     "@deepseek-ai/dsh-client-ui-primitives": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-client-ui-sidebar": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-client-ui-slots": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-home-paths": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-host-webserver": ">=0.1.7-alpha.2",
-    "@deepseek-ai/dsh-invariants": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-llm": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-session": ">=0.1.7-alpha.2",
     "@deepseek-ai/dsh-session-persistence": ">=0.1.7-alpha.2",
@@ -163,9 +157,6 @@
     "@deepseek-ai/dsh-client-locale": {
       "optional": true
     },
-    "@deepseek-ai/dsh-client-runtime": {
-      "optional": true
-    },
     "@deepseek-ai/dsh-client-ui-primitives": {
       "optional": true
     },
@@ -182,9 +173,6 @@
       "optional": true
     },
     "@deepseek-ai/dsh-host-webserver": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-invariants": {
       "optional": true
     },
     "@deepseek-ai/dsh-llm": {
@@ -224,6 +212,7 @@
     "anser": "^2.3.5",
     "clsx": "^2.1.1",
     "diff": "^9.0.0",
+    "immer": "10.2.0",
     "jsdom": "^26.1.0",
     "katex": "^0.19.0",
     "lightningcss": "^1.33.0",
@@ -244,7 +233,8 @@
     "simple-icons": "^16.35.0",
     "tsdown": "0.22.2",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.8"
+    "vitest": "^4.1.8",
+    "zustand": "4.4.7"
   },
   "license": "MIT",
   "repository": {
