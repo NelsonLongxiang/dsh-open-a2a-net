@@ -1428,7 +1428,7 @@ async function cmdUserWindow(words) {
   const byHome = new Map()
   for (const home of [...saved, ...(expected ?? [])]) if (!byHome.has(normalizeHome(home))) byHome.set(normalizeHome(home), home)
   const bases = expected !== null || has('--all') ? [...byHome.values()] : [homeKey()]
-  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
+  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair [--name N] --home <url>` (or `a2a-net user import --token-file F --home <url>`) first')
   const report = await collectWindow({ bases, expected, read: (path, base) => userReadNode(path, base, { bare: true }) })
   if (!report.ok) process.exitCode = 1
   if (has('--json')) { console.log(JSON.stringify(report)); return }
@@ -1540,7 +1540,7 @@ async function cmdUserBuilder(words) {
     const plan = rest[0]
     if (!plan) usage('usage: a2a user builder plan <planId> [--all]')
     const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
-    if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
+    if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair [--name N] --home <url>` (or `a2a-net user import --token-file F --home <url>`) first')
     const { collectPlan, planLines } = await import('./user-plan.mjs')
     const report = await collectPlan({ bases, plan, path: PATH, read: userReadNode })
     if (!report.ok) process.exitCode = 1
@@ -1550,7 +1550,7 @@ async function cmdUserBuilder(words) {
   }
   if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · plan <planId> [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…> · show <blueprint> · review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT] · withdraw <blueprint> [--reason TEXT]')
   const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
-  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
+  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair [--name N] --home <url>` (or `a2a-net user import --token-file F --home <url>`) first')
   // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.
   const results = []
   for (const base of bases) results.push(await userReadNode(`${PATH}?view=${op === 'inventory' ? 'inventory' : 'builders'}`, base))
@@ -2009,7 +2009,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
     const card = matchCard(cards, id, team)
     // #1013: with --team and no waiting card (observer-held or already settled) the team host still answers with its structured diagnostic.
-    if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}\n[user] next: run \`a2a-net user decisions\` to list active waiting decision ids (or pass --team ID to inspect a settled card)`)
+    if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}\n[user] next: run \`a2a-net user decisions\` to list active waiting decision ids (or run \`a2a-net user state --team ID\` to inspect settled cards)`)
     if (card === undefined && (filePaths.length > 0 || fileRefs.length > 0)) die(`[user] no waiting decision ${id} on team ${team || 'primary'}; re-read decisions before attaching files`)
     const targetTeamId = card !== undefined ? (card.teamId ?? '') : team
     const qv = typeof card?.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined

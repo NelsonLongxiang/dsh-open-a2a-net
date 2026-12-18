@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -186,6 +186,7 @@ describe('#282 model tool refusal next steps', () => {
       [{ ticket_id: 't1', state: 'progress', summary: 'hi', peer_channel: { to: 'm2' }, files: ['a.txt'] }, { agent: { id: 'member-1' } }, 'peer-channel-arguments'],
       [{ ticket_id: 't1', state: 'progress', summary: 'hi', ygl: Array.from({ length: 41 }, (_, i) => `n${i}`) }, { agent: { id: 'member-1' } }, 'ygl'],
       [{ ticket_id: 't1', state: 'waiting', summary: 'q', question: 'pick?' }, { agent: { id: 'member-1' } }, 'decision'],
+      [{ ticket_id: 't1', state: 'waiting', summary: 'q', question: 'pick?', options: ['a', 'b'], recommended: 'a', level: 'P9' }, { agent: { id: 'member-1' } }, 'decision'],
       [{ ticket_id: 't1', state: 'progress', summary: 'hi', inputs: { a: '1' } }, { agent: { id: 'member-1' } }, 'inputs'],
       [{ ticket_id: 't1', state: 'progress', summary: 'hi', files: ['a.txt'] }, { agent: { id: 'member-1' } }, 'files'],
       [{ ticket_id: 't1', state: 'progress', summary: 'hi', file_to: 'm2' }, { agent: { id: 'member-1' } }, 'file-delivery-arguments'],
@@ -194,6 +195,7 @@ describe('#282 model tool refusal next steps', () => {
       const out = await report.execute(args, exec)
       expect(out, code).toMatchObject({ ok: false, code })
       expect(typeof out.next === 'string' && out.next.trim().length > 0, `${code} missing next`).toBe(true)
+      if (code === 'decision') expect(String(out.next)).toContain('P0–P3')
     }
 
     const read = map.get('a2a_ticket_read')!
@@ -219,6 +221,9 @@ describe('#282 CLI refusal next steps', () => {
     const sampleBytes = Buffer.from('hello-bytes')
     const sampleSha = createHash('sha256').update(sampleBytes).digest('hex')
     const wrongBytes = Buffer.from('corrupt-bytes-wrong')
+    const sameLenWrongBytes = Buffer.from('X'.repeat(sampleBytes.byteLength))
+    let blobMode: 'wrong-size' | 'wrong-sha' | 'match-wrong' = 'wrong-size'
+    let depositMode: 'admission-400' | 'renew-400' = 'admission-400'
 
     const base = await stubServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -233,8 +238,33 @@ describe('#282 CLI refusal next steps', () => {
         return
       }
       if (url.pathname === '/__dsh_a2a/cli-deposit') {
+        if (depositMode === 'renew-400') {
+          let raw = ''
+          req.on('data', c => { raw += String(c) })
+          req.on('end', () => {
+            const body = JSON.parse(raw || '{}') as { action?: string }
+            if (body.action === 'list') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({ ok: true, deposits: [] }))
+              return
+            }
+            if (body.action === 'inbox') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({ ok: true, mail: [] }))
+              return
+            }
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'deposit expired' }))
+          })
+          return
+        }
         res.writeHead(400, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: false, error: 'handle unknown', next: 'run a2a-net publish first' }))
+        return
+      }
+      if (url.pathname === '/__dsh_a2a/cli-mail') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, handle: 'dsh/1111111111111111', expiresAt: Date.now() + 60_000, messages: [], seq: 0 }))
         return
       }
       if (url.pathname === '/__dsh_a2a/superagent/decisions') {
@@ -242,9 +272,14 @@ describe('#282 CLI refusal next steps', () => {
         res.end(JSON.stringify({ ok: true, decisions: [] }))
         return
       }
+      if (url.pathname === '/a2a/blob-stage') {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, error: 'staging store full' }))
+        return
+      }
       if (url.pathname === '/a2a/blob') {
         res.writeHead(200, { 'content-type': 'application/octet-stream' })
-        res.end(wrongBytes)
+        res.end(blobMode === 'wrong-size' ? wrongBytes : blobMode === 'wrong-sha' ? sameLenWrongBytes : wrongBytes)
         return
       }
       res.writeHead(404, { 'content-type': 'application/json' })
@@ -271,41 +306,95 @@ describe('#282 CLI refusal next steps', () => {
     expect(adm.code).toBe(1)
     expect(adm.stderr).toContain('[admission] next: run a2a-net publish first')
 
-    // 4. user window --all with no saved delegates prints [user] next:.
+    // 4. user window --all with no saved delegates prints valid [user] next: commands.
     const noDel = await runCli(['user', 'window', '--all'], cliHome, extra)
     expect(noDel.code).toBe(1)
     expect(noDel.stderr).toContain('no owner delegate saved for any node')
-    expect(noDel.stderr).toContain('[user] next: run `a2a-net user pair')
+    expect(noDel.stderr).toContain('[user] next: run `a2a-net user pair [--name N] --home <url>` (or `a2a-net user import --token-file F --home <url>`) first')
+    expect(noDel.stderr).not.toContain('import-token')
 
-    // 5. user decide <missing-id> with delegate present prints [user] next:.
+    // 5. user decide <missing-id> with delegate present prints accurate [user] next: (points to user state, not --team decide).
     writeFileSync(join(cliHome, 'owner-delegates.json'), JSON.stringify({ homes: { [base]: { token: 'dshod_aaaaaaaaaaaaaaaaaaaaaaaa', name: 'local' } } }))
     const noDec = await runCli(['user', 'decide', 'dec-missing', '--approve'], cliHome, extra)
     expect(noDec.code).toBe(1)
     expect(noDec.stderr).toContain('no waiting decision dec-missing')
-    expect(noDec.stderr).toContain('[user] next: run `a2a-net user decisions`')
+    expect(noDec.stderr).toContain('[user] next: run `a2a-net user decisions` to list active waiting decision ids (or run `a2a-net user state --team ID` to inspect settled cards)')
 
-    // 6. file send local preflight failures print [file send] next:.
-    const missingFile = await runCli(['file', 'send', 'dsh/11111111', join(cliHome, 'does-not-exist.txt')], cliHome, extra)
+    // 6. file send local preflight failures (missing, non-file, oversized) + staging fallback print [file send] next:.
+    const missingFile = await runCli(['file', 'send', join(cliHome, 'does-not-exist.txt'), 'dsh/11111111'], cliHome, extra)
     expect(missingFile.code).toBe(1)
-    expect(missingFile.stderr).toContain('[file send] next:')
+    expect(missingFile.stderr).toContain('[file send] next: check that the file path exists')
 
     const dirPath = join(cliHome, 'adir')
     mkdirSync(dirPath)
-    const notFile = await runCli(['file', 'send', 'dsh/11111111', dirPath], cliHome, extra)
+    const notFile = await runCli(['file', 'send', dirPath, 'dsh/11111111'], cliHome, extra)
     expect(notFile.code).toBe(1)
-    expect(notFile.stderr).toContain('[file send] next:')
+    expect(notFile.stderr).toContain('[file send] next: pass a regular file path')
 
-    // 7. file fetch size mismatch & symlink --out print [file fetch] next:.
+    const hugeFile = join(cliHome, 'huge.bin')
+    writeFileSync(hugeFile, '')
+    truncateSync(hugeFile, 64 * 1024 * 1024 + 1)
+    const oversized = await runCli(['file', 'send', hugeFile, 'dsh/11111111'], cliHome, extra)
+    expect(oversized.code).toBe(1)
+    expect(oversized.stderr).toContain('[file send] next: split or compress the file')
+
+    const smallFile = join(cliHome, 'small.txt')
+    writeFileSync(smallFile, 'ok')
+    const stageFail = await runCli(['file', 'send', smallFile, 'dsh/11111111'], cliHome, extra)
+    expect(stageFail.code).toBe(1)
+    expect(stageFail.stderr).toContain('[file send] next: run `a2a-net doctor`')
+
+    // 7. file fetch size mismatch, sha256 mismatch, symlink --out, and existing-file conflict print [file fetch] next:.
     const refLine = `[A2A file] v1 sha256=${sampleSha} size=${String(sampleBytes.byteLength)} name=note.txt from=${base}`
+    blobMode = 'wrong-size'
     const badSize = await runCli(['file', 'fetch', refLine, '--out', cliHome], cliHome, extra)
     expect(badSize.code).toBe(1)
     expect(badSize.stderr).toContain('[file fetch] next:')
 
+    blobMode = 'wrong-sha'
+    const badSha = await runCli(['file', 'fetch', refLine, '--out', cliHome], cliHome, extra)
+    expect(badSha.code).toBe(1)
+    expect(badSha.stderr).toContain('[file fetch] next: verify the reference line was copied intact')
+
     const linkOut = join(cliHome, 'out-link')
     symlinkSync(dirPath, linkOut)
-    const refMatchSize = `[A2A file] v1 sha256=${createHash('sha256').update(wrongBytes).digest('hex')} size=${String(wrongBytes.byteLength)} name=note.txt from=${base}`
+    blobMode = 'match-wrong'
+    const wrongSha = createHash('sha256').update(wrongBytes).digest('hex')
+    const refMatchSize = `[A2A file] v1 sha256=${wrongSha} size=${String(wrongBytes.byteLength)} name=note.txt from=${base}`
     const badLink = await runCli(['file', 'fetch', refMatchSize, '--out', linkOut], cliHome, extra)
     expect(badLink.code).toBe(1)
     expect(badLink.stderr).toContain('[file fetch] next: pass --out <real-directory>')
+
+    const conflictDir = join(cliHome, 'conflict-dir')
+    mkdirSync(conflictDir)
+    writeFileSync(join(conflictDir, `${wrongSha.slice(0, 12)}-note.txt`), 'different-existing-bytes')
+    const conflictRes = await runCli(['file', 'fetch', refMatchSize, '--out', conflictDir], cliHome, extra)
+    expect(conflictRes.code).toBe(1)
+    expect(conflictRes.stderr).toContain('[file fetch] next: pass --out <empty-directory>')
+
+    // 8. inbox --wait --renew refusal fallback prints [inbox] next: on stderr.
+    depositMode = 'renew-400'
+    const renewFail = await runCli(['inbox', '--wait', '--renew', '--interval', '1s', '--timeout', '1s'], cliHome, extra)
+    expect(renewFail.stderr).toContain('[inbox] next: run `a2a-net publish`')
   }, 60_000)
+
+  it('every a2a-net command cited in cli/a2a.mjs next: hints is a real CLI command', () => {
+    const src = readFileSync(CLI, 'utf8')
+    const topCommands = new Set(['init', 'whoami', 'publish', 'revoke', 'status', 'teams', 'tasks', 'route', 'receipt', 'tell-host', 'inbox', 'admission', 'file', 'user', 'doctor', 'node', 'superagent', 'skills', 'pi', 'serve', 'ticket'])
+    const userSubs = new Set(['issue', 'import', 'pair', 'nodes', 'serve', 'list', 'delegates', 'revoke', 'node', 'builder', 'window', 'teams', 'watch', 'ticket', 'state', 'score', 'decisions', 'decide', 'answer', 'request', 'session', 'sessions', 'context', 'stop'])
+    const fileSubs = new Set(['send', 'fetch', 'grants', 'revoke'])
+    const nextMatches = [...src.matchAll(/next:[^`'\n]*`a2a-net\s+([a-z-]+)(?:\s+([a-z-]+))?/g)]
+    expect(nextMatches.length).toBeGreaterThan(0)
+    for (const m of nextMatches) {
+      const cmd = m[1]!
+      const sub = m[2]
+      expect(topCommands.has(cmd), `unknown CLI command in next hint: a2a-net ${cmd}`).toBe(true)
+      if (cmd === 'user' && sub !== undefined && !sub.startsWith('-')) {
+        expect(userSubs.has(sub), `unknown user subcommand in next hint: a2a-net user ${sub}`).toBe(true)
+      }
+      if (cmd === 'file' && sub !== undefined && !sub.startsWith('-')) {
+        expect(fileSubs.has(sub), `unknown file subcommand in next hint: a2a-net file ${sub}`).toBe(true)
+      }
+    }
+  })
 })

@@ -438,7 +438,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const question = args.question === 'null' ? null : str(args.question)
       // A question reaches the owner as a decision card, so it must say what to decide between and what you would do (C1, C2).
       const decision = typeof question === 'string' ? parseDecision(args) : undefined
-      if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}`, next: 'provide options (2–6 distinct items) and recommended (matching one option) alongside question' }
+      if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}`, next: 'provide options (2–6 distinct items), recommended (matching one option), and valid level (P0–P3) / inputs alongside question' }
       // #888 D2: inputs belong to a question's options; without a question they are refused, as files are.
       if (args.inputs !== undefined && args.inputs !== null && decision === undefined) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner', next: 'include question, options, and recommended when passing inputs, or omit inputs' }
       const serving = h.settings.serves?.members.includes(me) === true
