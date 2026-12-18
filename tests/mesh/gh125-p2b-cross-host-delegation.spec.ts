@@ -17,17 +17,14 @@ import type { AddressInfo } from 'node:net'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { encodePublicKey, signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { cleanupBeforeTempDirs } from '../temp-dirs.ts'
-import { bootWithRetry, preseedNodeKey, reservePorts, runContext, tmpHome } from './harness.ts'
+import { bootWebServerContext, bootWithRetry, preseedNodeKey, reservePorts, runContext, tmpHome } from './harness.ts'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -103,16 +100,7 @@ async function bootHost(opts: {
   const privPem = readFileSync(join(home, 'a2a', 'node-key.pem'), 'utf8')
   const privateKey = createPrivateKey(privPem)
   const publicKey = encodePublicKey(createPublicKey(privateKey))
-  const ctx = new Context()
-  try {
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(TimerService)
-    await ctx.plugin(WebServer, { host: '127.0.0.1', port: opts.port ?? 0 })
-  } catch (error) {
-    await ctx.fiber.dispose().catch(() => {})
-    throw error
-  }
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: opts.port ?? 0 })
   cleanupBeforeTempDirs(() => ctx.fiber.dispose())
   await ctx.plugin(MultiAgentsService)
   const agents = ctx.get('agents') as unknown as MultiAgentsService

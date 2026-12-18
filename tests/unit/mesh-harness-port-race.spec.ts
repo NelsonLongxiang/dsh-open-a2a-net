@@ -4,7 +4,7 @@
  */
 import net from 'node:net'
 import { describe, expect, it } from 'vitest'
-import { bootNode, bootWithRetry, craftCard, ghostNode, isAddrInUseError, reservePort, reservePorts } from '../mesh/harness.ts'
+import { bootNode, bootWebServerContext, bootWithRetry, craftCard, ghostNode, isAddrInUseError, reservePort, reservePorts } from '../mesh/harness.ts'
 
 function listenOn(port: number): Promise<{ server: net.Server; port: number }> {
   return new Promise((resolve, reject) => {
@@ -43,6 +43,20 @@ describe('#1403 mesh harness port reservation and EADDRINUSE recovery', () => {
     } finally {
       clearTimeout(releaseTimer)
       await node?.dispose()
+      await closeServer(occupant.server)
+    }
+  })
+
+  it('bootWebServerContext retries transient EADDRINUSE on a fixed port for custom mount/restart fixtures', async () => {
+    const occupant = await listenOn(0)
+    const releaseTimer = setTimeout(() => { void closeServer(occupant.server) }, 60)
+    let ctx: Awaited<ReturnType<typeof bootWebServerContext>> | undefined
+    try {
+      ctx = await bootWebServerContext({ host: '127.0.0.1', port: occupant.port })
+      expect((ctx as unknown as { webServer: { port: number } }).webServer.port).toBe(occupant.port)
+    } finally {
+      clearTimeout(releaseTimer)
+      await ctx?.fiber.dispose()
       await closeServer(occupant.server)
     }
   })

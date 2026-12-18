@@ -25,14 +25,10 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
-import { bootWithRetry, MockGuiConnection, mockGuiLogin, reservePorts } from './harness.ts'
+import { bootWebServerContext, bootWithRetry, MockGuiConnection, mockGuiLogin, reservePorts } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -73,18 +69,10 @@ const M_ID = 'session-b1111111bbbb2222'
 const triggerIn = (card: string): string => /^trigger (\S+) /m.exec(card)![1]!
 
 async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) {
-  const ctx = new Context()
-  try {
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(TimerService)
-    await ctx.plugin(WebServer, { host: '127.0.0.1', port: listenPort })
-    await ctx.plugin(ManyAgents)
-    await ctx.plugin(MockGuiConnection)
-  } catch (error) {
-    await ctx.fiber.dispose().catch(() => {})
-    throw error
-  }
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: listenPort }, async c => {
+    await c.plugin(ManyAgents)
+    await c.plugin(MockGuiConnection)
+  })
   const agents = ctx.get('agents') as unknown as ManyAgents
   const [R, M] = [[R_ID, 'router'], [M_ID, 'member']].map(([id, name]) => makeAgent(id!, name!))
   for (const a of [R!, M!]) { agents.map.set(String(a.id), a); a.host = ctx }

@@ -17,10 +17,6 @@ vi.mock('../../src/superagent/host/ygl-home.ts', async importOriginal => {
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
@@ -29,7 +25,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { readdirSync, statSync } from 'node:fs'
-import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, bootWithRetry, postJson, reservePorts, runContext, tmpHome } from './harness.ts'
+import { cliEnv, MockGuiConnection, mockGuiLogin, bootNode, bootWebServerContext, bootWithRetry, postJson, reservePorts, runContext, tmpHome } from './harness.ts'
 import {A2aSource} from '../../src/superagent/host/a2a-source.ts'
 import { SuperagentHost } from '../../src/superagent/host/index.ts'
 import {pollMailbox} from '../../src/superagent/a2a-watch.ts'
@@ -80,16 +76,10 @@ async function retryOnStaleSocket<T>(fn: () => Promise<T>, attempts = 3): Promis
 }
 
 async function mount(home: string, extra: Partial<Config> | ((port: number) => Partial<Config>) = {}, listenPort = 0) {
-  const ctx = new Context()
-  try {
-    await ctx.plugin(SystemPrompt); await ctx.plugin(ToolRuntime); await ctx.plugin(TimerService)
-    await ctx.plugin(WebServer, { host: '127.0.0.1', port: listenPort })
-    await ctx.plugin(ManyAgents)
-    await ctx.plugin(MockGuiConnection)
-  } catch (error) {
-    await ctx.fiber.dispose().catch(() => {})
-    throw error
-  }
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: listenPort }, async c => {
+    await c.plugin(ManyAgents)
+    await c.plugin(MockGuiConnection)
+  })
   const port = (ctx as unknown as { webServer: { port: number } }).webServer.port
   const agents = ctx.get('agents') as unknown as ManyAgents
   const [R, M, O, X] = [[R_ID, 'router'], [M_ID, 'member'], [O_ID, 'outsider'], [X_ID, 'member-x']].map(([id, name]) => makeAgent(id!, name!))
