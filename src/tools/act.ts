@@ -26,12 +26,13 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 /** Model-facing text for one route result. */
 function renderRoute(_args: unknown, value: Record<string, JsonValue>): { type: 'text'; text: string }[] {
   const result = value as unknown as A2aRouteResult
+  const next = !result.ok && typeof result.next === 'string' && result.next.trim() !== '' ? `\nNext: ${result.next.trim()}` : ''
   const text = result.ok
     ? [
       `Team ${result.team} replied (task ${result.task_id}, status ${result.task_status}, context ${result.context_id}):`,
       result.reply,
     ].join('\n')
-    : `A2A route failed${result.code === undefined ? '' : ` (code ${String(result.code)})`}: ${result.error}`
+    : `A2A route failed${result.code === undefined ? '' : ` (code ${String(result.code)})`}: ${result.error}${next}`
   return [{ type: 'text', text }]
 }
 
@@ -141,24 +142,33 @@ export function createActTools(deps: ActToolsDeps) {
             id: { type: 'string' },
             tier: { type: 'string' },
             error: { type: 'string', description: 'Refusal reason when ok is false (not joined, or no agent context).' },
+            next: { type: 'string', description: 'One actionable next step when ok is false (#282).' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
           text: value.ok === true
             ? `Session ${String(value.id)} exposure tier set to ${String(value.tier)}`
-            : `Exposure refused: ${String(value.error)}`,
+            : `Exposure refused: ${String(value.error)}${typeof value.next === 'string' && value.next.trim() !== '' ? `\nNext: ${value.next.trim()}` : ''}`,
         }],
       },
       presentCall: () => ({ card: 'generic', title: 'A2A exposure tier', kind: 'other', rawInput: null }),
-      execute: async (args, exec): Promise<{ ok: boolean; id?: string; tier?: string; error?: string }> => {
+      execute: async (args, exec): Promise<{ ok: boolean; id?: string; tier?: string; error?: string; next?: string }> => {
         const agent = exec.agent
         if (agent === undefined) {
-          return { ok: false, error: 'no agent context — the exposure tier is a per-session fact; call from a session' }
+          return {
+            ok: false,
+            error: 'no agent context — the exposure tier is a per-session fact; call from a session',
+            next: 'call a2a_exposure from inside a joined session rather than a host-level context',
+          }
         }
         const id = String(agent.id)
         if (!joinedSessions.has(id)) {
-          return { ok: false, error: 'session is not joined to the A2A network — join first (the sidebar control or the host join route)' }
+          return {
+            ok: false,
+            error: 'session is not joined to the A2A network — join first (the sidebar control or the host join route)',
+            next: 'join this session via the A2A sidebar control or POST /__dsh_a2a/join, then retry a2a_exposure',
+          }
         }
         const tier = args.tier === 'fleet' ? 'fleet' : 'linked'
         exposureStore.setTier(id, tier)
@@ -192,24 +202,27 @@ export function createActTools(deps: ActToolsDeps) {
             ok: { type: 'boolean', required: true },
             reportId: { type: 'string' },
             error: { type: 'string', description: 'Refusal reason when ok is false (empty message, over-cap, or rate limited).' },
+            next: { type: 'string', description: 'One actionable next step when ok is false (#282).' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
-          text: value.ok === true ? `Report registered (${String(value.reportId)})` : `Report refused: ${String(value.error)}`,
+          text: value.ok === true
+            ? `Report registered (${String(value.reportId)})`
+            : `Report refused: ${String(value.error)}${typeof value.next === 'string' && value.next.trim() !== '' ? `\nNext: ${value.next.trim()}` : ''}`,
         }],
       },
       presentCall: () => ({ card: 'generic', title: 'A2A report', kind: 'other', rawInput: null }),
-      execute: async (args, exec): Promise<{ ok: boolean; reportId?: string; error?: string }> => {
+      execute: async (args, exec): Promise<{ ok: boolean; reportId?: string; error?: string; next?: string }> => {
         // Deliberately NO a2aJoinGateRefusal: reporting is the one thing an
         // unjoined session may do — that is the tool's entire purpose.
         const message = String(args.message ?? '').trim()
-        if (message === '') return { ok: false, error: 'message is required' }
-        if (message.length > 4000) return { ok: false, error: 'message exceeds the 4000-char cap' }
+        if (message === '') return { ok: false, error: 'message is required', next: 'pass a non-empty message (≤4000 chars) describing the status or task to report' }
+        if (message.length > 4000) return { ok: false, error: 'message exceeds the 4000-char cap', next: 'shorten message to at most 4000 characters and retry a2a_report' }
         const session = exec?.agent !== undefined ? String(exec.agent.id) : 'host'
         const now = clock()
         const last = reportLastAt.get(session)
-        if (last !== undefined && now - last < REPORT_RATE_WINDOW_MS) return { ok: false, error: 'rate limited: one report per 30s per session' }
+        if (last !== undefined && now - last < REPORT_RATE_WINDOW_MS) return { ok: false, error: 'rate limited: one report per 30s per session', next: 'wait at least 30 seconds before sending the next a2a_report from this session' }
         // Fix ④ (loop circuit-breaker, d44efa9f pattern): the SAME session
         // reporting the SAME text ≥3 times inside a 10-minute window is a
         // loop, not a situation — refuse with a named reason and audit the
@@ -220,7 +233,11 @@ export function createActTools(deps: ActToolsDeps) {
           // Keep the original window-start timestamp (never slide forward on refusal) while refreshing position so burst churn cannot evict an active cooldown.
           setBoundedReportMap(reportLoopCooldown, loopKey, cooldownSince, REPORT_LOOP_COOLDOWN_MAX)
           recordTeamAudit('agent-less', 'a2a_report', session, false, 'loop detected: 3 identical reports in 10min')
-          return { ok: false, error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出' }
+          return {
+            ok: false,
+            error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出',
+            next: 'update the report message with new progress or wait for the 10-minute deduplication window to expire before retrying',
+          }
         }
         if (cooldownSince !== undefined) reportLoopCooldown.delete(loopKey)
         const loopWindow = (reportLoopRing.get(loopKey) ?? []).filter(at => now - at < REPORT_LOOP_WINDOW_MS)
@@ -230,7 +247,11 @@ export function createActTools(deps: ActToolsDeps) {
           setBoundedReportMap(reportLoopRing, loopKey, loopWindow, REPORT_DEDUP_MAX)
           setBoundedReportMap(reportLoopCooldown, loopKey, originalStart, REPORT_LOOP_COOLDOWN_MAX)
           recordTeamAudit('agent-less', 'a2a_report', session, false, 'loop detected: 3 identical reports in 10min')
-          return { ok: false, error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出' }
+          return {
+            ok: false,
+            error: '循环检测：同会话同文 10 分钟内已上报 3 次，本 report 熔断拒绝。若确需再报请变更内容或等窗口滑出',
+            next: 'update the report message with new progress or wait for the 10-minute deduplication window to expire before retrying',
+          }
         }
         loopWindow.push(now)
         // #990: sweep expired entries before inserting so active windows are never evicted ahead of stale keys.
@@ -303,6 +324,7 @@ export function createActTools(deps: ActToolsDeps) {
             ok: false,
             error: `the process face "${config.team}" is the host's own mailbox — model tools must target a member face. Route to a session team handle ("${config.team}/<id8>" from a2a_teams) or a canvas team; receipts and quick dispatch reach the host face on their own paths.`,
             code: -32000,
+            next: `call a2a_teams and route to a member handle ("${config.team}/<id8>") or canvas team instead of "${config.team}"`,
           }
         }
         // gh#198: the host's own flag, written last so a peer's reply fields cannot set it — a result
