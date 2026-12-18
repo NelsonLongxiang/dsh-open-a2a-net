@@ -98,6 +98,7 @@ export interface PeerOrgRow {
 
 /** One session row from /state `sessions` (live or cold joined). */
 export interface SessionRow {
+  readonly accepting?: boolean
   readonly memberRef?: string
   /** #650: the agent preset a live local session runs (absent when unknown). */
   readonly preset?: string
@@ -222,6 +223,7 @@ export interface WorkbenchDeps {
   /** gh#34: read the owner three-key panel state (GET /__dsh_a2a/owner-settings). */
   ownerSettingsRead?(): Promise<{ ok: boolean; seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean; announceRestartPending?: boolean; error?: string }>
   /** gh#34: write owner panel changes; true on success (POST the same face). */
+  memberAccept?(id: string, accepting: boolean): Promise<{ ok: boolean; error?: string }>
   ownerSettingsWrite?(changes: { seatNames?: Record<string, string>; teamScope?: boolean; announce?: boolean }): Promise<{ ok: boolean; restartNeeded?: boolean; error?: string }>
   /** Same-origin browser-owner request-recovery grant/revoke, never a peer proxy. */
   requestRecovery?(body: RecoveryJson): Promise<RecoveryJson>
@@ -1105,6 +1107,24 @@ export function createWorkbench(deps: WorkbenchDeps): Workbench {
         label.textContent = member.remote === true ? member.id : (session !== undefined ? displayName(session) : member.id)
         label.title = member.cliHeld === true ? '本机持有，无需指定' : member.cliHome !== undefined ? (member.cliHome ?? 'home 未确定') : (member.team ?? member.id)
         row.appendChild(label)
+        if (member.remote !== true && session?.accepting !== undefined && deps.memberAccept !== undefined) {
+          const toggle = el('button', 'wb-member-submit')
+          toggle.type = 'button'
+          let accepting = session.accepting
+          const paint = () => { toggle.textContent = accepting ? '接单开启' : '接单关闭'; toggle.setAttribute('aria-pressed', String(accepting)) }
+          paint()
+          toggle.title = '关闭后仅允许属主发来新工作'
+          toggle.addEventListener('click', async () => {
+            toggle.disabled = true
+            try {
+              const result = await deps.memberAccept!(session.id, !accepting)
+              if (result.ok) { accepting = !accepting; paint() }
+              else toggle.title = result.error ?? '保存失败'
+            } catch { toggle.title = '保存失败' }
+            finally { toggle.disabled = false }
+          })
+          row.appendChild(toggle)
+        }
         const remove = el('button', 'wb-member-remove')
         remove.type = 'button'
         remove.textContent = '移除'

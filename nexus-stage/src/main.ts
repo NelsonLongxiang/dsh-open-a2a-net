@@ -268,6 +268,14 @@ function rememberTeam(id: string): void {
 
 // ─── The workbench ───
 const bench = createWorkbench({
+  memberAccept: async (id, accepting) => {
+    const res = await controlFetch('/__dsh_a2a/user/member/accept', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, action: accepting ? 'on' : 'off' }),
+    })
+    const result = await res.json() as { ok?: boolean; error?: string }
+    return { ok: res.ok && result.ok === true, error: result.error }
+  },
   now: () => Date.now(),
   // superagent v4 PR-E: the 团队 tab writes through the owner control face.
   superagent: {

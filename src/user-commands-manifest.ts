@@ -64,6 +64,7 @@ export const USER_COMMAND_SPECS: readonly UserCommandSpec[] = [
   forbidden('ticket supersede', 'mark a ticket superseded'),
   forbidden('ticket unbind-blocked', 'unbind a blocked ticket'),
   forbidden('ticket end-stale-assignment', 'end a stale or dormant running assignment'),
+  forbidden('member accept', 'change a member’s work acceptance as the owner'),
   forbidden('session state', 'a seat\'s live status and inbox counts'),
   forbidden('session stop', 'stop a seat\'s session'),
   forbidden('session release arm', 'arm a later message into a seat'),

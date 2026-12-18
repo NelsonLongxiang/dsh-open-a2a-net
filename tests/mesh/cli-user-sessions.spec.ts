@@ -40,6 +40,18 @@ const run = (...args: string[]): Promise<{ code: number | null; out: string; err
   child.on('close', code => { clearTimeout(timer); resolve({ code, out, err }) })
 })
 
+describe('#1472 user member accept', () => {
+  it.each(['on', 'off'])('sends %s to the owner-authenticated face', async action => {
+    const id = 'session-0123456789abcdef'
+    answer.body = { ok: true, id, accepting: action === 'on' }
+    const r = await run('user', 'member', 'accept', action, id, '--json')
+    expect(r.code).toBe(0)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ method: 'POST', url: '/__dsh_a2a/user/member/accept' })
+    expect(JSON.parse(seen[0]!.body)).toEqual({ id, action })
+  })
+})
+
 describe('#929 user ticket stop', () => {
   const id = 'ticket-929'
   const stopped = { id, ended: { by: 'human', outcome: 'stopped', reason: 'not needed', at: '2026-01-01T00:00:00.000Z' } }

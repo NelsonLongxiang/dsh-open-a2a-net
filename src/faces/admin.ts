@@ -120,6 +120,7 @@ export interface AdminFaceDeps extends Pick<CanvasNotifyDeps, 'verifyOriginClaim
   readonly reportRing: { at: number; level: 'info' | 'warning' | 'error'; message: string; session: string; task?: string }[]
   readonly sessionNodes: Map<string, Agent>
   readonly liveRoots: Map<string, Agent>
+  readonly memberAccepting?: (id: string) => boolean | undefined
   readonly mountSessionNode: (agent: Agent) => void
   readonly coldJoinedIds: () => Promise<Set<string>>
   readonly prewarmStatus: { state: 'off' | 'skipped:no-wake-face' | 'draining' | 'done' | 'cancelled' | 'paused:memory-budget'; attempted: number; woken: number; failed: Array<{ id: string; error: string }>; skipped?: Array<{ id: string; reason: string; action: 'skip' | 'defer'; detail: string }> }
@@ -294,6 +295,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
               ...nodeMetadataOf(agent),
               joined: sessionNodes.has(String(agent.id)),
               live: true,
+              ...(d.memberAccepting?.(String(agent.id)) !== undefined ? { accepting: d.memberAccepting(String(agent.id)) } : {}),
               // Owner 2026-11-03: whether the session is mid-turn right now, and how many
               // receipt-owing tasks wait on it (the gh#224 queue count) — the board's 工作中/空闲.
               status: liveStatusOf(agent),
@@ -332,6 +334,7 @@ export function registerAdminFaces(webServer: WebServer, d: AdminFaceDeps): void
             memberRef: `${config.team}/${id8(id)}@${d.ownCanvasFingerprint}`,
             joined: true,
             live: false,
+            ...(d.memberAccepting?.(id) !== undefined ? { accepting: d.memberAccepting(id) } : {}),
             // gh#152: same local lens as the live rows (handle-stored counts).
             ...(canvasTeamsOfSession(id).length > 0 ? { canvasTeams: canvasTeamsOfSession(id) } : {}),
           })

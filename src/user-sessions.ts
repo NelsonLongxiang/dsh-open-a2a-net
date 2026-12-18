@@ -297,6 +297,7 @@ export interface UserSessionRow {
   readonly live: boolean
   readonly archived: boolean
   readonly role: SeatRole
+  readonly accepting?: boolean
   readonly status?: string
   readonly queued?: number
   readonly mtimeMs?: number
@@ -306,6 +307,7 @@ export interface UserSessionRow {
 export interface UserSessionListDeps extends UserSessionsDeps {
   /** Every session the host knows as live or joined. */
   ids(): readonly string[]
+  accepting?(id: string): boolean | undefined
   name(id: string): string
   team(id: string): string | null
   /** Last write of the session's log, when it has one. */
@@ -330,6 +332,7 @@ export function listUserSessions(deps: UserSessionListDeps, filter: { team?: str
     const mtimeMs = deps.mtimeMs(id)
     rows.push({
       id, name: deps.name(id), team, joined: deps.joined(id), live, archived: deps.archived(id), role: deps.role(id),
+      ...(deps.accepting?.(id) !== undefined ? { accepting: deps.accepting(id) } : {}),
       ...(live ? seatState(deps.agent(id)) : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}),
     })
   }

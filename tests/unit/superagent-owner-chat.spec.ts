@@ -9,10 +9,12 @@ async function team() {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const sent: Array<[string, string]> = []
+  const acceptance = { on: true }
   const now = { person: undefined as { id: string; atMs: number; text: string } | undefined, text: '' }
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined, home: mkdtempSync(join(tmpdir(), 'sa-chat-')), logger: { info: () => {}, warn: () => {} },
     deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true }, interval: () => () => {},
+    memberAccepting: () => acceptance.on,
     memberTurn: () => ({ quiet: true, text: now.text }), personMessage: () => now.person, sessionName: (id: string) => id,
   } as never)
   expect(h.saveSettings({ canvas: 'team', router: 'session-r' }, () => true)).toMatchObject({ ok: true })
@@ -23,12 +25,13 @@ async function team() {
   await vi.waitFor(() => { expect(sent.some(([id, t]) => id === 'session-m' && t.startsWith('[superagent assignment]'))).toBe(true) })
   const assignment = () => h.store.tickets.get(ticket)!.assignments.at(-1)!
   const toMember = () => sent.filter(([id]) => id === 'session-m').map(([, t]) => t)
-  return { h, now, ticket, assignment, toMember }
+  return { h, now, ticket, assignment, toMember, acceptance }
 }
 
 describe('the owner talks to a member that holds a ticket', () => {
-  it('records no report from that turn, keeps the ticket running, and sends the member back to it', async () => {
+  it.each([true, false])('records no report and resumes the held ticket (accepting=%s)', async accepting => {
     const m = await team()
+    m.acceptance.on = accepting
     m.now.person = { id: 'msg-1', atMs: 1, text: '你现在在做什么' }
     m.now.text = '我在做那张单'
     m.h.memberIdle('session-m')

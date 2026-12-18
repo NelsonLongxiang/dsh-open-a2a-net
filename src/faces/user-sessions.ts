@@ -33,6 +33,7 @@ export interface UserSessionFaceDeps {
   readonly nameOf: (agent: unknown) => string
   readonly teamOf: (agent: unknown) => string
   readonly roleOf: (id: string) => SeatRole
+  readonly memberAccept?: { get(id: string): boolean | undefined; set(id: string, accepting: boolean): void }
   /** Mark a live session as holding text from beyond this host. */
   readonly taint: (id: string) => void
   /** #1281: see UserSessionsDeps. */
@@ -64,6 +65,8 @@ export function userSessionRefusalNext(code: string): string {
       return 'retry with an authorized X-DSH-Owner-Delegate token or from a logged-in DSH browser owner session'
     case 'audit':
       return 'check host owner-delegate audit storage permissions and disk space, then retry'
+    case 'member-accept':
+      return 'check the host member acceptance store permissions and readability, then retry'
     case 'id':
       return 'pass a valid session id (session-…) from GET /__dsh_a2a/user/sessions and retry'
     case 'before':
@@ -247,6 +250,7 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       const mtimes = new Map(d.scanSessionLogList().map(row => [row.id, row.mtimeMs]))
       const listed = listUserSessions({
         ...hostDeps,
+        accepting: id => d.memberAccept?.get(id),
         ids: () => [...new Set([...d.liveSessions.keys(), ...d.joinedSessions.list()])],
         name: id => { const agent = d.liveSessions.get(id); return agent === undefined ? id : d.nameOf(agent) },
         team: id => { const agent = d.liveSessions.get(id); return agent === undefined ? null : d.teamOf(agent) },
@@ -256,6 +260,24 @@ export function registerUserSessionFaces(webServer: WebServer, d: UserSessionFac
       sendJson(res, 200, { ok: true, count: listed.sessions.length, truncated: listed.truncated, sessions: listed.sessions })
     }),
   }), 'a2a: user sessions route')
+
+  d.ctx.effect(() => registerFace(webServer, {
+    kind: 'exact',
+    path: '/__dsh_a2a/user/member/accept',
+    handler: d.controlRoute((req, res) => {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, code: 'method', error: 'POST only' }); return }
+      const proof = prove(req, res); if (proof === undefined) return
+      d.readJsonBody(req, res, body => {
+        const id = body.id
+        const action = body.action
+        if (typeof id !== 'string' || !SESSION_ID_SHAPE.test(id) || (action !== 'on' && action !== 'off')) { sendJson(res, 400, { ok: false, code: 'id', error: 'specify a session id and action on or off' }); return }
+        if (d.memberAccept?.get(id) === undefined || d.archived(id)) { sendJson(res, 404, { ok: false, code: 'unknown-session', error: 'select a local superagent member' }); return }
+        if (!proof.commit({ action: 'member.accept', target: id, accepting: action === 'on' })) { auditRefused(res); return }
+        try { d.memberAccept.set(id, action === 'on') } catch { sendJson(res, 503, { ok: false, code: 'member-accept', error: 'member acceptance state could not be saved' }); return }
+        sendJson(res, 200, { ok: true, id, accepting: action === 'on' })
+      })
+    }),
+  }), 'a2a: user member accept route')
 
   const warnedLargeLogs = new Set<string>()
   const onLargeLog = (notice: { readonly id: string; readonly sizeBytes: number; readonly thresholdBytes: number; readonly mode: string }): void => {

@@ -320,6 +320,31 @@ async function bootFixture(options: { seedHeavy?: boolean; seedServed?: boolean 
 }
 
 describe('GET /__dsh_a2a/superagent/members (#1031)', () => {
+  it('#1472 owner switch is visible on both state surfaces and refuses scheduled activation while closed', async () => {
+    const f = await bootFixture()
+    try {
+      const switchMember = async (action: string, headers: Record<string, string>) => fetch(f.baseUrl + '/__dsh_a2a/user/member/accept', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ id: M1_ID, action }) })
+      const readState = async () => (await f.send('/__dsh_a2a/state', { key: true })).json() as Promise<{ sessions: Array<{ id: string; accepting?: boolean }> }>
+      expect((await readState()).sessions.find(s => s.id === M1_ID)?.accepting).toBe(true)
+      expect((await switchMember('off', { 'x-api-key': CONTROL_KEY })).status).toBe(401)
+      const owner = { 'x-api-key': CONTROL_KEY, ...mockGuiLogin() }
+      expect((await switchMember('off', owner)).status).toBe(200)
+      expect((await readState()).sessions.find(s => s.id === M1_ID)?.accepting).toBe(false)
+      const body = await (await f.send('/__dsh_a2a/superagent/members', { key: true })).json() as { members: Array<{ sessionId: string; accepting?: boolean }> }
+      expect(body.members.find(m => m.sessionId === M1_ID)?.accepting).toBe(false)
+      const resolve = f.ctx.waterfall.bind(f.ctx) as (name: string, id: string, next: () => Promise<unknown>) => Promise<unknown>
+      const next = vi.fn(async () => 'activated')
+      const injected: string[] = ['previously queued reminder']
+      const scheduled = async (text: string) => { await resolve('schedule/resolve-agent', M1_ID, next); injected.push(text) }
+      await expect(scheduled('new reminder')).rejects.toThrow('turned off new work')
+      expect(next).not.toHaveBeenCalled()
+      expect(injected).toEqual(['previously queued reminder'])
+      expect((await switchMember('on', owner)).status).toBe(200)
+      await scheduled('new reminder')
+      expect(injected).toEqual(['previously queued reminder', 'new reminder'])
+    } finally { await f.dispose() }
+  })
+
   it('returns only lightweight member metadata for primary and secondary teams, and enforces 404/405', async () => {
     const f = await bootFixture()
     try {
