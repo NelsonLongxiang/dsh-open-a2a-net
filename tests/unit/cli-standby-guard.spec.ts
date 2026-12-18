@@ -1,9 +1,10 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http'
 import { execFile } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { mkdtempSync } from '../temp-dirs.ts'
 import { cliEnv } from '../mesh/harness.ts'
 
 const CLI = resolve(__dirname, '../../cli/a2a.mjs')

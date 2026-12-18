@@ -153,16 +153,19 @@ Files do not go through session messages: use the file channel below, never JPFI
   `{ task_id, home, handle }` in `$A2A_CLI_HOME/task-origins.jsonl` (mode
   `0600`, single-generation rotation at 256 KiB; no message body or
   credentials). If `$A2A_CLI_HOME/task-origins.jsonl` cannot be written, the
-  send refuses fail-closed before any HTTP request
-  (`code: "task-origin-journal-unwritable"`, `class: "retry"`, exit `1`). When
+  send refuses fail-closed (`code: "task-origin-journal-unwritable"`,
+  `class: "retry"`, exit `1`) before any HTTP request on `route`, `file send`,
+  and `tell-host`, and before `POST /a2a/direct` on `receipt` (after its
+  read-only mailbox lookup used to resolve `--to` / `context_id`). When
   `--task <id>` is passed explicitly (or `receipt <id>` uses its deterministic
   task id), the CLI scans `$A2A_CLI_HOME` and comma-separated
   `$A2A_CLI_STANDBY_HOMES` (`task-origins*.jsonl` plus legacy `sent*.jsonl`)
-  before any HTTP request — standby profiles must list the peer profile
-  directory in `$A2A_CLI_STANDBY_HOMES` (the CLI intentionally never scans
-  unconfigured directories). Resending the same `--task` from the same
-  normalized home and handle stays allowed (gh#112), whereas a different home
-  or handle — or an unreadable journal file in the configured scan set
+  before any HTTP request — including before `receipt`'s mailbox lookup — and
+  standby profiles must list the peer profile directory in
+  `$A2A_CLI_STANDBY_HOMES` (the CLI intentionally never scans unconfigured
+  directories). Resending the same `--task` from the same normalized home and
+  handle stays allowed (gh#112), whereas a different home or handle — or an
+  unreadable journal file in the configured scan set
   (`reason: "task-origin-journal-unreadable"`) — is refused fail-closed with
   zero HTTP traffic (`code: "cross-home-task-resend"`, `class: "gone"`, exit
   `1` or exit `4` under `--json --exit-class`).
