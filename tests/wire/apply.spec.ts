@@ -25,6 +25,7 @@ import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as 
 import { envelopeFor } from './envelope.ts'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { NodeStore } from '../../src/node-store.ts'
+import { TicketDirRetirer } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { MockGuiConnection, mockGuiLogin } from '../mesh/harness.ts'
 
 /** Fake agents registry: one recoverable root agent or none. */
@@ -2924,6 +2925,39 @@ describe('a2a persisted join intent', () => {
     expect(card).not.toContain('sessionTeams')
     await ctx.fiber.dispose()
   })
+})
+
+describe('#1420 host retirement scheduling', () => {
+  it('runs after ten minutes, at hourly ticks, and stops on unload', async () => {
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    const pass = vi.spyOn(TicketDirRetirer.prototype, 'pass').mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      apply(ctx, makeConfig({ superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+      expect(pass).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      expect(pass).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(pass).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(50 * 60_000 - 1)
+      expect(pass).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(pass).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(pass).toHaveBeenCalledTimes(3)
+      await ctx.fiber.dispose()
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(pass).toHaveBeenCalledTimes(3)
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+      pass.mockRestore()
+    }
+  }, 60_000)
 })
 
 describe('a2a schedule seam', () => {

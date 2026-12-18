@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { makeTicketDir } from '../../src/superagent/host/executor.ts'
@@ -134,6 +134,26 @@ describe('retiring a ticket\'s work directory', () => {
     expect(decision).toMatchObject({ action: 'remove-worktree', reason: '' })
     expect(await actOnTicketDir(decision, r, look())).toMatchObject({ status: 'done', detail: '' })
     expect(existsSync(path)).toBe(false)
+    expect(git(repo, 'worktree', 'list').split('\n')).toHaveLength(1)
+    expect(git(repo, 'worktree', 'prune', '--dry-run', '-v')).toBe('')
+  }, 60_000)
+
+  it('retires a worktree with relative registration paths even when git cannot create them natively', async () => {
+    const { root, repo } = workspace()
+    const id = newId(), path = worktree(repo, id, { branch: 'b-' + id })
+    const entry = join(repo, '.git', 'worktrees', id)
+    // Start with a real worktree, then express both registration paths relative to their owners.
+    writeFileSync(join(path, '.git'), 'gitdir: ' + relative(path, entry) + '\n')
+    writeFileSync(join(entry, 'gitdir'), relative(entry, join(path, '.git')) + '\n')
+    const head = git(path, 'rev-parse', 'HEAD')
+    expect(git(path, 'status', '--porcelain')).toBe('')
+    const r = row(root, path, 'worktree', id)
+    const decision = await judgeTicketDir(r, look())
+    expect(decision).toMatchObject({ action: 'remove-worktree', head })
+    expect(await actOnTicketDir(decision, r, look())).toMatchObject({ status: 'done', detail: '' })
+    expect(existsSync(path)).toBe(false)
+    expect(existsSync(entry)).toBe(false)
+    expect(git(repo, 'rev-parse', 'b-' + id)).toBe(head)
     expect(git(repo, 'worktree', 'list').split('\n')).toHaveLength(1)
     expect(git(repo, 'worktree', 'prune', '--dry-run', '-v')).toBe('')
   }, 60_000)
@@ -351,6 +371,38 @@ describe('retiring a ticket\'s work directory', () => {
     expect(lines.at(-1)).toBe('superagent: ticket directories (act): 5 listed, 3 retired, 0 skipped, 0 failed, 1 blocked')
     expect(lines.join('\n')).not.toContain(root)
   }, 60_000)
+
+  it('shares an in-flight pass and starts a fresh pass after it settles', async () => {
+    const { root } = workspace()
+    const id = newId(), path = plain(root, id, {})
+    const ledger = new Map<string, TicketLedgerEntry>([[id, { state: 'ended', team: '', createdAt: CREATED, endedAt: ENDED, outcome: 'done' }]])
+    const gate = Promise.withResolvers<ReadonlySet<string>>()
+    let scans = 0, reads = 0
+    const retirer = new TicketDirRetirer({
+      mode: () => 'act',
+      rows: () => { reads += 1; return ticketDirsView({ roots: [root], ledger, now: new Date(LATER).toISOString(), limit: 5000 }).rows },
+      seatCwds: () => [],
+      processIds: async () => { scans += 1; return scans === 1 ? gate.promise : new Set() },
+      scheduledIds: async () => new Set(), now: () => LATER,
+    })
+    const first = retirer.pass()
+    const overlap = retirer.pass()
+    expect(overlap).toBe(first)
+    expect(reads).toBe(1)
+    expect(existsSync(path)).toBe(true)
+    expect(retirer.report()).toBeUndefined()
+    gate.resolve(new Set())
+    const report = await first
+    expect(await overlap).toBe(report)
+    expect(report?.counts).toMatchObject({ done: 1, failed: 0 })
+    expect(existsSync(path)).toBe(false)
+    expect(retirer.state().retiredToday).toBe(1)
+    const next = await retirer.pass()
+    expect(reads).toBe(2)
+    expect(next?.counts).toMatchObject({ total: 0, done: 0 })
+    expect(retirer.report()).toBe(next)
+    expect(retirer.state().retiredToday).toBe(1)
+  })
 
   it('only reports where the host cannot hold a directory open (Windows), though set to act', async () => {
     const { root } = workspace()
