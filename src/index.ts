@@ -9,6 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, sign as edSign } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import { selectLanIPv4 } from './lan-ip.ts'
 import { isLinkKey, normalizeLinkKeys, originOf, outboundKeyFor } from './link-keys.ts'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -1415,13 +1416,38 @@ export function apply(ctx: Context, bootConfig: Config): void {
     } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
     return undefined
   }
-  const readWakeRssBytes = (): number => {
+  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number } => {
+    const defaultHeapLimit = getHeapStatistics().heap_size_limit
     const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
     if (typeof custom === 'function') {
       const value = (custom as () => unknown)()
-      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return {
+          rss: value,
+          heapUsed: Math.min(process.memoryUsage().heapUsed, value),
+          heapSizeLimit: defaultHeapLimit,
+        }
+      }
+      if (value !== null && typeof value === 'object') {
+        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown }
+        const mem = process.memoryUsage()
+        const rss = typeof rec.rss === 'number' && Number.isFinite(rec.rss) && rec.rss >= 0 ? rec.rss : mem.rss
+        const heapUsed = typeof rec.heapUsed === 'number' && Number.isFinite(rec.heapUsed) && rec.heapUsed >= 0
+          ? rec.heapUsed
+          : Math.min(mem.heapUsed, rss)
+        const heapSizeLimit = typeof rec.heapSizeLimit === 'number' && Number.isFinite(rec.heapSizeLimit) && rec.heapSizeLimit > 0
+          ? rec.heapSizeLimit
+          : defaultHeapLimit
+        return { rss, heapUsed, heapSizeLimit }
+      }
     }
-    return process.memoryUsage().rss
+    const mem = process.memoryUsage()
+    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit }
+  }
+  const readWakeRssBytes = (): number => readWakeMemorySample().rss
+  const readWakeHeapStats = () => {
+    const sample = readWakeMemorySample()
+    return { heapUsed: sample.heapUsed, heapSizeLimit: sample.heapSizeLimit }
   }
   const wakeGuardConfig = () => ({
     excludeSessions: config.wakeExcludeSessions ?? [],
@@ -1434,6 +1460,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
+    readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
     startMaterialize: id => {
       const live = liveRoots.get(id)
