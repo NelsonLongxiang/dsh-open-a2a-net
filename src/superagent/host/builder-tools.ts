@@ -417,10 +417,19 @@ export interface RegisterBuilderToolsOptions {
   readonly dispatcher?: A2aToolDispatcher
 }
 
+function consentRefusalNext(kind: 'blueprint' | 'issue', code: string): string {
+  const propose = kind === 'blueprint' ? 'superagent_blueprint_propose' : 'superagent_issue_propose'
+  const apply = kind === 'blueprint' ? 'superagent_blueprint_apply' : 'superagent_issue_file'
+  if (code === 'rejected') return `The owner rejected this ${kind}; discuss revisions with the owner and call \`${propose}\` afresh if they still want it.`
+  if (code === 'not-confirmed' || code === 'pending') return `Wait for the owner to click confirm in the UI, then call \`${apply}\` again.`
+  if (code === 'expired' || code === 'hash-mismatch') return `Call \`${propose}\` to register a fresh confirmation for the owner.`
+  return `Check the confirmation state with the owner and retry \`${apply}\` or propose afresh with \`${propose}\`.`
+}
+
 /** Single canonical implementation of `blueprint/propose|apply|withdraw` shared by legacy tools and the #909 S1 dispatcher. */
 export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolean, blueprints: BlueprintDeps): BlueprintHandlers {
-  const refused: Record<string, JsonValue> = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
-  const noExecutor: Record<string, JsonValue> = { ok: false, code: 'no-staffing', error: 'this host has no staffing executor' }
+  const refused: Record<string, JsonValue> = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role', next: 'Switch to a `superagent-builder` session (not holding a team role) to run blueprint or org-builder tools.' }
+  const noExecutor: Record<string, JsonValue> = { ok: false, code: 'no-staffing', error: 'this host has no staffing executor', next: 'Ask the owner to enable superagent staffing on this host before proposing or applying blueprints.' }
   const me = (exec: { readonly agent?: { readonly id: unknown } }): string | undefined => exec.agent !== undefined && isBuilder(String(exec.agent.id)) ? String(exec.agent.id) : undefined
 
   return {
@@ -431,7 +440,7 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
       const ops = (Array.isArray(args.ops) ? args.ops : []) as StaffingChange['ops']
       const change: StaffingChange = { id: `bp-${randomBytes(4).toString('hex')}`, source: 'owner-local', by: { session, name: '组队顾问' }, summary: String(args.summary ?? '').slice(0, 500), ...(targetHost !== undefined ? { targetHost } : {}), ops }
       const out = await staffing.submit(change)
-      if (!out.ok) return { ok: false, code: out.code, error: out.error }
+      if (!out.ok) return { ok: false, code: out.code, error: out.error, next: 'Inspect `superagent_org_read` (and `targetHost` / `ops` parameters), fix the blueprint error above, and call `superagent_blueprint_propose` again.' }
       blueprints.onProposed?.(out.entry.id, session)
       const cards = Object.keys(out.entry.cards)
       const diffText = blueprintDiff(ops, blueprints.teamRules, targetHost !== undefined ? { ...blueprints.diffContext?.(), targetHost } : blueprints.diffContext?.()).join('\n')
@@ -449,8 +458,8 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
       const session = me(exec); if (session === undefined) return refused
       const staffing = blueprints.staffing(); if (staffing === undefined) return noExecutor
       const entry = staffing.get(String(args.id ?? ''))
-      if (entry === undefined || entry.by.session !== session) return { ok: false, code: 'no-blueprint', error: 'there is no blueprint of yours with that id' }
-      if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}`, ...entryView(entry) }
+      if (entry === undefined || entry.by.session !== session) return { ok: false, code: 'no-blueprint', error: 'there is no blueprint of yours with that id', next: 'Pass the blueprint `id` returned by `superagent_blueprint_propose` in this session (or propose a new blueprint).' }
+      if (entry.state !== 'awaiting') return { ok: false, code: 'not-awaiting', error: `blueprint ${entry.id} is ${entry.state}`, next: 'Do not re-apply this blueprint; check `superagent_org_read` or call `superagent_blueprint_propose` if further changes are needed.', ...entryView(entry) }
       let agreedVia: string
       const useStructured = blueprints.structuredConsent === true && blueprints.consentGate !== undefined
       if (useStructured) {
@@ -461,18 +470,18 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
         const claimed = blueprints.consentGate!.claim('blueprint', entry.id, currentHash)
         if (!claimed.ok) {
           if (claimed.code === 'rejected') staffing.withdraw(entry.id, session)
-          return { ok: false, code: claimed.code, error: claimed.error }
+          return { ok: false, code: claimed.code, error: claimed.error, next: consentRefusalNext('blueprint', claimed.code) }
         }
         if (exec.signal?.aborted === true) {
           blueprints.consentGate!.markCancelled('blueprint', entry.id, 'aborted before staffing.agree')
-          return { ok: false, code: 'cancelled', error: 'blueprint execution was cancelled before starting' }
+          return { ok: false, code: 'cancelled', error: 'blueprint execution was cancelled before starting', next: 'Nothing was applied; confirm with the owner and propose/apply a fresh blueprint if still needed.' }
         }
         agreedVia = `owner UI confirmation (${claimed.record.decidedBy ?? 'browser-owner'}) hash ${currentHash.slice(0, 12)}`
       } else {
         // D10: the owner's own typed message, newer than the proposal; a relayed or agent message never counts.
         const person = blueprints.personMessage(session)
-        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message' }
-        if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait' }
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this applies only in a turn answering the owner\'s own message', next: 'Wait for the owner to reply directly in this builder session, then call `superagent_blueprint_apply`.' }
+        if (person.atMs <= Date.parse(entry.at)) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this blueprint: show it to them and wait', next: 'Show the blueprint diff to the owner and wait for their reply before calling `superagent_blueprint_apply`.' }
         agreedVia = `owner message ${person.id} in builder session ${session}`
       }
       let out: Awaited<ReturnType<StaffingExecutor['agree']>>
@@ -480,11 +489,11 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
         out = await staffing.agree(entry.id, agreedVia)
       } catch (error) {
         if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, String((error as Error)?.message ?? error))
-        return { ok: false, code: useStructured ? 'uncertain-outcome' : 'agree-failed', error: String((error as Error)?.message ?? error) }
+        return { ok: false, code: useStructured ? 'uncertain-outcome' : 'agree-failed', error: String((error as Error)?.message ?? error), next: 'Call `superagent_org_read` to inspect what actually took effect before proposing any follow-up blueprint.' }
       }
       if (!out.ok) {
         if (useStructured) blueprints.consentGate!.markUncertain('blueprint', entry.id, out.error)
-        return { ok: false, code: out.code, error: out.error }
+        return { ok: false, code: out.code, error: out.error, next: 'Inspect `superagent_org_read` and the error above, then adjust and propose a fresh blueprint if needed.' }
       }
       if (useStructured) blueprints.consentGate!.complete('blueprint', entry.id)
       const waiting = Object.entries(out.entry.cards).filter(([, card]) => card.state === 'open').map(([team]) => team)
@@ -494,7 +503,7 @@ export function createBlueprintHandlers(isBuilder: (sessionId: string) => boolea
       const session = me(exec); if (session === undefined) return refused
       const staffing = blueprints.staffing(); if (staffing === undefined) return noExecutor
       const out = staffing.withdraw(String(args.id ?? ''), session)
-      return out.ok ? { ok: true, id: String(args.id) } : { ok: false, code: out.code, error: out.error }
+      return out.ok ? { ok: true, id: String(args.id) } : { ok: false, code: out.code, error: out.error, next: 'Check the blueprint id and current state; only your own awaiting blueprints can be withdrawn.' }
     },
   }
 }
@@ -623,7 +632,7 @@ function deriveAdmissionSuggestion(
 
 /** Register the builder's tools; `isBuilder` says whether the calling session is a team builder. */
 export function registerBuilderTools(ctx: Context, isBuilder: (sessionId: string) => boolean, inventory: () => InventoryInput, blueprints?: BlueprintDeps, options?: RegisterBuilderToolsOptions): void {
-  const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
+  const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role', next: 'Switch to a `superagent-builder` session (not holding a team role) to run builder tools.' }
   const said = (title: string, value: Record<string, unknown>) => [{ type: 'text' as const, text: `${title}: ${JSON.stringify(value)}` }]
   const caller = (exec: { agent?: { id: unknown } }): boolean => exec.agent !== undefined && isBuilder(String(exec.agent.id))
   const useProgressive = options?.progressiveDisclosure === true && options.dispatcher !== undefined
@@ -731,7 +740,7 @@ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
  * newer than the draft. A filed draft is never filed again.
  */
 export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: string) => boolean, deps: IssueDeps, alias: DescriptionAlias = (_id, full) => full): { readonly draftOpen: (id: string) => boolean } {
-  const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role' }
+  const refused = { ok: false, code: 'not-builder', error: 'the team builder\'s tools serve only a session under the superagent-builder preset that holds no team role', next: 'Switch to a `superagent-builder` session (not holding a team role) to draft or file issues.' }
   const said = (title: string, value: Record<string, unknown>) => [{ type: 'text' as const, text: `${title}: ${JSON.stringify(value)}` }]
   const me = (exec: { agent?: { id: unknown } }): string | undefined => exec.agent !== undefined && isBuilder(String(exec.agent.id)) ? String(exec.agent.id) : undefined
   const now = deps.now ?? (() => Date.now())
@@ -751,11 +760,11 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
       const session = me(exec); if (session === undefined) return refused
       const repo = String(args.repo ?? '').trim(), title = String(args.title ?? '').trim(), body = String(args.body ?? '').trim()
       const allowed = deps.repos()
-      if (!REPO.test(repo) || !allowed.includes(repo)) return { ok: false, code: 'repo', error: allowed.length === 0 ? 'no team on this host has a repository configured; the owner sets one in the team settings' : `repo must be one of: ${allowed.join(', ')}` }
-      if (title === '' || title.length > ISSUE_TITLE_MAX) return { ok: false, code: 'title', error: `title is 1..${String(ISSUE_TITLE_MAX)} characters` }
-      if (body === '' || body.length > ISSUE_BODY_MAX) return { ok: false, code: 'body', error: `body is 1..${String(ISSUE_BODY_MAX)} characters` }
+      if (!REPO.test(repo) || !allowed.includes(repo)) return { ok: false, code: 'repo', error: allowed.length === 0 ? 'no team on this host has a repository configured; the owner sets one in the team settings' : `repo must be one of: ${allowed.join(', ')}`, next: allowed.length === 0 ? 'Ask the owner to add a repository in team settings (or propose a blueprint to configure `repos`) before drafting issues.' : `Call \`superagent_issue_propose\` again with \`repo\` set to one of: ${allowed.join(', ')}.` }
+      if (title === '' || title.length > ISSUE_TITLE_MAX) return { ok: false, code: 'title', error: `title is 1..${String(ISSUE_TITLE_MAX)} characters`, next: `Provide a non-empty \`title\` of at most ${String(ISSUE_TITLE_MAX)} characters and call \`superagent_issue_propose\` again.` }
+      if (body === '' || body.length > ISSUE_BODY_MAX) return { ok: false, code: 'body', error: `body is 1..${String(ISSUE_BODY_MAX)} characters`, next: `Provide a non-empty \`body\` of at most ${String(ISSUE_BODY_MAX)} characters and call \`superagent_issue_propose\` again.` }
       const pending = [...drafts.values()].filter(d => d.session === session && d.filed === undefined)
-      if (pending.length >= ISSUE_DRAFT_CAP) return { ok: false, code: 'full', error: `you have ${String(ISSUE_DRAFT_CAP)} unfiled drafts; file or drop some first` }
+      if (pending.length >= ISSUE_DRAFT_CAP) return { ok: false, code: 'full', error: `you have ${String(ISSUE_DRAFT_CAP)} unfiled drafts; file or drop some first`, next: 'File existing drafts after owner approval via `superagent_issue_file` before drafting more.' }
       const draft: IssueDraft = { id: `is-${randomBytes(4).toString('hex')}`, session, repo, title, body, atMs: now(), state: 'pending' }
       drafts.set(draft.id, draft)
       let consentHash: string | undefined
@@ -782,32 +791,32 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
     execute: async (args: { id?: string }, exec: { agent?: { id: unknown }; signal?: AbortSignal }): Promise<Record<string, JsonValue>> => {
       const session = me(exec); if (session === undefined) return refused
       const draft = drafts.get(String(args.id ?? ''))
-      if (draft === undefined || draft.session !== session) return { ok: false, code: 'no-draft', error: 'there is no issue draft of yours with that id' }
+      if (draft === undefined || draft.session !== session) return { ok: false, code: 'no-draft', error: 'there is no issue draft of yours with that id', next: 'Pass the draft `id` returned by `superagent_issue_propose` in this session (or propose a new draft).' }
       if (draft.filed !== undefined) return { ok: true, already: true, ...view(draft) }
-      if (draft.rejected === true) return { ok: false, code: 'rejected', error: 'this issue draft was rejected by the owner' }
-      if (draft.state === 'filing') return { ok: false, code: 'in-flight', error: 'this issue draft is already being filed' }
-      if (draft.state === 'uncertain') return { ok: false, code: 'uncertain-outcome', error: 'previous filing attempt had an indeterminate outcome; check the repository and draft a fresh issue if needed' }
-      if (draft.state === 'cancelled') return { ok: false, code: 'cancelled', error: 'this issue filing was cancelled; draft and confirm afresh to retry' }
+      if (draft.rejected === true) return { ok: false, code: 'rejected', error: 'this issue draft was rejected by the owner', next: 'Do not file this draft; revise with the owner and call `superagent_issue_propose` afresh if needed.' }
+      if (draft.state === 'filing') return { ok: false, code: 'in-flight', error: 'this issue draft is already being filed', next: 'Wait for the in-flight `superagent_issue_file` call to finish instead of retrying.' }
+      if (draft.state === 'uncertain') return { ok: false, code: 'uncertain-outcome', error: 'previous filing attempt had an indeterminate outcome; check the repository and draft a fresh issue if needed', next: `Check ${draft.repo} issues first to avoid duplicates; if absent, call \`superagent_issue_propose\` afresh.` }
+      if (draft.state === 'cancelled') return { ok: false, code: 'cancelled', error: 'this issue filing was cancelled; draft and confirm afresh to retry', next: 'Call `superagent_issue_propose` and get fresh owner confirmation if you still want to file it.' }
       const useStructured = deps.structuredConsent === true && deps.consentGate !== undefined
-      if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team` }
+      if (!deps.repos().includes(draft.repo)) return { ok: false, code: 'repo', error: `${draft.repo} is no longer configured for a team`, next: 'Ask the owner to re-add this repository to team settings or draft against a configured repository.' }
       if (useStructured) {
         const currentHash = consentPayloadHash('issue', draft.id, { repo: draft.repo, title: draft.title, body: draft.body })
         // Atomically claim exclusive execution ownership BEFORE any external side effect runs.
         const claimed = deps.consentGate!.claim('issue', draft.id, currentHash)
         if (!claimed.ok) {
           if (claimed.code === 'rejected') draft.rejected = true
-          return { ok: false, code: claimed.code, error: claimed.error }
+          return { ok: false, code: claimed.code, error: claimed.error, next: consentRefusalNext('issue', claimed.code) }
         }
         if (exec.signal?.aborted === true) {
           draft.state = 'cancelled'
           deps.consentGate!.markCancelled('issue', draft.id, 'aborted before external gh call')
-          return { ok: false, code: 'cancelled', error: 'issue filing was cancelled before starting' }
+          return { ok: false, code: 'cancelled', error: 'issue filing was cancelled before starting', next: 'Nothing was filed; call `superagent_issue_propose` and confirm afresh if still needed.' }
         }
       } else {
         // D10: the owner's own typed message, newer than the draft; a relayed or agent message never counts.
         const person = deps.personMessage(session)
-        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message' }
-        if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait' }
+        if (person === undefined) return { ok: false, code: 'not-the-owner', error: 'this files only in a turn answering the owner\'s own message', next: 'Wait for the owner to reply directly in this builder session, then call `superagent_issue_file`.' }
+        if (person.atMs <= draft.atMs) return { ok: false, code: 'not-yet', error: 'the owner has not replied since this draft: show it to them and wait', next: 'Show the draft to the owner and wait for their reply before calling `superagent_issue_file`.' }
       }
       // Establish exclusive in-flight state synchronously before invoking the async external transport.
       draft.state = 'filing'
@@ -834,23 +843,23 @@ export function registerBuilderIssueTools(ctx: Context, isBuilder: (sessionId: s
           if (isAbort) {
             draft.state = 'cancelled'
             deps.consentGate!.markCancelled('issue', draft.id, `cancelled during gh call: ${msg}`)
-            return { ok: false, code: 'cancelled', error: `issue filing was cancelled (${msg}); check external state before re-proposing` }
+            return { ok: false, code: 'cancelled', error: `issue filing was cancelled (${msg}); check external state before re-proposing`, next: `Check ${draft.repo} issues before re-proposing with \`superagent_issue_propose\`.` }
           }
           draft.state = 'uncertain'
           deps.consentGate!.markUncertain('issue', draft.id, `gh transport failed: ${msg}`)
-          return { ok: false, code: 'uncertain-outcome', error: `external issue filing outcome is indeterminate (gh: ${msg}); check the repository before re-proposing` }
+          return { ok: false, code: 'uncertain-outcome', error: `external issue filing outcome is indeterminate (gh: ${msg}); check the repository before re-proposing`, next: `Check ${draft.repo} issues first; only call \`superagent_issue_propose\` afresh if it was not created.` }
         }
         draft.state = 'pending'
-        return { ok: false, code: 'gh', error: `the host could not file it (gh: ${msg}); the draft is kept` }
+        return { ok: false, code: 'gh', error: `the host could not file it (gh: ${msg}); the draft is kept`, next: `Verify host \`gh auth status\` / network connectivity and retry \`superagent_issue_file\` with id "${draft.id}".` }
       }
       if (typeof out.html_url !== 'string' || typeof out.number !== 'number') {
         if (useStructured) {
           draft.state = 'uncertain'
           deps.consentGate!.markUncertain('issue', draft.id, 'gh answered without an issue url/number')
-          return { ok: false, code: 'uncertain-outcome', error: 'gh answered without an issue; external outcome is indeterminate — check the repository before re-proposing' }
+          return { ok: false, code: 'uncertain-outcome', error: 'gh answered without an issue; external outcome is indeterminate — check the repository before re-proposing', next: `Check ${draft.repo} issues first; only call \`superagent_issue_propose\` afresh if it was not created.` }
         }
         draft.state = 'pending'
-        return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept' }
+        return { ok: false, code: 'gh', error: 'gh answered without an issue; the draft is kept', next: `Check ${draft.repo} issues and host \`gh\` auth before retrying \`superagent_issue_file\` with id "${draft.id}".` }
       }
       if (useStructured) deps.consentGate!.complete('issue', draft.id)
       draft.state = 'filed'

@@ -3,7 +3,7 @@
   "sourceCommit": "21a5119",
   "scope": "Committed source only; no deployment inference",
   "sources": {
-    "src/index.ts": "9593bfc5a364bbf6f803eb087529b3bd7df903a4289f9c8fd635bbd1dfb1ed68",
+    "src/index.ts": "8e7a94bcb0bde548ce50d41f3702025ccadb52192f0e5a4b41ea4e7b83a31fad",
     "src/faces/admin.ts": "d3eda3cd7e584de89ba4495de647a2b4a62a5bdb454a3da8ea8e901507877758",
     "src/canvas-store.ts": "9dad5ac587712dd19d909e0950482cfa0248aae84ba037d78f9043d3183a77c0",
     "src/peer-store.ts": "71c914eaf00d18c37e694d3546cdc2a867a102af9eabfcf8e58340ea998ab62a",
@@ -23,7 +23,7 @@
     "src/faces/canvas-notify.ts": "c7ea3c7b1906619d02632ad11ec4e0a2b312bb2d401fa7214a6b31983fe0a962",
     "src/task-auth.ts": "26c5dd4ab0d614dc93060a4f1633fb80c4784137bf87a66944c969427dca662b",
     "src/origin-claim.ts": "a586d8a0f9b0d88b51ca570f20847b90f6da9b940e5e47ca8a537a23263f9af7",
-    "src/tools/info.ts": "77a014010ebe699ee20fb6dcbca73e9a874eb8fa04627dc8be0b6b2bd137c966",
+    "src/tools/info.ts": "6f5f4c9114f3f74acb7d3f537bb36ace47d6f33890f35f8e17972e50b3ffd31e",
     "src/tools/act.ts": "f08a26194cca46f5462ec422c6ec4bc05ac4a7d3c4617d55c8fb80292fe1ea64",
     "src/peer-directory.ts": "00520791f63806c6f791a2d6fd221c3368bb84c05ef1a7648ee547a91a52dba7",
     "src/card.ts": "6e0c4345e9b7ad687a03bfc09e0ca2e19a83c7ed8daea625b3f4b53c8ce164ce",
@@ -225,7 +225,7 @@
     {
       "page": "p1-arch",
       "cell": "e3",
-      "ref": "src/index.ts:6342",
+      "ref": "src/index.ts:6344",
       "expect": "const callerNodeId = originAgentId"
     },
     {

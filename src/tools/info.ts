@@ -49,7 +49,7 @@ export const PROBE_VERDICTS = ['reachable', 'slow', 'rejected', 'unreachable'] a
 export type ProbeVerdict = typeof PROBE_VERDICTS[number]
 export const PROBE_MAX_LATENCY_MS = 2_000
 export const PROBE_MAX_LATENCY_CAP_MS = 60_000
-type ProbeRow = { url: string; reachable: boolean; verdict?: ProbeVerdict; ms?: number; team?: string; error?: string }
+type ProbeRow = { url: string; reachable: boolean; verdict?: ProbeVerdict; ms?: number; team?: string; error?: string; next?: string }
 /** A positive finite bound in whole milliseconds (at least 1), capped; anything else falls back to the default. */
 export const probeLatencyBound = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.max(1, Math.round(value)), PROBE_MAX_LATENCY_CAP_MS) : PROBE_MAX_LATENCY_MS
@@ -842,6 +842,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
                   ms: { type: 'number', description: 'Round-trip of the card fetch, reachable or not.' },
                   team: { type: 'string', description: 'The team the peer publishes, when reachable.' },
                   error: { type: 'string', description: 'Why the peer is unreachable.' },
+                  next: { type: 'string', description: 'Actionable next step when the peer is unreachable, rejected, or refused.' },
                 },
               },
             },
@@ -854,7 +855,7 @@ export function createInfoTools(deps: InfoToolsDeps) {
             : [
               probeSummary(value.results),
               ...value.results.map((row: ProbeRow) =>
-                `  ${row.verdict === 'slow' ? '~' : row.reachable ? '✓' : '✗'} ${row.url}${row.reachable ? ` (team ${String(row.team)}, ${String(row.ms)}ms${row.verdict === 'slow' ? ', slow' : ''})` : ` (${String(row.error)})`}`),
+                `  ${row.verdict === 'slow' ? '~' : row.reachable ? '✓' : '✗'} ${row.url}${row.reachable ? ` (team ${String(row.team)}, ${String(row.ms)}ms${row.verdict === 'slow' ? ', slow' : ''})` : ` (${String(row.error)})${row.next ? ` — next: ${row.next}` : ''}`}`),
             ].join('\n'),
         }],
       },
@@ -877,10 +878,10 @@ export function createInfoTools(deps: InfoToolsDeps) {
             cardCache.set(url, { at: Date.now(), card })
             return { url, reachable: true, verdict: ms > maxLatencyMs ? 'slow' : 'reachable', ms, team: card.team }
           }
-          if (outcome.ok) return { url, reachable: false, verdict: 'rejected', ms, error: 'dropped: the card lists this node back as its own referral' }
+          if (outcome.ok) return { url, reachable: false, verdict: 'rejected', ms, error: 'dropped: the card lists this node back as its own referral', next: 'Ask that peer host owner to fix its referral configuration so it does not list this host back, then re-run a2a_probe.' }
           return outcome.stage === 'unreachable'
-            ? { url, reachable: false, verdict: 'unreachable', ms, error: `unreachable: ${outcome.detail}` }
-            : { url, reachable: false, verdict: 'rejected', ms, error: `rejected: ${outcome.reason} card` }
+            ? { url, reachable: false, verdict: 'unreachable', ms, error: `unreachable: ${outcome.detail}`, next: 'Verify the peer host is running and reachable on the network, or choose another reachable peer from a2a_teams.' }
+            : { url, reachable: false, verdict: 'rejected', ms, error: `rejected: ${outcome.reason} card`, next: 'Ask the peer host owner to check its A2A card signing and host health (a2a-net doctor), then re-run a2a_probe.' }
         }
         // S5: a reachability report is fleet disclosure too. The sweep probes
         // only peers whose verified card serves a joined team (memoized —
@@ -907,7 +908,10 @@ export function createInfoTools(deps: InfoToolsDeps) {
             }
             return { ok: true, results: [{ url: args.url, reachable: false, ms: 0, error: stale === undefined
               ? `refused (not probed): teamScope on — no verified card for this URL proves service to a joined team. ${SCOPE_FIRST_READ} ${SCOPE_WIDEN}`
-              : `refused (not probed): teamScope on — this URL's verified card shows no team joined by this host's nodes. ${SCOPE_NEITHER_SIDE} ${SCOPE_WIDEN}` }] }
+              : `refused (not probed): teamScope on — this URL's verified card shows no team joined by this host's nodes. ${SCOPE_NEITHER_SIDE} ${SCOPE_WIDEN}`,
+            next: stale === undefined
+              ? 'Wait briefly and re-run a2a_probe if either host just restarted, or ask an owner to place both sessions in one canvas team.'
+              : 'Ask either owner to place both sessions in one canvas team on their workbench board, then re-run a2a_probe.' }] }
           }
           return { ok: true, results: await Promise.all([args.url].map(probeOne)) }
         }

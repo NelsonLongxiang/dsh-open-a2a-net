@@ -165,6 +165,36 @@ const json = (value: unknown): Record<string, JsonValue> => {
   return out !== null && typeof out === 'object' && !Array.isArray(out) ? out : { ok: true, value: out }
 }
 
+function progressiveRefusalNext(code: string, error: string): string {
+  switch (code) {
+    case 'unauthenticated':
+      return 'Call `a2a` from an authenticated agent session; if the session just restarted, retry once the host binds it.'
+    case 'invalid-request':
+    case 'invalid-params':
+    case 'unknown-op':
+      return 'Call `a2a` with action="help" (and domain/params.action) to inspect the valid action and parameter schema, then retry.'
+    case 'unknown-action':
+      return 'Call `a2a` with action="help" to list the domains and actions available to your session.'
+    case 'not-enrolled':
+      return 'Call the legacy tool named in the error directly until this action is enrolled on `a2a`.'
+    case 'unavailable':
+      return 'Check host configuration or call `a2a` with action="help" to see which actions are active on this host.'
+    case 'denied':
+    case 'unauthorized':
+      return 'Call `a2a` with action="help" to see actions permitted for your role, or request the needed tool grant via `a2a_tool_request`.'
+    case 'help-budget-exceeded':
+      return 'Narrow the help request by specifying domain and action (or op) instead of requesting the full tree.'
+    case 'journal-session-missing':
+    case 'journal-start-failed':
+    case 'journal-outcome-failed':
+      return 'Check the host ActionJournal / disk health before retrying so the action is not executed without durable audit.'
+    default:
+      return error.includes('help')
+        ? 'Inspect the error above and call `a2a` with action="help" for the exact parameter requirements.'
+        : 'Fix the cause reported in `error` (or call `a2a` with action="help" to verify parameters) and retry.'
+  }
+}
+
 function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools: RoleTools, timeoutMs?: number, attachActionRef = false): void {
   const props = A2A_ROOT_TOOL_DEFINITION.parameters.properties
   // Host-owned side-channel attaching `a2aActionRef` + provenance meta to exact execute() return objects without mutating model-visible JSON.
@@ -191,7 +221,7 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
       args: unknown,
       exec: { agent?: { id: unknown }; callId?: string; rootCallId?: string; parentCallId?: string; subCallId?: string; signal?: AbortSignal },
     ): Promise<Record<string, JsonValue>> => {
-      if (exec.agent === undefined) return { ok: false, code: 'unauthenticated', error: 'missing authenticated session identity' }
+      if (exec.agent === undefined) return { ok: false, code: 'unauthenticated', error: 'missing authenticated session identity', next: progressiveRefusalNext('unauthenticated', 'missing authenticated session identity') }
       const session = String(exec.agent.id)
       const held = roleTools.dispatchContextOf(exec.agent as never)
       const outcome = await dispatcher.dispatch({
@@ -207,7 +237,7 @@ function registerRootTool(ctx: Context, dispatcher: A2aToolDispatcher, roleTools
       if (!outcome.ok) {
         const out: Record<string, JsonValue> = outcome.kind === 'error' && outcome.value !== undefined
           ? { ...json(outcome.value), ok: false }
-          : { ok: false, code: outcome.code, error: outcome.error }
+          : { ok: false, code: outcome.code, error: outcome.error, next: progressiveRefusalNext(outcome.code, outcome.error) }
         if (attachActionRef) {
           if (outcome.presentationMeta !== undefined) {
             const actionRef = outcome.presentationMeta.a2aActionRef
