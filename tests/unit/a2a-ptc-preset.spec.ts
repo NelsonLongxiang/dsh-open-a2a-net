@@ -60,10 +60,10 @@ it('selects the supported PTC executor and omits the entire local delegation cap
 })
 
 describe('general PTC entry fail-closed lifecycle', () => {
-  function host(options: { oldTools?: boolean; setExecutor?: ReturnType<typeof vi.fn>; imported?: () => Promise<unknown>; compatible?: boolean } = {}) {
+  function host(options: { oldTools?: boolean; setExecutor?: ReturnType<typeof vi.fn>; setRoot?: ReturnType<typeof vi.fn>; imported?: () => Promise<unknown>; compatible?: boolean } = {}) {
     const ctx = new Context()
-    const setExecutor = options.oldTools ? undefined : options.setExecutor ?? vi.fn(() => vi.fn())
-    ctx.provide('tools', { setExecutor } as never)
+    const setExecutor = options.oldTools || options.setRoot !== undefined ? undefined : options.setExecutor ?? vi.fn(() => vi.fn())
+    ctx.provide('tools', { setExecutor, setRoot: options.setRoot } as never)
     ctx.provide('systemPrompt', {} as never)
     const mounted = vi.fn(), removed = vi.fn(), importer = vi.fn(options.imported ?? (async () => ({ apply(child: Context) { mounted(); child.effect(() => () => { removed() }) } })))
     ctx.baseUrl = import.meta.url
@@ -103,6 +103,24 @@ describe('general PTC entry fail-closed lifecycle', () => {
       expect(release.mock.invocationCallOrder[0]).toBeLessThan(h.importer.mock.invocationCallOrder[0]!)
       expect(h.importer.mock.calls.map(call => call[0])).toEqual(['@deepseek-ai/dsh-tool-executor-ptc'])
       expect(h.mounted).not.toHaveBeenCalled()
+    } finally { await h.ctx.fiber.dispose() }
+  })
+
+  it.each(['ready', 'late'])('masks inherited native roots and selects the rc.3 registry for a %s runtime', async timing => {
+    const release = vi.fn(), setRoot = vi.fn(() => release)
+    const h = host({ setRoot, compatible: true })
+    try {
+      if (timing === 'ready') await h.provide()
+      await h.load()
+      expect(setRoot).toHaveBeenCalledTimes(1)
+      const [blocker] = setRoot.mock.calls[0] as unknown as [{ get(): undefined; getAll(): unknown[] }]
+      expect(blocker.getAll()).toEqual([])
+      expect(blocker.get()).toBeUndefined()
+      expect(release).toHaveBeenCalledTimes(1)
+      expect(release.mock.invocationCallOrder[0]).toBeLessThan(h.importer.mock.invocationCallOrder[0]!)
+      expect(h.importer).toHaveBeenCalledExactlyOnceWith('@deepseek-ai/dsh-tool-registry-ptc')
+      if (timing === 'late') { expect(h.mounted).not.toHaveBeenCalled(); await h.provide() }
+      await vi.waitFor(() => expect(h.mounted).toHaveBeenCalledTimes(1))
     } finally { await h.ctx.fiber.dispose() }
   })
 
