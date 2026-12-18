@@ -541,6 +541,48 @@ describe('the purge in the retirement pass', () => {
     }
   })
 
+  it('honours the exact 24-hour quiet-write and empty-purge recheck boundaries', async () => {
+    const root = dir('sa-purge-quiet-boundary-')
+    const id = newId(), path = join(root, id)
+    make(path, { 'notes.md': 'keep', 'node_modules/pkg.js': 'rebuild' })
+    const mtime = Math.floor((LATER - DAY) / 1000) * 1000
+    const boundary = mtime + DAY
+    for (const rel of ['notes.md', 'node_modules/pkg.js', 'node_modules', '.']) {
+      utimesSync(join(path, rel), new Date(mtime), new Date(mtime))
+    }
+    const r = row(root, path, 'root', id)
+    for (const delta of [-1, 0, 1]) {
+      const l = look({ now: boundary + delta })
+      const decision = await judgeTicketDir(r, l)
+      const purge = await judgeTicketDirPurge(r, decision, l, false)
+      if (delta < 0) {
+        expect(decision).toMatchObject({ action: 'keep', reason: 'recent-write' })
+        expect(purge).toMatchObject({ reason: 'recent-write', targets: [] })
+      } else {
+        expect(decision).toMatchObject({ action: 'move', reason: '' })
+        expect(purge.targets).toMatchObject([{ class: 'middleware', status: 'planned' }])
+      }
+    }
+
+    // Empty-purge recheck cache (PURGE_RECHECK_MS = 24h): -1ms stays cached, 0ms and +1ms recheck.
+    const cacheId = newId(), cachePath = join(root, 'a2a-tickets', '2026-11', cacheId)
+    make(cachePath, { 'ticket.json': JSON.stringify({ ticketId: cacheId, endedAt: ENDED }), 'notes.md': 'keep' })
+    const ledger = new Map([[cacheId, ended()]])
+    let now = boundary
+    const retirer = recurring(root, ledger, { now: () => now, retire: 'report', purge: 'report' })
+    const initial = await retirer.pass()
+    expect(initial?.purge?.rows.find(row => row.ticketId === cacheId)).toMatchObject({ reason: 'nothing-to-purge', targets: [] })
+    // Drop a stale middleware folder while the directory is cached as nothing-to-purge.
+    make(cachePath, { 'node_modules/stale.js': 'rebuild' })
+    for (const rel of ['node_modules/stale.js', 'node_modules', '.']) {
+      utimesSync(join(cachePath, rel), new Date(mtime), new Date(mtime))
+    }
+    now = boundary + DAY - 1
+    expect((await retirer.pass())?.purge?.rows.find(row => row.ticketId === cacheId)).toMatchObject({ reason: 'checked', targets: [] })
+    now = boundary + DAY
+    expect((await retirer.pass())?.purge?.rows.find(row => row.ticketId === cacheId)?.targets).toMatchObject([{ class: 'middleware', status: 'planned' }])
+  })
+
   it('repeats act passes without repeating retirement, and purges a moved directory on a later pass', async () => {
     const root = dir('sa-retire-repeat-')
     const ids = { move: newId(), empty: newId(), note: newId() }

@@ -2,18 +2,22 @@
 /** #1420 slice 1: the owner's read-only ticket-directory view, over real HTTP and a real directory tree. */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, realpathSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync } from '../temp-dirs.ts'
+import { LayoutStore } from '../../src/layout-store.ts'
+import { registerAdminFaces } from '../../src/faces/admin.ts'
 import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
 import { TicketDirRetirer, type TicketDirRetireReport } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { ticketDirPurger } from '../../src/superagent/host/ticket-dir-purge.ts'
 import { ticketDirsView, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { TaskLedger } from '../../src/task-ledger.ts'
 import { MockGuiConnection } from './harness.ts'
 
 const ORIGIN = 'https://dsh.example.test:18443'
@@ -67,7 +71,7 @@ async function fixture(extra: Partial<SuperagentFaceDeps> = {}) {
     })
     req.once('error', reject); req.end(body === undefined ? undefined : JSON.stringify(body))
   })
-  return { ws, send, reads: [forEach, archivedTickets, capturedWorkspaces] }
+  return { ws, ctx, send, reads: [forEach, archivedTickets, capturedWorkspaces] }
 }
 
 describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
@@ -203,6 +207,132 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
     expect(retirer.state().purge).toMatchObject({ purgedToday: 1, freedBytesToday: first!.purge!.counts.freedBytes })
     expect(existsSync(join(path, 'node_modules'))).toBe(false)
     expect(readFileSync(join(path, 'notes.md'), 'utf8')).toBe('keep')
+  }, 60_000)
+
+  it('exposes multi-pass and UTC cross-day counters on GET /__dsh_a2a/state alongside the directory view, and omits ticketDirs when off', async () => {
+    const DAY = 24 * 3_600_000, HOUR = 3_600_000
+    const T1 = '1'.repeat(32), T2 = '2'.repeat(32), T3 = '3'.repeat(32)
+    let retirer: TicketDirRetirer | undefined
+    const f = await fixture({ ticketDirRetire: () => retirer?.report() })
+    const adminHome = mkdtempSync(join(tmpdir(), 'a2a-ticket-dirs-admin-'))
+    dirs.push(adminHome)
+    const registerAdmin = (ctx: Context, home: string, ticketDirs?: () => ReturnType<TicketDirRetirer['state']> | undefined) => {
+      registerAdminFaces(ctx.webServer, {
+        ctx,
+        config: { team: 'dsh', peers: [], delegates: [], announce: false, isolated: false, sessionNodes: true, settlementAuth: 'observe', stateColdRowsTtlMs: 5_000 },
+        logger: { info: () => {}, warn: () => {} },
+        home, session: 'test-host', lanIp: '127.0.0.1', PLUGIN_VERSION: '0.8.10', indexUrl: import.meta.url,
+        controlRoute: (handler: (req: IncomingMessage, res: ServerResponse) => void) => handler,
+        controlTrustedWithoutKey: () => true,
+        readJsonBody: (_req: IncomingMessage, _res: ServerResponse, use: (b: Record<string, unknown>) => void) => { use({}) },
+        peerStore: { list: () => [] }, peerLinkState: () => ({}), originClaimHeaders: () => ({}), refreshRemoteRows: async () => [],
+        joinedSessions: { has: () => false, list: () => [], add: () => {}, remove: () => {}, isCorrupt: () => false },
+        exposureStore: { get: () => undefined, list: () => [] },
+        cliDeposits: { directoryRows: () => [], mailStats: () => ({ handles: 0, queued: 0, dropped: 0, truncated: 0 }) },
+        canvasStore: { onChange: () => () => {}, hasTeam: () => false, list: () => [], teams: () => [] },
+        layoutStore: new LayoutStore(join(adminHome, 'canvas-layout.json')),
+        taskLedger: new TaskLedger(join(adminHome, 'tasks.json')),
+        authorizationView: () => [], idempotencyStore: { size: () => 0, stats: () => ({}) },
+        inFlightRoutes: [], recentActivity: [], teamAuditRing: [], reportRing: [],
+        sessionNodes: new Map(), liveRoots: new Map(), mountSessionNode: () => {}, coldJoinedIds: () => [],
+        prewarmStatus: { state: 'idle', failed: [] }, reconcileStatus: { rows: [] },
+        id8: (s: string) => s.slice(0, 8), sessionLabelOf: (s: string) => s, sessionTeamOf: () => '',
+        ownCanvasHandleOf: () => '', localSessionOfHandle: () => undefined, canvasTeamsOfSession: () => [],
+        nodeMetadataOf: () => ({}), canvasTeamOf: () => undefined, archivedSessionFilter: () => () => false,
+        pruneArchivedJoins: () => {}, pruneCanvasMemberships: () => {}, canvasMigrationState: () => ({}),
+        a2aDirPrivacy: () => ({}), cardCache: new Map(), remoteRowsCache: { rows: [] },
+        legacyInboundCount: 0, unboundInboundCount: 0, boundMissInboundCount: 0, boundMissRecent: [],
+        claimRejectsInboundCount: 0, claimRejectsRecent: [], ownCardUrl: 'http://127.0.0.1:3080',
+        ownCanvasFingerprint: '11223344', ownerSeatNames: {}, ownerTeamScope: false, ownerAnnounceRestartPending: false,
+        ...(ticketDirs !== undefined ? { ticketDirs } : {}),
+      } as never)
+    }
+    registerAdmin(f.ctx, adminHome, () => retirer?.state())
+
+    const root = realpathSync(f.ws)
+    const ledger = new Map<string, TicketLedgerEntry>()
+    const addEnded = (id: string) => {
+      const p = join(root, 'a2a-tickets', '2026-11', id)
+      mkdirSync(join(p, 'node_modules'), { recursive: true })
+      writeFileSync(join(p, 'notes.md'), 'keep')
+      writeFileSync(join(p, 'node_modules', 'pkg.js'), 'generated-' + id.slice(0, 4))
+      ledger.set(id, { state: 'ended', team: '', createdAt: '2026-11-01T00:00:00.000Z', endedAt: '2026-11-01T01:00:00.000Z', outcome: 'completed' })
+    }
+    const clock = new Date(Date.now() + 72 * HOUR)
+    clock.setUTCHours(12, 0, 0, 0)
+    let now = clock.getTime()
+    retirer = new TicketDirRetirer({
+      mode: () => 'act',
+      rows: () => ticketDirsView({ roots: [root], ledger, limit: 5000, now: new Date(now).toISOString() }).rows,
+      seatCwds: () => [], processIds: async () => new Set(), scheduledIds: async () => new Set(), now: () => now,
+      purge: ticketDirPurger(() => 'act'),
+    })
+
+    // Pass 1 (day 1, 12:00Z)
+    addEnded(T1)
+    const p1 = await retirer.pass()
+    const bytes1 = p1!.purge!.counts.freedBytes
+    expect(bytes1).toBeGreaterThan(0)
+    const s1 = await f.send('/__dsh_a2a/state')
+    expect(s1.status).toBe(200)
+    expect(s1.data.ticketDirs).toEqual({
+      mode: 'act', lastPassAt: new Date(now).toISOString(), directories: 6, blocked: 0, retiredToday: 1,
+      purge: { mode: 'act', planned: 0, purgedToday: 1, freedBytesToday: bytes1 },
+    })
+    const d1 = await f.send(PATH)
+    expect(d1.status).toBe(200)
+    expect(d1.data.retire).toMatchObject({ mode: 'act', counts: { done: 1 } })
+    expect(d1.data.purge).toMatchObject({ mode: 'act', counts: { done: 1, freedBytes: bytes1 } })
+
+    // Pass 2 (day 1, 13:00Z): accumulates same-day counters and replaces the directory view report.
+    now += HOUR
+    addEnded(T2)
+    const p2 = await retirer.pass()
+    const bytes2 = p2!.purge!.counts.freedBytes
+    expect(bytes2).toBeGreaterThan(0)
+    const s2 = await f.send('/__dsh_a2a/state')
+    expect(s2.status).toBe(200)
+    expect(s2.data.ticketDirs).toEqual({
+      mode: 'act', lastPassAt: new Date(now).toISOString(), directories: 7, blocked: 0, retiredToday: 2,
+      purge: { mode: 'act', planned: 0, purgedToday: 2, freedBytesToday: bytes1 + bytes2 },
+    })
+    const d2 = await f.send(PATH)
+    expect(d2.status).toBe(200)
+    expect(d2.data.retire).toMatchObject({ finishedAt: new Date(now).toISOString(), counts: { done: 1 } })
+    expect(d2.data.purge).toMatchObject({ counts: { done: 1, freedBytes: bytes2 } })
+
+    // Cross UTC midnight before pass 3: admin state immediately zeroes daily counters while keeping lastPassAt.
+    const lastPassBeforeRollover = new Date(now).toISOString()
+    now += DAY
+    const rolled = await f.send('/__dsh_a2a/state')
+    expect(rolled.status).toBe(200)
+    expect(rolled.data.ticketDirs).toEqual({
+      mode: 'act', lastPassAt: lastPassBeforeRollover, directories: 7, blocked: 0, retiredToday: 0,
+      purge: { mode: 'act', planned: 0, purgedToday: 0, freedBytesToday: 0 },
+    })
+
+    // Pass 3 (day 2): counts start fresh on admin state and the directory view shows pass 3.
+    addEnded(T3)
+    const p3 = await retirer.pass()
+    const bytes3 = p3!.purge!.counts.freedBytes
+    expect(bytes3).toBeGreaterThan(0)
+    const s3 = await f.send('/__dsh_a2a/state')
+    expect(s3.status).toBe(200)
+    expect(s3.data.ticketDirs).toEqual({
+      mode: 'act', lastPassAt: new Date(now).toISOString(), directories: 8, blocked: 0, retiredToday: 1,
+      purge: { mode: 'act', planned: 0, purgedToday: 1, freedBytesToday: bytes3 },
+    })
+    const d3 = await f.send(PATH)
+    expect(d3.status).toBe(200)
+    expect(d3.data.retire).toMatchObject({ finishedAt: new Date(now).toISOString(), counts: { done: 1 } })
+    expect(d3.data.purge).toMatchObject({ counts: { done: 1, freedBytes: bytes3 } })
+
+    // When retirement is off (ticketDirs callback returns undefined), GET /__dsh_a2a/state omits ticketDirs.
+    const offFixture = await fixture()
+    registerAdmin(offFixture.ctx, adminHome, () => undefined)
+    const offState = await offFixture.send('/__dsh_a2a/state')
+    expect(offState.status).toBe(200)
+    expect('ticketDirs' in offState.data).toBe(false)
   }, 60_000)
 
   it('answers 503 without the failure text when the tickets cannot be read', async () => {
