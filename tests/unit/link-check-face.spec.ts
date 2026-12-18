@@ -3,6 +3,7 @@
 import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { LINK_CHECKS_PER_MINUTE, registerNetDoctorFaces, type NetDoctorFaceDeps } from '../../src/faces/net-doctor.ts'
+import { LINK_CHECK_CLI_MAX } from '../../src/net-doctor.ts'
 
 type Handler = (req: never, res: never) => void | Promise<void>
 function setup(over: Partial<NetDoctorFaceDeps> = {}) {
@@ -23,9 +24,13 @@ function setup(over: Partial<NetDoctorFaceDeps> = {}) {
   }
   registerNetDoctorFaces(webServer as never, deps)
   const call = async (path: string, init: { method?: string; headers?: Record<string, string>; body?: string; remote?: string } = {}) => {
-    const req = Object.assign(Readable.from([Buffer.from(init.body ?? '{}')]), { method: init.method ?? 'POST', headers: { host: 'me.example:3', 'x-a2a-caller-url': 'http://b.example:1/', ...(init.headers ?? {}) }, socket: { remoteAddress: init.remote ?? '192.0.2.9' } })
+    const pathname = path.split('?')[0]!
+    const req = Object.assign(Readable.from([Buffer.from(init.body ?? '{}')]), { url: path, method: init.method ?? 'POST', headers: { host: 'me.example:3', 'x-a2a-caller-url': 'http://b.example:1/', ...(init.headers ?? {}) }, socket: { remoteAddress: init.remote ?? '192.0.2.9' } })
     let status = 0; let body = ''
-    await handlers.get(path)!(req as never, { writeHead: (s: number) => { status = s }, end: (b: string) => { body = b } } as never)
+    await new Promise<void>((resolve, reject) => {
+      const done = (b: string) => { body = b; resolve() }
+      Promise.resolve(handlers.get(pathname)!(req as never, { writeHead: (s: number) => { status = s }, end: done } as never)).catch(reject)
+    })
     return { status, body: body === '' ? {} : JSON.parse(body) as Record<string, unknown> }
   }
   return { call, calls }
@@ -82,5 +87,51 @@ describe('GET /__dsh_a2a/net-doctor', () => {
     const { call } = setup()
     expect(await call('/__dsh_a2a/net-doctor', { method: 'GET' })).toEqual({ status: 200, body: { ok: true, rows: [], findings: [] } })
     expect((await call('/__dsh_a2a/net-doctor', { method: 'POST' })).status).toBe(405)
+  })
+
+  it('#57 S3: forwards checkCli: true to linkCheck when ?peer is requested', async () => {
+    const linkCheck = vi.fn(async () => ({ status: 'ok', cliChecksStatus: 'ready', cliChecks: [] }))
+    const { call } = setup({ linkCheck })
+    const res = await call('/__dsh_a2a/net-doctor?peer=http://b.example:1', { method: 'GET' })
+    expect(res.status).toBe(200)
+    expect(linkCheck).toHaveBeenCalledWith('http://b.example:1', { checkCli: true })
+  })
+})
+
+describe('#57 S3: POST /a2a/link-check checkCli authorization and bounds', () => {
+  it('returns cliChecks only after all peer gates pass, bounded to LINK_CHECK_CLI_MAX, and omits it when not requested', async () => {
+    const checkCli = vi.fn(async ({ handles }) =>
+      handles.map((handle: string) => ({ handle, status: 'ready' as const, online: 'online' as const, admitted: true, pin: 'matched' as const, rule: 'remote-ref-cli' as const, basis: ['beta/canvas/ops'] })),
+    )
+    const { call } = setup({
+      verifyOriginClaim: async () => ({ ok: true, caller: 'zone-b', callerUrl: 'http://b.example:1/', bound: true, bodyBound: true, card: { publicKey: 'PUB_B' } }) as never,
+      checkCli,
+    })
+
+    // Without checkCli, cliChecks is omitted and checkCli is never called.
+    const plain = await call('/a2a/link-check', { body: '{}' })
+    expect(plain.status).toBe(200)
+    expect(plain.body).not.toHaveProperty('cliChecks')
+    expect(checkCli).not.toHaveBeenCalled()
+
+    // With checkCli > LINK_CHECK_CLI_MAX plus invalid entries, deduplicates and caps strictly at LINK_CHECK_CLI_MAX.
+    const many = Array.from({ length: LINK_CHECK_CLI_MAX + 4 }, (_, i) => `ops-${String(i)}/${String(i).padStart(16, '0')}`)
+    const checked = await call('/a2a/link-check', { body: JSON.stringify({ checkCli: ['invalid', many[0], ...many] }) })
+    expect(checked.status).toBe(200)
+    expect(checkCli).toHaveBeenCalledTimes(1)
+    expect(checkCli.mock.calls[0]![0].handles).toHaveLength(LINK_CHECK_CLI_MAX)
+    expect(checkCli.mock.calls[0]![0].signerKey).toBe('PUB_B')
+    expect((checked.body.cliChecks as unknown[]).length).toBe(LINK_CHECK_CLI_MAX)
+  })
+
+  it('refuses unauthorized callers with bare 404 and never invokes checkCli', async () => {
+    const checkCli = vi.fn(async () => [])
+    const body = JSON.stringify({ checkCli: ['ops/0123456789abcdef'] })
+    expect((await setup({ keyPrecheck: () => false, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
+    expect((await setup({ peerConfigured: () => false, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
+    expect((await setup({ verifyOriginClaim: async () => ({ ok: false, reason: 'bad-sig' }) as never, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
+    expect((await setup({ verifyOriginClaim: async () => ({ ok: true, caller: 'c', callerUrl: 'u', bound: true, bodyBound: true, cli: true }) as never, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
+    expect((await setup({ peerKeyAdmits: async () => false, checkCli }).call('/a2a/link-check', { body })).status).toBe(404)
+    expect(checkCli).not.toHaveBeenCalled()
   })
 })

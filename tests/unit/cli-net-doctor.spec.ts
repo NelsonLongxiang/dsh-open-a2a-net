@@ -378,4 +378,78 @@ describe('doctorLines', () => {
       pairedHosts: { ok: false, code: 'unreadable' },
     })
   })
+
+  it('#57 S3: renders target CLI admission checks and unsupported peer hints while stripping secret/unlisted keys in JSON and text', () => {
+    const rawReport = {
+      ok: true,
+      rows: [],
+      findings: [],
+      peerCheck: {
+        peer: 'http://peer-b.example:3082',
+        status: 'ok',
+        cliChecksStatus: 'attention',
+        cliChecks: [
+          {
+            handle: 'ops-ready/0123456789abcdef',
+            status: 'ready',
+            online: 'online',
+            admitted: true,
+            pin: 'matched',
+            rule: 'remote-ref-cli',
+            basis: ['beta/canvas/ops'],
+            publicKey: 'LEAKED_PUBKEY',
+            pinnedHome: 'http://other-host.example:9999',
+          },
+          {
+            handle: 'ops-bad/fedcba9876543210',
+            status: 'pin-mismatch',
+            online: 'online',
+            admitted: true,
+            pin: 'mismatch',
+            basis: ['beta/canvas/ops'],
+            next: 'Re-pin ops-bad/fedcba9876543210 to http://home-a.example:3080\nsecond-line',
+            secret: 'LEAKED_SECRET',
+          },
+        ],
+        answer: {
+          ok: true,
+          you: { caller: 'alpha', inPeers: true },
+          cliChecks: [
+            { handle: 'ops-ready/0123456789abcdef', status: 'ready', online: 'online', admitted: true, pin: 'matched', apiKey: 'LEAKED_API_KEY' },
+          ],
+        },
+      },
+    }
+
+    const sanitized = sanitizeDoctorReport(rawReport) as Record<string, any>
+    expect(sanitized.peerCheck.cliChecks).toEqual([
+      { handle: 'ops-ready/0123456789abcdef', status: 'ready', online: 'online', admitted: true, pin: 'matched', rule: 'remote-ref-cli', basis: ['beta/canvas/ops'] },
+      { handle: 'ops-bad/fedcba9876543210', status: 'pin-mismatch', online: 'online', admitted: true, pin: 'mismatch', basis: ['beta/canvas/ops'], next: 'Re-pin ops-bad/fedcba9876543210 to http://home-a.example:3080 second-line' },
+    ])
+    for (const leaked of ['LEAKED_PUBKEY', 'LEAKED_SECRET', 'LEAKED_API_KEY', 'other-host.example', 'pinnedHome']) {
+      expect(JSON.stringify(sanitized), leaked).not.toContain(leaked)
+    }
+
+    const text = doctorLines(rawReport, 'http://home-a.example:3080').join('\n')
+    expect(text).toContain('target CLI admission checks (2 — read-only config snapshot; delivery still enforces live remote-ref-cli):')
+    expect(text).toContain('ops-ready/0123456789abcdef  status=ready  online=online  admitted=true  pin=matched  rule=remote-ref-cli  basis=beta/canvas/ops')
+    expect(text).toContain('ops-bad/fedcba9876543210  status=pin-mismatch  online=online  admitted=true  pin=mismatch  basis=beta/canvas/ops')
+    expect(text).toContain('next: Re-pin ops-bad/fedcba9876543210 to http://home-a.example:3080 second-line')
+    for (const leaked of ['LEAKED_PUBKEY', 'LEAKED_SECRET', 'LEAKED_API_KEY', 'other-host.example']) {
+      expect(text, leaked).not.toContain(leaked)
+    }
+
+    const unsupported = doctorLines({
+      ok: true,
+      rows: [],
+      findings: [],
+      peerCheck: {
+        peer: 'http://old-peer.example:3083',
+        status: 'ok',
+        cliChecksStatus: 'unsupported',
+        cliChecksNote: 'Peer host predates #57 S3 target-side CLI admission checks (cliChecks).',
+      },
+    }, 'http://home-a.example:3080').join('\n')
+    expect(unsupported).toContain('target CLI checks: unsupported (Peer host predates #57 S3 target-side CLI admission checks (cliChecks).)')
+  })
 })

@@ -13,10 +13,12 @@
 import { splitCanvasOwner } from './canvas-id.ts'
 import { splitQualifiedMember } from './canvas-member.ts'
 import { CLI_HANDLE_RE } from './cli-deposit.ts'
+import { cliHomeOrigin } from './cli-home.ts'
 import { normalizeOriginClaimByPeer, originClaimByPeerWarning } from './origin-claim-by-peer.ts'
 import { createsConfigBlock, NETWORK_KEYS, type NetworkKey } from './owner-settings.ts'
 import type { PairedPeer } from './paired-peers.ts'
 import { BLUEPRINT_OPS_MAX, blueprintHttpUrl } from './superagent/host/staffing.ts'
+import { remoteCliBasis, type AdmissionRecords } from './task-auth.ts'
 import type { VerifiedUnadmittedRow } from './verified-unadmitted.ts'
 
 export type NetLayer = 'default' | 'profile' | 'home'
@@ -390,4 +392,208 @@ export function suggestAdmissionFixes(args: {
   }
 
   return ops.length === 0 ? undefined : { targetHost: args.hostId!, ops, basis }
+}
+
+/** #57 S3: maximum CLI handles checked in one signed `POST /a2a/link-check` request (bounded read amplification). */
+export const LINK_CHECK_CLI_MAX = 16
+
+export type TargetCliCheckStatus =
+  | 'ready'
+  | 'missing-admission'
+  | 'missing-pin'
+  | 'pin-mismatch'
+  | 'local-conflict'
+  | 'unknown'
+
+export type TargetCliPinState = 'matched' | 'missing' | 'mismatch' | 'unknown'
+
+/** One read-only target-host CLI admission & home-pin configuration verdict (`#57` S3). Never leaks another peer's pinned URL. */
+export interface TargetCliCheckRow {
+  readonly handle: string
+  readonly status: TargetCliCheckStatus
+  readonly online: 'online' | 'unknown'
+  readonly admitted: boolean | 'unknown'
+  readonly pin: TargetCliPinState
+  readonly rule?: 'remote-ref-cli' | 'scope-off'
+  readonly basis?: readonly string[]
+  readonly next?: string
+}
+
+export interface TargetCliProbe {
+  readonly handle: string
+  /** Confirmed online on the verified caller host's fresh card + CLI card, or `'unknown'` when unconfirmed/unowned. */
+  readonly online: 'online' | 'unknown'
+}
+
+/** Parse, validate, deduplicate, and bound `checkCli` handles from a signed `POST /a2a/link-check` payload. */
+export function parseCheckCliHandles(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= LINK_CHECK_CLI_MAX) break
+    if (typeof item !== 'string') continue
+    const handle = item.trim()
+    if (!CLI_HANDLE_RE.test(handle) || seen.has(handle)) continue
+    seen.add(handle)
+    out.push(handle)
+  }
+  return out
+}
+
+/**
+ * #57 S3: pure read-only target-host CLI admission and home-pin evaluation.
+ *
+ * Security & honesty invariants:
+ * - Reuses `remoteCliBasis` (src/task-auth.ts) and `cliHomeOrigin` (src/cli-home.ts) so configuration verdicts stay
+ *   aligned with live `remote-ref-cli` admission.
+ * - When `online !== 'online'` or `callerUrl` has no valid origin, refuses to guess and never discloses this host's
+ *   admission or pin records for an unverified/unowned handle (returns `status: 'unknown'`, `admitted: 'unknown'`, `pin: 'unknown'`).
+ * - When a handle is pinned to another host (`pin: 'mismatch'`), NEVER reveals the other host's pinned URL.
+ */
+export function evaluateTargetCliChecks(args: {
+  readonly probes: readonly TargetCliProbe[]
+  readonly callerUrl: string
+  readonly records: AdmissionRecords
+}): readonly TargetCliCheckRow[] {
+  const callerOrigin = cliHomeOrigin(args.callerUrl)
+  const results: TargetCliCheckRow[] = []
+  const seen = new Set<string>()
+  for (const probe of args.probes) {
+    if (results.length >= LINK_CHECK_CLI_MAX) break
+    if (!CLI_HANDLE_RE.test(probe.handle) || seen.has(probe.handle)) continue
+    seen.add(probe.handle)
+    const { handle } = probe
+    if (probe.online !== 'online' || callerOrigin === undefined) {
+      results.push({
+        handle,
+        status: 'unknown',
+        online: 'unknown',
+        admitted: 'unknown',
+        pin: 'unknown',
+        next: `Confirm ${handle} is published online on ${callerOrigin ?? 'its home host'} ('a2a-net publish') and its agent card is readable from this target host, then rerun 'a2a-net doctor --peer'.`,
+      })
+      continue
+    }
+    if (args.records.cliDeposited(handle)) {
+      results.push({
+        handle,
+        status: 'local-conflict',
+        online: 'online',
+        admitted: false,
+        pin: 'mismatch',
+        next: `Target host holds ${handle} as a local CLI deposit; revoke the local deposit on the target host ('a2a-net revoke') or use a distinct CLI handle on ${callerOrigin}.`,
+      })
+      continue
+    }
+    const pinnedHome = args.records.cliHomeOf?.(handle)
+    const pin: TargetCliPinState = pinnedHome === undefined ? 'missing' : pinnedHome === callerOrigin ? 'matched' : 'mismatch'
+    if (!args.records.teamScope) {
+      results.push({
+        handle,
+        status: 'ready',
+        online: 'online',
+        admitted: true,
+        pin,
+        rule: 'scope-off',
+      })
+      continue
+    }
+    const basis = remoteCliBasis(args.records, handle)
+    if (basis.length === 0) {
+      results.push({
+        handle,
+        status: 'missing-admission',
+        online: 'online',
+        admitted: false,
+        pin,
+        next: `On the target host, add ${handle} to the target canvas team (or as a superagent requester) and pin its home to ${callerOrigin}.`,
+      })
+      continue
+    }
+    if (pinnedHome === undefined) {
+      results.push({
+        handle,
+        status: 'missing-pin',
+        online: 'online',
+        admitted: true,
+        pin: 'missing',
+        basis,
+        next: `On the target host, pin ${handle}'s home to ${callerOrigin} on its canvas admission record.`,
+      })
+      continue
+    }
+    if (pinnedHome !== callerOrigin) {
+      results.push({
+        handle,
+        status: 'pin-mismatch',
+        online: 'online',
+        admitted: true,
+        pin: 'mismatch',
+        basis,
+        next: `Target host pins ${handle} to a different home origin than ${callerOrigin}; ask the target host's operator to re-pin ${handle} to ${callerOrigin}, or send from the currently pinned home.`,
+      })
+      continue
+    }
+    results.push({
+      handle,
+      status: 'ready',
+      online: 'online',
+      admitted: true,
+      pin: 'matched',
+      rule: 'remote-ref-cli',
+      basis,
+    })
+  }
+  return results
+}
+
+const VALID_CLI_STATUS = new Set<TargetCliCheckStatus>(['ready', 'missing-admission', 'missing-pin', 'pin-mismatch', 'local-conflict', 'unknown'])
+const VALID_CLI_PIN = new Set<TargetCliPinState>(['matched', 'missing', 'mismatch', 'unknown'])
+
+/**
+ * Validate and allowlist peer-returned `cliChecks` against the exact handles this host asked about.
+ * Any missing requested handle becomes `unknown` so an empty or partial peer reply never reports false `ready`.
+ */
+export function sanitizeTargetCliChecksFromPeer(raw: unknown, requestedHandles: readonly string[]): readonly TargetCliCheckRow[] {
+  const byHandle = new Map<string, TargetCliCheckRow>()
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+      const row = item as Record<string, unknown>
+      if (typeof row.handle !== 'string' || !CLI_HANDLE_RE.test(row.handle)) continue
+      if (byHandle.has(row.handle)) continue
+      const status: TargetCliCheckStatus = typeof row.status === 'string' && VALID_CLI_STATUS.has(row.status as TargetCliCheckStatus)
+        ? (row.status as TargetCliCheckStatus)
+        : 'unknown'
+      const online: 'online' | 'unknown' = row.online === 'online' ? 'online' : 'unknown'
+      const admitted: boolean | 'unknown' = typeof row.admitted === 'boolean' ? row.admitted : 'unknown'
+      const pin: TargetCliPinState = typeof row.pin === 'string' && VALID_CLI_PIN.has(row.pin as TargetCliPinState)
+        ? (row.pin as TargetCliPinState)
+        : 'unknown'
+      const rule = row.rule === 'remote-ref-cli' || row.rule === 'scope-off' ? row.rule : undefined
+      const basis = Array.isArray(row.basis)
+        ? row.basis.filter((b): b is string => typeof b === 'string' && b.trim() !== '').slice(0, 16)
+        : undefined
+      const next = typeof row.next === 'string' && row.next.trim() !== '' ? row.next.trim().slice(0, 400) : undefined
+      byHandle.set(row.handle, {
+        handle: row.handle,
+        status,
+        online,
+        admitted,
+        pin,
+        ...(rule !== undefined ? { rule } : {}),
+        ...(basis !== undefined && basis.length > 0 ? { basis } : {}),
+        ...(next !== undefined ? { next } : {}),
+      })
+    }
+  }
+  return requestedHandles.slice(0, LINK_CHECK_CLI_MAX).map(handle => byHandle.get(handle) ?? {
+    handle,
+    status: 'unknown',
+    online: 'unknown',
+    admitted: 'unknown',
+    pin: 'unknown',
+    next: `Peer host omitted ${handle} from cliChecks; rerun 'a2a-net doctor --peer' or inspect target host admission directly.`,
+  })
 }

@@ -51,7 +51,7 @@ import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
 import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
-import { cliHomeChoices, decideCliHome } from './cli-home.ts'
+import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
 import { createDirectForward, ForwardBirths, preflightDirectForward, receiptBypassLimitsFrom } from './direct-forward.ts'
 import { retiredRosterWarnings } from './retired-roster.ts'
@@ -205,7 +205,7 @@ import { registerNetDoctorFaces } from './faces/net-doctor.ts'
 import { registerPairFaces } from './faces/pair.ts'
 import { PairedPeers } from './paired-peers.ts'
 import { networkDeps } from './superagent/host/staffing-wiring.ts'
-import { effectiveNetView, localFindings, pairedHostsSummary, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
+import { effectiveNetView, evaluateTargetCliChecks, LINK_CHECK_CLI_MAX, localFindings, pairedHostsSummary, sanitizeTargetCliChecksFromPeer, suggestFixes, NET_KEY_DEFAULTS, readHomeBlock } from './net-doctor.ts'
 import { VerifiedUnadmittedRing } from './verified-unadmitted.ts'
 import { pairingInventory } from './pairing-inventory.ts'
 import { NET_CAPABILITY_BITS } from './peer-net-capability.ts'
@@ -452,27 +452,55 @@ export function apply(ctx: Context, bootConfig: Config): void {
       // #838 T1: a read-only fragment for what this host found about itself; never run here, never fed the peers' reject rows.
       ...((fix => fix === undefined ? {} : { suggestion: fix })(suggestFixes({ running, boundMisses: boundMissRecent, hostId: `${config.team}@${ownCanvasFingerprint}` }))) }
   }
-  /** #838 A / S2d: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
-  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean }): Promise<Record<string, unknown>> {
+  /** #838 A / S2d / #57 S3: ask one configured peer how it sees this host (POST /a2a/link-check, signed and body-bound). A 404 is uninformative on purpose; non-empty `you.audienceMisses` degrades a 200 to `status: 'degraded'`. */
+  async function linkCheckPeer(peer: string, options?: { readonly bilateral?: boolean; readonly checkCli?: boolean }): Promise<Record<string, unknown>> {
     // #1214: this is the door the operator uses to ask "am I reachable and accepted?" — and, after
     // fixing the address, to CONFIRM the fix. A cached verdict here would keep refusing, so this
     // door reads fresh every time (the signer's separate staleness rule still applies).
     await readOwnCardNow()
     const target = peer.replace(/\/+$/, '') + '/a2a/link-check'
-    const body = options?.bilateral === true ? '{"bilateral":true}' : '{}'
+    const onlineCli = options?.checkCli === true
+      ? cliDeposits.directoryRows()
+          .filter(row => row.offline !== true && CLI_HANDLE_RE.test(row.team))
+          .map(row => row.team)
+          .sort()
+      : []
+    const cliBatch = onlineCli.slice(0, LINK_CHECK_CLI_MAX)
+    const cliTruncated = onlineCli.length > cliBatch.length
+    const body = JSON.stringify({
+      ...(options?.bilateral === true ? { bilateral: true } : {}),
+      ...(cliBatch.length > 0 ? { checkCli: cliBatch } : {}),
+    })
     const key = outboundKeyFor(target, linkKeyMap, config.apiKey)
     try {
       const response = await peerFetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', ...originClaimHeaders({ url: target, method: 'POST', body }), ...(key !== '' ? { 'X-API-Key': key } : {}) }, body, redirect: 'manual', signal: AbortSignal.timeout(5_000) })
       if (response.status === 200) {
-        const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown } } | null
+        const answer = JSON.parse(await response.text()) as { ok?: unknown; you?: { audienceMisses?: unknown }; cliChecks?: unknown } | null
         if (answer === null || typeof answer !== 'object' || answer.ok !== true) {
           return { status: 'error', peer, error: 'unexpected link-check answer', answer }
         }
+        const sanitizedCliChecks = cliBatch.length > 0 && Array.isArray(answer.cliChecks)
+          ? sanitizeTargetCliChecksFromPeer(answer.cliChecks, cliBatch)
+          : undefined
+        const cleanAnswer = sanitizedCliChecks !== undefined ? { ...answer, cliChecks: sanitizedCliChecks } : answer
+        const cliSummary = cliBatch.length === 0
+          ? {}
+          : sanitizedCliChecks !== undefined
+            ? {
+                cliChecksStatus: sanitizedCliChecks.every(row => row.status === 'ready') ? 'ready' : 'attention',
+                cliChecks: sanitizedCliChecks,
+                ...(cliTruncated ? { cliChecksTruncated: true } : {}),
+              }
+            : {
+                cliChecksStatus: 'unsupported',
+                cliChecksNote: 'Peer host predates #57 S3 target-side CLI admission checks (cliChecks); upgrade the peer host or inspect its canvas membership and home pins directly.',
+                ...(cliTruncated ? { cliChecksTruncated: true } : {}),
+              }
         const misses = Array.isArray(answer.you?.audienceMisses) ? answer.you.audienceMisses : []
         if (misses.length > 0) {
-          return { status: 'degraded', peer, reason: 'audience-miss', audienceMisses: misses, answer }
+          return { status: 'degraded', peer, reason: 'audience-miss', audienceMisses: misses, ...cliSummary, answer: cleanAnswer }
         }
-        return { status: 'ok', peer, answer }
+        return { status: 'ok', peer, ...cliSummary, answer: cleanAnswer }
       }
       if (response.status === 429) return { status: 'rate-limited', peer }
       return { status: 'refused', peer, httpStatus: response.status, note: 'A refusal never says why. It means the peer does not accept us as a verified peer on this face: our key, our declared URL, our entry in its peers, or our signature. Read the peer host\'s own doctor for the reason.' }
@@ -3396,7 +3424,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     whenWebServerSettled(webServer => registerBuilderFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, inventory: builderInventory, roster: () => builderRegistry.roster({ loaded: [...liveRoots.keys()].map(id => ({ id, preset: sessionPresetOf(id) })), builderPreset: BUILDER_PRESET, onTeam: id => superagentTeams!.ofSession(id) !== undefined, now: new Date().toISOString() }).map(row => ({ ...row, joined: joinedSessions.has(row.id) })), requests: { store: builderRequests, isBuilder: id => liveRoots.has(id) && isBuilderSession(id), deliver: (id, message) => { const agent = liveRoots.get(id); if (agent === undefined) return { ok: false, status: 409, code: 'not-live', error: 'builder session is not loaded' }; try { agent.followup(message); return { ok: true } } catch (error) { return { ok: false, status: 500, code: 'deliver-failed', error: error instanceof Error ? error.message : String(error) } } }, eventsOf: id => { const agent = liveRoots.get(id); return agent === undefined ? [] : sessionEventsOf(agent) }, statusOf: id => { const agent = liveRoots.get(id); if (agent === undefined) return 'offline'; return readSeatStatus(agent) === 'running' ? 'running' : 'idle' } }, blueprints: { getEntry: id => staffing?.get(id), listEntries: () => staffing?.list() ?? [], hostIdentity: () => ({ id: `${config.team}@${ownCanvasFingerprint}` }), ...combinedBuilderDiff, ruleRevision: (teamId, scope) => superagentTeams!.get(teamId === 'primary' ? '' : teamId)?.ruleChanges.revision(scope as never), 
 withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: 'unavailable', error: 'staffing executor is not ready' } : staffing.withdrawByOwner(id, reason), raiseCard: id => blueprintCards?.raise(id) ?? { ok: false as const, code: 'unavailable', error: 'blueprint cards are not ready on this host' }, cardOf: id => { const row = blueprintCards?.ledger.get(id); return row === undefined ? undefined : formatBlueprintCardState(row) } } }))
     whenWebServerSettled(webServer => registerConsentFace(webServer, { ctx, controlRoute, readJsonBody: readJsonBody as never, enabled: () => structuredConsent, gate: consentGate, closeDead: closeDeadConsents, onDecided: (record, decision) => { deliverConsentNotice(id => ctx.get('agents')?.get(SessionId(id)) as Agent | undefined, record, decision, message => { logger.warn('a2a: %s', message) }) } }))
-    registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
+    registerBuilderTools(ctx, isBuilderSession, builderInventory, { netDoctor: async peer => { const own = netDoctorReport(); return peer === undefined || peer === '' ? own : config.peers.includes(peer) ? { ...own, peerCheck: await linkCheckPeer(peer, { checkCli: true }) } : { ...own, peerCheck: { status: 'not-a-peer', peer } } }, staffing: () => staffing, personMessage: id => { const agent = ctx.get('agents')?.get(SessionId(id)) as Agent | undefined; return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
       structuredConsent, consentGate,
       ...combinedBuilderDiff,
       onProposed: (blueprintId, session) => { const agent = ctx.get('agents')?.get(SessionId(session)) as Agent | undefined; const reqId = agent === undefined ? undefined : delegateRequestIdFrom(sessionEventsOf(agent)); if (reqId !== undefined) builderRequests.bindBlueprint(blueprintId, reqId, session) } }, progressive?.builderOptions)
@@ -5073,7 +5101,36 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,
       boundMisses: () => boundMissRecent, pinnedCliHomes: () => canvasStore.pinnedCliHomes(),
-      report: netDoctorReport, linkCheck: peer => linkCheckPeer(peer),
+      report: netDoctorReport,
+      linkCheck: (peer, opts) => linkCheckPeer(peer, opts),
+      checkCli: async ({ handles, callerUrl, signerKey, card }) => {
+        const callerOrigin = cliHomeOrigin(callerUrl)
+        let verifiedCard: A2aPeerCard | undefined
+        if (callerOrigin !== undefined) {
+          for (const peerUrl of peerStore.list()) {
+            if (originOf(peerUrl) !== callerOrigin) continue
+            const detail = await client.fetchCardDetail(peerUrl).catch(() => undefined)
+            if (detail?.ok === true && detail.card.publicKey === signerKey) {
+              verifiedCard = detail.card
+              break
+            }
+          }
+          if (verifiedCard === undefined && card !== undefined && card.publicKey === signerKey && Array.isArray(card.sessionTeams)) {
+            verifiedCard = card
+          }
+        }
+        const probes = await mapBounded(handles, 4, async handle => {
+          if (callerOrigin === undefined || verifiedCard === undefined) return { handle, online: 'unknown' as const }
+          const row = verifiedCard.sessionTeams?.find(item => item.team === handle)
+          if (row === undefined || row.offline !== false) return { handle, online: 'unknown' as const }
+          const cliDetail = await client.fetchCardDetail(`${callerOrigin}/a2a/cli/${encodeURIComponent(handle)}`).catch(() => undefined)
+          return {
+            handle,
+            online: cliDetail?.ok === true && cliDetail.card.team === handle ? ('online' as const) : ('unknown' as const),
+          }
+        })
+        return evaluateTargetCliChecks({ probes, callerUrl, records: admissionRecords })
+      },
     })
     const pairNet = networkDeps(home, config as unknown as Record<string, unknown>)
     registerPairFaces(webServer, {

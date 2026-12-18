@@ -49,6 +49,46 @@ const safeOrigin = value => {
 const SECRET_KEYS = new Set(['publicKey', 'privateKey', 'signerKey', 'apiKey', 'linkKey', 'linkKeys', 'secret', 'token', 'password'])
 const PAIRED_PEER_KEYS = ['id', 'name', 'team', 'baseUrl', 'fingerprint', 'pairedAt', 'revokedAt']
 const VERIFIED_UNADMITTED_KEYS = ['caller', 'callerOrigin', 'signerFp8', 'targetTeam', 'isCli', 'count', 'lastAt']
+const CLI_CHECK_KEYS = ['handle', 'status', 'online', 'admitted', 'pin', 'rule', 'basis', 'next']
+
+function sanitizeCliCheckRow(row) {
+  const out = {}
+  for (const key of CLI_CHECK_KEYS) {
+    if (!(key in row)) continue
+    if (key === 'handle' || key === 'status' || key === 'online' || key === 'pin' || key === 'rule' || key === 'next') {
+      if (typeof row[key] === 'string' && row[key].trim() !== '') out[key] = safeText(row[key])
+    } else if (key === 'admitted') {
+      out[key] = typeof row[key] === 'boolean' ? row[key] : 'unknown'
+    } else if (key === 'basis' && Array.isArray(row[key])) {
+      const cleanBasis = row[key].filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 16).map(safeText)
+      if (cleanBasis.length > 0) out[key] = cleanBasis
+    }
+  }
+  return out
+}
+
+function sanitizePeerCheck(check) {
+  const out = {}
+  for (const [k, v] of Object.entries(check)) {
+    if (SECRET_KEYS.has(k)) continue
+    out[k] = v
+  }
+  if (Array.isArray(out.cliChecks)) {
+    out.cliChecks = out.cliChecks.filter(isObject).map(sanitizeCliCheckRow)
+  }
+  if (isObject(out.answer)) {
+    const cleanAnswer = {}
+    for (const [k, v] of Object.entries(out.answer)) {
+      if (SECRET_KEYS.has(k)) continue
+      cleanAnswer[k] = v
+    }
+    if (Array.isArray(cleanAnswer.cliChecks)) {
+      cleanAnswer.cliChecks = cleanAnswer.cliChecks.filter(isObject).map(sanitizeCliCheckRow)
+    }
+    out.answer = cleanAnswer
+  }
+  return out
+}
 
 function sanitizePairedPeer(peer) {
   const out = {}
@@ -103,6 +143,9 @@ export function sanitizeDoctorReport(report) {
   }
   if ('verifiedUnadmitted' in out && Array.isArray(out.verifiedUnadmitted)) {
     out.verifiedUnadmitted = out.verifiedUnadmitted.filter(isObject).map(sanitizeVerifiedUnadmittedRow)
+  }
+  if ('peerCheck' in out && isObject(out.peerCheck)) {
+    out.peerCheck = sanitizePeerCheck(out.peerCheck)
   }
   return out
 }
@@ -198,10 +241,35 @@ export function doctorLines(report, host) {
   }
 
   if (isObject(report.peerCheck)) {
-    const check = report.peerCheck
+    const check = sanitizePeerCheck(report.peerCheck)
     out.push(line('peer check ', `${hideUserinfo(String(check.peer ?? ''))}`, `status=${String(check.status ?? '?')}`, check.httpStatus === undefined ? '' : `http=${String(check.httpStatus)}`))
     if (check.error !== undefined) out.push(`      ${clip(hideUserinfo(String(check.error)))}`)
     if (check.note !== undefined) out.push(`      ${clip(hideUserinfo(String(check.note)))}`)
+    if (check.cliChecksStatus === 'unsupported') {
+      out.push(`      target CLI checks: unsupported (${safeText(check.cliChecksNote ?? 'peer host predates #57 S3 cliChecks')})`)
+    } else {
+      const cliRows = Array.isArray(check.cliChecks)
+        ? check.cliChecks
+        : (isObject(check.answer) && Array.isArray(check.answer.cliChecks) ? check.answer.cliChecks : [])
+      if (cliRows.length > 0) {
+        const trunc = check.cliChecksTruncated === true ? ', truncated' : ''
+        out.push(`      target CLI admission checks (${String(cliRows.length)}${trunc} — read-only config snapshot; delivery still enforces live remote-ref-cli):`)
+        for (const row of cliRows) {
+          const basisTag = Array.isArray(row.basis) && row.basis.length > 0 ? `basis=${row.basis.join(',')}` : ''
+          const ruleTag = typeof row.rule === 'string' && row.rule !== '' ? `rule=${row.rule}` : ''
+          out.push(line(
+            `        ${safeText(row.handle ?? '?')}`,
+            `status=${safeText(row.status ?? 'unknown')}`,
+            `online=${safeText(row.online ?? 'unknown')}`,
+            `admitted=${String(row.admitted ?? 'unknown')}`,
+            `pin=${safeText(row.pin ?? 'unknown')}`,
+            ruleTag,
+            basisTag,
+          ))
+          if (typeof row.next === 'string' && row.next !== '') out.push(`          next: ${safeText(row.next)}`)
+        }
+      }
+    }
     if (isObject(check.answer)) out.push(`      the peer's answer: ${show(check.answer)}`)
   }
   return out

@@ -116,7 +116,7 @@ export interface AdmissionRecords {
 }
 
 /** The canvas teams whose operator linked this remote CLI handle: as a remote member or as a requester (S5). */
-function remoteCliBasis(r: AdmissionRecords, caller: string): string[] {
+export function remoteCliBasis(r: AdmissionRecords, caller: string): string[] {
   return r.canvasNames().filter(name => r.canvasRemoteMembersOf(name).includes(caller) || (r.canvasRequestersOf?.(name) ?? []).includes(caller)).map(name => r.canvasTeamOf(name))
 }
 
