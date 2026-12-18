@@ -7,6 +7,15 @@ import type { Context } from '@deepseek-ai/cordis'
 export const name = 'superagent-ptc'
 export const inject = ['tools', 'systemPrompt', 'loader']
 const EXECUTOR = '@deepseek-ai/dsh-tool-executor-ptc'
+const REGISTRY = '@deepseek-ai/dsh-tool-registry-ptc'
+
+/** Select by the host's actual scoped tool API. */
+export function ptcProvider(tools: unknown): typeof EXECUTOR | typeof REGISTRY | undefined {
+  const api = tools as { setExecutor?: unknown; setRoot?: unknown } | undefined
+  if (typeof api?.setRoot === 'function') return REGISTRY
+  if (typeof api?.setExecutor === 'function') return EXECUTOR
+  return undefined
+}
 
 /**
  * The earlier service used the same name but has no retained-state/program-form contract. The program format is only
@@ -26,18 +35,19 @@ export function compatiblePtcRuntime(value: unknown): boolean {
 }
 
 /** Only the optional package itself being absent is compatibility fallback, not a broken dependency or import. */
-function absentExecutor(error: unknown): boolean {
+function absentExecutor(error: unknown, provider: string): boolean {
   if (!(error instanceof Error)) return false
   const code = (error as NodeJS.ErrnoException).code
   return (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND')
-    && (error.message.startsWith(`Cannot find package '${EXECUTOR}'`) || error.message.startsWith(`Cannot find module '${EXECUTOR}'`))
+    && (error.message.startsWith(`Cannot find package '${provider}'`) || error.message.startsWith(`Cannot find module '${provider}'`))
 }
 
 /** Load in the preset scope; Cordis tears the selected executor down with its runtime and the preset. */
 export async function apply(ctx: Context): Promise<void> {
-  const tools = ctx.get('tools') as unknown as { setExecutor?: unknown } | undefined
+  const provider = ptcProvider(ctx.get('tools'))
   // Old DSH tools have an integrated PTC seam, not the split executor API. Do not even import the new package there.
-  if (typeof tools?.setExecutor !== 'function') return
+  if (provider === undefined) return
+  const kind = provider === REGISTRY ? 'registry' : 'executor'
   let active = true
   ctx.effect(() => () => { active = false }, 'superagent: optional PTC lifetime')
   const loader = ctx.get('loader')!
@@ -48,26 +58,30 @@ export async function apply(ctx: Context): Promise<void> {
     }
     if (!active || ctx.fiber.uid === null) return
     if (typeof boot.prepareProfileEntries !== 'function') throw Error('superagent: host has no plugin compatibility preflight')
-    const admitted = boot.prepareProfileEntries(ctx, [{ name: EXECUTOR }], ctx.baseUrl ?? loader.ctx.baseUrl)
+    const admitted = boot.prepareProfileEntries(ctx, [{ name: provider }], ctx.baseUrl ?? loader.ctx.baseUrl)
     if (admitted.length !== 1 || admitted[0]?.disabled === true) {
-      ctx.logger.warn('superagent: host compatibility policy denied the PTC executor; team presets keep native tools')
+      ctx.logger.warn(`superagent: host compatibility policy denied the PTC ${kind}; optional PTC activation skipped`)
       return
     }
   }
   let executor: { apply?: unknown; inject?: unknown }
   try {
-    executor = await loader.import(EXECUTOR)
+    executor = await loader.import(provider)
   } catch (error) {
-    if (!absentExecutor(error)) throw error
-    ctx.logger.warn('superagent: this host has no split PTC executor; team presets keep native tools')
+    if (!absentExecutor(error, provider)) throw error
+    ctx.logger.warn(`superagent: this host has no split PTC ${kind}; optional PTC activation skipped`)
     return
   }
   if (!active || ctx.fiber.uid === null) return
-  if (typeof executor.apply !== 'function') throw Error('superagent: incompatible split PTC executor module')
+  if (typeof executor.apply !== 'function') throw Error(`superagent: incompatible split PTC ${kind} module`)
+  if (provider === REGISTRY && ctx.get('ptcRuntime') === undefined) {
+    ctx.logger.warn('superagent: PTC registry runtime unavailable; waiting for a compatible provider')
+  }
   // Keep this row mounted even with no runtime. The child activates on a late provider without refreshing a preset row.
   await ctx.inject(['ptcRuntime'], async child => {
-    if (!compatiblePtcRuntime(child.get('ptcRuntime'))) {
-      child.logger.warn('superagent: incompatible PTC runtime contract; team presets keep native tools')
+    const runtime = child.get('ptcRuntime')
+    if (!compatiblePtcRuntime(runtime) || (provider === REGISTRY && (runtime as { language?: unknown }).language !== 'typescript')) {
+      child.logger.warn('superagent: incompatible PTC runtime contract; optional PTC activation skipped')
       return
     }
     await child.plugin(executor as Parameters<Context['plugin']>[0])

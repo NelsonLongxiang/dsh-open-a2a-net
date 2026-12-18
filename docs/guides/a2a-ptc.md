@@ -30,11 +30,18 @@
 
 宿主契约依据：`@deepseek-ai/dsh-tools@0.2.2-rc.5` 公开类型声明对 `setExecutor` 的 disposer 明确规定“Unloading leaves the selection unavailable until it is replaced”。本预设依赖这个失败关闭语义，不以一般 disposer 惯例推断；真实宿主检查覆盖缺失、晚到、移除及替换，其他版本仍须核对同一契约。预设 `order` 只影响目录显示；真实 registry 检查分别保留 `config.default` 和 `selectedDefault`，不创建会话或改生产默认值。
 
-`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对通用提示词快照、组合、无本地委派、无个人信息和错误 marker；`pnpm verify:presets-runtime <dsh-cli-package.json>` 仅检查 Loader/persona 和默认选择不变；显式追加 `--ptc` 才加载 PTC 运行检查，核对模型面只有 `run_code` 和生成 SDK、缺运行能力时不回落 native。该检查不隐含在 `verify:core`，交付需单独列出实际宿主版本和结果；测试不执行业务工具、不启动网络协作。
+`pnpm build:presets` 生成，`pnpm verify:presets` 检查漂移；构建和工程主检查已接通这两个入口。[静态回归](../../tests/unit/a2a-ptc-preset.spec.ts)核对通用提示词快照、组合、无本地委派、无个人信息和错误 marker。真实宿主验收使用以下入口，分别代入 DSH 0.2.2-rc.5 与 0.3.0-rc.3 的已安装 CLI `package.json` 绝对路径：
+
+```sh
+pnpm build
+node scripts/verify-temp-clean.mjs -- node scripts/verify-agent-presets-runtime.mjs <dsh-cli-package.json> --ptc
+```
+
+验收脚本按目标宿主公开的 Include 解析接口与 scoped tool API 选路。`--ptc` 覆盖通用预设及团队预设的实际选择、SDK 声明、缺组件/运行时、不兼容、宿主兼容策略拒绝、卸载与恢复、成员和观察者的工具限制。两版各自记录实际版本、退出码和临时目录清理结果。本检查需单独执行，`verify:core` 不包含它。测试使用隔离 Context 和脚本化运行时夹具，实际工具调用仅使用无业务副作用的本地测试定义。
 
 ## 安装与旧本机预设迁移
 
-新安装此 A2A 包后，选择 `a2a-net-ptc` 即使用项目内的方案。它依赖支持 `@deepseek-ai/dsh-tool-executor-ptc` 的 DSH 安装及相容 TypeScript runtime；不能把旧 `dsh-agent-tool-presentation` 的 `mode: ptc` 行照搬到新宿主。网络工具来自宿主 A2A 插件，不在每个会话中重复挂载网络服务。
+新安装此 A2A 包后，选择 `a2a-net-ptc` 即使用项目内的方案。入口根据宿主实际提供的 API 选用 `setExecutor` / `@deepseek-ai/dsh-tool-executor-ptc`（如 DSH 0.2.2-rc.5）或 `setRoot` / `@deepseek-ai/dsh-tool-registry-ptc`（如 DSH 0.3.0-rc.3），由宿主提供相容 TypeScript runtime。两种选择在卸载后均保留作用域不可用状态，通用预设借此禁止继承 native 工具面。旧 `dsh-agent-tool-presentation` 的 `mode: ptc` 行不可直接复制到新宿主。网络工具来自宿主 A2A 插件。
 
 旧部署的 `ptc-no-delegation` 是本机配置的另一个 ID；显示名相同不代表来源相同。本项目不覆盖或删除它，也不自动改 `selectedDefault`，避免重复 ID、破坏历史会话与用户覆写。迁移顺序：
 

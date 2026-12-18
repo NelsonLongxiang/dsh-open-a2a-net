@@ -135,6 +135,20 @@ describe('RoleTools', () => {
     expect(tools.list()).toEqual({ p: 'router' })
   })
 
+  it.each(['member', 'observer'] as const)('retains %s deny masks on a host whose PTC root only lists run_code', role => {
+    const { tools } = setup({ m: role })
+    const masks: { deny?: readonly string[] }[] = []
+    const agent = { id: 'm', ctx: { [Symbol('dsh.scope')]: {}, tools: {
+      setRoot() {}, get: (name: string) => name === 'run_code' ? {} : undefined,
+      restrict: (mask: { deny?: readonly string[] }) => { masks.push(mask); return () => {} },
+    } } } as RoleAgent
+    tools.sync(agent)
+    expect(masks).toHaveLength(1)
+    expect(masks[0]?.deny).toContain('a2a_route')
+    expect(masks[0]?.deny).not.toContain('read')
+    expect(masks[0]?.deny).not.toContain('run_code')
+  })
+
   it('a restriction made before the plugin\'s own tools were visible is made again on the next sync (router after a restart, 2026-11-11)', () => {
     const { log, tools } = setup({ r: 'router' })
     const known = ['bash', 'schedule_list']
