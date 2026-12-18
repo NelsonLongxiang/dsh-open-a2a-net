@@ -2,7 +2,7 @@
 /** #1420 slice 1: the owner's read-only ticket-directory view, over real HTTP and a real directory tree. */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -10,7 +10,9 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerSuperagentFaces, superagentFaceRefusalNext, type SuperagentFaceDeps } from '../../src/faces/superagent.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
-import type { TicketDirRetireReport } from '../../src/superagent/host/ticket-dir-retire.ts'
+import { TicketDirRetirer, type TicketDirRetireReport } from '../../src/superagent/host/ticket-dir-retire.ts'
+import { ticketDirPurger } from '../../src/superagent/host/ticket-dir-purge.ts'
+import { ticketDirsView, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
 import { MockGuiConnection } from './harness.ts'
 
@@ -169,6 +171,39 @@ describe('#1420 GET /__dsh_a2a/superagent/ticket-dirs', () => {
     expect(bare.data).not.toHaveProperty('purge')
     expect((bare.data.rows as Record<string, unknown>[]).some(row => 'purge' in row)).toBe(false)
   })
+
+  it('shows the latest real pass and stops reporting prior removals on a repeat pass', async () => {
+    let retirer: TicketDirRetirer | undefined
+    const f = await fixture({ ticketDirRetire: () => retirer?.report() })
+    const root = realpathSync(f.ws)
+    const path = join(root, ENDED)
+    mkdirSync(join(path, 'node_modules'))
+    writeFileSync(join(path, 'node_modules', 'rebuild.js'), 'generated')
+    writeFileSync(join(path, 'notes.md'), 'keep')
+    const ledger = new Map<string, TicketLedgerEntry>([[ENDED, { state: 'ended', team: '', createdAt: '2026-12-10T00:00:00.000Z', endedAt: '2026-12-10T01:00:00.000Z', outcome: 'completed' }]])
+    let now = Date.now() + 72 * 3_600_000
+    retirer = new TicketDirRetirer({
+      mode: () => 'report',
+      rows: () => ticketDirsView({ roots: [root], ledger, limit: 5000, now: new Date(now).toISOString() }).rows,
+      seatCwds: () => [], processIds: async () => new Set(), scheduledIds: async () => new Set(), now: () => now,
+      purge: ticketDirPurger(() => 'act'),
+    })
+    const first = await retirer.pass()
+    expect(first?.purge?.counts).toMatchObject({ done: 1, removedEntries: 2 })
+    const initial = await f.send(PATH)
+    expect(initial.status).toBe(200)
+    expect(initial.data.purge.counts).toMatchObject({ done: 1, removedEntries: 2 })
+    expect(initial.data.rows.find((r: { ticketId: string }) => r.ticketId === ENDED)?.purge.targets).toMatchObject([{ status: 'done', removedEntries: 2 }])
+    now += 1
+    await retirer.pass()
+    const next = await f.send(PATH)
+    expect(next.status).toBe(200)
+    expect(next.data.purge.counts).toMatchObject({ done: 0, removedEntries: 0, freedBytes: 0 })
+    expect(next.data.rows.find((r: { ticketId: string }) => r.ticketId === ENDED)?.purge).toMatchObject({ reason: 'nothing-to-purge' })
+    expect(retirer.state().purge).toMatchObject({ purgedToday: 1, freedBytesToday: first!.purge!.counts.freedBytes })
+    expect(existsSync(join(path, 'node_modules'))).toBe(false)
+    expect(readFileSync(join(path, 'notes.md'), 'utf8')).toBe('keep')
+  }, 60_000)
 
   it('answers 503 without the failure text when the tickets cannot be read', async () => {
     const f = await fixture()

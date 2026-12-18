@@ -506,6 +506,183 @@ describe('the purge in the retirement pass', () => {
     expect(lines.join('\n')).not.toContain(root)
   }, 60_000)
 
+  // Each pass rediscovers the actual filesystem, as the host does. The clock is controlled
+  // independently of real file creation, and only these test-owned files are ever touched.
+  function recurring(root: string, ledger: Map<string, TicketLedgerEntry>, options: {
+    now: () => number; retire?: 'report' | 'act'; purge?: 'report' | 'act'; budget?: number
+  }) {
+    return new TicketDirRetirer({
+      mode: () => options.retire ?? 'act',
+      rows: () => ticketDirsView({ roots: [root], ledger, now: new Date(options.now()).toISOString(), limit: 5000 }).rows,
+      seatCwds: () => [], processIds: async () => new Set(), scheduledIds: async () => new Set(),
+      now: options.now,
+      purge: ticketDirPurger(() => options.purge ?? 'act', () => purgePacing({ left: options.budget ?? 200_000, pause: async () => {} })),
+    })
+  }
+
+  it('honours the exact 24-hour grace boundary for both retirement and purge', async () => {
+    const root = dir('sa-purge-boundary-')
+    const id = newId(), path = join(root, id)
+    make(path, { 'notes.md': 'keep', 'node_modules/pkg.js': 'rebuild' })
+    const r = row(root, path, 'root', id, { endedAt: new Date(LATER - DAY).toISOString() })
+    for (const delta of [-1, 0, 1]) {
+      const l = look({ now: LATER + delta })
+      const decision = await judgeTicketDir(r, l)
+      const purge = await judgeTicketDirPurge(r, decision, l, false)
+      if (delta < 0) {
+        expect(decision).toMatchObject({ action: 'keep', reason: 'grace' })
+        expect(purge).toMatchObject({ reason: 'grace', targets: [] })
+      } else {
+        expect(decision).toMatchObject({ action: 'move', reason: '' })
+        expect(purge.targets).toMatchObject([{ class: 'middleware', status: 'planned' }])
+      }
+      expect(readFileSync(join(path, 'notes.md'), 'utf8')).toBe('keep')
+      expect(there(path, 'node_modules/pkg.js')).toBe(true)
+    }
+  })
+
+  it('repeats act passes without repeating retirement, and purges a moved directory on a later pass', async () => {
+    const root = dir('sa-retire-repeat-')
+    const ids = { move: newId(), empty: newId(), note: newId() }
+    const moved = join(root, 'a2a-tickets', '2026-11', ids.move)
+    const noted = join(root, 'a2a-tickets', '2026-11', ids.note)
+    const oldMove = join(root, ids.move)
+    const contents = { 'report.md': 'preserved report', 'node_modules/x.js': 'generated', 'tmp/scratch.log': 'scratch', 'tmp/data.csv': 'kept data' }
+    make(oldMove, contents)
+    make(noted, contents)
+    mkdirSync(join(root, ids.empty))
+    const ledger = new Map(Object.values(ids).map(id => [id, ended()]))
+    let now = LATER
+    const retirer = recurring(root, ledger, { now: () => now })
+    const first = await retirer.pass()
+    expect(first?.counts).toMatchObject({ done: 3, skipped: 0, failed: 0, byAction: { move: 1, 'delete-empty': 1, 'note-end': 1 } })
+    expect(first?.purge?.counts).toMatchObject({ done: 2, skipped: 0, failed: 0 })
+    expect(first?.purge?.rows.find(r => r.ticketId === ids.move)?.reason).toBe('retiring')
+    expect(existsSync(oldMove)).toBe(false)
+    expect(existsSync(join(root, ids.empty))).toBe(false)
+    expect(there(moved, 'node_modules/x.js')).toBe(true)
+    expect(there(noted, 'node_modules/x.js')).toBe(false)
+    expect(there(noted, 'tmp/scratch.log')).toBe(false)
+    const manifests = [moved, noted].map(p => readFileSync(join(p, 'ticket.json'), 'utf8'))
+    const freed = first!.purge!.counts.freedBytes
+    expect(freed).toBeGreaterThan(0)
+    // Time passes after the move's metadata write. The moved tree now qualifies for its own purge.
+    now += DAY + 1
+    const second = await retirer.pass()
+    expect(second?.counts).toMatchObject({ done: 0, skipped: 0, failed: 0 })
+    expect(second?.purge?.counts).toMatchObject({ done: 2, skipped: 0, failed: 0 })
+    for (const [index, p] of [moved, noted].entries()) {
+      expect(there(p, 'node_modules')).toBe(false)
+      expect(there(p, 'tmp/scratch.log')).toBe(false)
+      expect(readFileSync(join(p, 'ticket.json'), 'utf8')).toBe(manifests[index])
+      expect(readFileSync(join(p, 'report.md'), 'utf8')).toBe(contents['report.md'])
+      expect(readFileSync(join(p, 'tmp/data.csv'), 'utf8')).toBe(contents['tmp/data.csv'])
+    }
+    const daily = retirer.state()
+    expect(daily).toMatchObject({ retiredToday: 0, purge: { purgedToday: 2, freedBytesToday: second!.purge!.counts.freedBytes } })
+    const third = await retirer.pass()
+    expect(third?.counts).toMatchObject({ done: 0, planned: 0, failed: 0 })
+    expect(third?.purge?.counts).toMatchObject({ done: 0, planned: 0, freedBytes: 0, removedEntries: 0 })
+    expect(retirer.state()).toEqual(daily)
+  })
+
+  it('finishes a budget-limited purge in the next eligible pass without recounting removed targets', async () => {
+    const root = dir('sa-purge-budget-repeat-')
+    const id = newId(), path = join(root, 'a2a-tickets', '2026-11', id)
+    make(path, { 'ticket.json': JSON.stringify({ ticketId: id, endedAt: ENDED }), 'node_modules/x.js': 'one', 'tmp/scratch.log': 'two', 'tmp/report.md': 'keep' })
+    const clock = new Date(LATER)
+    clock.setUTCHours(12, 0, 0, 0)
+    let now = clock.getTime()
+    const options = { now: () => now, budget: 1 }
+    const retirer = recurring(root, new Map([[id, ended()]]), options)
+    const first = await retirer.pass()
+    expect(first?.purge?.counts).toMatchObject({ done: 1, skipped: 1, removedEntries: 2 })
+    expect(first?.purge?.rows[0]?.targets.find(t => t.class === 'tmp')).toMatchObject({ status: 'skipped', detail: 'budget' })
+    expect(there(path, 'node_modules')).toBe(false)
+    expect(there(path, 'tmp/scratch.log')).toBe(true)
+    now += HOUR
+    const second = await retirer.pass()
+    expect(second?.purge?.counts).toMatchObject({ done: 1, skipped: 0, removedEntries: 1 })
+    expect(there(path, 'tmp/scratch.log')).toBe(false)
+    expect(readFileSync(join(path, 'tmp/report.md'), 'utf8')).toBe('keep')
+    const sum = first!.purge!.counts.freedBytes + second!.purge!.counts.freedBytes
+    expect(retirer.state().purge).toMatchObject({ purgedToday: 2, freedBytesToday: sum })
+    expect((await retirer.pass())?.purge?.counts).toMatchObject({ done: 0, removedEntries: 0, freedBytes: 0 })
+  })
+
+  it.each([['report', 'act'], ['act', 'report']] as const)('keeps retire=%s and purge=%s independent', async (retire, purge) => {
+    const root = dir('sa-purge-mixed-')
+    const id = newId(), notedId = newId()
+    const path = join(root, id), noted = join(root, 'a2a-tickets', '2026-11', notedId)
+    const contents = { 'notes.md': 'kept', 'node_modules/x.js': 'generated', 'tmp/scratch.log': 'scratch' }
+    make(path, contents)
+    make(noted, contents)
+    const ledger = new Map([[id, ended()], [notedId, ended()]])
+    const retirer = recurring(root, ledger, { now: () => LATER, retire, purge })
+    const report = await retirer.pass()
+    expect(report?.mode).toBe(retire)
+    expect(report?.purge?.mode).toBe(purge)
+    if (retire === 'report') {
+      expect(report?.counts).toMatchObject({ planned: 2, done: 0 })
+      expect(report?.purge?.counts).toMatchObject({ planned: 0, done: 4 })
+      expect(existsSync(path)).toBe(true)
+      expect(there(noted, 'ticket.json')).toBe(false)
+      for (const p of [path, noted]) {
+        expect(there(p, 'node_modules')).toBe(false)
+        expect(there(p, 'tmp/scratch.log')).toBe(false)
+      }
+    } else {
+      expect(report?.counts).toMatchObject({ planned: 0, done: 2 })
+      expect(report?.purge?.counts).toMatchObject({ planned: 2, done: 0, freedBytes: 0 })
+      expect(existsSync(path)).toBe(false)
+      expect(there(noted, 'ticket.json')).toBe(true)
+      for (const p of [join(root, 'a2a-tickets', '2026-11', id), noted]) {
+        expect(there(p, 'node_modules/x.js')).toBe(true)
+        expect(there(p, 'tmp/scratch.log')).toBe(true)
+      }
+    }
+  })
+
+  it('updates the most recent report and counts actual actions once per UTC day', async () => {
+    const root = dir('sa-purge-daily-')
+    const ledger = new Map<string, TicketLedgerEntry>()
+    const add = () => {
+      const id = newId(), path = join(root, 'a2a-tickets', '2026-11', id)
+      make(path, { 'notes.md': 'keep', 'node_modules/x.js': 'generated' })
+      ledger.set(id, ended())
+      return id
+    }
+    const clock = new Date(LATER)
+    clock.setUTCHours(12, 0, 0, 0)
+    let now = clock.getTime()
+    const firstId = add()
+    const retirer = recurring(root, ledger, { now: () => now })
+    const first = await retirer.pass()
+    expect(first?.counts.done).toBe(1)
+    expect(first?.purge?.counts.done).toBe(1)
+    expect(retirer.report()).toBe(first)
+    const firstBytes = first!.purge!.counts.freedBytes
+    expect(firstBytes).toBeGreaterThan(0)
+    now += HOUR
+    const secondId = add()
+    const second = await retirer.pass()
+    expect(second?.counts.done).toBe(1)
+    expect(second?.purge?.counts.done).toBe(1)
+    expect(second?.rows.find(r => r.ticketId === firstId)).toMatchObject({ status: 'kept', reason: 'noted' })
+    expect(second?.rows.find(r => r.ticketId === secondId)).toMatchObject({ status: 'done', action: 'note-end' })
+    expect(retirer.report()).toBe(second)
+    expect(retirer.state()).toMatchObject({ lastPassAt: new Date(now).toISOString(), retiredToday: 2, purge: { purgedToday: 2, freedBytesToday: firstBytes + second!.purge!.counts.freedBytes } })
+    now += DAY
+    expect(retirer.state()).toMatchObject({ retiredToday: 0, purge: { purgedToday: 0, freedBytesToday: 0 } })
+    const nextId = add()
+    const third = await retirer.pass()
+    expect(third?.counts.done).toBe(1)
+    expect(third?.purge?.counts.done).toBe(1)
+    expect(third?.rows.find(r => r.ticketId === nextId)).toMatchObject({ status: 'done', action: 'note-end' })
+    expect(retirer.report()).toBe(third)
+    expect(retirer.state()).toMatchObject({ lastPassAt: new Date(now).toISOString(), retiredToday: 1, purge: { purgedToday: 1, freedBytesToday: third!.purge!.counts.freedBytes } })
+  })
+
   it('only reports where the host cannot hold a directory open (Windows), and needs the retirement pass', async () => {
     const { root, ids, ledger } = setup()
     const lines: string[] = []
