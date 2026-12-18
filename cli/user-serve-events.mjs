@@ -506,8 +506,37 @@ export function formatSseEvent(event) {
   return `${lines.join('\n')}\n\n`
 }
 
+function userServeEventsRefusalNext(code) {
+  switch (code) {
+    case 'bad-param':
+      return 'Check query parameter bounds (`mode=sse|poll`, `intervalMs`, `timeoutMs`, `queueThreshold`, `stallMs`, `heartbeatMs`, `team`) and retry.'
+    case 'bad-node-name':
+      return 'Pass registered node name(s) from `GET /nodes` (never URLs or paths) in the path or `node`/`nodes` query parameter.'
+    case 'unknown-node':
+      return 'Call `GET /nodes` to list registered names, or pair the node first with `a2a-net user pair --home <url> --name <name>`.'
+    case 'ambiguous-node':
+      return 'Give each saved node in `owner-delegates.json` a unique name (`a2a-net user nodes`) and retry.'
+    case 'node-expired':
+      return 'Re-pair or reissue the owner delegate for this node (`a2a-net user pair --home <url>`) and reconnect.'
+    case 'shutting-down':
+      return 'Restart `a2a-net user serve` and reconnect with the new bearer token from `--token-file`.'
+    case 'too-many-streams':
+      return 'Close idle event streams/subscribers or share one aggregated `GET /events` stream, then retry.'
+    case 'poll-timeout':
+      return 'Retry with a larger `timeoutMs` or check upstream node reachability (`GET /nodes` and `a2a-net status`).'
+    case 'poll-failed':
+      return 'Check upstream node health and delegate credentials (`a2a-net user state`), then retry the event request.'
+    default:
+      return 'Fix the error above and retry the event stream request.'
+  }
+}
+
 function writeJson(res, status, payload, extraHeaders = {}) {
-  const text = JSON.stringify(payload)
+  const enriched = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && payload.ok === false
+    && (typeof payload.next !== 'string' || payload.next.trim() === '')
+    ? { ...payload, next: userServeEventsRefusalNext(typeof payload.code === 'string' ? payload.code : '') }
+    : payload
+  const text = JSON.stringify(enriched)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',

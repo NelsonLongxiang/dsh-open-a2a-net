@@ -184,6 +184,7 @@ export function doctorLines(report, host) {
     const paired = report.pairedHosts
     if (paired.ok === false) {
       out.push(`paired hosts  unreadable (${safeText(paired.code ?? 'unknown')})`)
+      out.push('  next: check host file permissions and JSON integrity of paired-peers.json, then re-run doctor.')
     } else if (paired.ok === true) {
       const peers = list(paired.peers).filter(isObject)
       const active = Number.isInteger(paired.activeCount) && paired.activeCount >= 0
@@ -243,7 +244,13 @@ export function doctorLines(report, host) {
   if (isObject(report.peerCheck)) {
     const check = sanitizePeerCheck(report.peerCheck)
     out.push(line('peer check ', `${hideUserinfo(String(check.peer ?? ''))}`, `status=${String(check.status ?? '?')}`, check.httpStatus === undefined ? '' : `http=${String(check.httpStatus)}`))
-    if (check.error !== undefined) out.push(`      ${clip(hideUserinfo(String(check.error)))}`)
+    if (check.error !== undefined) {
+      out.push(`      ${clip(hideUserinfo(String(check.error)))}`)
+      const peerNext = typeof check.next === 'string' && check.next.trim() !== ''
+        ? clip(hideUserinfo(check.next.trim()))
+        : 'verify the peer host is running and paired (run a2a-net status and a2a-net doctor), then re-run doctor.'
+      out.push(`      next: ${peerNext}`)
+    }
     if (check.note !== undefined) out.push(`      ${clip(hideUserinfo(String(check.note)))}`)
     if (check.cliChecksStatus === 'unsupported') {
       out.push(`      target CLI checks: unsupported (${safeText(check.cliChecksNote ?? 'peer host predates #57 S3 cliChecks')})`)

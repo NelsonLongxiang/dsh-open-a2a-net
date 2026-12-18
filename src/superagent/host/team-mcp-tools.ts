@@ -125,7 +125,7 @@ export class TeamMcpTools {
       execute: async (args: unknown, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
         const me = exec.agent === undefined ? undefined : String(exec.agent.id)
         const h = me === undefined ? undefined : this.teamOf(me)
-        if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'team MCP tools serve only a superagent team\'s members' }
+        if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'team MCP tools serve only a superagent team\'s members', next: 'Only a session joined to a superagent team can call team MCP tools; check `a2a_whoami` or ask the owner to add this session to the team.' }
         // #690 re-review R1: the calling authority is checked at the start and again, live, after every wait and right before
         // anything is sent (TeamMcp calls `authority` then): the caller still a local member of this team, still bound to the
         // same running ticket and assignment, the ticket still not named for another member, its seat unchanged, and its team
@@ -135,23 +135,23 @@ export class TeamMcpTools {
         const pilot = h.settings.mcp?.find(s => s.name === server)?.marketYgl
         const pilotRead = pilot !== undefined && tool.name === pilot.prefix + '__read'
         const router = pilotRead && h.roleOf(me) === 'router'
-        const check = (): { code: string; error: string } | undefined => {
-          if (this.teamOf(me) !== h) return { code: 'not-team', error: 'your session no longer belongs to this team' }
-          if (h.roleOf(me) !== (router ? 'router' : 'member')) return { code: 'not-member', error: 'this tool needs a local team member or an authorized pilot router' }
-          if (h.settings.serves?.members.includes(me) === true) return { code: 'remote-member', error: 'a member serving another team host cannot call that team\'s MCP servers yet' }
-          if (router && !h.grantedTools(me).includes(name)) return { code: 'not-allowed', error: 'the router needs the owner’s grant for this market read tool' }
-          if (pilot !== undefined && !router && h.settings.blockedTools?.includes(name)) return { code: 'not-allowed', error: 'the owner blocked this market tool for members' }
-          if (pilot !== undefined && !pilotRead && h.toolRoleOf(me) !== 'member') return { code: 'not-allowed', error: 'only a running member may write through the market pilot' }
-          if (h.mcpSeatOf(me) !== seat) return { code: 'seat-changed', error: 'your seat id changed while this call waited; nothing was sent' }
-          if (!h.mcp.offered(server).some(t => mcpToolFingerprint(server, t) === fingerprint)) return { code: 'not-offered', error: `your team's ${server} server does not offer this tool as registered; its tool list may have changed` }
+        const check = (): { code: string; error: string; next: string } | undefined => {
+          if (this.teamOf(me) !== h) return { code: 'not-team', error: 'your session no longer belongs to this team', next: 'Stop calling this team\'s MCP tools and check `a2a_whoami` for your current team membership.' }
+          if (h.roleOf(me) !== (router ? 'router' : 'member')) return { code: 'not-member', error: 'this tool needs a local team member or an authorized pilot router', next: 'Delegate the work to a local team member via `superagent_route` (or ask the owner to grant pilot read access to the router).' }
+          if (h.settings.serves?.members.includes(me) === true) return { code: 'remote-member', error: 'a member serving another team host cannot call that team\'s MCP servers yet', next: 'Report this limitation via `a2a_ticket_report` or ask the router to assign the ticket to a member local to the team host.' }
+          if (router && !h.grantedTools(me).includes(name)) return { code: 'not-allowed', error: 'the router needs the owner’s grant for this market read tool', next: `Call \`a2a_tool_request\` to request the owner's grant for \`${name}\`, or ask a local member to run the query.` }
+          if (pilot !== undefined && !router && h.settings.blockedTools?.includes(name)) return { code: 'not-allowed', error: 'the owner blocked this market tool for members', next: 'Do not retry this blocked tool; report the constraint via `a2a_ticket_report` or ask the owner to unblock it.' }
+          if (pilot !== undefined && !pilotRead && h.toolRoleOf(me) !== 'member') return { code: 'not-allowed', error: 'only a running member may write through the market pilot', next: 'Dispatch the write to a running local member instead of calling it from this role.' }
+          if (h.mcpSeatOf(me) !== seat) return { code: 'seat-changed', error: 'your seat id changed while this call waited; nothing was sent', next: 'Confirm your current assignment via `a2a_ticket_read` and retry the MCP call under the new seat.' }
+          if (!h.mcp.offered(server).some(t => mcpToolFingerprint(server, t) === fingerprint)) return { code: 'not-offered', error: `your team's ${server} server does not offer this tool as registered; its tool list may have changed`, next: 'Refresh your available tools or ask the owner to verify the team MCP server configuration before retrying.' }
           if (router) return undefined
           const now = h.executor.bindingOf(me)
-          if (binding === undefined || now === undefined) return { code: 'no-ticket', error: 'you have no running ticket: a member calls the team\'s MCP servers only for the ticket it works on' }
-          if (now.ticketId !== binding.ticketId || now.assignmentId !== binding.assignmentId || now.at !== binding.at) return { code: 'ticket-changed', error: 'the ticket you were running when you called this tool is no longer the one you run; nothing was sent' }
+          if (binding === undefined || now === undefined) return { code: 'no-ticket', error: 'you have no running ticket: a member calls the team\'s MCP servers only for the ticket it works on', next: 'Wait for a ticket assignment from the router (or inspect your tickets via `a2a_ticket_read`) before calling team MCP tools.' }
+          if (now.ticketId !== binding.ticketId || now.assignmentId !== binding.assignmentId || now.at !== binding.at) return { code: 'ticket-changed', error: 'the ticket you were running when you called this tool is no longer the one you run; nothing was sent', next: 'Call `a2a_ticket_read` to inspect your current active ticket and retry only if this call still applies to it.' }
           // F1: the credential is the calling member's own seat, for the ticket bound to it now — never the seat another
           // member is named for, nor the one a ticket's receipts show.
           const named = h.executor.memberOfTicket(binding.ticketId)?.member
-          if (named !== undefined && named !== me) return { code: 'not-your-ticket', error: 'the ticket you run is now named for another member: the team MCP is not called for it' }
+          if (named !== undefined && named !== me) return { code: 'not-your-ticket', error: 'the ticket you run is now named for another member: the team MCP is not called for it', next: 'Stop operating on that ticket and wait for your next assignment from the router.' }
           return undefined
         }
         const refused = check()
@@ -163,7 +163,9 @@ export class TeamMcpTools {
           const out = await h.mcp.callTool(server, tool.name, toolArgs, { by: me, ...(ticketId !== undefined ? { ticketId } : {}), ...(seat !== undefined ? { seat } : {}), authority })
           return { ok: true, isError: out.isError, size: out.size, ...(out.clipped ? { clipped: true } : {}), result: out.text }
         } catch (error) {
-          return error instanceof McpError ? { ok: false, code: error.code, error: error.message } : { ok: false, code: 'server', error: String(error instanceof Error ? error.message : error).slice(0, 300) }
+          return error instanceof McpError
+            ? { ok: false, code: error.code, error: error.message, next: error.code === 'authority' ? 'Re-check your active ticket via `a2a_ticket_read` before retrying.' : `Check the ${server} MCP server status or arguments and retry (or report the failure via \`a2a_ticket_report\`).` }
+            : { ok: false, code: 'server', error: String(error instanceof Error ? error.message : error).slice(0, 300), next: `Check the ${server} MCP server availability or arguments and retry, or report the outage via \`a2a_ticket_report\`.` }
         }
       },
     } as never)

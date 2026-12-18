@@ -463,11 +463,11 @@ function cmdSkills() {
   const pos = positionals()
   const roots = flag('--root') !== undefined ? [flag('--root')] : DEFAULT_SKILL_ROOTS
   const skills = loadSkills(roots)
-  if (skills.length === 0) die(`[skills] none found under ${roots.join(', ')}`)
+  if (skills.length === 0) die(`[skills] none found under ${roots.join(', ')}\n[skills] next: check A2A_CLI_HOME / workspace paths or install a skill before running 'a2a-net skills'.`)
   const target = pos[0]
   if (target !== undefined) {
     const hit = skills.find(s => s.name === target) ?? skills.find(s => s.path.includes(target))
-    if (hit === undefined) die(`[skills] "${target}" not found (bare 'a2a skills' lists)`)
+    if (hit === undefined) die(`[skills] "${target}" not found (bare 'a2a skills' lists)\n[skills] next: run 'a2a-net skills' to see available skill names, then pass an exact name.`)
     process.stdout.write(hit.text)
     return
   }
@@ -1251,7 +1251,7 @@ async function cmdPi() {
   const [sub] = positionals()
   if (sub !== 'install') usage('usage: a2a pi install [--dir DIR] [--force]')
   const major = Number(process.versions.node.split('.')[0])
-  if (!(major >= 22)) die(`[pi] node ${process.versions.node}: the Pi seat extension needs node 22 or newer`)
+  if (!(major >= 22)) die(`[pi] node ${process.versions.node}: the Pi seat extension needs node 22 or newer\n[pi] next: switch to Node 22+ and re-run 'a2a-net pi install'.`)
   const source = new URL('../pi/extension/a2a-seat.ts', import.meta.url)
   if (!existsSync(source)) die('[pi] this package carries no pi/extension/a2a-seat.ts (reinstall @nelsonlongxiang/dsh-open-a2a-net)')
   const dir = flag('--dir') ?? join(homedir(), '.pi', 'agent', 'extensions')
@@ -1355,7 +1355,7 @@ async function cmdUserNode(words) {
     const answer = op === 'restart' ? out : out.restart
     if (answer.ok !== true) { if (op !== 'restart') console.log(`[node] ${homeKey()}: ${String(out.from)} → ${String(out.to)} swapped${installSummary(out)}`); die(`[node] restart refused: ${String(answer.error ?? answer.code ?? answer.status)}${nextLine('node', answer)}`) }
     const after = await waitRestarted(before.pid)
-    if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})`)
+    if (after === undefined) die(`[node] ${homeKey()} did not come back within the timeout (old pid ${String(before.pid)})\n[node] next: check the host process logs and run 'a2a-net status --home ${homeKey()}' once it is back up.`)
     console.log(`[node] ${line(homeKey(), after)}${installSummary(out)}`)
     const note = hostDriftNote(after)
     if (note !== undefined) console.log(note)
@@ -1420,8 +1420,8 @@ async function cmdUserWindow(words) {
   const expectFile = flag('--expect')
   let expected = null
   if (expectFile !== undefined) {
-    try { expected = parseExpected(readFileSync(expectFile, 'utf8')) } catch (error) { die(`[user] cannot read the host list ${expectFile}: ${String(error?.message ?? error)}`) }
-    if (expected.length === 0) die(`[user] the host list ${expectFile} names no host`)
+    try { expected = parseExpected(readFileSync(expectFile, 'utf8')) } catch (error) { die(`[user] cannot read the host list ${expectFile}: ${String(error?.message ?? error)}\n[user] next: pass a readable text file (one host URL per line) or JSON array of URLs to --expect.`) }
+    if (expected.length === 0) die(`[user] the host list ${expectFile} names no host\n[user] next: add at least one host base URL to ${expectFile} and re-run 'a2a-net user window'.`)
   }
   const saved = Object.keys(readDelegates().homes)
   // One row per host: a saved home and a listed one that differ only by a trailing slash are the same host; the saved spelling wins (the delegate store is keyed by it).
@@ -1626,7 +1626,7 @@ async function cmdUser() {
     const file = flag('--token-file')
     if (file === undefined) usage('usage: a2a user import --token-file F [--home URL]')
     const token = readFileSync(file, 'utf8').trim()
-    if (!/^dshod_[A-Za-z0-9_-]{20,}$/.test(token)) die('[user] that file holds no owner-delegate token')
+    if (!/^dshod_[A-Za-z0-9_-]{20,}$/.test(token)) die(`[user] that file holds no owner-delegate token\n[user] next: verify ${file} contains a dshod_... token, or run 'a2a-net user pair --home ${homeKey()}'.`)
     const book = readDelegates(); book.homes[homeKey()] = { ...(book.homes[homeKey()] ?? {}), token }; writeDelegates(book)
     console.log(`[user] token saved for ${homeKey()}`)
     return
@@ -1640,7 +1640,10 @@ async function cmdUser() {
     const url = `${homeKey()}/__dsh_a2a/owner-delegates/pair`
     const post = async (body) => replyOf(await homeFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))
     const started = await post({ action: 'start', name, days })
-    if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${nextLine('user', started)}`)
+    if (started.ok !== true || typeof started.id !== 'string' || typeof started.secret !== 'string') {
+      const n = nextLine('user', started)
+      die(`[user] ${homeKey()} did not start a pairing: ${String(started.error ?? started.code ?? 'no answer')}${n !== '' ? n : `\n[user] next: verify ${homeKey()} is reachable and supports pairing, then retry 'a2a-net user pair --home ${homeKey()}'.`}`)
+    }
     console.error(`[user] pairing with ${homeKey()} as "${name}": code ${String(started.code)}, valid until ${String(started.expiresAt)}.`)
     console.error('[user] open that node\'s team page, check the code matches, and allow it there. Waiting…')
     const until = Date.parse(String(started.expiresAt)) + 5000
@@ -1661,9 +1664,9 @@ async function cmdUser() {
         console.log(`[user] paired with ${homeKey()}: delegate ${String(poll.delegateId)} (${name}); token saved to ${DELEGATES}`)
         return
       }
-      die(`[user] pairing with ${homeKey()} ${poll.state === 'denied' ? 'was refused on the node' : poll.state === 'expired' ? 'expired before it was allowed' : 'is no longer known to the node'}`)
+      die(`[user] pairing with ${homeKey()} ${poll.state === 'denied' ? 'was refused on the node' : poll.state === 'expired' ? 'expired before it was allowed' : 'is no longer known to the node'}\n[user] next: run 'a2a-net user pair --home ${homeKey()}' again and approve the pairing prompt on that node.`)
     }
-    die(`[user] pairing with ${homeKey()} expired before it was allowed`)
+    die(`[user] pairing with ${homeKey()} expired before it was allowed\n[user] next: run 'a2a-net user pair --home ${homeKey()}' again and approve it before the code expires.`)
   }
   if (sub === 'nodes') {
     const book = readDelegates()
@@ -1707,7 +1710,7 @@ async function cmdUser() {
     if (op !== 'audit' || rest.length !== 0 || (delegate !== undefined && delegate.trim() === '') || (limit !== undefined && !/^([1-9]\d?|1\d\d|200)$/.test(limit))) usage('usage: a2a user delegates audit [--delegate ID] [--limit N (1..200)]')
     const query = new URLSearchParams({ audit: '1', ...(delegate !== undefined ? { delegate } : {}), ...(limit !== undefined ? { limit } : {}) })
     const reply = await userCall('GET', `/__dsh_a2a/owner-delegates?${query.toString()}`)
-    const out = reply.ok === false ? reply : Array.isArray(reply.audit) ? { ok: true, audit: reply.audit } : { ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows' }
+    const out = reply.ok === false ? reply : Array.isArray(reply.audit) ? { ok: true, audit: reply.audit } : { ok: false, code: 'audit-unsupported', error: 'the node answered without audit rows', next: `Upgrade ${homeKey()} to a host build supporting delegate audit (#951 S3) before querying 'a2a-net user delegates audit'.` }
     const text = value => String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')
     printOut(out, o => {
       if (o.audit.length === 0) console.log('[user] no audit rows')
@@ -1747,7 +1750,7 @@ async function cmdUser() {
       const stoppedId = reply.ticket?.id
       const matches = typeof stoppedId === 'string' && (stoppedId === id || (id.length >= 8 && stoppedId.startsWith(id)))
       const confirmed = reply.ok === true && matches && reply.ticket?.ended?.by === 'human' && reply.ticket.ended.outcome === 'stopped'
-      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', ticket_id: id }
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'stop-unconfirmed', error: 'The host did not confirm this ticket as human/stopped; read its state before any retry.', next: `Run 'a2a-net user state --team ${team}' to confirm whether ${id} stopped before retrying.`, ticket_id: id }
       printOut(out, () => console.log(`[user] ${stoppedId}  human/stopped`))
       return
     }
@@ -1773,7 +1776,7 @@ async function cmdUser() {
       }
       const reply = await userCall('POST', '/__dsh_a2a/superagent', payload)
       const confirmed = reply.ok === true && reply.ticket_id === id && (reply.priority === 'priority' || reply.priority === 'normal')
-      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'priority-unconfirmed', error: 'The host did not confirm this ticket scheduling update; read its state before any retry.', ticket_id: id }
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'priority-unconfirmed', error: 'The host did not confirm this ticket scheduling update; read its state before any retry.', next: `Run 'a2a-net user state --team ${team}' to confirm the current priority/member of ${id} before retrying.`, ticket_id: id }
       printOut(out, o => console.log(`[user] ${id}  priority=${String(o.priority)}${typeof o.member === 'string' && o.member !== '' ? `  member=${o.member}` : ''}${typeof o.queue?.reason === 'string' ? `  queue=${o.queue.reason}` : ''}${o.changed === false ? '  (unchanged)' : ''}`))
       return
     }
@@ -1805,7 +1808,7 @@ async function cmdUser() {
       const confirmed = reply.ok === true && reply.record?.operationId === operationId.trim() && (op === 'release-slot'
         ? reply.ticket_id === id
         : reply.committed === true && reply.old_ticket_id === id && reply.new_ticket_id === replacement)
-      const out = reply.ok === false || confirmed ? reply : { ok: false, code: `${op}-unconfirmed`, error: 'The host did not confirm this operation; read the executor state, then repeat with the same --operation-id if needed.', ticket_id: id, operation_id: operationId }
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: `${op}-unconfirmed`, error: 'The host did not confirm this operation; read the executor state, then repeat with the same --operation-id if needed.', next: `Run 'a2a-net user state --team ${team}' to inspect executor state, then repeat with '--operation-id ${operationId}' if still needed.`, ticket_id: id, operation_id: operationId }
       printOut(out, o => console.log(op === 'release-slot'
         ? `[user] ${id}  slot released${o.idempotent === true ? '  (already recorded)' : ''}`
         : `[user] ${id}  superseded by ${replacement}${o.reconciled === false ? '  (committed, alignment pending: repeat with the same --operation-id)' : ''}${o.idempotent === true ? '  (already recorded)' : ''}`))
@@ -1820,7 +1823,7 @@ async function cmdUser() {
       const approval = flag('--approval')
       const readState = async () => {
         const state = await userCall('GET', `/__dsh_a2a/superagent?teamId=${encodeURIComponent(team)}&only=tickets,executor&open=1&summary=1`)
-        if (!Array.isArray(state.tickets) || !Array.isArray(state.executor?.bindings)) return { ok: false, code: state.code ?? 'state-unread', error: state.error ?? 'the host did not return the tickets and executor state' }
+        if (!Array.isArray(state.tickets) || !Array.isArray(state.executor?.bindings)) return { ok: false, code: state.code ?? 'state-unread', error: state.error ?? 'the host did not return the tickets and executor state', next: typeof state.next === 'string' && state.next !== '' ? state.next : `Run 'a2a-net user state --team ${team}' to check host reachability and delegate access before retrying.` }
         const held = state.executor.bindings.find(b => b.ticketId === id)
         const parked = (state.executor.slots ?? []).some(s => (s.parkedTickets ?? []).some(p => p.ticketId === id))
         return {
@@ -1833,7 +1836,7 @@ async function cmdUser() {
       if (before.ok === false) { printOut(before, () => {}); return }
       const reply = await userCall('POST', '/__dsh_a2a/superagent', { action: 'unbind-blocked', teamId: team, ticket_id: id, reason: note ?? 'unbound from a terminal', ...(approval !== undefined && approval.trim() !== '' ? { approval } : {}) })
       const confirmed = reply.ok === true && reply.ticket_id === id && typeof reply.unbound === 'boolean'
-      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'unbind-blocked-unconfirmed', error: 'The host did not confirm this ticket as unbound; read its state before any retry.', ticket_id: id }
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'unbind-blocked-unconfirmed', error: 'The host did not confirm this ticket as unbound; read its state before any retry.', next: `Run 'a2a-net user state --team ${team}' to confirm whether ${id} is unbound before retrying.`, ticket_id: id }
       // A state read that fails after the host has acted must not hide what the host answered.
       let after = null
       if (reply.ok !== false) {
@@ -1869,7 +1872,7 @@ async function cmdUser() {
       }
       const reply = await userCall('POST', '/__dsh_a2a/superagent', payload)
       const confirmed = reply.ok === true && reply.committed === true && reply.record?.operationId === operationId.trim() && reply.ticket_id === id
-      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'end-stale-assignment-unconfirmed', error: 'The host did not confirm this operation; read the executor state, then repeat with the same --operation-id if needed.', ticket_id: id, operation_id: operationId }
+      const out = reply.ok === false || confirmed ? reply : { ok: false, code: 'end-stale-assignment-unconfirmed', error: 'The host did not confirm this operation; read the executor state, then repeat with the same --operation-id if needed.', next: `Run 'a2a-net user state --team ${team}' to inspect executor state, then repeat with '--operation-id ${operationId}' if still needed.`, ticket_id: id, operation_id: operationId }
       printOut(out, o => console.log(`[user] ${id}  stale assignment ended (${String(o.ended_reason ?? 'stale')})${o.reconciled === false ? '  (committed, alignment pending: repeat with the same --operation-id)' : ''}${o.idempotent === true ? '  (already recorded)' : ''}`))
       return
     }
@@ -1883,20 +1886,20 @@ async function cmdUser() {
     const payload = raw === 'skip'
       ? { teamId: team ?? '', id, disposition: 'skip', reason: reason.trim(), ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
       : { teamId: team ?? '', id, score: Number(raw), reason, ...(flag('--feedback') !== undefined ? { feedback: flag('--feedback') } : {}) }
-    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', payload), out => console.log(out.ok ? (raw === 'skip' ? '[user] delivery marked unrated (skip) ' : '[user] delivery scored ') + id : '[user] score refused: ' + String(out.error ?? out.code)))
+    printOut(await userCall('POST', '/__dsh_a2a/superagent/deliverables', payload), out => console.log(out.ok ? (raw === 'skip' ? '[user] delivery marked unrated (skip) ' : '[user] delivery scored ') + id : '[user] score refused: ' + String(out.error ?? out.code) + nextLine('user', out)))
     return
   }
 async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
-  if (filePaths.length + fileRefs.length > 16) die('[user] at most 16 files per decision')
+  if (filePaths.length + fileRefs.length > 16) die('[user] at most 16 files per decision\n[user] next: attach at most 16 files (or bundle them into an archive) and re-run.')
   const refs = []
   if (filePaths.length > 0) {
     if (typeof target?.cardId !== 'string' || target.cardId === '') die('[user] no waiting decision card to bind --file staging; pass --file-ref instead')
     const origin = new URL(base).origin
     for (const p of filePaths) {
       let st
-      try { st = statSync(p) } catch { die(`[user] cannot read file ${p}`) }
-      if (!st.isFile()) die(`[user] ${p} is not a file`)
-      if (st.size > FILE_MAX) die(`[user] ${p} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}`)
+      try { st = statSync(p) } catch { die(`[user] cannot read file ${p}\n[user] next: check that the path exists and is readable, then re-run.`) }
+      if (!st.isFile()) die(`[user] ${p} is not a file\n[user] next: pass a regular file path (not a directory or socket) to --file.`)
+      if (st.size > FILE_MAX) die(`[user] ${p} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}\n[user] next: trim or compress ${p} under ${String(FILE_MAX)} bytes and retry.`)
       const params = new URLSearchParams({
         teamId: typeof target.teamId === 'string' ? target.teamId : '',
         id: target.cardId,
@@ -2048,9 +2051,9 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
       const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
       // Strictly bind every attachment submission (--file or --file-ref) to the same team, ticket, and live questionVersion.
       const card = cards.find(c => c.ticketId === ticket && (c.teamId ?? '') === team)
-      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to attach files`)
+      if (card === undefined) die(`[user] no waiting question card on ticket ${ticket} for team ${team || 'primary'} to attach files\n[user] next: run 'a2a-net user decisions --home ${homeKey()}' to inspect open question cards (or omit --file to leave a plain note).`)
       questionVersion = typeof card.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
-      if (questionVersion === undefined) die(`[user] waiting question on ticket ${ticket} is missing questionVersion; cannot bind attachments`)
+      if (questionVersion === undefined) die(`[user] waiting question on ticket ${ticket} is missing questionVersion; cannot bind attachments\n[user] next: run 'a2a-net user decisions --home ${homeKey()}' to check the host version or answer without --file.`)
       if (filePaths.length > 0) {
         refs = await stageUserDecisionFiles(homeKey(), { teamId: team, cardId: card.id, ticketId: ticket, questionVersion }, filePaths, fileRefs)
       }
@@ -2197,7 +2200,7 @@ async function cmdSuperagent() {
     }
     if (res.status === 404) {
       if (hasStructuredRefusal(out)) die(`[superagent] ${home()} answered 404: ${String(out.error ?? 'not found')}${nextLine('superagent', out)}`)
-      die(`[superagent] ${home()} runs no superagent team (plugin config superagent: false), or predates it`)
+      die(`[superagent] ${home()} runs no superagent team (plugin config superagent: false), or predates it\n[superagent] next: enable superagent on ${home()} or pass --home targeting a host with a superagent team.`)
     }
     return out
   }
@@ -2431,7 +2434,7 @@ async function cmdInbox() {
         }
       } catch (error) {
         // A redirect is the home's configuration, not an outage: waiting would only end in "no mail".
-        if (error instanceof RedirectRefused) die(`[inbox] ${error.message}`)
+        if (error instanceof RedirectRefused) die(`[inbox] ${error.message}\n[inbox] next: point --home / A2A_HOME directly at the host's final URL (redirects are refused to protect credentials).`)
         // A dropped connection or a transient host state (TransientHostState) mid-wait is retried; auth failures
         // and permanent refusals already exited via die().
         if (!warned) { console.error(`[inbox] host unreachable, still waiting: ${String(error?.cause?.code ?? error)}`); warned = true }
@@ -2659,7 +2662,7 @@ async function cmdFileSend() {
   const args = positionals().slice(1)
   const team = args.pop()
   if (team === undefined || args.length === 0) usage('usage: a2a file send <path…> <team> [--note TEXT]')
-  if (args.length > 16) die('[file send] at most 16 files per send')
+  if (args.length > 16) die('[file send] at most 16 files per send\n[file send] next: split the files across multiple `a2a-net file send` calls (at most 16 files each).')
   if (exitClass() && !has('--json')) usage('file send: --exit-class needs --json (the class it exits with is the one --json prints)')
   const from = new URL(home()).origin
   const handle = identity().handle
@@ -2838,7 +2841,7 @@ async function sendDirect(verb, body, opts = {}) {
     if (prior.status === 'failed' || (body.wait === true && prior.status !== 'completed')) process.exitCode = 1
     return
   }
-  if (prior.status === 'failed') die(`[${verb}] task ${String(body.task_id)} already ran and failed: ${String(prior.error ?? 'no reason given')} — not sent again`)
+  if (prior.status === 'failed') die(`[${verb}] task ${String(body.task_id)} already ran and failed: ${String(prior.error ?? 'no reason given')} — not sent again\n[${verb}] next: omit --task (or pass a fresh --task id) to send a new attempt.`)
   const state = prior.found === true ? String(prior.status) : `outcome unknown (${String(prior.reason ?? 'not found')})`
   // gh#148: a redirected lookup stays unknown until the home is fixed — say so, never "rerun later".
   if (prior.reason === 'redirect') {

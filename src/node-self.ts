@@ -552,15 +552,43 @@ export interface SelfUpdateDeps {
 
 export type SelfUpdateResult =
   | { ok: true; version: number; sha256: string }
-  | { ok: false; error: string; queued?: string; code?: string; current_sha256?: string }
+  | { ok: false; error: string; next?: string; queued?: string; code?: string; current_sha256?: string }
+
+function selfUpdateWriteNext(code: string, currentSha: string): string {
+  if (code === 'conflict') return `Re-read your latest a2a:node:self mutable layer and retry node_update_self with expected_sha256="${currentSha}".`
+  if (code === 'not-found') return 'Ask the owner to verify this node still exists on the host Nodes page before retrying.'
+  if (code === 'bad-request' || code === 'too-large') return `Trim the section text to at most ${String(QUOTA.mutableSection)} characters and retry node_update_self with expected_sha256="${currentSha}".`
+  return 'Re-read your a2a:node:self context, fix the cause above, and retry or ask the owner to update the node notes directly.'
+}
 
 /** One self-update call, decided. Pure over its deps (the tool below only adapts it). */
 export function selfUpdate(d: SelfUpdateDeps, node: string, session: string, agent: unknown, args: Record<string, unknown>): SelfUpdateResult {
   const section = typeof args.section === 'string' ? args.section : ''
-  if (!(MUTABLE_SECTIONS as readonly string[]).includes(section)) return { ok: false, code: 'bad-request', error: `section must be one of ${MUTABLE_SECTIONS.join(' / ')}` }
-  if (typeof args.text !== 'string') return { ok: false, code: 'bad-request', error: 'text must be a string' }
+  if (!(MUTABLE_SECTIONS as readonly string[]).includes(section)) {
+    return {
+      ok: false,
+      code: 'bad-request',
+      error: `section must be one of ${MUTABLE_SECTIONS.join(' / ')}`,
+      next: `Call node_update_self again with section set to one of ${MUTABLE_SECTIONS.join(' / ')}.`,
+    }
+  }
+  if (typeof args.text !== 'string') {
+    return {
+      ok: false,
+      code: 'bad-request',
+      error: 'text must be a string',
+      next: 'Pass the full replacement text for that section as a string and retry node_update_self.',
+    }
+  }
   const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
-  if (reason === '') return { ok: false, code: 'bad-request', error: 'reason is required' }
+  if (reason === '') {
+    return {
+      ok: false,
+      code: 'bad-request',
+      error: 'reason is required',
+      next: 'Pass a non-empty reason summarizing why the section changed and retry node_update_self.',
+    }
+  }
   const expected = typeof args.expected_sha256 === 'string' ? args.expected_sha256 : ''
   // The CAS sha the model needs: every refusal hands back the layer's current one.
   const current = d.store.get(node)?.prompt.mutable_sha256 ?? ''
@@ -577,13 +605,36 @@ export function selfUpdate(d: SelfUpdateDeps, node: string, session: string, age
   const via = marked !== '' ? marked : logged !== undefined && !logged.local ? `log:${logged.via}` : ''
   if (via !== '') {
     const parked = d.queue.add({ node, section, text: args.text, reason, expected_sha256: expected, session, via })
-    if (!parked.ok) return { ok: false, code: parked.code, current_sha256: current, error: `this session has received input from outside this host (${via}); the write could not be queued for review: ${parked.error}` }
-    return { ok: false, code: 'queued', queued: parked.value.id, current_sha256: current, error: `this session has received input from outside this host (${via}), so the write was NOT applied: it waits for a human in the review queue (${parked.value.id})` }
+    if (!parked.ok) {
+      return {
+        ok: false,
+        code: parked.code,
+        current_sha256: current,
+        error: `this session has received input from outside this host (${via}); the write could not be queued for review: ${parked.error}`,
+        next: 'Continue without self-updating in this session, or ask the owner to update the node notes directly (or clear the review queue).',
+      }
+    }
+    return {
+      ok: false,
+      code: 'queued',
+      queued: parked.value.id,
+      current_sha256: current,
+      error: `this session has received input from outside this host (${via}), so the write was NOT applied: it waits for a human in the review queue (${parked.value.id})`,
+      next: `Do not retry in this tainted session; ask the owner to approve review item ${parked.value.id} (or keep working without waiting for it).`,
+    }
   }
   const now = (d.now ?? (() => new Date().toISOString()))()
-  if (nodeWritesToday(d.store, node, now) >= SELF_UPDATE_DAILY_MAX) return { ok: false, code: 'quota', current_sha256: current, error: `daily self-update cap reached (${String(SELF_UPDATE_DAILY_MAX)} per node per UTC day)` }
+  if (nodeWritesToday(d.store, node, now) >= SELF_UPDATE_DAILY_MAX) {
+    return {
+      ok: false,
+      code: 'quota',
+      current_sha256: current,
+      error: `daily self-update cap reached (${String(SELF_UPDATE_DAILY_MAX)} per node per UTC day)`,
+      next: 'Wait until the next UTC day before calling node_update_self again, or ask the owner to edit the node notes directly.',
+    }
+  }
   const written = d.store.writeLayer(node, 'mutable', { [section]: args.text }, { expectedSha: expected, reason, by: `node:${session}`, via: 'node-tool' })
-  if (!written.ok) return { ok: false, code: written.code, current_sha256: current, error: written.error }
+  if (!written.ok) return { ok: false, code: written.code, current_sha256: current, error: written.error, next: selfUpdateWriteNext(written.code, current) }
   d.onWritten(session, written.value, section)
   return { ok: true, version: written.value.version, sha256: written.value.sha256 }
 }
@@ -617,13 +668,14 @@ export function selfUpdateTool(d: SelfUpdateDeps, node: string, session: string)
           current_sha256: { type: 'string', description: 'The mutable layer sha to pass as expected_sha256 next time.' },
           code: { type: 'string' },
           error: { type: 'string' },
+          next: { type: 'string', description: 'Actionable next step when the write is refused.' },
         },
       },
       render: (_args, value) => [{
         type: 'text',
         text: value.ok === true
           ? `节点自记已写入 v${String(value.version)}（sha256 ${String(value.sha256)}）`
-          : `未写入：${String(value.error)}${typeof value.current_sha256 === 'string' ? `（当前 sha256 ${value.current_sha256}）` : ''}`,
+          : `未写入：${String(value.error)}${typeof value.current_sha256 === 'string' ? `（当前 sha256 ${value.current_sha256}）` : ''}${typeof value.next === 'string' && value.next !== '' ? `\n下一步：${value.next}` : ''}`,
       }],
     },
     presentCall: () => ({ card: 'generic', title: 'Node self-update', kind: 'other', rawInput: null }),

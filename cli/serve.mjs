@@ -110,11 +110,11 @@ export async function serve(argv) {
   }
   let file = {}
   if (flags.config !== undefined) {
-    try { file = JSON.parse(readFileSync(flags.config, 'utf8')) } catch (error) { console.error('[serve] cannot read --config ' + flags.config + ': ' + error.message); process.exit(2) }
-    if (file === null || typeof file !== 'object' || Array.isArray(file)) { console.error('[serve] --config must hold a JSON object of plugin config keys'); process.exit(2) }
+    try { file = JSON.parse(readFileSync(flags.config, 'utf8')) } catch (error) { console.error('[serve] cannot read --config ' + flags.config + ': ' + error.message); console.error('[serve] next: verify the file exists and holds valid JSON, then re-run `a2a-net serve --config ' + flags.config + '`.'); process.exit(2) }
+    if (file === null || typeof file !== 'object' || Array.isArray(file)) { console.error('[serve] --config must hold a JSON object of plugin config keys'); console.error('[serve] next: wrap the plugin settings in a JSON object `{ ... }` (e.g. `{"team":"..."}`) and re-run `a2a-net serve`.'); process.exit(2) }
   }
   let options
-  try { options = nodeConfig(file, flags) } catch (error) { console.error('[serve] ' + error.message); process.exit(2) }
+  try { options = nodeConfig(file, flags) } catch (error) { console.error('[serve] ' + error.message); console.error('[serve] next: fix the flag or config value above (`a2a-net serve --help` for valid options) and retry.'); process.exit(2) }
   let node
   try {
     node = await startNode(options)
@@ -125,6 +125,7 @@ export async function serve(argv) {
       process.exit(1)
     }
     console.error('[serve] failed to start: ' + (error?.stack ?? error))
+    console.error('[serve] next: check that --port is free, --home is writable, and --config values are valid, then re-run `a2a-net serve`.')
     process.exit(1)
   }
   console.log('[serve] a2a-net node on ' + node.url + ' · zone ' + options.config.team + ' · session ' + options.config.session + ' · home ' + options.config.dshHome + ' (no DSH sessions; Ctrl+C to stop)')

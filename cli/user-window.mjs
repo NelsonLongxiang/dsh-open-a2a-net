@@ -134,6 +134,25 @@ function extractOriginClaimSources(raw, windowStartMs) {
   }
 }
 
+function hostWindowNext(row, readOk) {
+  if (row.verdict === 'ZERO') return undefined
+  if (!readOk) return `Check that ${row.home} is running and your owner delegate has read access (run 'a2a-net user state --home ${row.home}'), then re-run 'a2a-net user window'.`
+  if (row.verdict === 'DRAINING') return `Fix or drain the offending/bound-miss traffic on ${row.home} and wait for 7 clean UTC days without restarting, then re-run 'a2a-net user window'.`
+  if (row.reasons.some(r => r.startsWith('no-window:') || r.startsWith('no-sources:'))) {
+    return `Upgrade ${row.home} to a build that reports originClaimWindow and originClaimSources, then re-run 'a2a-net user window'.`
+  }
+  if (row.reasons.some(r => r.startsWith('not-read:'))) {
+    return `Pair or include ${row.home} with 'a2a-net user pair --home ${row.home}' and re-run 'a2a-net user window --all --expect <file>'.`
+  }
+  return `Inspect the UNKNOWN reason(s) above on ${row.home} (check host state and persistence) and re-run 'a2a-net user window'.`
+}
+
+function fleetWindowNext(verdict) {
+  if (verdict === 'READY') return undefined
+  if (verdict === 'UNVERIFIED') return 'Pass --expect <host-list-file> listing every host in the fleet and re-run \'a2a-net user window --all --expect <file>\'.'
+  return 'Resolve every DRAINING or UNKNOWN host above, then re-run \'a2a-net user window --all --expect <file>\' inside the change window.'
+}
+
 /**
  * One node's verdict.
  * @param {Record<string, any>} read the CLI's per-node read: { ok: false, home, code, error } or { ok: true, home, body }
@@ -142,7 +161,12 @@ function extractOriginClaimSources(raw, windowStartMs) {
 export function judgeHost(read, nowMs) {
   const home = normalizeHome(read?.home ?? '')
   const row = { home, verdict: 'UNKNOWN', reasons: [], version: null, readAt: new Date(nowMs).toISOString(), window: null, days: [], totals: null, nonZero: [], sources: null, boundMissRecent: [] }
-  const unknown = reason => { row.reasons.push(reason); row.verdict = 'UNKNOWN'; return row }
+  const finalize = () => {
+    const next = hostWindowNext(row, read?.ok === true)
+    if (next !== undefined) row.next = next
+    return row
+  }
+  const unknown = reason => { row.reasons.push(reason); row.verdict = 'UNKNOWN'; return finalize() }
   if (read?.ok !== true) return unknown(`${String(read?.code ?? 'failed')}: ${String(read?.error ?? 'the node did not answer')}`)
   const body = read.body
   if (body === null || typeof body !== 'object' || Array.isArray(body)) return unknown('bad-reply: the state face did not return an object')
@@ -184,30 +208,30 @@ export function judgeHost(read, nowMs) {
   const w = body.originClaimWindow
   if (w === null || typeof w !== 'object' || Array.isArray(w)) {
     row.reasons.push('no-window: no originClaimWindow in the state (a build older than #727)', ...unknownReasons)
-    return row
+    return finalize()
   }
   if (!count(w.zeroStreakDays) || typeof w.persisted !== 'boolean' || !Array.isArray(w.days) || typeof w.since !== 'string' || !DAY_SHAPE.test(w.since)) {
     row.reasons.push('bad-window-shape: originClaimWindow is not { since, zeroStreakDays, persisted, days[] }', ...unknownReasons)
-    return row
+    return finalize()
   }
   if (w.since > utcDay(nowMs)) {
     row.reasons.push('bad-window-shape: since is in the future', ...unknownReasons)
-    return row
+    return finalize()
   }
   row.window = { since: w.since, zeroStreakDays: w.zeroStreakDays, persisted: w.persisted }
   if (w.persisted !== true) {
     row.reasons.push('not-persisted: a change of the measure is not on disk yet', ...unknownReasons)
-    return row
+    return finalize()
   }
   const buckets = new Map()
   for (const d of w.days) {
     if (d === null || typeof d !== 'object' || typeof d.day !== 'string' || !DAY_SHAPE.test(d.day)) {
       row.reasons.push('bad-window-shape: a day bucket has no valid day', ...unknownReasons)
-      return row
+      return finalize()
     }
     if (buckets.has(d.day)) {
       row.reasons.push(`bad-window-shape: duplicate bucket for ${d.day}`, ...unknownReasons)
-      return row
+      return finalize()
     }
     buckets.set(d.day, d)
   }
@@ -239,7 +263,7 @@ export function judgeHost(read, nowMs) {
   const agrees = viewCut ? w.zeroStreakDays >= own && w.zeroStreakDays <= WINDOW_KEEP_DAYS : w.zeroStreakDays === own
   if (!agrees) {
     row.reasons.push(`streak-mismatch: the node says ${String(w.zeroStreakDays)} zero days, its buckets show ${String(own)}${viewCut ? ' (the view is cut at ' + String(WINDOW_VIEW_DAYS) + ' buckets)' : ''}`, ...unknownReasons)
-    return row
+    return finalize()
   }
   // Check today's bucket: a non-zero hit today must block ZERO (even if the 7 previous whole days were clean).
   const today = bucketOf(0)
@@ -266,16 +290,16 @@ export function judgeHost(read, nowMs) {
   }
   if (unknownReasons.length > 0) {
     row.reasons.push(...unknownReasons)
-    return row
+    return finalize()
   }
   if (before > 0) drainingReasons.push(`measuring since ${w.since}: ${String(WINDOW_DAYS_REQUIRED - before)} of ${String(WINDOW_DAYS_REQUIRED)} whole days so far`)
   if (row.nonZero.length > 0 || drainingReasons.length > 0) {
     row.verdict = 'DRAINING'
     row.reasons.push(...drainingReasons)
-    return row
+    return finalize()
   }
   row.verdict = 'ZERO'
-  return row
+  return finalize()
 }
 
 /** The fleet verdict from the rows and the owner's host list (null when none was given). */
@@ -288,7 +312,9 @@ export function judgeFleet(rows, expected) {
     for (const home of list) {
       if (byHome.has(home)) continue
       missing.push(home)
-      hosts.push({ home, verdict: 'UNKNOWN', reasons: ['not-read: listed by the owner but not read by this command'], version: null, readAt: null, window: null, days: [], totals: null, nonZero: [], sources: null, boundMissRecent: [] })
+      const missingRow = { home, verdict: 'UNKNOWN', reasons: ['not-read: listed by the owner but not read by this command'], version: null, readAt: null, window: null, days: [], totals: null, nonZero: [], sources: null, boundMissRecent: [] }
+      missingRow.next = hostWindowNext(missingRow, true)
+      hosts.push(missingRow)
     }
   }
   const unlisted = list === null ? [] : rows.filter(r => !list.includes(r.home)).map(r => r.home)
@@ -312,7 +338,8 @@ export async function collectWindow({ bases, expected = null, read, now = Date.n
   const fleet = judgeFleet(rows, expected)
   const counts = { ZERO: 0, DRAINING: 0, UNKNOWN: 0 }
   for (const r of fleet.hosts) counts[r.verdict] += 1
-  return { ok: fleet.verdict === 'READY', notice: WINDOW_NOTICE, requiredDays: WINDOW_DAYS_REQUIRED, ...fleet, summary: { hosts: fleet.hosts.length, ...counts } }
+  const next = fleetWindowNext(fleet.verdict)
+  return { ok: fleet.verdict === 'READY', notice: WINDOW_NOTICE, requiredDays: WINDOW_DAYS_REQUIRED, ...fleet, ...(next !== undefined ? { next } : {}), summary: { hosts: fleet.hosts.length, ...counts } }
 }
 
 /** The human lines for a report. */
@@ -340,10 +367,12 @@ export function windowLines(report) {
         lines.push(`    boundMissRecent${m.inWindow ? '' : ' (historical)'} ${m.caller} -> ${m.audience} (x${String(m.count)}, lastAt=${m.lastAt})`)
       }
     }
+    if (typeof r.next === 'string' && r.next !== '') lines.push(`    next: ${r.next}`)
   }
   for (const home of report.unlisted) lines.push(`${home}  read but not on the owner's list (the list may be incomplete)`)
   const s = report.summary
   lines.push(`fleet ${report.verdict}: ${String(s.ZERO)} ZERO, ${String(s.DRAINING)} DRAINING, ${String(s.UNKNOWN)} UNKNOWN of ${String(s.hosts)} host(s)${report.expected === null ? '; no host list was given, so this cannot prove the whole fleet was read' : ''}`)
+  if (typeof report.next === 'string' && report.next !== '') lines.push(`next: ${report.next}`)
   return lines
 }
 
