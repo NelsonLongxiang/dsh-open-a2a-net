@@ -9,6 +9,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual, sign as edSign } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import { selectLanIPv4 } from './lan-ip.ts'
 import { isLinkKey, normalizeLinkKeys, originOf, outboundKeyFor } from './link-keys.ts'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -49,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, isGlobalWakeBudgetBlock, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -1415,13 +1416,38 @@ export function apply(ctx: Context, bootConfig: Config): void {
     } catch { /* unreadable dir: treat size as unknown so wake admission falls back safely */ }
     return undefined
   }
-  const readWakeRssBytes = (): number => {
+  const readWakeMemorySample = (): { readonly rss: number; readonly heapUsed: number; readonly heapSizeLimit: number } => {
+    const defaultHeapLimit = getHeapStatistics().heap_size_limit
     const custom = (ctx as unknown as { get(name: string): unknown }).get('a2aWakeMemoryReader')
     if (typeof custom === 'function') {
       const value = (custom as () => unknown)()
-      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return {
+          rss: value,
+          heapUsed: Math.min(process.memoryUsage().heapUsed, value),
+          heapSizeLimit: defaultHeapLimit,
+        }
+      }
+      if (value !== null && typeof value === 'object') {
+        const rec = value as { rss?: unknown; heapUsed?: unknown; heapSizeLimit?: unknown }
+        const mem = process.memoryUsage()
+        const rss = typeof rec.rss === 'number' && Number.isFinite(rec.rss) && rec.rss >= 0 ? rec.rss : mem.rss
+        const heapUsed = typeof rec.heapUsed === 'number' && Number.isFinite(rec.heapUsed) && rec.heapUsed >= 0
+          ? rec.heapUsed
+          : Math.min(mem.heapUsed, rss)
+        const heapSizeLimit = typeof rec.heapSizeLimit === 'number' && Number.isFinite(rec.heapSizeLimit) && rec.heapSizeLimit > 0
+          ? rec.heapSizeLimit
+          : defaultHeapLimit
+        return { rss, heapUsed, heapSizeLimit }
+      }
     }
-    return process.memoryUsage().rss
+    const mem = process.memoryUsage()
+    return { rss: mem.rss, heapUsed: mem.heapUsed, heapSizeLimit: defaultHeapLimit }
+  }
+  const readWakeRssBytes = (): number => readWakeMemorySample().rss
+  const readWakeHeapStats = () => {
+    const sample = readWakeMemorySample()
+    return { heapUsed: sample.heapUsed, heapSizeLimit: sample.heapSizeLimit }
   }
   const wakeGuardConfig = () => ({
     excludeSessions: config.wakeExcludeSessions ?? [],
@@ -1434,6 +1460,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
   const wakeCoordinator = new WakeCoordinator<Agent>({
     config: wakeGuardConfig,
     readRssBytes: readWakeRssBytes,
+    readHeapStats: readWakeHeapStats,
     readLogSizeBytes: sessionLogSizeBytes,
     startMaterialize: id => {
       const live = liveRoots.get(id)
@@ -2271,8 +2298,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const admission = wakeCoordinator.check(candidate, 'reconcile')
         if (!admission.allow) {
           skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
-          if (admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
-          if (admission.reason === 'memory-budget') {
+          if (canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
+          else if (admission.reason === 'heap-expansion') wakeCoordinator.recordBlocked(candidate, 'reconcile', admission)
+          if (isGlobalWakeBudgetBlock(admission.reason)) {
             memoryBudgetBlocked ??= { id: candidate, admission }
           }
           continue
@@ -2343,7 +2371,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         .catch(error => {
           if (error instanceof WakeBlockedError) {
             reconcileStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
-            if (error.reason === 'memory-budget') {
+            if (isGlobalWakeBudgetBlock(error.reason)) {
               reconcileStatus.state = 'paused:memory-budget'
               nextDelay = interval
             }
@@ -2433,12 +2461,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const id = ids[index++]!
           const admission = wakeCoordinator.check(id, 'boot')
           if (!admission.allow) {
-            const queued = admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue'
+            const queued = canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue'
             if (queued) parkBackgroundWake(id, 'boot')
             else wakeCoordinator.recordBlocked(id, 'boot', admission)
             prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
             logger.warn(`boot wake of ${id} ${queued ? 'queued' : 'skipped'} (${admission.reason}): ${admission.detail}`)
-            if (!queued && admission.reason === 'memory-budget') {
+            if (!queued && isGlobalWakeBudgetBlock(admission.reason)) {
               prewarmStatus.state = 'paused:memory-budget'
               return
             }
@@ -2467,7 +2495,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
               if (error instanceof WakeBlockedError) {
                 prewarmStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
                 logger.warn(`boot wake of ${id} skipped (${error.reason}): ${error.message}`)
-                if (error.reason === 'memory-budget') {
+                if (isGlobalWakeBudgetBlock(error.reason)) {
                   prewarmStatus.state = 'paused:memory-budget'
                   pausedByBudget = true
                 }
