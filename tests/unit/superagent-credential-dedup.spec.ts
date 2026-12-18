@@ -82,6 +82,33 @@ describe('#1296 same-key repeats tally on the decided card', () => {
     expect(credCards(h)).toHaveLength(2)
     await h.stop()
   })
+
+  it('counts all accesses already correlated to an open card, then retains the tally after acknowledgment', async () => {
+    const { h, C } = await host()
+    try {
+      const fixture = call('127.0.0.1')
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      const first = credCards(h)[0]
+      for (let i = 0; i < 6; i++) {
+        C.advance(1000)
+        h.auditCall('session-m', 'member', 'bash', fixture)
+      }
+      expect(credCards(h)).toHaveLength(1)
+      expect(credCards(h)[0]).toMatchObject({ id: first.id, accessCount: 7 })
+      expect(credCards(h)[0].accesses).toHaveLength(6)
+      const audit = (h.state() as { credentialAudit: any[] }).credentialAudit
+      expect(audit).toHaveLength(7)
+      expect(audit.slice(1).map(hit => hit.count)).toEqual([2, 3, 4, 5, 6, 7])
+      expect(credCards(h)[0].reason.match(/已重复/g)).toHaveLength(1)
+      expect(credCards(h)[0].reason).not.toContain(SECRET)
+      expect(h.decide(first.id, 'choose', '知道了')).toMatchObject({ ok: true })
+      C.advance(11 * 60_000)
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      expect(credCards(h)).toHaveLength(0)
+      const latest = (h.state() as { credentialAudit: any[] }).credentialAudit.at(-1)
+      expect(latest).toMatchObject({ dedupedCard: first.id, count: 8 })
+    } finally { await h.stop() }
+  })
 })
 
 describe('#1296 a「知道了」covers what its card showed, no more', () => {
