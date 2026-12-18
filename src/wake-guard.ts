@@ -44,7 +44,17 @@ export function estimateWakeHeapExpansionBytes(
 }
 
 export type WakePath = 'boot' | 'reconcile' | 'route'
-export type WakeBlockReason = 'excluded' | 'log-too-large' | 'memory-budget'
+export type WakeBlockReason = 'excluded' | 'log-too-large' | 'memory-budget' | 'heap-budget' | 'heap-expansion'
+
+/** Only current host-wide pressure may pause the whole drain. */
+export function isGlobalWakeBudgetBlock(reason: WakeBlockReason): boolean {
+  return reason === 'memory-budget' || reason === 'heap-budget'
+}
+
+/** A projected session-specific refusal must finish its flight, even under queue policy. */
+export function canQueueBlockedWake(admission: Extract<WakeAdmission, { allow: false }>): boolean {
+  return admission.action === 'defer' && admission.reason !== 'heap-expansion'
+}
 export type WakeOverLimitPolicy = 'queue' | 'skip' | 'defer'
 export type WakePriority = 'foreground' | 'background'
 
@@ -123,7 +133,8 @@ export class WakeBlockedError extends Error {
 export function wakeRefusalText(reason: WakeBlockReason, detail: string): string {
   const retry = 'Then retry the route once the session is live.'
   if (reason === 'memory-budget') return `${detail}. Let host RSS fall below the budget before asking the owner to open the target from DSH Sessions. ${retry}`
-  if (reason === 'log-too-large') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
+  if (reason === 'heap-budget') return `${detail}. Wait for V8 heap usage to fall below the ceiling, or ask the owner to restart the host in a maintenance window to release heap memory. ${retry}`
+  if (reason === 'log-too-large' || reason === 'heap-expansion') return `${detail}. Ask the owner to rotate the log or, if the host has enough memory for full replay, open the target from DSH Sessions. ${retry}`
   return `${detail}. Ask the owner to open the target from DSH Sessions. ${retry}`
 }
 
@@ -183,43 +194,7 @@ export function checkWakeAdmission(input: {
       detail: `wake deferred: host RSS (${formatMiB(rssBytes)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
     }
   }
-  const hasHeapUsed = typeof heapUsedBytes === 'number' && Number.isFinite(heapUsedBytes) && heapUsedBytes >= 0
-  if (budgetMiB > 0 && hasHeapUsed) {
-    const estimatedExpansionBytes = estimateWakeHeapExpansionBytes(logSizeBytes, expansionFactor)
-    const projectedHeapBytes = heapUsedBytes + estimatedExpansionBytes
-    const validHeapLimit = typeof heapSizeLimitBytes === 'number' && Number.isFinite(heapSizeLimitBytes) && heapSizeLimitBytes > 0
-      ? heapSizeLimitBytes
-      : undefined
-    if (validHeapLimit !== undefined) {
-      const heapCeilingBytes = Math.floor(validHeapLimit * WAKE_HEAP_HEADROOM_RATIO)
-      if (heapCeilingBytes > 0 && projectedHeapBytes >= heapCeilingBytes) {
-        return {
-          allow: false,
-          reason: 'memory-budget',
-          action: 'defer',
-          rssBytes,
-          heapUsedBytes,
-          heapSizeLimitBytes: validHeapLimit,
-          estimatedExpansionBytes,
-          ...(logSizeBytes !== undefined ? { logSizeBytes } : {}),
-          detail: `wake deferred: projected V8 heap (${formatMiB(heapUsedBytes)} used + ${formatMiB(estimatedExpansionBytes)} est. wake expansion = ${formatMiB(projectedHeapBytes)}) reached ${String(Math.round(WAKE_HEAP_HEADROOM_RATIO * 100))}% of V8 heap_size_limit (${formatMiB(validHeapLimit)}; wakeMemoryBudgetMiB=${String(budgetMiB)} MiB)`,
-        }
-      }
-    }
-    if (projectedHeapBytes >= budgetMiB * MIB) {
-      return {
-        allow: false,
-        reason: 'memory-budget',
-        action: 'defer',
-        rssBytes,
-        heapUsedBytes,
-        ...(validHeapLimit !== undefined ? { heapSizeLimitBytes: validHeapLimit } : {}),
-        estimatedExpansionBytes,
-        ...(logSizeBytes !== undefined ? { logSizeBytes } : {}),
-        detail: `wake deferred: projected V8 heap (${formatMiB(heapUsedBytes)} used + ${formatMiB(estimatedExpansionBytes)} est. wake expansion = ${formatMiB(projectedHeapBytes)}) reached wakeMemoryBudgetMiB (${String(budgetMiB)} MiB)`,
-      }
-    }
-  }
+  let deferredOversized = false
   const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
     ? config.maxLogMiB
     : 0
@@ -252,11 +227,43 @@ export function checkWakeAdmission(input: {
         detail: `session "${sessionId}" boot wake deferred: log size ${formatMiB(logSizeBytes)} exceeds wakeMaxLogMiB (${String(maxLogMiB)} MiB)`,
       }
     }
-    // Under `defer`, reconcile deprioritizes oversized sessions behind normal ones, and on-demand routes may wake
-    // them (serialized through concurrency=1) once RSS passed the budget check above.
-    return { allow: true, deferredOversized: true, logSizeBytes }
+    // Under defer, a large log may wake on demand or after reconcile cooldown,
+    // but only after passing the heap checks below.
+    deferredOversized = true
   }
-  return { allow: true, ...(logSizeBytes !== undefined ? { logSizeBytes } : {}) }
+  const hasHeapUsed = typeof heapUsedBytes === 'number' && Number.isFinite(heapUsedBytes) && heapUsedBytes >= 0
+  if (budgetMiB > 0 && hasHeapUsed) {
+    const estimatedExpansionBytes = estimateWakeHeapExpansionBytes(logSizeBytes, expansionFactor)
+    const projectedHeapBytes = heapUsedBytes + estimatedExpansionBytes
+    const validHeapLimit = typeof heapSizeLimitBytes === 'number' && Number.isFinite(heapSizeLimitBytes) && heapSizeLimitBytes > 0
+      ? heapSizeLimitBytes
+      : undefined
+    const budgetBytes = budgetMiB * MIB
+    const heapCeilingBytes = validHeapLimit === undefined ? undefined : Math.floor(validHeapLimit * WAKE_HEAP_HEADROOM_RATIO)
+    const reachedHeapCeiling = (bytes: number) => heapCeilingBytes !== undefined && heapCeilingBytes > 0 && bytes >= heapCeilingBytes
+    const currentPressure = heapUsedBytes >= budgetBytes || reachedHeapCeiling(heapUsedBytes)
+    if (currentPressure || projectedHeapBytes >= budgetBytes || reachedHeapCeiling(projectedHeapBytes)) {
+      const measuredBytes = currentPressure ? heapUsedBytes : projectedHeapBytes
+      const ceiling = reachedHeapCeiling(measuredBytes)
+        ? `${Math.round(WAKE_HEAP_HEADROOM_RATIO * 100)}% of V8 heap_size_limit (${formatMiB(validHeapLimit!)}; wakeMemoryBudgetMiB=${budgetMiB} MiB)`
+        : `wakeMemoryBudgetMiB (${budgetMiB} MiB)`
+      const measured = currentPressure
+        ? `V8 heap usage (${formatMiB(heapUsedBytes)})`
+        : `projected V8 heap (${formatMiB(heapUsedBytes)} used + ${formatMiB(estimatedExpansionBytes)} est. wake expansion = ${formatMiB(projectedHeapBytes)})`
+      return {
+        allow: false,
+        reason: currentPressure ? 'heap-budget' : 'heap-expansion',
+        action: !currentPressure && (config.overLimitPolicy ?? 'skip') === 'skip' ? 'skip' : 'defer',
+        rssBytes,
+        heapUsedBytes,
+        ...(validHeapLimit !== undefined ? { heapSizeLimitBytes: validHeapLimit } : {}),
+        estimatedExpansionBytes,
+        ...(logSizeBytes !== undefined ? { logSizeBytes } : {}),
+        detail: `wake refused: ${measured} reached ${ceiling}`,
+      }
+    }
+  }
+  return { allow: true, ...(deferredOversized ? { deferredOversized: true } : {}), ...(logSizeBytes !== undefined ? { logSizeBytes } : {}) }
 }
 
 interface QueuedWake<T> {
@@ -450,7 +457,7 @@ export class WakeCoordinator<T> {
   }
 
   private hold(path: WakePath, admission: Extract<WakeAdmission, { allow: false }>): boolean {
-    return path !== 'route' && admission.action === 'defer' && this.deps.config().overLimitPolicy === 'queue'
+    return path !== 'route' && canQueueBlockedWake(admission) && this.deps.config().overLimitPolicy === 'queue'
   }
 
   private pump(): void {
@@ -465,7 +472,7 @@ export class WakeCoordinator<T> {
       }
       const admission = this.check(entry.id, entry.path)
       if (!admission.allow) {
-        const legacyBudgetHold = admission.reason === 'memory-budget' && this.deps.config().overLimitPolicy !== 'queue'
+        const legacyBudgetHold = isGlobalWakeBudgetBlock(admission.reason) && this.deps.config().overLimitPolicy !== 'queue'
         if (this.hold(entry.path, admission) || legacyBudgetHold) {
           if (entry.blocked?.reason !== admission.reason || entry.blocked.path !== entry.path) {
             entry.blocked = this.recordBlocked(entry.id, entry.path, admission)

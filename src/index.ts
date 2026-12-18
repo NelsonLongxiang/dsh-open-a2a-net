@@ -50,7 +50,7 @@ import { ExposureStore } from './exposure-store.ts'
 import { applyOwnerSettings, loadSeatNames, onHomeA2aWritten, writeHomeA2a, type OwnerSettings } from './owner-settings.ts'
 import { createLiveNetConfig, forgetPeerEntries } from './live-net-config.ts'
 import { CLI_HANDLE_RE, CliDepositStore, markReturnedReceipt, remoteCliTarget, type ReceiptSettlement } from './cli-deposit.ts'
-import { WakeBlockedError, WakeCoordinator, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
+import { WakeBlockedError, WakeCoordinator, canQueueBlockedWake, isGlobalWakeBudgetBlock, wakeRefusalText, type WakeBlockReason, type WakePath, type WakePriority } from './wake-guard.ts'
 import { archivedBySameReceipt } from './task-ledger-rows.ts'
 import { cliHomeChoices, cliHomeOrigin, decideCliHome } from './cli-home.ts'
 import { forwardScope, outboundScope, type OutboundScopeRecords } from './outbound-scope.ts'
@@ -2298,8 +2298,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
         const admission = wakeCoordinator.check(candidate, 'reconcile')
         if (!admission.allow) {
           skippedNow.push({ id: candidate, reason: admission.reason, action: admission.action, detail: admission.detail })
-          if (admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
-          if (admission.reason === 'memory-budget') {
+          if (canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue') parkBackgroundWake(candidate, 'reconcile')
+          else if (admission.reason === 'heap-expansion') wakeCoordinator.recordBlocked(candidate, 'reconcile', admission)
+          if (isGlobalWakeBudgetBlock(admission.reason)) {
             memoryBudgetBlocked ??= { id: candidate, admission }
           }
           continue
@@ -2370,7 +2371,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         .catch(error => {
           if (error instanceof WakeBlockedError) {
             reconcileStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
-            if (error.reason === 'memory-budget') {
+            if (isGlobalWakeBudgetBlock(error.reason)) {
               reconcileStatus.state = 'paused:memory-budget'
               nextDelay = interval
             }
@@ -2460,12 +2461,12 @@ export function apply(ctx: Context, bootConfig: Config): void {
           const id = ids[index++]!
           const admission = wakeCoordinator.check(id, 'boot')
           if (!admission.allow) {
-            const queued = admission.action === 'defer' && config.wakeOverLimitPolicy === 'queue'
+            const queued = canQueueBlockedWake(admission) && config.wakeOverLimitPolicy === 'queue'
             if (queued) parkBackgroundWake(id, 'boot')
             else wakeCoordinator.recordBlocked(id, 'boot', admission)
             prewarmStatus.skipped.push({ id, reason: admission.reason, action: admission.action, detail: admission.detail })
             logger.warn(`boot wake of ${id} ${queued ? 'queued' : 'skipped'} (${admission.reason}): ${admission.detail}`)
-            if (!queued && admission.reason === 'memory-budget') {
+            if (!queued && isGlobalWakeBudgetBlock(admission.reason)) {
               prewarmStatus.state = 'paused:memory-budget'
               return
             }
@@ -2494,7 +2495,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
               if (error instanceof WakeBlockedError) {
                 prewarmStatus.skipped.push({ id, reason: error.reason, action: error.action, detail: error.message })
                 logger.warn(`boot wake of ${id} skipped (${error.reason}): ${error.message}`)
-                if (error.reason === 'memory-budget') {
+                if (isGlobalWakeBudgetBlock(error.reason)) {
                   prewarmStatus.state = 'paused:memory-budget'
                   pausedByBudget = true
                 }
@@ -5916,7 +5917,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       if (note !== undefined && agent !== undefined) {
         const callerId = String(agent.id)
         const callerTeam = sessionTeamOf(agent)
-        if (signal.aborted) return localRoute({ ok: false, code: -32000, error: 'receipt note delivery aborted' })
+        if (signal.aborted) return localRoute({ ok: false, code: -32000, error: 'receipt note delivery aborted', next: 'Retry sending the receipt note once the turn is active, or record the outcome in the original conversation.' })
         const text = args.message.split(/\r?\n/).map(line => '> ' + line).join('\n')
         const relay = superagentTeams?.ofSession(callerId)?.relaySessionReceipt(callerId, note.team, text)
         if (relay?.ok === true) {
@@ -5942,9 +5943,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       }
       {
         const refusal = superagentRouterRefusal(agent === undefined ? undefined : String(agent.id), String(args.team ?? '').trim())
-        if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000 } }
+        if (refusal !== undefined) { recordActivity('out', String(args.team ?? ''), agent !== undefined ? sessionTeamOf(agent) : 'local', false); return { ok: false, error: refusal, code: -32000, next: 'Use the team\'s superagent tools (e.g. a2a_ticket_report / superagent_route / a2a_outbound_request) or address the team\'s A2A mailbox instead of routing directly to an internal seat.' } }
       }
-      if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false}
+      if(answer!==null&&taskLedger.archive().some(row=>row.taskId===answer.taskId&&row.endedBy==='receipt'))return {ok:false,error:'original task already settled; no duplicate receipt sent',code:-32000,receipt:'none',peer_content:false,next:'Do not resend the receipt; check `a2a_tasks` to confirm the settled task record.'}
       const receiptRow=answer===null?undefined:taskLedger.find(answer.taskId)
       const receiptActive=receiptRow===undefined?undefined:activeDelegationHolder(receiptRow)
       const retainedTarget=receiptRow?.auth?.receipt_target??receiptRow?.sender?.id??(receiptRow?.peer.startsWith('local:')?receiptRow.peer.slice(6):undefined)
@@ -5956,19 +5957,19 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       if(ownReceipt&&receiptRow.auth?.proof==='origin-claim'&&receiptRow.auth.claim!==undefined) {
         const birthHome=receiptRow.auth.carrier_url??receiptRow.auth.claim.origin
         const home=CLI_HANDLE_RE.test(args.team)?canvasStore.cliHomeOf(args.team)??birthHome:birthHome
-        if(originOf(home)!==originOf(birthHome))return {ok:false,error:'receipt return home no longer matches the task birth',code:-32000,receipt:'none'}
+        if(originOf(home)!==originOf(birthHome))return {ok:false,error:'receipt return home no longer matches the task birth',code:-32000,receipt:'none',next:'Confirm the requester\'s registered home URL (`a2a_teams` / `a2a_tasks`) and have the owner reconcile the moved CLI deposit before resending.'}
         const result=await dispatchPeerCandidate(home,args.team,args.message,args.context_id,signal,sessionTeamOf(agent!),true)
-        if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none'}
+        if(result.ok&&result.settlementRefused!==true&&!settleOwnInbound(args.message,args.team,{caller:sessionTeamOf(agent!),proof:'in-process',ingress:'local'}))return {ok:false,error:'receipt reached the peer but local settlement commit failed; task remains owed',code:-32000,receipt:'none',next:'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.'}
         return result as unknown as Record<string,JsonValue>
       }
       // #125 P2a: explicit same-host canvas task handoff from the current active holder to a current member of the same canvas.
       const handoffTaskId = typeof args.handoff_task_id === 'string' ? args.handoff_task_id.trim() : ''
       if (handoffTaskId !== '') {
         if (agent === undefined) {
-          return localRoute({ ok: false, code: 'not-current-holder', error: 'explicit task handoff requires a joined session context' })
+          return localRoute({ ok: false, code: 'not-current-holder', error: 'explicit task handoff requires a joined session context', next: 'Invoke `a2a_route` with `handoff_task_id` from the joined session that currently holds the task.' })
         }
         if (answer !== null) {
-          return localRoute({ ok: false, code: 'invalid-delegation', error: 'handoff_task_id cannot be combined with a [A2A receipt] message' })
+          return localRoute({ ok: false, code: 'invalid-delegation', error: 'handoff_task_id cannot be combined with a [A2A receipt] message', next: 'Either omit `handoff_task_id` to send a receipt to the original requester, or send a non-receipt handoff message to a canvas teammate.' })
         }
         const handoffRow = taskLedger.find(handoffTaskId)
         const handoffTarget = String(args.team ?? '').trim()
@@ -6008,9 +6009,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (isRemoteTarget) {
           const allCanvasMembers = [...new Set([...localCanvasMembers, ...remoteCanvasMembers])]
           const precheck = validateLocalDelegation(handoffRow, delegationInput, allCanvasMembers, Date.now())
-          if (!precheck.ok) return localRoute({ ok: false, code: precheck.code, error: precheck.error })
+          if (!precheck.ok) return localRoute({ ok: false, code: precheck.code, error: precheck.error, next: 'Inspect `a2a_tasks` and `a2a_teams` to verify you hold this pending canvas task and the target is a current member of the same canvas.' })
           if (handoffRow?.direction === 'inbound') {
-            return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: 'cross-host handoff from an inbound remote task is not supported in 2-host P2b' })
+            return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: 'cross-host handoff from an inbound remote task is not supported in 2-host P2b', next: 'Hand off only to a local member of this host\'s canvas, or complete/report the task back to the original requester.' })
           }
           const targetHandle = delegationInput.to
           const targetForWalk = isForeignQualifiedMember ? requestedReceiptTarget : targetHandle
@@ -6036,6 +6037,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
               ok: false,
               code: 'cross-host-handoff-unsupported',
               error: `cross-host handoff to "${handoffTarget}" refused: no verified peer advertising taskHandoff capability matches this target${failures.length > 0 ? ` (${failures.join('; ')})` : ''}`,
+              next: 'Run `a2a_probe` / `a2a_teams` to pick a reachable teammate whose host advertises `taskHandoff`, or hand off to a local canvas member instead.',
             })
           }
           const previousHops = handoffRow?.delegations?.length ?? 0
@@ -6051,11 +6053,11 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
             allCanvasMembers,
           )
           if (!delegated.ok) {
-            return localRoute({ ok: false, code: delegated.code, error: delegated.error })
+            return localRoute({ ok: false, code: delegated.code, error: delegated.error, next: 'Check `a2a_tasks` to confirm the task is still pending in your hold and retry only with a valid canvas member.' })
           }
           if (signal?.aborted) {
             taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
-            return localRoute({ ok: false, error: 'route aborted before cross-host handoff delivery', code: -32000 })
+            return localRoute({ ok: false, error: 'route aborted before cross-host handoff delivery', code: -32000, next: 'The delegation was rolled back; retry `a2a_route` with `handoff_task_id` once the turn is active.' })
           }
           const handoffCallback = handoffRow?.auth?.receipt_target
             ?? handoffRow?.sender?.id
@@ -6096,6 +6098,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
               ok: false,
               code: 'cross-host-handoff-unsupported',
               error: `cross-host handoff to "${targetHandle}" was not confirmed with handoff_accepted by peer`,
+              next: 'The delegation was rolled back; keep handling the task locally or pick a peer running a handoff-capable version.',
             })
           }
           return {
@@ -6110,11 +6113,11 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         const previousHops = handoffRow?.delegations?.length ?? 0
         const delegated = taskLedger.delegateTask(handoffTaskId, delegationInput, localCanvasMembers)
         if (!delegated.ok) {
-          return localRoute({ ok: false, code: delegated.code, error: delegated.error })
+          return localRoute({ ok: false, code: delegated.code, error: delegated.error, next: 'Check `a2a_tasks` and `a2a_teams` to verify you hold this pending canvas task and target a current local member.' })
         }
         if (signal?.aborted) {
           taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
-          return localRoute({ ok: false, error: 'route aborted before handoff delivery', code: -32000 })
+          return localRoute({ ok: false, error: 'route aborted before handoff delivery', code: -32000, next: 'The delegation was rolled back; retry `a2a_route` with `handoff_task_id` once the turn is active.' })
         }
         const handoffCallback = handoffRow?.auth?.receipt_target
           ?? handoffRow?.sender?.id
@@ -6138,7 +6141,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         localBirths.delete(handoffTaskId)
         if (outcome === undefined) {
           taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
-          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `handoff target "${handoffTarget}" is not reachable locally on this host` })
+          return localRoute({ ok: false, code: 'cross-host-handoff-unsupported', error: `handoff target "${handoffTarget}" is not reachable locally on this host`, next: 'Check `a2a_teams` for a live local member of this canvas (or pass a remote member handle for cross-host handoff).' })
         }
         if (!outcome.ok) {
           if (outcome.acceptance !== 'unknown') taskLedger.rollbackDelegation(handoffTaskId, previousHops + 1)
@@ -6213,9 +6216,9 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // the target correlates with the route's own result verbatim.
       const taskId = `direct-${Math.random().toString(16).slice(2, 10)}`
       const routedReceipt = parseReceipt(args.message) !== null
-      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL})
+      if(!routedReceipt&&!taskLedger.receiptCapacityAvailable())return localRoute({ok:false,error:taskLedger.receiptCapacityRefusal('nothing delivered'),code:WIRE_ERROR_QUEUE_FULL,next:QUEUE_FULL_NEXT})
       let retainDispatch=false
-      if(!routedReceipt)try{taskLedger.reserveDispatch(taskId,peerPayloadFingerprint({caller:callerSession??session,message:JSON.stringify([args.message,args.context_id??'',callbackAddress??'']),noWait:args.async===true,team:args.team}))}catch{return localRoute({ok:false,error:'original dispatch could not reserve durable ledger capacity; nothing delivered',code:WIRE_ERROR_QUEUE_FULL})}
+      if(!routedReceipt)try{taskLedger.reserveDispatch(taskId,peerPayloadFingerprint({caller:callerSession??session,message:JSON.stringify([args.message,args.context_id??'',callbackAddress??'']),noWait:args.async===true,team:args.team}))}catch{return localRoute({ok:false,error:'original dispatch could not reserve durable ledger capacity; nothing delivered',code:WIRE_ERROR_QUEUE_FULL,next:'Check host disk / ledger health and `a2a_status` delivery capacity before retrying.'})}
       try {
       // Candidate order: this host's own teams first (an in-process steer —
       // cheapest possible and immune to nested-signal aborts), then direct
@@ -6224,7 +6227,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       // #713 A2: candidates refused for their host's full correspondence window (a fact about each such host, not the network).
       const capacityRefusals: CapacityRefusal[] = []
       let capacityCounted = 0
-      if (signal?.aborted) return localRoute({ ok: false, error: 'route aborted before dispatch', code: -32000 })
+      if (signal?.aborted) return localRoute({ ok: false, error: 'route aborted before dispatch', code: -32000, next: 'Nothing was delivered; retry `a2a_route` once the turn is active.' })
       const outcome = foreignOwner !== undefined ? undefined : await dispatchLocalCandidate(args.team, args.message, callerSession, args.context_id, signal, args.async === true, taskId, callbackAddress, agent === undefined ? undefined : String(agent.id))
       const localBirth = localBirths.get(taskId)
       localBirths.delete(taskId)
@@ -6286,7 +6289,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
         if (result.ok || signal.aborted) {
           // A receipt the creditor refused (its enforce verdict) pays nothing here either (review of PR #149 P2-2).
           if (result.ok && routedReceipt) {
-            if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none' }
+            if (result.settlementRefused !== true && !settleOwnInbound(args.message, args.team, { caller: callerSession ?? '', proof: 'in-process', ingress: 'local' })) return { ok: false, error: 'receipt reached the peer but local settlement commit failed; task remains owed', code: -32000, receipt: 'none', next: 'Check local ledger / disk health (`a2a_tasks` and host logs) and reconcile this task before retrying.' }
           }
           else if (result.ok) trackOwedTask(taskId, args.team, candidate, result, callbackAddress, briefOf(args.message), sender, await peerBirth(fetch, candidate, target === args.team ? undefined : target))
           const notes: string[] = []
@@ -6308,7 +6311,7 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
       if (failures.length > 0) logger.warn(`route to team "${args.team}" exhausted its candidates: ${failures.join('; ')}`)
       const verdict = routeVerdict(args.team, failures, candidatePool.length)
       return { ...verdict, error: await diagnoseCanvas(diagnosticTeam, verdict.error, callerSession), ...capacityRefusalFields(capacityRefusals, failures.length, capacityCounted) } as unknown as Record<string, JsonValue>
-      }catch{retainDispatch=true;return {ok:false,acceptance:'unknown',task_id:taskId,error:'original dispatch or its final ledger commit is unresolved; reconcile this task id and retained reservation, do not resend the work',code:-32000,receipt:'none',peer_content:false}}finally{if(!routedReceipt&&!retainDispatch)try{taskLedger.releaseDispatch(taskId)}catch{logger.warn('a2a: dispatch reservation release remains blocked')}}
+      }catch{retainDispatch=true;return {ok:false,acceptance:'unknown',task_id:taskId,error:'original dispatch or its final ledger commit is unresolved; reconcile this task id and retained reservation, do not resend the work',code:-32000,receipt:'none',peer_content:false,next:`Check \`a2a_tasks\` (and the target peer) for task ${taskId} before taking further action; do not resend the work.`}}finally{if(!routedReceipt&&!retainDispatch)try{taskLedger.releaseDispatch(taskId)}catch{logger.warn('a2a: dispatch reservation release remains blocked')}}
   }
 
   /**
@@ -6338,18 +6341,18 @@ const routeVerdict = (team: string, failures: readonly string[], candidateCount:
     const joinedRefusal = joinedFaceAdmissionRefusal(callerSession, mailTeam)
     if (joinedRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: joinedRefusal, code: -32000 }
+      return { ok: false, error: joinedRefusal, code: -32000, next: 'Check `a2a_teams` for teammates sharing a canvas with you, or ask the owner to place both sessions in one canvas team.' }
     }
     const routerRefusal = superagentRouterRefusal(undefined, team) ?? teamAddressRefusal(team, message)
     if (routerRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: routerRefusal, code: -32000 }
+      return { ok: false, error: routerRefusal, code: -32000, next: 'Route to the team\'s A2A mailbox or use the superagent team tools instead of addressing an internal team seat directly.' }
     }
     // #114 S5: the same header-safe id rule the wire face enforces.
     const idRefusal = taskIdFromCaller === undefined ? undefined : taskIdRefusal(taskIdFromCaller)
     if (idRefusal !== undefined) {
       recordActivity('out', team, callerSession ?? 'local', false)
-      return { ok: false, error: idRefusal, code: -32000 }
+      return { ok: false, error: idRefusal, code: -32000, next: 'Use a header-safe ASCII task id (letters, digits, `.`, `_`, `-`) and retry.' }
     }
     // gh#224: a full target queue refuses a same-host delivery as the wire face does (receipts, CLI mailboxes pass).
     // p1-mailbox-owes (S33): a deposit that declares it owes receipts is under the cap like a session.

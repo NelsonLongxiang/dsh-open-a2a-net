@@ -27,6 +27,7 @@ import {
   computeDefaultWakeMemoryBudgetMiB,
   estimateWakeHeapExpansionBytes,
   isSessionWakeExcluded,
+  wakeRefusalText,
 } from '../../src/wake-guard.ts'
 
 const MIB = 1024 * 1024
@@ -255,6 +256,92 @@ describe('#990 wake-guard pure admission & WakeCoordinator', () => {
     } finally {
       coordinator.dispose()
     }
+  })
+
+  it.each([
+    { policy: 'skip', maxLogMiB: 50, reason: 'log-too-large' },
+    { policy: 'skip', maxLogMiB: 0, reason: 'heap-expansion' },
+    { policy: 'defer', maxLogMiB: 0, reason: 'heap-expansion' },
+    { policy: 'queue', maxLogMiB: 0, reason: 'heap-expansion' },
+    { policy: 'defer', maxLogMiB: 50, reason: 'heap-expansion' },
+  ] as const)('blocks a single oversized wake without stalling later seats ($policy, limit $maxLogMiB)', async ({ policy, maxLogMiB, reason }) => {
+    let release!: (id: string) => void
+    const startMaterialize = vi.fn((id: string) => id === 'held'
+      ? new Promise<string>(resolve => { release = resolve })
+      : Promise.resolve(id))
+    const coord = new WakeCoordinator({
+      config: () => ({ overLimitPolicy: policy, maxLogMiB, maxConcurrent: 1, memoryBudgetMiB: 3216 }),
+      readRssBytes: () => 600 * MIB,
+      readHeapStats: () => ({ heapUsed: 200 * MIB, heapSizeLimit: 4288 * MIB }),
+      readLogSizeBytes: id => (id === 'big' ? 450 : 1) * MIB,
+      startMaterialize,
+    })
+    try {
+      const held = coord.enqueue('held', 'reconcile', 'background')!
+      const blocked = coord.enqueue('big', 'reconcile', 'background')!
+      const blockedResult = expect(blocked).rejects.toMatchObject({ reason })
+      const small = coord.enqueue('small', 'reconcile', 'background')!
+      release('held')
+      await held
+      await blockedResult
+      await expect(small).resolves.toBe('small')
+      expect(startMaterialize.mock.calls.map(([id]) => id)).toEqual(['held', 'small'])
+      expect(coord.snapshot()).toMatchObject({ queued: 0, queuedBlocked: [], recentBlocked: [{ id: 'big', reason }] })
+      coord.poke()
+      expect(startMaterialize).toHaveBeenCalledTimes(2)
+    } finally {
+      coord.dispose()
+    }
+  })
+
+  it.each(['skip', 'defer', 'queue'] as const)('holds genuinely exhausted heap and resumes queued seats on recovery (%s)', async policy => {
+    let heapUsed = 200 * MIB
+    let release!: (id: string) => void
+    const startMaterialize = vi.fn((id: string) => id === 'held'
+      ? new Promise<string>(resolve => { release = resolve })
+      : Promise.resolve(id))
+    const coord = new WakeCoordinator({
+      config: () => ({ overLimitPolicy: policy, maxLogMiB: 0, maxConcurrent: 1, memoryBudgetMiB: 6553 }),
+      readRssBytes: () => 600 * MIB,
+      readHeapStats: () => ({ heapUsed, heapSizeLimit: 4288 * MIB }),
+      readLogSizeBytes: () => 1 * MIB,
+      startMaterialize,
+    })
+    try {
+      const held = coord.enqueue('held', 'boot', 'background')!
+      const pending = coord.enqueue('small', 'boot', 'background')!
+      heapUsed = 3859 * MIB
+      release('held')
+      await held
+      expect(coord.snapshot()).toMatchObject({ queued: 1, queuedBlocked: [{ id: 'small', reason: 'heap-budget' }] })
+      expect(startMaterialize).toHaveBeenCalledTimes(1)
+      heapUsed = 200 * MIB
+      coord.poke()
+      await expect(pending).resolves.toBe('small')
+      expect(coord.snapshot()).toMatchObject({ queued: 0, queuedBlocked: [] })
+    } finally {
+      coord.dispose()
+    }
+  })
+
+  it('uses inclusive heap thresholds and gives relevant recovery steps for each pressure source', () => {
+    const base = { sessionId: 'seat', path: 'route' as const, config: { memoryBudgetMiB: 3216, maxLogMiB: 0 }, rssBytes: 600 * MIB, heapSizeLimitBytes: 4288 * MIB }
+    const expectRefusal = (admission: ReturnType<typeof checkWakeAdmission>, reason: string, guidance: string) => {
+      expect(admission).toMatchObject({ allow: false, reason })
+      if (admission.allow) throw new Error('expected a refused admission')
+      const message = wakeRefusalText(admission.reason, admission.detail)
+      expect(message).toContain(guidance)
+      expect(message).toContain('Then retry the route once the session is live')
+    }
+    expectRefusal(checkWakeAdmission({ ...base, rssBytes: 3216 * MIB }), 'memory-budget', 'Let host RSS fall below the budget')
+    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: 3216 * MIB }), 'heap-budget', 'Wait for V8 heap usage to fall below the ceiling')
+    expectRefusal(checkWakeAdmission({ ...base, heapUsedBytes: 3208 * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    const heapCeiling = Math.floor(4288 * MIB * WAKE_HEAP_HEADROOM_RATIO)
+    const highBudget = { ...base, config: { memoryBudgetMiB: 6553, maxLogMiB: 0 } }
+    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling }), 'heap-budget', 'restart the host in a maintenance window')
+    expectRefusal(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - 8 * MIB, logSizeBytes: MIB }), 'heap-expansion', 'Ask the owner to rotate the log')
+    expect(checkWakeAdmission({ ...highBudget, heapUsedBytes: heapCeiling - 8 * MIB - 1, logSizeBytes: MIB })).toMatchObject({ allow: true })
+    expectRefusal(checkWakeAdmission({ ...base, config: { ...base.config, maxLogMiB: 50 }, heapUsedBytes: 200 * MIB, logSizeBytes: 450 * MIB }), 'log-too-large', 'Ask the owner to rotate the log')
   })
 
   it('serializes wakes to maxConcurrent=1, prioritizes foreground routes, deduplicates same-id flights, and holds queued wakes on memory budget until RSS recovers', async () => {
@@ -782,7 +869,7 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     })
     expect(manualBudgetTooHigh).toMatchObject({
       allow: false,
-      reason: 'memory-budget',
+      reason: 'heap-expansion',
       action: 'defer',
       heapUsedBytes: 3_300 * MIB,
       heapSizeLimitBytes: heapLimitBytes,
@@ -815,7 +902,7 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
     })
     expect(largeWake).toMatchObject({
       allow: false,
-      reason: 'memory-budget',
+      reason: 'heap-expansion',
       action: 'defer',
       estimatedExpansionBytes: 360 * MIB,
     })
@@ -864,6 +951,8 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       const blocked = await postDirect(bigId)
       expect(blocked.error).toContain('wakeMemoryBudgetMiB')
       expect(blocked.error).toContain('est. wake expansion')
+      expect(blocked.error).toContain('Ask the owner to rotate the log')
+      expect(blocked.error).toContain('Then retry the route once the session is live')
       expect(woken).toEqual([])
 
       const allowed = await postDirect(tinyId)
@@ -875,7 +964,7 @@ describe('#990 wake-guard integration across boot prewarm, reconcile, and on-dem
       }
       expect(state.wakeGuard.heapUsedMiB).toBe(2950)
       expect(state.wakeGuard.heapSizeLimitMiB).toBe(4288)
-      expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'memory-budget' && b.estimatedExpansionBytes === 384 * MIB)).toBe(true)
+      expect(state.wakeGuard.recentBlocked.some(b => b.id === bigId && b.reason === 'heap-expansion' && b.estimatedExpansionBytes === 384 * MIB)).toBe(true)
     } finally {
       await host.dispose()
     }

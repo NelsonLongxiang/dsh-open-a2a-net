@@ -210,7 +210,11 @@ describe('#909 S3g team/peer-message — equivalence, own-session gate, and real
     // which returns `{ ok: false, code: 'not-granted' }` (surfaced as `kind: 'error', code: 'not-granted'`).
     const observerGranted = caller('observer', 'session-observer', { peerMessage: true })
     const directObs = await reg.map.get('a2a_team_message')!.execute(sendParams, { agent: { id: 'session-observer' } })
-    expect(directObs).toEqual({ ok: false, code: 'not-granted' })
+    expect(directObs).toEqual({
+      ok: false,
+      code: 'not-granted',
+      next: expect.stringMatching(/peer_channel/i),
+    })
     const rootObs = await dispatcher.dispatch(observerGranted, { domain: 'team', action: 'peer-message', params: sendParams })
     expect(rootObs).toMatchObject({ ok: false, kind: 'error', code: 'not-granted' })
   })

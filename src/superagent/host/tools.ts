@@ -21,7 +21,7 @@ import { FILE_DELIVERY_RECIPIENT_REFUSAL } from './ticket-file-host.ts'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
-const notRouter = { ok: false, code: 'not-router', error: 'superagent tools serve only the team router session the owner named; this session is not it' } as const
+const notRouter = { ok: false, code: 'not-router', error: 'superagent tools serve only the team router session the owner named; this session is not it', next: 'Check your role with `a2a_whoami`; use member/observer tools (e.g. `a2a_ticket_read` / `a2a_ticket_report`) or send a request to the team mailbox.' } as const
 
 const json = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value ?? null)) as JsonValue
 const failure = (error: unknown): Record<string, JsonValue> => error instanceof UserError
@@ -31,9 +31,16 @@ const failure = (error: unknown): Record<string, JsonValue> => error instanceof 
 /** A wrong id is refused as before; the refusal now says what the caller does hold, so it can retry from the right id. */
 const refusal = (host: SuperagentHost, error: unknown, ids: { trigger?: string; ticket?: string }): Record<string, JsonValue> => {
   const out = failure(error)
-  const hint = out.error === 'Unknown trigger' && ids.trigger !== undefined ? host.wrongId('trigger', ids.trigger)
-    : out.error === 'Unknown ticket' && ids.ticket !== undefined ? host.wrongId('ticket', ids.ticket) : undefined
-  return hint === undefined ? out : { ...out, error: hint }
+  const isUnknownTrigger = out.error === 'Unknown trigger' && ids.trigger !== undefined
+  const isUnknownTicket = out.error === 'Unknown ticket' && ids.ticket !== undefined
+  const hint = isUnknownTrigger ? host.wrongId('trigger', ids.trigger!)
+    : isUnknownTicket ? host.wrongId('ticket', ids.ticket!) : undefined
+  const next = isUnknownTrigger
+    ? 'Call `superagent_read` (kind="candidate" or check your open trigger ids) and retry with a valid `trigger_id`.'
+    : isUnknownTicket
+      ? 'Call `superagent_read` (kind="tickets") to look up the valid `ticket_id` and retry.'
+      : 'Check the current ticket/candidate state via `superagent_read` and retry with valid arguments.'
+  return hint === undefined ? { ...out, next } : { ...out, error: hint, next }
 }
 
 interface RouteItem {
@@ -41,33 +48,33 @@ interface RouteItem {
   ticket_id?: unknown; name?: unknown; note?: unknown; rules?: unknown; repo?: unknown; member?: unknown; delivery_from?: unknown; decision_cards?: unknown
 }
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
-const deliveryFromTypeRefusal = { ok: false, code: 'file-delivery-arguments', error: 'Pass an existing delivery id as a string or omit delivery_from for work without attachments.' } as const
+const deliveryFromTypeRefusal = { ok: false, code: 'file-delivery-arguments', error: 'Pass an existing delivery id as a string or omit delivery_from for work without attachments.', next: 'Pass a string `delivery_from` id or omit `delivery_from`, then retry `superagent_route`.' } as const
 
 /** One routing item, decided on its own: a refused item never stops the others (upstream docs/002). */
 export function routeItem(host: SuperagentHost, item: RouteItem): Record<string, JsonValue> {
   const triggerId = str(item.trigger_id)
   const kind = str(item.kind)
-  if (triggerId === undefined) return { ok: false, code: 'missing', error: 'trigger_id is required' }
+  if (triggerId === undefined) return { ok: false, code: 'missing', error: 'trigger_id is required', next: 'Pass the candidate `trigger_id` from the routing prompt or `superagent_read` and retry.' }
   if (item.delivery_from !== undefined && typeof item.delivery_from !== 'string') return { ...deliveryFromTypeRefusal }
   const deliveryFrom = str(item.delivery_from)
-  if (deliveryFrom !== undefined && kind !== 'accept') return { ok: false, code: 'file-delivery-arguments', error: 'Only accept can carry an existing delivery. Omit delivery_from and retry this routing item.' }
+  if (deliveryFrom !== undefined && kind !== 'accept') return { ok: false, code: 'file-delivery-arguments', error: 'Only accept can carry an existing delivery. Omit delivery_from and retry this routing item.', next: 'Remove `delivery_from` from this non-accept item (or use kind="accept") and retry `superagent_route`.' }
   if (item.decision_cards !== undefined && kind !== 'accept' && kind !== 'attach') {
-    return { ok: false, trigger_id: triggerId, code: 'decision_cards', error: 'decision_cards is only valid on accept or attach' }
+    return { ok: false, trigger_id: triggerId, code: 'decision_cards', error: 'decision_cards is only valid on accept or attach', next: 'Omit `decision_cards` for stop/complete/ignore items, or use kind="accept"/"attach".' }
   }
   const decisionCardsCheck = host.validateDecisionCards(item.decision_cards)
-  if (!decisionCardsCheck.ok) return { ok: false, trigger_id: triggerId, code: decisionCardsCheck.code, error: decisionCardsCheck.error }
+  if (!decisionCardsCheck.ok) return { ok: false, trigger_id: triggerId, code: decisionCardsCheck.code, error: decisionCardsCheck.error, next: 'Check valid team decision card IDs via `superagent_read` (kind="card") and retry.' }
   const decisionCards = decisionCardsCheck.ids
   host.routerDecided()
   try {
     if (kind === 'attach') {
       const ticketId = str(item.ticket_id)
-      if (ticketId === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'attach needs ticket_id' }
+      if (ticketId === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'attach needs ticket_id', next: 'Call `superagent_read` (kind="tickets") to find the open `ticket_id` and retry attach.' }
       const ticket = host.engine.attach(ticketId, triggerId, str(item.note))
       const boundCards = decisionCards.length > 0 ? host.executor.setDecisionCards(ticket.id, decisionCards) : []
       return { ok: true, trigger_id: triggerId, kind, ticket_id: ticket.id, ...(boundCards.length > 0 ? { decision_cards: [...boundCards] } : {}) }
     }
     const reason = str(item.reason)
-    if (reason === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: `${String(kind)} needs a reason` }
+    if (reason === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: `${String(kind)} needs a reason`, next: 'Provide a non-empty `reason` explaining the routing decision and retry.' }
     const candidate = host.engine.candidate(triggerId)
     const evalId = candidate?.evalId
     const rules = Array.isArray(item.rules) ? [...new Set(item.rules.filter((r): r is string => typeof r === 'string' && r !== ''))] : []
@@ -77,23 +84,23 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const memberName = named === undefined ? str(item.member) : undefined
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
     const deliveryReceiver = member ?? named
-    if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ...FILE_DELIVERY_RECIPIENT_REFUSAL }
+    if (deliveryFrom !== undefined && (deliveryReceiver === undefined || !host.ticketFileHost.canDispatch(deliveryReceiver, deliveryFrom))) return { ...FILE_DELIVERY_RECIPIENT_REFUSAL, next: 'Route `delivery_from` only to its already approved local receiver, or omit `delivery_from`.' }
     let outcome: Outcome
     if (kind === 'accept' && host.engine.requestStrength(triggerId) === 'inferred' && host.settings.acceptMode !== 'auto') {
       // Upstream accept mode `observe`: a positive assessment of an inferred candidate is recorded as an ignore that says
       // it would accept, with the rules it matched; nothing is accepted.
-      if (rules.length === 0) return { ok: false, trigger_id: triggerId, code: 'rules', error: 'an inferred candidate is assessed against the enabled rules: name the rules it matches' }
+      if (rules.length === 0) return { ok: false, trigger_id: triggerId, code: 'rules', error: 'an inferred candidate is assessed against the enabled rules: name the rules it matches', next: 'Pass `rules` naming the enabled team rules matched (or use kind="ignore" with `rules: []`).' }
       outcome = { kind: 'ignore', reason: { code: 'observed', values: { text: rules.join(', ') } }, audit: { wouldAccept: true, rules, assessed: reason } }
     } else if (kind === 'accept') {
       const title = str(item.title), scope = str(item.scope)
-      if (title === undefined || scope === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'accept needs a title and a scope' }
+      if (title === undefined || scope === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'accept needs a title and a scope', next: 'Include non-empty `title` and `scope` on the accept item and retry `superagent_route`.' }
       if (repo !== undefined && !host.teamRepos().has(repo)) {
         const known = [...host.teamRepos().keys()].sort()
-        return { ok: false, trigger_id: triggerId, code: 'repo', error: `no member works in ${repo}; the team's repositories: ${known.length > 0 ? known.join(', ') : '(none — accept without repo)'}` }
+        return { ok: false, trigger_id: triggerId, code: 'repo', error: `no member works in ${repo}; the team's repositories: ${known.length > 0 ? known.join(', ') : '(none — accept without repo)'}`, next: known.length > 0 ? `Retry accept with \`repo\` set to one of: ${known.join(', ')} (or omit \`repo\`).` : 'Retry accept without specifying `repo`.' }
       }
-      if (memberName !== undefined && member === undefined) return { ok: false, trigger_id: triggerId, code: 'member', error: `no such member: ${memberName}. ${host.memberListLine()}` }
+      if (memberName !== undefined && member === undefined) return { ok: false, trigger_id: triggerId, code: 'member', error: `no such member: ${memberName}. ${host.memberListLine()}`, next: 'Pick an existing member name or id from the member list above and retry accept.' }
       // #921: a split's coordinating parent is held from members (splitHeld), so it names none; only an ordinary accept must.
-      if (memberName === undefined && named === undefined && host.membersProfiled() && !host.splits.isSplitting(triggerId)) return { ok: false, trigger_id: triggerId, code: 'member', error: `this team's members have roles and rules: name the one this work fits as member. ${host.memberListLine()}` }
+      if (memberName === undefined && named === undefined && host.membersProfiled() && !host.splits.isSplitting(triggerId)) return { ok: false, trigger_id: triggerId, code: 'member', error: `this team's members have roles and rules: name the one this work fits as member. ${host.memberListLine()}`, next: 'Pass `member` choosing one of the listed team members and retry accept.' }
       const acknowledgement = str(item.acknowledgement), name = str(item.name), note = str(item.note)
       outcome = { kind: 'accept', title, scope, reason, ...(acknowledgement !== undefined ? { acknowledgement } : {}), ...(name !== undefined ? { name } : {}), ...(note !== undefined ? { note } : {}), ...(rules.length > 0 ? { rules } : {}) }
     } else if (kind === 'complete') outcome = { kind: 'ignore', reason: { code: COMPLETED_WITHOUT_TICKET, values: { text: reason } } }
@@ -102,12 +109,12 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
       : { kind: 'ignore', reason }
     else if (kind === 'stop') {
       const ticketId = str(item.ticket_id)
-      if (ticketId === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'stop needs ticket_id' }
+      if (ticketId === undefined) return { ok: false, trigger_id: triggerId, code: 'missing', error: 'stop needs ticket_id', next: 'Call `superagent_read` (kind="tickets") to find the `ticket_id` to stop and retry.' }
       // An observer's or a member's request is explicit so that it can be accepted; a stop stays a person's (D16, #717).
       const proposer = candidate?.triggers.map(t => proposerKind(t.actor)).find(k => k !== undefined)
-      if (proposer !== undefined) return { ok: false, trigger_id: triggerId, code: `${proposer}-stop`, error: `${proposer === 'observer' ? "an observer's" : "a member's"} request cannot stop a ticket: accept, attach or ignore it` }
+      if (proposer !== undefined) return { ok: false, trigger_id: triggerId, code: `${proposer}-stop`, error: `${proposer === 'observer' ? "an observer's" : "a member's"} request cannot stop a ticket: accept, attach or ignore it`, next: 'Retry this item with kind="accept", "attach", or "ignore" (only a person can stop a ticket).' }
       outcome = { kind: 'stop', ticketId, reason }
-    } else return { ok: false, trigger_id: triggerId, code: 'kind', error: 'kind must be accept, attach, stop, complete or ignore' }
+    } else return { ok: false, trigger_id: triggerId, code: 'kind', error: 'kind must be accept, attach, stop, complete or ignore', next: 'Set `kind` to one of accept | attach | stop | complete | ignore and retry `superagent_route`.' }
     const addressedOutcome = { ...outcome, ...(evalId !== undefined ? { evalId } : {}) }
     const decision = kind === 'accept' ? host.engine.decideRequest(triggerId, addressedOutcome) : host.engine.decide(triggerId, addressedOutcome)
     // The repository stays with the host (the engine has no such field); it is set before the first Assignment launches.
@@ -120,7 +127,7 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
     const memberExcluded = decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && host.excludedFrom(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && member !== undefined && !memberExcluded) host.executor.setMember(decision.ticketId, member)
     if (decision.kind === 'accept' && decision.ticketId !== undefined && named !== undefined) host.named.accepted(decision.ticketId, named)
-    if (decision.kind === 'accept' && decision.ticketId !== undefined && deliveryFrom !== undefined && (memberExcluded || deliveryReceiver === undefined || !host.ticketFileHost.linkAccepted(decision.ticketId, deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-link-write', ticket_id: decision.ticketId, assignmentCommitted: true, error: 'the request was accepted; its artifact link failed, so do not retry acceptance or imply a new file grant' }
+    if (decision.kind === 'accept' && decision.ticketId !== undefined && deliveryFrom !== undefined && (memberExcluded || deliveryReceiver === undefined || !host.ticketFileHost.linkAccepted(decision.ticketId, deliveryReceiver, deliveryFrom))) return { ok: false, code: 'file-delivery-link-write', ticket_id: decision.ticketId, assignmentCommitted: true, error: 'the request was accepted; its artifact link failed, so do not retry acceptance or imply a new file grant', next: `Keep ticket ${decision.ticketId} as accepted and coordinate the attachment separately without re-accepting.` }
     return { ok: true, trigger_id: triggerId, kind, decision_id: decision.id, decision: decision.kind, ...(decision.ticketId !== undefined ? { ticket_id: decision.ticketId } : {}), ...(repoSet ? { repo: repo! } : {}), ...(boundCards.length > 0 ? { decision_cards: [...boundCards] } : {}), ...(memberExcluded ? { member_refused: { code: 'excluded', error: `${memberName!} is excluded from this ticket: the owner took this work off it on a credential-access card; it goes to another member` } } : {}), reason: json(decision.reason) }
   } catch (error) { return { trigger_id: triggerId, ...refusal(host, error, { trigger: triggerId, ...(str(item.ticket_id) !== undefined ? { ticket: str(item.ticket_id)! } : {}) }) } }
 }
@@ -132,22 +139,22 @@ export function routeItem(host: SuperagentHost, item: RouteItem): Record<string,
  */
 export function splitRequest(host: SuperagentHost, input: { trigger_id?: unknown; title?: unknown; scope?: unknown; reason?: unknown; rules?: unknown; asked?: unknown; parts?: unknown }): Record<string, JsonValue> {
   const triggerId = str(input.trigger_id), asked = str(input.asked), reason = str(input.reason)
-  if (triggerId === undefined || asked === undefined || reason === undefined) return { ok: false, code: 'missing', error: 'split needs trigger_id, asked (the request\'s words that ask for parts, copied exactly) and reason' }
+  if (triggerId === undefined || asked === undefined || reason === undefined) return { ok: false, code: 'missing', error: 'split needs trigger_id, asked (the request\'s words that ask for parts, copied exactly) and reason', next: 'Pass `trigger_id`, exact `asked` excerpt from the request, and `reason`, then retry `superagent_split`.' }
   const raw = Array.isArray(input.parts) ? input.parts as Array<Record<string, unknown>> : []
-  if (raw.length < 2 || raw.length > 6) return { ok: false, code: 'parts', error: 'split takes 2 to 6 parts, each { title, scope, member? }' }
+  if (raw.length < 2 || raw.length > 6) return { ok: false, code: 'parts', error: 'split takes 2 to 6 parts, each { title, scope, member? }', next: 'Provide between 2 and 6 parts (or accept as one ticket via `superagent_route`).' }
   const parts: Array<{ title: string; scope: string; member?: string; decisionCards?: readonly string[] }> = []
   const names: Array<string | undefined> = []
   for (const [index, part] of raw.entries()) {
     const title = str(part?.title), scope = str(part?.scope), memberName = str(part?.member)
-    if (title === undefined || scope === undefined) return { ok: false, code: 'parts', error: `part ${String(index + 1)} needs a title and a scope` }
+    if (title === undefined || scope === undefined) return { ok: false, code: 'parts', error: `part ${String(index + 1)} needs a title and a scope`, next: `Add non-empty \`title\` and \`scope\` to part ${String(index + 1)} and retry \`superagent_split\`.` }
     const member = memberName !== undefined ? host.resolveMember(memberName) : undefined
-    if (memberName !== undefined && member === undefined) return { ok: false, code: 'member', error: `part ${String(index + 1)}: no such member: ${memberName}. ${host.memberListLine()}` }
+    if (memberName !== undefined && member === undefined) return { ok: false, code: 'member', error: `part ${String(index + 1)}: no such member: ${memberName}. ${host.memberListLine()}`, next: `Replace part ${String(index + 1)}'s \`member\` with a valid team member from the list above and retry.` }
     const cardCheck = host.validateDecisionCards(part?.decision_cards)
-    if (!cardCheck.ok) return { ok: false, code: cardCheck.code, error: `part ${String(index + 1)}: ${cardCheck.error}` }
+    if (!cardCheck.ok) return { ok: false, code: cardCheck.code, error: `part ${String(index + 1)}: ${cardCheck.error}`, next: 'Fix `decision_cards` on that part (check valid IDs via `superagent_read` kind="card") and retry.' }
     parts.push({ title, scope, ...(member !== undefined ? { member } : {}), ...(cardCheck.ids.length > 0 ? { decisionCards: cardCheck.ids } : {}) })
     names.push(memberName)
   }
-  if (!host.askedIn(triggerId, asked)) return { ok: false, code: 'not-asked', error: 'asked is not in the request: split only a request that asks for separate parts, and copy its words exactly. Otherwise accept it as one ticket.' }
+  if (!host.askedIn(triggerId, asked)) return { ok: false, code: 'not-asked', error: 'asked is not in the request: split only a request that asks for separate parts, and copy its words exactly. Otherwise accept it as one ticket.', next: 'Copy the exact phrase asking for parts from `superagent_read` (kind="candidate"), or accept as one ticket via `superagent_route`.' }
   const cleanup = host.retrySplitCleanup(triggerId)
   if (cleanup !== undefined) return cleanup as Record<string, JsonValue>
   host.splits.beginFor(triggerId)
@@ -159,7 +166,7 @@ export function splitRequest(host: SuperagentHost, input: { trigger_id?: unknown
     if (!out.ok) {
       if (out.code === 'split-cleanup') return { ...out, ticket_id: parent }
       host.releaseSplit(parent)
-      return { ok: false, code: out.code, error: `${out.error}; the request was accepted as one ticket (${parent}) instead`, ticket_id: parent }
+      return { ok: false, code: out.code, error: `${out.error}; the request was accepted as one ticket (${parent}) instead`, ticket_id: parent, next: `Continue managing ${parent} as a single ticket (do not re-accept the trigger).` }
     }
     // Ticket eabe1586: a part named to an excluded member is reported, as accept reports it; that part goes to another member.
     const refused = out.refused.map(r => ({ part: r.part, code: 'excluded', error: `${names[r.part - 1] ?? r.member} is excluded from part ${String(r.part)}: the owner took this work off it on a credential-access card; it goes to another member` }))
@@ -237,7 +244,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       const items = Array.isArray(args.items) ? args.items : []
-      if (items.length === 0 || items.length > 32) return { ok: false, code: 'items', error: 'items must hold 1–32 routing items' }
+      if (items.length === 0 || items.length > 32) return { ok: false, code: 'items', error: 'items must hold 1–32 routing items', next: 'Pass a non-empty `items` array with 1 to 32 routing items and retry `superagent_route`.' }
       const results = items.map(item => routeItem(h, item))
       h.pass()
       return { ok: results.every(r => r.ok === true), results }
@@ -267,11 +274,11 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.kind === 'outbound_result') return json(h.outboundResult(String((exec.agent as { id: unknown } | undefined)?.id ?? ''), String(args.ticket_id ?? ''), String(args.task_id ?? ''))) as Record<string, JsonValue>
       if (args.kind === 'candidate') {
         const candidate = h.engine.candidate(String(args.trigger_id ?? ''))
-        return candidate === undefined ? { ok: false, code: 'none', error: h.wrongId('trigger', String(args.trigger_id ?? '')) } : { ok: true, candidate: json(candidate) }
+        return candidate === undefined ? { ok: false, code: 'none', error: h.wrongId('trigger', String(args.trigger_id ?? '')), next: 'Pass a current candidate `trigger_id` from the routing prompt or recent candidates and retry `superagent_read`.' } : { ok: true, candidate: json(candidate) }
       }
       if (args.kind === 'ticket') {
         const ticket = h.ticket(String(args.ticket_id ?? ''))
-        if (ticket === undefined) return { ok: false, code: 'unknownTicket', error: h.wrongId('ticket', String(args.ticket_id ?? '')) }
+        if (ticket === undefined) return { ok: false, code: 'unknownTicket', error: h.wrongId('ticket', String(args.ticket_id ?? '')), next: 'Call `superagent_read` with kind="tickets" to list valid ticket IDs and retry.' }
         const queue = h.queueOf(ticket.id)
         const decisionCards = h.executor.decisionCardsOfTicket(ticket.id)
         return { ok: true, ticket: json(ticket), ...(queue !== undefined ? { queue: json(queue) } : {}), ...(decisionCards.length > 0 ? { decisionCards: [...decisionCards] } : {}) }
@@ -281,7 +288,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
         return { ok: true, tickets: json(tickets) }
       }
       if (args.kind === 'decisions') return { ok: true, decisions: json(h.recentDecisions()) }
-      return { ok: false, code: 'kind', error: 'kind must be candidate, ticket, tickets or decisions' }
+      return { ok: false, code: 'kind', error: 'kind must be candidate, ticket, tickets or decisions', next: 'Retry `superagent_read` with kind set to candidate | ticket | tickets | card | decisions | decision-receipts | outbound_result.' }
     },
   }))
 
@@ -301,11 +308,11 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { purpose: string; text: string; ticket_id?: string; trigger_id?: string; question?: string; deliverable?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
-      if (!['answer', 'result', 'attention'].includes(args.purpose)) return { ok: false, code: 'purpose', error: 'purpose must be answer, result or attention' }
+      if (!['answer', 'result', 'attention'].includes(args.purpose)) return { ok: false, code: 'purpose', error: 'purpose must be answer, result or attention', next: 'Retry `superagent_reply` with `purpose` set to answer | result | attention.' }
       const text = str(args.text)
-      if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
+      if (text === undefined) return { ok: false, code: 'missing', error: 'text is required', next: 'Pass a non-empty `text` message and retry `superagent_reply`.' }
       if (args.deliverable !== undefined) {
-        if (args.purpose !== 'result' || str(args.ticket_id) === undefined || args.trigger_id !== undefined || args.question !== undefined) return { ok: false, code: 'integration-arguments', error: 'integration needs result and an explicit root ticket_id only' }
+        if (args.purpose !== 'result' || str(args.ticket_id) === undefined || args.trigger_id !== undefined || args.question !== undefined) return { ok: false, code: 'integration-arguments', error: 'integration needs result and an explicit root ticket_id only', next: 'Call `superagent_reply` with purpose="result", the split-root `ticket_id`, and `deliverable` (omit `trigger_id` and `question`).' }
         return json(h.integrateDeliveryResult(String(exec.agent!.id), args.ticket_id!, args.deliverable, text)) as Record<string, JsonValue>
       }
       // An attention reply is the person's only sight of the member's question: carry it verbatim (router acceptance RJ8).
@@ -334,7 +341,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       const text = str(args.text)
-      if (text === undefined) return { ok: false, code: 'missing', error: 'text is required' }
+      if (text === undefined) return { ok: false, code: 'missing', error: 'text is required', next: 'Pass a non-empty `text` note for the ticket holder and retry `superagent_note`.' }
       try { const ticket = h.noteAs(String(args.ticket_id ?? ''), text, 'router'); h.pass(); return { ok: true, ticket_id: ticket.id } } catch (error) { return refusal(h, error, { ticket: String(args.ticket_id ?? '') }) }
     },
   }))
@@ -460,7 +467,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   }))
 
   // The owner working through the router and its members (docs/design/superagent-router-owner-asks.md).
-  const notOwner = { ok: false, code: 'not-the-owner', error: 'this works only in a turn answering the owner\'s own message in this session; ask them to say it here or use 提需求' } as const
+  const notOwner = { ok: false, code: 'not-the-owner', error: 'this works only in a turn answering the owner\'s own message in this session; ask them to say it here or use 提需求', next: 'Ask the owner to reply directly in this session (or submit via 提需求), then call this tool in that turn.' } as const
   const callerOf = (exec: { agent?: { id: unknown } }): string | undefined => exec.agent === undefined ? undefined : String(exec.agent.id)
   const anyProps = { schema: { type: 'object', additionalProperties: true } } as const
 
@@ -510,7 +517,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       const scope = routerScope(args.scope)
-      if (scope === undefined) return { ok: false, code: 'scope', error: 'scope must be team or dispatch' }
+      if (scope === undefined) return { ok: false, code: 'scope', error: 'scope must be team or dispatch', next: 'Retry `superagent_rules_propose` with `scope` set to "team" or "dispatch".' }
       return json(h.proposeRules(scope, callerOf(exec)!, scope === 'team' ? args.rules : args.text, String(args.reason ?? ''))) as Record<string, JsonValue>
     },
   }))
@@ -525,7 +532,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = asRouter(exec)
       if (h === undefined) return { ...notRouter }
       const scope = routerScope(args.scope)
-      if (scope === undefined) return { ok: false, code: 'scope', error: 'scope must be team or dispatch' }
+      if (scope === undefined) return { ok: false, code: 'scope', error: 'scope must be team or dispatch', next: 'Retry `superagent_rules_apply` with `scope` set to "team" or "dispatch".' }
       const me = callerOf(exec)!
       return json(h.applyRules(scope, me, h.personMessageOf(me))) as Record<string, JsonValue>
     },
@@ -544,7 +551,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { role?: string; rules: unknown; reason: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = callerOf(exec)
-      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_member_rules_propose serves only the superagent team members the owner named' }
+      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_member_rules_propose serves only the superagent team members the owner named', next: 'Check your role with `a2a_whoami`; routers propose team/dispatch rules via `superagent_rules_propose`.' }
       const value = { ...(typeof args.role === 'string' ? { role: args.role } : {}), rules: args.rules }
       const reason = String(args.reason ?? '')
       const out = h.settings.serves?.members.includes(me) === true ? await h.forwardRules(me, 'rules-propose', { value, reason }) : h.proposeRules(`member:${me}`, me, value, reason)
@@ -561,7 +568,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (_args: Record<string, never>, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = callerOf(exec)
-      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_member_rules_apply serves only the superagent team members the owner named' }
+      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_member_rules_apply serves only the superagent team members the owner named', next: 'Check your role with `a2a_whoami`; routers apply team/dispatch rules via `superagent_rules_apply`.' }
       const person = h.personMessageOf(me)
       if (person === undefined && !h.structuredConsentEnabled) return { ...notOwner }
       const out = h.settings.serves?.members.includes(me) === true ? await h.forwardRules(me, 'rules-apply', { person }) : h.applyRules(`member:${me}`, me, person)
@@ -583,9 +590,9 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
   type CardArgs = { question?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; reason?: string; files?: string[]; supersedes?: string; ticket_id?: string }
   const raise = (h: SuperagentHost, source: 'router' | 'observer', by: string, args: CardArgs): Record<string, JsonValue> => {
     const spec = parseDecision(args)
-    if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec }
+    if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec, next: 'Pass 2–6 distinct `options`, `recommended` copied verbatim from `options`, and valid optional `level`/`inputs`, then retry.' }
     // Design owner-reporting R3: a card the owner decides carries the reason for its recommendation.
-    if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a decision card needs reason: why you recommend that option, in a sentence or two' }
+    if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a decision card needs reason: why you recommend that option, in a sentence or two', next: 'Pass a non-empty `reason` explaining your recommendation and retry.' }
     const staged = h.stageCardFiles(by, args.files)
     if (!staged.ok) return json(staged) as Record<string, JsonValue>
     return json(h.proposeDecision(source, by, String(args.question ?? ''), spec, args.reason, staged.files, {
@@ -613,7 +620,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: CardArgs, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined || !h.isObserver(me)) return { ok: false, code: 'not-observer', error: 'a2a_decision_propose serves only the sessions on this team created under the observer preset' }
+      if (h === undefined || me === undefined || !h.isObserver(me)) return { ok: false, code: 'not-observer', error: 'a2a_decision_propose serves only the sessions on this team created under the observer preset', next: 'Check your role with `a2a_whoami`; routers use `superagent_decision_propose` and members ask via `a2a_ticket_report`.' }
       return raise(h, 'observer', me, args)
     },
   }))
@@ -636,11 +643,11 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     presentCall: () => ({ card: 'generic', title: 'assistant confirmation card', kind: 'other', rawInput: {} }),
     execute: async (args: { question?: string; options?: string[]; recommended?: string; level?: string; reason?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
-      if (h === undefined || me === undefined || !h.isAssistant(me)) return { ok: false, code: 'not-assistant', error: 'a2a_assistant_decision_propose serves only a personal-assistant seat on this team' }
-      if (!h.assistantCardProposeOffered(me)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings' }
+      if (h === undefined || me === undefined || !h.isAssistant(me)) return { ok: false, code: 'not-assistant', error: 'a2a_assistant_decision_propose serves only a personal-assistant seat on this team', next: 'Check your role with `a2a_whoami`; team routers/observers use `superagent_decision_propose` / `a2a_decision_propose`.' }
+      if (!h.assistantCardProposeOffered(me)) return { ok: false, code: 'not-granted', error: 'assistantCardPropose is off in this team settings', next: 'Ask the owner to enable `assistantCardPropose` in the team settings before submitting assistant confirmation cards.' }
       const spec = parseDecision({ options: args.options, recommended: args.recommended, level: args.level })
-      if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec }
-      if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason: why you ask your person to confirm, in a sentence or two' }
+      if (typeof spec === 'string') return { ok: false, code: 'decision', error: spec, next: 'Pass 2–6 distinct `options`, `recommended` copied verbatim from `options`, and valid `level` (P0–P3), then retry.' }
+      if (typeof args.reason !== 'string' || args.reason.trim() === '') return { ok: false, code: 'reason', error: 'a confirmation card needs reason: why you ask your person to confirm, in a sentence or two', next: 'Pass a non-empty `reason` explaining why confirmation is needed and retry.' }
       return json(h.proposeAssistantDecision(me, String(args.question ?? ''), spec, args.reason)) as Record<string, JsonValue>
     },
   }))
@@ -654,7 +661,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { text?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-member', error: 'a2a_ticket_request serves only the members and observers of this team' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-member', error: 'a2a_ticket_request serves only the members and observers of this team', next: 'Check your team membership with `a2a_whoami`, or send a request to the team\'s A2A mailbox via `a2a_route`.' }
       const text = String(args.text ?? '')
       // A session serving another host's team proposes there, through the same signed forward as its reports.
       const out = h.settings.serves?.members.includes(me) === true ? await h.forwardProposal(me, text) : h.requestForMember(me, text)
@@ -675,7 +682,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { ticket_id?: string; text?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_ticket_note serves only the team\'s observer' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_ticket_note serves only the team\'s observer', next: 'Check your role with `a2a_whoami`; routers leave notes via `superagent_note` and members report via `a2a_ticket_report`.' }
       return json(h.observerNote(me, String(args.ticket_id ?? '').trim(), String(args.text ?? ''))) as Record<string, JsonValue>
     },
   }))
@@ -699,7 +706,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { session_id?: string; template_id?: string; reason?: string; basis?: string; mode?: string; when?: string; then?: string; expires_hours?: number }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_cast serves only the team\'s observer' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_cast serves only the team\'s observer', next: 'Only the team\'s observer session can cast cards; check your role with `a2a_whoami`.' }
       const cast = h.castCard(me, args)
       if (cast.ok === true) h.assistantEventsSettle(me, `${String(args.reason ?? '')}\n${String(args.basis ?? '')}`)
       return json(cast) as Record<string, JsonValue>
@@ -724,7 +731,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { action?: string; id?: string; name?: string; content?: string; for?: unknown; scene?: string; from?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_draft serves only the team\'s observer' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_draft serves only the team\'s observer', next: 'Only the team\'s observer session can manage custom card drafts; check your role with `a2a_whoami`.' }
       return json(h.cardDraft(me, args)) as Record<string, JsonValue>
     },
   }))
@@ -744,7 +751,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { action?: string; session_id?: string; id?: string; state?: string }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_queue serves only the team\'s observer' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-observer', error: 'a2a_card_queue serves only the team\'s observer', next: 'Only the team\'s observer session can inspect or withdraw cast cards; check your role with `a2a_whoami`.' }
       return json(h.cardQueue(me, args)) as Record<string, JsonValue>
     },
   }))
@@ -760,19 +767,19 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       const role = me === undefined ? undefined : h?.toolRoleOf(me)
-      if (h === undefined || me === undefined || role === undefined) return { ok: false, code: 'not-team', error: 'a2a_tool_request serves only the sessions of a superagent team on this host' }
+      if (h === undefined || me === undefined || role === undefined) return { ok: false, code: 'not-team', error: 'a2a_tool_request serves only the sessions of a superagent team on this host', next: 'Check `a2a_whoami`; only a joined superagent team session can request tool grants.' }
       const name = String(args.name ?? '').trim()
       // #909 §2.3 B2 / B2-4: refuse whole-bundle root/transport names (`a2a`, `run_code`) before any `already-yours` branch.
       if (isRootGrantRefusedName(name)) {
-        return { ok: false, code: 'not-grantable', error: `${name} is a root/transport bundle and cannot be requested as a whole; ask for a specific grantable tool` }
+        return { ok: false, code: 'not-grantable', error: `${name} is a root/transport bundle and cannot be requested as a whole; ask for a specific grantable tool`, next: 'Call `a2a_tool_request` again naming one specific tool instead of the root bundle.' }
       }
       if (h.grantedTools(me).includes(name) || roleTools(role).includes(name)) return { ok: true, granted: true, note: `${name} is already yours to use` }
       // T6: a member or an observer already has every tool but the boundary and what the owner blocked; a grant would never
       // apply to it (its guard reads no grants), so it never raises a card (redundancy review 2026-11-18).
-      if (role !== 'router' && memberBoundary(role, name)) return { ok: false, code: 'not-grantable', error: `${name} leaves the team: members and observers work with their host's tools and say what they lack in their report` }
-      if (role !== 'router' && (h.settings.blockedTools ?? []).includes(name)) return { ok: false, code: 'blocked', error: `the owner has blocked ${name} for this team's members` }
+      if (role !== 'router' && memberBoundary(role, name)) return { ok: false, code: 'not-grantable', error: `${name} leaves the team: members and observers work with their host's tools and say what they lack in their report`, next: 'Do not request this boundary tool; report what is needed via `a2a_ticket_report` or ask another team via `a2a_outbound_request`.' }
+      if (role !== 'router' && (h.settings.blockedTools ?? []).includes(name)) return { ok: false, code: 'blocked', error: `the owner has blocked ${name} for this team's members`, next: 'Do not retry; report the constraint via `a2a_ticket_report` or ask the owner to unblock the tool in team settings.' }
       if (role !== 'router') return { ok: true, granted: true, note: `${name} is already yours to use: members have every tool of this host except those that leave the team` }
-      if (!grantableTool(role, name)) return { ok: false, code: 'not-grantable', error: `${name} is not something a team session may be granted (it would leave the team, or it belongs to another role)` }
+      if (!grantableTool(role, name)) return { ok: false, code: 'not-grantable', error: `${name} is not something a team session may be granted (it would leave the team, or it belongs to another role)`, next: 'Pick a host-local tool eligible for router grants, or delegate the work to a team member via `superagent_route`.' }
       return { ok: true, requested: true, note: h.requestTool(me, role, name, String(args.why ?? '')) }
     },
   }))
@@ -792,7 +799,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     presentCall: args => ({ card: 'generic', title: `a2a_outbound_request → ${String(args.address)}`, kind: 'other', rawInput: args }),
     execute: async (args: { ticket_id?: string; address?: string; text?: string; why?: string; files?: string[] }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_outbound_request serves only the sessions of a superagent team on this host' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_outbound_request serves only the sessions of a superagent team on this host', next: 'Check `a2a_whoami`; if you are outside a superagent team, route directly with `a2a_route`.' }
       return await h.requestOutbound(me, args) as Record<string, JsonValue>
     },
   }))
@@ -812,7 +819,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     presentCall: () => ({ card: 'generic', title: 'Team message', kind: 'other', rawInput: null }),
     execute: async (args: { status?: boolean }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
-      if (!h || !me || h.roleOf(me) !== 'member') return { ok: false, code: 'not-granted' }
+      if (!h || !me || h.roleOf(me) !== 'member') return { ok: false, code: 'not-granted', next: 'Only a team member with an approved peer channel can use `a2a_team_message`; request a channel via `a2a_ticket_report` (`peer_channel`).' }
       return json(await h.teamMessage(me, args, args.status === true)) as Record<string, JsonValue>
     },
   }))
@@ -828,7 +835,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     presentCall: args => ({ card: 'generic', title: `a2a_user ${String(args.command)}`, kind: 'other', rawInput: null }),
     execute: async (args: { command?: string; args?: unknown }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
-      if (h === undefined || me === undefined || !h.assistantUserOffered(me)) return { ok: false, code: 'not-granted' }
+      if (h === undefined || me === undefined || !h.assistantUserOffered(me)) return { ok: false, code: 'not-granted', next: 'Ask the owner to enable the observer assistant scope in team settings before calling `a2a_user`.' }
       const out = h.assistantUser(me, args)
       // What was read from a seat that holds outside content marks the reader, as the ticket and context reads do.
       return json(h.readCarriesExternal(me, out) ? { ...out, carries_external: true } : out) as Record<string, JsonValue>
@@ -850,13 +857,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     presentCall: args => ({ card: 'generic', title: `a2a_decision_decide ${String(args.card_id)}`, kind: 'other', rawInput: args }),
     execute: async (args: { card_id?: string; generation?: string; option?: string; reason?: string; revoke_grant?: boolean }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec), me = callerOf(exec)
-      if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_decision_decide serves only the sessions of a superagent team on this host' }
+      if (h === undefined || me === undefined) return { ok: false, code: 'not-team', error: 'a2a_decision_decide serves only the sessions of a superagent team on this host', next: 'Check `a2a_whoami`; only an approver or observer on a superagent team can decide cards via this tool.' }
       if (args.revoke_grant === true) {
-        if (!h.isObserver(me) || typeof args.reason !== 'string' || !args.reason.trim()) return { ok: false, code: 'not-authorized' }
+        if (!h.isObserver(me) || typeof args.reason !== 'string' || !args.reason.trim()) return { ok: false, code: 'not-authorized', next: 'Revoking a peer-channel grant requires the team observer role and a non-empty `reason`.' }
         return json(h.peerChannelAdmin(me, 'revoke', args.card_id, args.reason)) as Record<string, JsonValue>
       }
       const id = String(args.card_id ?? '')
-      if (h.isObserver(me) && h.isPeerChannelCard(id) && !await h.checkPeerDecision(id, args.option)) return { ok: false, code: 'not-granted' }
+      if (h.isObserver(me) && h.isPeerChannelCard(id) && !await h.checkPeerDecision(id, args.option)) return { ok: false, code: 'not-granted', next: 'Read `a2a_ticket_read` (kind="cards") to verify the eligible peer-channel card and option before deciding.' }
       const out = h.observerOrApproverDecide(me, id, args.generation, args.option, args.reason)
       if (out.ok === true && typeof args.reason === 'string') h.assistantEventsSettle(me, args.reason)
       // Approving is not delivering (live check): the host sends it now, and the answer reaches the asking ticket as a note.
@@ -960,7 +967,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: Record<string, string>, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: `${name} serves only the superagent team members the owner named` }
+      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: `${name} serves only the superagent team members the owner named`, next: 'Check your role with `a2a_whoami`; only a team member holding the ticket can acknowledge or hand back a trigger.' }
       const triggerId = String(args.trigger_id ?? ''), text = String(args[textName] ?? '')
       const out = h.settings.serves?.members.includes(me) === true ? await h.forwardTakeUp(me, op, triggerId, text) : h.takeUp(me, op, triggerId, text)
       return json(out) as Record<string, JsonValue>

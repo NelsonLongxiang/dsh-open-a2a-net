@@ -171,8 +171,8 @@ export interface BuilderPlanBlueprint { id: string; state: string; sha256: strin
 /** A request thread of the plan; only a node that serves the plan view reports these. */
 export interface BuilderPlanThread { id: string; builder: string; scene: string; createdAt: string; updatedAt: string; turns: number; blueprints: string[]; awaitingDraft: boolean }
 export type BuilderPlanNode =
-  | { home: string; ok: false; code: string; error: string }
-  | { home: string; ok: true; source: 'plan-view' | 'inventory-fallback'; scanned: number; held: number | null; truncated: boolean; blueprints: BuilderPlanBlueprint[]; threads: BuilderPlanThread[]; unreadable: { id: string; code: string; error: string }[] }
+  | { home: string; ok: false; code: string; error: string; next?: string }
+  | { home: string; ok: true; source: 'plan-view' | 'inventory-fallback'; scanned: number; held: number | null; truncated: boolean; blueprints: BuilderPlanBlueprint[]; threads: BuilderPlanThread[]; unreadable: { id: string; code: string; error: string; next?: string }[] }
 /** `ok` is true only when every node answered, every listed blueprint was read and no older node held more than it listed. */
 export interface BuilderPlanReport {
   ok: boolean
@@ -222,19 +222,25 @@ function planThread(thread: Plain): BuilderPlanThread {
 const count = (value: unknown): number | null => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 const objects = (value: unknown): Plain[] => Array.isArray(value) ? value.flatMap(row => row !== null && typeof row === 'object' ? [row as Plain] : []) : []
 
+function planReadNext(res: unknown, home: string): string {
+  const next = res !== null && typeof res === 'object' ? (res as { next?: unknown }).next : undefined
+  if (typeof next === 'string' && next.trim() !== '') return next.trim()
+  return `Check that ${home} is running and your owner delegate has access (run 'a2a-net user state --home ${home}'), then re-run.`
+}
+
 /** A node without the plan view: its inventory, then each listed blueprint. */
 async function planFromInventory(home: string, client: BuilderPlanSource['client'], wanted: string): Promise<BuilderPlanNode> {
   const inventory = await client.builder.inventory()
-  if (!inventory.ok) return { home, ok: false, code: inventory.code, error: inventory.error }
+  if (!inventory.ok) return { home, ok: false, code: inventory.code, error: inventory.error, next: planReadNext(inventory, home) }
   const listed = objects(inventory.staffing).flatMap(entry => typeof entry.id === 'string' ? [{ id: entry.id, state: entry.state }] : [])
   const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
   const held = count(inventory.staffingTotal)
   const viewCut = held !== null ? held > listed.length : listed.length >= INVENTORY_VIEW_LIMIT
   const blueprints: BuilderPlanBlueprint[] = []
-  const unreadable: { id: string; code: string; error: string }[] = []
+  const unreadable: { id: string; code: string; error: string; next?: string }[] = []
   for (const entry of scanned) {
     const view = await client.builder.blueprint(entry.id)
-    if (!view.ok) { unreadable.push({ id: entry.id, code: view.code, error: view.error }); continue }
+    if (!view.ok) { unreadable.push({ id: entry.id, code: view.code, error: view.error, next: planReadNext(view, home) }); continue }
     const bp = object(view.blueprint) ?? {}
     if (bp.plan !== wanted) continue
     blueprints.push(planBlueprint(bp, entry.id, entry.state))
@@ -264,7 +270,7 @@ export async function collectBuilderPlan(sources: readonly BuilderPlanSource[], 
     } else if (!direct.ok && direct.code === 'view') {
       nodes.push(await planFromInventory(home, client, wanted))
     } else {
-      nodes.push({ home, ok: false, code: direct.ok ? 'failed' : direct.code, error: direct.ok ? 'the node did not answer' : direct.error })
+      nodes.push({ home, ok: false, code: direct.ok ? 'failed' : direct.code, error: direct.ok ? 'the node did not answer' : direct.error, next: planReadNext(direct, home) })
     }
   }
   const answered = nodes.flatMap(node => node.ok ? [node] : [])

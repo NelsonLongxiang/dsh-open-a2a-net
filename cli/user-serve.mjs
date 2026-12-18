@@ -363,8 +363,48 @@ function writeTokenFileAtomic(tokenFile, token) {
   renameSync(tmp, tokenFile)
 }
 
+function userServeRefusalNext(code) {
+  switch (code) {
+    case 'unauthorized':
+      return 'Read the 0600 bearer token from --token-file (default <A2A_CLI_HOME>/user-serve.token) and pass `Authorization: Bearer <token>`.'
+    case 'bad-url':
+    case 'bad-path':
+      return 'Use a valid percent-encoded local path such as `GET /nodes`, `GET /events`, or `GET /nodes/<name>/sessions`.'
+    case 'method-not-allowed':
+      return 'Check the allowed HTTP method for this route (GET for read/events routes; POST for prompt/stop/decisions/settings writes) and retry.'
+    case 'not-found':
+      return 'Call `GET /nodes` to list registered nodes, or use an allowlisted `/nodes/<name>/...` or `/events` route.'
+    case 'bad-node-name':
+      return 'Pass a registered node name from `GET /nodes` (never a raw URL or path segment).'
+    case 'unknown-node':
+      return 'Call `GET /nodes` to list registered names, or save this node first with `a2a-net user pair --home <url> --name <name>`.'
+    case 'ambiguous-node':
+      return 'Give each saved node in `owner-delegates.json` a unique name (check `a2a-net user nodes`) and retry.'
+    case 'payload-too-large':
+      return `Reduce the JSON request body to at most ${String(USER_SERVE_BODY_LIMIT)} bytes and retry.`
+    case 'bad-json':
+    case 'bad-body':
+      return 'Send a valid JSON object body with `Content-Type: application/json` and retry.'
+    case 'audit-unsupported':
+      return 'Upgrade the target node to a host version supporting delegate audit (`#951 S3`) before querying `/delegates/audit`.'
+    case 'upstream-unreachable':
+      return 'Verify the upstream node is running and reachable from this machine (`a2a-net user nodes` / `a2a-net status`), then retry.'
+    case 'upstream-redirect':
+      return 'Update the saved node URL in `owner-delegates.json` to its direct final URL (redirects are refused to protect credentials).'
+    case 'upstream-read-failed':
+    case 'upstream-bad-reply':
+      return 'Check the upstream node health/logs (`a2a-net status --home <url>`) and retry once it serves valid JSON.'
+    default:
+      return 'Fix the error above (call `GET /nodes` to check registered nodes) and retry.'
+  }
+}
+
 function writeJson(res, status, payload, extraHeaders = {}) {
-  const text = JSON.stringify(payload)
+  const enriched = payload !== null && typeof payload === 'object' && !Array.isArray(payload) && payload.ok === false
+    && (typeof payload.next !== 'string' || payload.next.trim() === '')
+    ? { ...payload, next: userServeRefusalNext(typeof payload.code === 'string' ? payload.code : '') }
+    : payload
+  const text = JSON.stringify(enriched)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',

@@ -53,10 +53,15 @@ function sanitizeThread(thread) {
   }
 }
 
+function planReadNext(res, base) {
+  if (typeof res?.next === 'string' && res.next.trim() !== '') return res.next.trim()
+  return `Check that ${base} is running and your owner delegate has access (run 'a2a-net user state --home ${base}'), then re-run.`
+}
+
 async function collectNodeLegacy(base, wanted, path, read) {
   const inventory = await read(`${path}?view=inventory`, base)
   if (inventory.ok !== true) {
-    return { home: base, ok: false, code: String(inventory.code ?? 'failed'), error: String(inventory.error ?? 'the node did not answer') }
+    return { home: base, ok: false, code: String(inventory.code ?? 'failed'), error: String(inventory.error ?? 'the node did not answer'), next: planReadNext(inventory, base) }
   }
   const listed = Array.isArray(inventory.staffing) ? inventory.staffing.filter(e => typeof e?.id === 'string') : []
   const scanned = listed.slice(0, PLAN_BLUEPRINTS_PER_NODE_MAX)
@@ -67,7 +72,7 @@ async function collectNodeLegacy(base, wanted, path, read) {
   for (const entry of scanned) {
     const view = await read(`${path}?view=blueprint&id=${encodeURIComponent(entry.id)}`, base)
     if (view.ok !== true) {
-      unreadable.push({ id: entry.id, code: String(view.code ?? 'failed'), error: String(view.error ?? 'the node did not answer') })
+      unreadable.push({ id: entry.id, code: String(view.code ?? 'failed'), error: String(view.error ?? 'the node did not answer'), next: planReadNext(view, base) })
       continue
     }
     const bp = view.blueprint ?? {}
@@ -120,7 +125,7 @@ export async function collectPlan({ bases, plan, path, read }) {
       nodes.push(await collectNodeLegacy(base, wanted, path, read))
       continue
     }
-    nodes.push({ home: base, ok: false, code: String(direct.code ?? 'failed'), error: String(direct.error ?? 'the node did not answer') })
+    nodes.push({ home: base, ok: false, code: String(direct.code ?? 'failed'), error: String(direct.error ?? 'the node did not answer'), next: planReadNext(direct, base) })
   }
   const answered = nodes.filter(n => n.ok)
   const complete = nodes.length > 0 && answered.length === nodes.length && answered.every(n => n.unreadable.length === 0 && !n.truncated)
@@ -149,13 +154,13 @@ export async function collectPlan({ bases, plan, path, read }) {
 export function planLines(report) {
   const lines = [`plan ${report.plan}  (${PLAN_NOTICE})`]
   for (const n of report.nodes) {
-    if (!n.ok) { lines.push(`${n.home}  FAILED ${n.code}: ${n.error}`); continue }
+    if (!n.ok) { lines.push(`${n.home}  FAILED ${n.code}: ${n.error}${typeof n.next === 'string' && n.next !== '' ? `  next: ${n.next}` : ''}`); continue }
     const pendingThreads = (n.threads ?? []).filter(t => t.awaitingDraft)
     const pendingLabel = pendingThreads.length > 0 ? `, ${String(pendingThreads.length)} awaiting draft` : ''
     lines.push(`== ${n.home}  ${String(n.blueprints.length)} in this plan${pendingLabel}, ${String(n.scanned)} blueprints read${n.truncated ? ' (INCOMPLETE: the node lists only its newest blueprints' + (n.held !== null ? ', ' + String(n.scanned) + ' of ' + String(n.held) : ' and may hold more') + '; older ones are not counted)' : ''}`)
     for (const b of n.blueprints) lines.push(`  ${b.id}  ${b.state}  sha256 ${b.sha256}  ${b.review === null ? 'not reviewed' : 'review ' + b.review.verdict + (b.review.stale ? ' (STALE)' : '')}${b.valid ? '' : '  INVALID'}${b.card !== undefined ? '  card ' + b.card.card + ' (' + b.card.state + ')' : ''}${b.thread !== null ? '  thread ' + b.thread : ''}${b.summary !== '' ? '  ' + b.summary : ''}`)
     for (const t of pendingThreads) lines.push(`  thread ${t.id}  awaiting-draft  builder ${t.builder}${t.scene !== '' ? '  ' + t.scene : ''}`)
-    for (const u of n.unreadable) lines.push(`  ${u.id}  UNREADABLE ${u.code}: ${u.error}`)
+    for (const u of n.unreadable) lines.push(`  ${u.id}  UNREADABLE ${u.code}: ${u.error}${typeof u.next === 'string' && u.next !== '' ? `  next: ${u.next}` : ''}`)
   }
   const states = Object.entries(report.summary.byState).map(([k, v]) => `${k} ${String(v)}`).join(', ')
   const awaitingSummary = (report.summary.awaitingDraft ?? 0) > 0 ? `, ${String(report.summary.awaitingDraft)} threads awaiting draft` : ''
