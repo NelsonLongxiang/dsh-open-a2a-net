@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  archivedTickets, readDirEntries, ticketDirsView, ticketLedger, TICKET_DIRS_FOLDER,
+  archivedTickets, readDirEntries, ticketDirsView, ticketLedger, TICKET_DIRS_FOLDER, ARCHIVE_CACHE_MAX_FILES,
   type ArchiveCache, type DirEntry, type LedgerTeam, type TicketDirsFs, type TicketLedgerEntry,
 } from '../../src/superagent/host/ticket-dirs.ts'
 
@@ -264,5 +264,47 @@ describe('#1420 archivedTickets', () => {
     const cache: ArchiveCache = new Map()
     expect([...archivedTickets(dir, cache).keys()]).toEqual([A])
     expect(cache.size).toBe(0)
+  })
+
+  it('#990 bounds the cache by newest archive day and still reads every ticket after eviction', async () => {
+    const dir = archive()
+    const cache: ArchiveCache = new Map()
+    const files = Array.from({ length: ARCHIVE_CACHE_MAX_FILES + 2 }, (_, i) =>
+      join(dir, `state-${new Date(Date.UTC(2026, 10, i + 1)).toISOString().slice(0, 10)}.jsonl`))
+    const ticket = (i: number) => ({ id: `ticket-${i}`, ended: { at: '2026-12-01T01:00:00.000Z', outcome: 'completed' } })
+    // Populate a full cache in reverse creation order so insertion/mtime order cannot determine retention.
+    for (let i = ARCHIVE_CACHE_MAX_FILES; i >= 1; i--) writeFileSync(files[i]!, line('ticket', ticket(i)))
+    await settle()
+    expect(ids(dir, cache)).toEqual(files.slice(1, -1).map((_, i) => ticket(i + 1).id))
+    expect(cache.size).toBe(ARCHIVE_CACHE_MAX_FILES)
+    const retained = cache.get(files[2]!)
+    expect(retained).toBeDefined()
+
+    // A backfilled old day is read, and a new day evicts the oldest cached day.
+    writeFileSync(files[0]!, line('ticket', ticket(0)))
+    writeFileSync(files.at(-1)!, line('ticket', ticket(files.length - 1)))
+    await settle()
+    const all = archivedTickets(dir, cache, SETTLED)
+    expect(all).toEqual(archivedTickets(dir))
+    expect([...all.keys()]).toEqual(files.map((_, i) => ticket(i).id))
+    expect(cache.size).toBe(ARCHIVE_CACHE_MAX_FILES)
+    expect([...cache.keys()].sort()).toEqual(files.slice(2))
+    expect(cache.get(files[2]!)).toBe(retained)
+
+    // An evicted file can change on disk. The next scan reads it and preserves the newer cached entries.
+    appendFileSync(files[1]!, line('ticket', { id: A, ended: { at: '2026-12-02T00:00:00.000Z', outcome: 'completed' } }))
+    expect(archivedTickets(dir, cache, SETTLED)).toEqual(archivedTickets(dir))
+    expect(cache.get(files[2]!)).toBe(retained)
+    expect(cache.has(files[1]!)).toBe(false)
+
+    // If the newest day disappears, the previously evicted day is eligible again.
+    await settle()
+    rmSync(files.at(-1)!)
+    const backfilled = archivedTickets(dir, cache, SETTLED)
+    expect(backfilled).toEqual(archivedTickets(dir))
+    expect(backfilled.get(A)).toEqual({ endedAt: '2026-12-02T00:00:00.000Z', outcome: 'completed' })
+    expect(cache.size).toBe(ARCHIVE_CACHE_MAX_FILES)
+    expect([...cache.keys()].sort()).toEqual(files.slice(1, -1))
+    expect(cache.get(files[2]!)).toBe(retained)
   })
 })
