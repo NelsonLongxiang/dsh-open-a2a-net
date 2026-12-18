@@ -665,11 +665,11 @@ function readSigningIdentity(dir) {
   }
 }
 
-/** Record `<task_id, home, handle>` before sending so 5xx/timeout/contextless sends are still guarded on standby failover. */
+/** Record `<task_id, home, handle>` fail-closed before sending so 5xx/timeout/contextless sends are still guarded on standby failover. Returns true when blocked. */
 function recordTaskOrigin(verb, body) {
   const taskId = typeof body?.task_id === 'string' ? body.task_id : ''
   const handle = typeof body?.caller_session === 'string' ? body.caller_session : ''
-  if (taskId === '' || handle === '') return
+  if (taskId === '' || handle === '') return false
   const currentHome = normalizeOrigin(home()) ?? home()
   const row = { task_id: taskId, home: currentHome, handle, verb, at: Date.now() }
   try {
@@ -678,8 +678,29 @@ function recordTaskOrigin(verb, body) {
       try { renameSync(TASK_ORIGINS_LOG, TASK_ORIGINS_PREV) } catch (error) { if (error?.code !== 'ENOENT') throw error }
     }
     appendFileSync(TASK_ORIGINS_LOG, `${JSON.stringify(row)}\n`, { mode: 0o600 })
+    return false
   } catch (error) {
-    console.error(`[${verb}] task-origins journal not written (${String(error?.code ?? error)}) — the send itself proceeds`)
+    const errCode = String(error?.code ?? error)
+    const next = `Fix permissions or path at ${TASK_ORIGINS_LOG} (A2A_CLI_HOME=${IDENTITY_DIR}) and retry; if this task may already exist on ${currentHome}, reconcile first with 'a2a tasks --task ${taskId}' / 'a2a inbox --task ${taskId}'.`
+    const payload = {
+      ok: false,
+      delivered: false,
+      code: 'task-origin-journal-unwritable',
+      class: 'retry',
+      task_id: taskId,
+      current_home: currentHome,
+      current_handle: handle,
+      path: TASK_ORIGINS_LOG,
+      error: `cannot write task-origins journal ${TASK_ORIGINS_LOG} (${errCode}); refusing to send before recording task origin so standby failover cannot resend duplicates`,
+      next,
+    }
+    if (has('--json')) {
+      console.log(JSON.stringify(payload, null, 2))
+      process.exitCode = exitClass() ? CLASS_EXIT.retry : 1
+      return true
+    }
+    die(`[${verb}] ${payload.error}\n[${verb}] next: ${payload.next}`)
+    return true
   }
 }
 
@@ -692,10 +713,29 @@ function findCrossHomeTaskOrigin(taskId, currentHomeOrigin, currentHandle) {
     if (!homeMismatch && !handleMismatch) return undefined
     return { priorHome: priorHome ?? 'unknown', priorHandle: priorHandle ?? 'unknown', dir, source }
   }
+  let unreadable
+  const readJournalLines = (file, dir) => {
+    try {
+      return readFileSync(file, 'utf8').split('\n')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      if (unreadable === undefined) {
+        const pub = readPublicIdentity(dir)
+        unreadable = {
+          unreadable: true,
+          path: file,
+          errorCode: String(error?.code ?? error),
+          dir,
+          priorHome: (pub.ok ? normalizeOrigin(pub.home) : undefined) ?? 'unknown',
+          priorHandle: (pub.ok ? pub.handle : undefined) ?? 'unknown',
+        }
+      }
+      return []
+    }
+  }
   for (const dir of dirs) {
     for (const file of [join(dir, 'task-origins.jsonl'), join(dir, 'task-origins.1.jsonl')]) {
-      let lines = []
-      try { lines = readFileSync(file, 'utf8').split('\n') } catch { continue }
+      const lines = readJournalLines(file, dir)
       for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i]
         if (line === '') continue
@@ -711,8 +751,7 @@ function findCrossHomeTaskOrigin(taskId, currentHomeOrigin, currentHandle) {
     let fallbackHome
     let fallbackLoaded = false
     for (const file of [join(dir, 'sent.jsonl'), join(dir, 'sent.1.jsonl')]) {
-      let lines = []
-      try { lines = readFileSync(file, 'utf8').split('\n') } catch { continue }
+      const lines = readJournalLines(file, dir)
       for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i]
         if (line === '') continue
@@ -735,30 +774,40 @@ function findCrossHomeTaskOrigin(taskId, currentHomeOrigin, currentHandle) {
       }
     }
   }
-  return undefined
+  return unreadable
 }
 
-/** Fail closed before any HTTP send when `--task` matches an earlier send from a different home or handle. Returns true when blocked. */
+/** Fail closed before any HTTP send when `--task` (or deterministic `receipt`) matches a different home/handle or an unreadable journal. Returns true when blocked. */
 function guardCrossHomeTaskResend(verb, body) {
-  if (!has('--task')) return false
+  if (!has('--task') && verb !== 'receipt') return false
   const taskId = typeof body?.task_id === 'string' ? body.task_id : ''
   const currentHandle = typeof body?.caller_session === 'string' ? body.caller_session : ''
   const currentHome = normalizeOrigin(home()) ?? home()
   if (taskId === '' || currentHandle === '') return false
   const prior = findCrossHomeTaskOrigin(taskId, currentHome, currentHandle)
   if (prior === undefined) return false
-  const next = `Reconcile on the original home (${prior.priorHome}, handle ${prior.priorHandle}) with 'a2a tasks --task ${taskId}' / 'a2a inbox --task ${taskId}', or drop --task / pick a fresh --task id to send a new task from this home.`
+  const isUnreadable = prior.unreadable === true
+  const reconcile = `reconcile on the original home (${prior.priorHome}, handle ${prior.priorHandle}) with 'a2a tasks --task ${taskId}' / 'a2a inbox --task ${taskId}'`
+  const alternative = verb === 'receipt'
+    ? 'and do not send a duplicate receipt from this home.'
+    : 'or drop --task / pick a fresh --task id to send a new task from this home.'
+  const next = isUnreadable
+    ? `Fix or inspect the unreadable journal at ${prior.path}, ${reconcile}, ${alternative}`
+    : `${reconcile[0].toUpperCase()}${reconcile.slice(1)}, ${alternative}`
   const payload = {
     ok: false,
     delivered: false,
     code: 'cross-home-task-resend',
+    ...(isUnreadable ? { reason: 'task-origin-journal-unreadable', unreadable_path: prior.path } : {}),
     class: 'gone',
     task_id: taskId,
     current_home: currentHome,
     current_handle: currentHandle,
     prior_home: prior.priorHome,
     prior_handle: prior.priorHandle,
-    error: `task ${taskId} was previously sent via ${prior.priorHome} (${prior.priorHandle}); resending the same --task via ${currentHome} (${currentHandle}) risks duplicate execution across ledgers`,
+    error: isUnreadable
+      ? `cannot verify prior origin of task ${taskId}: ${prior.path} is unreadable (${prior.errorCode}); refusing resend via ${currentHome} (${currentHandle}) fail-closed`
+      : `task ${taskId} was previously sent via ${prior.priorHome} (${prior.priorHandle}); resending the same --task via ${currentHome} (${currentHandle}) risks duplicate execution across ledgers`,
     next,
   }
   if (has('--json')) {
@@ -768,6 +817,13 @@ function guardCrossHomeTaskResend(verb, body) {
   }
   die(`[${verb}] ${payload.error}\n[${verb}] next: ${payload.next}`)
   return true
+}
+
+/** Guard cross-home resend and durably record task origin before any HTTP traffic. Returns true when blocked. */
+function prepareDirectOrigin(verb, body) {
+  if (guardCrossHomeTaskResend(verb, body)) return true
+  if (recordTaskOrigin(verb, body)) return true
+  return false
 }
 
 /** Shared S1 forward-check requester (used by `route --check` and `whoami --standby --check-team`). Never echoes raw old-host bodies. */
@@ -939,8 +995,19 @@ async function cmdWhoamiStandby() {
     const detail = entry.error !== undefined ? ` — ${entry.error}` : ''
     console.log(`${entry.role.padEnd(8)} ${entry.status.padEnd(14)} ${String(entry.handle ?? '(none)').padEnd(28)} ${String(entry.home ?? '(no home)')}${left}${fcTag}${detail}`)
     if (typeof entry.next === 'string') console.log(`         next: ${entry.next}`)
+    if (entry.forwardCheck !== undefined && entry.forwardCheck.ok !== true) {
+      const fcReason = typeof entry.forwardCheck.error === 'string' && entry.forwardCheck.error !== '' ? entry.forwardCheck.error : String(entry.forwardCheck.code ?? 'blocked')
+      console.log(`         forward-check(${checkTeam}): ${fcReason}`)
+      if (typeof entry.forwardCheck.next === 'string' && entry.forwardCheck.next.trim() !== '') {
+        console.log(`         next: ${entry.forwardCheck.next.trim()}`)
+      }
+    }
   }
-  console.log(`[whoami --standby] ${ok ? 'ok' : 'degraded'} · online=${String(summary.online)} expiring=${String(summary.expiring)} offline=${String(summary.offline)} auth=${String(summary.authRequired)} unreachable=${String(summary.unreachable)} invalid=${String(summary.invalidConfig)} (warn<${String(warnMinutes)}m)`)
+  const fcDegraded = checkTeam !== undefined ? all.filter(e => e.forwardCheck !== undefined && e.forwardCheck.ok !== true).length : 0
+  console.log(`[whoami --standby] ${ok ? 'ok' : 'degraded'} · online=${String(summary.online)} expiring=${String(summary.expiring)} offline=${String(summary.offline)} auth=${String(summary.authRequired)} unreachable=${String(summary.unreachable)} invalid=${String(summary.invalidConfig)}${fcDegraded > 0 ? ` forward-check-degraded=${String(fcDegraded)}` : ''} (warn<${String(warnMinutes)}m)`)
+  if (envStandbyDirs().length === 0) {
+    console.log(`[whoami --standby] note: cross-home --task resend guard scans only A2A_CLI_HOME and A2A_CLI_STANDBY_HOMES; set A2A_CLI_STANDBY_HOMES=${standbyDirs.join(',')} (and point standby profiles back to ${IDENTITY_DIR}) so cross-home --task resends are blocked`)
+  }
   if (!ok) process.exitCode = 1
 }
 
@@ -1063,7 +1130,9 @@ async function cmdReceipt() {
   if (receiptTask.length > 80) usage(`receipt: task id "${taskId}" is too long — its receipt rides "${receiptTask}" (${String(receiptTask.length)} characters, at most 80); it is not cut short`)
   const to = flag('--to')
   if (to !== undefined && to === '') usage('--to takes the team the receipt goes to')
+  if (exitClass() && !has('--json')) usage('receipt: --exit-class needs --json (the class it exits with is the one --json prints)')
   const handle = identity().handle
+  if (guardCrossHomeTaskResend('receipt', { task_id: receiptTask, caller_session: handle })) return
   const box = await fetchMail(handle)
   const rows = box.mail.filter(r => r?.task_id === taskId)
   const senders = [...new Set(rows.map(r => r.from))]
@@ -2591,16 +2660,20 @@ async function cmdFileSend() {
   const team = args.pop()
   if (team === undefined || args.length === 0) usage('usage: a2a file send <path…> <team> [--note TEXT]')
   if (args.length > 16) die('[file send] at most 16 files per send')
+  if (exitClass() && !has('--json')) usage('file send: --exit-class needs --json (the class it exits with is the one --json prints)')
   const from = new URL(home()).origin
   const handle = identity().handle
   // The task this send goes out in: recorded on each grant, so `file grants` can tell them apart.
   const taskId = taskFlag() ?? newTaskId()
-  const files = []
   for (const path of args) {
     let st
     try { st = statSync(path) } catch { die(`[file send] cannot read ${path}`) }
     if (!st.isFile()) die(`[file send] ${path} is not a file`)
     if (st.size > FILE_MAX) die(`[file send] ${path} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}`)
+  }
+  if (prepareDirectOrigin('file send', { task_id: taskId, caller_session: handle })) return
+  const files = []
+  for (const path of args) {
     // #692 review F2: staged AS this identity — the target, name, task and bytes all under its signed, body-bound claim.
     const stageUrl = `${home()}/a2a/blob-stage`
     const body = Buffer.concat([Buffer.from(`${JSON.stringify({ to: team, name: basename(path), task_id: taskId })}\n`, 'utf8'), readFileSync(path)])
@@ -2627,7 +2700,7 @@ async function cmdFileSend() {
   const note = flag('--note')
   const message = [...(note !== undefined && note !== '' ? [note] : []), ...files.map(fileRef)].join('\n')
   for (const f of files) console.log(`[file send] staged ${f.name} (${String(f.size)} bytes, sha256 ${f.sha256.slice(0, 12)}…) for ${team}`)
-  await sendDirect('file send', { team, message, caller_session: handle, wait: false, task_id: taskId })
+  await sendDirect('file send', { team, message, caller_session: handle, wait: false, task_id: taskId }, { originPrepared: true })
 }
 
 /** file grants / file revoke: this identity's own grants on its home host, proven by a signed, body-bound claim. */
@@ -2733,10 +2806,9 @@ function sendClass(out, prior) {
   return 'retry'
 }
 
-async function sendDirect(verb, body) {
+async function sendDirect(verb, body, opts = {}) {
   if (exitClass() && !has('--json')) usage(`${verb}: --exit-class needs --json (the class it exits with is the one --json prints)`)
-  if (guardCrossHomeTaskResend(verb, body)) return
-  recordTaskOrigin(verb, body)
+  if (opts.originPrepared !== true && prepareDirectOrigin(verb, body)) return
   const { res } = await postDirect(body)
   // Exhausted 5xx resends: the outcome is unknown, not "not delivered" (the hint above names the safe resend).
   if (res.status >= 500 && !has('--json')) die(`[${verb}] not confirmed (HTTP ${String(res.status)}) — the task may have landed; use the --task resend above`)
@@ -3070,7 +3142,11 @@ async function main() {
     // A tell-host message is a fresh task into the home mailbox, wrapped in a prefix, so a receipt
     // sent this way never reads as one: the caller's row stays owed. Point at `receipt`.
     if (/^\s*\[A2A receipt\]/.test(text)) usage('tell-host: this text is a receipt — tell-host wraps it so it never settles the task; send it with: a2a receipt <task_id> [--outcome O] <one line…>')
-    await sendDirect('report', { team: await homeZone(), message: `[a2a-net cli report] ${text}`, caller_session: identity().handle, wait: false, task_id: taskFlag() ?? newTaskId() })
+    if (exitClass() && !has('--json')) usage('report: --exit-class needs --json (the class it exits with is the one --json prints)')
+    const handle = identity().handle
+    const taskId = taskFlag() ?? newTaskId()
+    if (prepareDirectOrigin('report', { task_id: taskId, caller_session: handle })) return
+    await sendDirect('report', { team: await homeZone(), message: `[a2a-net cli report] ${text}`, caller_session: handle, wait: false, task_id: taskId }, { originPrepared: true })
     return
   }
   if (cmd === 'revoke') {

@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'node:http'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { cliEnv } from '../mesh/harness.ts'
@@ -394,5 +394,146 @@ describe('#57 S2: cross-home --task resend guard and whoami --standby patrol', (
     })
     expect(res.stdout + res.stderr).not.toContain('victim/deadbeef00001111')
     expect(res.stdout + res.stderr).not.toContain('"deposits"')
+
+    // Text mode must also surface degraded forward-check info, its next step, and the A2A_CLI_STANDBY_HOMES note when unset.
+    const textRes = await runCli(dirPrimary, ['whoami', '--standby', dirOldStandby, '--check-team', 'beta/canvas/ops'])
+    expect(textRes.code, textRes.stderr).toBe(0)
+    expect(textRes.stdout).toContain('forward-check(beta/canvas/ops)=forward-check-unsupported')
+    expect(textRes.stdout).toContain('forward-check-degraded=1')
+    expect(textRes.stdout).toContain('Upgrade the home host')
+    expect(textRes.stdout).toContain('A2A_CLI_STANDBY_HOMES=')
+    expect(textRes.stdout + textRes.stderr).not.toContain('victim/deadbeef00001111')
+  })
+
+  it('fails closed before any HTTP request when task-origins.jsonl is unwritable or unreadable (primary and standby)', async () => {
+    const hostAHits: string[] = []
+    const hostBHits: string[] = []
+    const hostA = await startMockHost((req, _body, res) => {
+      hostAHits.push(String(req.url))
+      res.writeHead(503, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: false, error: 'unavailable' }))
+    })
+    const hostB = await startMockHost((req, _body, res) => {
+      hostBHits.push(String(req.url))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ delivered: true }))
+    })
+    servers.push(hostA.server, hostB.server)
+
+    const dirA = makeTemp('s2-unwritable-a-')
+    const dirB = makeTemp('s2-unwritable-b-')
+    expect((await runCli(dirA, ['init', 'unwritable-a', '--home', hostA.baseUrl])).code).toBe(0)
+    expect((await runCli(dirB, ['init', 'standby-b', '--home', hostB.baseUrl])).code).toBe(0)
+
+    // Occupy task-origins.jsonl with a directory (EISDIR on both append and read).
+    mkdirSync(join(dirA, 'task-origins.jsonl'))
+
+    // 1) Primary send without --task still refuses before HTTP because origin cannot be durably recorded.
+    const primaryNoTask = await runCli(dirA, ['route', 'beta/canvas/ops', '--json', 'no task flag'])
+    expect(primaryNoTask.code).toBe(1)
+    expect(JSON.parse(primaryNoTask.stdout)).toMatchObject({
+      ok: false,
+      delivered: false,
+      code: 'task-origin-journal-unwritable',
+      class: 'retry',
+      next: expect.stringContaining('A2A_CLI_HOME='),
+    })
+    expect(hostAHits).toHaveLength(0)
+
+    // 2) Primary send with --task refuses before HTTP, AND standby resend with the same --task also refuses fail-closed with zero HTTP hits.
+    const taskId = 'direct-journal0001'
+    const primaryWithTask = await runCli(dirA, ['route', 'beta/canvas/ops', '--task', taskId, 'from primary'])
+    expect(primaryWithTask.code).toBe(1)
+    expect(hostAHits).toHaveLength(0)
+
+    const blocked = await runCli(dirB, ['route', 'beta/canvas/ops', '--task', taskId, '--json', 'mistaken resend'], { A2A_CLI_STANDBY_HOMES: dirA })
+    expect(blocked.code).toBe(1)
+    expect(JSON.parse(blocked.stdout)).toMatchObject({
+      ok: false,
+      delivered: false,
+      code: 'cross-home-task-resend',
+      reason: 'task-origin-journal-unreadable',
+      class: 'gone',
+    })
+    expect(hostBHits).toHaveLength(0)
+
+    // 3) Read-only A2A_CLI_HOME (EACCES on POSIX non-root) also refuses before any HTTP traffic.
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const dirRo = makeTemp('s2-readonly-a-')
+      expect((await runCli(dirRo, ['init', 'readonly-a', '--home', hostA.baseUrl])).code).toBe(0)
+      chmodSync(dirRo, 0o500)
+      try {
+        const roRes = await runCli(dirRo, ['route', 'beta/canvas/ops', '--task', 'direct-ro00000001', '--json', 'read only dir'])
+        expect(roRes.code).toBe(1)
+        expect(JSON.parse(roRes.stdout)).toMatchObject({
+          ok: false,
+          delivered: false,
+          code: 'task-origin-journal-unwritable',
+          class: 'retry',
+          task_id: 'direct-ro00000001',
+        })
+        expect(hostAHits).toHaveLength(0)
+      } finally {
+        chmodSync(dirRo, 0o700)
+      }
+    }
+  })
+
+  it('guards cross-home resends for file send, tell-host, and receipt with zero HTTP traffic (no pre-stage, state, or mailbox hits)', async () => {
+    const hostBHits: string[] = []
+    const hostA = await startMockHost((req, body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (req.url === '/a2a/blob-stage') {
+        res.end(JSON.stringify({ ok: true, sha256: 'a'.repeat(64), size: 5, name: 'note.txt' }))
+        return
+      }
+      if (req.url === '/__dsh_a2a/state') {
+        res.end(JSON.stringify({ zone: 'alpha' }))
+        return
+      }
+      if (req.url === '/__dsh_a2a/cli-deposit') {
+        res.end(JSON.stringify({ ok: true, mail: [] }))
+        return
+      }
+      res.end(JSON.stringify({ delivered: true, team: body.team ?? 'alpha', task_id: body.task_id }))
+    })
+    const hostB = await startMockHost((req, _body, res) => {
+      hostBHits.push(String(req.url))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, delivered: true }))
+    })
+    servers.push(hostA.server, hostB.server)
+
+    const dirA = makeTemp('s2-verbs-a-')
+    const dirB = makeTemp('s2-verbs-b-')
+    const fileDir = makeTemp('s2-verbs-file-')
+    const sampleFile = join(fileDir, 'note.txt')
+    writeFileSync(sampleFile, 'hello')
+    expect((await runCli(dirA, ['init', 'verbs-a', '--home', hostA.baseUrl])).code).toBe(0)
+    expect((await runCli(dirB, ['init', 'verbs-b', '--home', hostB.baseUrl])).code).toBe(0)
+
+    // file send
+    const fileTask = 'direct-file000001'
+    expect((await runCli(dirA, ['file', 'send', sampleFile, 'beta/canvas/ops', '--task', fileTask])).code).toBe(0)
+    const fileBlocked = await runCli(dirB, ['file', 'send', sampleFile, 'beta/canvas/ops', '--task', fileTask, '--json'], { A2A_CLI_STANDBY_HOMES: dirA })
+    expect(fileBlocked.code).toBe(1)
+    expect(JSON.parse(fileBlocked.stdout)).toMatchObject({ ok: false, delivered: false, code: 'cross-home-task-resend', task_id: fileTask })
+
+    // tell-host
+    const tellTask = 'direct-tell000001'
+    expect((await runCli(dirA, ['tell-host', '--task', tellTask, 'ping host'])).code).toBe(0)
+    const tellBlocked = await runCli(dirB, ['tell-host', '--task', tellTask, '--json', 'ping standby'], { A2A_CLI_STANDBY_HOMES: dirA })
+    expect(tellBlocked.code).toBe(1)
+    expect(JSON.parse(tellBlocked.stdout)).toMatchObject({ ok: false, delivered: false, code: 'cross-home-task-resend', task_id: tellTask })
+
+    // receipt (deterministic task id `receipt-<task_id>`)
+    const origTask = 'direct-rcpt000001'
+    expect((await runCli(dirA, ['receipt', origTask, '--to', 'beta/canvas/ops', 'completed on primary'])).code).toBe(0)
+    const rcptBlocked = await runCli(dirB, ['receipt', origTask, '--to', 'beta/canvas/ops', '--json', 'duplicate on standby'], { A2A_CLI_STANDBY_HOMES: dirA })
+    expect(rcptBlocked.code).toBe(1)
+    expect(JSON.parse(rcptBlocked.stdout)).toMatchObject({ ok: false, delivered: false, code: 'cross-home-task-resend', task_id: `receipt-${origTask}` })
+
+    // Zero HTTP requests reached hostB across all three blocked commands (no /a2a/blob-stage, /__dsh_a2a/state, /__dsh_a2a/cli-deposit, or /a2a/direct).
+    expect(hostBHits).toHaveLength(0)
   })
 })

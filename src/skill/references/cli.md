@@ -94,7 +94,9 @@ A team session must not initialize/borrow that identity, read its key, impersona
   primary and at least one standby are `online`). With `--check-team <team>`,
   each online/expiring profile also signs its own read-only S1 `forward-check`
   to its own home host (older hosts without `forward-check` report
-  `code: "forward-check-unsupported"` without echoing raw deposit lists).
+  `code: "forward-check-unsupported"` without echoing raw deposit lists; text
+  mode also prints the degraded `forward-check` reason/`next` line and reminds
+  when `$A2A_CLI_STANDBY_HOMES` is unset).
 - A host build that predates gh#45 has no deposit face: publish gets HTTP
   405 with an empty body. The fix is a host upgrade, not a retry.
 - `a2a-net revoke` deregisters early.
@@ -147,15 +149,23 @@ Files do not go through session messages: use the file channel below, never JPFI
   list or peer URLs. Exit 0 when local or forwardable; exit 1 when a prerequisite
   is missing (or when the host predates `forward-check`).
 - Cross-home `--task` resend guard (`#57` S2): before every direct send
-  (`route`, `file send`, `receipt`), the CLI records `{ task_id, home, handle }`
-  in `$A2A_CLI_HOME/task-origins.jsonl` (mode `0600`, single-generation
-  rotation at 256 KiB; no message body or credentials). When `--task <id>` is
-  passed explicitly, the CLI scans `$A2A_CLI_HOME` and comma-separated
+  (`route`, `file send`, `receipt`, `tell-host`), the CLI durably records
+  `{ task_id, home, handle }` in `$A2A_CLI_HOME/task-origins.jsonl` (mode
+  `0600`, single-generation rotation at 256 KiB; no message body or
+  credentials). If `$A2A_CLI_HOME/task-origins.jsonl` cannot be written, the
+  send refuses fail-closed before any HTTP request
+  (`code: "task-origin-journal-unwritable"`, `class: "retry"`, exit `1`). When
+  `--task <id>` is passed explicitly (or `receipt <id>` uses its deterministic
+  task id), the CLI scans `$A2A_CLI_HOME` and comma-separated
   `$A2A_CLI_STANDBY_HOMES` (`task-origins*.jsonl` plus legacy `sent*.jsonl`)
-  before any HTTP request: resending the same `--task` from the same normalized
-  home and handle stays allowed (gh#112), whereas a different home or handle is
-  refused fail-closed with zero HTTP traffic (`code: "cross-home-task-resend"`,
-  `class: "gone"`, exit `1` or exit `4` under `--json --exit-class`).
+  before any HTTP request — standby profiles must list the peer profile
+  directory in `$A2A_CLI_STANDBY_HOMES` (the CLI intentionally never scans
+  unconfigured directories). Resending the same `--task` from the same
+  normalized home and handle stays allowed (gh#112), whereas a different home
+  or handle — or an unreadable journal file in the configured scan set
+  (`reason: "task-origin-journal-unreadable"`) — is refused fail-closed with
+  zero HTTP traffic (`code: "cross-home-task-resend"`, `class: "gone"`, exit
+  `1` or exit `4` under `--json --exit-class`).
 - `a2a-net route <team> <message…>` delivers a round with a signed
   OriginClaim envelope to the HOME host's `/a2a/direct`. It is async by
   default: the receipt comes back to `a2a-net inbox`.
