@@ -7354,9 +7354,16 @@ export class SuperagentHost {
     }
     // Supply a tally for an already-suppressed, exact-key repeat of an open card.
     // This runs after the complete decision to raise a card, including overflow handling.
-    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined && (dedupedCard === undefined || dedupedCard === repeat.card)) {
+    // A call that raised a card is that card's first access, never a repeat of an older one. A tally names only a
+    // card still waiting undecided: `noteRepeat` itself does not look at the card's state. Two states need no look:
+    // `supersededBy` cannot be set on a credential card (`propose()` supersedes only a router's or an observer's own
+    // card and refuses a health card), and a call that the reminder cooldown silenced names no other card than its
+    // key's card, because a raised card is written to the cooldown and to `credentialRepeat` at once (both pinned by
+    // tests). An access of another key is not a repeat of this key: `repeat` is looked up by that key alone.
+    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined) {
       const existing = this.decisions.get(repeat.card)
-      if (existing?.source === 'health' && existing.by === `credential:${session}` && existing.decided === undefined && existing.withdrawn === undefined && existing.supersededBy === undefined) {
+      // The card may be gone (its file was lost or pruned): there is nothing to count on then.
+      if (existing !== undefined && existing.decided === undefined && existing.withdrawn === undefined) {
         try {
           const count = this.decisions.noteRepeat(existing.id, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
             `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（按既有去重规则关联本卡）`)
