@@ -204,6 +204,9 @@ export interface ArchiveCacheEntry {
 /** The parsed files of ONE archive directory, by path. */
 export type ArchiveCache = Map<string, ArchiveCacheEntry>
 
+/** Keep at most the newest 30 daily archive files parsed in memory (#990 P3). */
+export const ARCHIVE_CACHE_MAX_FILES = 30
+
 /**
  * How old a file's last change must be before its parse is kept. A change inside the same timestamp tick (a jiffy on
  * Linux, about 16 ms on Windows) leaves every stamp as it was, so a younger file is parsed again on the next read, the way
@@ -236,7 +239,8 @@ function parseArchiveTickets(text: string): Map<string, ArchivedTicket> {
  * With a cache, a file's parse is reused only while the file keeps its identity (device, inode) and its change stamps
  * (size, modification and change time, in nanoseconds). So a file rewritten in place, truncated and grown back to the
  * same size, or replaced under the same name (rotation) is parsed again. A parse is kept only when the file did not
- * change while it was read and its last change is at least `settledMs` old. A file that is no longer listed leaves the cache.
+ * change while it was read and its last change is at least `settledMs` old. Only the newest ARCHIVE_CACHE_MAX_FILES
+ * listed daily files are eligible for caching. Older files are still read into the answer in ascending day order.
  * @param archiveDir - `<stateDir>/archive`.
  * @param cache - this archive directory's parsed files.
  * @param options - `settledMs` (tests only): see ARCHIVE_SETTLED_MS.
@@ -247,10 +251,10 @@ export function archivedTickets(archiveDir: string, cache?: ArchiveCache, option
   let names: string[]
   try { names = readdirSync(archiveDir).filter(name => /^state-.+\.jsonl$/.test(name)).sort() } catch { names = [] }
   const settledNs = BigInt(Math.max(0, Math.floor(options.settledMs ?? ARCHIVE_SETTLED_MS))) * 1_000_000n
-  const listed = new Set<string>()
+  const keep = new Set(names.slice(-ARCHIVE_CACHE_MAX_FILES).map(name => join(archiveDir, name)))
+  if (cache !== undefined) for (const path of cache.keys()) if (!keep.has(path)) cache.delete(path)
   for (const name of names) {
     const path = join(archiveDir, name)
-    listed.add(path)
     let stamp: ArchiveStamp
     try { stamp = stampOf(statSync(path, { bigint: true })) } catch { continue }
     const hit = cache?.get(path)
@@ -263,13 +267,12 @@ export function archivedTickets(archiveDir: string, cache?: ArchiveCache, option
     try { text = readFileSync(path, 'utf8') } catch { continue }
     const tickets = parseArchiveTickets(text)
     for (const [id, row] of tickets) out.set(id, row)
-    if (cache === undefined) continue
+    if (cache === undefined || !keep.has(path)) continue
     let after: ArchiveStamp
     try { after = stampOf(statSync(path, { bigint: true })) } catch { continue }
     const lastChangeNs = stamp.mtimeNs > stamp.ctimeNs ? stamp.mtimeNs : stamp.ctimeNs
     if (sameStamp(after, stamp) && BigInt(Date.now()) * 1_000_000n - lastChangeNs >= settledNs) cache.set(path, { ...stamp, tickets })
   }
-  if (cache !== undefined) for (const path of [...cache.keys()]) if (!listed.has(path)) cache.delete(path)
   return out
 }
 
