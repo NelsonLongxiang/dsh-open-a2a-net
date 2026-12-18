@@ -138,6 +138,7 @@ export interface WireDeps {
   readonly teamScope: () => boolean
   /** superagent design v4: the refusal when `team` is the superagent router (it takes no A2A work), else undefined. */
   readonly superagentInbound: (team: string) => string | undefined
+  readonly memberAcceptRefusal?: (sessionId: string) => string | undefined
   /** superagent design v4: whether `team` is the team's A2A address (its requests take no target queue slot). */
   readonly superagentIntake: (team: string) => boolean
   /** A receipt for a request a person sent from the team tab as `team`: kept for the tab, never steered into the session. */
@@ -1311,6 +1312,8 @@ export function registerWireFaces(webServer: WebServer, d: WireDeps): void {
             }
             const deliverInto = async (target: Agent): Promise<void> => {
               const from = caller === '' ? 'an unknown node' : caller
+              const memberRefusal = d.memberAcceptRefusal?.(String(target.id))
+              if (memberRefusal !== undefined) { refuseNoWait(memberRefusal); return }
               if (verifiedHandoff !== undefined && sessionTeamOf(target) !== verifiedHandoff.tail.to) {
                 refuseNoWait(`cross-host handoff target "${verifiedHandoff.tail.to}" resolved to unexpected session "${sessionTeamOf(target)}"`)
                 return

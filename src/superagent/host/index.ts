@@ -66,6 +66,7 @@ import { credentialBindingFromIdentity, resolveCredentialBlockTarget, type Crede
 import { A2A_ROOT_TOOL_NAME, isRootGrantRefusedName } from './tool-manifest.ts'
 import { CLI_HANDLE_RE } from '../../cli-deposit.ts'
 import { FollowupAcceptanceUnknown } from '../../followup-admission.ts'
+import { MEMBER_ACCEPT_REFUSAL } from '../../member-accept.ts'
 import { armAutoApprove, CREDENTIAL_ACK_MINUTES_DEFAULT, DEFAULT_SETTINGS, WORKBENCH_CLI, WORKBENCH_OWNER, OBSERVER_OPEN_MAX, PROMPT_MAX, memberActor, memberOfActor, observerActor, observerOfActor, parseSettings, parseStoredSettings, policyEffects, policyVersion, teamPolicy, teamScope, type RemoteMember, type TeamSettings } from './policy.ts'
 import { hostAutoDecisionNote } from './auto-decision.ts'
 import { authoredNote, proxyName, proxyNotePrefix, proxyOfTrigger, proxySignature, stampNewNote, type NoteAuthor, type OwnerProxy } from './note-author.ts'
@@ -99,6 +100,7 @@ export interface SuperagentMemberRow {
   readonly role: 'router' | 'observer' | 'member'
   /** Whether the session is currently loaded in this host (remote members are reported as true). */
   readonly loaded: boolean
+  readonly accepting?: boolean
   /** True when the member lives on another host. */
   readonly remote?: boolean
   /** Repository assigned to this member (`owner/name`), when configured. */
@@ -432,6 +434,7 @@ export class SuperagentHost {
       held: ticketId => this.splitHeld(ticketId) || this.named.held(ticketId),
       repoOf: member => this.settingsValue.repos[member],
       excluded: ticketId => this.credentialExcluded(ticketId),
+      accepting: (member, ticketId) => this.memberAccepting(member) || this.executor.ownerDesignated(ticketId, member),
       memberNotes: (member, ticket) => [...this.memberNotes(member, ticket), ...this.ticketFileHost.files.assignmentLines(ticket.id, member)],
       deliver: (member, text, kind, ticketId, run) => this.deliverToMember(member, text, kind, ticketId, run), engine: () => this.engine, noteAs: (ticketId, text, author) => { this.noteAs(ticketId, text, author) },
       redispatch: (ticketId, assignmentId) => { this.redispatchUnbound(ticketId, assignmentId) },
@@ -1796,6 +1799,7 @@ export class SuperagentHost {
 
   /** PR-C2: put a card into a member's session — local by host relay, remote by a signed request to its host. */
   private async deliverToMember(member: string, text: string, kind: 'assign' | 'input' | 'stop', ticketId: string, run?: string): Promise<boolean> {
+    if (kind !== 'stop' && !this.memberAccepting(member) && !(kind === 'assign' && this.executor.ownerDesignated(ticketId, member))) return false
     if (isChildTeam(member)) return await this.root.send(member, text, kind, ticketId)
     const remote = this.settings.remoteMembers.find(r => r.ref === member)
     // A CLI handle is never a session (#685 review F2): a Pi seat removed while its ticket runs still gets the stop in its
@@ -1939,6 +1943,7 @@ export class SuperagentHost {
       const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: 'stop' })
       return { ok: typeof out === 'boolean' ? out : out.ok }
     }
+    if ((op === 'assign' || op === 'input') && !this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     // #1252: the team host sends a reply again until it hears an answer.
     const out = this.d.deliverToSession(local, text, { ticketId: tid, ...(runId !== undefined ? { run: runId } : {}), kind: op === 'input' ? 'input' : 'assign' }, ...(op === 'reply' ? [{ oncePending: true }] : []))
     const ok = typeof out === 'boolean' ? out : out.ok
@@ -2357,12 +2362,15 @@ export class SuperagentHost {
     return false
   }
 
+  /** Remote acceptance is enforced by its receiving host. */
+  memberAccepting(member: string): boolean { return this.d.memberAccepting?.(member) !== false }
+
   private teamCardLines(): string[] {
     const pool = this.pool()
     const dispatch = this.settingsValue.dispatch
     const children = this.childTeams()
     const inPrompt = this.roleResident(this.settingsValue.router)
-    if (dispatch === '' && !this.membersProfiled() && children.length === 0) return []
+    if (dispatch === '' && !this.membersProfiled() && children.length === 0 && pool.every(id => this.memberAccepting(id))) return []
     const lines = ['The team\'s members. When you accept, name the one the work fits as member, by the dispatch rules and each member\'s role and rules:']
     // superagent-root-team R1: a root's members are teams; the host sends each ticket to the team named, and the team's own router decides inside it.
     if (children.length > 0) lines.unshift(`This team is a root: its members include other teams (${children.map(c => `${childLabel(c.ref)}, up to ${String(c.slots)} at once`).join('; ')}). Name the team the work fits as member; the host sends it there and the team's own router decides who does it. To have several teams work on one request that asks for parts, split it with superagent_split.`)
@@ -2370,10 +2378,11 @@ export class SuperagentHost {
       const profile = this.settingsValue.profiles[id]
       const held = this.executor.bindingOf(id)
       const repo = this.settingsValue.repos[id]
+      const acceptance = this.memberAccepting(id) ? '' : ' · 已关闭接单，不可派单 (not accepting new work)'
       if (inPrompt) {
-        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}`)
+        lines.push(`- ${this.displayName(id)}${acceptance} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}`)
       } else {
-        lines.push(`- ${this.displayName(id)} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
+        lines.push(`- ${this.displayName(id)}${acceptance} · ${held === undefined ? 'free' : `working on ${held.ticketId}`}${repo !== undefined ? ` · repository ${repo}` : ''}${profile?.role !== undefined ? ` · role: ${clip(profile.role, 200)}` : ''}`)
         for (const rule of (profile?.rules ?? []).filter(r => r.enabled)) lines.push(`  - takes (${rule.name}): ${clip(rule.text, 400)}`)
       }
     }
@@ -2651,6 +2660,7 @@ export class SuperagentHost {
     if (ticket === undefined || ticket.ended !== undefined) return { ok: false, code: 'unknownTicket', error: this.wrongId('ticket', ticketId) }
     const member = this.resolveMember(value)
     if (member === undefined) return { ok: false, code: 'member', error: `no such member: ${value}. ${this.memberListLine()}` }
+    if (!this.memberAccepting(member)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     // Ticket 877ca64f: say so instead of ok:true for a member this ticket will never run on.
     if (this.credentialExcluded(ticketId).includes(member)) return { ok: false, code: 'excluded', error: `${this.displayName(member)} is excluded from this ticket: the owner took this work off it on a credential-access card; give it to another member` }
     const latest = ticket.assignments.at(-1)
@@ -4281,6 +4291,7 @@ export class SuperagentHost {
     const team = new Set([this.settings.router, ...this.settings.members].filter((id): id is string => typeof id === 'string'))
     if (target === '' || !team.has(target) || target === observer) return no('not-in-team', 'cast only into another session of this team')
     // #902 S4: the owner turned casting off for this member.
+    if (!this.memberAccepting(target)) return no('member-off', 'the owner turned acceptance off for that member')
     if (this.settingsValue.castOff?.includes(target) === true) return no('member-off', 'the owner turned casting off for that member')
     const templateId = String(input.template_id ?? '').trim()
     const reason = String(input.reason ?? '')
@@ -4973,6 +4984,7 @@ export class SuperagentHost {
     const grant = matching.sort((a, b) => b.approvedAt - a.approvedAt)[0]
     if (!grant) return { ok: false, code: 'not-granted' }
     const remote = this.peerRemote(grant.recipient)
+    if (remote === undefined && !this.memberAccepting(grant.recipient)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     if (remote !== undefined) {
       if (await this.d.peerHostMatches?.(remote.url, remote.key) !== true) return { ok: false, code: 'unavailable' }
       now = Date.parse(this.now())
@@ -4994,7 +5006,7 @@ export class SuperagentHost {
         const answer = await this.postPeerMember(remote, 'peer-channel-message', grant.team, message)
         status = answer.ok === true && answer.status === 'queued' ? 'queued'
           : answer.ok === true && answer.status === 'refused' || answer.ok === false &&
-            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage'].includes(String(answer.code)) ? 'refused' : 'unknown'
+            ['not-team', 'not-member', 'not-granted', 'untrusted-origin', 'op', 'unavailable', 'storage', 'member-accept'].includes(String(answer.code)) ? 'refused' : 'unknown'
       }
       if (status !== 'unknown') this.peerChannels.finish(owner, id, status)
     } catch { /* The persisted unknown is reconciled by message id, never resent. */ }
@@ -5057,6 +5069,7 @@ export class SuperagentHost {
     if (prior && JSON.stringify(prior.payload) !== JSON.stringify(message)) return { ok: false, code: 'conflict' }
     if (op !== 'peer-channel-message') return { ok: false, code: 'op' }
     if (prior) return { ok: true, status: prior.status, replayed: true }
+    if (!this.memberAccepting(local)) return { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL }
     try { this.peerChannels.reserve(owner, message) } catch { return { ok: false, code: 'storage' } }
     try {
       const status = this.d.deliverPeerMessage?.(local, message, binding) ?? 'refused'
@@ -8409,6 +8422,7 @@ export class SuperagentHost {
         name: this.displayName(id),
         ...(seatId !== undefined ? { seatId } : {}),
         role,
+        ...(role === 'member' && this.d.memberAccepting !== undefined ? { accepting: this.memberAccepting(id) } : {}),
         loaded: this.d.sessionLoaded ? this.d.sessionLoaded(id) : true,
         ...(repo !== undefined ? { repo } : {}),
         ...(tip !== undefined ? { tip } : {}),

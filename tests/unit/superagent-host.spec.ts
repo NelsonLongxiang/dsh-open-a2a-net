@@ -479,6 +479,33 @@ describe('PR-C1: executor restart recovery', () => {
 })
 
 describe('PR-C2: remote members and served teams are judged by pinned keys', () => {
+  it('#1472 refuses new assignment and input at the member host while honoring lifecycle notices', async () => {
+    const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
+    const sent: string[] = []
+    const key = 'MCowBQYDK2VwAyEA' + 'A'.repeat(44)
+    let accepting = true
+    const h = new SuperagentHost({
+      home: mkdtempSync(join(tmpdir(), 'member-accept-remote-')),
+      logger: { info: () => {}, warn: () => {} },
+      deliverToSession: (_id, text) => { sent.push(text); return true },
+      interval: () => () => {},
+      localSessionOf: id => id === 'dsh/cccccccc' ? 'session-c' : undefined,
+      memberAccepting: () => accepting,
+    })
+    try {
+      expect(h.serveTeam({ url: 'http://127.0.0.1:8', key }, ['session-c'], () => true)).toEqual({ ok: true })
+      expect(h.assignedWork('assign', 'dsh/cccccccc', key, 'initial')).toEqual({ ok: true })
+      accepting = false
+      expect(h.assignedWork('assign', 'dsh/cccccccc', key, 'new work')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(h.assignedWork('input', 'dsh/cccccccc', key, 'new input')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(h.assignedWork('stop', 'dsh/cccccccc', key, 'stop notice')).toEqual({ ok: true })
+      expect(h.assignedWork('reply', 'dsh/cccccccc', key, 'reply notice')).toEqual({ ok: true })
+      expect(sent).toEqual(['initial', 'stop notice', 'reply notice'])
+      accepting = true
+      expect(h.assignedWork('input', 'dsh/cccccccc', key, 'again')).toEqual({ ok: true })
+    } finally { await h.stop() }
+  })
+
   const KEY_B = 'MCowBQYDK2VwAyEA' + 'B'.repeat(44), KEY_A = 'MCowBQYDK2VwAyEA' + 'A'.repeat(44), KEY_E = 'MCowBQYDK2VwAyEA' + 'E'.repeat(44)
   it('remote members are the canvas team\'s remote slots (keys pinned there); the served team is pinned by its action; both survive a reload', async () => {
     const { SuperagentHost } = await import('../../src/superagent/host/index.ts')

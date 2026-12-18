@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerUserSessionFaces } from '../../src/faces/user-sessions.ts'
 import { OWNER_DELEGATE_HEADER, OwnerDelegates, issueOwnerDelegate } from '../../src/superagent/host/owner-delegate.ts'
 import { configureOwnerDelegates } from '../../src/superagent/host/owner-proof.ts'
+import { MemberAcceptBook } from '../../src/member-accept.ts'
 import { OWNER_PROMPT_BODY_MAX_BYTES } from '../../src/user-sessions.ts'
 
 const LIVE = 'session-0123456789abcdef', COLD = 'session-aaaaaaaaaaaaaaaa', UNJOINED = 'session-bbbbbbbbbbbbbbbb', ARCHIVED = 'session-cccccccccccccccc', UNKNOWN = 'session-dddddddddddddddd'
@@ -19,6 +20,7 @@ let taint: ReturnType<typeof vi.fn>
 let catalog: unknown
 let controllerSelect: ReturnType<typeof vi.fn>
 let effects: Array<() => unknown>
+let acceptBook: MemberAcceptBook | undefined
 
 const event = (i: number): string => JSON.stringify(i % 2 === 0 ? { type: 'user/message', time: 1000 + i, data: { content: [{ type: 'text', text: `问 ${String(i)}` }] } } : { type: 'assistant/message', time: 1000 + i, data: { message: { content: [{ type: 'text', text: `答 ${String(i)} ${'长'.repeat(i === 3 ? 900 : 1)}` }] } } })
 
@@ -30,6 +32,7 @@ beforeEach(async () => {
   const delegates = new OwnerDelegates(store, auditPath)
   configureOwnerDelegates(delegates)
   effects = []
+  acceptBook = undefined
   mkdirSync(join(dir, 'sessions', 'b1', LIVE), { recursive: true })
   writeFileSync(join(dir, 'sessions', 'b1', LIVE, 'session.jsonl'), Array.from({ length: 45 }, (_, i) => event(i)).join('\n') + '\n')
   agent = { steer: vi.fn(), followup: vi.fn(), status: 'running', inbox: { nextTurn: [1], nextStep: [] } }
@@ -42,6 +45,7 @@ beforeEach(async () => {
   registerUserSessionFaces(webServer as never, {
     ctx: { effect: (fn: () => () => unknown) => effects.push(fn()), on: () => undefined, get: (key: string) => key === 'connection'
       ? connection : { modelCatalog: async () => catalog, selectModel: controllerSelect } } as never,
+    memberAccept: { get: id => id === LIVE ? acceptBook?.accepting(id) : undefined, set: (id, accepting) => acceptBook!.set(id, accepting) },
     ownerDelegates: delegates, releasePath: join(dir, 'releases.json'),
     controlRoute: handler => handler,
     readJsonBody: (req, res, use, maxBytes) => {
@@ -86,6 +90,24 @@ describe('who may call: the control key alone is not the owner', () => {
     expect(audit()).toEqual([])
     expect((await call('POST', '/__dsh_a2a/user/sessions', {}, {})).status).toBe(405)
     expect((await call('GET', '/__dsh_a2a/user/session/prompt', {})).status).toBe(405)
+  })
+})
+
+describe('#1472 owner acceptance switch', () => {
+  it('requires owner proof, lists the result, and preserves owner queue and steer', async () => {
+    acceptBook = new MemberAcceptBook(join(dir, 'member-accept.json'))
+    const path = '/__dsh_a2a/user/member/accept'
+    expect((await call('POST', path, {}, { id: LIVE, action: 'off' })).status).toBe(401)
+    expect(acceptBook.accepting(LIVE)).toBe(true)
+    expect(await call('POST', path, owner(), { id: LIVE, action: 'off' })).toEqual({ status: 200, json: { ok: true, id: LIVE, accepting: false } })
+    expect(audit()).toContainEqual(expect.objectContaining({ action: 'member.accept', target: LIVE, accepting: false }))
+    expect((await call('GET', '/__dsh_a2a/user/sessions')).json.sessions).toContainEqual(expect.objectContaining({ id: LIVE, accepting: false }))
+    expect((await prompt({ mode: 'queue' })).status).toBe(200)
+    expect((await prompt({ mode: 'steer' }, { cookie: 'login=ok' })).status).toBe(200)
+    expect(agent.followup).toHaveBeenCalledTimes(1)
+    expect(agent.steer).toHaveBeenCalledTimes(1)
+    expect((await call('POST', path, { cookie: 'login=ok' }, { id: LIVE, action: 'on' })).status).toBe(200)
+    expect(acceptBook.accepting(LIVE)).toBe(true)
   })
 })
 

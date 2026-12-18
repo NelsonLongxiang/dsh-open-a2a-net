@@ -19,6 +19,7 @@ async function makeTeam(opts: {
   observers?: string[]
   repos?: Record<string, string>
   deliver?: (member: string, text: string) => boolean | Promise<boolean>
+  memberAccepting?: (id: string) => boolean
 } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
@@ -29,6 +30,7 @@ async function makeTeam(opts: {
   const h = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local, remote: [] } : undefined,
     home,
+    memberAccepting: opts.memberAccepting,
     logger: { info: () => {}, warn: () => {} },
     deliverToSession: (member: string, text: string) => {
       delivered.push({ member, text })
@@ -56,6 +58,23 @@ async function makeTeam(opts: {
   }
   return { h, home, delivered, accept }
 }
+
+describe('#1472 acceptance during dispatch', () => {
+  it('skips an unavailable member and still permits an explicit owner designation', async () => {
+    const m = await makeTeam({ local: ['session-r', 'session-m1', 'session-m2'], memberAccepting: id => id !== 'session-m1' })
+    try {
+      const regular = m.accept('regular work')
+      await vi.waitFor(() => expect(m.h.executor.bindingOf('session-m2')?.ticketId).toBe(regular))
+      expect(m.h.executor.bindingOf('session-m1')).toBeUndefined()
+      expect(m.h.membersView().members.find(row => row.sessionId === 'session-m1')?.accepting).toBe(false)
+      expect(m.delivered.some(row => row.text.includes('已关闭接单，不可派单'))).toBe(true)
+      const named = m.accept('owner selected seat')
+      expect(m.h.assignTicket(named, 'session-m1')).toMatchObject({ ok: false, code: 'member-accept' })
+      expect(m.h.scheduleTicket({ ticketId: named, member: 'session-m1', reason: 'owner designated', actor: 'browser-owner' })).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(m.h.executor.bindingOf('session-m1')?.ticketId).toBe(named))
+    } finally { await m.h.stop() }
+  })
+})
 
 describe('#965 / #929 host queue priority and qualified seat scheduling', () => {
   it('launches promoted priority ticket ahead of waiting normal tickets while preserving normal FIFO; title/note alone does not reorder', async () => {
@@ -244,7 +263,7 @@ describe('#965 / #929 host queue priority and qualified seat scheduling', () => 
     // Restart a brand-new host against the same home directory.
     const m2 = await makeTeam({ home, local: ['session-r', 'session-m1', 'session-m2'] })
     expect(m2.h.executor.priorityOf(p1)).toBe('priority')
-    expect(m2.h.executor.memberOfTicket(p1)).toEqual({ member: 'session-m1', named: true })
+    expect(m2.h.executor.memberOfTicket(p1)).toEqual({ member: 'session-m1', named: true, ownerNamed: true })
     const audit = m2.h.executor.schedulingAuditList(p1)
     expect(audit).toHaveLength(3)
     expect(audit[0]).toMatchObject({ ticketId: p1, actor: 'delegate:d-1', reason: 'fast-track', approval: 'card-77', before: { priority: 'normal' }, after: { priority: 'priority', member: 'session-m1' } })

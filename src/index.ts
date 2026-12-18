@@ -196,6 +196,7 @@ import { registerHostQuiet } from './tools/host-quiet.ts'
 import { createInfoTools, type DirectoryTeamRow } from './tools/info.ts'
 import { registerSessionLogFaces } from './faces/session-log.ts'
 import { registerUserSessionFaces } from './faces/user-sessions.ts'
+import { MemberAcceptBook, MEMBER_ACCEPT_REFUSAL } from './member-accept.ts'
 import { readSessionLogTailBounded, TranscriptCache } from './session-log-page.ts'
 import { projectRecentTranscriptEvents, projectTranscriptEvents } from './session-transcript.ts'
 import { scopeRefusal } from './superagent/host/owner-delegate-scope.ts'
@@ -765,6 +766,18 @@ export function apply(ctx: Context, bootConfig: Config): void {
   // from fetched cards join a bounded, quality-scored store persisted under
   // the same home as the node key.
   const home = config.dshHome === '' ? resolveDshHome() : resolveDshHome(config.dshHome)
+  const memberAccept = new MemberAcceptBook(join(home, 'a2a', 'member-accept.json'))
+  const memberAccepting = (id: string): boolean => !id.startsWith('session-') || memberAccept.accepting(id)
+  const memberAcceptState = (id: string): boolean | undefined => {
+    if (superagentTeams?.ofSession(id)?.roleOf(id) !== 'member') return undefined
+    return memberAccepting(id)
+  }
+  // Schedule activation is a host-owned delivery boundary. A rejected activation admits no new reminder.
+  const onScheduleResolve = ctx.on.bind(ctx) as (name: 'schedule/resolve-agent', handler: (id: string, next: () => Promise<Agent>) => Promise<Agent>) => unknown
+  onScheduleResolve('schedule/resolve-agent', async (id, next) => {
+    if (memberAcceptState(String(id)) === false) throw Error(MEMBER_ACCEPT_REFUSAL)
+    return await next()
+  })
   // #1442: freeze the running `@deepseek-ai/dsh` host version once at boot; every status/health read compares it read-only against disk.
   const runningHostSnapshot = captureRunningHost()
   const readHostPackageDrift = () => checkHostPackageDrift(runningHostSnapshot)
@@ -2635,7 +2648,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
         a2aDirPrivacy, ctx, config, logger, home, session, lanIp, PLUGIN_VERSION, controlRoute, controlTrustedWithoutKey, readJsonBody, peerFetch, peerStore, peerLinkState, originClaimHeaders, refreshRemoteRows, joinedSessions, exposureStore, cliDeposits, canvasStore, revokeCanvasMember, canvasMigrationState, canvasMemberForWrite, cliHomeForAdd, cliHomeOptions, layoutStore, taskLedger, idempotencyStore, inFlightRoutes, recentActivity, teamAuditRing, reportRing, sessionNodes, liveRoots, mountSessionNode, coldJoinedIds, prewarmStatus, reconcileStatus, wakeGuard: () => wakeCoordinator.snapshot(), parkedFollowups: () => parkedFollowups.observe(liveRoots), ticketDirs: () => ticketDirRetirer?.state(), teamRolePrompt: () => { const metrics = teamRoleResolver?.metrics(); if (metrics === undefined) return undefined; const teamSessions: Array<{ readonly key: object; readonly events: IndexedEvents }> = []; for (const [id, agent] of liveRoots) if (superagentTeams?.ofSession(id) !== undefined) teamSessions.push({ key: agent, events: sessionEventsOf(agent) }); return { ...metrics, providerCache: providerCacheTracker.summarize(teamSessions) } }, superagentYgl: () => { if (superagentTeams === undefined) return undefined; const hasToolOn = (id: string, name: string): boolean => { try { const agent = ctx.get('agents')?.get(SessionId(id)) as RoleAgent | undefined; return agent?.ctx?.tools?.get(name, scopeKeyOf(agent.ctx)) !== undefined } catch { return false } }; return buildSuperagentYglState({ teams: superagentTeams.rows().flatMap(row => { const team = superagentTeams!.get(row.id); if (team === undefined) return []; const routerId = team.settings.router !== undefined && team.settings.router !== '' ? team.settings.router : null; const routerLoaded = routerId !== null && (liveRoots.has(routerId) || sessionNodes.has(routerId)); return [{ teamId: row.id === '' ? 'primary' : row.id, canvas: team.settings.canvas ?? null, routerSessionId: routerId, routerLoaded, routerPreset: routerId !== null ? (sessionPresetOf(routerId) ?? null) : null, routerRegisteredYglTools: routerId !== null ? YGL_WORK_TOOLS.filter(name => hasToolOn(routerId, name)) : [], routerExtraTools: team.settings.extraTools?.router ?? [], teamMcpServers: team.settings.mcp ?? [], teamMcpStatuses: team.mcp.status() }] }) }) }, id8, sessionLabelOf, sessionTeamOf, ownCanvasHandleOf, localSessionOfHandle, canvasTeamsOfSession, nodeMetadataOf, canvasTeamOf, archivedSessionFilter, syncJoinedFromDisk, pruneArchivedJoins, pruneCanvasMemberships, verifyOriginClaim, callerLinkedToThisHost, cachedCardFetch, authorizationView,
         indexUrl: import.meta.url, enforceRefused,
         teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
-        sessionPresetOf,
+        sessionPresetOf, memberAccepting: memberAcceptState,
         rootChildrenOpen: canvas => { const open = new Map<string, number>(); for (const row of superagentTeams?.all().find(team => team.settings.canvas === canvas)?.root.open() ?? []) open.set(row.child, (open.get(row.child) ?? 0) + 1); return open },
         rootIdentityOf: canvas => superagentTeams?.all().find(team => team.settings.canvas === canvas)?.a2a.address,
         rootChildRegistration: (canvas, childRef, rootHandle) => childRegistration({ keyOf: ref => canvasStore.ownerKeyOf(ref), ownKey: encodePublicKey(createPublicKey(nodePrivateKey)), cards: [...cardCache.values()].map(entry => ({ card: entry.card ?? {} })) }, childRef, rootHandle),
@@ -2973,7 +2986,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     warn: message => { logger.warn(message) },
   })
   const superagentTeams: SuperagentTeams | undefined = config.superagent === true ? new SuperagentTeams({
-    home: join(home, 'a2a'), logger, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
+    home: join(home, 'a2a'), logger, memberAccepting, teamRoleInPrompt: config.superagentTeamRoleInPrompt === true,
     // #1308: the state document's keep window; 0 leaves the document growing as before.
     stateKeepDays: config.superagentStateKeepDays,
     teamRoleResident: teamRoleResidentProbe(() => teamRoleResolver),
@@ -2985,6 +2998,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     // Both roots use this host's filesystem. Remote members have no shared-files authority.
     peerSharedFiles: (sender, recipient) => sessionNodes.has(sender) && sessionNodes.has(recipient),
     deliverPeerMessage: (id, message, binding) => {
+      if (!memberAccepting(id)) return 'refused'
       const agent = deliverableNode(id)
       if (agent === undefined || typeof agent.followup !== 'function') return 'refused'
       const task = peerDeliveryId(message, binding)
@@ -3225,7 +3239,7 @@ export function apply(ctx: Context, bootConfig: Config): void {
     externalMarkOf: id => nodeTaint.of(id) !== '',
     // #931 5d: the assistant's `session prompt`: the line goes into a loaded, joined session as the owner's does, under its own source kind.
     markExternal: id => { markLineage(sessionNodes.get(id), 'relay') },
-    seatPrompt: (id, message, mode) => deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => sessionNodes.get(s) as PromptAgent | undefined }, id, message, mode),
+    seatPrompt: (id, message, mode) => !memberAccepting(id) ? { ok: false, code: 'member-accept', error: MEMBER_ACCEPT_REFUSAL } : deliverToSeat({ live: s => sessionNodes.has(s), joined: s => joinedSessions.has(s), archived: s => archivedSessionFilter()?.(s) === true, agent: s => sessionNodes.get(s) as PromptAgent | undefined }, id, message, mode),
     narrowRecovery:{identity:caller=>requestRecovery.identity(caller),proposal:binding=>requestRecovery.proposal(binding),transport:(permit,mode,current)=>requestRecovery.transport(permit,mode,current),receipt:(binding,caller,message)=>requestRecovery.receipt(binding,caller,message)},
     outboundOutcome: ({ sender, task, address, message }) => {
       const verdict = idempotencyStore.query(task, peerPayloadFingerprint({ caller: sender, team: homeCanvasTeam(address, ownCanvasFingerprint), message, noWait: true }))
@@ -3493,6 +3507,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
     if (callerRole === 'member') return '[superagent-member-outbound] a team member does not route A2A; it works on its assigned ticket and reports with a2a_ticket_report'
     const bare = target.replace(/@[0-9a-f]{8}$/, '')
     const named = (id: string): boolean => { const handle = `${config.team}/${id8(id)}`; return target === id || (bare === handle && (target === bare || target.endsWith('@' + ownCanvasFingerprint))) }
+    if (superagentTeams!.all().some(team => [...team.settings.members, ...(team.settings.serves?.members ?? [])].some(id => named(id) && !memberAccepting(id)))) return '[member-accept-off] ' + MEMBER_ACCEPT_REFUSAL
     if (superagentTeams!.all().some(team => team.routerSession !== undefined && named(team.routerSession))) return '[superagent-router-inbound] the team router takes no A2A work; send requests to the team\'s Sources (the workbench or its A2A address), where the gate admits them'
     if (superagentTeams!.all().some(team => team.settings.members.some(named))) return '[superagent-member-inbound] a team member takes work only as assignments from the team\'s executor; send requests to the team\'s Sources'
     return undefined
@@ -4788,6 +4803,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       teamCanvasRefusal: (canvas: string, member: string) => superagentTeams?.canvasMemberRefusal(canvas, member, sessionPresetOf),
       teamCanvasBound: (canvas: string) => superagentTeams?.ofCanvas(canvas) !== undefined,
       superagentInbound: team => superagentRouterRefusal(undefined, team),
+      memberAcceptRefusal: id => memberAcceptState(id) === false ? MEMBER_ACCEPT_REFUSAL : undefined,
       superagentIntake: team => superagentTeams?.all().some(host => host.a2aAddress === team) === true,
       sidebarReceipt: (team, message, caller, settled) => sidebarSends.take(team, message, caller, settled),
       sidebarClaims: (team, message) => sidebarSends.claims(team, message),
@@ -5096,7 +5112,7 @@ withdraw: (id, reason) => staffing === undefined ? { ok: false as const, code: '
       has: (id: string): boolean => { syncJoinedFromDisk(); return joinedSessions.has(id) },
       list: (): readonly string[] => { syncJoinedFromDisk(); return joinedSessions.list() },
     }
-    registerUserSessionFaces(webServer, { ctx, transcriptCache, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
+    registerUserSessionFaces(webServer, { ctx, transcriptCache, memberAccept: { get: memberAcceptState, set: (id, accepting) => { memberAccept.set(id, accepting); for (const team of superagentTeams?.all() ?? []) team.pass() } }, releasePath: join(home, 'a2a', 'user-releases.json'), ownerDelegates, warn: message => logger.warn(message), controlRoute, readJsonBody, liveSessions: ownerFaceSeats, joinedSessions: ownerFaceJoined, archived: id => archivedSessionFilter()?.(id) === true, sessionLogRoots, scanSessionLogList, nameOf: agent => nodeMetadataOf(agent as Agent).name, teamOf: agent => sessionTeamOf(agent as Agent), taint: id => markLineage(sessionNodes.get(id), 'relay'), ticketNotice: (id, text) => superagentTeams?.ofSession(id)?.proxyPromptNotice(id, text), prompted: (id, text) => { superagentTeams?.ofSession(id)?.notedProxyPrompt(id, text) }, roleOf: id => superagentTeams?.ofSession(id)?.roleOf(id) ?? (superagentTeams?.all().some(team => team.isObserver(id)) === true ? 'observer' : null) })
     webBoundHost = (webServer as { host?: '127.0.0.1' | '0.0.0.0' }).host
     registerNetDoctorFaces(webServer, {
       ctx, controlRoute, verifyOriginClaim, peerKeyAdmits, keyPrecheck: peerKeyPrecheck, peerConfigured: configuredSeedCaller,

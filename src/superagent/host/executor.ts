@@ -31,6 +31,7 @@ export interface MemberExecutorDeps {
   readonly held?: (ticketId: string) => boolean
   /** The members the owner named, in order (the order is the launch preference). */
   readonly members: () => readonly string[]
+  readonly accepting?: (member: string, ticketId: string) => boolean
   /** The repository a member works in (`owner/name`), if the owner named one. */
   readonly repoOf: (member: string) => string | undefined
   /** #825 review: sessions a ticket must not go to (a ticket the owner took off a session on a credential card), even if named. */
@@ -420,7 +421,7 @@ export class MemberExecutor implements Executor {
   /** #983: immutable Host workspace at dispatch, not the member's later cwd; absent old snapshots grant nothing. */
   private assignmentWorkspaces: Record<string, string>
   /** The member a ticket stays with. `named`: the router chose it, so the ticket waits for it (design D5); otherwise it is where the ticket last ran (D7). */
-  private ticketMembers: Record<string, { member: string; named: boolean }>
+  private ticketMembers: Record<string, { member: string; named: boolean; ownerNamed?: boolean }>
   /** #965: explicit scheduling priority per open ticket (absent means `normal`). */
   private ticketPriorities: Record<string, TicketPriorityState>
   /** #965: persisted audit trail of scheduling priority and seat-designation changes. */
@@ -585,10 +586,10 @@ export class MemberExecutor implements Executor {
     try { this.save() } catch (error) { this.d.logger.warn('superagent: note times of %s not saved: %s', ticketId, String(error)) }
   }
 
-  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; unbound?: Record<string, UnboundTicket>; consumedRuns?: Record<string, ConsumedRun>; restartOrigin?: Record<string, RestartOrigin>; restartedRuns?: Record<string, RestartedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
+  private load(): { workspaces?: Record<string, string>; bindings: Binding[]; parked: Binding[]; repos: Record<string, string>; ticketCards?: Record<string, string[]>; ticketMembers?: Record<string, { member: string; named: boolean; ownerNamed?: boolean }>; ticketPriorities?: Record<string, TicketPriorityState>; schedulingAudit?: SchedulingAuditEntry[]; slotReleases?: SlotReleaseRecord[]; unbound?: Record<string, UnboundTicket>; consumedRuns?: Record<string, ConsumedRun>; restartOrigin?: Record<string, RestartOrigin>; restartedRuns?: Record<string, RestartedRun>; runDeliveries?: Record<string, RunDeliveryWitness>; hostPrObservations?: Record<string, HostPrObservation>; priorityStreak?: number; lastMembers?: Record<string, string>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> } {
     try {
       if (!existsSync(this.d.path)) return { bindings: [], parked: [], repos: {} }
-      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; unbound?: Record<string, unknown>; consumedRuns?: Record<string, unknown>; restartOrigin?: Record<string, unknown>; restartedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
+      const raw = JSON.parse(readFileSync(this.d.path, 'utf8')) as { workspaces?: Record<string, unknown>; bindings?: Binding[]; parked?: Binding[]; repos?: Record<string, unknown>; ticketCards?: Record<string, unknown>; ticketMembers?: Record<string, { member: string; named: boolean; ownerNamed?: boolean }>; ticketPriorities?: Record<string, unknown>; schedulingAudit?: unknown; slotReleases?: unknown; unbound?: Record<string, unknown>; consumedRuns?: Record<string, unknown>; restartOrigin?: Record<string, unknown>; restartedRuns?: Record<string, unknown>; runDeliveries?: Record<string, unknown>; hostPrObservations?: Record<string, unknown>; priorityStreak?: unknown; lastMembers?: Record<string, unknown>; prepared?: Record<string, true>; noteRecords?: Record<string, Record<string, { deliveredAt: string; readAt?: string }>> }
       const workspaces = Object.fromEntries(Object.entries(raw.workspaces && typeof raw.workspaces === 'object' && !Array.isArray(raw.workspaces) ? raw.workspaces : {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && isAbsolute(entry[1])))
       const lastMembers = Object.fromEntries(Object.entries(raw.lastMembers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
       const repos = Object.fromEntries(Object.entries(raw.repos ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
@@ -1101,12 +1102,12 @@ export class MemberExecutor implements Executor {
     if (held !== undefined) {
       const preferred = this.resolvePreferred(held.member, members)
       if (!out.includes(preferred)) {
-        if (members.includes(preferred)) return this.available(preferred, skip) ? [preferred] : []
+        if (members.includes(preferred)) return this.d.accepting?.(preferred, ticketId!) !== false && this.available(preferred, skip) ? [preferred] : []
         if (held.named) return []
       }
     }
     const repo = ticketId !== undefined ? this.ticketRepos[ticketId] : undefined
-    const candidates = members.filter(m => this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
+    const candidates = members.filter(m => (ticketId === undefined || this.d.accepting?.(m, ticketId) !== false) && this.available(m, skip) && !out.includes(m) && (repo === undefined || this.d.repoOf(m) === repo))
     if (candidates.length <= 1) return candidates
     const reserved = this.preferredWaitingMembers(ticketId, members)
     if (reserved.size === 0) return candidates
@@ -1164,7 +1165,7 @@ export class MemberExecutor implements Executor {
   }
 
   /** Put back the member a ticket was named for before a refused reassignment (absent: none). */
-  restoreMember(ticketId: string, before: { member: string; named: boolean } | undefined): void {
+  restoreMember(ticketId: string, before: { member: string; named: boolean; ownerNamed?: boolean } | undefined): void {
     if (before === undefined) Reflect.deleteProperty(this.ticketMembers, ticketId)
     else this.ticketMembers[ticketId] = { ...before }
     this.save()
@@ -1179,7 +1180,12 @@ export class MemberExecutor implements Executor {
     this.save()
   }
 
-  memberOfTicket(ticketId: string): { member: string; named: boolean } | undefined { return this.ticketMembers[ticketId] }
+  ownerDesignated(ticketId: string, member: string): boolean {
+    const held = this.ticketMembers[ticketId]
+    return held?.ownerNamed === true && held.member === member
+  }
+
+  memberOfTicket(ticketId: string): { member: string; named: boolean; ownerNamed?: boolean } | undefined { return this.ticketMembers[ticketId] }
 
   /** #965: current scheduling priority of a ticket (`normal` when unset). */
   priorityOf(ticketId: string): TicketPriority { return this.ticketPriorities[ticketId]?.priority ?? 'normal' }
@@ -1207,7 +1213,7 @@ export class MemberExecutor implements Executor {
     const nextPriority = input.priority ?? beforePriority
     const nextMember = input.member === undefined ? beforeMember : input.member === null ? undefined : input.member
     const after = { priority: nextPriority, ...(nextMember !== undefined ? { member: nextMember } : {}) }
-    if (nextPriority === beforePriority && nextMember === beforeMember) {
+    if (nextPriority === beforePriority && nextMember === beforeMember && !(typeof input.member === 'string' && existingMember?.ownerNamed !== true)) {
       return { changed: false, before, after }
     }
     const prevPriorityState = this.ticketPriorities[input.ticketId]
@@ -1243,7 +1249,7 @@ export class MemberExecutor implements Executor {
       if (origin !== undefined && this.resolvePreferred(origin.member) !== this.resolvePreferred(input.member)) {
         this.clearRestartOrigin(input.ticketId)
       }
-      this.ticketMembers[input.ticketId] = { member: input.member, named: true }
+      this.ticketMembers[input.ticketId] = { member: input.member, named: true, ownerNamed: true }
     }
     this.schedulingAudit.push(audit)
     try {
@@ -2027,6 +2033,7 @@ export class MemberExecutor implements Executor {
         if (!members.includes(preferred)) {
           if (held.named) return { ...base, reason: 'member-absent', member: preferred }
         } else {
+          if (this.d.accepting?.(preferred, ticketId) === false) return { ...base, reason: 'delivery-refused', member: preferred }
           return this.available(preferred) ? free({ ...base, reason: 'launching', member: preferred }) : { ...base, reason: 'member-busy', member: preferred }
         }
       }
@@ -2034,11 +2041,11 @@ export class MemberExecutor implements Executor {
       if (repo !== undefined) {
         const workers = members.filter(m => this.d.repoOf(m) === repo)
         if (workers.length === 0) return { ...base, reason: 'no-repo-member', repo }
-        const allowed = workers.filter(m => !out.includes(m))
-        if (allowed.length === 0) return { ...excluded(), repo }
+        const allowed = workers.filter(m => !out.includes(m) && this.d.accepting?.(m, ticketId) !== false)
+        if (allowed.length === 0) return workers.every(m => out.includes(m)) ? { ...excluded(), repo } : { ...base, reason: 'repo-busy', repo }
         return allowed.some(m => this.available(m)) ? free({ ...base, reason: 'launching', repo }) : { ...base, reason: 'repo-busy', repo }
       }
-      const allowed = members.filter(m => !out.includes(m))
+      const allowed = members.filter(m => !out.includes(m) && this.d.accepting?.(m, ticketId) !== false)
       if (out.length > 0 && allowed.length === 0) return excluded()
       return allowed.some(m => this.available(m)) ? free({ ...base, reason: 'launching' }) : { ...base, reason: 'all-busy' }
     })
