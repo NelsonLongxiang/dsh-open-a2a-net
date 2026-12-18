@@ -12,7 +12,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-async function boot(options: { members?: () => string[]; home?: string; deliver?: (id: string, text: string) => boolean } = {}) {
+async function boot(options: { members?: () => string[]; home?: string; deliver?: (id: string, text: string) => boolean; accepting?: (id: string) => boolean } = {}) {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const home = options.home ?? mkdtempSync(join(tmpdir(), 'sa-restart-prefer-'))
@@ -21,6 +21,7 @@ async function boot(options: { members?: () => string[]; home?: string; deliver?
   const deps = {
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', ...poolRef()], remote: [] } : undefined,
     home,
+    memberAccepting: options.accepting,
     logger: { info: () => {}, warn: () => {} },
     deliverToSession: (id: string, text: string) => {
       sent.push([id, text])
@@ -76,6 +77,36 @@ async function boot(options: { members?: () => string[]; home?: string; deliver?
 }
 
 describe('#1268 restart recovery prefers original member and accepts pre-restart reports', () => {
+  it('#1472 resumes a previously assigned ticket after restart, carrying only admissible queued inputs', async () => {
+    let accepting = true
+    const m = await boot({ members: () => ['session-a'], accepting: () => accepting })
+    const ticket = m.accept('Existing ticket')
+    await vi.waitFor(() => expect(m.h.store.tickets.get(ticket)!.assignments.at(-1)?.state).toBe('running'))
+    accepting = false
+    // Pause delivery to persist both kinds of input in the queue across the restart.
+    expect(m.h.saveSettings({ paused: true }, () => true)).toMatchObject({ ok: true })
+    m.h.noteAs(ticket, 'ordinary router note', 'router')
+    expect(m.h.answer(ticket, 'confirmed owner note')).toMatchObject({ ok: true })
+    expect(m.h.answer(ticket, 'confirmed delegate note', undefined, undefined, undefined, { name: 'ops' })).toMatchObject({ ok: true })
+    await m.h.stop()
+    const before = m.sent.length
+    const h2 = m.startFresh()
+    expect(h2.saveSettings({ paused: false }, () => true)).toMatchObject({ ok: true })
+    await vi.waitFor(() => {
+      expect(h2.store.tickets.get(ticket)!.assignments.map(a => a.state)).toEqual(['ended', 'running'])
+      expect(h2.executor.bindingOf('session-a')?.ticketId).toBe(ticket)
+    })
+    const cards = m.sent.slice(before).filter(([id]) => id === 'session-a').map(([, text]) => text).join('\n')
+    expect(cards).toContain('confirmed owner note')
+    expect(cards).toContain('confirmed delegate note')
+    expect(cards).not.toContain('ordinary router note')
+    const after = h2.store.tickets.get(ticket)!
+    const held = after.inputs.find(i => i.kind === 'note' && i.text === 'ordinary router note')!
+    expect(after.undelivered).toContain(held.id)
+    expect(after.delivery).toBeUndefined()
+    await h2.stop()
+  })
+
   it('re-dispatches a hostRestarted ticket to its original member even when an earlier peer is idle and ticketMembers was missing', async () => {
     let pool = ['session-a', 'session-b']
     const m = await boot({ members: () => pool })

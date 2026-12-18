@@ -20,6 +20,7 @@ async function makeTeam() {
   const { SuperagentHost } = await import('../../src/superagent/host/index.ts')
   const { routeItem } = await import('../../src/superagent/host/tools.ts')
   const sent: Array<[string, string]> = []
+  const acceptance = { on: true }
   const presetOf = (id: string) => id === 'session-r' ? 'superagent-router' : 'superagent-member'
   const host = new SuperagentHost({
     canvasTeam: (name: string) => name === 'team' ? { local: ['session-r', 'session-m'], remote: [] } : undefined,
@@ -30,6 +31,7 @@ async function makeTeam() {
     bootSettled: () => true,
     deliverToSession: (id: string, text: string) => { sent.push([id, text]); return true },
     interval: () => () => {},
+    memberAccepting: () => acceptance.on,
     memberTurn: () => ({ quiet: true, text: '' }),
     sessionName: (id: string) => id,
   } as never)
@@ -41,7 +43,7 @@ async function makeTeam() {
   await vi.waitFor(() => { expect(host.executor.bindingOf('session-m')?.ticketId).toBe(ticketId) })
   const notes = () => host.store.tickets.get(ticketId)!.inputs.filter(input => input.kind === 'note') as Array<{ kind: 'note'; id: string; at: string; text: string; author?: string }>
   const toMember = () => sent.filter(([id]) => id === 'session-m').map(([, text]) => text).join('\n')
-  return { host, ticketId, notes, toMember }
+  return { host, ticketId, notes, toMember, acceptance }
 }
 
 describe('#1248: the sender of a note left through the owner channel', () => {
@@ -68,6 +70,7 @@ describe('#1248: the sender of a note left through the owner channel', () => {
 
   it.each(['blocked', 'failed'] as const)('releases a %s ticket on a delegate note, marked as the delegate\'s and not a person\'s', async state => {
     const m = await makeTeam()
+    m.acceptance.on = false
     try {
       expect(m.host.report('session-m', { state, summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
       m.host.memberIdle('session-m')
@@ -117,8 +120,9 @@ describe('#1248: the sender of a note left through the owner channel', () => {
     } finally { await m.host.stop() }
   })
 
-  it('still labels the browser owner\'s recovery message as a person\'s', async () => {
+  it.each([true, false])('labels the browser owner recovery message as a person (accepting=%s)', async accepting => {
     const m = await makeTeam()
+    m.acceptance.on = accepting
     try {
       expect(m.host.report('session-m', { state: 'blocked', summary: '缺配置' }, m.ticketId)).toMatchObject({ ok: true })
       m.host.memberIdle('session-m')
@@ -196,19 +200,38 @@ describe('#1248: the sender of a note left through the owner channel', () => {
       return { status, body: JSON.parse(payload) as Record<string, unknown> }
     }
     try {
+      m.acceptance.on = false
+      m.host.memberClaimed('session-m')
+      m.host.noteAs(m.ticketId, '[属主留言] router context held', 'router')
       const behalf = JSON.stringify({ id: 'u-1', name: 'Li' })
       expect(await post('代理发的', { 'x-dsh-owner-delegate': issued.token, 'x-dsh-on-behalf-of': behalf })).toMatchObject({ status: 200, body: { ok: true, author: 'delegate' } })
+      await vi.waitFor(() => { expect(m.toMember()).toContain('代理发的') })
+      m.host.memberClaimed('session-m')
       expect(await post('属主发的', { cookie: 'owner=ok' })).toMatchObject({ status: 200, body: { ok: true, author: 'owner' } })
+      await vi.waitFor(() => { expect(m.toMember()).toContain('属主发的') })
+      m.host.memberClaimed('session-m')
       // A delegate header beside a browser login is still the delegate speaking.
       expect(await post('两样都带', { cookie: 'owner=ok', 'x-dsh-owner-delegate': issued.token })).toMatchObject({ status: 200, body: { ok: true, author: 'delegate' } })
       expect((await post('没有凭证', {})).status).toBe(403)
+      await vi.waitFor(() => { expect(m.toMember()).toContain('代理发的'); expect(m.toMember()).toContain('属主发的'); expect(m.toMember()).toContain('两样都带') })
+      expect(m.toMember()).not.toContain('router context held')
+      await vi.waitFor(() => {
+        const ticket = m.host.store.tickets.get(m.ticketId)!
+        expect(ticket.delivery).toBeUndefined()
+        expect(ticket.undelivered).toEqual([m.notes()[0]!.id])
+      })
       expect(m.notes().map(n => [n.text, n.author])).toEqual([
+        ['[属主留言] router context held', 'router'],
         ['[代理留言·ops-cli·Li] 代理发的', 'delegate'],
         ['[属主留言] 属主发的', 'owner'],
         ['[代理留言·ops-cli] 两样都带', 'delegate'],
       ])
       const audit = readFileSync(auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { id: string | null })
       expect(audit.map(row => row.id)).toEqual(['del-1', 'del-1'])
+      m.acceptance.on = true
+      m.host.memberClaimed('session-m')
+      m.host.pass()
+      await vi.waitFor(() => { expect(m.toMember()).toContain('router context held') })
     } finally {
       configureOwnerDelegates(undefined)
       await m.host.stop()

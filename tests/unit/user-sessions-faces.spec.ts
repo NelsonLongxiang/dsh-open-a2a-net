@@ -99,6 +99,8 @@ describe('#1472 owner acceptance switch', () => {
     const path = '/__dsh_a2a/user/member/accept'
     expect((await call('POST', path, {}, { id: LIVE, action: 'off' })).status).toBe(401)
     expect(acceptBook.accepting(LIVE)).toBe(true)
+    const queuedBefore = [{ source: { kind: 'user' }, content: 'already queued work' }]
+    agent.inbox.nextTurn = queuedBefore.slice()
     expect(await call('POST', path, owner(), { id: LIVE, action: 'off' })).toEqual({ status: 200, json: { ok: true, id: LIVE, accepting: false } })
     expect(audit()).toContainEqual(expect.objectContaining({ action: 'member.accept', target: LIVE, accepting: false }))
     expect((await call('GET', '/__dsh_a2a/user/sessions')).json.sessions).toContainEqual(expect.objectContaining({ id: LIVE, accepting: false }))
@@ -108,6 +110,7 @@ describe('#1472 owner acceptance switch', () => {
     expect(agent.steer).toHaveBeenCalledTimes(1)
     expect((await call('POST', path, { cookie: 'login=ok' }, { id: LIVE, action: 'on' })).status).toBe(200)
     expect(acceptBook.accepting(LIVE)).toBe(true)
+    expect(agent.inbox.nextTurn).toEqual(queuedBefore)
   })
 })
 

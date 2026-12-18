@@ -1078,6 +1078,13 @@ describe('superagent engine in the a2a host', () => {
       expect(refusals.counts).toMatchObject({ 'superagent-member-inbound': 1, 'superagent-member-outbound': 1 })
       expect(refusals.recent.slice(-2)).toMatchObject([{ rule: 'superagent-member-inbound', target: 'dsh/b1111111' }, { rule: 'superagent-member-outbound', caller: M_ID }])
 
+      // #1472: closing a local member gives the more specific refusal at the ordinary route entry.
+      expect(await m.post('/__dsh_a2a/user/member/accept', { id: M_ID, action: 'off' })).toMatchObject({ ok: true, accepting: false })
+      const beforeClosedRoute = m.M.steered.slice()
+      const closed = await m.tool('a2a_route', m.O, { team: 'dsh/b1111111', message: 'new ordinary route while closed', async: true })
+      expect(String(closed.error)).toContain('member-accept-off')
+      expect(m.M.steered).toEqual(beforeClosedRoute)
+
       // No session was opened for any ticket.
       expect(m.agents.roots().length).toBe(sessionsBefore)
     } finally { await m.dispose() }

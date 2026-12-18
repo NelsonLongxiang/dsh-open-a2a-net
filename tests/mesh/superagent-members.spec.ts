@@ -334,10 +334,14 @@ describe('GET /__dsh_a2a/superagent/members (#1031)', () => {
       expect(body.members.find(m => m.sessionId === M1_ID)?.accepting).toBe(false)
       const resolve = f.ctx.waterfall.bind(f.ctx) as (name: string, id: string, next: () => Promise<unknown>) => Promise<unknown>
       const next = vi.fn(async () => 'activated')
-      await expect(resolve('schedule/resolve-agent', M1_ID, next)).rejects.toThrow('turned off new work')
+      const injected: string[] = ['previously queued reminder']
+      const scheduled = async (text: string) => { await resolve('schedule/resolve-agent', M1_ID, next); injected.push(text) }
+      await expect(scheduled('new reminder')).rejects.toThrow('turned off new work')
       expect(next).not.toHaveBeenCalled()
+      expect(injected).toEqual(['previously queued reminder'])
       expect((await switchMember('on', owner)).status).toBe(200)
-      await expect(resolve('schedule/resolve-agent', M1_ID, next)).resolves.toBe('activated')
+      await scheduled('new reminder')
+      expect(injected).toEqual(['previously queued reminder', 'new reminder'])
     } finally { await f.dispose() }
   })
 

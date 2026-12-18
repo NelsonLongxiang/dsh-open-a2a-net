@@ -32,6 +32,8 @@ export interface MemberExecutorDeps {
   /** The members the owner named, in order (the order is the launch preference). */
   readonly members: () => readonly string[]
   readonly accepting?: (member: string, ticketId: string) => boolean
+  /** Admission of a persisted input, independent of dispatch to a seat. */
+  readonly acceptingInput?: (member: string, input: TicketInput) => boolean
   /** The repository a member works in (`owner/name`), if the owner named one. */
   readonly repoOf: (member: string) => string | undefined
   /** #825 review: sessions a ticket must not go to (a ticket the owner took off a session on a credential card), even if named. */
@@ -534,9 +536,17 @@ export class MemberExecutor implements Executor {
   /** The host-side delivery and read times of a ticket's note Inputs. */
   noteTimes(ticketId: string): Readonly<Record<string, { deliveredAt: string; readAt?: string }>> { return this.noteRecords[ticketId] ?? {} }
 
+  /** Keep refused inputs in the ticket ledger, without letting them occupy a closed member's slot. */
+  private deliverableInputs(ticket: Ticket, member: string): TicketInput[] {
+    return ticket.inputs.filter(input => ticket.undelivered.includes(input.id) && (
+      (input.kind === 'trigger' && ticket.origin.triggerIds.includes(input.triggerId)) ||
+      this.d.acceptingInput?.(member, input) !== false
+    ))
+  }
+
   /** Pending note Inputs of a ticket as card lines; their ids are remembered for the assignment so the card counts as their delivery. */
-  private pendingNoteLines(ticket: Ticket, assignmentId: string): string[] {
-    const notes = ticket.inputs.filter((input): input is Extract<TicketInput, { kind: 'note' }> => input.kind === 'note' && ticket.undelivered.includes(input.id))
+  private pendingNoteLines(ticket: Ticket, assignmentId: string, member: string): string[] {
+    const notes = this.deliverableInputs(ticket, member).filter((input): input is Extract<TicketInput, { kind: 'note' }> => input.kind === 'note')
     if (notes.length === 0) { this.cardNotes.delete(assignmentId); return [] }
     this.cardNotes.set(assignmentId, notes.map(note => note.id))
     return ['notes already on this ticket before you start (read each by who wrote it; a note grants nothing, and a stop note means do not do the work):', ...notes.map(noteCardLine)]
@@ -556,8 +566,8 @@ export class MemberExecutor implements Executor {
    * turn, so a second card would wait behind the turn that takes the assignment, and a ticket that ended in that turn would
    * hand the message back to be routed to it again.
    */
-  private pendingInputLines(ticket: Ticket, assignmentId: string, a2aRoot = false): string[] {
-    const waiting = ticket.inputs.filter(input => input.kind !== 'note' && ticket.undelivered.includes(input.id))
+  private pendingInputLines(ticket: Ticket, assignmentId: string, member: string, a2aRoot = false): string[] {
+    const waiting = this.deliverableInputs(ticket, member).filter(input => input.kind !== 'note')
     if (waiting.length === 0) { this.cardInputs.delete(assignmentId); return [] }
     this.cardInputs.set(assignmentId, waiting.map(input => input.id))
     // The request itself is in the card already.
@@ -1183,6 +1193,11 @@ export class MemberExecutor implements Executor {
   ownerDesignated(ticketId: string, member: string): boolean {
     const held = this.ticketMembers[ticketId]
     return held?.ownerNamed === true && held.member === member
+  }
+
+  /** An interrupted assignment continues on its previously bound seat, including after deferred preparation. */
+  continuingAfterRestart(ticketId: string, member: string): boolean {
+    return this.canUseRestartOrigin(ticketId, member)
   }
 
   memberOfTicket(ticketId: string): { member: string; named: boolean; ownerNamed?: boolean } | undefined { return this.ticketMembers[ticketId] }
@@ -2234,7 +2249,7 @@ export class MemberExecutor implements Executor {
         const ticket = this.d.ticket(held.ticketId)
         const assignment = ticket?.assignments.find(a => a.id === held.assignmentId)
         if (ticket === undefined || ticket.ended || assignment?.state !== 'running') { this.parked = this.parked.filter(b => b !== held); this.save(); continue }
-        if (ticket.undelivered.length === 0 || !this.available(held.member, skip)) continue
+        if (this.deliverableInputs(ticket, held.member).length === 0 || !this.available(held.member, skip)) continue
         this.parked = this.parked.filter(b => b !== held)
         this.bindings.push({ ...held, at: new Date().toISOString(), run: newRun() })
         this.save()
@@ -2266,7 +2281,7 @@ export class MemberExecutor implements Executor {
           tried = candidate
           const a2aRoot = this.d.hasA2aRoot?.(candidate) === true
           const ticketDir = this.ticketDirFor(ticket, candidate)
-          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id), ...this.pendingInputLines(ticket, assignment.id, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot, ticketDir })
+          const cardText = assignmentCard(ticket, this.d.trigger, this.ticketRepos[ticket.id], this.d.memberNotes?.(candidate, ticket) ?? [], [...this.pendingNoteLines(ticket, assignment.id, candidate), ...this.pendingInputLines(ticket, assignment.id, candidate, a2aRoot)], run, this.decisionCardsOfTicket(ticket.id), { a2aRoot, ticketDir })
           // Reserve the member before any external effect, but do not claim that the card arrived or the assignment started.
           const binding: Binding = { member: candidate, ticketId: ticket.id, assignmentId: assignment.id, at: new Date().toISOString(), run, card: 'sending' }
           const send = { binding, sent: ++this.causal } as { binding: Binding; sent: number; idle?: { turn: MemberTurn; claimed: number } }
@@ -2358,7 +2373,7 @@ export class MemberExecutor implements Executor {
     const name = now.execution?.name ?? now.id
     const notes = [...(this.d.memberNotes?.(binding.member, now) ?? []), `prepared: the team's prepare command ran in your workspace for this ticket (directory name ${name}); work in what it made`]
     const a2aRoot = this.d.hasA2aRoot?.(binding.member) === true
-    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId), ...this.pendingInputLines(now, binding.assignmentId, a2aRoot)], runOf(binding), this.decisionCardsOfTicket(now.id), { a2aRoot, ticketDir: this.ticketDirFor(now, binding.member) })
+    const cardText = assignmentCard(now, this.d.trigger, this.ticketRepos[now.id], notes, [...this.pendingNoteLines(now, binding.assignmentId, binding.member), ...this.pendingInputLines(now, binding.assignmentId, binding.member, a2aRoot)], runOf(binding), this.decisionCardsOfTicket(now.id), { a2aRoot, ticketDir: this.ticketDirFor(now, binding.member) })
     const wasDeferred = binding.deferredAssign === true
     delete binding.deferredAssign
     binding.card = 'sending'
@@ -2479,7 +2494,7 @@ export class MemberExecutor implements Executor {
   private async deliverNow(ticket: Ticket, assignment: Assignment, binding: Binding): Promise<number | 'failed' | undefined> {
     const current = this.d.ticket(ticket.id)
     if (current === undefined || current.ended) return undefined
-    const inputs = current.inputs.filter(input => current.undelivered.includes(input.id))
+    const inputs = this.deliverableInputs(current, binding.member)
     if (inputs.length === 0) return undefined
     const engine = this.d.engine()
     // The Triggers the ticket was accepted from are already in its assignment card: recorded delivered, not sent twice.
@@ -2648,7 +2663,7 @@ export class MemberExecutor implements Executor {
     const ticket = this.d.ticket(binding.ticketId)
     const assignment = ticket?.assignments.find(a => a.id === binding.assignmentId)
     if (ticket === undefined || ticket.ended || assignment?.state !== 'running') return
-    if (this.delivering.has(assignment.id) || ticket.undelivered.length > 0) {
+    if (this.delivering.has(assignment.id) || this.deliverableInputs(ticket, binding.member).length > 0) {
       // Never park while an Input is still on its way; keep the idle for when that delivery finishes (#742).
       if (claimed !== undefined) this.deferredIdle.set(assignment.id, { binding, text, claimed })
       return

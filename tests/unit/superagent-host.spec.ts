@@ -826,11 +826,13 @@ describe('a member\'s turn: silent ends, failures, handoffs and stale reports', 
     } finally { await m.h.stop() }
   })
 
-  it('a failed turn fails the ticket for a person; a passing failure goes on after a backoff', async () => {
-    const m = await team()
+  it.each([true, false])('a failed turn fails the ticket for a person; a passing failure goes on after a backoff (accepting=%s)', async accepting => {
+    let on = true
+    const m = await team({ memberAccepting: () => on })
     try {
       const one = m.accept('第一', '一')
       await vi.waitFor(() => { expect(m.cards('[superagent assignment]')).toHaveLength(1) })
+      on = accepting
       vi.useFakeTimers({ toFake: ['setTimeout'] })
       m.h.memberFailed('session-a', new Error('429 rate limit'))
       m.h.memberIdle('session-a') // the idle that follows a failure ends nothing while the retry waits
