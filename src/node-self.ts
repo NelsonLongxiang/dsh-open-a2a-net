@@ -554,10 +554,26 @@ export type SelfUpdateResult =
   | { ok: true; version: number; sha256: string }
   | { ok: false; error: string; next?: string; queued?: string; code?: string; current_sha256?: string }
 
-function selfUpdateWriteNext(code: string, currentSha: string): string {
-  if (code === 'conflict') return `Re-read your latest a2a:node:self mutable layer and retry node_update_self with expected_sha256="${currentSha}".`
+function selfUpdateWriteNext(code: string, error: string, currentSha: string): string {
+  if (code === 'conflict') {
+    if (error.includes('repair it or roll back')) {
+      return 'Ask the owner to repair or roll back the node mutable layer on the host Nodes page before retrying node_update_self.'
+    }
+    return `Re-read your latest a2a:node:self mutable layer and retry node_update_self with expected_sha256="${currentSha}".`
+  }
   if (code === 'not-found') return 'Ask the owner to verify this node still exists on the host Nodes page before retrying.'
-  if (code === 'bad-request' || code === 'too-large') return `Trim the section text to at most ${String(QUOTA.mutableSection)} characters and retry node_update_self with expected_sha256="${currentSha}".`
+  if (code === 'quota') {
+    if (error.includes('in total')) {
+      return `Shorten this section or other mutable sections so the combined mutable layer is at most ${String(QUOTA.mutable)} characters, then retry node_update_self with expected_sha256="${currentSha}".`
+    }
+    return `Trim the section text to at most ${String(QUOTA.mutableSection)} characters and retry node_update_self with expected_sha256="${currentSha}".`
+  }
+  if (code === 'bad-request') {
+    if (/\breason\b/i.test(error)) {
+      return 'Pass a non-empty reason of at most 500 characters summarizing why the section changed and retry node_update_self.'
+    }
+    return 'Fix the invalid argument named in the error above and retry node_update_self.'
+  }
   return 'Re-read your a2a:node:self context, fix the cause above, and retry or ask the owner to update the node notes directly.'
 }
 
@@ -634,7 +650,7 @@ export function selfUpdate(d: SelfUpdateDeps, node: string, session: string, age
     }
   }
   const written = d.store.writeLayer(node, 'mutable', { [section]: args.text }, { expectedSha: expected, reason, by: `node:${session}`, via: 'node-tool' })
-  if (!written.ok) return { ok: false, code: written.code, current_sha256: current, error: written.error, next: selfUpdateWriteNext(written.code, current) }
+  if (!written.ok) return { ok: false, code: written.code, current_sha256: current, error: written.error, next: selfUpdateWriteNext(written.code, written.error, current) }
   d.onWritten(session, written.value, section)
   return { ok: true, version: written.value.version, sha256: written.value.sha256 }
 }

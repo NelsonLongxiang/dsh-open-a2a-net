@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { selfUpdate, selfUpdateTool } from '../../src/node-self.ts'
+import { NodeStore, QUOTA } from '../../src/node-store.ts'
 import { createBlueprintHandlers, registerBuilderIssueTools } from '../../src/superagent/host/builder-tools.ts'
 import { registerSuperagentTools, routeItem, splitRequest } from '../../src/superagent/host/tools.ts'
 import { TeamMcpTools } from '../../src/superagent/host/team-mcp-tools.ts'
@@ -111,6 +112,104 @@ describe('#282 remaining model tool refusals include actionable next', () => {
     const rendered = tool.output.render({}, conflict)
     expect(rendered[0].text).toContain('下一步：')
     expect(rendered[0].text).toContain('abc123')
+  })
+
+  it('node_update_self maps real NodeStore writeLayer errors (reason>500, section/total quota, not-found, conflict) accurately', () => {
+    const store = new NodeStore('')
+    const created = store.create({ name: 'node-alpha', role: ['dev'], teams: ['dsh/canvas/t1'] }, 'owner')
+    expect(created.ok).toBe(true)
+
+    const deps = {
+      store,
+      taint: { of: () => '', mark: () => {} },
+      queue: { add: () => ({ ok: true, value: { id: 'q-1' } }) },
+      events: () => [{ type: 'user/message', data: { source: { kind: 'user' } } }],
+      now: () => '2026-12-18T01:00:00Z',
+      onWritten: () => {},
+    } as any
+
+    const sha0 = store.get('node-alpha')!.prompt.mutable_sha256
+
+    // bad-request: reason > 500 chars must advise shortening reason, NOT trimming section text
+    const longReason = selfUpdate(deps, 'node-alpha', 's1', {}, {
+      section: '当前状态',
+      text: 'short ok text',
+      reason: 'r'.repeat(501),
+      expected_sha256: sha0,
+    })
+    expect(longReason.ok).toBe(false)
+    if (!longReason.ok) {
+      expect(longReason.code).toBe('bad-request')
+      expect(longReason.next).toMatch(/reason/i)
+      expect(longReason.next).toContain('500')
+      expect(longReason.next).not.toMatch(/Trim the section text/i)
+    }
+
+    // quota: single section exceeds QUOTA.mutableSection
+    const tooLongSection = selfUpdate(deps, 'node-alpha', 's1', {}, {
+      section: '当前状态',
+      text: 'x'.repeat(QUOTA.mutableSection + 1),
+      reason: 'section overflow',
+      expected_sha256: sha0,
+    })
+    expect(tooLongSection.ok).toBe(false)
+    if (!tooLongSection.ok) {
+      expect(tooLongSection.code).toBe('quota')
+      expect(tooLongSection.next).toContain(String(QUOTA.mutableSection))
+      expect(tooLongSection.next).toContain(`expected_sha256="${sha0}"`)
+    }
+
+    // Populate 3 sections with 950 chars each (2850 total), then push 4th section with 200 chars -> exceeds QUOTA.mutable (3000)
+    const fill1 = store.writeLayer('node-alpha', 'mutable', {
+      当前状态: 'a'.repeat(950),
+      执行要点: 'b'.repeat(950),
+      已知陷阱: 'c'.repeat(950),
+    }, { expectedSha: sha0, reason: 'seed three sections', by: 'owner', via: 'host-face' })
+    expect(fill1.ok).toBe(true)
+    const sha1 = store.get('node-alpha')!.prompt.mutable_sha256
+    expect(sha1).not.toBe('')
+
+    const totalQuota = selfUpdate(deps, 'node-alpha', 's1', {}, {
+      section: '当前重点',
+      text: 'd'.repeat(200),
+      reason: 'combined overflow',
+      expected_sha256: sha1,
+    })
+    expect(totalQuota.ok).toBe(false)
+    if (!totalQuota.ok) {
+      expect(totalQuota.code).toBe('quota')
+      expect(totalQuota.error).toContain('in total')
+      expect(totalQuota.next).toContain(String(QUOTA.mutable))
+      expect(totalQuota.next).toMatch(/combined mutable layer/i)
+      expect(totalQuota.next).toContain(`expected_sha256="${sha1}"`)
+    }
+
+    // conflict: stale expected_sha256 returns real current sha in next
+    const casConflict = selfUpdate(deps, 'node-alpha', 's1', {}, {
+      section: '当前重点',
+      text: 'ok',
+      reason: 'stale sha',
+      expected_sha256: 'stale-sha',
+    })
+    expect(casConflict.ok).toBe(false)
+    if (!casConflict.ok) {
+      expect(casConflict.code).toBe('conflict')
+      expect(casConflict.current_sha256).toBe(sha1)
+      expect(casConflict.next).toContain(`expected_sha256="${sha1}"`)
+    }
+
+    // not-found: missing node
+    const missingNode = selfUpdate(deps, 'ghost-node', 's1', {}, {
+      section: '当前状态',
+      text: 'ok',
+      reason: 'missing',
+      expected_sha256: '',
+    })
+    expect(missingNode.ok).toBe(false)
+    if (!missingNode.ok) {
+      expect(missingNode.code).toBe('not-found')
+      expect(missingNode.next).toMatch(/Nodes page/i)
+    }
   })
 
   it('builder blueprint & issue tools return actionable next on every refusal path', async () => {
@@ -327,12 +426,27 @@ describe('#282 remaining CLI refusals include actionable next', () => {
     await new Promise<void>(r => redirectServer.listen(0, '127.0.0.1', () => r()))
     const redirectPort = (redirectServer.address() as { port: number }).port
 
+    const hangingRes: Array<import('node:http').ServerResponse> = []
+    const slowServer = createServer((_req, res) => {
+      hangingRes.push(res)
+    })
+    await new Promise<void>(r => slowServer.listen(0, '127.0.0.1', () => r()))
+    const slowPort = (slowServer.address() as { port: number }).port
+
+    // Allocate and immediately close a loopback port so connections fail with ECONNREFUSED.
+    const deadServer = createServer((_req, res) => res.end())
+    await new Promise<void>(r => deadServer.listen(0, '127.0.0.1', () => r()))
+    const deadPort = (deadServer.address() as { port: number }).port
+    await new Promise<void>(r => deadServer.close(() => r()))
+
     const daemon = await startUserServe({
       port: 0,
       tokenFile,
       readBook: () => ({
         homes: {
           [`http://127.0.0.1:${String(redirectPort)}`]: { name: 'redir', token: 'dshod_aaaaaaaaaaaaaaaaaaaaaaaa', expiresAt: null },
+          [`http://127.0.0.1:${String(slowPort)}`]: { name: 'slow', token: 'dshod_dddddddddddddddddddddddd', expiresAt: null },
+          [`http://127.0.0.1:${String(deadPort)}`]: { name: 'down', token: 'dshod_eeeeeeeeeeeeeeeeeeeeeeee', expiresAt: null },
           'http://127.0.0.1:1': { name: 'dup', token: 'dshod_bbbbbbbbbbbbbbbbbbbbbbbb', expiresAt: null },
           'http://127.0.0.1:2': { name: 'dup', token: 'dshod_cccccccccccccccccccccccc', expiresAt: null },
         },
@@ -377,6 +491,11 @@ describe('#282 remaining CLI refusals include actionable next', () => {
       expect(redir.code).toBe('upstream-redirect')
       expect(redir.next).toMatch(/direct final URL/i)
 
+      const unreachable = await fetch(`${daemon.url}/nodes/down/sessions`, { headers: auth }).then(r => r.json()) as Record<string, unknown>
+      expect(unreachable.ok).toBe(false)
+      expect(unreachable.code).toBe('upstream-unreachable')
+      expect(unreachable.next).toMatch(/a2a-net user nodes.*a2a-net status/i)
+
       const badEventsParam = await fetch(`${daemon.url}/events?mode=bogus`, { headers: auth }).then(r => r.json()) as Record<string, unknown>
       expect(badEventsParam.ok).toBe(false)
       expect(badEventsParam.code).toBe('bad-param')
@@ -386,9 +505,18 @@ describe('#282 remaining CLI refusals include actionable next', () => {
       expect(eventsUnknown.ok).toBe(false)
       expect(eventsUnknown.code).toBe('unknown-node')
       expect(eventsUnknown.next).toMatch(/GET \/nodes|user pair/i)
+
+      const pollTimeoutRes = await fetch(`${daemon.url}/nodes/slow/events?mode=poll&timeoutMs=50`, { headers: auth })
+      expect(pollTimeoutRes.status).toBe(504)
+      const pollTimeout = await pollTimeoutRes.json() as Record<string, unknown>
+      expect(pollTimeout.ok).toBe(false)
+      expect(pollTimeout.code).toBe('poll-timeout')
+      expect(pollTimeout.next).toMatch(/timeoutMs.*GET \/nodes.*a2a-net status/i)
     } finally {
+      for (const res of hangingRes) res.destroy()
       await daemon.close()
       await new Promise<void>(r => redirectServer.close(() => r()))
+      await new Promise<void>(r => slowServer.close(() => r()))
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -404,15 +532,47 @@ describe('#282 remaining CLI refusals include actionable next', () => {
     expect((plan.nodes[0] as any).next).toMatch(/a2a-net user state/i)
     expect(planLines(plan).join('\n')).toContain('next:')
 
-    const badHost = judgeHost({ ok: false, home: 'http://127.0.0.1:19999', code: 'unreachable', error: 'down' }, Date.UTC(2026, 11, 18))
+    const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0)
+    const badHost = judgeHost({ ok: false, home: 'http://127.0.0.1:19999', code: 'unreachable', error: 'down' }, nowMs)
     expect(badHost.verdict).toBe('UNKNOWN')
     expect((badHost as any).next).toMatch(/a2a-net user state/i)
+
+    const cleanDays = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(nowMs - (i + 1) * 86_400_000).toISOString().slice(0, 10)
+      return { day: d, legacy: 0, unbound: 0, boundMiss: 0 }
+    })
+    const cleanBody = {
+      version: '0.8.0',
+      boundMissRecent: [],
+      originClaimSources: { since: '2026-12-01T00:00:00Z', sources: [], uncountable: [], dropped: 0 },
+      originClaimWindow: { since: '2026-12-01', zeroStreakDays: 7, persisted: true, days: cleanDays },
+    }
+    const drainingDays = cleanDays.map((d, i) => i === 0 ? { ...d, unbound: 2 } : d)
+    const drainingHost = judgeHost({
+      ok: true,
+      home: 'http://127.0.0.1:19998',
+      body: {
+        ...cleanBody,
+        originClaimWindow: { since: '2026-12-01', zeroStreakDays: 0, persisted: true, days: drainingDays },
+      },
+    }, nowMs)
+    expect(drainingHost.verdict).toBe('DRAINING')
+    expect((drainingHost as any).next).toMatch(/Fix or drain.*7 clean UTC days.*a2a-net user window/i)
+
+    const unverifiedWin = await collectWindow({
+      bases: ['http://127.0.0.1:19997'],
+      expected: null,
+      read: async () => ({ ok: true, home: 'http://127.0.0.1:19997', body: cleanBody }),
+      now: () => nowMs,
+    })
+    expect(unverifiedWin.verdict).toBe('UNVERIFIED')
+    expect((unverifiedWin as any).next).toMatch(/--expect.*a2a-net user window --all --expect/i)
 
     const win = await collectWindow({
       bases: ['http://127.0.0.1:19999'],
       expected: null,
       read: async () => ({ ok: false, home: 'http://127.0.0.1:19999', code: 'unreachable', error: 'down' }),
-      now: () => Date.UTC(2026, 11, 18),
+      now: () => nowMs,
     })
     expect(win.ok).toBe(false)
     expect((win as any).next).toMatch(/Resolve every DRAINING or UNKNOWN/i)
@@ -432,12 +592,12 @@ describe('#282 remaining CLI refusals include actionable next', () => {
     try {
       const badServe = await runCli(['serve', '--config', join(dir, 'nope.json')], dir)
       expect(badServe.status).toBe(2)
-      expect(badServe.stderr).toContain('[serve] next:')
+      expect(badServe.stderr).toMatch(/\[serve\] next: verify the file exists and holds valid JSON.*a2a-net serve --config/)
 
       const emptySkillsDir = join(dir, 'empty-skills')
       const noSkills = await runCli(['skills', '--root', emptySkillsDir], dir)
       expect(noSkills.status).toBe(1)
-      expect(noSkills.stderr).toContain('[skills] next:')
+      expect(noSkills.stderr).toMatch(/\[skills\] next: check A2A_CLI_HOME.*a2a-net skills/)
 
       const badTokFile = join(dir, 'bad.tok')
       writeFileSync(badTokFile, 'not-a-delegate-token\n', 'utf8')
@@ -476,24 +636,58 @@ describe('#282 remaining CLI refusals include actionable next', () => {
     }
   })
 
-  it('every a2a-net command cited in remaining CLI/tool next hints is a real CLI command', () => {
-    const topCommands = new Set(['init', 'whoami', 'publish', 'revoke', 'status', 'teams', 'tasks', 'route', 'receipt', 'tell-host', 'inbox', 'admission', 'file', 'user', 'doctor', 'node', 'superagent', 'skills', 'pi', 'serve', 'ticket'])
-    const userSubs = new Set(['issue', 'import', 'pair', 'nodes', 'serve', 'list', 'delegates', 'revoke', 'node', 'builder', 'window', 'teams', 'watch', 'ticket', 'state', 'score', 'decisions', 'decide', 'answer', 'request', 'session', 'sessions', 'context', 'stop'])
-    const fileSubs = new Set(['send', 'fetch', 'grants', 'revoke'])
-    const piSubs = new Set(['install'])
-    const files = [
+  it('every a2a-net CLI command and model tool name cited in remaining CLI/tool next hints is real', () => {
+    // Derive real CLI commands directly from cli/a2a.mjs dispatch rather than a hand-written table.
+    const cliSrc = readFileSync(resolve('cli/a2a.mjs'), 'utf8')
+    const topCommands = new Set<string>()
+    for (const m of cliSrc.matchAll(/if\s*\(\s*cmd\s*===\s*'([a-z-]+)'/g)) {
+      topCommands.add(m[1]!)
+    }
+    expect(topCommands.size).toBeGreaterThanOrEqual(15)
+
+    function extractSubcommands(fnName: string): Set<string> {
+      const start = cliSrc.indexOf(`function ${fnName}(`)
+      expect(start, `missing ${fnName} in cli/a2a.mjs`).toBeGreaterThanOrEqual(0)
+      const tail = cliSrc.slice(start + 1)
+      const nextCmd = tail.search(/\n(?:async )?function cmd[A-Z]/)
+      const slice = nextCmd >= 0 ? cliSrc.slice(start, start + 1 + nextCmd) : cliSrc.slice(start)
+      const subs = new Set<string>()
+      for (const m of slice.matchAll(/sub\s*(?:===|!==)\s*'([a-z-]+)'/g)) subs.add(m[1]!)
+      return subs
+    }
+    const userSubs = extractSubcommands('cmdUser')
+    const superagentSubs = extractSubcommands('cmdSuperagent')
+    const fileSubs = new Set<string>()
+    const fileStart = cliSrc.indexOf("if (cmd === 'file')")
+    const fileSlice = cliSrc.slice(fileStart, cliSrc.indexOf('\n  if (cmd ===', fileStart + 1))
+    for (const m of fileSlice.matchAll(/sub\s*===\s*'([a-z-]+)'/g)) fileSubs.add(m[1]!)
+    const piSubs = extractSubcommands('cmdPi')
+    expect(userSubs.has('window')).toBe(true)
+    expect(userSubs.has('state')).toBe(true)
+    expect(fileSubs.has('send')).toBe(true)
+    expect(piSubs.has('install')).toBe(true)
+
+    // Scan ALL `a2a-net <cmd> [sub]` citations across touched CLI & src files (not just same-line `next`).
+    const cliFiles = [
       'cli/a2a.mjs', 'cli/user-serve.mjs', 'cli/user-serve-events.mjs',
       'cli/user-plan.mjs', 'cli/user-window.mjs', 'cli/net-doctor.mjs', 'cli/serve.mjs',
-      'src/node-self.ts', 'src/tools/info.ts',
+      'src/node-self.ts', 'src/sdk/user.ts', 'src/tools/info.ts',
     ]
-    for (const rel of files) {
+    let cliRefsChecked = 0
+    for (const rel of cliFiles) {
       const src = readFileSync(resolve(rel), 'utf8')
-      for (const m of src.matchAll(/next[:\s][^\n]*a2a-net\s+([a-z-]+)(?:\s+([a-z-]+))?/g)) {
+      for (const m of src.matchAll(/\ba2a-net\s+([a-z-]+)(?:\s+([a-z-]+))?/g)) {
         const cmd = m[1]!
         const sub = m[2]
+        // Ignore non-command prose labels (`a2a-net node on ...`, `a2a-net mailbox <handle>:`, `[a2a-net cli report]`).
+        if ((cmd === 'node' && (sub === 'on' || sub === undefined)) || cmd === 'mailbox' || cmd === 'cli') continue
+        cliRefsChecked++
         expect(topCommands.has(cmd), `${rel}: unknown CLI command a2a-net ${cmd}`).toBe(true)
         if (cmd === 'user' && sub !== undefined && !sub.startsWith('-')) {
           expect(userSubs.has(sub), `${rel}: unknown user subcommand a2a-net user ${sub}`).toBe(true)
+        }
+        if (cmd === 'superagent' && sub !== undefined && !sub.startsWith('-')) {
+          expect(superagentSubs.has(sub), `${rel}: unknown superagent subcommand a2a-net superagent ${sub}`).toBe(true)
         }
         if (cmd === 'file' && sub !== undefined && !sub.startsWith('-')) {
           expect(fileSubs.has(sub), `${rel}: unknown file subcommand a2a-net file ${sub}`).toBe(true)
@@ -503,5 +697,41 @@ describe('#282 remaining CLI refusals include actionable next', () => {
         }
       }
     }
+    expect(cliRefsChecked).toBeGreaterThan(20)
+
+    // Derive real registered model tool names from src/ and verify every tool name cited in `next` strings exists.
+    const toolDefFiles = [
+      'src/tools/info.ts', 'src/tools/act.ts', 'src/tools/files.ts',
+      'src/tools/host-quiet.ts', 'src/tools/task-read.ts',
+      'src/node-self.ts',
+      'src/superagent/host/tools.ts', 'src/superagent/host/builder-tools.ts',
+    ]
+    const registeredTools = new Set<string>(['a2a', 'a2a_ticket_ack', 'a2a_ticket_handback'])
+    for (const rel of toolDefFiles) {
+      const src = readFileSync(resolve(rel), 'utf8')
+      for (const m of src.matchAll(/\bname:\s*'((?:a2a|superagent|node_update_self)[a-z_]*)'/g)) {
+        registeredTools.add(m[1]!)
+      }
+    }
+    expect(registeredTools.size).toBeGreaterThanOrEqual(30)
+
+    const toolNextFiles = [
+      'src/node-self.ts', 'src/tools/info.ts',
+      'src/superagent/host/tools.ts', 'src/superagent/host/builder-tools.ts',
+      'src/superagent/host/team-mcp-tools.ts', 'src/superagent/host/progressive-wiring.ts',
+    ]
+    let toolRefsChecked = 0
+    for (const rel of toolNextFiles) {
+      const src = readFileSync(resolve(rel), 'utf8')
+      for (const m of src.matchAll(/next\s*:\s*(?:'([^']*)'|`([^`]*)`)|return\s+(?:'([^']*)'|`([^`]*)`)/g)) {
+        const text = m[1] ?? m[2] ?? m[3] ?? m[4] ?? ''
+        for (const tm of text.matchAll(/\b((?:a2a_|superagent_|node_update_self)[a-z0-9_]*)\b/g)) {
+          const cited = tm[1]!
+          toolRefsChecked++
+          expect(registeredTools.has(cited), `${rel}: unknown tool name "${cited}" in next hint "${text}"`).toBe(true)
+        }
+      }
+    }
+    expect(toolRefsChecked).toBeGreaterThan(20)
   })
 })
