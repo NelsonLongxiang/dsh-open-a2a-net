@@ -34,14 +34,26 @@ export function registerTaskRead(d: TaskReadDeps): void {
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args: unknown, value: Record<string, unknown>) => [{ type: 'text', text: value.ok === true ? `Task ${String(value.task_id)} from ${String(value.from)}:\n${String(value.text)}` : `Task text unavailable: ${String(value.error)}` }],
+      render: (_args: unknown, value: Record<string, unknown>) => [{
+        type: 'text',
+        text: value.ok === true
+          ? `Task ${String(value.task_id)} from ${String(value.from)}:\n${String(value.text)}`
+          : `Task text unavailable: ${String(value.error)}${typeof value.next === 'string' && value.next.trim() !== '' ? `\nNext: ${value.next.trim()}` : ''}`,
+      }],
     },
     presentCall: (args: { task_id?: unknown }) => ({ card: 'generic', title: `A2A task read ${String(args.task_id)}`, kind: 'other', rawInput: args }),
     execute: async (args: { task_id: string }, exec: { agent?: { id: unknown } }): Promise<Record<string, JsonValue>> => {
       const taskId = String(args.task_id ?? '').trim()
       const me = exec.agent === undefined ? '' : String(exec.agent.id)
       const body = me === '' || taskId === '' ? undefined : d.taskBodies.read(taskId, me)
-      if (body === undefined) return { ok: false, code: 'not-found', error: 'no kept text of that task was delivered to this session (unknown, another session\'s, or older than 72 hours)' }
+      if (body === undefined) {
+        return {
+          ok: false,
+          code: 'not-found',
+          error: 'no kept text of that task was delivered to this session (unknown, another session\'s, or older than 72 hours)',
+          next: 'call a2a_tasks to list task ids delivered to this session (kept for 72 hours) and pass a matching task_id',
+        }
+      }
       d.markConsumed(taskId)
       return { ok: true, task_id: body.taskId, from: body.from, received_at: new Date(body.at).toISOString(), text: body.text, ...(body.truncated ? { truncated: true } : {}) }
     },

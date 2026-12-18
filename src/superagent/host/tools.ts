@@ -381,12 +381,12 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
     execute: async (args: { ticket_id: string; state: string; summary: string; confirm?: boolean; deliverable?: unknown; delivery_evidence?: { head?: string; base?: string; tree?: string; verdict?: string }; run_id?: string; question?: string; answers?: string; pull_request?: string; options?: string[]; recommended?: string; level?: string; inputs?: Record<string, unknown>; files?: string[]; file_to?: string; delivery_key?: string; ygl?: string[]; peer_channel?: { to?: string } }, exec): Promise<Record<string, JsonValue>> => {
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
-      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named' }
-      if (!['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'].includes(args.state)) return { ok: false, code: 'state', error: 'state must be progress, waiting, ready, blocked, failed or dropped' }
+      if (h === undefined || me === undefined || h.roleOf(me) !== 'member') return { ok: false, code: 'not-member', error: 'a2a_ticket_report serves only the superagent team members the owner named', next: 'use a2a_ticket_report only from a session enrolled as a superagent team member on this host' }
+      if (!['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped'].includes(args.state)) return { ok: false, code: 'state', error: 'state must be progress, waiting, ready, blocked, failed or dropped', next: 'pass state as one of: progress, waiting, ready, blocked, failed, dropped' }
       const ticketId = str(args.ticket_id)
-      if (ticketId === undefined) return { ok: false, code: 'missing', error: 'ticket_id is required: the id on the ticket\'s assignment card' }
+      if (ticketId === undefined) return { ok: false, code: 'missing', error: 'ticket_id is required: the id on the ticket\'s assignment card', next: 'call a2a_ticket_read with kind "mine" or read the ticket assignment card to get ticket_id, then retry' }
       const said = str(args.summary)
-      if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required' }
+      if (said === undefined) return { ok: false, code: 'missing', error: 'summary is required', next: 'pass a non-empty summary describing what was done or what blocks this ticket' }
       // #965 T08: bind strictly to the host-recognized runtime turn run (NEVER scan prompt text or let caller forge run_id).
       const execTurn = (() => {
         const direct = (exec as { turn?: unknown }).turn
@@ -410,7 +410,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       let deliveryEvidence: { readonly head?: string; readonly base?: string; readonly tree?: string; readonly verdict?: string } | undefined
       if (rawEv !== undefined) {
         if (rawEv === null || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
-          return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree and verdict' }
+          return { ok: false, code: 'delivery-evidence', error: 'delivery_evidence must be an object with head, base, tree and verdict', next: 'pass delivery_evidence as an object { head, base, tree, verdict } or omit it' }
         }
         deliveryEvidence = {
           ...(rawEv.head !== undefined ? { head: rawEv.head } : {}),
@@ -421,11 +421,13 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       }
       if (args.peer_channel !== undefined) {
         if (typeof args.peer_channel?.to !== 'string' || args.question !== undefined || args.options !== undefined || args.level !== undefined ||
-          args.inputs !== undefined || args.files !== undefined || args.file_to !== undefined || args.delivery_key !== undefined || args.recommended !== undefined || args.pull_request !== undefined || args.deliverable !== undefined || args.delivery_evidence !== undefined) return { ok: false, code: 'peer-channel-arguments' }
+          args.inputs !== undefined || args.files !== undefined || args.file_to !== undefined || args.delivery_key !== undefined || args.recommended !== undefined || args.pull_request !== undefined || args.deliverable !== undefined || args.delivery_evidence !== undefined) {
+          return { ok: false, code: 'peer-channel-arguments', next: 'send peer_channel: { to: "<member>" } by itself without question/options/files/pull_request/deliverable fields' }
+        }
         return json(await h.proposePeerChannel(me, ticketId, args.peer_channel.to, said)) as Record<string, JsonValue>
       }
       const ygl = Array.isArray(args.ygl) ? args.ygl.map(id => String(id).trim()).filter(id => id !== '') : []
-      if (ygl.length > 40 || ygl.some(id => id.length > 120)) return { ok: false, code: 'ygl', error: 'ygl takes at most 40 ids of at most 120 characters' }
+      if (ygl.length > 40 || ygl.some(id => id.length > 120)) return { ok: false, code: 'ygl', error: 'ygl takes at most 40 ids of at most 120 characters', next: 'pass at most 40 ygl ids, each at most 120 characters' }
       const remind = h.settings.serves?.members.includes(me) === true ? undefined : h.yglReadyRefusal(me, ticketId, args.state, ygl)
       if (remind !== undefined) return json(remind) as Record<string, JsonValue>
       // The ids ride in the summary, so the router and the owner see what the ticket left in the team's memory.
@@ -436,18 +438,18 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const question = args.question === 'null' ? null : str(args.question)
       // A question reaches the owner as a decision card, so it must say what to decide between and what you would do (C1, C2).
       const decision = typeof question === 'string' ? parseDecision(args) : undefined
-      if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}` }
+      if (typeof decision === 'string') return { ok: false, code: 'decision', error: `a question for the owner is a decision card: ${decision}`, next: 'provide options (2–6 distinct items) and recommended (matching one option) alongside question' }
       // #888 D2: inputs belong to a question's options; without a question they are refused, as files are.
-      if (args.inputs !== undefined && args.inputs !== null && decision === undefined) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner' }
+      if (args.inputs !== undefined && args.inputs !== null && decision === undefined) return { ok: false, code: 'inputs', error: 'inputs go with a question for the owner', next: 'include question, options, and recommended when passing inputs, or omit inputs' }
       const serving = h.settings.serves?.members.includes(me) === true
       const wantFiles = Array.isArray(args.files) && args.files.length > 0
-      if (decision !== undefined && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
+      if (decision !== undefined && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments', next: 'omit file_to and delivery_key when attaching files to an owner decision question' }
       if (wantFiles && decision === undefined) {
-        if (serving || typeof args.file_to !== 'string') return { ok: false, code: 'files', error: 'ordinary files require this host and an already approved local file_to receiver' }
+        if (serving || typeof args.file_to !== 'string') return { ok: false, code: 'files', error: 'ordinary files require this host and an already approved local file_to receiver', next: 'pass file_to naming an approved local receiver on this host, or attach files to a decision question' }
         return json(await h.ticketFileHost.report(me, ticketId, args.state, summary, args.files, args.file_to, args.delivery_key, str(args.pull_request), str(args.answers), question === null ? null : undefined, args.deliverable, runId, deliveryEvidence)) as Record<string, JsonValue>
       }
-      if (!wantFiles && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments' }
-      if (wantFiles && serving) return { ok: false, code: 'files', error: 'files on a question go only to a team on this host' }
+      if (!wantFiles && (args.file_to !== undefined || args.delivery_key !== undefined)) return { ok: false, code: 'file-delivery-arguments', next: 'pass files[] alongside file_to/delivery_key, or omit file_to and delivery_key' }
+      if (wantFiles && serving) return { ok: false, code: 'files', error: 'files on a question go only to a team on this host', next: 'omit files when reporting from a remote serving member, or share the file reference in summary' }
       const staged = wantFiles ? h.stageCardFiles(me, args.files) : { ok: true as const, files: [] }
       if (!staged.ok) return json(staged) as Record<string, JsonValue>
       const report = { state: args.state as 'progress', summary, ...(args.deliverable !== undefined ? { deliverable: args.deliverable } : {}), ...(deliveryEvidence !== undefined ? { deliveryEvidence } : {}), ...(question !== undefined ? { question } : {}), ...(str(args.answers) !== undefined ? { answers: str(args.answers)! } : {}) }
@@ -892,7 +894,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       const h = host(exec)
       const me = exec.agent === undefined ? undefined : String((exec.agent as { id: unknown }).id)
       if (h !== undefined && me !== undefined && args.kind === 'decision-receipts') return json(h.observerDecisionReceipts(me, args.ticket_id)) as Record<string, JsonValue>
-      if (h === undefined || me === undefined || h.roleOf(me) !== 'member' || !h.settings.members.includes(me)) return { ok: false, code: 'not-member', error: 'a2a_ticket_read serves only the members on this host of a superagent team' }
+      if (h === undefined || me === undefined || h.roleOf(me) !== 'member' || !h.settings.members.includes(me)) return { ok: false, code: 'not-member', error: 'a2a_ticket_read serves only the members on this host of a superagent team', next: 'call a2a_ticket_read only from a local member session of this host\'s superagent team' }
       if (args.kind === 'card') return json(h.decisionCardStatus(me, args.card_id)) as Record<string, JsonValue>
       if (args.kind === 'peer-channels' || args.kind === 'peer-channel-audit') return json(h.peerChannelAdmin(me, args.kind === 'peer-channels' ? 'list' : 'audit', args.ticket_id)) as Record<string, JsonValue>
       if (args.kind === 'cards') return json(h.observerDecisionCards(me)) as Record<string, JsonValue>
@@ -914,16 +916,16 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.kind === 'mine') return { ok: true, tickets: mine().map(summary) }
       if (args.kind === 'ticket') {
         const id = String(args.ticket_id ?? '')
-        if (!observer && !mine().includes(id)) return { ok: false, code: 'not-yours', error: 'a member reads only the tickets it holds' }
+        if (!observer && !mine().includes(id)) return { ok: false, code: 'not-yours', error: 'a member reads only the tickets it holds', next: 'call a2a_ticket_read with kind "mine" to list the ticket ids currently assigned to this session' }
         const t = summary(id)
-        return t === null ? { ok: false, code: 'unknownTicket', error: 'no ticket has that id' } : { ok: true, ticket: t }
+        return t === null ? { ok: false, code: 'unknownTicket', error: 'no ticket has that id', next: 'call a2a_ticket_read with kind "mine" (or "team" for observers) to find a valid ticket_id' } : { ok: true, ticket: t }
       }
       // Design outbound-requests O3: an approver finds the waiting outbound cards here (live check: a member approver could not list them).
       if (args.kind === 'outbound') {
-        if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id); kind outbound is for that list' }
+        if (!(h.settings.approvers ?? []).includes(me)) return { ok: false, code: 'not-approver', error: 'In Team settings → approvers, the browser owner names local members or observers by their full session-… ID (a2a_whoami node.id); kind outbound is for that list', next: 'ask the owner to add your session id (from a2a_whoami) to Team settings → approvers, or use kind "mine"' }
         return { ok: true, cards: json(h.decisionCards().filter(card => card.source === 'outbound').map(card => ({ id: card.id, question: card.question, ...(card.reason !== undefined ? { reason: card.reason } : {}), by: card.by, at: card.at, options: card.options }))) }
       }
-      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, balance, scorecard, library, templates and interventions are for observers; a member reads kind mine or ticket' }
+      if (!observer) return { ok: false, code: 'not-observer', error: 'kind team, decisions, context, health, balance, scorecard, library, templates and interventions are for observers; a member reads kind mine or ticket', next: 'use kind "mine" or "ticket" for member reads, or call from the team observer session' }
       // The observer has no assignment card to name the team's ygl-trees project: kind team carries it (#762 review).
       // The ygl block comes before the tickets: the host prunes long tool results keeping the head, and the 3084 pilot's
       // observer lost ygl.project behind 50 tickets.
@@ -941,7 +943,7 @@ export function registerSuperagentTools(ctx: Context, teamOf: (sessionId: string
       if (args.kind === 'library' || args.kind === 'templates' || args.kind === 'interventions') {
         return json(await h.promptTemplates(args.kind, { ...(args.session_id !== undefined ? { session_id: String(args.session_id) } : {}), ...(args.since !== undefined ? { since: String(args.since) } : {}), ...(args.source !== undefined ? { source: String(args.source) } : {}), ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}) })) as Record<string, JsonValue>
       }
-      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, balance, scorecard, library, templates or interventions' }
+      return { ok: false, code: 'kind', error: 'kind must be mine, ticket, team, decisions, context, health, balance, scorecard, library, templates or interventions', next: 'pass kind as "mine" or "ticket" (members) or one of the observer kinds listed in error' }
     }),
   }))
 

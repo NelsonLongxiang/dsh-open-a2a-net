@@ -385,7 +385,7 @@ async function state(optional = false) {
   if (res.status === 401 || res.status === 403) die(keyHint(res.status))
   if (res.status !== 200) {
     if (optional) return { error: `state face ${String(res.status)} on ${home()}` }
-    die(`state face ${String(res.status)} on ${home()}`)
+    die(`state face ${String(res.status)} on ${home()}\n[state] next: check --home / $A2A_HOME and run \`a2a-net doctor\` to verify host availability`)
   }
   return await replyOf(res)
 }
@@ -1171,7 +1171,7 @@ async function cmdAdmission() {
   const payload = task === undefined ? ['a2a-admission', id.handle, caller, ingress, ts] : ['a2a-admission/2', id.handle, caller, ingress, ts, task]
   const sig = edSign(null, Buffer.from(JSON.stringify(payload)), createPrivateKey(id.privateKeyPem)).toString('base64')
   const out = await control({ action: 'admission', handle: id.handle, caller, ingress, ts, sig, ...(task !== undefined ? { task } : {}) })
-  if (out.ok !== true) die(`[admission] the host did not answer for ${id.handle} (refused, or a host before p1-mail-admission)`)
+  if (out.ok !== true) die(`[admission] the host did not answer for ${id.handle} (refused, or a host before p1-mail-admission)${nextLine('admission', out) || '\n[admission] next: run `a2a-net doctor` to check host reachability/auth or upgrade the home host'}`)
   const row = { caller, admitted: out.admitted === true, ...(typeof out.rule === 'string' ? { rule: out.rule } : {}) }
   if (has('--json')) { console.log(JSON.stringify(row)); return }
   console.log(row.admitted ? `[admission] ${caller} → admitted (${String(row.rule)})` : `[admission] ${caller} → not admitted`)
@@ -1428,7 +1428,7 @@ async function cmdUserWindow(words) {
   const byHome = new Map()
   for (const home of [...saved, ...(expected ?? [])]) if (!byHome.has(normalizeHome(home))) byHome.set(normalizeHome(home), home)
   const bases = expected !== null || has('--all') ? [...byHome.values()] : [homeKey()]
-  if (bases.length === 0) die('[user] no owner delegate saved for any node')
+  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
   const report = await collectWindow({ bases, expected, read: (path, base) => userReadNode(path, base, { bare: true }) })
   if (!report.ok) process.exitCode = 1
   if (has('--json')) { console.log(JSON.stringify(report)); return }
@@ -1540,7 +1540,7 @@ async function cmdUserBuilder(words) {
     const plan = rest[0]
     if (!plan) usage('usage: a2a user builder plan <planId> [--all]')
     const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
-    if (bases.length === 0) die('[user] no owner delegate saved for any node')
+    if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
     const { collectPlan, planLines } = await import('./user-plan.mjs')
     const report = await collectPlan({ bases, plan, path: PATH, read: userReadNode })
     if (!report.ok) process.exitCode = 1
@@ -1550,7 +1550,7 @@ async function cmdUserBuilder(words) {
   }
   if (op !== 'inventory' && op !== 'list') usage('usage: a2a user builder inventory [--all] · list [--all] · plan <planId> [--all] · request --builder <session> --scene "<scene>" [--plan <id>] <text…> · thread <id> · answer <id> <text…> · show <blueprint> · review <blueprint> --sha <hash> (--pass|--changes|--reject) [--notes TEXT] · withdraw <blueprint> [--reason TEXT]')
   const bases = has('--all') ? Object.keys(readDelegates().homes) : [homeKey()]
-  if (bases.length === 0) die('[user] no owner delegate saved for any node')
+  if (bases.length === 0) die('[user] no owner delegate saved for any node\n[user] next: run `a2a-net user pair <name> --home <url>` (or `a2a-net user import-token <file> --home <url>`) first')
   // #906 review B1: every node is read and reported; the exit code is 0 only when every node answered, 1 otherwise.
   const results = []
   for (const base of bases) results.push(await userReadNode(`${PATH}?view=${op === 'inventory' ? 'inventory' : 'builders'}`, base))
@@ -2009,7 +2009,7 @@ async function stageUserDecisionFiles(base, target, filePaths, fileRefs) {
     const cards = (await userCall('GET', '/__dsh_a2a/superagent/decisions')).decisions ?? []
     const card = matchCard(cards, id, team)
     // #1013: with --team and no waiting card (observer-held or already settled) the team host still answers with its structured diagnostic.
-    if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}`)
+    if (card === undefined && team === undefined) die(`[user] no waiting decision ${id}\n[user] next: run \`a2a-net user decisions\` to list active waiting decision ids (or pass --team ID to inspect a settled card)`)
     if (card === undefined && (filePaths.length > 0 || fileRefs.length > 0)) die(`[user] no waiting decision ${id} on team ${team || 'primary'}; re-read decisions before attaching files`)
     const targetTeamId = card !== undefined ? (card.teamId ?? '') : team
     const qv = typeof card?.questionVersion === 'string' && card.questionVersion.trim() !== '' ? card.questionVersion.trim() : undefined
@@ -2358,7 +2358,7 @@ async function renewIfExpiring(handle) {
   if (mine !== undefined && mine.expiresAt - Date.now() > 10 * 60_000) return
   const out = await publishDeposit({ renew: true })
   if (out.ok === true) console.error(`[inbox] deposit renewed — ${hoursLeft(out.expiresAt)}h left`)
-  else console.error(`[inbox] deposit renewal refused: ${String(out.error)}`)
+  else console.error(`[inbox] deposit renewal refused: ${String(out.error)}${nextLine('inbox', out) || '\n[inbox] next: run `a2a-net publish` or `a2a-net doctor` to restore deposit validity'}`)
 }
 
 async function publishDeposit({ renew = false } = {}) {
@@ -2667,9 +2667,9 @@ async function cmdFileSend() {
   const taskId = taskFlag() ?? newTaskId()
   for (const path of args) {
     let st
-    try { st = statSync(path) } catch { die(`[file send] cannot read ${path}`) }
-    if (!st.isFile()) die(`[file send] ${path} is not a file`)
-    if (st.size > FILE_MAX) die(`[file send] ${path} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}`)
+    try { st = statSync(path) } catch { die(`[file send] cannot read ${path}\n[file send] next: check that the file path exists and is readable, then retry`) }
+    if (!st.isFile()) die(`[file send] ${path} is not a file\n[file send] next: pass a regular file path (archive directories first if needed)`)
+    if (st.size > FILE_MAX) die(`[file send] ${path} is ${String(st.size)} bytes; the file channel takes at most ${String(FILE_MAX)}\n[file send] next: split or compress the file to at most ${String(FILE_MAX)} bytes and retry`)
   }
   if (prepareDirectOrigin('file send', { task_id: taskId, caller_session: handle })) return
   const files = []
@@ -2693,7 +2693,7 @@ async function cmdFileSend() {
     if (keyed) die(keyHint(res.status))
     if (out.ok !== true) {
       const hint = res.status === 404 || res.status === 405 ? ' — upgrade the home host to a version with the file channel' : ''
-      die(`[file send] ${path}: ${String(out.error ?? 'refused')}${hint}`)
+      die(`[file send] ${path}: ${String(out.error ?? 'refused')}${hint}${nextLine('file send', out) || (hint === '' ? '\n[file send] next: run `a2a-net doctor` and check target team membership/grants before retrying' : '')}`)
     }
     files.push({ sha256: out.sha256, size: out.size, name: out.name, from })
   }
@@ -2769,14 +2769,14 @@ async function cmdFileFetch() {
     die(`[file fetch] ${ref.from} refused (${String(out.code ?? res.status)}): ${String(out.error ?? '')}${nextLine('file fetch', out)}`)
   }
   const bytes = Buffer.from(await res.arrayBuffer())
-  if (bytes.byteLength !== ref.size) die(`[file fetch] expected ${String(ref.size)} bytes, got ${String(bytes.byteLength)} — nothing saved`)
-  if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) die('[file fetch] the bytes do not hash to the referenced sha256 — nothing saved')
+  if (bytes.byteLength !== ref.size) die(`[file fetch] expected ${String(ref.size)} bytes, got ${String(bytes.byteLength)} — nothing saved\n[file fetch] next: retry \`a2a-net file fetch\` or ask the sender to re-stage the file`)
+  if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) die('[file fetch] the bytes do not hash to the referenced sha256 — nothing saved\n[file fetch] next: verify the reference line was copied intact and ask the sender to re-stage if it persists')
   const dir = flag('--out') ?? '.'
-  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) die(`[file fetch] ${dir} is a link; refusing to write through it`)
+  if (existsSync(dir) && lstatSync(dir).isSymbolicLink()) die(`[file fetch] ${dir} is a link; refusing to write through it\n[file fetch] next: pass --out <real-directory> pointing to a non-symlink directory`)
   mkdirSync(dir, { recursive: true })
   const path = join(dir, `${ref.sha256.slice(0, 12)}-${ref.name}`)
   if (existsSync(path)) {
-    if (lstatSync(path).isSymbolicLink() || createHash('sha256').update(readFileSync(path)).digest('hex') !== ref.sha256) die(`[file fetch] ${path} exists with other content`)
+    if (lstatSync(path).isSymbolicLink() || createHash('sha256').update(readFileSync(path)).digest('hex') !== ref.sha256) die(`[file fetch] ${path} exists with other content\n[file fetch] next: pass --out <empty-directory> or move the existing file out of the way`)
   } else {
     writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 })
   }
@@ -2862,7 +2862,7 @@ function printDelivery(verb, res, out) {
     if (json.delivered !== true) process.exitCode = 1
     return
   }
-  if (res.status === 401 || res.status === 403) die(`[${verb}] ${keyHint(res.status)}${out.error !== undefined ? ` (${String(out.error)})` : ''}`)
+  if (res.status === 401 || res.status === 403) die(`[${verb}] ${keyHint(res.status)}${out.error !== undefined ? ` (${String(out.error)})` : ''}${nextLine(verb, out)}`)
   if(out.acceptance==='unknown')die(`[${verb}] 接纳状态未知，请用原 task id 对账，不要换 id 重派 · task ${String(out.task_id)}`)
   if(out.acceptance==='inserted'){console.log(`[${verb}] 已送达、后续处理未确认，请按原 task id 对账，不要重派 · task ${String(out.task_id)}`);return}
   if(out.delivered===true&&out.receiverBookkeeping==='failed'){console.log(`[${verb}] 已送达、接收方记账失败，请对账，不要重派 · task ${String(out.task_id)} — delivered; receiver bookkeeping failed; reconcile, do not redispatch`);return}
