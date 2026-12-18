@@ -1,10 +1,14 @@
 // @vitest-environment node
 /** #838 (optional step): `a2a-net doctor` against real hosts — it reads the host's own face, adds no way in, and writes nothing. */
 import { spawn } from 'node:child_process'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { bootNode, cliEnv, reservePort, tmpHome } from './harness.ts'
+import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
+import { bootNode, bootWithRetry, cliEnv, postJson, reservePort, reservePorts, tmpHome } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -211,6 +215,190 @@ describe('a2a-net doctor on a real host', () => {
       }
     } finally {
       await new Promise<void>(r => server.close(() => r()))
+    }
+  })
+
+  it('#57 S3: doctor --peer verifies target CLI admission and home pin (missing-admission -> ready -> pin-mismatch) read-only with zero deliveries or cross-peer leakage', async () => {
+    const { a, b, c } = await bootWithRetry(async () => {
+      const [pA, pB, pC] = await reservePorts(3)
+      const uA = `http://127.0.0.1:${String(pA)}`
+      const uB = `http://127.0.0.1:${String(pB)}`
+      const uC = `http://127.0.0.1:${String(pC)}`
+      const nodeA = await bootNode({ name: 'A', session: 's3-a', team: 'alpha', port: pA, sessionNodes: true, peers: [uB], teamScope: true })
+      try {
+        const nodeB = await bootNode({ name: 'B', session: 's3-b', team: 'beta', port: pB, sessionNodes: true, peers: [uA, uC], teamScope: true, silent: true })
+        try {
+          const nodeC = await bootNode({ name: 'C', session: 's3-c', team: 'gamma', port: pC, sessionNodes: true, peers: [uB], teamScope: true })
+          return { a: nodeA, b: nodeB, c: nodeC }
+        } catch (error) {
+          await nodeB.dispose().catch(() => {})
+          throw error
+        }
+      } catch (error) {
+        await nodeA.dispose().catch(() => {})
+        throw error
+      }
+    })
+
+    const publishCli = async (baseUrl: string, handle: string) => {
+      const key = generateKeyPairSync('ed25519').privateKey
+      const card = JSON.stringify(signCard({
+        name: handle.split('/')[0]!,
+        session: `cli-${handle}`,
+        team: handle,
+        capabilities: { route: true, async: true },
+        expiresAt: Date.now() + 172_800_000,
+      }, key))
+      const out = await (await postJson(baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).json() as { ok?: boolean }
+      expect(out.ok).toBe(true)
+    }
+    const stateOf = async (baseUrl: string) => await (await fetch(`${baseUrl}/__dsh_a2a/state`)).json() as Record<string, unknown>
+
+    try {
+      const readyHandle = 's3-ready/0123456789abcdef'
+      const mismatchHandle = 's3-mismatch/1122334455667788'
+      await publishCli(a.baseUrl, readyHandle)
+
+      // 1) Before admission on B: missing-admission + actionable next, zero deliveries and zero state writes on B.
+      const beforeState = await stateOf(b.baseUrl)
+      const missingRes = await cli(['doctor', '--home', a.baseUrl, '--peer', b.baseUrl, '--json'])
+      expect(missingRes.code, missingRes.stderr).toBe(0)
+      const missingJson = JSON.parse(missingRes.stdout) as Record<string, any>
+      expect(missingJson.peerCheck).toMatchObject({
+        status: 'ok',
+        cliChecksStatus: 'attention',
+        cliChecks: [
+          {
+            handle: readyHandle,
+            status: 'missing-admission',
+            online: 'online',
+            admitted: false,
+            pin: 'missing',
+            next: expect.stringContaining(readyHandle),
+          },
+        ],
+      })
+      expect(b.steered).toHaveLength(0)
+      expect((await stateOf(b.baseUrl)).canvas).toEqual(beforeState.canvas)
+      expect((await stateOf(b.baseUrl)).tasks).toEqual(beforeState.tasks)
+
+      // 2) Admit readyHandle on B pinned to A -> status=ready, pin=matched, rule=remote-ref-cli.
+      const admitted = await (await postJson(b.baseUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: readyHandle, home: a.baseUrl })).json() as { ok?: boolean }
+      expect(admitted.ok).toBe(true)
+
+      const readyJsonRes = await cli(['doctor', '--home', a.baseUrl, '--peer', b.baseUrl, '--json'])
+      expect(readyJsonRes.code, readyJsonRes.stderr).toBe(0)
+      const readyJson = JSON.parse(readyJsonRes.stdout) as Record<string, any>
+      expect(readyJson.peerCheck).toMatchObject({
+        status: 'ok',
+        cliChecksStatus: 'ready',
+        cliChecks: [
+          {
+            handle: readyHandle,
+            status: 'ready',
+            online: 'online',
+            admitted: true,
+            pin: 'matched',
+            rule: 'remote-ref-cli',
+            basis: ['beta/canvas/ops'],
+          },
+        ],
+      })
+      const readyTextRes = await cli(['doctor', '--home', a.baseUrl, '--peer', b.baseUrl])
+      expect(readyTextRes.code, readyTextRes.stderr).toBe(0)
+      expect(readyTextRes.stdout).toContain('read-only config snapshot')
+      expect(readyTextRes.stdout).toContain(`${readyHandle}  status=ready  online=online  admitted=true  pin=matched`)
+      expect(b.steered).toHaveLength(0)
+
+      // 3) Pin mismatch: mismatchHandle is online on both A and C, admitted on B pinned to C -> pin-mismatch WITHOUT leaking C's URL.
+      await publishCli(c.baseUrl, mismatchHandle)
+      await publishCli(a.baseUrl, mismatchHandle)
+      const pinC = await (await postJson(b.baseUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: mismatchHandle, home: c.baseUrl })).json() as { ok?: boolean }
+      expect(pinC.ok).toBe(true)
+
+      const mismatchJsonRes = await cli(['doctor', '--home', a.baseUrl, '--peer', b.baseUrl, '--json'])
+      expect(mismatchJsonRes.code, mismatchJsonRes.stderr).toBe(0)
+      const mismatchJson = JSON.parse(mismatchJsonRes.stdout) as Record<string, any>
+      expect(mismatchJson.peerCheck.cliChecksStatus).toBe('attention')
+      expect(mismatchJson.peerCheck.cliChecks).toEqual(expect.arrayContaining([
+        expect.objectContaining({ handle: readyHandle, status: 'ready', pin: 'matched' }),
+        expect.objectContaining({ handle: mismatchHandle, status: 'pin-mismatch', online: 'online', admitted: true, pin: 'mismatch', basis: ['beta/canvas/ops'] }),
+      ]))
+      // C's URL must NEVER be disclosed to A in either JSON or text mode.
+      expect(mismatchJsonRes.stdout).not.toContain(c.baseUrl)
+      const mismatchTextRes = await cli(['doctor', '--home', a.baseUrl, '--peer', b.baseUrl])
+      expect(mismatchTextRes.code, mismatchTextRes.stderr).toBe(0)
+      expect(mismatchTextRes.stdout).toContain(`${mismatchHandle}  status=pin-mismatch`)
+      expect(mismatchTextRes.stdout).not.toContain(c.baseUrl)
+      expect(b.steered).toHaveLength(0)
+
+      // 4) Authorization boundary: C owns cOnlyHandle admitted & pinned to C on B; if A explicitly probes cOnlyHandle via signed /a2a/link-check, B refuses to disclose admission or pin state (returns unknown).
+      const cOnlyHandle = 's3-conly/9988776655443322'
+      await publishCli(c.baseUrl, cOnlyHandle)
+      expect(((await (await postJson(b.baseUrl, '/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: cOnlyHandle, home: c.baseUrl })).json()) as { ok?: boolean }).ok).toBe(true)
+      const aKey = createPrivateKey(readFileSync(join(a.home, 'a2a', 'node-key.pem'), 'utf8'))
+      const probeUrl = `${b.baseUrl}/a2a/link-check`
+      const probeBody = JSON.stringify({ checkCli: [cOnlyHandle] })
+      const probeHeaders = signOriginClaim(
+        { url: probeUrl, method: 'POST', body: probeBody },
+        { caller: 'alpha', callerUrl: a.baseUrl, privateKey: aKey, unbound: false, now: Date.now() },
+      )
+      const probeRes = await fetch(probeUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', ...probeHeaders }, body: probeBody })
+      expect(probeRes.status).toBe(200)
+      const probeJson = await probeRes.json() as { cliChecks?: unknown[] }
+      expect(probeJson.cliChecks).toEqual([
+        expect.objectContaining({
+          handle: cOnlyHandle,
+          status: 'unknown',
+          online: 'unknown',
+          admitted: 'unknown',
+          pin: 'unknown',
+        }),
+      ])
+      expect(JSON.stringify(probeJson)).not.toContain(c.baseUrl)
+      expect(b.steered).toHaveLength(0)
+    } finally {
+      await Promise.all([a.dispose(), b.dispose(), c.dispose()])
+    }
+  }, 30_000)
+
+  it('#57 S3: doctor --peer degrades cleanly to cliChecksStatus=unsupported against an older peer host without cliChecks', async () => {
+    const oldPeer = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        if (req.url === '/a2a/link-check' && req.method === 'POST') {
+          const body = JSON.stringify({
+            ok: true,
+            you: { caller: 'alpha', callerUrl: 'http://127.0.0.1:0/', inPeers: true, dialledHost: String(req.headers.host ?? ''), audienceMisses: [], pinnedCliHomes: [] },
+          })
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+          res.end(body)
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+    await new Promise<void>(resolve => oldPeer.listen(0, '127.0.0.1', () => resolve()))
+    const oldPeerUrl = `http://127.0.0.1:${String((oldPeer.address() as { port: number }).port)}`
+    const a = await bootNode({ name: 'A-old', session: 's3-a-old', team: 'alpha', sessionNodes: true, peers: [oldPeerUrl], teamScope: true })
+    try {
+      const key = generateKeyPairSync('ed25519').privateKey
+      const handle = 's3-oldpeer/abcdef0123456789'
+      const card = JSON.stringify(signCard({ name: 's3-oldpeer', session: 'cli-old', team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key))
+      expect(((await (await postJson(a.baseUrl, '/__dsh_a2a/cli-deposit', { action: 'publish', card })).json()) as { ok?: boolean }).ok).toBe(true)
+
+      const jsonRes = await cli(['doctor', '--home', a.baseUrl, '--peer', oldPeerUrl, '--json'])
+      expect(jsonRes.code, jsonRes.stderr).toBe(0)
+      expect(JSON.parse(jsonRes.stdout).peerCheck).toMatchObject({
+        status: 'ok',
+        cliChecksStatus: 'unsupported',
+      })
+      const textRes = await cli(['doctor', '--home', a.baseUrl, '--peer', oldPeerUrl])
+      expect(textRes.code, textRes.stderr).toBe(0)
+      expect(textRes.stdout).toContain('target CLI checks: unsupported')
+    } finally {
+      await a.dispose()
+      await new Promise<void>(resolve => oldPeer.close(() => resolve()))
     }
   })
 })
