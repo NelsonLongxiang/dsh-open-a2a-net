@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasOwnerFingerprint } from '../../src/canvas-id.ts'
-import { bootNode, MockGuiConnection, mockGuiLogin, postJson, reservePort, tmpHome } from './harness.ts'
+import { bootNode, MockGuiConnection, mockGuiLogin, postJson, tmpHome } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -20,8 +20,7 @@ const post = async (target: string, body: unknown): Promise<Record<string, any>>
 
 describe('#650 canvas create with requireNew', () => {
   it('two clients race for one name: exactly one is created; plain create stays idempotent', async () => {
-    const port = await reservePort()
-    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', port, peers: [], sessionNodes: true } as never)
+    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', peers: [], sessionNodes: true } as never)
     try {
       const canvas = `${node.baseUrl}/__dsh_a2a/canvas`
       const [a, b] = await Promise.all([post(canvas, { action: 'create', name: 'hq', requireNew: true }), post(canvas, { action: 'create', name: 'hq', requireNew: true })])
@@ -39,8 +38,7 @@ describe('#650 canvas create with requireNew', () => {
 
   it('state rows carry the canvas address add-team takes, and the superagent marker only on a team taking requests', async () => {
     const R_ID = 'session-aaaaaaaa00001111'
-    const port = await reservePort()
-    const node = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: R_ID, port, peers: [], home: tmpHome(), sessionNodes: true, superagent: true } as never)
+    const node = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: R_ID, peers: [], home: tmpHome(), sessionNodes: true, superagent: true } as never)
     try {
       await node.ctx.plugin(MockGuiConnection)
       expect((await postJson(node.baseUrl, '/__dsh_a2a/join', { id: R_ID })).status).toBe(200)

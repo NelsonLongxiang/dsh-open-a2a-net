@@ -56,7 +56,7 @@ describe('hot network keys on a real host', () => {
   })
 
   it('a malformed written value is ignored and the previous configuration keeps running', async () => {
-    const a = await bootNode({ name: 'A', session: 'hot-bad', team: 'alpha', port: await reservePort(), sessionNodes: true, originClaimAudiences: ['http://alias.example:1'] })
+    const a = await bootNode({ name: 'A', session: 'hot-bad', team: 'alpha', sessionNodes: true, originClaimAudiences: ['http://alias.example:1'] })
     try {
       writeHomeA2a(a.home, { network: { originClaimAudiences: 'not-a-list' as never } }, Config({} as never) as never, defaults, fs)
       expect((await stateOf(a.baseUrl)).host.originClaimAudiences).toEqual(['http://alias.example:1'])
@@ -66,8 +66,8 @@ describe('hot network keys on a real host', () => {
 
 describe('#838 T1 the doctor on a real host carries a read-only suggestion for what it found about itself', () => {
   it('one peer written two ways yields a remove step bound to this host; a clean host carries no suggestion', async () => {
-    const dup = await bootNode({ name: 'S', session: 'suggest-s', team: 'alpha', port: await reservePort(), sessionNodes: true, peers: ['http://peer.example:1', 'http://peer.example:1/'] })
-    const clean = await bootNode({ name: 'K', session: 'suggest-k', team: 'beta', port: await reservePort(), sessionNodes: true, peers: ['http://peer.example:1'] })
+    const dup = await bootNode({ name: 'S', session: 'suggest-s', team: 'alpha', sessionNodes: true, peers: ['http://peer.example:1', 'http://peer.example:1/'] })
+    const clean = await bootNode({ name: 'K', session: 'suggest-k', team: 'beta', sessionNodes: true, peers: ['http://peer.example:1'] })
     try {
       const report = await (await fetch(dup.baseUrl + '/__dsh_a2a/net-doctor')).json() as { findings: Array<{ code: string }>; suggestion?: { targetHost: string; ops: unknown[]; basis: string[] } }
       expect(report.findings.map(f => f.code)).toContain('peer-duplicate-spelling')

@@ -4,7 +4,7 @@
  * children with label, slots, the open count and the state, on a live node through the owner's canvas route.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { bootNode, reservePort } from './harness.ts'
+import { bootNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -17,8 +17,7 @@ const post = async (target: string, body: unknown): Promise<Record<string, any>>
 
 describe('the state carries a root team and its children for the board', () => {
   it('a root row has root:true and children[] with label/slots/open/state; a plain team has neither', async () => {
-    const port = await reservePort()
-    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', port, peers: [], sessionNodes: true } as never)
+    const node = await bootNode({ name: 'R', session: 'r-session', team: 'dsh', peers: [], sessionNodes: true } as never)
     try {
       const canvas = `${node.baseUrl}/__dsh_a2a/canvas`
       expect((await post(canvas, { action: 'create', name: 'root' })).ok).toBe(true)

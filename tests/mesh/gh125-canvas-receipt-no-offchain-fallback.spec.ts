@@ -25,14 +25,10 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
-import { MockGuiConnection, mockGuiLogin, reservePort } from './harness.ts'
+import { bootWebServerContext, bootWithRetry, MockGuiConnection, mockGuiLogin, reservePorts } from './harness.ts'
 
 class ManyAgents extends Service {
   map = new Map<string, Agent>()
@@ -73,13 +69,10 @@ const M_ID = 'session-b1111111bbbb2222'
 const triggerIn = (card: string): string => /^trigger (\S+) /m.exec(card)![1]!
 
 async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) {
-  const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(TimerService)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: listenPort })
-  await ctx.plugin(ManyAgents)
-  await ctx.plugin(MockGuiConnection)
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: listenPort }, async c => {
+    await c.plugin(ManyAgents)
+    await c.plugin(MockGuiConnection)
+  })
   const agents = ctx.get('agents') as unknown as ManyAgents
   const [R, M] = [[R_ID, 'router'], [M_ID, 'member']].map(([id, name]) => makeAgent(id!, name!))
   for (const a of [R!, M!]) { agents.map.set(String(a.id), a); a.host = ctx }
@@ -106,18 +99,39 @@ async function mount(home: string, extra: Partial<Config> = {}, listenPort = 0) 
   return { ctx, port, R: R!, M: M!, post, sa, state, a2aState, tool, team, dispose: async () => { await ctx.fiber.dispose() } }
 }
 
+async function mountPair(
+  aHome: string,
+  bHome: string,
+  options: Partial<Config>,
+  aSession: string,
+  bSession: string,
+) {
+  const url = (port: number) => `http://127.0.0.1:${String(port)}`
+  return await bootWithRetry(async () => {
+    const [aPort, bPort] = await reservePorts(2)
+    const a = await mount(aHome, { ...options, team: 'alpha', session: aSession, originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
+    try {
+      const b = await mount(bHome, { ...options, team: 'beta', session: bSession, originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+      return { a, b, aPort, bPort }
+    } catch (error) {
+      await a.dispose().catch(() => {})
+      throw error
+    }
+  })
+}
+
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('#125: bound superagent team never falls back to off-chain CLI receipts', () => {
   it.each(['observe', 'enforce'] as const)('canvas receipt returns via host-face after the inbound row leaves the archive in %s mode', async settlementAuth => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => `http://127.0.0.1:${String(port)}`
     const aHome = mkdtempSync(join(tmpdir(), 'sa-125-origin-'))
     const bHome = mkdtempSync(join(tmpdir(), 'sa-125-target-'))
     const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth }
-    const a = await mount(aHome, { ...options, team: 'alpha', session: 'sa-125-a', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    let b = await mount(bHome, { ...options, team: 'beta', session: 'sa-125-b', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const mounted = await mountPair(aHome, bHome, options, 'sa-125-a', 'sa-125-b')
+    const { a, aPort, bPort } = mounted
+    let b = mounted.b
     try {
       expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
       await vi.waitFor(async () => expect((await a.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
@@ -196,13 +210,13 @@ describe('#125: bound superagent team never falls back to off-chain CLI receipts
   }, 90_000)
 
   it('missing inbound ledger record fails closed as gone and never emits an off-chain superagent-team CLI receipt', async () => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => `http://127.0.0.1:${String(port)}`
     const aHome = mkdtempSync(join(tmpdir(), 'sa-125-gone-origin-'))
     const bHome = mkdtempSync(join(tmpdir(), 'sa-125-gone-target-'))
     const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth: 'observe' as const }
-    const a = await mount(aHome, { ...options, team: 'alpha', session: 'sa-125-ga', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    let b = await mount(bHome, { ...options, team: 'beta', session: 'sa-125-gb', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const mounted = await mountPair(aHome, bHome, options, 'sa-125-ga', 'sa-125-gb')
+    const { a, aPort, bPort } = mounted
+    let b = mounted.b
     try {
       expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
       await vi.waitFor(async () => expect((await a.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })
@@ -268,13 +282,13 @@ describe('#125: bound superagent team never falls back to off-chain CLI receipts
   }, 90_000)
 
   it('evicted inbound canvas row without carrier_key (peer host session requester) still returns via host-face with zero settler-off-chain', async () => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => `http://127.0.0.1:${String(port)}`
     const aHome = mkdtempSync(join(tmpdir(), 'sa-125-nokey-origin-'))
     const bHome = mkdtempSync(join(tmpdir(), 'sa-125-nokey-target-'))
     const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth: 'enforce' as const }
-    const a = await mount(aHome, { ...options, team: 'alpha', session: 'sa-125-na', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    let b = await mount(bHome, { ...options, team: 'beta', session: 'sa-125-nb', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const mounted = await mountPair(aHome, bHome, options, 'sa-125-na', 'sa-125-nb')
+    const { a, aPort, bPort } = mounted
+    let b = mounted.b
     try {
       const callerHandle = 'alpha/a0000000'
       expect(await b.team(R_ID, [], { sources: { a2a: true }, bots: { a2a: [callerHandle] }, acceptMode: 'auto', rules: [{ name: 'fixture', text: 'Route test requests.' }] })).toMatchObject({ ok: true })
@@ -333,13 +347,11 @@ describe('#125: bound superagent team never falls back to off-chain CLI receipts
   }, 90_000)
 
   it('unbound team mailbox returning a receipt to a remote CLI handle keeps the normal CLI receipt path deliverable', async () => {
-    const [aPort, bPort] = await Promise.all([reservePort(), reservePort()])
     const url = (port: number) => `http://127.0.0.1:${String(port)}`
     const aHome = mkdtempSync(join(tmpdir(), 'sa-125-unbound-origin-'))
     const bHome = mkdtempSync(join(tmpdir(), 'sa-125-unbound-target-'))
     const options = { teamScope: true, forwardDirect: true, cardCacheTtlMs: 0, settlementAuth: 'observe' as const }
-    const a = await mount(aHome, { ...options, team: 'alpha', session: 'sa-125-ua', originClaimUrl: url(aPort), peers: [url(bPort)] }, aPort)
-    const b = await mount(bHome, { ...options, team: 'beta', session: 'sa-125-ub', originClaimUrl: url(bPort), peers: [url(aPort)] }, bPort)
+    const { a, b, aPort, bPort } = await mountPair(aHome, bHome, options, 'sa-125-ua', 'sa-125-ub')
     try {
       expect(await a.team(R_ID, [M_ID], { sources: { a2a: true } })).toMatchObject({ ok: true })
       await vi.waitFor(async () => expect((await a.state()).a2a.health['a2a-deposit']?.state).toBe('ready'), { timeout: 15_000 })

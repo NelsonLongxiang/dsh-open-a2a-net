@@ -125,7 +125,7 @@ describe('#114 S4 review of PR #140: off-chain settlement under enforce stays re
 
   for (const scope of [false, true]) {
     it(`P1-1 scope=${String(scope)}: an impostor naming A's own session cannot close a CLI's inbound task nor write /a2a/query`, async () => {
-      const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: scope, settlementAuth: 'enforce', port: await reservePort(), home: tmpHome() })
+      const A = await bootNode({ name: 'A', session: 'hostA', team: 'dsh', agentId: A_ID, sessionNodes: true, teamScope: scope, settlementAuth: 'enforce', home: tmpHome() })
       const imp = await impostorCard('dsh')
       try {
         expect((await postJson(A.baseUrl, '/__dsh_a2a/join', { id: A_ID })).status).toBe(200)

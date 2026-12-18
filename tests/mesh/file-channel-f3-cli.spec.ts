@@ -14,7 +14,7 @@ import { createHash, createPrivateKey } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, reservePort, steerText, tmpHome } from './harness.ts'
+import { bootNode, steerText, tmpHome } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const CLI = join(process.cwd(), 'cli', 'a2a.mjs')
@@ -188,7 +188,7 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
   })
 
   it('send stages and routes one message of references; fetch pulls it back from the home host, checked and saved', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-f3', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-f3', team: 'dsh', sessionNodes: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).ok).not.toBe(false)
       const HOME = mkdtempSync(join(tmpdir(), 'a2a-f3-'))
@@ -238,7 +238,7 @@ describe('#91 F3 — a2a file send / file fetch (real CLI, real host)', () => {
   }, 120_000)
 
   it('file grants / file revoke: each CLI identity sees and revokes only its own grants on its home host', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-grants', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome() })
+    const a = await bootNode({ name: 'A', session: 'mesh-grants', team: 'dsh', sessionNodes: true, home: tmpHome() })
     try {
       expect((await post(`${a.baseUrl}/__dsh_a2a/join`, { id: 'session-0123456789abcdef' })).ok).not.toBe(false)
       const identity = async (name: string, uuid: string) => {

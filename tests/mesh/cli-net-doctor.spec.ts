@@ -21,7 +21,7 @@ const face = async (base: string, query = '') => await (await fetch(`${base}/__d
 
 describe('a2a-net doctor on a real host', () => {
   it('prints the host\'s own report, JSON equal to the face, and changes nothing', async () => {
-    const dup = await bootNode({ name: 'S', session: 'cli-doc-s', team: 'alpha', port: await reservePort(), sessionNodes: true, peers: ['http://peer.example:1', 'http://peer.example:1/'] })
+    const dup = await bootNode({ name: 'S', session: 'cli-doc-s', team: 'alpha', sessionNodes: true, peers: ['http://peer.example:1', 'http://peer.example:1/'] })
     try {
       const before = await face(dup.baseUrl)
       const text = await cli(['doctor', '--home', dup.baseUrl])
@@ -56,7 +56,7 @@ describe('a2a-net doctor on a real host', () => {
   })
 
   it('a keyed host refuses a CLI that has no key, and answers one that has it; extra words and a bare --peer are usage errors', async () => {
-    const keyed = await bootNode({ name: 'K', session: 'cli-doc-k', team: 'beta', port: await reservePort(), sessionNodes: true, apiKey: 'doctor-test-key' } as never)
+    const keyed = await bootNode({ name: 'K', session: 'cli-doc-k', team: 'beta', sessionNodes: true, apiKey: 'doctor-test-key' } as never)
     try {
       const bare = await cli(['doctor', '--home', keyed.baseUrl])
       expect(bare.code).not.toBe(0)

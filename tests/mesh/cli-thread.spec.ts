@@ -12,7 +12,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bootNode, cliEnv, reservePort, signedCliDepositAction } from './harness.ts'
+import { bootNode, cliEnv, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
@@ -42,7 +42,7 @@ const thread = async (home: string, args: string[]): Promise<Thread> => {
 
 describe('superagent p1: thread <context_id> (real host)', () => {
   it('tags mailbox rows on both faces, journals taken routes, and pages one conversation read-only', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-thread', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-thread', team: 'dsh', sessionNodes: true })
     try {
       const deposit = async (name: string, handle: string, key: typeof privateKey) => {
         const card = signCard({ name, session: `cli-${name}`, team: handle, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, key)

@@ -21,7 +21,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { cleanupBeforeTempDirs } from '../temp-dirs.ts'
-import { reservePort, runContext, tmpHome } from './harness.ts'
+import { runContext, tmpHome } from './harness.ts'
 
 class MultiAgentsService extends Service {
   readonly list: Agent[] = []
@@ -101,13 +101,12 @@ function makeSeat(ctx: Context, agents: MultiAgentsService, team: string, hexId:
 
 async function bootMultiSeatHost() {
   const home = tmpHome()
-  const port = await reservePort()
   const ctx = new Context()
   cleanupBeforeTempDirs(() => ctx.fiber.dispose())
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(TimerService)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port })
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
   await ctx.plugin(MultiAgentsService)
   const agents = ctx.get('agents') as unknown as MultiAgentsService
 

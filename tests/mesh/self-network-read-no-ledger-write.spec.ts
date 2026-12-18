@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { TaskLedger } from '../../src/task-ledger.ts'
-import { bootNode, postJson, reservePort, runContext, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, postJson, runContext, tmpHome, type MeshNode } from './harness.ts'
 
 beforeEach(() => { vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') }) })
 afterEach(() => { vi.unstubAllGlobals() })
@@ -18,7 +18,7 @@ describe('#1162 network/status and network/tasks leave the task ledger byte for 
     const home = tmpHome()
     const ledgerPath = join(home, 'a2a', 'tasks.json')
     new TaskLedger(ledgerPath).track('overdue-1', 'dsh/bbbbbbbb', 'http://peer.invalid:1')
-    const n = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: ID, port: await reservePort(), peers: [], home, sessionNodes: true, taskStaleTtlMs: TTL } as never)
+    const n = await bootNode({ name: 'A', session: 'hostA', team: 'alpha', agentId: ID, peers: [], home, sessionNodes: true, taskStaleTtlMs: TTL } as never)
     try {
       expect((await postJson(n.baseUrl, '/__dsh_a2a/join', { id: ID })).status).toBe(200)
       const before = readFileSync(ledgerPath, 'utf8')

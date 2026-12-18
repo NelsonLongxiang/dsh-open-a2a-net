@@ -10,7 +10,7 @@ import { createHash, generateKeyPairSync, sign as edSign } from 'node:crypto'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { bootNode, reservePort, tmpHome, type MeshNode } from './harness.ts'
+import { bootNode, tmpHome, type MeshNode } from './harness.ts'
 import { seedCanvasHistory } from '../fixtures/canvas-history.ts'
 import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
@@ -29,7 +29,7 @@ const sign = (key: Parameters<typeof edSign>[2], caller: string, url: string): R
 }
 
 async function hostWithCli(extra: Record<string, unknown> = {}): Promise<{ a: MeshNode; key: ReturnType<typeof generateKeyPairSync>['privateKey']; face: string }> {
-  const a = await bootNode({ name: 'A', session: 'mesh-files', team: 'dsh', sessionNodes: true, port: await reservePort(), home: tmpHome(), ...extra })
+  const a = await bootNode({ name: 'A', session: 'mesh-files', team: 'dsh', sessionNodes: true, home: tmpHome(), ...extra })
   const { privateKey } = generateKeyPairSync('ed25519')
   const card = signCard({ name: 'ops-cli', session: 'cli-ops-cli', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(typeof extra.apiKey === 'string' ? { 'X-API-Key': extra.apiKey } : {}) }

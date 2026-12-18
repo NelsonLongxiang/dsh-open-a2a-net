@@ -13,20 +13,18 @@
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
-import TimerService from '@deepseek-ai/cordis-plugin-timer'
-import WebServer from '@deepseek-ai/dsh-host-webserver'
+import type WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { apply, type Config } from '../../src/index.ts'
 import { encodePublicKey, signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import { cleanupBeforeTempDirs } from '../temp-dirs.ts'
-import { preseedNodeKey, reservePort, runContext, tmpHome } from './harness.ts'
+import { bootWebServerContext, bootWithRetry, preseedNodeKey, reservePorts, runContext, tmpHome } from './harness.ts'
 
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -92,25 +90,24 @@ async function bootHost(opts: {
   name: string
   session: string
   team: string
-  port: number
+  port?: number
   peers: string[]
   seatHexIds: readonly string[]
+  onBound?: (baseUrl: string) => void
 }) {
   const home = tmpHome()
   preseedNodeKey(home)
   const privPem = readFileSync(join(home, 'a2a', 'node-key.pem'), 'utf8')
   const privateKey = createPrivateKey(privPem)
   const publicKey = encodePublicKey(createPublicKey(privateKey))
-  const ctx = new Context()
+  const ctx = await bootWebServerContext({ host: '127.0.0.1', port: opts.port ?? 0 })
   cleanupBeforeTempDirs(() => ctx.fiber.dispose())
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(TimerService)
-  await ctx.plugin(WebServer, { host: '127.0.0.1', port: opts.port })
   await ctx.plugin(MultiAgentsService)
   const agents = ctx.get('agents') as unknown as MultiAgentsService
 
   const seats = opts.seatHexIds.map(hex => makeSeat(ctx, agents, opts.team, hex))
+  const baseUrl = `http://127.0.0.1:${String((ctx as unknown as { webServer: WebServer }).webServer.port)}`
+  opts.onBound?.(baseUrl)
   apply(ctx, {
     apiKey: '',
     session: opts.session,
@@ -141,7 +138,6 @@ async function bootHost(opts: {
     asyncNudgeDelayMs: 86_400_000,
   } as Config)
 
-  const baseUrl = `http://127.0.0.1:${String((ctx as unknown as { webServer: WebServer }).webServer.port)}`
   const post = async (path: string, body: unknown) => {
     const res = await globalThis.fetch(`${baseUrl}${path}`, {
       method: 'POST',
@@ -188,25 +184,32 @@ async function bootHost(opts: {
 }
 
 async function bootTwoHosts() {
-  const portA = await reservePort()
-  const portB = await reservePort()
-  const urlA = `http://127.0.0.1:${String(portA)}`
-  const urlB = `http://127.0.0.1:${String(portB)}`
-  const hostA = await bootHost({
-    name: 'HostA',
-    session: 'host-a-sess',
-    team: 'alpha',
-    port: portA,
-    peers: [urlB],
-    seatHexIds: ['0000111100000001', 'aaaa111100000002', 'aaaa222200000003'],
-  })
-  const hostB = await bootHost({
-    name: 'HostB',
-    session: 'host-b-sess',
-    team: 'beta',
-    port: portB,
-    peers: [urlA],
-    seatHexIds: ['bbbb222200000004', 'bbbb333300000005'],
+  const [hostA, hostB] = await bootWithRetry(async () => {
+    const [portA, portB] = await reservePorts(2)
+    const urlA = `http://127.0.0.1:${String(portA)}`
+    const urlB = `http://127.0.0.1:${String(portB)}`
+    const a = await bootHost({
+      name: 'HostA',
+      session: 'host-a-sess',
+      team: 'alpha',
+      port: portA,
+      peers: [urlB],
+      seatHexIds: ['0000111100000001', 'aaaa111100000002', 'aaaa222200000003'],
+    })
+    try {
+      const b = await bootHost({
+        name: 'HostB',
+        session: 'host-b-sess',
+        team: 'beta',
+        port: portB,
+        peers: [urlA],
+        seatHexIds: ['bbbb222200000004', 'bbbb333300000005'],
+      })
+      return [a, b] as const
+    } catch (error) {
+      await a.dispose()
+      throw error
+    }
   })
   const [callerA, memberA, memberA2] = hostA.seats as [TestSeat, TestSeat, TestSeat]
   const [memberB, otherB] = hostB.seats as [TestSeat, TestSeat]
@@ -216,8 +219,8 @@ async function bootTwoHosts() {
   for (const id of [callerA.id, memberA.id, memberA2.id]) {
     expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })).body.ok).toBe(true)
   }
-  expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: memberB.handle, peer: urlB })).body.ok).toBe(true)
-  expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: otherB.handle, peer: urlB })).body.ok).toBe(true)
+  expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: memberB.handle, peer: hostB.baseUrl })).body.ok).toBe(true)
+  expect((await hostA.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: otherB.handle, peer: hostB.baseUrl })).body.ok).toBe(true)
 
   // Bilateral operator-established canvas link on Host B (N3/N4 cross-host admission requires both hosts' operators to link).
   expect((await hostB.post('/__dsh_a2a/canvas', { action: 'create', name: 'ops' })).body.ok).toBe(true)
@@ -225,7 +228,7 @@ async function bootTwoHosts() {
     expect((await hostB.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id })).body.ok).toBe(true)
   }
   for (const handle of [callerA.handle, memberA.handle, memberA2.handle]) {
-    expect((await hostB.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: handle, peer: urlA })).body.ok).toBe(true)
+    expect((await hostB.post('/__dsh_a2a/canvas', { action: 'add-member', name: 'ops', id: handle, peer: hostA.baseUrl })).body.ok).toBe(true)
   }
 
   // Warm peer cards in both directions (wait briefly past cardCacheTtlMs so both hosts see current published canvasOrg).
@@ -616,13 +619,10 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       // 7g. W15: handoff missing locally on Host B (`beta/dead0000`) MUST NOT invoke `forwardMiss` (`not forwarded` absent).
       // Use a signed mock peer whose card advertises `mock/canvas/ops` containing `mock/11111111`, `beta/canvas/ops`, and `beta/dead0000`
       // so validateWireHandoff passes and execution reaches deliverInto (W14) and no-match miss handling (W15) on Host B.
-      const mockSenderPort = await reservePort()
-      const portB2 = await reservePort()
-      const urlB2 = `http://127.0.0.1:${String(portB2)}`
       const mockSenderKeys = generateKeyPairSync('ed25519')
-      const mockSenderUrl = `http://127.0.0.1:${String(mockSenderPort)}`
       const mockSenderHandle = 'mock/11111111'
-      const mockSenderCard = {
+      let urlB2 = ''
+      const mockSenderCardCore = {
         ...signCard({
           name: 'mock-sender',
           session: 'mock-sender-sess',
@@ -630,13 +630,12 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
           capabilities: { route: true, async: true, taskHandoff: true },
           expiresAt: Date.now() + 3_600_000,
         }, mockSenderKeys.privateKey),
-        peers: [urlB2],
         sessionTeams: [{ team: mockSenderHandle, name: 'mock-caller', description: '' }],
         canvasOrg: [{ name: 'ops', team: 'mock/canvas/ops', members: [mockSenderHandle, 'beta/canvas/ops', 'beta/dead0000'] }],
       }
       const mockSenderServer: Server = createServer((req, res) => {
         if (req.url?.startsWith('/.well-known/agent-card.json') || req.url?.startsWith('/a2a/card')) {
-          const payload = JSON.stringify(mockSenderCard)
+          const payload = JSON.stringify({ ...mockSenderCardCore, peers: urlB2 ? [urlB2] : [] })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
@@ -644,16 +643,17 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
         res.writeHead(404)
         res.end()
       })
-      await new Promise<void>(resolve => mockSenderServer.listen(mockSenderPort, '127.0.0.1', resolve))
+      await new Promise<void>(resolve => mockSenderServer.listen(0, '127.0.0.1', resolve))
+      const mockSenderUrl = `http://127.0.0.1:${String((mockSenderServer.address() as AddressInfo).port)}`
       try {
         // Seed mockSender as a linked peer on Host B via a dedicated Host B2 so N3/N4 admission admits mock/11111111.
         const hostB2 = await bootHost({
           name: 'HostB2',
           session: 'host-b2-sess',
           team: 'beta',
-          port: portB2,
           peers: [mockSenderUrl],
           seatHexIds: ['bbbb222200000004'],
+          onBound: (baseUrl) => { urlB2 = baseUrl },
         })
         const [memberB2] = hostB2.seats as [TestSeat]
         try {
@@ -765,8 +765,7 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
   }, 60_000)
 
   it('enforces sender-side owner-key pinning (I4), taskHandoff capability gate (I5), and handoff_accepted confirmation rollback (I2)', async () => {
-    const portA = await reservePort()
-    const urlA = `http://127.0.0.1:${String(portA)}`
+    let urlA = ''
     const startMockPeer = async (opts: {
       team: string
       session: string
@@ -774,12 +773,11 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       advertiseHandoff: boolean
       confirmHandoffAccepted: boolean
     }) => {
-      const port = await reservePort()
       const keys = generateKeyPairSync('ed25519')
       const publicKey = encodePublicKey(keys.publicKey)
       let directHits = 0
       let closed = false
-      const card = {
+      const cardCore = {
         ...signCard({
           name: opts.session,
           session: opts.session,
@@ -787,12 +785,11 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
           capabilities: { route: true, async: true, canvasMemberProvenance: true, ...(opts.advertiseHandoff ? { taskHandoff: true } : {}) },
           expiresAt: Date.now() + 3_600_000,
         }, keys.privateKey),
-        peers: [urlA],
         sessionTeams: [{ team: opts.seatHandle, name: 'mock-seat', description: '' }],
       }
       const server: Server = createServer((req, res) => {
         if (req.url?.startsWith('/.well-known/agent-card.json') || req.url?.startsWith('/a2a/card')) {
-          const payload = JSON.stringify(card)
+          const payload = JSON.stringify({ ...cardCore, peers: urlA ? [urlA] : [] })
           res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) })
           res.end(payload)
           return
@@ -821,7 +818,8 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
         res.writeHead(404)
         res.end()
       })
-      await new Promise<void>(resolve => server.listen(port, '127.0.0.1', resolve))
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as AddressInfo
       return {
         url: `http://127.0.0.1:${String(port)}`,
         publicKey,
@@ -841,9 +839,9 @@ describe('#125 P2b cross-host explicit canvas delegation (two-host loopback)', (
       name: 'HostA-Guards',
       session: 'host-a-guards',
       team: 'alpha',
-      port: portA,
       peers: [mockRogue.url, mockGood.url, mockLegacy.url, mockSilent.url],
       seatHexIds: ['0000111100000001', 'aaaa111100000002'],
+      onBound: (baseUrl) => { urlA = baseUrl },
     })
     const [callerA, memberA] = hostA.seats as [TestSeat, TestSeat]
     try {

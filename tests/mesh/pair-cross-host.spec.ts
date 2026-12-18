@@ -14,7 +14,7 @@ import { signCard } from '../../src/card.ts'
 import { signOriginClaim } from '../../src/origin-claim.ts'
 import type { PairInvite } from '../../src/pair-intake.ts'
 import { OWNER_DELEGATE_HEADER } from '../../src/superagent/host/owner-delegate.ts'
-import { bootNode, mockApiLogin, MockGuiConnection, mockGuiLogin, reservePort } from './harness.ts'
+import { bootNode, mockApiLogin, MockGuiConnection, mockGuiLogin } from './harness.ts'
 
 const ownerHeaders = (): Record<string, string> => ({ 'Content-Type': 'application/json', ...mockGuiLogin() })
 
@@ -30,10 +30,8 @@ const getPair = async (base: string, headers: Record<string, string> = mockGuiLo
 
 describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   it('links Host A and Host B with zero restarts, passes bilateral net-doctor link-check, and writes 0600 paired-peers.json', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
-    const a = await bootNode({ name: 'HostA', session: 'pair-a', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
-    const b = await bootNode({ name: 'HostB', session: 'pair-b', team: 'beta', port: portB, sessionNodes: true, peers: [] })
+    const a = await bootNode({ name: 'HostA', session: 'pair-a', team: 'alpha', sessionNodes: true, peers: [] })
+    const b = await bootNode({ name: 'HostB', session: 'pair-b', team: 'beta', sessionNodes: true, peers: [] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
@@ -133,10 +131,8 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('reject on Host B dismisses the pending proposal with zero config or paired-peers writes', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
-    const a = await bootNode({ name: 'HostA2', session: 'pair-a2', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
-    const b = await bootNode({ name: 'HostB2', session: 'pair-b2', team: 'beta', port: portB, sessionNodes: true, peers: [] })
+    const a = await bootNode({ name: 'HostA2', session: 'pair-a2', team: 'alpha', sessionNodes: true, peers: [] })
+    const b = await bootNode({ name: 'HostB2', session: 'pair-b2', team: 'beta', sessionNodes: true, peers: [] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
@@ -158,13 +154,11 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('refuses out-of-scope custom ops targeting an existing third-party peer or audience on real hosts', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
     const thirdPeer = 'http://third.example:9'
     const thirdAud = 'http://third-aud.example:9'
     const aGlobalAud = 'http://alpha-global-aud.example:9'
-    const a = await bootNode({ name: 'HostA3', session: 'pair-a3', team: 'alpha', port: portA, sessionNodes: true, peers: [], originClaimAudiences: [aGlobalAud] })
-    const b = await bootNode({ name: 'HostB3', session: 'pair-b3', team: 'beta', port: portB, sessionNodes: true, peers: [thirdPeer], originClaimAudiences: [thirdAud] })
+    const a = await bootNode({ name: 'HostA3', session: 'pair-a3', team: 'alpha', sessionNodes: true, peers: [], originClaimAudiences: [aGlobalAud] })
+    const b = await bootNode({ name: 'HostB3', session: 'pair-b3', team: 'beta', sessionNodes: true, peers: [thirdPeer], originClaimAudiences: [thirdAud] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
@@ -212,12 +206,9 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('#838 S2b: receiver auto-admission is off by default and when enabled admits ONLY the paired blueprint named host member', async () => {
-    const portA = await reservePort()
-    const portBOff = await reservePort()
-    const portBOn = await reservePort()
-    const a = await bootNode({ name: 'HostA4', session: 'pair-a4', team: 'alpha', port: portA, sessionNodes: true, peers: [] })
-    const bOff = await bootNode({ name: 'HostB4Off', session: 'pair-b4-off', team: 'beta', port: portBOff, sessionNodes: true, peers: [] })
-    const bOn = await bootNode({ name: 'HostB4On', session: 'pair-b4-on', team: 'beta', port: portBOn, sessionNodes: true, peers: [], pairReceiverAutoAdmit: true } as never)
+    const a = await bootNode({ name: 'HostA4', session: 'pair-a4', team: 'alpha', sessionNodes: true, peers: [] })
+    const bOff = await bootNode({ name: 'HostB4Off', session: 'pair-b4-off', team: 'beta', sessionNodes: true, peers: [] })
+    const bOn = await bootNode({ name: 'HostB4On', session: 'pair-b4-on', team: 'beta', sessionNodes: true, peers: [], pairReceiverAutoAdmit: true } as never)
     a.ctx.plugin(MockGuiConnection)
     bOff.ctx.plugin(MockGuiConnection)
     bOn.ctx.plugin(MockGuiConnection)
@@ -281,12 +272,10 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('#838 S2b: revoking or unpairing immediately refuses pair-granted inbound canvas admission', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
     const sessionA = 'session-a000000111112222'
     const sessionB = 'session-b000000111112222'
-    const a = await bootNode({ name: 'HostA5', session: 'pair-a5', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
-    const b = await bootNode({ name: 'HostB5', session: 'pair-b5', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
+    const a = await bootNode({ name: 'HostA5', session: 'pair-a5', team: 'alpha', agentId: sessionA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB5', session: 'pair-b5', team: 'beta', agentId: sessionB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
@@ -373,12 +362,10 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('#838 S2b: revoking or unpairing preserves independent authorization for the same member (separate canvas, pre-existing, and promoted)', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
     const sessionA = 'session-a000000111112222'
     const sessionB = 'session-b000000111112222'
-    const a = await bootNode({ name: 'HostA6', session: 'pair-a6', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
-    const b = await bootNode({ name: 'HostB6', session: 'pair-b6', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
+    const a = await bootNode({ name: 'HostA6', session: 'pair-a6', team: 'alpha', agentId: sessionA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB6', session: 'pair-b6', team: 'beta', agentId: sessionB, sessionNodes: true, peers: [], teamScope: true, pairReceiverAutoAdmit: true } as never)
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {
@@ -479,14 +466,11 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   })
 
   it('#838 S2c: real two-host superagent CLI requester auto-admission is default-off, verifies paired host CLI deposit, pins observedHome, and revokes immediately on revoke/unpair while preserving independent authorization', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
-    const portC = await reservePort()
     const sessionA = 'session-a000000111112222'
     const sessionB = 'session-b000000111112222'
-    const a = await bootNode({ name: 'HostA7', session: 'pair-a7', team: 'alpha', agentId: sessionA, port: portA, sessionNodes: true, peers: [], teamScope: true })
-    const b = await bootNode({ name: 'HostB7', session: 'pair-b7', team: 'beta', agentId: sessionB, port: portB, sessionNodes: true, peers: [], teamScope: true, superagent: true, pairReceiverAutoAdmit: true } as never)
-    const c = await bootNode({ name: 'HostC7', session: 'pair-c7', team: 'gamma', agentId: 'session-c000000111112222', port: portC, sessionNodes: true, peers: [], teamScope: true })
+    const a = await bootNode({ name: 'HostA7', session: 'pair-a7', team: 'alpha', agentId: sessionA, sessionNodes: true, peers: [], teamScope: true })
+    const b = await bootNode({ name: 'HostB7', session: 'pair-b7', team: 'beta', agentId: sessionB, sessionNodes: true, peers: [], teamScope: true, superagent: true, pairReceiverAutoAdmit: true } as never)
+    const c = await bootNode({ name: 'HostC7', session: 'pair-c7', team: 'gamma', agentId: 'session-c000000111112222', sessionNodes: true, peers: [], teamScope: true })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     c.ctx.plugin(MockGuiConnection)
@@ -602,10 +586,8 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   }, 30_000)
 
   it('#838 S2d: single accept({ verifyLink: true }) verifies both directions live without restart, degrades on real audienceMisses, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
-    const portA = await reservePort()
-    const portB = await reservePort()
-    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', port: portA, sessionNodes: false, peers: ['https://preexisting-peer.example'] })
-    const b = await bootNode({ name: 'HostB8', session: 'pair-b8', team: 'beta', agentId: 'session-b8', port: portB, sessionNodes: false, peers: [] })
+    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', sessionNodes: false, peers: ['https://preexisting-peer.example'] })
+    const b = await bootNode({ name: 'HostB8', session: 'pair-b8', team: 'beta', agentId: 'session-b8', sessionNodes: false, peers: [] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)
     try {

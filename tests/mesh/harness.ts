@@ -63,6 +63,8 @@ export interface MeshNodeOptions extends Partial<Config> {
   host?: string
   /** Fixed listen port (pair with {@link reservePort} for mutual seeds). */
   port?: number
+  /** Compute config fields (or wire peer fixtures) once WebServer binds its actual port, before `apply()` runs. */
+  resolveConfig?: (port: number) => Partial<Config> | void
   /** Reuse a home directory (key + peers.json survive restarts). */
   home?: string
   /** This node's agent reply behavior; defaults to `ok from <name>: <message>`. */
@@ -285,29 +287,40 @@ function meshConfig(options: MeshNodeOptions): Config {
   } as Config
 }
 
-/** Boot ONE real plugin node: full fiber, real web server, real announce key. */
-export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
-  const home = options.home ?? tmpHome()
-  const reply: ReplyFn = options.reply ?? ((message) => `ok from ${options.name}: ${message}`)
-  const fixedPort = options.port !== undefined && options.port !== 0
+/**
+ * Start a Cordis `Context` with `SystemPrompt`, `ToolRuntime`, `TimerService`, and `WebServer`,
+ * retrying transient `EADDRINUSE` with backoff when binding a fixed (`port !== 0`) listener.
+ * Shared by `bootNode` and custom mesh fixtures (`mount` / `bootHost`), including same-port restarts.
+ */
+export async function bootWebServerContext(
+  listen: { host?: string; port?: number } = {},
+  extraPlugins?: (ctx: Context) => Promise<void>,
+): Promise<Context> {
+  const fixedPort = listen.port !== undefined && listen.port !== 0
   const maxAttempts = fixedPort ? BOOT_ADDRINUSE_DELAYS_MS.length + 1 : 1
-  let ctx: Context | undefined
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const candidate = new Context()
     try {
       await candidate.plugin(SystemPrompt)
       await candidate.plugin(ToolRuntime)
       await candidate.plugin(TimerService)
-      await candidate.plugin(WebServer, { host: options.host ?? '127.0.0.1', port: options.port ?? 0 })
-      ctx = candidate
-      break
+      await candidate.plugin(WebServer, { host: listen.host ?? '127.0.0.1', port: listen.port ?? 0 })
+      if (extraPlugins !== undefined) await extraPlugins(candidate)
+      return candidate
     } catch (error) {
       await candidate.fiber.dispose().catch(() => {})
       if (!fixedPort || !isAddrInUseError(error) || attempt === maxAttempts) throw error
       await new Promise(resolve => setTimeout(resolve, BOOT_ADDRINUSE_DELAYS_MS[attempt - 1]))
     }
   }
-  const activeCtx = ctx!
+  throw new Error('bootWebServerContext: unreachable')
+}
+
+/** Boot ONE real plugin node: full fiber, real web server, real announce key. */
+export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
+  const home = options.home ?? tmpHome()
+  const reply: ReplyFn = options.reply ?? ((message) => `ok from ${options.name}: ${message}`)
+  const activeCtx = await bootWebServerContext({ host: options.host ?? '127.0.0.1', port: options.port ?? 0 })
   cleanupBeforeTempDirs(() => activeCtx.fiber.dispose())
   await activeCtx.plugin(FakeAgentsService)
   const agents = activeCtx.get('agents') as unknown as FakeAgentsService
@@ -356,10 +369,11 @@ export async function bootNode(options: MeshNodeOptions): Promise<MeshNode> {
   const pending: import('@deepseek-ai/dsh-llm').UserMessage[] = []
   ;(agent as any).inbox = {nextTurn:pending,nextStep:[],remove:(id:unknown)=>{const i=pending.findIndex(m=>m.id===id);if(i<0)return false;pending.splice(i,1);return true}}
   agent.followup = payload => {pending.push(payload);queueMicrotask(()=>{const i=pending.indexOf(payload);if(i<0)return;pending.splice(i,1);activeCtx.emit('agent/inbox/claimed',{agent,message:payload,turn:1});agent.steer(payload)})}
-  const { agentId: _agentId, silent: _silent, ...configOptions } = options
-  void _agentId
-  apply(activeCtx, meshConfig({ ...configOptions, home }))
   const port = (activeCtx as unknown as { webServer: WebServer }).webServer.port
+  const { agentId: _agentId, silent: _silent, resolveConfig, ...configOptions } = options
+  void _agentId
+  const dynamicConfig = resolveConfig?.(port) ?? {}
+  apply(activeCtx, meshConfig({ ...configOptions, ...dynamicConfig, home }))
   return {
     name: options.name,
     session: options.session,
@@ -419,11 +433,11 @@ export interface GhostNode {
   close(): Promise<void>
 }
 
-export async function ghostNode(card: A2aPeerCard, delayMs = 0): Promise<GhostNode> {
+export async function ghostNode(card: A2aPeerCard | (() => A2aPeerCard), delayMs = 0): Promise<GhostNode> {
   const server: Server = createServer(async (req, res) => {
     if (req.url === '/.well-known/agent-card.json') {
       if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs)) // a slow peer (#61 probe verdict)
-      const body = JSON.stringify(card)
+      const body = JSON.stringify(typeof card === 'function' ? card() : card)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
       res.end(body)
       return

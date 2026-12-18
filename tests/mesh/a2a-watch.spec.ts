@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { mkdtempSync } from '../temp-dirs.ts'
-import { bootNode, cliEnv, reservePort } from './harness.ts'
+import { bootNode, cliEnv } from './harness.ts'
 import { signCard } from '../../src/card.ts'
 import { a2aKind, KV, pollMailbox, renewDeposit, scope, watch, type A2aConfig } from '../../src/superagent/a2a-watch.ts'
 import { key, type Health, type SourceContext, type Trigger } from '../../src/superagent/source-types.ts'
@@ -52,7 +52,7 @@ function commandsFor(home: string) {
 describe('superagent p2a: a2a Source on a real host (shadow mode)', () => {
   it('reads its mailbox, trusts only host proof, keeps its cursor, replays without second Triggers', async () => {
     mkdirSync(join(process.cwd(), 'tmp'), { recursive: true })
-    const a = await bootNode({ name: 'A', session: 'mesh-a2a-watch', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-a2a-watch', team: 'dsh', sessionNodes: true })
     try {
       const homes: Record<string, string> = {}
       for (const id of [SOURCE, WRITER]) {

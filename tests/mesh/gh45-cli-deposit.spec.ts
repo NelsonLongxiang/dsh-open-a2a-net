@@ -115,7 +115,7 @@ describe('gh#45 CLI household registration (end-to-end)', () => {
   }, 30_000)
 
   it('shipped CLI signs inbox and revoke against a real host, while unsigned requests return an upgrade hint', async () => {
-    const a = await bootNode({ name: 'A', session: 'mesh-gh45-cli-sig', team: 'dsh', sessionNodes: true, port: await reservePort() })
+    const a = await bootNode({ name: 'A', session: 'mesh-gh45-cli-sig', team: 'dsh', sessionNodes: true })
     try {
       const dep = await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: cliCard() })
       expect(dep.body.ok).toBe(true)
