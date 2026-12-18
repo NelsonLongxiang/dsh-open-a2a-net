@@ -188,7 +188,7 @@ describe('#1296 same-key repeats tally on the decided card', () => {
     } finally { await h.stop() }
   })
 
-  it('a credential card cannot be superseded, which is why the tally need not look at `supersededBy`', async () => {
+  it('a credential card cannot be superseded through the decision proposal API', async () => {
     const { h } = await host()
     try {
       h.auditCall('session-m', 'member', 'bash', call('127.0.0.1'))
@@ -198,6 +198,46 @@ describe('#1296 same-key repeats tally on the decided card', () => {
         question: 'took over the credential question', spec: { level: 'P1', options: ['知道了'], recommended: '知道了' } })
       expect(refused).toMatchObject({ ok: false, code: 'cannot-supersede' })
       expect(h.decisions.get(first.id).supersededBy).toBeUndefined()
+    } finally { await h.stop() }
+  })
+
+  it('retains the tally guard when restored card metadata marks the record superseded', async () => {
+    const { h } = await host()
+    try {
+      const fixture = call('127.0.0.1')
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      const first = credCards(h)[0]
+      // Synthetic persisted state exercises defensive handling independently of the proposal API.
+      const book = h.decisions as { cards: any[] }
+      book.cards = book.cards.map(card => card.id === first.id ? {
+        ...card, supersededBy: { cardId: 'replacement-fixture', at: first.at, by: 'fixture' },
+      } : card)
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      untallied(h, first.id)
+      expect(lastHit(h).count).toBeUndefined()
+      expect(hitsOf(h)).toHaveLength(2)
+    } finally { await h.stop() }
+  })
+
+  it('keeps conflicting audit-card references separate', async () => {
+    const { h } = await host()
+    try {
+      const fixture = call('127.0.0.1')
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      const first = credCards(h)[0]
+      const state = h as unknown as {
+        credentialRepeat: Map<string, { card: string; at: number }>
+        credentialRemindCooldown: Map<string, { card: string; at: number }>
+        credentialCardAt: Map<string, number>
+      }
+      const [key, entry] = [...state.credentialRepeat.entries()][0]!
+      // Inject an inconsistent cache record only in this test fixture.
+      state.credentialRemindCooldown.set(key, { ...entry, card: 'unrelated-fixture-card' })
+      state.credentialCardAt.clear()
+      h.auditCall('session-m', 'member', 'bash', fixture)
+      untallied(h, first.id)
+      expect(lastHit(h).count).toBeUndefined()
+      expect(hitsOf(h)).toHaveLength(2)
     } finally { await h.stop() }
   })
 
@@ -242,9 +282,7 @@ describe('#1296 same-key repeats tally on the decided card', () => {
     } finally { await h.stop() }
   })
 
-  // Why the tally need not compare the card the reminder cooldown names with the key's card: a raised card is written
-  // to the cooldown and to `credentialRepeat` at once, so for one key the two never name different cards. If a later
-  // change breaks that, the tally has to compare again, and this test fails to say so.
+  // The normal lifecycle keeps both indexes aligned; the defensive guard also checks inconsistent records.
   it('for one key the reminder cooldown and the repeat entry always name the same card', async () => {
     const { h, C } = await host()
     const internals = h as unknown as {
