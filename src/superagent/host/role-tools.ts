@@ -453,8 +453,12 @@ export class RoleTools {
     }
     if (role === 'member' || role === 'observer') {
       // T6: a member or an observer sees everything its scope has but the boundary and the owner's blocks.
-      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : name === ASSISTANT_USER_TOOL ? !userTool : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && has(name))
-      if (!root && has(ROOT_TOOL)) deny.push(ROOT_TOOL)
+      // Root-registry hosts resolve get() against model-facing entries (PTC exposes only run_code).
+      // Their deny masks accept absent registration names and apply to the SDK bindings, including late tools.
+      const rootRegistry = typeof (tools as unknown as { setRoot?: unknown }).setRoot === 'function'
+      const restrictable = (name: string) => rootRegistry ? name !== 'run_code' : has(name)
+      const deny = [...new Set([...MEMBER_DENY, ...TEAM_TOOLS, ...YGL_WORK_TOOLS, ...blocked])].filter(name => (name === PEER_CHANNEL_TOOL ? !peerMessage : name === ASSISTANT_USER_TOOL ? !userTool : memberBoundary(role, name) || (blocked.includes(name) && blockableTool(role, name))) && restrictable(name))
+      if (!root && restrictable(ROOT_TOOL)) deny.push(ROOT_TOOL)
       try { this.applied.set(id, { role, key, dispose: deny.length === 0 ? () => {} : tools.restrict({ deny }) }) } catch (error) { this.d.logger.warn('superagent: tools of %s not restricted: %s', id, String(error)) }
       return
     }

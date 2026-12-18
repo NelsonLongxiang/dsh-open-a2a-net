@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { totalmem } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -20,6 +21,7 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { signCard } from '../../src/card.ts'
+import { computeDefaultWakeMemoryBudgetMiB } from '../../src/wake-guard.ts'
 import { WIRE_ERROR_PAYLOAD_TOO_LARGE } from '../../src/transport-caps.ts'
 import { apply, CARD_TTL_MAX_MS, CARD_TTL_MIN_MS, TIMER_MAX_DELAY_MS, Config as ConfigSchema, type A2aSchedule, type Config } from '../../src/index.ts'
 import { envelopeFor } from './envelope.ts'
@@ -2682,7 +2684,7 @@ describe('a2a plugin module surface', () => {
       wakeMaxLogMiB: 50,
       wakeOverLimitPolicy: 'queue',
       wakeMaxConcurrent: 1,
-      wakeMemoryBudgetMiB: Math.max(1, Math.floor(totalmem() * 0.4 / (1024 * 1024))),
+      wakeMemoryBudgetMiB: computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit),
       parkedFollowupGraceMs: 60_000,
       gateAgentLessCalls: 'audit',
       settlementAuth: 'observe',

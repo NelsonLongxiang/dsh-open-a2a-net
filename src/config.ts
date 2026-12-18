@@ -1,12 +1,13 @@
 /** The plugin row's configuration: the `Config` interface and its Schemastery schema (moved out of index.ts, #77). */
 import { totalmem } from 'node:os'
+import { getHeapStatistics } from 'node:v8'
 import s from '@deepseek-ai/schemastery'
 import { TASK_STALE_TTL_MS } from './task-ledger.ts'
 import { DEFAULT_TARGET_QUEUE_CAP } from './queue-guard.ts'
 import type { SettlementMode } from './task-auth.ts'
-import type { WakeOverLimitPolicy } from './wake-guard.ts'
+import { computeDefaultWakeMemoryBudgetMiB, type WakeOverLimitPolicy } from './wake-guard.ts'
 
-const defaultWakeMemoryBudgetMiB = Math.max(1, Math.floor(totalmem() * 0.4 / (1024 * 1024)))
+const defaultWakeMemoryBudgetMiB = computeDefaultWakeMemoryBudgetMiB(totalmem(), getHeapStatistics().heap_size_limit)
 
 /** One signed zone delegation published on this node's agent card. */
 export interface DelegateConfig {
@@ -266,8 +267,9 @@ export interface Config {
   /** #990: simultaneous session materializations across all wake paths (default 1, 0 means unlimited). */
   readonly wakeMaxConcurrent: number
   /**
-   * #990: host RSS ceiling in MiB for launching wakes (default 40% of host RAM, 0 disables).
-   * When `process.memoryUsage().rss >= wakeMemoryBudgetMiB * 1024 * 1024`, new wakes are deferred/refused instead of risking OOM.
+   * #990 P1: host memory ceiling in MiB for launching wakes (default `min(40% of host RAM, 75% of V8 heap_size_limit)`, 0 disables).
+   * Admission checks both `process.memoryUsage().rss` against `wakeMemoryBudgetMiB` and `heapUsed + estimated wake expansion`
+   * against `min(wakeMemoryBudgetMiB, 85% of V8 heap_size_limit)`.
    */
   readonly wakeMemoryBudgetMiB: number
   /**

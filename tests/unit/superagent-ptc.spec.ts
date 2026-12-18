@@ -14,11 +14,11 @@ import { apply, compatiblePtcRuntime, inject, name } from '../../src/superagent/
 const runtime = () => ({ language: 'typescript', programFormat: 'function-body', retainsState: false, release() {}, resolve() {}, run() {} })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 
-function host(options: { oldTools?: boolean; imported?: () => Promise<unknown> } = {}) {
+function host(options: { oldTools?: boolean; registry?: boolean; imported?: () => Promise<unknown> } = {}) {
   const ctx = new Context()
   const mounted = vi.fn(), removed = vi.fn(), warn = vi.fn()
-  const setExecutor = options.oldTools ? undefined : vi.fn()
-  ctx.provide('tools', { setExecutor } as never)
+  const setExecutor = options.oldTools || options.registry ? undefined : vi.fn()
+  ctx.provide('tools', { setExecutor, ...(options.registry ? { setRoot: vi.fn() } : {}) } as never)
   ctx.provide('systemPrompt', {} as never)
   const executor = { apply(child: Context) { mounted(); child.effect(() => () => { removed() }) } }
   const importer = vi.fn(options.imported ?? (async () => executor))
@@ -117,6 +117,31 @@ describe('optional team PTC entry', () => {
       expect(h.importer).toHaveBeenCalledTimes(1)
     } finally { await h.ctx.fiber.dispose() }
     expect(h.removed).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['ready', 'late'])('selects the root-registry package for a compatible %s provider on rc.3', async timing => {
+    const h = host({ registry: true })
+    try {
+      if (timing === 'ready') await h.provide()
+      await h.load()
+      if (timing === 'late') await h.provide()
+      await vi.waitFor(() => expect(h.mounted).toHaveBeenCalledTimes(1))
+      expect(h.importer).toHaveBeenCalledExactlyOnceWith('@deepseek-ai/dsh-tool-registry-ptc')
+      if (timing === 'late') expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('PTC registry runtime unavailable'))
+    } finally { await h.ctx.fiber.dispose() }
+    expect(h.removed).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a missing registry and refuses a broken registry dependency', async () => {
+    const missing = Object.assign(new Error("Cannot find package '@deepseek-ai/dsh-tool-registry-ptc'"), { code: 'ERR_MODULE_NOT_FOUND' })
+    const h = host({ registry: true, imported: async () => { throw missing } })
+    try {
+      await h.load()
+      expect(h.mounted).not.toHaveBeenCalled()
+      expect(h.warn).toHaveBeenCalledWith(expect.stringContaining('no split PTC registry'))
+    } finally { await h.ctx.fiber.dispose() }
+    const broken = host({ registry: true, imported: async () => { throw Object.assign(new Error("Cannot find package 'dependency'"), { code: 'ERR_MODULE_NOT_FOUND' }) } })
+    try { await expect(broken.load()).rejects.toThrow('dependency') } finally { await broken.ctx.fiber.dispose() }
   })
 
   it('releases the selected executor before replacement and unmounts with its scope', async () => {
