@@ -7352,6 +7352,27 @@ export class SuperagentHost {
         if (full !== undefined) dedupedCard = full
       }
     }
+    // Supply a tally for an already-suppressed, exact-key repeat of an open card.
+    // This runs after the complete decision to raise a card, including overflow handling.
+    // Require the existing audit correlation to agree with the exact key. A stale or conflicting card reference
+    // must never cause an access to be attributed to a different card.
+    if (raiseKinds.length === 0 && !outbound && !overCap && repeatCount === undefined && repeat !== undefined && (dedupedCard === undefined || dedupedCard === repeat.card)) {
+      const existing = this.decisions.get(repeat.card)
+      // noteRepeat does not check the card's state or provenance.
+      if (existing !== undefined && existing.source === 'health' && existing.by === `credential:${session}` && existing.decided === undefined && existing.withdrawn === undefined && existing.supersededBy === undefined) {
+        try {
+          const count = this.decisions.noteRepeat(existing.id, { at, tool: auditedTool, kinds: [...cardKinds], preview }, c =>
+            `${(c.reason ?? '').replace(/\n已重复 \d+ 次；[^\n]*$/, '')}\n已重复 ${c.count - 1} 次；最近一次 ${c.lastAt}（按既有去重规则关联本卡）`)
+          if (count > 0) {
+            dedupedCard = existing.id
+            repeatCount = count
+            repeatLastAt = at
+          }
+        } catch (error) {
+          this.d.logger.warn('superagent: credential card %s: repeat tally not kept: %s', existing.id, String(error))
+        }
+      }
+    }
     const deduped = card === undefined && cardKinds.length > 0 && dedupedCard !== undefined
     this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, ...(card !== undefined ? { card } : {}), ...(deduped ? { dedupedCard, ...(repeatCount !== undefined ? { count: repeatCount, lastAt: repeatLastAt! } : {}) } : {}), ...(cardKinds.length === 0 ? { recordOnly: true as const } : {}) })
     if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
