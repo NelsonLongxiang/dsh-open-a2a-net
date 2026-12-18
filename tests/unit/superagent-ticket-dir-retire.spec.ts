@@ -12,6 +12,7 @@ import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync } from '../temp-dirs.ts'
 import { makeTicketDir } from '../../src/superagent/host/executor.ts'
+import { ticketDirPurger } from '../../src/superagent/host/ticket-dir-purge.ts'
 import { actOnTicketDir, judgeTicketDir, procTicketIds, runGit, scheduleTicketIds, TicketDirRetirer, ticketIdsIn, type TicketDirLook } from '../../src/superagent/host/ticket-dir-retire.ts'
 import { ticketDirsView, type TicketDirLayout, type TicketDirRow, type TicketLedgerEntry } from '../../src/superagent/host/ticket-dirs.ts'
 
@@ -403,6 +404,66 @@ describe('retiring a ticket\'s work directory', () => {
     expect(retirer.report()).toBe(next)
     expect(retirer.state().retiredToday).toBe(1)
   })
+
+  it('repeats a same-day act pass across move, delete-empty, note-end, remove-worktree, blocked worktree, and purge without double-counting', async () => {
+    const { root, repo } = workspace()
+    const ids = { move: newId(), empty: newId(), note: newId(), wt: newId(), dirty: newId() }
+    plain(root, ids.move)
+    plain(root, ids.empty, {})
+    const noted = join(root, 'a2a-tickets', '2026-11', ids.note)
+    mkdirSync(join(noted, 'node_modules'), { recursive: true })
+    writeFileSync(join(noted, 'notes.md'), 'keep noted\n')
+    writeFileSync(join(noted, 'node_modules', 'pkg.js'), 'generated\n')
+    const wtPath = worktree(repo, ids.wt, { branch: `b-${ids.wt}` })
+    const wtHead = git(wtPath, 'rev-parse', 'HEAD')
+    const dirtyPath = worktree(repo, ids.dirty, { branch: `b-${ids.dirty}` })
+    writeFileSync(join(dirtyPath, 'draft.md'), 'uncommitted\n')
+    const ledger = new Map<string, TicketLedgerEntry>(
+      Object.values(ids).map(id => [id, { state: 'ended', team: '', createdAt: CREATED, endedAt: ENDED, outcome: 'done' }]),
+    )
+    const clock = new Date(LATER)
+    clock.setUTCHours(12, 0, 0, 0)
+    let now = clock.getTime()
+    const retirer = new TicketDirRetirer({
+      mode: () => 'act',
+      rows: () => ticketDirsView({ roots: [root], ledger, now: new Date(now).toISOString(), limit: 5000 }).rows,
+      seatCwds: () => [], processIds: async () => new Set(), scheduledIds: async () => new Set(),
+      now: () => now,
+      purge: ticketDirPurger(() => 'act'),
+    })
+    const first = await retirer.pass()
+    expect(first?.counts).toMatchObject({
+      total: 5, done: 4, skipped: 0, failed: 0, blocked: 1,
+      byAction: { 'delete-empty': 1, move: 1, 'note-end': 1, 'remove-worktree': 1 },
+      kept: { dirty: 1 },
+    })
+    expect(first?.purge?.counts).toMatchObject({ done: 1, skipped: 0, failed: 0 })
+    const freed = first!.purge!.counts.freedBytes
+    expect(freed).toBeGreaterThan(0)
+    expect(existsSync(wtPath)).toBe(false)
+    expect(git(repo, 'rev-parse', `b-${ids.wt}`)).toBe(wtHead)
+    expect(existsSync(dirtyPath)).toBe(true)
+    expect(existsSync(join(noted, 'node_modules'))).toBe(false)
+    const afterFirst = retirer.state()
+    expect(afterFirst).toMatchObject({
+      mode: 'act', retiredToday: 4, blocked: 1,
+      purge: { mode: 'act', purgedToday: 1, freedBytesToday: freed },
+    })
+
+    // Same UTC day (+1h): second act pass performs zero retirement and zero purge; daily counters do not double-count.
+    now += HOUR
+    const second = await retirer.pass()
+    expect(second?.counts).toMatchObject({ total: 3, planned: 0, done: 0, skipped: 0, failed: 0, blocked: 1 })
+    expect(second?.purge?.counts).toMatchObject({ planned: 0, done: 0, freedBytes: 0, removedEntries: 0 })
+    expect(retirer.state()).toMatchObject({
+      mode: 'act', lastPassAt: new Date(now).toISOString(), directories: 3, blocked: 1, retiredToday: 4,
+      purge: { mode: 'act', planned: 0, purgedToday: 1, freedBytesToday: freed },
+    })
+    expect(readFileSync(join(noted, 'notes.md'), 'utf8')).toBe('keep noted\n')
+    expect(readFileSync(join(root, 'a2a-tickets', '2026-11', ids.move, 'notes.md'), 'utf8')).toBe('work\n')
+    expect(git(repo, 'rev-parse', `b-${ids.wt}`)).toBe(wtHead)
+    expect(existsSync(dirtyPath)).toBe(true)
+  }, 60_000)
 
   it('only reports where the host cannot hold a directory open (Windows), though set to act', async () => {
     const { root } = workspace()

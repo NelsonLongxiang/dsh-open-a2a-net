@@ -2958,6 +2958,92 @@ describe('#1420 host retirement scheduling', () => {
       pass.mockRestore()
     }
   }, 60_000)
+
+  it('suppresses overlapping scheduled passes in the real host and starts a fresh pass on the next hourly tick', async () => {
+    const ctx = new Context()
+    cleanupBeforeTempDirs(() => ctx.fiber.dispose())
+    await ctx.plugin(SystemPrompt)
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(TimerService)
+    const gate = Promise.withResolvers<unknown[]>()
+    let catalogCalls = 0
+    ctx.provide('schedule' as never)
+    ctx.set('schedule' as never, {
+      catalog: () => {
+        catalogCalls += 1
+        return catalogCalls === 1 ? gate.promise : Promise.resolve([])
+      },
+    } as never)
+    const spy = vi.spyOn(TicketDirRetirer.prototype, 'pass')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      apply(ctx, makeConfig({ superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(1)
+      // Wait for real pass() to reach schedule.catalog() and suspend on the gate.
+      await vi.waitFor(() => { expect(catalogCalls).toBe(1) })
+      // Two hourly ticks fire while pass 1 is still in-flight: both coalesce onto the running pass.
+      await vi.advanceTimersByTimeAsync(50 * 60_000)
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(3)
+      expect(catalogCalls).toBe(1)
+      // Let pass 1 finish; the next hourly tick starts a fresh pass 2.
+      gate.resolve([])
+      await spy.mock.results[0]!.value
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(spy).toHaveBeenCalledTimes(4)
+      await vi.waitFor(() => { expect(catalogCalls).toBe(2) })
+      await spy.mock.results[3]!.value
+      await ctx.fiber.dispose()
+      await vi.advanceTimersByTimeAsync(60 * 60_000)
+      expect(catalogCalls).toBe(2)
+    } finally {
+      gate.resolve([])
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+      spy.mockRestore()
+    }
+  }, 60_000)
+
+  it('schedules no pass and omits admin ticketDirs when superagentTicketDirRetire is off, and exposes ticketDirs when enabled', async () => {
+    const offCtx = new Context()
+    cleanupBeforeTempDirs(() => offCtx.fiber.dispose())
+    await offCtx.plugin(SystemPrompt)
+    await offCtx.plugin(ToolRuntime)
+    await offCtx.plugin(TimerService)
+    await offCtx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    const pass = vi.spyOn(TicketDirRetirer.prototype, 'pass').mockResolvedValue(undefined)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      apply(offCtx, makeConfig({ sessionNodes: true, superagent: true, superagentTicketDirRetire: 'off', superagentTicketDirPurge: 'act' }))
+      await vi.advanceTimersByTimeAsync(70 * 60_000)
+      expect(pass).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      pass.mockRestore()
+    }
+    const offPort = (offCtx as unknown as { webServer: WebServer }).webServer.port
+    const offState = await (await globalThis.fetch(`http://127.0.0.1:${String(offPort)}/__dsh_a2a/state`)).json() as Record<string, unknown>
+    expect('ticketDirs' in offState).toBe(false)
+    await offCtx.fiber.dispose()
+
+    const onCtx = new Context()
+    cleanupBeforeTempDirs(() => onCtx.fiber.dispose())
+    await onCtx.plugin(SystemPrompt)
+    await onCtx.plugin(ToolRuntime)
+    await onCtx.plugin(TimerService)
+    await onCtx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    apply(onCtx, makeConfig({ sessionNodes: true, superagent: true, superagentTicketDirRetire: 'report', superagentTicketDirPurge: 'report' }))
+    const onPort = (onCtx as unknown as { webServer: WebServer }).webServer.port
+    const onState = await (await globalThis.fetch(`http://127.0.0.1:${String(onPort)}/__dsh_a2a/state`)).json() as {
+      ticketDirs?: { mode: string; retiredToday: number; purge?: { mode: string; purgedToday: number; freedBytesToday: number } }
+    }
+    expect(onState.ticketDirs).toEqual({
+      mode: 'report', retiredToday: 0,
+      purge: { mode: 'report', purgedToday: 0, freedBytesToday: 0 },
+    })
+    await onCtx.fiber.dispose()
+  }, 60_000)
 })
 
 describe('a2a schedule seam', () => {
