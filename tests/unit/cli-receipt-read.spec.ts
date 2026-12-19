@@ -50,16 +50,16 @@ function storeWith(now: number) {
 }
 
 /** A receipt row as the wire face writes it: it rides `receipt-<task>` (or `ack-<task>`), answers `<task>`, and carries the ledger's verdict. */
-const mailReceipt = (store: CliDepositStore, handle: string, from: string, contextId: string, text: string, opts: { transport?: string; disposition?: 'result' | 'acknowledged'; settlement?: 'settled' | 'held' | 'none'; reason?: string } = {}) =>
+const mailReceipt = (store: CliDepositStore, handle: string, from: string, contextId: string, text: string, opts: { transport?: string; disposition?: 'result' | 'acknowledged' | 'progress' | 'attention'; settlement?: 'settled' | 'held' | 'none'; reason?: string } = {}) =>
   store.mail(handle, from, text, undefined, { taskId: opts.transport ?? `receipt-${TASK}`, contextId, receiptFor: TASK, disposition: opts.disposition ?? 'result', settlement: opts.settlement ?? 'settled', ...(opts.reason !== undefined ? { settlementReason: opts.reason } : {}) })
 
-function mountAdmin(cliDeposits: CliDepositStore, gate: (fn: (req: unknown, res: unknown) => void) => (req: unknown, res: unknown) => void = fn => fn) {
+function mountAdmin(cliDeposits: CliDepositStore, gate: (fn: (req: unknown, res: unknown) => void) => (req: unknown, res: unknown) => void = fn => fn, config: Record<string, unknown> = { team: 'zone' }) {
   type Handler = (req: unknown, res: unknown) => void
   const routes = new Map<string, Handler>()
   const layoutStore = new LayoutStore(join(mkdtempSync(join(tmpdir(), 'cli-rr-admin-')), 'canvas-layout.json'))
   registerAdminFaces({ register: (row: { path: string; handler: Handler }) => { routes.set(row.path, row.handler); return () => {} } } as never, {
     ctx: { effect: (fn: () => unknown) => fn(), get: () => undefined, on: () => () => {} },
-    config: { team: 'zone' },
+    config,
     logger: { info: () => {}, warn: () => {} },
     home: mkdtempSync(join(tmpdir(), 'cli-rr-home-')),
     controlRoute: gate,
@@ -130,6 +130,10 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
     // …and over an acknowledgement that arrives after it.
     mailReceipt(store, HANDLE_A, SENDER, CTX, 'late ack', { transport: `ack2-${TASK}`, disposition: 'acknowledged', settlement: 'none', reason: 'already-settled' })
     expect(await ask()).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'all done' } } })
+    // A late progress step or question is interim too (the ledger's holdsRow), so the result still answers.
+    mailReceipt(store, HANDLE_A, SENDER, CTX, 'step 3', { transport: `progress-${TASK}-3`, disposition: 'progress', settlement: 'none', reason: 'already-settled' })
+    mailReceipt(store, HANDLE_A, SENDER, CTX, 'which one?', { transport: `attention-${TASK}-q1`, disposition: 'attention', settlement: 'none', reason: 'already-settled' })
+    expect(await ask()).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'all done' } } })
 
     // ③ a sender or conversation that does not match the receipt the ledger accepted is refused; so is a handle signed by
     // another key. Asked as the stranger it names, the turned-away row comes back with its verdict to read.
@@ -156,6 +160,34 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
     expect(await gated({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: CTX, ts: now, sig: signRead(a.key, HANDLE_A, SENDER, TASK, CTX, now) })).toEqual({ status: 401, body: { ok: false, error: 'control key required' } })
   })
 
+  it('the newest of two results wins, a question alone answers, and only an accepted row refuses', async () => {
+    const now = Date.now()
+    const { store, a } = storeWith(now)
+    const call = mountAdmin(store)
+    const ask = (from = SENDER, contextId = CTX) => call({ handle: HANDLE_A, from, taskId: TASK, contextId, ts: now, sig: signRead(a.key, HANDLE_A, from, TASK, contextId, now) })
+    // An open question with no result yet is what there is to read.
+    mailReceipt(store, HANDLE_A, SENDER, CTX, 'which one?', { transport: `attention-${TASK}-q1`, disposition: 'attention', settlement: 'held' })
+    expect(await ask()).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'which one?' } } })
+    mailReceipt(store, HANDLE_A, SENDER, CTX, 'first result', { transport: `receipt-${TASK}` })
+    mailReceipt(store, HANDLE_A, SENDER, CTX, 'second result', { transport: `receipt2-${TASK}` })
+    expect(await ask()).toMatchObject({ status: 200, body: { ok: true, receipt: { text: 'second result' } } })
+    // A held acknowledgement is a verdict the ledger gave: a read naming another conversation is refused on it alone.
+    const { store: held, a: heldA } = storeWith(now)
+    mailReceipt(held, HANDLE_A, SENDER, CTX, 'taken up', { transport: `ack-${TASK}`, disposition: 'acknowledged', settlement: 'held' })
+    const heldCall = mountAdmin(held)
+    expect(await heldCall({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: 'ctx-other', ts: now, sig: signRead(heldA.key, HANDLE_A, SENDER, TASK, 'ctx-other', now) })).toMatchObject({ status: 403, body: { code: 'cli-receipt-scope' } })
+  })
+
+  it('on a host with settlementAuth off no verdict refuses the read', async () => {
+    const now = Date.now()
+    const { store, a } = storeWith(now)
+    // off judges nothing: a stranger's line is stored settled, and it must not turn a correct read into a refusal.
+    mailReceipt(store, HANDLE_A, 'stranger/canvas/ops', CTX, 'forged done', { settlement: 'settled' })
+    const ask = (call: ReturnType<typeof mountAdmin>) => call({ handle: HANDLE_A, from: SENDER, taskId: TASK, contextId: CTX, ts: now, sig: signRead(a.key, HANDLE_A, SENDER, TASK, CTX, now) })
+    expect(await ask(mountAdmin(store, undefined, { team: 'zone', settlementAuth: 'off' }))).toEqual({ status: 200, body: { ok: true, receipt: null } })
+    expect(await ask(mountAdmin(store, undefined, { team: 'zone', settlementAuth: 'observe' }))).toMatchObject({ status: 403, body: { code: 'cli-receipt-scope' } })
+  })
+
   it('cli/a2a.mjs signs the same bytes the host verifies', () => {
     expect(readFileSync(join(process.cwd(), 'cli/a2a.mjs'), 'utf8')).toContain("['a2a-receipt-read-v1', id.handle, from, taskId, contextId, ts]")
   })
@@ -163,13 +195,14 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
   it('a2a receipt-read sends one signed read and prints the answer', async () => {
     const seen: Array<{ url: string; body: Record<string, unknown> }> = []
     let reply: Record<string, unknown> = { ok: true, receipt: null }
+    let status = 200
     const server = createServer((req, res) => {
       let text = ''
       req.on('data', c => { text += String(c) })
       req.on('end', () => {
         seen.push({ url: req.url ?? '', body: JSON.parse(text) as Record<string, unknown> })
         const body = JSON.stringify(reply)
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
         res.end(body)
       })
     })
@@ -205,6 +238,7 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
       expect(hit.code).toBe(0)
       expect(hit.stdout).toContain(`${SENDER}: all done`)
 
+      status = 403
       reply = { ok: false, code: 'cli-receipt-scope', error: 'the receipt the ledger accepted for this task names another sender or conversation', next: 'read the row first' }
       const refused = await run(['receipt-read', TASK, CTX, SENDER])
       expect(refused.code).toBe(1)
@@ -213,6 +247,13 @@ describe('#1492 receipt-read: signed, read-only, one task', () => {
       const refusedJson = await run(['receipt-read', TASK, CTX, SENDER, '--json'])
       expect(refusedJson.code).toBe(1)
       expect(JSON.parse(refusedJson.stdout)).toMatchObject({ ok: false, code: 'cli-receipt-scope' })
+      // A bare 401 from a keyed host (no next) gets the key hint instead.
+      status = 401
+      reply = { ok: false, error: 'unauthorized' }
+      const bare = await run(['receipt-read', TASK, CTX, SENDER])
+      expect(bare.code).toBe(1)
+      expect(bare.stderr).toContain('answered 401')
+      expect(bare.stderr).not.toContain('[receipt-read] unauthorized')
       // Read-only on this side too: the inbox cursor is never written.
       expect(existsSync(join(cliHome, 'inbox.cursor'))).toBe(false)
 
