@@ -8135,7 +8135,10 @@ export class SuperagentHost {
     out.push(...sessionLogEval.problems)
     for (const server of this.mcp.status()) if (server.state !== 'ready') out.push({ code: server.state === 'no-seat' ? 'mcp-no-seat' : 'mcp-token-unavailable', title: server.name, ...(server.problem !== undefined ? { detail: server.problem } : {}) })
     const registered = this.d.registeredTools?.()
-    out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered)))
+    // #1499: a session whose tool scope cannot be read (not loaded, or unloaded while idle and still counted as loaded) is
+    // the usual state, and nobody can act on it: loading the session only to check its scope lasts until the next unload.
+    // memberTools keeps the row; once the scope can be read, a tool that is not in it raises `not-in-session-scope`.
+    out.push(...unresolvedExtraToolHealth(this.unresolvedExtraTools(registered).filter(item => item.reason !== 'session-scope-unknown')))
     if (this.routerFailure !== undefined && router !== undefined) out.push({ code: 'router-turn-failed', session: router, minutes: Math.max(0, Math.floor((now - Date.parse(this.routerFailure.at)) / 60_000)), detail: this.routerFailure.error })
     const orphaned = new Set<string>()
     if (this.orphanStopReady()) for (const ticket of this.store.tickets.open()) {
