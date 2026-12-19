@@ -54,12 +54,26 @@ test('both locale readmes use only the curated original artwork and state the st
     // Stable positioning is explicit; dated release facts must not imply a preview-only installation.
     assert.ok(intro.includes('Superagent'))
     assert.ok(intro.includes(file === 'README.md' ? 'Stable release' : '正式版说明'))
-    assert.ok(intro.includes('0.8.4') && intro.includes('0.8.5') && !intro.includes('0.7.0'))
+    // Releases are GitHub Releases with the tgz attached (owner 2026-12-19); npm `latest` stays at 0.8.9.
+    assert.ok(intro.includes('GitHub Release') && intro.includes('0.8.9') && !intro.includes('0.7.0'))
     assert.ok(!intro.includes('opt-in') && !intro.includes('预览版'))
     const pkgName = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).name
-    assert.ok(text.split('\n').includes(`dsh plugin --profile web add ${pkgName}`))
+    // From 0.8.10 the package is not on npm: the install line names the Release tgz, never the package name.
+    assert.ok(!text.split('\n').includes(`dsh plugin --profile web add ${pkgName}`))
+    const tgz = `./${pkgName.replace(/^@/, '').replace('/', '-')}-<`
+    assert.ok(text.split('\n').some(line => line.startsWith(`dsh plugin --profile web add ${tgz}`) && line.endsWith('>.tgz')))
     assert.ok(!text.includes(`${pkgName}@preview`))
     assert.ok(!text.includes('workbench-demo.png') && !text.includes('ledger-demo.png'))
+  }
+})
+test('the shipped skill installs from the GitHub Release tgz, not from an npm tag (owner 2026-12-19)', () => {
+  const pkgName = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).name
+  const esc = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  for (const file of ['src/skill/references/cli.md','src/skill/references/setup.md']) {
+    const text = readFileSync(resolve(root,file),'utf8')
+    assert.ok(!text.includes(`${pkgName}@preview`), file)
+    assert.ok(!text.includes(`add ${pkgName}\``), file)
+    assert.ok(!new RegExp(String.raw`(?:npm (?:i|install|add)|pnpm add|yarn (?:global )?add|npx)(?: --?[\w-]+)* ${esc}(?![\w-])`).test(text), file)
   }
 })
 test('package payload includes metadata without changing its manifest or dependency contract', () => {

@@ -2730,6 +2730,8 @@ describe('a2a plugin module surface', () => {
       superagentMemberSessionResetExecute: false,
       superagentMemberSessionResetLogMiB: 0,
       superagentMemberSessionResetMaxAgeHours: 0,
+      superagentIdleUnload: true,
+      superagentIdleUnloadHours: 4,
       // #1408: a team handover does not wake a cold joined seat unless the host opts in.
       superagentWakeColdMembers: false,
     })

@@ -2,11 +2,11 @@
 
 English | [中文](README_zh.md)
 
-[![npm](https://img.shields.io/npm/v/@nelsonlongxiang/dsh-open-a2a-net?label=npm)](https://www.npmjs.com/package/@nelsonlongxiang/dsh-open-a2a-net)
+[![release](https://img.shields.io/github/v/release/NelsonLongxiang/dsh-open-a2a-net?label=release)](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest)
 
 **Superagent turns requests into team tickets. A router accepts work, fixed members execute it, progress stays visible, and owner decisions arrive as option-based cards.**
 
-> **Stable release:** npm `latest` is **0.8.4** as checked on 2026-12-03; 0.8.5 is the release candidate in preparation. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
+> **Stable release:** releases are published as [GitHub Releases](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) with the package tgz attached, not on npm; npm `latest` stays at 0.8.9, whose CLI a 0.8.10 or later host refuses for mailbox reads and revokes. Superagent is available in the stable package; bind the team and configure its members, rules and sources on your host. Use the documentation shipped with your installed version.
 
 An open-source plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). The A2A foundation handles discovery, addressing, routing and receipts between sessions and hosts. **Superagent** adds requests, scoped tickets, fixed members and human decisions on top—not just messages between multiple chats.
 
@@ -72,10 +72,10 @@ The following artwork is **original hand-drawn-style functional illustration wit
 
 ## Install and try one request
 
-Install the stable release (npm `latest`) to use the Superagent workflow on a configured host:
+Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the [latest GitHub Release](https://github.com/NelsonLongxiang/dsh-open-a2a-net/releases/latest) and install it to use the Superagent workflow on a configured host:
 
 ```sh
-dsh plugin --profile web add @nelsonlongxiang/dsh-open-a2a-net
+dsh plugin --profile web add ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz
 ```
 
 Tags move. Record the actual plugin and DSH versions when reporting issues. These commands target the `web` profile of regular `dsh web`; replace it for a custom profile and use the application’s plugin manager on Desktop. Restart and open the workbench as documented for your chosen release.
@@ -90,7 +90,7 @@ Tags move. Record the actual plugin and DSH versions when reporting issues. Thes
 script is `pnpm build`, but only a Git URL install triggers it, and pnpm 11 blocks a Git package's build script:
 `dsh plugin` reports an error that prints the exact key — add it under `allowBuilds` in the profile's
 `pnpm-workspace.yaml` and run it again. A package installed from the registry already ships its build output and
-does not build; a local-path install does not build either, so run `pnpm build` in that directory first. Building
+does not build, and so does a GitHub Release tgz; a local source directory does not build either, so run `pnpm build` in that directory first. Building
 needs pnpm >=11.24 and <12 (`engines` in `package.json`). A standalone Git install outside a DSH profile can now
 build (the `@deepseek-ai/*` peers come from npm; verified on 0.7.0), so it no longer has to be limited to a registry
 or profile install.) The plugin composes beside the stock webserver row: it registers the state and control routes
@@ -180,7 +180,7 @@ stays listed as an offline row until re-published), and receives into a mailbox 
 entries kept) instead of being woken:
 
 ```sh
-npm i -g @nelsonlongxiang/dsh-open-a2a-net            # install the stable CLI from npm latest
+npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz   # install the CLI from the GitHub Release tgz
 a2a-net init review-seat --home http://127.0.0.1:3080   # identity + home host
 A2A_KEY=... a2a-net publish                              # deposit (key-gated host)
 a2a-net route dsh/1a2b3c4d "status?"                     # async by default; --sync waits for the reply
@@ -266,6 +266,8 @@ Row config overlays in the profile's patch layers; every key has a schema defaul
 | `superagentWakeColdMembers` | `false` | #1408. When a superagent team handover (an assignment or input to a member, a candidate card to the router, a remote team's work for a member this host serves) finds the seat joined but not loaded, start that seat's wake (the same single-flight materialization a route to a cold team pays) and retry the team's held work once it is up; the handover itself still reports refused, and a failed wake waits 10 minutes before a handover may start another. For hosts running with `wakeJoinedOnBoot` and `wakeReconcile` off, where nothing else loads a cold seat. Off by default: the handover fails as before and the health check reports the seat. |
 | `superagentMemberSessionResetLogMiB` | `0` | #990 Slice 1. Physical session log size threshold in MiB (`0` disables size triggering; minimum `5` when set) for read-only member session reset candidate evaluation. |
 | `superagentMemberSessionResetMaxAgeHours` | `0` | #990 Slice 1. Session age threshold in hours (`0` disables age triggering; minimum `1` when set) for read-only member session reset candidate evaluation. |
+| `superagentIdleUnload` | `true` | #990 rollback switch. When `true` (default), a local `member` idle for `superagentIdleUnloadHours` with no in-flight ticket, queued turn, unsettled task, or active goal has its runtime unloaded. History, tickets and team goals stay on disk. A member the wake guard would not load again is never unloaded: one listed in `wakeExcludeSessions`, or one whose log is over `wakeMaxLogMiB` under `wakeOverLimitPolicy` `queue` (the default) or `skip`. The member stays unloaded until work comes for it: the reconciler leaves it cold, and the team still counts it as a seat it can hand work to, offering work to a loaded member first. The next handover for it wakes it through the #1408 handover wake, whatever `superagentWakeColdMembers` says, and the team's retry delivers once it is up; while that wake is under way the work waits for it rather than waking another unloaded member. There is no public host dispose API: the unique `agentLoop.lifecycle(<id>)` effect is disposed, and any uncertainty refuses the unload. A turn that arrives while the member is being unloaded is refused like any handover to a cold seat; the team sends it again and it runs once, on the woken runtime. Set `false`, or `DSH_SUPERAGENT_IDLE_UNLOAD=0`, to keep every loaded member resident. **Both take effect only after a host restart**: the switch is read once when the plugin loads, so changing the config file or the environment of a running host changes nothing until it is restarted. |
+| `superagentIdleUnloadHours` | `4` | #990. Whole hours from 1 to 168 a member must be idle before unload. A non-integer or out-of-range value unloads nobody. |
 | `peers` | `[]` | Seed base URLs; referred peers are learned from their cards. |
 | `delegates` | `[]` | Zone delegations: `{ name, url, publicKey }` published on the card. |
 | `team` | `'dsh'` | Team name this node exposes for direct routing. |
@@ -494,7 +496,7 @@ the envelope details.
 **Which artifact to build against.** npm direct install already includes the
 four subpaths: every npm release from 0.6.24 on carries them (there is no
 release between 0.5.15 and 0.6.24), so
-`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box —
+`npm install @nelsonlongxiang/dsh-open-a2a-net` works out of the box (npm carries up to 0.8.9; for 0.8.10 and later install the GitHub Release tgz) —
 see `examples/external-node/` for a runnable external-node example that
 exercises all four subpaths against an embedded mock peer. The subpath
 exports landed in commit `9cb3852` (0.6.24 has them; the full-card link

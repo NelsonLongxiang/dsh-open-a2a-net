@@ -26,8 +26,8 @@ export type HandoverWake =
 
 /** What the handover wake needs from the host. */
 export interface HandoverWakeDeps {
-  /** Whether the host opted in (`superagentWakeColdMembers`). */
-  readonly enabled: () => boolean
+  /** Whether a handover wakes this seat: the host opted in (`superagentWakeColdMembers`), or the host itself unloaded the seat for being idle (#1488). */
+  readonly enabled: (id: string) => boolean
   /** Whether the session holds a join intent (a seat joined to the network). */
   readonly joined: (id: string) => boolean
   /** Whether the workspace archive holds the session (archive is closure: it never wakes). */
@@ -73,7 +73,7 @@ export function createHandoverWake(d: HandoverWakeDeps): (id: string) => Handove
   }
   return (id: string): HandoverWake => {
     try {
-      if (!d.enabled()) return 'off'
+      if (!d.enabled(id)) return 'off'
       if (!d.joined(id)) { quietUntil.delete(id); return 'not-joined' }
       if (d.archived(id)) { quietUntil.delete(id); return 'archived' }
       if (d.live(id)) { quietUntil.delete(id); return 'live' }
