@@ -11,6 +11,13 @@
 
 ### 升级注意（含破坏性变化）
 
+- **`originClaimUnboundWindow` 默认改为 `false`（#64 第二步，待全舰队 `READY` 取证与属主拍板后随版发布）**：宿主现在默认只签发、只接受绑定受众的 OriginClaim 信封（v2 `X-A2A-Caller-Aud` + `X-A2A-Caller-Sig2`，带正文 POST 附 v3 `X-A2A-Caller-Sig3`），不再默认附带旧版 v1 `X-A2A-Caller-Sig`；入站仅带 v1 的请求按 `unbound-closed` 拒绝，受众不匹配的绑定信封按 `wrong-audience` 拒绝。
+  - **谁会受影响**：仍仅签发 v1 的旧版节点，或经反代/Tailscale/端口映射拨号但目标宿主未把该拨号 origin 写入 `originClaimAudiences` 的对端。
+  - **零代码回退办法**：
+    1. 若报错为 `wrong-audience`（原 `boundMissInbound` 场景），优先在目标宿主配置中把调用方实际拨号的 origin 补入 `originClaimAudiences: [...]`（支持热重载），无需重新开窗；
+    2. 若确有未升级旧节点需要临时放行，在受影响宿主配置中显式写入 `originClaimUnboundWindow: true` 并重启，立即恢复双签 v1+v2 与接收 v1，无需改代码或回滚包版本；
+    3. 全舰队异常时可直接 `a2a-net user node rollback --restart` 回退至升级前备份包。
+
 - **冷唤醒保护默认启用（#990）**。未配置的 `wakeMaxConcurrent` 从 `0`（不限并发）变为 `1`，`wakeMaxLogMiB` 从 `0`（不限制日志大小）变为 `50` MiB，并默认采用 `wakeOverLimitPolicy: queue`。超过日志上限的席位在后台排队，路由唤醒会直接拒绝并给出恢复步骤。未配置的 `wakeMemoryBudgetMiB` 从 `0`（不限制 RSS）变为主机物理内存的 40%（向下取整到 MiB，最低 1 MiB）。宿主进程 RSS 达到该上限时暂停发起新的唤醒。
   - 显式值（包括 `0`）仍优先。只配置了一部分键的节点会采用其余键的新默认值。例如，仅配置 `wakeMaxLogMiB` 的节点仍保留自己的日志上限，但会采用并发 `1` 和 40% RSS 上限。显式设置 `wakeMaxLogMiB` 且未写 `wakeOverLimitPolicy` 时，仍按 `skip` 处理。
   - 如需恢复原来的三个无上限默认值，在插件配置中一次性设置以下三项并重新加载配置。

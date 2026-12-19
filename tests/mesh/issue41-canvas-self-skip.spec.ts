@@ -8,11 +8,12 @@
  * an explicit loop refusal instead of an echo home.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import { bootNode, reservePort, runContext, steerText } from './harness.ts'
 // These legacy wire/discovery/fault cases test their named seam, not team admission; production-scope tests stay on the harness default.
 const LEGACY_OPEN_SCOPE = { teamScope: false } as const
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 
 beforeEach(() => {
   vi.stubGlobal('WebSocket', function throwOnSocket() { throw new Error('no socket') })
@@ -108,10 +109,9 @@ describe('issue #41 canvas initiator self-skip', () => {
       const card = signCard({ name: 'mesh-i41-cli', session: 'cli-mesh-i41', team: HANDLE, capabilities: { route: true, async: true }, expiresAt: Date.now() + 172_800_000 }, privateKey)
       expect((await post(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
       const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}`
-      const ts = Date.now()
-      const sig = edSign(undefined, Buffer.from(JSON.stringify(['mesh-i41-cli', callerUrl, ts])), privateKey).toString('base64')
+      const headers = signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: 'mesh-i41-cli', callerUrl, privateKey, unbound: false, now: Date.now() })
       const res = await globalThis.fetch(`${a.baseUrl}/a2a/direct`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': 'mesh-i41-cli', 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig },
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ team: 'dsh/canvas/入站组', message: 'peer caller to the canvas group', caller_session: HANDLE, wait: false }),
       }).then(async r => await r.json() as Record<string, any>)
       expect(res.error).toBeUndefined()

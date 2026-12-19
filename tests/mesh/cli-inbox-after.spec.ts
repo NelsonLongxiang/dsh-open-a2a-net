@@ -6,7 +6,8 @@
  * cursors and never touches the local inbox.cursor.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 import { spawn } from 'node:child_process'
 import { existsSync, writeFileSync } from 'node:fs'
 import { mkdtempSync } from '../temp-dirs.ts'
@@ -57,9 +58,8 @@ describe('superagent p1: inbox --after (real host)', () => {
         const s = senders[Math.floor(sent / 15) % senders.length]
         sent += 1
         const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(s.handle)}`
-        const ts = Date.now()
-        const sig = edSign(undefined, Buffer.from(JSON.stringify([s.name, callerUrl, ts])), s.key).toString('base64')
-        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': s.name, 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig }, body: JSON.stringify({ team: HANDLE, message, caller_session: s.handle, wait: false }) }).then(res => res.json() as Promise<{ delivered?: boolean }>)
+        const headers = signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: s.name, callerUrl, privateKey: s.key, unbound: false, now: Date.now() })
+        const r = await fetch(`${a.baseUrl}/a2a/direct`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ team: HANDLE, message, caller_session: s.handle, wait: false }) }).then(res => res.json() as Promise<{ delivered?: boolean }>)
         expect(r.delivered, JSON.stringify(r)).toBe(true)
       }
       const home = mkdtempSync(join(tmpdir(), 'cli-after-'))

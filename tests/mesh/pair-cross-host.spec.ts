@@ -586,7 +586,8 @@ describe('#838 S2a-4 cross-host pairing on two real hosts', () => {
   }, 30_000)
 
   it('#838 S2d: single accept({ verifyLink: true }) verifies both directions live without restart, degrades on real audienceMisses, and unilateral reject + rollbackNetwork restores initiator peers', async () => {
-    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', sessionNodes: false, peers: ['https://preexisting-peer.example'] })
+    // #838 S2d keeps the transitional audienceMiss degradation, so this host explicitly reopens the window (#1441 closes it by default).
+    const a = await bootNode({ name: 'HostA8', session: 'pair-a8', team: 'alpha', agentId: 'session-a8', sessionNodes: false, peers: ['https://preexisting-peer.example'], originClaimUnboundWindow: true } as never)
     const b = await bootNode({ name: 'HostB8', session: 'pair-b8', team: 'beta', agentId: 'session-b8', sessionNodes: false, peers: [] })
     a.ctx.plugin(MockGuiConnection)
     b.ctx.plugin(MockGuiConnection)

@@ -5,9 +5,10 @@
  * totals the loss for the team verifier.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { generateKeyPairSync, sign as edSign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import { bootNode, signedCliDepositAction } from './harness.ts'
 import { signCard } from '../../src/card.ts'
+import { signOriginClaim } from '../../src/origin-claim.ts'
 
 const { privateKey } = generateKeyPairSync('ed25519')
 const HANDLE = 'ops-cli/a1b2c3d4e5f60718'
@@ -32,11 +33,10 @@ describe('gh#113 CLI mailbox shape (real host)', () => {
       expect((await json(`${a.baseUrl}/__dsh_a2a/cli-deposit`, { action: 'publish', card: JSON.stringify(card) })).ok).toBe(true)
       const callerUrl = `${a.baseUrl}/a2a/cli/${encodeURIComponent(HANDLE)}`
       const send = async (message: string) => {
-        const ts = Date.now()
-        const sig = edSign(undefined, Buffer.from(JSON.stringify(['ops-cli', callerUrl, ts])), privateKey).toString('base64')
+        const headers = signOriginClaim({ url: `${a.baseUrl}/a2a/direct`, method: 'POST' }, { caller: 'ops-cli', callerUrl, privateKey, unbound: false, now: Date.now() })
         return await globalThis.fetch(`${a.baseUrl}/a2a/direct`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-A2A-Caller': 'ops-cli', 'X-A2A-Caller-Url': callerUrl, 'X-A2A-Caller-Ts': String(ts), 'X-A2A-Caller-Sig': sig },
+          headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({ team: HANDLE, message, caller_session: HANDLE, wait: false }),
         }).then(async r => await r.json() as { delivered?: boolean })
       }
