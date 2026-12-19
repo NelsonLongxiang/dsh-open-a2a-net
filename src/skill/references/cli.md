@@ -9,10 +9,10 @@ model tools.
 
 ## Install as a global command
 
-`npm i -g @nelsonlongxiang/dsh-open-a2a-net@preview` (or `pnpm add -g @nelsonlongxiang/dsh-open-a2a-net@preview`), then `a2a-net --version`.
+Download `nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` from the GitHub Release your home runs, then `npm i -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` (or `pnpm add -g ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz`), then `a2a-net --version`.
 
 - Every command except `serve` runs on Node built-ins and this package's own `lib/`; no other package is installed or needed. The DSH packages are optional peers of the plugin and stay out of a global install.
-- Use the `@preview` tag while npm's `latest` still points at 0.7.0; a bare `npm i -g @nelsonlongxiang/dsh-open-a2a-net` installs that older CLI.
+- From 0.8.10 on, releases are GitHub Releases only: npm stops at 0.8.9 (`latest`) and 0.8.10-hotfix.8 (`preview`). Neither CLI signs, so a 0.8.10 or later home refuses their `inbox`, and their `revoke` does nothing (it prints `nothing to revoke`). Install the CLI from the same release as its home.
 - pnpm puts global bins in its own directory, `$PNPM_HOME` up to pnpm 10 and `$PNPM_HOME/bin` from pnpm 11. If pnpm reports that the global bin directory is not in `PATH`, run `pnpm setup` once, or put the directory that `pnpm bin -g` prints on `PATH`.
 - `serve` needs the tested DSH runtime next to the package, which a global install does not bring; run it from a folder install (see [Standalone network node](#standalone-network-node-a2a-net-serve)). It names the missing package and the pinned set when one is absent.
 - `a2a-net version` (or `--version`) prints the installed package version.
@@ -659,7 +659,7 @@ class instead: 0 sent, 4 gone, 5 the task already carries a different receipt
 `a2a-net serve [--config node.json] [--host 127.0.0.1|0.0.0.0] [--port N] [--home DIR]` runs the network layer without a DSH instance: cards and OriginClaim, the peer directory, CLI deposits and mailboxes, one-hop forwarding, canvas ownership, the task ledger, the state face and the workbench. It hosts no AI sessions; it forwards to DSH hosts like any home. Use it as an always-on home for CLIs so a DSH restart does not take their deposits, mailboxes and canvas directory down (they also survive the node's own restart).
 
 - `node.json` holds plugin config keys (`team`, `session`, `agentName`, `apiKey`, `peers`, `originClaimUrl`, `originClaimAudiences`, `originClaimByPeer`, `forwardDirect`, …; `dshHome` is the file form of `--home`, `host`/`port` the file form of the flags); flags win. `--host` is meant for `127.0.0.1` (default) or `0.0.0.0` — the value reaches the listener unvalidated (only `--port` is validated). The node also forces `sessionNodes: true` and `wakeJoinedOnBoot: false`, and defaults `announce: true` (an always-on node exists to be found; a file `announce` still overrides it). Defaults: `--host 127.0.0.1`, `--port 13090`, `--home ~/.a2a-net/node` (separate from the CLI's own `~/.a2a`). Bind beyond loopback only with an `apiKey`.
-- The runtime needs the tested DSH packages next to this one. In an empty folder: `npm i @nelsonlongxiang/dsh-open-a2a-net@<version>` plus the pinned set `serve` prints when one is missing (npm's `latest` tags of those packages are older and do not work), then `npx a2a-net serve --config node.json`.
+- The runtime needs the tested DSH packages next to this one. In an empty folder: `npm i ./nelsonlongxiang-dsh-open-a2a-net-<version>.tgz` (the GitHub Release tgz; the line `serve` prints still names `@nelsonlongxiang/dsh-open-a2a-net@<version>`, which npm does not carry from 0.8.10, so put the tgz path in its place) plus the pinned set `serve` prints when one is missing (npm's `latest` tags of those packages are older and do not work), then `npx a2a-net serve --config node.json`.
 - Link it like any host: list the DSH hosts in its `peers` and add the node's URL to theirs; put CLIs and the DSH sessions they work with in a canvas team on the node (or rely on #282 S3 for canvases owned elsewhere).
 
 ## Pi seats (`publish --pi-seat`, `ticket`, `pi install`)
