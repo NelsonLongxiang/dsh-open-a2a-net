@@ -1937,8 +1937,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
     }
     const isArchived = archivedSessionFilter()
     const found = [...sessionNodes.values()].find(agent => agentId8(agent) === suffix && isArchived?.(String(agent.id)) !== true)
-    // #1488: a member whose runtime is being unloaded is handed to nobody. Returning `undefined`
-    // sends the caller to its cold path, which waits on the held slot.
+    // #1488: a member whose runtime is being unloaded is handed to nobody. For that moment the route
+    // finds no match (the member is still among the live roots, so no cold wake starts either);
+    // members refuse A2A routes anyway, and a route after the unload finds the member cold.
     return found !== undefined && unloading.has(String(found.id)) ? undefined : found
   }
 
@@ -2319,6 +2320,8 @@ export function apply(ctx: Context, bootConfig: Config): void {
     const reconcilePass = (): void => {
       if (reconcileCancelled || ctx.fiber.uid === null) return
       const interval = Math.max(50, config.wakeReconcileIntervalMs)
+      // #1488: a member that left the network is no longer one the host unloaded; this runs whether or not the host reconciles.
+      for (const id of idleReleased) if (!joinedSessions.has(id)) idleReleased.delete(id)
       if (!config.wakeReconcile || wakeFace() === undefined) {
         // Late-mounting wake face: keep the cadence so a session controller
         // that appears after apply still starts reconciling (the P3
@@ -2335,7 +2338,6 @@ export function apply(ctx: Context, bootConfig: Config): void {
       for (const id of reconcileDeferredUntil.keys()) {
         if (liveRoots.has(id) || !joinedSessions.has(id)) reconcileDeferredUntil.delete(id)
       }
-      for (const id of idleReleased) if (!joinedSessions.has(id)) idleReleased.delete(id)
       const rawDue = joinedSessions.list().filter(id =>
         !liveRoots.has(id)
         && !idleReleased.has(id)
@@ -2723,6 +2725,9 @@ export function apply(ctx: Context, bootConfig: Config): void {
               return taskLedger.list().some(row => row.status === 'pending' && (row.receiverSessionId === id || row.deliveredTo === id || row.peer === 'local:' + id))
             } catch { return undefined }
           },
+          // #1488: a member the wake guard would not load again (excluded, or a log over wakeMaxLogMiB under a
+          // policy that refuses a route wake) stays loaded: unloaded, the work that comes for it could not wake it.
+          wakeRefusal: id => wakeCoordinator.lastingRefusal(id, 'route')?.reason,
         }),
         // #1488: the wake slot is held for the whole release, and the resume is owed only to a wake
         // that actually waited — with nobody waiting the member stays released (and marked, so the
@@ -3231,6 +3236,10 @@ export function apply(ctx: Context, bootConfig: Config): void {
     personMessage: id => { const agent = sessionNodes.get(id); return agent === undefined ? undefined : personMessageFrom(sessionEventsOf(agent)) },
     sessionName: sessionLabel,
     sessionLoaded: id => sessionNodes.has(id) || idleReleased.has(id),
+    // #1488: the team offers work to a loaded member before one the host unloaded for being idle, and a card that
+    // starts such a member's wake waits for it instead of waking the next one.
+    idleReleased: id => idleReleased.has(id),
+    waking: id => wakeCoordinator.hasInFlight(id),
     sessionWakeExcluded: id => isWakeExcludedSession(id, config.wakeExcludeSessions),
     // The team's model choices (owner 2026-11-10): in-process sessionController.selectModel, not HTTP - the host's
     // /api/session/* answers 401 without a browser cookie, so the loopback call could never work (review of #566).

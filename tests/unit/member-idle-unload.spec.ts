@@ -44,6 +44,9 @@ describe('member idle unload', () => {
     expect(unloadBlockers(member({ role: 'router' }), now, threshold)).toContain('not-member')
     expect(unloadBlockers(member({ goalPhase: 'active' }), now, threshold)).toContain('goal-active')
     expect(unloadBlockers(member({ unsettledTasks: true }), now, threshold)).toContain('unsettled-tasks')
+    // #1488: a member the wake guard would not load again stays loaded.
+    expect(unloadBlockers(member({ wakeRefusal: 'log-too-large' }), now, threshold)).toEqual(['wake-log-too-large'])
+    expect(unloadBlockers(member({ wakeRefusal: 'excluded' }), now, threshold)).toEqual(['wake-excluded'])
     expect(lastActivityMs(undefined)).toBeUndefined()
     expect(lastActivityMs({ length: 1, at: () => ({}) })).toBeUndefined()
     expect(lastActivityMs({ length: 1, at: () => ({ time: now - 5 * HOUR }) })).toBe(now - 5 * HOUR)
@@ -191,6 +194,23 @@ describe('#1488 idle unload: the member delivery path during and after a release
     h.tick()
     expect(deliverToMember(h.deliverDeps, 'm', 'turn during unload')).toBe(true)
     expect(h.delivered).toEqual([{ node: 'woken', text: 'turn during unload', at: 3 }])
+    h.coordinator.dispose()
+  })
+
+  it('a member whose session events cannot be counted is refused before anything is released', async () => {
+    const h = harness()
+    h.nodes.set('m', { name: 'before' })
+    const released: string[] = []
+    const forgotten: string[] = []
+    h.releaseDeps.eventsOf = () => 0
+    h.releaseDeps.releaseIdleRuntime = async id => { released.push(id); h.nodes.delete(id); return { ok: true as const } }
+    h.releaseDeps.forget = id => { forgotten.push(id); h.nodes.delete(id) }
+    await expect(releaseMemberRuntime(h.releaseDeps, 'm')).resolves.toEqual({ ok: false, reason: 'events-unknown' })
+    expect(released).toEqual([])
+    expect(forgotten).toEqual([])
+    expect(h.nodes.get('m')).toEqual({ name: 'before' })
+    expect(h.unloading.size).toBe(0)
+    expect(h.coordinator.hasInFlight('m')).toBe(false)
     h.coordinator.dispose()
   })
 

@@ -406,7 +406,13 @@ export class WakeCoordinator<T> {
     const hold: HeldSlot<T> = { waiters: 0, settle: () => {}, gate: undefined!, tracked: undefined! }
     hold.gate = new Promise<boolean>((resolve) => { hold.settle = resolve })
     const flight = hold.gate.then((released) => {
-      if (hold.waiters === 0) return undefined
+      if (hold.waiters === 0) {
+        // Nobody waited, so nothing is resumed: give the slot up now. A wake that comes from here on
+        // starts its own flight instead of joining one that resolves to no runtime.
+        if (this.held.get(id) === hold) this.held.delete(id)
+        if (this.inFlight.get(id) === tracked) this.inFlight.delete(id)
+        return undefined
+      }
       return after(released)
     })
     const tracked: Promise<T | undefined> = flight.finally(() => {
@@ -449,6 +455,27 @@ export class WakeCoordinator<T> {
       this.recentBlocked.splice(0, this.recentBlocked.length - BLOCKED_HISTORY_CAP)
     }
     return record
+  }
+
+  /**
+   * #1488: the refusal a wake on `path` meets whatever the host's memory does: the session is in
+   * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses that path.
+   * Memory and heap refusals pass as memory frees up, so no memory reading goes in: the exclusion and
+   * the log size decide alone.
+   */
+  lastingRefusal(id: string, path: WakePath): Extract<WakeAdmission, { allow: false }> | undefined {
+    const config = this.deps.config()
+    const maxLogMiB = typeof config.maxLogMiB === 'number' && Number.isFinite(config.maxLogMiB) && config.maxLogMiB > 0
+      ? config.maxLogMiB
+      : 0
+    const admission = checkWakeAdmission({
+      sessionId: id,
+      path,
+      config,
+      ...(maxLogMiB > 0 ? { logSizeBytes: this.deps.readLogSizeBytes(id) } : {}),
+      rssBytes: 0,
+    })
+    return admission.allow ? undefined : admission
   }
 
   check(id: string, path: WakePath): WakeAdmission {

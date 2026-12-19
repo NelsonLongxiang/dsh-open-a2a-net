@@ -41,6 +41,12 @@ export interface IdleUnloadMember {
   readonly pendingDecisions: number | undefined
   readonly unsettledTasks: boolean | undefined
   readonly goalPhase: IdleGoalPhase
+  /**
+   * #1488: why the plugin's wake guard would refuse to load the member again whatever memory does (it is in
+   * `wakeExcludeSessions`, or its log is over `wakeMaxLogMiB` under a policy that refuses a route wake). Such a member
+   * stays loaded: unloaded, the work that comes for it could not wake it.
+   */
+  readonly wakeRefusal?: string | undefined
 }
 
 /** The rollback switch. Unset env does not override config; `0`/`false`/`off` forces off. */
@@ -93,6 +99,7 @@ export function unloadBlockers(member: IdleUnloadMember, nowMs: number, threshol
   else if (member.unsettledTasks !== false) blocked.push('tasks-unknown')
   if (member.goalPhase === 'active' || member.goalPhase === 'paused' || member.goalPhase === 'blocked') blocked.push('goal-' + member.goalPhase)
   else if (member.goalPhase !== 'none' && member.goalPhase !== 'complete') blocked.push('goal-unknown')
+  if (member.wakeRefusal !== undefined) blocked.push('wake-' + member.wakeRefusal)
   return blocked
 }
 
@@ -205,7 +212,7 @@ export async function releaseMemberRuntime<T>(deps: ReleaseMemberRuntimeDeps<T>,
     await deps.coordinator.holdDuring(id, async () => {
       const before = deps.nodeOf(id)
       if (before === undefined || !deps.isIdle(before)) return false
-      const events = deps.eventsOf(before)
+      if (deps.eventsOf(before) < 1) { outcome = { ok: false, reason: 'events-unknown' }; return false }
       const queues = deps.seatQueues(id)
       if (queues === undefined || queues.queued > 0 || queues.steered > 0) { outcome = { ok: false, reason: 'queue-non-empty' }; return false }
       // From here until the teardown returns, the host still answers with the disposing agent and
@@ -218,11 +225,8 @@ export async function releaseMemberRuntime<T>(deps: ReleaseMemberRuntimeDeps<T>,
         deps.unloading.delete(id)
       }
       if (!released.ok) { outcome = released; return false }
+      // Released (the host's registry no longer holds the agent or its session): forget the node.
       deps.forget(id)
-      if (events < 1 || deps.nodeOf(id) !== undefined) {
-        outcome = { ok: false, reason: deps.nodeOf(id) !== undefined ? 'still-loaded' : 'events-unknown' }
-        return false
-      }
       outcome = { ok: true }
       return true
     }, async released => {
@@ -339,6 +343,8 @@ export interface IdleUnloadCollectDeps {
   readonly goalsService: unknown
   readonly eventsOf: (agent: unknown) => { readonly length: number; at(index: number): unknown } | undefined
   readonly unsettled: (sessionId: string) => boolean | undefined
+  /** #1488: the reason the wake guard would refuse to load the member again whatever memory does; `undefined` when it would not. */
+  readonly wakeRefusal?: (sessionId: string) => string | undefined
 }
 
 function readShellJobsQuiet(jobsService: unknown, sessionId: string): boolean | undefined {
@@ -385,7 +391,10 @@ function readBusy(agent: unknown): boolean | undefined {
   } catch { return undefined }
 }
 
-/** Local member probes. A thrown reader fails the sweep closed (no release). */
+/**
+ * Local member probes. A thrown reader fails the sweep closed (no release). The workloads list members only (the team
+ * leaves its router, observers and assistants out of it), so every row is a member.
+ */
 export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloadMember[] {
   return deps.workloads().map(row => {
     const agent = deps.sessionOf(row.sessionId)
@@ -407,6 +416,7 @@ export function collectIdleUnloadMembers(deps: IdleUnloadCollectDeps): IdleUnloa
       pendingDecisions: row.pendingDecisions,
       unsettledTasks: deps.unsettled(row.sessionId),
       goalPhase: loaded ? readGoalPhase(deps.goalsService, agent) : 'unknown',
+      wakeRefusal: deps.wakeRefusal?.(row.sessionId),
     }
   })
 }

@@ -1109,6 +1109,33 @@ describe('#1488 idle unload holds the wake slot', () => {
     }
   })
 
+  it('a wake that comes once the release has settled is never handed a missing runtime', async () => {
+    // Whatever the microtask the wake lands on: counted as a waiter (the resumed runtime) or after the slot is given up
+    // (a fresh wake of its own), never the flight of a hold that resumed nothing.
+    for (let depth = 0; depth <= 12; depth += 1) {
+      const startMaterialize = vi.fn(async (_id: string) => 'fresh-agent')
+      const coordinator = new WakeCoordinator<string>({ config: () => ({}), readRssBytes: () => 0, readLogSizeBytes: () => 0, startMaterialize })
+      try {
+        let joined: Promise<string> | undefined
+        const resumed = vi.fn(async () => 'resumed-agent')
+        const held = coordinator.holdDuring('seat', async () => {
+          let chain = Promise.resolve()
+          for (let i = 0; i < depth; i += 1) chain = chain.then(() => {})
+          void chain.then(() => { joined = coordinator.enqueue('seat', 'route', 'foreground') })
+          return true
+        }, resumed)
+        const waited = await held
+        await vi.waitFor(() => { expect(joined).toBeDefined() })
+        const agent = await joined
+        expect(agent, `depth ${String(depth)}`).toBe(waited ? 'resumed-agent' : 'fresh-agent')
+        expect(resumed).toHaveBeenCalledTimes(waited ? 1 : 0)
+        expect(startMaterialize).toHaveBeenCalledTimes(waited ? 0 : 1)
+      } finally {
+        coordinator.dispose()
+      }
+    }
+  })
+
   it('refuses to hold a slot that already has a wake in flight', async () => {
     let release!: (id: string) => void
     const coordinator = new WakeCoordinator<string>({
@@ -1171,6 +1198,35 @@ describe('#1488 idle unload holds the wake slot', () => {
       expect(await hold).toBe(true)
       await expect(waiter).resolves.toBe('resumed-agent')
       expect(resume).toHaveBeenCalledTimes(1)
+    } finally {
+      coordinator.dispose()
+    }
+  })
+})
+
+describe('#1488 a wake refusal that memory does not lift', () => {
+  const MiB = 1024 * 1024
+  const seat = 'session-seat0001'
+  const coordinatorWith = (config: Record<string, unknown>, logBytes: number) => new WakeCoordinator<string>({
+    config: () => config,
+    // Far over any budget: check() answers memory-budget first, lastingRefusal() looks past it.
+    readRssBytes: () => 64 * 1024 * MiB,
+    readLogSizeBytes: () => logBytes,
+    startMaterialize: async () => 'agent',
+  })
+
+  it.each([
+    ['an excluded session', { excludeSessions: [seat] }, 0, 'excluded'],
+    ['a log over wakeMaxLogMiB under policy queue', { maxLogMiB: 50, overLimitPolicy: 'queue' }, 60 * MiB, 'log-too-large'],
+    ['a log over wakeMaxLogMiB under policy skip', { maxLogMiB: 50, overLimitPolicy: 'skip' }, 60 * MiB, 'log-too-large'],
+    ['a log over wakeMaxLogMiB under policy defer, which lets a route wake load it', { maxLogMiB: 50, overLimitPolicy: 'defer' }, 60 * MiB, undefined],
+    ['a log under wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, MiB, undefined],
+    ['a log over wakeMaxLogMiB while memory is over budget', { maxLogMiB: 50, overLimitPolicy: 'queue', memoryBudgetMiB: 100 }, 60 * MiB, 'log-too-large'],
+  ])('%s', (_case, config, logBytes, reason) => {
+    const coordinator = coordinatorWith(config, logBytes)
+    try {
+      if (config.memoryBudgetMiB !== undefined) expect(coordinator.check(seat, 'route')).toMatchObject({ allow: false, reason: 'memory-budget' })
+      expect(coordinator.lastingRefusal(seat, 'route')?.reason).toBe(reason)
     } finally {
       coordinator.dispose()
     }
