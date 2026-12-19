@@ -1690,6 +1690,11 @@ function fileTargets(args: unknown): string[] {
  * the target, a search term and the body of a write are not; a shell command is read word by word. A tool or shape that is
  * not known keeps the old rule (every hit is a card).
  */
+/** The fields a file tool names its file in. */
+const FILE_TARGET_FIELDS = ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath']
+/** #1474: a write or an edit is recorded by the file it names, never by what it writes or the directory it runs in. */
+const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'Write', 'Edit', 'write_file', 'edit_file'])
+
 export function credentialVerdict(tool: string, args: unknown, opts?: CredentialVerdictOptions): CredentialVerdict {
   const text = analyzedText(tool, args)
   const tooLong = text !== undefined && text.length > (opts?.analysisCap ?? ANALYSIS_CAP)
@@ -1701,7 +1706,8 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     const same = [`over-cap:${createHash('sha256').update(`${tool}\0${directory}\0`).update(text, 'utf16le').digest('hex')}`]
     return { kinds: [...EVERY_KIND], card: [...EVERY_KIND], paths: { 'credential-file': same, 'authorization-header': same, 'other-session': same }, overCap: true, ...(nested ? { nested: true as const } : {}) }
   }
-  const kinds = credentialAccess(args)
+  const writeTarget = WRITE_TOOLS.has(tool) ? field(args, FILE_TARGET_FIELDS) : undefined
+  const kinds = credentialAccess(writeTarget === undefined ? args : { file_path: writeTarget })
   if (kinds.length === 0) return { kinds, card: [] }
   const homeDir = opts?.homeDir ?? homedir()
   const ownYglHome = opts?.ownYglHome
@@ -1730,7 +1736,7 @@ export function credentialVerdict(tool: string, args: unknown, opts?: Credential
     case 'read': case 'read_image': case 'write': case 'edit':
     case 'Read': case 'Write': case 'Edit':
     case 'read_file': case 'write_file': case 'edit_file': case 'view_file': {
-      const target = field(args, ['file_path', 'path', 'Path', 'TargetFile', 'AbsolutePath'])
+      const target = field(args, FILE_TARGET_FIELDS)
       if (target === undefined) return card(() => true, resolvedPathsIn(callText(args)))
       const key = dedupPathOf(target, homeDir)
       return card(place(target), k => k === 'authorization-header' || key === undefined ? [] : [key])

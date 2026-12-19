@@ -30,9 +30,11 @@ const carded = (tool: string, args: unknown, ...kinds: string[]): void => {
 const bash = (command: string) => ({ command })
 
 describe('structured tools: the field decides, the name alone does not', () => {
-  it('a write whose body mentions a credential name is recorded; a write whose target is one raises the card', () => {
-    recordedOnly('write', { file_path: '.worktrees/t/scripts/check.ts', content: "const home = '~/.ssh/id_rsa'; // cli.json, Authorization: Bearer" })
-    recordedOnly('edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'read ~/.npmrc then .env' })
+  it('a write is judged by its target alone (#1474): a body or directory that names a credential is untouched; a target that is one raises the card', () => {
+    expect(credentialVerdict('write', { file_path: '.worktrees/t/scripts/check.ts', content: "const home = '~/.ssh/id_rsa'; // cli.json, Authorization: Bearer" })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'read ~/.npmrc then .env' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('write', { file_path: 'notes.md', content: 'x', workdir: '/home/dev/.ssh' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('Edit', { file_path: 'src/a.ts', old_string: 'x', new_string: 'y', cwd: '/home/dev/.aws' })).toEqual({ kinds: [], card: [] })
     carded('write', { file_path: '/home/dev/.ssh/authorized_keys', content: 'x' }, 'credential-file')
     carded('edit', { file_path: '.worktrees/t/.env', old_string: 'a', new_string: 'b' }, 'credential-file')
   })
@@ -395,8 +397,9 @@ describe('#895 follow-up: read-only test/source inspection, grep/sed option args
 
   it('structured tool aliases (Read/Edit/Write/Grep/Glob/Bash and read_file/edit_file/write_file) and literal tools.bash in run_code inspect target fields accurately', () => {
     recordedOnly('Grep', { pattern: 'cli.json', path: 'tests/wire/session-log.spec.ts' })
-    recordedOnly('Edit', { file_path: 'tests/wire/session-log.spec.ts', old_string: 'x', new_string: 'cli.json' })
-    recordedOnly('edit_file', { Path: 'tests/wire/session-log.spec.ts', Target: 'x', Replacement: '~/.npmrc' })
+    expect(credentialVerdict('Edit', { file_path: 'tests/wire/session-log.spec.ts', old_string: 'x', new_string: 'cli.json' })).toEqual({ kinds: [], card: [] })
+    expect(credentialVerdict('edit_file', { Path: 'tests/wire/session-log.spec.ts', Target: 'x', Replacement: '~/.npmrc' })).toEqual({ kinds: [], card: [] })
+    carded('write_file', { Path: '/home/dev/.aws/credentials', Content: 'x' }, 'credential-file')
     recordedOnly('Read', { file_path: 'tests/wire/session-log.spec.ts', note: 'check cli.json' })
     recordedOnly('Bash', { command: 'grep -C 5 "cli.json" tests/wire/session-log.spec.ts' })
     recordedOnly('run_code', { code: 'await tools.bash({ command: "grep -C 5 \'cat ~/.ssh/id_rsa\' tests/wire/session-log.spec.ts" })' })
