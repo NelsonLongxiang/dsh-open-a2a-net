@@ -455,16 +455,19 @@ export class DecisionBook {
   /**
    * #1474: keep a call a program dispatched on the program's card, decided or not: the access is kept with the others (the
    * newest {@link ACCESSES_KEPT}) and `words` rewrites the card's words to show it. The card's tally of repeats is left as
-   * it is. False, with nothing kept, when the card is gone or `words` has no room for the call. The write waits like
-   * {@link recordAccess}'s, so a program's burst of calls is one write.
+   * it is. False, with nothing kept, when the card is gone or `words` has no room for the call. A call the words already
+   * show (they come back unchanged) adds no access, so the card's accesses are the calls it lists. The write waits like
+   * {@link recordAccess}'s, so a program's burst of calls is one write; `failed` hears a write that did not happen.
    */
-  noteInside(id: string, access: CardAccess, words: (reason: string | undefined) => string | undefined): boolean {
+  noteInside(id: string, access: CardAccess, words: (reason: string | undefined) => string | undefined, failed?: (error: unknown) => void): boolean {
     const card = this.cards.find(c => c.id === id)
     if (card === undefined) return false
     const reason = words(card.reason)
     if (reason === undefined) return false
+    if (reason === card.reason) return true
     this.cards = this.cards.map(c => c.id === id ? { ...c, accesses: [...(c.accesses ?? []), access].slice(-ACCESSES_KEPT), reason } : c)
     this.unwritten = true
+    this.writeFailed = failed
     this.saveSoon()
     return true
   }

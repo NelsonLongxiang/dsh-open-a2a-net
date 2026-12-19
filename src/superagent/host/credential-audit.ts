@@ -1951,7 +1951,7 @@ export function programLiterals(args: unknown): string[] {
   return [...out]
 }
 
-/** #1474: how many of the calls counted with a program's card the card lists, the newest. */
+/** #1474: how many different calls counted with a program its card lists; a further different call is judged on its own. */
 export const PROGRAM_CALLS_SHOWN = 5
 const PROGRAM_CALLS_HEAD = `\n程序内的调用（各自的命令预览，已遮蔽；相同的只列一次，列满 ${String(PROGRAM_CALLS_SHOWN)} 条后，新的调用各自出卡）：`
 /** The repeat tally a decided credential card carries as its last line (see the 24-hour repeat). */

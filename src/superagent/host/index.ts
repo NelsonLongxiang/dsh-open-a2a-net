@@ -7333,7 +7333,8 @@ export class SuperagentHost {
       && (!outbound || (root.outbound && this.decisions.get(root.card)?.decided === undefined)) && cardKinds.every(kind => rootCovers(root, kind, paths?.[kind]))
       && this.credentialChoice(root.card) !== CREDENTIAL_STOP && this.credentialChoice(this.credentialRepeat.get(repeatKey)?.card) !== CREDENTIAL_STOP
       && !this.isCredentialFullCard(root.card)
-      && this.decisions.noteInside(root.card, { at, tool: auditedTool, kinds: [...cardKinds], preview, root: opts!.rootRef! }, reason => withProgramCall(reason, `${auditedTool} ${preview}`))) {
+      && this.decisions.noteInside(root.card, { at, tool: auditedTool, kinds: [...cardKinds], preview, root: opts!.rootRef! }, reason => withProgramCall(reason, `${auditedTool} ${preview}`),
+        error => { this.d.logger.warn('superagent: credential card %s: a call of program %s not kept: %s', root.card, opts!.rootRef!, String(error)) })) {
       this.credentialHits.push({ at, session, role, tool: auditedTool, kinds, preview, dedupedCard: root.card, root: opts!.rootRef! })
       if (this.credentialHits.length > CREDENTIAL_HITS_KEPT) this.credentialHits.splice(0, this.credentialHits.length - CREDENTIAL_HITS_KEPT)
       this.d.logger.info('superagent: credential-access audit (inside %s, card %s): %s (%s) %s touched %s', opts!.rootRef!, root.card, session, role, auditedTool, cardKinds.join(','))

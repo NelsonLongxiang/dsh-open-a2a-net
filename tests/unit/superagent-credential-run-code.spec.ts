@@ -7,7 +7,7 @@
  */
 import { mkdtempSync } from '../temp-dirs.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PROGRAM_CALLS_SHOWN, auditCallRefs, withProgramCall } from '../../src/superagent/host/credential-audit.ts'
@@ -83,7 +83,7 @@ describe('DecisionBook.noteInside', () => {
     const card = b.propose({ source: 'health', by: 'credential:session-m', question: 'q', at: '2026-12-19T00:00:00.000Z', spec: { level: 'P1', options: ['知道了', STOP], recommended: '知道了' } })
     if (!card.ok) throw new Error(card.error)
     const onDisk = (): any => (JSON.parse(readFileSync(path, 'utf8')) as any[]).find(c => c.id === card.id)
-    return { b, id: card.id, onDisk }
+    return { b, id: card.id, onDisk, path }
   }
   const access = { at: '2026-12-19T00:00:01.000Z', tool: 'bash', kinds: ['credential-file'], preview: 'p', root: 'call-1' } as never
   it('keeps nothing for a card that is gone, or when the words have no room for the call', () => {
@@ -92,6 +92,30 @@ describe('DecisionBook.noteInside', () => {
     expect(m.b.noteInside(m.id, access, () => undefined)).toBe(false)
     expect(m.b.get(m.id)?.accesses).toBeUndefined()
     expect(m.b.get(m.id)?.reason).toBeUndefined()
+  })
+  it('adds no access for a call the words already show (review of 89cb8561, S1)', () => {
+    const m = book()
+    expect(m.b.noteInside(m.id, access, () => 'shown')).toBe(true)
+    expect(m.b.noteInside(m.id, access, reason => reason)).toBe(true)
+    expect(m.b.get(m.id)?.accesses).toHaveLength(1)
+  })
+  it('tells its own caller of a write that did not happen (review of 89cb8561, N2)', () => {
+    vi.useFakeTimers()
+    try {
+      const m = book()
+      const failed = vi.fn()
+      const path = m.path
+      renameSync(path, `${path}.aside`)
+      mkdirSync(path)
+      writeFileSync(join(path, 'in-the-way'), '')
+      expect(m.b.noteInside(m.id, access, reason => `${reason ?? ''}+`, failed)).toBe(true)
+      vi.advanceTimersByTime(ACCESS_WRITE_MS)
+      expect(failed).toHaveBeenCalledTimes(1)
+      rmSync(path, { recursive: true })
+      renameSync(`${path}.aside`, path)
+      m.b.close()
+      expect(m.onDisk().accesses).toHaveLength(1)
+    } finally { vi.useRealTimers() }
   })
   it('writes a burst of calls together, a moment later (review of 5fec1f6d, should-fix a)', () => {
     vi.useFakeTimers()
@@ -412,6 +436,10 @@ describe('a call a run_code program dispatches (#1474)', () => {
     it.each([
       ['no call was counted with it', NETRC, []],
       ['calls of two tools were', `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`, [['read', { file_path: '/home/dev/.netrc' }], ['bash', { command: 'cat /home/dev/.netrc' }]]],
+      // Review of 89cb8561 (S1, X10, X10r): a call counted again and again keeps no more of the card than its one line, so the
+      // other tool on the card stays in what the option reads.
+      ['calls of two tools were, the second many times over (X10)', `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`, [['read', { file_path: '/home/dev/.netrc' }], ...Array.from({ length: 60 }, () => ['bash', { command: 'cat /home/dev/.netrc' }])]],
+      ['calls of two tools were, the second many times over (X10r)', `${NETRC}\nawait tools.bash({ command: 'cat /home/dev/.netrc' })`, [['bash', { command: 'cat /home/dev/.netrc' }], ...Array.from({ length: 50 }, () => ['read', { file_path: '/home/dev/.netrc' }])]],
     ])('refuses as before when %s', async (_case, code, calls) => {
       const { CREDENTIAL_BLOCK } = await import('../../src/superagent/host/index.ts')
       const h = await host()
